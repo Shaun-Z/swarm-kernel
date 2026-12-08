@@ -256,7 +256,9 @@ Admission allocates `origin_seq` and `delivery_id`, sets `expires_at` = admit ti
 
 **`driver.report`**
 
-- Accepted only from the driver that holds or last held the lease, for the delivery's current `lease_epoch`, while the delivery is `dispatching` or is `uncertain` because that lease lapsed. A report for any other epoch, or for a delivery that has returned to `queued`, gets `stale_lease`. A report for a delivery never leased to the caller gets `not_found`. A report identical to the one that produced the current terminal state returns that state unchanged; any other report on a terminal delivery gets `conflict`.
+- Accepted only from the driver that holds or last held the lease, for the delivery's current `lease_epoch`, while the delivery is `dispatching` or is `uncertain` because that lease lapsed. A report for any other epoch, or for a delivery that has returned to `queued`, gets `stale_lease`. A report for a delivery never leased to the caller gets `not_found`. Checks apply in this order: `not_found`, then `stale_lease`, then the terminal rule.
+- A lease closes when the delivery leaves `dispatching` for `queued`, or when a new lease is issued. A report for a closed lease gets `stale_lease`, even if the delivery has since become `uncertain` through `queued` (deadline or lost authorization). Only a direct `dispatching` → `uncertain` lapse keeps the lease open for late reports.
+- Terminal rule: a report whose outcome matches the current terminal state (`handed_off` for `handed_off`; `refused` with `retryable: false` for `failed`) returns that state unchanged, whatever produced the state (report, reconcile or operator). Outcomes are compared by kind and `retryable`; `reason` is free text and is not compared. Any other report on a terminal delivery gets `conflict`, and the kernel writes an audit event recording it (for example a `handed_off` report after an operator abandon is evidence of a possible delivery).
 - Outcomes from `dispatching`:
   - `handed_off` → `handed_off`;
   - `refused` with `retryable: true` → `queued`. `outcome_unknown` is cleared only if the reporting driver declared `idempotent_deliver`: then the harness deduplicates by `delivery_id`, so a definite refusal also shows that no earlier attempt was accepted. Otherwise an earlier lease may already have been handed off, and the flag keeps its value;
@@ -302,7 +304,7 @@ Each delivery carries a persisted `outcome_unknown` flag.
 
 Leaving `uncertain` is allowed only in these ways:
 
-- driver reconcile evidence → `handed_off` or `failed`;
+- driver reconcile evidence, or a late `driver.report` for the lapsed lease (§7.1), → `handed_off` or `failed`;
 - operator abandon → `failed`;
 - operator requeue → `queued`. When the driver lacks `idempotent_deliver`, the request MUST carry an explicit `accept_duplicate: true`, and the kernel MUST write an audit event. `consumed` is not reachable in 0.1. Lease, grace-period and reconcile rules are in ADR 034151 §5.
 
