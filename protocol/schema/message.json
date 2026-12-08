@@ -1,0 +1,88 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:swarm-kernel:0.1:message",
+  "title": "Swarm Kernel Protocol 0.1 — message admission and reads (SPEC §7; ADR 034151 §1, §7)",
+  "$defs": {
+    "message.send.params": {
+      "type": "object",
+      "properties": {
+        "swarm_id": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/swarm_id" },
+        "from": {
+          "description": "The attested sender session. The kernel derives the sender member from the binding and refuses a revoked epoch.",
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/session_ref"
+        },
+        "to": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/member_id" },
+        "thread_id": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/thread_id" },
+        "thread_title": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/thread_title" },
+        "reply_to": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/message_id" },
+        "summary": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/summary" },
+        "tag": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/tag" },
+        "body": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/body" },
+        "idempotency_key": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/idempotency_key" }
+      },
+      "required": ["swarm_id", "from", "to", "thread_id", "summary", "body", "idempotency_key"],
+      "additionalProperties": false
+    },
+    "message.send.result": {
+      "type": "object",
+      "properties": {
+        "message_id": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/message_id" },
+        "delivery_id": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/delivery_id" },
+        "state": { "const": "admitted" },
+        "duplicate": {
+          "description": "true when this is the original result returned for a retried idempotency key.",
+          "type": "boolean"
+        }
+      },
+      "required": ["message_id", "delivery_id", "state", "duplicate"],
+      "additionalProperties": false
+    },
+
+    "message.get.params": {
+      "type": "object",
+      "properties": {
+        "message_id": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/message_id" },
+        "viewer": {
+          "description": "Required when the caller is a driver: the attested session whose view is read (ADR 034151 §7). MUST be absent for an operator.",
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/session_ref"
+        }
+      },
+      "required": ["message_id"],
+      "additionalProperties": false
+    },
+    "message.get.result": {
+      "type": "object",
+      "properties": {
+        "message": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/message_record" }
+      },
+      "required": ["message"],
+      "additionalProperties": false
+    },
+
+    "message.list.params": {
+      "type": "object",
+      "properties": {
+        "swarm_id": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/swarm_id" },
+        "viewer": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/session_ref" },
+        "thread_id": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/thread_id" },
+        "cursor": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/cursor" },
+        "limit": { "type": "integer", "minimum": 1, "maximum": 200 }
+      },
+      "required": ["swarm_id"],
+      "additionalProperties": false
+    },
+    "message.list.result": {
+      "type": "object",
+      "properties": {
+        "messages": {
+          "type": "array",
+          "items": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/message_record" },
+          "maxItems": 200
+        },
+        "next_cursor": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/cursor" }
+      },
+      "required": ["messages"],
+      "additionalProperties": false
+    }
+  }
+}

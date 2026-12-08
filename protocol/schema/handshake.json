@@ -1,0 +1,72 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:swarm-kernel:0.1:handshake",
+  "title": "Swarm Kernel Protocol 0.1 — handshake and authentication (SPEC §5)",
+  "$defs": {
+    "hello.params": {
+      "type": "object",
+      "properties": {
+        "versions": {
+          "type": "array",
+          "items": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/version" },
+          "minItems": 1,
+          "maxItems": 16,
+          "uniqueItems": true
+        },
+        "role": { "enum": ["operator", "driver", "session", "observer"] },
+        "capabilities": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/capabilities" },
+        "client_nonce": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/base64url32" }
+      },
+      "required": ["versions", "role", "capabilities", "client_nonce"],
+      "additionalProperties": false
+    },
+    "hello.result": {
+      "type": "object",
+      "properties": {
+        "version": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/version" },
+        "kernel_instance_id": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/kernel_instance_id" },
+        "node_id": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/node_id" },
+        "server_nonce": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/base64url32" },
+        "capabilities": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/capabilities" },
+        "max_frame": { "type": "integer", "minimum": 16384, "maximum": 1048576 },
+        "proof": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/base64url32" }
+      },
+      "required": ["version", "kernel_instance_id", "node_id", "server_nonce", "capabilities", "max_frame", "proof"],
+      "additionalProperties": false
+    },
+    "auth.params": {
+      "type": "object",
+      "properties": {
+        "token": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/base64url32" }
+      },
+      "required": ["token"],
+      "additionalProperties": false
+    },
+    "auth.result": {
+      "type": "object",
+      "properties": {
+        "principal": {
+          "type": "object",
+          "properties": {
+            "kind": { "enum": ["operator", "driver"] },
+            "id": {
+              "type": "string",
+              "pattern": "^(op|drv)_[0-7][0-9A-HJKMNP-TV-Z]{25}$"
+            }
+          },
+          "required": ["kind", "id"],
+          "additionalProperties": false
+        },
+        "scopes": {
+          "description": "Swarms this credential may act on; empty means none yet (operator before swarm.register).",
+          "type": "array",
+          "items": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/swarm_id" },
+          "maxItems": 256,
+          "uniqueItems": true
+        }
+      },
+      "required": ["principal", "scopes"],
+      "additionalProperties": false
+    }
+  }
+}

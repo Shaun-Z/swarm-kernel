@@ -1,0 +1,32 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:swarm-kernel:0.1:delivery",
+  "title": "Swarm Kernel Protocol 0.1 — operator resolution of uncertain deliveries (SPEC §8)",
+  "$defs": {
+    "delivery.resolve.params": {
+      "type": "object",
+      "properties": {
+        "swarm_id": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/swarm_id" },
+        "delivery_id": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/delivery_id" },
+        "action": { "enum": ["abandon", "requeue"] },
+        "accept_duplicate": {
+          "description": "Required as true for requeue when the driver lacks idempotent_deliver; MUST be absent for abandon.",
+          "type": "boolean"
+        },
+        "operation_id": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/operation_id" }
+      },
+      "required": ["swarm_id", "delivery_id", "action", "operation_id"],
+      "additionalProperties": false,
+      "if": { "properties": { "action": { "const": "abandon" } } },
+      "then": { "not": { "required": ["accept_duplicate"] } }
+    },
+    "delivery.resolve.result": {
+      "type": "object",
+      "properties": {
+        "state": { "enum": ["failed", "queued"] }
+      },
+      "required": ["state"],
+      "additionalProperties": false
+    }
+  }
+}

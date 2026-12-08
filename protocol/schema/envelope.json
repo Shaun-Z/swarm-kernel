@@ -1,0 +1,63 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:swarm-kernel:0.1:envelope",
+  "title": "Swarm Kernel Protocol 0.1 — frame payload envelope (SPEC §4)",
+  "description": "Every frame payload is exactly one of these shapes. `params`/`result` are validated afterwards against the method's own schema (handshake, policy, session, message, driver, delivery, events).",
+  "oneOf": [
+    { "$ref": "#/$defs/request" },
+    { "$ref": "#/$defs/response_ok" },
+    { "$ref": "#/$defs/response_error" },
+    { "$ref": "#/$defs/event" }
+  ],
+  "$defs": {
+    "request_id": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53" },
+    "method": {
+      "enum": [
+        "hello", "auth",
+        "policy.commit", "policy.get", "swarm.register",
+        "session.bind",
+        "message.send", "message.get", "message.list",
+        "driver.lease", "driver.report", "driver.reconcile", "driver.occupancy",
+        "delivery.resolve"
+      ]
+    },
+    "event_name": { "enum": ["delivery.available", "message.state"] },
+    "request": {
+      "type": "object",
+      "properties": {
+        "id": { "$ref": "#/$defs/request_id" },
+        "method": { "$ref": "#/$defs/method" },
+        "params": { "type": "object" }
+      },
+      "required": ["id", "method", "params"],
+      "additionalProperties": false
+    },
+    "response_ok": {
+      "type": "object",
+      "properties": {
+        "id": { "$ref": "#/$defs/request_id" },
+        "result": { "type": "object" }
+      },
+      "required": ["id", "result"],
+      "additionalProperties": false
+    },
+    "response_error": {
+      "type": "object",
+      "properties": {
+        "id": { "$ref": "#/$defs/request_id" },
+        "error": { "$ref": "urn:swarm-kernel:0.1:error" }
+      },
+      "required": ["id", "error"],
+      "additionalProperties": false
+    },
+    "event": {
+      "type": "object",
+      "properties": {
+        "event": { "$ref": "#/$defs/event_name" },
+        "params": { "type": "object" }
+      },
+      "required": ["event", "params"],
+      "additionalProperties": false
+    }
+  }
+}

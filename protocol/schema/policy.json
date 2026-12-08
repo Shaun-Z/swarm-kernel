@@ -1,0 +1,217 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:swarm-kernel:0.1:policy",
+  "title": "Swarm Kernel Protocol 0.1 — swarm registration and policy snapshots (SPEC §7; ADR 034149 §3)",
+  "$defs": {
+    "grant": {
+      "description": "The T1 vocabulary of ADR 261203-053435, mirroring shared/swarm-grants.ts. In 0.1 the kernel enforces only team.message; the others are carried for the record and for the driver.",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "capability": { "enum": ["files.read", "files.write"] },
+            "scope": { "$ref": "#/$defs/string_scope" }
+          },
+          "required": ["capability"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "capability": { "const": "web.fetch" },
+            "scope": { "$ref": "#/$defs/string_scope" }
+          },
+          "required": ["capability"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "capability": { "enum": ["shell", "web.search", "swarm.propose", "swarm.spawn"] }
+          },
+          "required": ["capability"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "capability": { "const": "team.message" },
+            "scope": {
+              "oneOf": [
+                { "const": "*" },
+                {
+                  "type": "array",
+                  "items": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/member_id" },
+                  "minItems": 1,
+                  "maxItems": 256,
+                  "uniqueItems": true
+                }
+              ]
+            }
+          },
+          "required": ["capability"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "capability": { "const": "paseo.read" },
+            "scope": {
+              "type": "array",
+              "items": { "enum": ["list_providers", "list_models", "inspect_provider"] },
+              "minItems": 1,
+              "uniqueItems": true
+            }
+          },
+          "required": ["capability"],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "string_scope": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 1024,
+        "x-maxUtf8Bytes": 1024,
+        "pattern": "^[^\\u0000-\\u001F\\u007F-\\u009F]+$"
+      },
+      "minItems": 1,
+      "maxItems": 256
+    },
+    "role": {
+      "type": "object",
+      "properties": {
+        "role_id": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/role_id" },
+        "grants": {
+          "description": "Absent = the default rules (ADR 034149 §3 rule 1). An empty array = no grants. The two MUST NOT be conflated.",
+          "type": "array",
+          "items": { "$ref": "#/$defs/grant" },
+          "maxItems": 32
+        }
+      },
+      "required": ["role_id"],
+      "additionalProperties": false
+    },
+    "member": {
+      "type": "object",
+      "properties": {
+        "member_id": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/member_id" },
+        "role_id": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/role_id" },
+        "provider": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/provider" },
+        "parent_member_id": {
+          "description": "Present only for generated (spawned) members; the direct parent. Configured members omit it.",
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/member_id"
+        }
+      },
+      "required": ["member_id", "role_id", "provider"],
+      "additionalProperties": false
+    },
+    "policy": {
+      "type": "object",
+      "properties": {
+        "format": { "const": 1 },
+        "orchestrator_member_id": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/member_id" },
+        "roles": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/role" },
+          "minItems": 1,
+          "maxItems": 256
+        },
+        "members": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/member" },
+          "minItems": 1,
+          "maxItems": 256
+        },
+        "concurrency": {
+          "type": "object",
+          "properties": {
+            "per_provider": {
+              "type": "object",
+              "propertyNames": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/provider" },
+              "additionalProperties": { "type": "integer", "minimum": 1, "maximum": 1024 },
+              "maxProperties": 64
+            },
+            "expiry_minutes": { "type": "integer", "minimum": 1, "maximum": 10080 }
+          },
+          "required": ["per_provider", "expiry_minutes"],
+          "additionalProperties": false
+        }
+      },
+      "required": ["format", "orchestrator_member_id", "roles", "members", "concurrency"],
+      "additionalProperties": false
+    },
+
+    "swarm.register.params": {
+      "type": "object",
+      "properties": {
+        "locator": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/locator" },
+        "team_id": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/team_id" },
+        "operation_id": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/operation_id" }
+      },
+      "required": ["locator", "team_id", "operation_id"],
+      "additionalProperties": false
+    },
+    "swarm.register.result": {
+      "type": "object",
+      "properties": {
+        "project_id": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/project_id" },
+        "swarm_id": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/swarm_id" },
+        "created": { "type": "boolean" }
+      },
+      "required": ["project_id", "swarm_id", "created"],
+      "additionalProperties": false
+    },
+
+    "policy.commit.params": {
+      "type": "object",
+      "properties": {
+        "swarm_id": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/swarm_id" },
+        "expected_revision": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53" },
+        "digest": {
+          "description": "Operator-supplied provenance: sha256 of the reviewed source definition bytes. Recorded, not recomputed.",
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/digest"
+        },
+        "policy": { "$ref": "#/$defs/policy" },
+        "operation_id": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/operation_id" }
+      },
+      "required": ["swarm_id", "expected_revision", "digest", "policy", "operation_id"],
+      "additionalProperties": false
+    },
+    "policy.commit.result": {
+      "type": "object",
+      "properties": {
+        "revision": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 },
+        "policy_digest": {
+          "description": "Kernel-computed sha256 of its canonical encoding of the committed policy (SPEC §7.2).",
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/digest"
+        }
+      },
+      "required": ["revision", "policy_digest"],
+      "additionalProperties": false
+    },
+
+    "policy.get.params": {
+      "type": "object",
+      "properties": {
+        "swarm_id": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/swarm_id" }
+      },
+      "required": ["swarm_id"],
+      "additionalProperties": false
+    },
+    "policy.get.result": {
+      "type": "object",
+      "properties": {
+        "revision": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 },
+        "digest": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/digest" },
+        "policy_digest": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/digest" },
+        "policy": { "$ref": "#/$defs/policy" },
+        "committed_at_ms": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/timestamp_ms" }
+      },
+      "required": ["revision", "digest", "policy_digest", "policy", "committed_at_ms"],
+      "additionalProperties": false
+    }
+  }
+}

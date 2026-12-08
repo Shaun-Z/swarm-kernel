@@ -1,0 +1,64 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:swarm-kernel:0.1:error",
+  "title": "Swarm Kernel Protocol 0.1 — error object (SPEC §6)",
+  "description": "`message` is human-readable English and carries no secrets, paths or message content. `data` is present only for the codes that define it.",
+  "type": "object",
+  "properties": {
+    "code": {
+      "enum": [
+        "protocol_error", "unsupported_version", "unauthenticated", "unsupported_credential",
+        "forbidden", "not_found", "invalid_params", "conflict", "busy", "stale_lease",
+        "corrupt_store", "internal"
+      ]
+    },
+    "message": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 1024,
+      "x-maxUtf8Bytes": 1024,
+      "pattern": "^[^\\u0000-\\u001F\\u007F-\\u009F]+$"
+    },
+    "data": { "type": "object" }
+  },
+  "required": ["code", "message"],
+  "additionalProperties": false,
+  "allOf": [
+    {
+      "if": { "properties": { "code": { "const": "unsupported_version" } } },
+      "then": { "properties": { "data": { "$ref": "#/$defs/unsupported_version_data" } }, "required": ["data"] }
+    },
+    {
+      "if": { "properties": { "code": { "const": "busy" } } },
+      "then": { "properties": { "data": { "$ref": "#/$defs/busy_data" } }, "required": ["data"] }
+    },
+    {
+      "if": { "properties": { "code": { "enum": ["unsupported_version", "busy"] } } },
+      "else": { "not": { "required": ["data"] } }
+    }
+  ],
+  "$defs": {
+    "unsupported_version_data": {
+      "type": "object",
+      "properties": {
+        "supported": {
+          "type": "array",
+          "items": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/version" },
+          "minItems": 1,
+          "maxItems": 16,
+          "uniqueItems": true
+        }
+      },
+      "required": ["supported"],
+      "additionalProperties": false
+    },
+    "busy_data": {
+      "type": "object",
+      "properties": {
+        "retry_after_ms": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/duration_ms" }
+      },
+      "required": ["retry_after_ms"],
+      "additionalProperties": false
+    }
+  }
+}

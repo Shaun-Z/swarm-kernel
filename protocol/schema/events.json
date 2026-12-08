@@ -1,0 +1,22 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:swarm-kernel:0.1:events",
+  "title": "Swarm Kernel Protocol 0.1 — events, kernel to client only (SPEC §9)",
+  "$defs": {
+    "delivery.available.params": {
+      "description": "A hint that driver.lease has work. Carries no message data.",
+      "$ref": "urn:swarm-kernel:0.1:common#/$defs/empty"
+    },
+    "message.state.params": {
+      "type": "object",
+      "properties": {
+        "message_id": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/message_id" },
+        "delivery_id": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/delivery_id" },
+        "state": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/delivery_state" },
+        "outcome_unknown": { "type": "boolean" }
+      },
+      "required": ["message_id", "delivery_id", "state", "outcome_unknown"],
+      "additionalProperties": false
+    }
+  }
+}

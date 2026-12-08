@@ -35,7 +35,7 @@ All identifiers are strings on the wire.
 |------|--------|-------|
 | `node_id` | `node_` + 26 chars Crockford base32 of 128 random bits | Stable across key rotation |
 | `project_id`, `swarm_id` | `proj_` / `swarm_` + 26 chars base32 (UUID bits) | Kernel-assigned |
-| `member_id` | Team definition member ID, `^[a-z0-9][a-z0-9-]{0,63}$` **TBD (kernel-dev: confirm against `shared/research-team.ts`)** | Unique within a swarm |
+| `member_id` | Team definition member ID, `^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`, case-sensitive. This is the plugin's `TEAM_ID_PATTERN` (`shared/team-storage.ts`, used by `ResearchIdSchema` in `shared/research-team.ts`) plus a 64-character cap; the plugin trims whitespace before matching, the kernel does not trim. `role_id`, `team_id` and `thread_id` use the same pattern | Unique within a swarm |
 | `session_id` | `sess_` + base32 | Paired with an integer `epoch` |
 | `message_id` | object `{swarm_id, origin_node, origin_seq}` | `origin_seq` is an unsigned integer ≥ 1, at most 2^53−1 so that it is exact in JSON and JavaScript |
 | `delivery_id` | `dlv_` + base32 | Stable across lease epochs |
@@ -54,7 +54,18 @@ Addresses are logical `{swarm_id, member_id}`. Paths, hostnames and native agent
    - nesting deeper than 32 levels;
    - a non-object top level.
    Clients are not required to detect these (ADR 034150 §4).
-5. Size limits on fields are measured in decoded UTF-8 bytes. **TBD (kernel-dev):** the `body` limit, and its relation to the plugin's 65,536 JS code-unit limit.
+5. Size limits on fields are measured in decoded UTF-8 bytes.
+
+   | Field | Limit (UTF-8 bytes) | Plugin limit today | Other rules |
+   |-------|---------------------|--------------------|-------------|
+   | `body` | 1 – 196,608 | 65,536 JS code units | No U+0000 |
+   | `summary` | 1 – 480 | 160 JS code units | No C0/C1 controls (U+0000–U+001F, U+007F–U+009F), so no line breaks |
+   | `thread_title` | 1 – 240 | 80 JS code units | As `summary` |
+   | `reason` (driver outcomes) | 1 – 256 | — | As `summary` |
+
+   Each limit is 3 × the plugin's code-unit limit. A UTF-16 code unit encodes to at most 3 UTF-8 bytes (a surrogate pair is 2 units and 4 bytes), so every value the plugin accepts today fits. The kernel may accept longer pure-ASCII values than the plugin; the plugin's tool schema stays the agent-facing limit. No string field anywhere may contain U+0000. Trimming is the client's job; the kernel compares bytes as sent.
+
+   The frame limit applies on top of field limits. JSON escaping can expand a control character to 6 bytes, so a `body` within its byte limit can still exceed `max_frame` when encoded. A client MUST check the encoded frame length before sending and fail locally; the kernel treats an oversized `L` as in rule 3. A body within the plugin's 65,536-unit limit encodes to at most 393,216 bytes and always fits.
 
 ## 4. Envelope
 
@@ -88,7 +99,24 @@ The order is mandatory (ADR 034150 §2). The client MUST NOT send any credential
    - `max_frame`;
    - `proof` = base64url(HMAC-SHA256(discovery_secret, transcript)).
 
-   **TBD (kernel-dev):** the exact transcript encoding. It MUST bind both nonces, the selected version, the instance ID and the negotiated capabilities.
+   Transcript encoding. Let `F(x)` be `u32be(len(x)) ‖ x` and `L(list)` be `u32be(count) ‖ F(item₁) ‖ … ‖ F(itemₙ)`. Then:
+
+   ```
+   transcript = F("swarm-kernel/hello-proof/1")
+              ‖ F(client_nonce) ‖ F(server_nonce)
+              ‖ F(version) ‖ F(kernel_instance_id) ‖ F(node_id) ‖ F(role)
+              ‖ L(client versions) ‖ L(client capabilities) ‖ L(kernel capabilities)
+              ‖ u32be(max_frame)
+   ```
+
+   - Nonces are their 32 decoded bytes. All other items are the ASCII bytes of the strings exactly as sent on the wire, and lists keep their wire order.
+   - The kernel MUST send its `capabilities` sorted bytewise ascending and without duplicates.
+   - `discovery_secret` is 32 random bytes, generated at each kernel start and written base64url into the discovery file next to `kernel_instance_id`. The HMAC key is the 32 decoded bytes.
+   - base64url everywhere is RFC 4648 §5 without padding, canonical: decoders MUST reject padding, characters outside the alphabet and non-zero trailing bits.
+   - The client verifies, in order, before sending anything else:
+     1. `kernel_instance_id` equals the one in the discovery file it read;
+     2. `version` is in its own `versions`;
+     3. `proof` equals its own HMAC, compared in constant time.
 
    If no common version exists, the kernel returns the error `unsupported_version` with `data.supported`.
 3. The client verifies `proof`. If verification fails, the client MUST close the connection without sending anything else. If it succeeds, the client sends `auth` with params `{"token": <base64url 32 bytes>}`.
@@ -96,8 +124,10 @@ The order is mandatory (ADR 034150 §2). The client MUST NOT send any credential
 
 Additional rules:
 
-- The handshake MUST complete within a deadline. **TBD (kernel-dev):** the default, a few seconds.
-- The kernel caps concurrent unauthenticated connections.
+- The handshake MUST complete within a deadline: by default 5,000 ms from accepting the connection to sending the `auth` result. On expiry the kernel closes the connection without a response.
+- The kernel caps concurrent unauthenticated connections, by default at 16. It closes connections beyond the cap immediately without reading from them.
+- Roles `session` and `observer` are reserved in 0.1: the kernel answers their `auth` with `unauthenticated`.
+- A `driver` declares its driver capabilities (ADR 034152 §1) in `hello.capabilities` as `ack`, `consumed`, `withdraw`, `occupancy`, `lifecycle` and `idempotent_deliver`. The kernel echoes the subset it accepts; `consumed` and `withdraw` are not accepted in 0.1. Unknown capability names are ignored, not echoed.
 - Any method other than `hello` or `auth` before authentication completes is a protocol error.
 - In 0.1, the `Delegated` credential form is rejected with `unsupported_credential`.
 
@@ -120,7 +150,7 @@ Additional rules:
 
 ## 7. Methods (0.1)
 
-Each method lists the principals allowed to call it. Full schemas are in `schema/`. **TBD (kernel-dev)** for every method below.
+Each method lists the principals allowed to call it. Full schemas are in `schema/`: `<method>.params` and `<method>.result` in the family file named in §7.1, which also gives each method's rules.
 
 | Method | Caller | Purpose |
 |--------|--------|---------|
@@ -134,6 +164,125 @@ Each method lists the principals allowed to call it. Full schemas are in `schema
 | `driver.report` | driver | Report `{delivery_id, lease_epoch, outcome}`, where `outcome` is `handed_off`, `refused{retryable}` or `uncertain`; a report for an old epoch gets `stale_lease` |
 | `driver.reconcile` | driver | After reconnecting, report per-delivery evidence plus session epochs and occupancy |
 | `driver.occupancy` | driver | Report per-session occupancy: `running`, `awaiting_permission`, `initializing` or `idle` |
+| `delivery.resolve` | operator | Move an `uncertain` delivery to `failed` (abandon) or `queued` (requeue), as §8 requires |
+
+### 7.1 Per-method rules
+
+These rules apply to every method:
+
+- A request from a principal not listed for the method gets `forbidden`.
+- An operator or driver acts only on swarms in its `auth` scopes; other swarms get `not_found`.
+- Methods that take `operation_id` are idempotent per (principal, method, `operation_id`). A retry with identical params returns the original result. The same `operation_id` with different params gets `conflict`.
+- A session reference (`from`, `viewer`, `session`) must name a session bound in that swarm. An unknown session gets `not_found`. A known session whose epoch is not current gets `conflict`.
+- Results are sent only after the change they report is durably committed.
+
+| Method | Schema family | Rules |
+|--------|---------------|-------|
+| `hello`, `auth` | `handshake.json` | §5 |
+| `swarm.register` | `policy.json` | The natural key is (this node, `locator`, `team_id`): the same key returns the existing IDs with `created: false`. `locator` is opaque and never interpreted by the core |
+| `policy.commit` | `policy.json` | See the policy rules after this table |
+| `policy.get` | `policy.json` | Returns the current snapshot; `not_found` if none has been committed |
+| `session.bind` | `session.json` | See the session rules after this table |
+| `message.send` | `message.json` | See the message rules after this table |
+| `message.get`, `message.list` | `message.json` | See the read rules after this table |
+| `driver.lease` | `driver.json` | See the lease rules after this table |
+| `driver.report` | `driver.json` | See the report rules after this table |
+| `driver.reconcile` | `driver.json` | See the reconcile rules after this table |
+| `driver.occupancy` | `driver.json` | Updates the occupancy of current-epoch sessions. Entries for stale or unknown sessions are ignored. The result is `{}` |
+| `delivery.resolve` | `delivery.json` | See the resolve rules after this table |
+
+**`policy.commit`**
+
+- The call succeeds only if `expected_revision` equals the current revision (0 when none). Otherwise it gets `conflict`.
+- The kernel validates the policy and rejects it with `invalid_params` when any of these hold:
+  - `member_id` or `role_id` values are not unique;
+  - a member references an unknown role;
+  - `orchestrator_member_id` is not a member;
+  - a `parent_member_id` is unknown, or the parent links form a cycle.
+- A `team.message` scope entry that names no current member is kept, not rejected. It matches nothing until a member with that ID exists, because scopes may name members that are spawned later. The plugin does not check scopes against members either (`shared/swarm-grants.ts:21`).
+- `grants` absent and `grants: []` are different (ADR 034149 §3 rule 1).
+- `digest` is recorded as provenance and is not recomputed.
+- `policy_digest` = `"sha256:"` + hex(SHA-256(JCS(policy))), where JCS is RFC 8785. Both runtimes can compute it, so shadow mode can compare.
+- The result `revision` is the previous revision + 1.
+
+**`session.bind`**
+
+- `member_id` must be a member of the current policy; otherwise `not_found`.
+- The bind issues a new `session_id`, with an `epoch` one higher than the member's previous epoch (1 for the first bind), and revokes the previous epoch.
+- Revocation does not change existing deliveries: `queued` deliveries are bound to the recipient member and resolve its current session at lease time; `dispatching` deliveries keep their lease rules.
+
+**`message.send`**
+
+The kernel checks the request in this order and admits it in one transaction:
+
+1. The `from` session is current; its member is the sender.
+2. `to` is a member of the current policy (`not_found`) and is not the sender (`invalid_params`).
+3. The sender may message `to` under the current policy (ADR 034149 §3): otherwise `forbidden`.
+4. `reply_to`, if present, names a message that already exists and is visible to the sender (§7 read rules): otherwise `not_found`, whatever the reason.
+5. Idempotency: the key is (swarm, sender member, `idempotency_key`) within the window in §8.
+   - A retry with the same request fingerprint returns the original result with `duplicate: true`, even if the `from` epoch has since changed.
+   - A different fingerprint gets `conflict`.
+   - The fingerprint is SHA-256 over the canonical form of `to`, `thread_id`, `thread_title`, `reply_to`, `summary`, `tag` and `body`. It is internal and never on the wire.
+6. Queue limits: otherwise `busy` with `retry_after_ms`.
+
+Admission allocates `origin_seq` and `delivery_id`, sets `expires_at` = admit time + the policy's `expiry_minutes`, and creates the delivery in `admitted`, then moves it to `queued` in the same transaction.
+
+**`message.get`, `message.list`**
+
+- An operator reads every message of its swarms and MUST NOT send `viewer`. A driver MUST send `viewer` (ADR 034151 §7).
+- A viewer sees exactly the messages its member sent or received. A `reply_to` ID inside a visible message is shown even if the referenced message is not visible.
+- `message.get` of any other message gets `not_found`.
+- `message.list` returns visible messages in ascending (`origin_node`, `origin_seq`) order, optionally filtered by `thread_id`.
+  - `limit` defaults to 50; the maximum is 200.
+  - `next_cursor` is present only when more messages exist.
+  - A cursor is opaque and valid only for the same params.
+
+**`driver.lease`**
+
+- Returns up to `max` deliveries (default 16) that are all of the following:
+  - `queued`;
+  - the head of their (sender member, recipient member) FIFO;
+  - addressed to a recipient member with a current session bound through this driver;
+  - within the recipient provider's concurrency cap, given the reported occupancy.
+- Each returned delivery moves to `dispatching` with `lease_epoch` one higher than before, in the same transaction, before the response is sent.
+- `lease_ttl_ms` defaults to 120,000 (monotonic, in-process). A lease that lapses without a report is handled like an unknown outcome:
+  - if the driver declared `idempotent_deliver`, the delivery returns to `queued` with `outcome_unknown = true` and the same `delivery_id`;
+  - otherwise it becomes `uncertain`.
+- A `delivery.available` event tells drivers when to call `driver.lease`; drivers MUST NOT poll faster than once per second without an event.
+
+**`driver.report`**
+
+- Accepted only for the delivery's current `lease_epoch` and from the driver holding the lease. A report for any other epoch gets `stale_lease`. A report for a delivery not leased to the caller gets `not_found`.
+- Outcomes:
+  - `handed_off` → `handed_off`;
+  - `refused` with `retryable: true` → `queued`, with `outcome_unknown` cleared;
+  - `refused` with `retryable: false` → `failed`;
+  - `uncertain` → the lapse rule of `driver.lease`.
+- The result is the new state. A late report after a kernel restart is accepted under the same rule (ADR 034151 §5).
+
+**`driver.reconcile`**
+
+Sent after (re)connecting. For each delivery whose `lease_epoch` is current:
+
+| Evidence | From `dispatching` | From `uncertain` |
+|----------|--------------------|------------------|
+| `handed_off` | `handed_off` | `handed_off` |
+| `not_attempted` | `queued`, `outcome_unknown` cleared | Stays `uncertain` (§8 allows only `handed_off` or `failed`) |
+| `unknown` | No change; the grace rule in §8 continues | No change |
+
+`not_attempted` is allowed only when the driver holds a durable record, written before any handoff call for this lease, showing that it never called the harness. The harness merely lacking the delivery is **not** `not_attempted`: an absent native queue row after a handoff is inconclusive, because the harness may already have consumed and dropped it. The driver MUST report `unknown` in that case. Other entries are ignored. Session entries update occupancy. Reported sessions whose epoch is not current are returned in `stale_sessions`.
+
+**`delivery.resolve`**
+
+- Only for a delivery in `uncertain`; any other state gets `conflict`.
+- `abandon` → `failed`.
+- `requeue` → `queued`, with `outcome_unknown` kept `true`. When the last driver that leased the delivery did not declare `idempotent_deliver`, the request MUST carry `accept_duplicate: true`, or it gets `conflict`.
+- Both actions write an audit event naming the operator.
+
+**Events**
+
+- `delivery.available` goes to every authenticated driver whose swarms gained leasable work. At most one is sent per driver per 100 ms.
+- `message.state` goes to operator connections scoped to the swarm and to the driver that attested the sender. It is sent after every committed state change.
 
 ## 8. Delivery state machine
 
@@ -149,7 +298,17 @@ Leaving `uncertain` is allowed only in these ways:
 
 - driver reconcile evidence → `handed_off` or `failed`;
 - operator abandon → `failed`;
-- operator requeue → `queued`. When the driver lacks `idempotent_deliver`, the request MUST carry an explicit `accept_duplicate: true`, and the kernel MUST write an audit event. `consumed` is not reachable in 0.1. Lease, grace-period and reconcile rules are in ADR 034151 §5. **TBD (kernel-dev):** the grace-period default and the idempotency window default.
+- operator requeue → `queued`. When the driver lacks `idempotent_deliver`, the request MUST carry an explicit `accept_duplicate: true`, and the kernel MUST write an audit event. `consumed` is not reachable in 0.1. Lease, grace-period and reconcile rules are in ADR 034151 §5.
+
+Defaults (configurable per kernel home):
+
+| Setting | Default | Rule |
+|---------|---------|------|
+| Restart grace period | 60,000 ms, monotonic, from kernel start | When it ends, every delivery still `dispatching` from before the restart follows the lapse rule in §7.1 `driver.lease` |
+| Idempotency window | 7 days | MUST be at least the longest `expiry_minutes` a policy may set (10,080 minutes, the schema maximum). A key is remembered for the window, measured from admission in wall-clock time |
+| Lease TTL | 120,000 ms | See §7.1 `driver.lease` |
+| Handshake deadline | 5,000 ms | See §5 |
+| Unauthenticated connection cap | 16 | See §5 |
 
 ## 9. Events
 

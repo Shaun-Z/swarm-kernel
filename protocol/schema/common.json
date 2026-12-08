@@ -1,0 +1,157 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:swarm-kernel:0.1:common",
+  "title": "Swarm Kernel Protocol 0.1 — shared definitions",
+  "description": "Identifiers, bounded strings and records shared by every message family. Keywords prefixed with x- are annotations: `x-maxUtf8Bytes` is the normative limit in decoded UTF-8 bytes (SPEC §3.5); `maxLength` counts code points and is only a necessary bound.",
+  "$defs": {
+    "uint53": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 },
+    "seq": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 },
+    "epoch": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 },
+    "timestamp_ms": {
+      "description": "UTC wall-clock milliseconds since the Unix epoch.",
+      "$ref": "#/$defs/uint53"
+    },
+    "duration_ms": { "$ref": "#/$defs/uint53" },
+
+    "node_id": { "type": "string", "pattern": "^node_[0-7][0-9A-HJKMNP-TV-Z]{25}$" },
+    "project_id": { "type": "string", "pattern": "^proj_[0-7][0-9A-HJKMNP-TV-Z]{25}$" },
+    "swarm_id": { "type": "string", "pattern": "^swarm_[0-7][0-9A-HJKMNP-TV-Z]{25}$" },
+    "session_id": { "type": "string", "pattern": "^sess_[0-7][0-9A-HJKMNP-TV-Z]{25}$" },
+    "delivery_id": { "type": "string", "pattern": "^dlv_[0-7][0-9A-HJKMNP-TV-Z]{25}$" },
+    "kernel_instance_id": { "type": "string", "pattern": "^inst_[0-7][0-9A-HJKMNP-TV-Z]{25}$" },
+
+    "member_id": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$" },
+    "role_id": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$" },
+    "team_id": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$" },
+    "thread_id": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$" },
+    "provider": { "type": "string", "pattern": "^[a-z][a-z0-9_-]{0,63}$" },
+    "tag": { "enum": ["task", "question", "update", "report", "blocker", "decision"] },
+    "idempotency_key": { "type": "string", "pattern": "^[\\x20-\\x7E]{1,128}$" },
+    "operation_id": { "$ref": "#/$defs/idempotency_key" },
+    "version": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,3})\\.(0|[1-9][0-9]{0,3})$" },
+    "capability": { "type": "string", "pattern": "^[a-z][a-z0-9_.-]{0,63}$" },
+    "capabilities": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/capability" },
+      "maxItems": 32,
+      "uniqueItems": true
+    },
+    "base64url32": {
+      "description": "Exactly 32 bytes, base64url (RFC 4648 §5) without padding, canonical: the final character carries two zero bits.",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$"
+    },
+    "digest": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
+    "cursor": { "type": "string", "pattern": "^[A-Za-z0-9_-]{1,256}$" },
+
+    "summary": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 480,
+      "x-maxUtf8Bytes": 480,
+      "pattern": "^[^\\u0000-\\u001F\\u007F-\\u009F]+$"
+    },
+    "thread_title": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 240,
+      "x-maxUtf8Bytes": 240,
+      "pattern": "^[^\\u0000-\\u001F\\u007F-\\u009F]+$"
+    },
+    "body": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 196608,
+      "x-maxUtf8Bytes": 196608,
+      "pattern": "^[^\\u0000]+$"
+    },
+    "reason": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256,
+      "x-maxUtf8Bytes": 256,
+      "pattern": "^[^\\u0000-\\u001F\\u007F-\\u009F]+$"
+    },
+    "locator": {
+      "description": "Opaque Project locator, interpreted only by the adapter on the Project's node (ADR 034152 §2).",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096,
+      "x-maxUtf8Bytes": 4096,
+      "pattern": "^[^\\u0000-\\u001F\\u007F-\\u009F]+$"
+    },
+
+    "message_id": {
+      "type": "object",
+      "properties": {
+        "swarm_id": { "$ref": "#/$defs/swarm_id" },
+        "origin_node": { "$ref": "#/$defs/node_id" },
+        "origin_seq": { "$ref": "#/$defs/seq" }
+      },
+      "required": ["swarm_id", "origin_node", "origin_seq"],
+      "additionalProperties": false
+    },
+    "session_ref": {
+      "description": "A bound member session at a specific epoch.",
+      "type": "object",
+      "properties": {
+        "session_id": { "$ref": "#/$defs/session_id" },
+        "epoch": { "$ref": "#/$defs/epoch" }
+      },
+      "required": ["session_id", "epoch"],
+      "additionalProperties": false
+    },
+    "driver_binding": {
+      "description": "Driver-specific handle for a session. The only place native IDs may appear (SPEC §2).",
+      "type": "object",
+      "properties": {
+        "kind": { "const": "paseo" },
+        "agent_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "x-maxUtf8Bytes": 128,
+          "pattern": "^[\\x21-\\x7E]+$"
+        }
+      },
+      "required": ["kind", "agent_id"],
+      "additionalProperties": false
+    },
+    "delivery_state": {
+      "description": "`consumed` is reserved and not part of 0.1 (SPEC §8).",
+      "enum": ["admitted", "queued", "dispatching", "handed_off", "uncertain", "failed", "expired"]
+    },
+    "occupancy_state": { "enum": ["running", "awaiting_permission", "initializing", "idle"] },
+
+    "delivery_view": {
+      "type": "object",
+      "properties": {
+        "delivery_id": { "$ref": "#/$defs/delivery_id" },
+        "state": { "$ref": "#/$defs/delivery_state" },
+        "outcome_unknown": { "type": "boolean" },
+        "expires_at_ms": { "$ref": "#/$defs/timestamp_ms" }
+      },
+      "required": ["delivery_id", "state", "outcome_unknown", "expires_at_ms"],
+      "additionalProperties": false
+    },
+    "message_record": {
+      "type": "object",
+      "properties": {
+        "message_id": { "$ref": "#/$defs/message_id" },
+        "from_member_id": { "$ref": "#/$defs/member_id" },
+        "to_member_id": { "$ref": "#/$defs/member_id" },
+        "thread_id": { "$ref": "#/$defs/thread_id" },
+        "thread_title": { "$ref": "#/$defs/thread_title" },
+        "reply_to": { "$ref": "#/$defs/message_id" },
+        "summary": { "$ref": "#/$defs/summary" },
+        "tag": { "$ref": "#/$defs/tag" },
+        "body": { "$ref": "#/$defs/body" },
+        "admitted_at_ms": { "$ref": "#/$defs/timestamp_ms" },
+        "delivery": { "$ref": "#/$defs/delivery_view" }
+      },
+      "required": ["message_id", "from_member_id", "to_member_id", "thread_id", "summary", "body", "admitted_at_ms", "delivery"],
+      "additionalProperties": false
+    },
+    "empty": { "type": "object", "properties": {}, "additionalProperties": false }
+  }
+}

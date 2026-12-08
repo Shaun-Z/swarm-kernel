@@ -1,0 +1,30 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:swarm-kernel:0.1:session",
+  "title": "Swarm Kernel Protocol 0.1 — session binding (SPEC §7; ADR 034149 §1)",
+  "$defs": {
+    "session.bind.params": {
+      "type": "object",
+      "properties": {
+        "swarm_id": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/swarm_id" },
+        "member_id": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/member_id" },
+        "binding": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/driver_binding" },
+        "operation_id": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/operation_id" }
+      },
+      "required": ["swarm_id", "member_id", "binding", "operation_id"],
+      "additionalProperties": false
+    },
+    "session.bind.result": {
+      "type": "object",
+      "properties": {
+        "session": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/session_ref" },
+        "revoked": {
+          "description": "The member's previous session epoch, if one was active; it is revoked by this bind.",
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/session_ref"
+        }
+      },
+      "required": ["session"],
+      "additionalProperties": false
+    }
+  }
+}
