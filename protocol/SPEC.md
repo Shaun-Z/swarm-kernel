@@ -51,7 +51,7 @@ Addresses are logical `{swarm_id, member_id}`. Paths, hostnames and native agent
 4. The kernel MUST reject payloads with:
    - duplicate object keys;
    - invalid UTF-8 or lone surrogates (including escaped `\ud800`);
-   - nesting deeper than 32 levels;
+   - nesting deeper than 32 levels (the top-level object is level 1; every nested object or array adds one level, so depth 32 is accepted and 33 rejected);
    - a non-object top level.
    Clients are not required to detect these (ADR 034150 §4).
 5. Size limits on fields are measured in decoded UTF-8 bytes.
@@ -66,6 +66,7 @@ Addresses are logical `{swarm_id, member_id}`. Paths, hostnames and native agent
    Each limit is 3 × the plugin's code-unit limit. A UTF-16 code unit encodes to at most 3 UTF-8 bytes (a surrogate pair is 2 units and 4 bytes), so every value the plugin accepts today fits. The kernel may accept longer pure-ASCII values than the plugin; the plugin's tool schema stays the agent-facing limit. No string field anywhere may contain U+0000. Trimming is the client's job; the kernel compares bytes as sent.
 
    The frame limit applies on top of field limits. JSON escaping can expand a control character to 6 bytes, so a `body` within its byte limit can still exceed `max_frame` when encoded. A client MUST check the encoded frame length before sending and fail locally; the kernel treats an oversized `L` as in rule 3. A body within the plugin's 65,536-unit limit encodes to at most 393,216 bytes and always fits.
+6. When a frame violates rules 2–4, or its envelope carries no valid request `id`, the kernel closes the connection without writing a response, because no `id` exists to answer. A client treats such a close as `protocol_error` locally.
 
 ## 4. Envelope
 
@@ -79,7 +80,8 @@ Rules:
 
 - `id` is unique per connection among the requests in flight.
 - `params` and `result` MUST NOT contain credentials, except in `auth` params.
-- Unknown members in `params` MUST be rejected (`invalid_params`) in 0.1.
+- Unknown members in `params` MUST be rejected (`invalid_params`) in 0.1, except before authentication (§5).
+- Envelope violations with a valid `id` (for example a `jsonrpc` member, both or neither of `result` and `error`) get `protocol_error`, then the connection closes.
 
 ## 5. Handshake and authentication
 
@@ -96,7 +98,7 @@ The order is mandatory (ADR 034150 §2). The client MUST NOT send any credential
    - `node_id`;
    - `server_nonce`;
    - `capabilities`;
-   - `max_frame`;
+   - `max_frame`: chosen by the kernel alone, within 16384–1048576. In 0.1 the client cannot request a value; a client that cannot accept the chosen value closes the connection. This is the downward negotiation of ADR 034150 §4;
    - `proof` = base64url(HMAC-SHA256(discovery_secret, transcript)).
 
    Transcript encoding. Let `F(x)` be `u32be(len(x)) ‖ x` and `L(list)` be `u32be(count) ‖ F(item₁) ‖ … ‖ F(itemₙ)`. Then:
@@ -113,6 +115,7 @@ The order is mandatory (ADR 034150 §2). The client MUST NOT send any credential
    - The kernel MUST send its `capabilities` sorted bytewise ascending and without duplicates.
    - `discovery_secret` is 32 random bytes, generated at each kernel start and written base64url into the discovery file next to `kernel_instance_id`. The HMAC key is the 32 decoded bytes.
    - base64url everywhere is RFC 4648 §5 without padding, canonical: decoders MUST reject padding, characters outside the alphabet and non-zero trailing bits.
+   - Field names in this section are normative; ADR 034150 §2 calls `version` `chosen_version`.
    - The client verifies, in order, before sending anything else:
      1. `kernel_instance_id` equals the one in the discovery file it read;
      2. `version` is in its own `versions`;
@@ -129,7 +132,8 @@ Additional rules:
 - Roles `session` and `observer` are reserved in 0.1: the kernel answers their `auth` with `unauthenticated`.
 - A `driver` declares its driver capabilities (ADR 034152 §1) in `hello.capabilities` as `ack`, `consumed`, `withdraw`, `occupancy`, `lifecycle` and `idempotent_deliver`. The kernel echoes the subset it accepts; `consumed` and `withdraw` are not accepted in 0.1. Unknown capability names are ignored, not echoed.
 - Any method other than `hello` or `auth` before authentication completes is a protocol error.
-- In 0.1, the `Delegated` credential form is rejected with `unsupported_credential`.
+- The `Delegated` credential form is `auth` params `{"delegated": <string>}` (schema `auth.params`). In 0.1 the kernel rejects it with `unsupported_credential`.
+- Every error before authentication completes is followed by closing the connection. Schema violations in `hello` or `auth` params, including credential fields inside `hello`, get `protocol_error` rather than `invalid_params`.
 
 ## 6. Error codes
 
@@ -160,7 +164,7 @@ Each method lists the principals allowed to call it. Full schemas are in `schema
 | `session.bind` | driver | Register a member session: `swarm_id`, `member_id`, the driver binding, and the resulting `session_id` and `epoch`. Revokes the previous epoch |
 | `message.send` | driver (attesting a session), session (reserved) | Admit a message. Params: `swarm_id`, `from`, `to`, `thread_id`, `thread_title?`, `reply_to?`, `summary`, `tag?`, `body`, `idempotency_key`. Result: `message_id`, `state: "admitted"` |
 | `message.get` / `message.list` | operator, session (via attesting driver) | Read the messages visible to the caller (ADR 034151 §7); paginated by cursor |
-| `driver.lease` | driver | Claim deliverable work. Result: a list of `{delivery_id, lease_epoch, message, recipient_binding}` |
+| `driver.lease` | driver | Claim deliverable work. Result: a list of `{delivery_id, lease_epoch, message, recipient}`, where `recipient` is `{member_id, session, binding}` |
 | `driver.report` | driver | Report `{delivery_id, lease_epoch, outcome}`, where `outcome` is `handed_off`, `refused{retryable}` or `uncertain`; a report for an old epoch gets `stale_lease` |
 | `driver.reconcile` | driver | After reconnecting, report per-delivery evidence plus session epochs and occupancy |
 | `driver.occupancy` | driver | Report per-session occupancy: `running`, `awaiting_permission`, `initializing` or `idle` |
@@ -252,12 +256,13 @@ Admission allocates `origin_seq` and `delivery_id`, sets `expires_at` = admit ti
 
 **`driver.report`**
 
-- Accepted only for the delivery's current `lease_epoch` and from the driver holding the lease. A report for any other epoch gets `stale_lease`. A report for a delivery not leased to the caller gets `not_found`.
-- Outcomes:
+- Accepted only from the driver that holds or last held the lease, for the delivery's current `lease_epoch`, while the delivery is `dispatching` or is `uncertain` because that lease lapsed. A report for any other epoch, or for a delivery that has returned to `queued`, gets `stale_lease`. A report for a delivery never leased to the caller gets `not_found`. A report identical to the one that produced the current terminal state returns that state unchanged; any other report on a terminal delivery gets `conflict`.
+- Outcomes from `dispatching`:
   - `handed_off` → `handed_off`;
-  - `refused` with `retryable: true` → `queued`, with `outcome_unknown` cleared;
+  - `refused` with `retryable: true` → `queued`. `outcome_unknown` is cleared only if the reporting driver declared `idempotent_deliver`: then the harness deduplicates by `delivery_id`, so a definite refusal also shows that no earlier attempt was accepted. Otherwise an earlier lease may already have been handed off, and the flag keeps its value;
   - `refused` with `retryable: false` → `failed`;
   - `uncertain` → the lapse rule of `driver.lease`.
+- Outcomes from `uncertain` (late report for the lapsed lease): `handed_off` → `handed_off`; `refused` with `retryable: false` → `failed`; anything else leaves it `uncertain`.
 - The result is the new state. A late report after a kernel restart is accepted under the same rule (ADR 034151 §5).
 
 **`driver.reconcile`**
@@ -267,10 +272,11 @@ Sent after (re)connecting. For each delivery whose `lease_epoch` is current:
 | Evidence | From `dispatching` | From `uncertain` |
 |----------|--------------------|------------------|
 | `handed_off` | `handed_off` | `handed_off` |
-| `not_attempted` | `queued`, `outcome_unknown` cleared | Stays `uncertain` (§8 allows only `handed_off` or `failed`) |
+| `refused` | `failed` | `failed` |
+| `not_attempted` | `queued`, `outcome_unknown` unchanged (the evidence covers only the current lease) | Stays `uncertain` (§8 allows only `handed_off` or `failed`) |
 | `unknown` | No change; the grace rule in §8 continues | No change |
 
-`not_attempted` is allowed only when the driver holds a durable record, written before any handoff call for this lease, showing that it never called the harness. The harness merely lacking the delivery is **not** `not_attempted`: an absent native queue row after a handoff is inconclusive, because the harness may already have consumed and dropped it. The driver MUST report `unknown` in that case. Other entries are ignored. Session entries update occupancy. Reported sessions whose epoch is not current are returned in `stale_sessions`.
+`refused` is allowed only when the driver holds a durable record that the harness definitely and non-retryably refused this lease's handoff. `not_attempted` is allowed only when the driver holds a durable record, written before any handoff call for this lease, showing that it never called the harness. The harness merely lacking the delivery is **not** `not_attempted`: an absent native queue row after a handoff is inconclusive, because the harness may already have consumed and dropped it. The driver MUST report `unknown` in that case. Other entries are ignored. Session entries update occupancy. Reported sessions whose epoch is not current are returned in `stale_sessions`.
 
 **`delivery.resolve`**
 
@@ -291,7 +297,7 @@ The states and allowed transitions are exactly those in ADR 034151 §3. Any othe
 Each delivery carries a persisted `outcome_unknown` flag.
 
 - **Set:** when the delivery leaves `dispatching` without `handed_off` and without a definite refusal.
-- **Cleared:** by a later definite `refused{retryable}` report.
+- **Cleared:** only by a definite `refused{retryable}` report from a driver that declared `idempotent_deliver` (§7.1 `driver.report`). Nothing else clears it.
 - **Effect:** a `queued` delivery with `outcome_unknown = true` that passes its deadline, or loses authorization, MUST become `uncertain`, never `expired`.
 
 Leaving `uncertain` is allowed only in these ways:

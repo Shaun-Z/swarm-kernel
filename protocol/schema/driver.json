@@ -118,8 +118,8 @@
               "delivery_id": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/delivery_id" },
               "lease_epoch": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 },
               "evidence": {
-                "description": "handed_off: the harness holds or received this delivery_id. not_attempted: the driver's durable pre-handoff record shows it never called the harness for this lease. unknown: anything else, including the harness not holding it (inconclusive after a handoff).",
-                "enum": ["handed_off", "not_attempted", "unknown"]
+                "description": "handed_off: the harness holds or received this delivery_id. refused: the driver's durable record shows the harness definitely and non-retryably refused this lease's handoff. not_attempted: the driver's durable pre-handoff record shows it never called the harness for this lease. unknown: anything else, including the harness not holding it (inconclusive after a handoff).",
+                "enum": ["handed_off", "refused", "not_attempted", "unknown"]
               }
             },
             "required": ["delivery_id", "lease_epoch", "evidence"],

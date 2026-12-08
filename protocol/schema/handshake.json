@@ -35,12 +35,25 @@
       "additionalProperties": false
     },
     "auth.params": {
-      "type": "object",
-      "properties": {
-        "token": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/base64url32" }
-      },
-      "required": ["token"],
-      "additionalProperties": false
+      "description": "Bearer token, or the reserved Delegated form. In 0.1 the kernel answers a well-formed `delegated` credential with unsupported_credential (SPEC §5).",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "token": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/base64url32" }
+          },
+          "required": ["token"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "delegated": { "type": "string", "minLength": 1, "maxLength": 8192 }
+          },
+          "required": ["delegated"],
+          "additionalProperties": false
+        }
+      ]
     },
     "auth.result": {
       "type": "object",
