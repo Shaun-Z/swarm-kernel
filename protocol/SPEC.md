@@ -137,7 +137,19 @@ Each method lists the principals allowed to call it. Full schemas are in `schema
 
 ## 8. Delivery state machine
 
-The states and allowed transitions are exactly those in ADR 034151 §3. Any other transition MUST be refused, and recorded as an internal error if the kernel itself attempted it. `consumed` is not reachable in 0.1. Lease, grace-period and reconcile rules are in ADR 034151 §5. **TBD (kernel-dev):** the grace-period default and the idempotency window default.
+The states and allowed transitions are exactly those in ADR 034151 §3. Any other transition MUST be refused, and recorded as an internal error if the kernel itself attempted it.
+
+Each delivery carries a persisted `outcome_unknown` flag.
+
+- **Set:** when the delivery leaves `dispatching` without `handed_off` and without a definite refusal.
+- **Cleared:** by a later definite `refused{retryable}` report.
+- **Effect:** a `queued` delivery with `outcome_unknown = true` that passes its deadline, or loses authorization, MUST become `uncertain`, never `expired`.
+
+Leaving `uncertain` is allowed only in these ways:
+
+- driver reconcile evidence → `handed_off` or `failed`;
+- operator abandon → `failed`;
+- operator requeue → `queued`. When the driver lacks `idempotent_deliver`, the request MUST carry an explicit `accept_duplicate: true`, and the kernel MUST write an audit event. `consumed` is not reachable in 0.1. Lease, grace-period and reconcile rules are in ADR 034151 §5. **TBD (kernel-dev):** the grace-period default and the idempotency window default.
 
 ## 9. Events
 
