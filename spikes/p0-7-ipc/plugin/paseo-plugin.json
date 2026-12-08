@@ -1,0 +1,5 @@
+{
+  "id": "p0-7-ipc-spike",
+  "name": "P0-7 Disposable IPC Spike",
+  "requirements": { "paseo": ">=0.19.0" }
+}
