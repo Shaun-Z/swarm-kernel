@@ -69,6 +69,7 @@ P0-1. Plugin baseline `ce1ad77` on `com-kernel`, with `@getpaseo/plugin` 0.19.0 
 
 ## Verification limits
 
+- **Verified — Offline fixtures.** Twenty-one focused tests passed. They exercised mocked Paseo acceptance and refusal, cap deferral and expiry, feed reconstruction, and recorded spawn parentage. The fixtures exercise the plugin's responses and state transitions without a production provider or daemon. [Acceptance](../../tests/task-066-message-acceptance.test.ts#L69), [queue](../../tests/task-051-queue.test.ts#L16), [feed](../../tests/team-feed.test.ts#L38), [parentage](../../tests/task-060-spawn-parent.test.ts#L35).
 - **Code reading — Prior live evidence is reported in the repository.** README reports native communication between an Antigravity CLI coordinator and two Codex members. The opt-in test source shows the native cross-provider message chain and checks transcripts. The historical run was not repeated for this inventory. [README record](../../README.md#L266), [opt-in test](../../tests/research-live.e2e.test.ts#L1).
 - **Unknown — Live scope.** Effective tool catalogs per session, host credential exposure, identity changes racing a send, recovery across real daemon/provider restarts, and when an admitted prompt is read by an individual model. No daemon commands or test prompts were used to validate this inventory.
 
