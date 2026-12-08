@@ -61,6 +61,8 @@ Report every platform at one of these levels, with the evidence:
 
 Only `aarch64-unknown-linux-gnu` can reach Tested on this host. Never describe a platform above the level its evidence supports.
 
+CI (`.github/workflows/kernel.yml`, once the human enables it) counts as evidence only for the targets its jobs ran: a passing `test` job is Tested for that runner's target, a passing `cross-check` job is Checked for its `--target`. Cite the run. A skipped, cancelled or failed job is no evidence, and no runner implies anything about targets it did not run.
+
 ## Dependencies and licences
 
 - Every new crate needs the Lead's approval before it is added: purpose, maintenance status, licence, `unsafe` exposure, transitive footprint and alternatives. Use `default-features = false` and enable only needed features.
