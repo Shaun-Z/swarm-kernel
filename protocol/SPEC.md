@@ -335,3 +335,29 @@ Each vector is one JSON file under `vectors/<area>/`. It contains:
 - `expected`: frames, error codes and the final state.
 
 Vectors are owned by the verifier and derived from this specification and the threat model's V1-SEC criteria. Implementations MUST NOT edit vectors to make them pass.
+
+## 11. Discovery file
+
+The discovery file is node-local operational data, not part of the wire protocol: it tells a local client where the kernel of one kernel home listens and holds the secret for the hello proof (§5). Paths may appear here because the file never leaves the node. Schema: `schema/discovery.json`.
+
+- Location: `<kernel home>/discovery.json`.
+- Permissions: owner-only (Unix 0600 in a 0700 kernel home; on Windows an ACL granting only the owner SID). A client MUST refuse a file that grants group or other access or is owned by another user, and MUST refuse a file larger than 4096 bytes.
+- Lifecycle: the kernel writes it atomically (temporary file in the same directory, then rename) after it is listening, and removes it on clean shutdown. `discovery_secret` and `kernel_instance_id` change at every start.
+- Contents:
+
+  ```json
+  {
+    "format": 1,
+    "versions": ["0.1"],
+    "endpoint": { "transport": "unix", "path": "/run/user/1000/swarm-kernel-3f9c2a1b.sock" },
+    "kernel_instance_id": "inst_…",
+    "pid": 4242,
+    "discovery_secret": "<base64url, 32 bytes>"
+  }
+  ```
+
+  - `format` is the file format version, independent of the protocol version. A client MUST treat an unknown `format` or any unknown member as "kernel unavailable" and connect to nothing.
+  - `endpoint` is a tagged union. `unix` carries an absolute `path`. `named_pipe` (Windows, reserved until the platform crate exists) carries `name`, a pipe name of the form `\\.\pipe\…`. Network transports never appear here: TypeScript clients reach only the local kernel (ADR 034150 §3).
+  - `pid` is informational only (diagnostics and stale-file hints). Liveness and identity come from connecting and verifying the hello proof, never from the PID, because PIDs are reused.
+- A missing file, a refused connection or a missing endpoint is "kernel unavailable" (ADR 034152 §3). A proof that does not verify means the file is stale or foreign: the client sends nothing further (§5).
+- Clients MUST NOT log `discovery_secret`.

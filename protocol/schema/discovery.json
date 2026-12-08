@@ -1,0 +1,44 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:swarm-kernel:0.1:discovery",
+  "title": "Swarm Kernel discovery file, format 1 (SPEC §11)",
+  "description": "Node-local file at <kernel home>/discovery.json; owner-only; at most 4096 bytes.",
+  "type": "object",
+  "properties": {
+    "format": { "const": 1 },
+    "versions": {
+      "type": "array",
+      "items": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/version" },
+      "minItems": 1,
+      "maxItems": 16,
+      "uniqueItems": true
+    },
+    "endpoint": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "transport": { "const": "unix" },
+            "path": { "type": "string", "pattern": "^/", "minLength": 2, "maxLength": 1024 }
+          },
+          "required": ["transport", "path"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "transport": { "const": "named_pipe" },
+            "name": { "type": "string", "pattern": "^\\\\\\\\\\.\\\\pipe\\\\", "minLength": 10, "maxLength": 256 }
+          },
+          "required": ["transport", "name"],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "kernel_instance_id": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/kernel_instance_id" },
+    "pid": { "type": "integer", "minimum": 1, "maximum": 4294967295 },
+    "discovery_secret": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/base64url32" }
+  },
+  "required": ["format", "versions", "endpoint", "kernel_instance_id", "pid", "discovery_secret"],
+  "additionalProperties": false
+}
