@@ -1,0 +1,48 @@
+{
+  "id": "handshake-unsupported-version",
+  "spec_section": "5, 6",
+  "applies_to": "both",
+  "description": "Hello offering only unsupported versions ['2.0','9.9'] MUST receive unsupported_version with data.supported=['0.1']; client sends no auth and closes. [V1-SEC-17, ATK-013]",
+  "input": {
+    "context": {
+      "kernel_supported_versions": [
+        "0.1"
+      ]
+    },
+    "steps": [
+      {
+        "direction": "client_to_kernel",
+        "frame": {
+          "id": 1,
+          "method": "hello",
+          "params": {
+            "versions": [
+              "2.0",
+              "9.9"
+            ],
+            "role": "driver",
+            "capabilities": [],
+            "client_nonce": "ERERERERERERERERERERERERERERERERERERERERERE"
+          }
+        }
+      }
+    ]
+  },
+  "expected": {
+    "authenticated": false,
+    "kernel_response": {
+      "id": 1,
+      "error": {
+        "code": "unsupported_version",
+        "message": "No common protocol version",
+        "data": {
+          "supported": [
+            "0.1"
+          ]
+        }
+      }
+    },
+    "client_frames_sent_after": [],
+    "close_connection": true
+  }
+}

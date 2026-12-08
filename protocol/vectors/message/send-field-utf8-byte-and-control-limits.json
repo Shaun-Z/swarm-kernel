@@ -1,0 +1,172 @@
+{
+  "id": "message-send-field-utf8-byte-and-control-limits",
+  "spec_section": "3.5, 7.1",
+  "applies_to": "both",
+  "description": "SPEC §3.5 & #47/#49 x-maxUtf8Bytes boundaries (code_points <= maxLength MUST still fail when UTF-8 bytes exceed limit): 3-byte and 4-byte boundaries on summary (480B), thread_title (240B), and body (196,608B), C0/C1/U+0000 checks, and client pre-send escaped max_frame check. [V1-SEC-01, V1-SEC-12, ATK-001, ATK-009]",
+  "input": {
+    "accepted": [
+      {
+        "field": "summary",
+        "value": "中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中",
+        "utf8_bytes": 480,
+        "code_points": 160
+      },
+      {
+        "field": "summary",
+        "value": "😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀",
+        "utf8_bytes": 480,
+        "code_points": 120
+      },
+      {
+        "field": "thread_title",
+        "value": "中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中",
+        "utf8_bytes": 240,
+        "code_points": 80
+      },
+      {
+        "field": "thread_title",
+        "value": "😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀",
+        "utf8_bytes": 240,
+        "code_points": 60
+      },
+      {
+        "field": "body",
+        "value": "a\nb\tc",
+        "utf8_bytes": 5,
+        "code_points": 5
+      },
+      {
+        "field": "body",
+        "generator": {
+          "repeat": "中",
+          "count": 65536,
+          "suffix": ""
+        },
+        "utf8_bytes": 196608,
+        "code_points": 65536
+      },
+      {
+        "field": "body",
+        "generator": {
+          "repeat": "😀",
+          "count": 49152,
+          "suffix": ""
+        },
+        "utf8_bytes": 196608,
+        "code_points": 49152
+      }
+    ],
+    "rejected_invalid_params": [
+      {
+        "field": "summary",
+        "value": "中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中",
+        "utf8_bytes": 483,
+        "code_points": 161,
+        "reason": "exceeds_480_utf8_bytes_3byte"
+      },
+      {
+        "field": "summary",
+        "value": "😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀",
+        "utf8_bytes": 484,
+        "code_points": 121,
+        "reason": "exceeds_480_utf8_bytes_4byte"
+      },
+      {
+        "field": "summary",
+        "value": "中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中😀",
+        "utf8_bytes": 481,
+        "code_points": 160,
+        "reason": "exceeds_480_utf8_bytes_mixed_plus1"
+      },
+      {
+        "field": "summary",
+        "value": "line1\nline2",
+        "reason": "c0_lf"
+      },
+      {
+        "field": "summary",
+        "value": "line1\rline2",
+        "reason": "c0_cr"
+      },
+      {
+        "field": "summary",
+        "value": "ab",
+        "reason": "c1_nel"
+      },
+      {
+        "field": "summary",
+        "value": "ab",
+        "reason": "c1_del"
+      },
+      {
+        "field": "thread_title",
+        "value": "中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中",
+        "utf8_bytes": 243,
+        "code_points": 81,
+        "reason": "exceeds_240_utf8_bytes_3byte"
+      },
+      {
+        "field": "thread_title",
+        "value": "😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀",
+        "utf8_bytes": 244,
+        "code_points": 61,
+        "reason": "exceeds_240_utf8_bytes_4byte"
+      },
+      {
+        "field": "thread_title",
+        "value": "中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中😀",
+        "utf8_bytes": 241,
+        "code_points": 80,
+        "reason": "exceeds_240_utf8_bytes_mixed_plus1"
+      },
+      {
+        "field": "thread_title",
+        "value": "t\ntitle",
+        "reason": "c0_lf"
+      },
+      {
+        "field": "body",
+        "value": "",
+        "reason": "empty"
+      },
+      {
+        "field": "body",
+        "value": "nul\u0000byte",
+        "reason": "contains_u0000"
+      },
+      {
+        "field": "body",
+        "generator": {
+          "repeat": "中",
+          "count": 65536,
+          "suffix": "a"
+        },
+        "utf8_bytes": 196609,
+        "code_points": 65537,
+        "reason": "exceeds_196608_utf8_bytes_3byte_plus1"
+      },
+      {
+        "field": "body",
+        "generator": {
+          "repeat": "😀",
+          "count": 49152,
+          "suffix": "a"
+        },
+        "utf8_bytes": 196609,
+        "code_points": 49153,
+        "reason": "exceeds_196608_utf8_bytes_4byte_plus1"
+      }
+    ],
+    "client_local_pre_send_reject": {
+      "max_frame": 16384,
+      "body_decoded_bytes": 3000,
+      "body_char": "\u0001",
+      "note": "3000 bytes of U+0001 escapes as 18000 ASCII bytes (6x), violating max_frame before sending"
+    }
+  },
+  "expected": {
+    "accepted_ok": true,
+    "rejected_error_code": "invalid_params",
+    "client_fails_locally_before_send": true
+  }
+}

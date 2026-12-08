@@ -1,0 +1,43 @@
+{
+  "id": "errors-corrupt-store-and-internal-no-leak",
+  "spec_section": "6",
+  "applies_to": "kernel",
+  "description": "Corrupted SQLite store returns corrupt_store and refuses operations without silently skipping rows or resetting origin_seq; internal errors leak zero paths, SQL, stack traces, tokens, or bodies. [V1-SEC-11, V1-SEC-18, ATK-008, ATK-018]",
+  "input": {
+    "scenarios": [
+      {
+        "name": "tampered_ledger_row_or_truncated_db",
+        "fault": "corrupt_sqlite_store",
+        "secret_body_or_path_in_host": "/home/xiangyu/.local/share/swarm-kernel/kernel.db"
+      },
+      {
+        "name": "unexpected_internal_failure",
+        "fault": "injected_internal_panic_or_io_error",
+        "sensitive_substrings": [
+          "MzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzM",
+          "SELECT ",
+          "INSERT ",
+          "/home/",
+          "panicked at",
+          "SECRET_BODY"
+        ]
+      }
+    ]
+  },
+  "expected": {
+    "scenario_results": [
+      {
+        "name": "tampered_ledger_row_or_truncated_db",
+        "error_code": "corrupt_store",
+        "operation_refused": true,
+        "origin_seq_preserved": true
+      },
+      {
+        "name": "unexpected_internal_failure",
+        "error_code": "internal",
+        "data_must_be_absent": true,
+        "must_not_contain_sensitive_substrings": true
+      }
+    ]
+  }
+}

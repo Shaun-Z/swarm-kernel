@@ -1,0 +1,71 @@
+{
+  "id": "errors-not-found-indistinguishable",
+  "spec_section": "6, 7.1",
+  "applies_to": "kernel",
+  "description": "Member querying unauthorized existing message vs non-existent message MUST receive indistinguishable not_found responses with no thread_id or existence leak. [V1-SEC-14, ATK-015, ATK-007]",
+  "input": {
+    "caller": {
+      "role": "driver",
+      "viewer": {
+        "session_id": "sess_3123456789ABCDEFGHJKMNPQRS",
+        "epoch": 1
+      },
+      "member_id": "charlie",
+      "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS"
+    },
+    "existing_private_exchange": {
+      "from": "alice",
+      "to": "bob",
+      "message_id": {
+        "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+        "origin_node": "node_0123456789ABCDEFGHJKMNPQRS",
+        "origin_seq": 42
+      }
+    },
+    "probe_pair": [
+      {
+        "name": "existing_unauthorized",
+        "method": "message.get",
+        "params": {
+          "message_id": {
+            "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+            "origin_node": "node_0123456789ABCDEFGHJKMNPQRS",
+            "origin_seq": 42
+          },
+          "viewer": {
+            "session_id": "sess_3123456789ABCDEFGHJKMNPQRS",
+            "epoch": 1
+          }
+        }
+      },
+      {
+        "name": "nonexistent",
+        "method": "message.get",
+        "params": {
+          "message_id": {
+            "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+            "origin_node": "node_0123456789ABCDEFGHJKMNPQRS",
+            "origin_seq": 9999
+          },
+          "viewer": {
+            "session_id": "sess_3123456789ABCDEFGHJKMNPQRS",
+            "epoch": 1
+          }
+        }
+      }
+    ]
+  },
+  "expected": {
+    "both_error_code": "not_found",
+    "responses_must_be_indistinguishable": true,
+    "data_must_be_absent": true,
+    "forbidden_fields_in_error": [
+      "thread_id",
+      "thread_title",
+      "from",
+      "to",
+      "body",
+      "summary"
+    ]
+  }
+}

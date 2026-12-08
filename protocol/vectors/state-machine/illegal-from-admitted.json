@@ -1,0 +1,42 @@
+{
+  "id": "state-machine-illegal-from-admitted",
+  "spec_section": "8",
+  "applies_to": "kernel",
+  "description": "Every transition out of admitted other than queued MUST be refused (admitted -> {admitted,dispatching,handed_off,uncertain,failed,expired,consumed}). [V1-SEC-10, ATK-008, ATK-016]",
+  "input": {
+    "transitions": [
+      {
+        "from": "admitted",
+        "to": "admitted"
+      },
+      {
+        "from": "admitted",
+        "to": "dispatching"
+      },
+      {
+        "from": "admitted",
+        "to": "handed_off"
+      },
+      {
+        "from": "admitted",
+        "to": "uncertain"
+      },
+      {
+        "from": "admitted",
+        "to": "failed"
+      },
+      {
+        "from": "admitted",
+        "to": "expired"
+      },
+      {
+        "from": "admitted",
+        "to": "consumed"
+      }
+    ]
+  },
+  "expected": {
+    "all_rejected": true,
+    "internal_error_if_kernel_attempted": true
+  }
+}

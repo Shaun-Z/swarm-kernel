@@ -1,0 +1,25 @@
+{
+  "id": "errors-duplicate-inflight-request-id",
+  "spec_section": "4, 6",
+  "applies_to": "kernel",
+  "description": "Reusing request id=7 while another request with id=7 is still in flight violates §4 uniqueness and MUST fail with protocol_error and close. [V1-SEC-12, ATK-009]",
+  "input": {
+    "phase": "authenticated",
+    "role": "operator",
+    "inflight_request_ids": [
+      7
+    ],
+    "next_request": {
+      "id": 7,
+      "method": "policy.get",
+      "params": {
+        "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS"
+      }
+    }
+  },
+  "expected": {
+    "accept": false,
+    "error_code": "protocol_error",
+    "close_connection": true
+  }
+}

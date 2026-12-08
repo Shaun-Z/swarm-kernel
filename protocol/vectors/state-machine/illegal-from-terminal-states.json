@@ -1,0 +1,110 @@
+{
+  "id": "state-machine-illegal-from-terminal-states",
+  "spec_section": "8",
+  "applies_to": "kernel",
+  "description": "Terminal states (handed_off, failed, expired) MUST reject all 24 transitions to every state in 0.1, including handed_off -> expired and handed_off -> consumed (R4). [V1-SEC-10, ATK-008, ATK-016]",
+  "input": {
+    "transitions": [
+      {
+        "from": "handed_off",
+        "to": "admitted"
+      },
+      {
+        "from": "handed_off",
+        "to": "queued"
+      },
+      {
+        "from": "handed_off",
+        "to": "dispatching"
+      },
+      {
+        "from": "handed_off",
+        "to": "handed_off"
+      },
+      {
+        "from": "handed_off",
+        "to": "uncertain"
+      },
+      {
+        "from": "handed_off",
+        "to": "failed"
+      },
+      {
+        "from": "handed_off",
+        "to": "expired"
+      },
+      {
+        "from": "handed_off",
+        "to": "consumed"
+      },
+      {
+        "from": "failed",
+        "to": "admitted"
+      },
+      {
+        "from": "failed",
+        "to": "queued"
+      },
+      {
+        "from": "failed",
+        "to": "dispatching"
+      },
+      {
+        "from": "failed",
+        "to": "handed_off"
+      },
+      {
+        "from": "failed",
+        "to": "uncertain"
+      },
+      {
+        "from": "failed",
+        "to": "failed"
+      },
+      {
+        "from": "failed",
+        "to": "expired"
+      },
+      {
+        "from": "failed",
+        "to": "consumed"
+      },
+      {
+        "from": "expired",
+        "to": "admitted"
+      },
+      {
+        "from": "expired",
+        "to": "queued"
+      },
+      {
+        "from": "expired",
+        "to": "dispatching"
+      },
+      {
+        "from": "expired",
+        "to": "handed_off"
+      },
+      {
+        "from": "expired",
+        "to": "uncertain"
+      },
+      {
+        "from": "expired",
+        "to": "failed"
+      },
+      {
+        "from": "expired",
+        "to": "expired"
+      },
+      {
+        "from": "expired",
+        "to": "consumed"
+      }
+    ]
+  },
+  "expected": {
+    "all_rejected": true,
+    "internal_error_if_kernel_attempted": true
+  }
+}

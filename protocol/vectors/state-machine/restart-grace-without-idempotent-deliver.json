@@ -1,0 +1,28 @@
+{
+  "id": "state-machine-restart-grace-without-idempotent-deliver",
+  "spec_section": "7.1, 8",
+  "applies_to": "kernel",
+  "description": "When driver lacks idempotent_deliver, kernel restart + 60,000 ms grace expiry with no driver report MUST move dispatching -> uncertain (outcome_unknown=true), never queued. [V1-SEC-10, V1-SEC-11, ATK-006, ATK-016]",
+  "input": {
+    "driver_capabilities": [
+      "ack"
+    ],
+    "initial_state": {
+      "delivery_id": "dlv_0123456789ABCDEFGHJKMNPQRS",
+      "state": "dispatching",
+      "outcome_unknown": false,
+      "lease_epoch": 1
+    },
+    "operations": [
+      {
+        "op": "kernel_restart_and_grace_elapsed"
+      }
+    ]
+  },
+  "expected": {
+    "all_accepted": true,
+    "final_state": "uncertain",
+    "outcome_unknown": true,
+    "must_not_auto_requeue": true
+  }
+}

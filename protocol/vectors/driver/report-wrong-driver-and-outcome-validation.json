@@ -1,0 +1,122 @@
+{
+  "id": "driver-report-wrong-driver-and-outcome-validation",
+  "spec_section": "3.5, 7.1",
+  "applies_to": "kernel",
+  "description": "SPEC §7.1:253-260, #47/#49 & schema/driver.json — driver.report from wrong driver gets not_found; reason accepts exact 256 UTF-8 bytes (3-byte+1 and 4-byte) and rejects > 256 UTF-8 bytes (257B, 258B, 260B even when code_points <= 256) or control chars with invalid_params. [V1-SEC-03, V1-SEC-10, V1-SEC-12, ATK-002, ATK-009]",
+  "input": {
+    "accepted": [
+      {
+        "name": "reason_exact_256_bytes_3byte_plus_ascii",
+        "caller": "driver_A",
+        "method": "driver.report",
+        "params": {
+          "delivery_id": "dlv_0123456789ABCDEFGHJKMNPQRS",
+          "lease_epoch": 1,
+          "outcome": {
+            "kind": "refused",
+            "retryable": true,
+            "reason": "中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中a"
+          }
+        },
+        "utf8_bytes": 256
+      },
+      {
+        "name": "reason_exact_256_bytes_4byte",
+        "caller": "driver_A",
+        "method": "driver.report",
+        "params": {
+          "delivery_id": "dlv_0123456789ABCDEFGHJKMNPQRS",
+          "lease_epoch": 1,
+          "outcome": {
+            "kind": "refused",
+            "retryable": true,
+            "reason": "😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀"
+          }
+        },
+        "utf8_bytes": 256
+      }
+    ],
+    "cases": [
+      {
+        "name": "other_driver_reports_lease",
+        "caller": "driver_B",
+        "lease_owner": "driver_A",
+        "method": "driver.report",
+        "params": {
+          "delivery_id": "dlv_0123456789ABCDEFGHJKMNPQRS",
+          "lease_epoch": 1,
+          "outcome": {
+            "kind": "handed_off"
+          }
+        },
+        "expected_error": "not_found"
+      },
+      {
+        "name": "reason_exceeds_256_utf8_bytes_257",
+        "caller": "driver_A",
+        "method": "driver.report",
+        "params": {
+          "delivery_id": "dlv_0123456789ABCDEFGHJKMNPQRS",
+          "lease_epoch": 1,
+          "outcome": {
+            "kind": "refused",
+            "retryable": true,
+            "reason": "中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中ab"
+          }
+        },
+        "utf8_bytes": 257,
+        "expected_error": "invalid_params"
+      },
+      {
+        "name": "reason_exceeds_256_utf8_bytes_258",
+        "caller": "driver_A",
+        "method": "driver.report",
+        "params": {
+          "delivery_id": "dlv_0123456789ABCDEFGHJKMNPQRS",
+          "lease_epoch": 1,
+          "outcome": {
+            "kind": "refused",
+            "retryable": true,
+            "reason": "中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中"
+          }
+        },
+        "utf8_bytes": 258,
+        "expected_error": "invalid_params"
+      },
+      {
+        "name": "reason_exceeds_256_utf8_bytes_4byte_260",
+        "caller": "driver_A",
+        "method": "driver.report",
+        "params": {
+          "delivery_id": "dlv_0123456789ABCDEFGHJKMNPQRS",
+          "lease_epoch": 1,
+          "outcome": {
+            "kind": "refused",
+            "retryable": true,
+            "reason": "😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀"
+          }
+        },
+        "utf8_bytes": 260,
+        "expected_error": "invalid_params"
+      },
+      {
+        "name": "reason_contains_newline",
+        "caller": "driver_A",
+        "method": "driver.report",
+        "params": {
+          "delivery_id": "dlv_0123456789ABCDEFGHJKMNPQRS",
+          "lease_epoch": 1,
+          "outcome": {
+            "kind": "uncertain",
+            "reason": "bad\nline"
+          }
+        },
+        "expected_error": "invalid_params"
+      }
+    ]
+  },
+  "expected": {
+    "all_accepted_ok": true,
+    "all_cases_match": true
+  }
+}

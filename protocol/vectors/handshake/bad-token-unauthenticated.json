@@ -1,0 +1,35 @@
+{
+  "id": "handshake-bad-token-unauthenticated",
+  "spec_section": "5, 6",
+  "applies_to": "kernel",
+  "description": "Sending auth with an unknown or revoked 32-byte bearer token MUST return unauthenticated without echoing the token, then close. [V1-SEC-02, V1-SEC-15, V1-SEC-18, ATK-002, ATK-014]",
+  "input": {
+    "context": {
+      "hello_completed": true,
+      "version": "0.1",
+      "role": "driver",
+      "revoked_or_unknown_token": true
+    },
+    "steps": [
+      {
+        "direction": "client_to_kernel",
+        "frame": {
+          "id": 2,
+          "method": "auth",
+          "params": {
+            "token": "REREREREREREREREREREREREREREREREREREREREREQ"
+          }
+        }
+      }
+    ]
+  },
+  "expected": {
+    "authenticated": false,
+    "error_code": "unauthenticated",
+    "close_connection": true,
+    "must_not_contain_secret": true,
+    "forbidden_substrings": [
+      "REREREREREREREREREREREREREREREREREREREREREQ"
+    ]
+  }
+}

@@ -1,0 +1,30 @@
+{
+  "id": "handshake-method-after-hello-before-auth",
+  "spec_section": "5, 6",
+  "applies_to": "kernel",
+  "description": "Calling an application method (message.list) after hello completes but before auth completes MUST fail with protocol_error and close connection. [V1-SEC-02, V1-SEC-03, ATK-002]",
+  "input": {
+    "context": {
+      "hello_completed": true,
+      "version": "0.1",
+      "role": "operator"
+    },
+    "steps": [
+      {
+        "direction": "client_to_kernel",
+        "frame": {
+          "id": 2,
+          "method": "message.list",
+          "params": {
+            "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS"
+          }
+        }
+      }
+    ]
+  },
+  "expected": {
+    "authenticated": false,
+    "error_code": "protocol_error",
+    "close_connection": true
+  }
+}

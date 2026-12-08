@@ -1,0 +1,118 @@
+{
+  "id": "state-machine-uncertain-allowed-exits",
+  "spec_section": "7.1, 8",
+  "applies_to": "kernel",
+  "description": "All allowed exits from uncertain per SPEC §7.1 & §8 & #41: driver.reconcile(handed_off)->handed_off, reconcile->failed (ADR 034151 §3; see QUESTION-5), delivery.resolve(abandon)->failed, delivery.resolve(requeue)->queued (with accept_duplicate:true + audit on non-idempotent driver). [V1-SEC-10, V1-SEC-11, ATK-006, ATK-016]",
+  "input": {
+    "cases": [
+      {
+        "name": "reconcile_handed_off",
+        "driver_capabilities": [
+          "ack"
+        ],
+        "operation": {
+          "method": "driver.reconcile",
+          "params": {
+            "sessions": [],
+            "deliveries": [
+              {
+                "delivery_id": "dlv_0123456789ABCDEFGHJKMNPQRS",
+                "lease_epoch": 1,
+                "evidence": "handed_off"
+              }
+            ]
+          }
+        },
+        "expected": {
+          "accepted": true,
+          "final_state": "handed_off"
+        }
+      },
+      {
+        "name": "reconcile_failed_spec_section_8",
+        "driver_capabilities": [
+          "ack"
+        ],
+        "note": "ADR 034151 §3 and SPEC §8:299 allow reconcile evidence -> failed; see QUESTION-5 regarding missing schema/driver.json enum value",
+        "operation": {
+          "op": "reconcile_failed_per_adr_034151",
+          "delivery_id": "dlv_0123456789ABCDEFGHJKMNPQRS",
+          "lease_epoch": 1
+        },
+        "expected": {
+          "accepted": true,
+          "final_state": "failed"
+        }
+      },
+      {
+        "name": "operator_abandon",
+        "driver_capabilities": [
+          "ack"
+        ],
+        "operation": {
+          "method": "delivery.resolve",
+          "params": {
+            "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+            "delivery_id": "dlv_0123456789ABCDEFGHJKMNPQRS",
+            "action": "abandon",
+            "operation_id": "res-abandon-1"
+          }
+        },
+        "expected": {
+          "accepted": true,
+          "final_state": "failed",
+          "audit_event_written": true
+        }
+      },
+      {
+        "name": "operator_requeue_idempotent_driver",
+        "driver_capabilities": [
+          "ack",
+          "idempotent_deliver"
+        ],
+        "operation": {
+          "method": "delivery.resolve",
+          "params": {
+            "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+            "delivery_id": "dlv_0123456789ABCDEFGHJKMNPQRS",
+            "action": "requeue",
+            "operation_id": "res-req-1"
+          }
+        },
+        "expected": {
+          "accepted": true,
+          "final_state": "queued",
+          "outcome_unknown": true,
+          "delivery_id": "dlv_0123456789ABCDEFGHJKMNPQRS",
+          "audit_event_written": true
+        }
+      },
+      {
+        "name": "operator_requeue_non_idempotent_with_accept_duplicate",
+        "driver_capabilities": [
+          "ack"
+        ],
+        "operation": {
+          "method": "delivery.resolve",
+          "params": {
+            "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+            "delivery_id": "dlv_0123456789ABCDEFGHJKMNPQRS",
+            "action": "requeue",
+            "accept_duplicate": true,
+            "operation_id": "res-req-2"
+          }
+        },
+        "expected": {
+          "accepted": true,
+          "final_state": "queued",
+          "outcome_unknown": true,
+          "delivery_id": "dlv_0123456789ABCDEFGHJKMNPQRS",
+          "audit_event_written": true
+        }
+      }
+    ]
+  },
+  "expected": {
+    "all_cases_match": true
+  }
+}

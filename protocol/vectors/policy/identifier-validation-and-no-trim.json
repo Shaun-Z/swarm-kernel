@@ -1,0 +1,33 @@
+{
+  "id": "policy-identifier-validation-and-no-trim",
+  "spec_section": "2, 3.5",
+  "applies_to": "kernel",
+  "description": "SPEC §2:38 & schema/common.json — path traversal, NUL, untrimmed whitespace, >64-char member_id, non-Crockford/invalid-prefix swarm_id fail with invalid_params; mixed case is preserved without folding. [V1-SEC-16, ATK-012]",
+  "input": {
+    "invalid_member_ids": [
+      "../lead",
+      "a/b",
+      "a\u0000b",
+      " lead",
+      "lead ",
+      "-lead",
+      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      ""
+    ],
+    "invalid_swarm_ids": [
+      "swarm_8123456789ABCDEFGHJKMNPQRS",
+      "swarm_0123456789abcdefghjkmnpqrs",
+      "swarm_0123456789ABCDEFGHIKMNPQRS",
+      "proj_0123456789ABCDEFGHJKMNPQRS"
+    ],
+    "case_sensitive_distinct_member_ids": [
+      "Lead_1",
+      "lead_1"
+    ]
+  },
+  "expected": {
+    "all_invalid_rejected": true,
+    "error_code": "invalid_params",
+    "distinct_case_preserved": true
+  }
+}

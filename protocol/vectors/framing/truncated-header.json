@@ -1,0 +1,17 @@
+{
+  "id": "framing-truncated-header",
+  "spec_section": "3",
+  "applies_to": "both",
+  "description": "EOF after 3 header bytes (incomplete 4-byte length prefix) is a protocol_error closing connection. [V1-SEC-12, ATK-009]",
+  "input": {
+    "phase": "pre_auth",
+    "max_frame": 16384,
+    "frame_hex": "000001",
+    "eof_after_bytes": true
+  },
+  "expected": {
+    "accept": false,
+    "error_code": "protocol_error",
+    "close_connection": true
+  }
+}

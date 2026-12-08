@@ -1,0 +1,30 @@
+{
+  "id": "state-machine-illegal-from-dispatching",
+  "spec_section": "8",
+  "applies_to": "kernel",
+  "description": "Illegal transitions out of dispatching (including dispatching -> expired, ADR 034151:49) MUST be refused. [V1-SEC-10, ATK-008, ATK-016]",
+  "input": {
+    "transitions": [
+      {
+        "from": "dispatching",
+        "to": "admitted"
+      },
+      {
+        "from": "dispatching",
+        "to": "dispatching"
+      },
+      {
+        "from": "dispatching",
+        "to": "expired"
+      },
+      {
+        "from": "dispatching",
+        "to": "consumed"
+      }
+    ]
+  },
+  "expected": {
+    "all_rejected": true,
+    "internal_error_if_kernel_attempted": true
+  }
+}

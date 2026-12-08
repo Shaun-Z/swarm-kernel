@@ -1,0 +1,71 @@
+{
+  "id": "state-machine-clock-rollback-does-not-extend-deadline",
+  "spec_section": "8",
+  "applies_to": "kernel",
+  "description": "Wall-clock backward jump (ADR 034151 §4) MUST NOT extend expires_at; queued delivery still terminates at expires_at (expired if outcome_unknown=false, uncertain if outcome_unknown=true). [V1-SEC-10, V1-SEC-13, ATK-010, ATK-016]",
+  "input": {
+    "cases": [
+      {
+        "name": "outcome_unknown_false_expires_at_original_deadline",
+        "initial_state": {
+          "delivery_id": "dlv_0123456789ABCDEFGHJKMNPQRS",
+          "state": "queued",
+          "outcome_unknown": false,
+          "admitted_at_utc_ms": 1700000000000,
+          "expires_at_utc_ms": 1700001800000
+        },
+        "clock_events": [
+          {
+            "wall_utc_ms": 1700000100000,
+            "monotonic_delta_ms": 100000
+          },
+          {
+            "wall_utc_ms": 1699999500000,
+            "monotonic_delta_ms": 10000
+          },
+          {
+            "wall_utc_ms": 1700001800000,
+            "monotonic_delta_ms": 1700000
+          }
+        ],
+        "expected": {
+          "deadline_extended": false,
+          "final_state": "expired",
+          "outcome_unknown": false
+        }
+      },
+      {
+        "name": "outcome_unknown_true_becomes_uncertain_at_original_deadline",
+        "initial_state": {
+          "delivery_id": "dlv_0123456789ABCDEFGHJKMNPQRS",
+          "state": "queued",
+          "outcome_unknown": true,
+          "admitted_at_utc_ms": 1700000000000,
+          "expires_at_utc_ms": 1700001800000
+        },
+        "clock_events": [
+          {
+            "wall_utc_ms": 1700000100000,
+            "monotonic_delta_ms": 100000
+          },
+          {
+            "wall_utc_ms": 1699999500000,
+            "monotonic_delta_ms": 10000
+          },
+          {
+            "wall_utc_ms": 1700001800000,
+            "monotonic_delta_ms": 1700000
+          }
+        ],
+        "expected": {
+          "deadline_extended": false,
+          "final_state": "uncertain",
+          "outcome_unknown": true
+        }
+      }
+    ]
+  },
+  "expected": {
+    "all_cases_match": true
+  }
+}

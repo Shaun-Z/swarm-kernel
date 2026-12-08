@@ -1,0 +1,51 @@
+{
+  "id": "state-machine-valid-happy-path-handed-off",
+  "spec_section": "7.1, 8",
+  "applies_to": "kernel",
+  "description": "Happy-path delivery transitions: admitted -> queued -> dispatching(lease_epoch=1) -> handed_off (terminal in 0.1). [V1-SEC-10, ATK-016]",
+  "input": {
+    "driver_capabilities": [
+      "ack"
+    ],
+    "initial_state": {
+      "delivery_id": "dlv_0123456789ABCDEFGHJKMNPQRS",
+      "state": "admitted",
+      "outcome_unknown": false,
+      "lease_epoch": 0
+    },
+    "operations": [
+      {
+        "op": "enqueue"
+      },
+      {
+        "method": "driver.lease",
+        "params": {
+          "max": 1
+        }
+      },
+      {
+        "method": "driver.report",
+        "params": {
+          "delivery_id": "dlv_0123456789ABCDEFGHJKMNPQRS",
+          "lease_epoch": 1,
+          "outcome": {
+            "kind": "handed_off"
+          }
+        }
+      }
+    ]
+  },
+  "expected": {
+    "all_accepted": true,
+    "final_state": "handed_off",
+    "outcome_unknown": false,
+    "lease_epoch": 1,
+    "delivery_id": "dlv_0123456789ABCDEFGHJKMNPQRS",
+    "state_history": [
+      "admitted",
+      "queued",
+      "dispatching",
+      "handed_off"
+    ]
+  }
+}

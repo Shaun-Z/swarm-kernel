@@ -1,0 +1,32 @@
+{
+  "id": "framing-valid-surrogate-pair-escaped",
+  "spec_section": "3",
+  "applies_to": "kernel",
+  "description": "Positive control: escaped UTF-16 surrogate pair \\ud83d\\ude00 decodes cleanly to U+1F600 and is valid I-JSON. [V1-SEC-12, ATK-009]",
+  "input": {
+    "phase": "post_auth",
+    "max_frame": 1048576,
+    "frame_hex": "000000f77b226964223a332c226d6574686f64223a226d6573736167652e73656e64222c22706172616d73223a7b22737761726d5f6964223a22737761726d5f3031323334353637383941424344454647484a4b4d4e50515253222c2266726f6d223a7b2273657373696f6e5f6964223a22736573735f3031323334353637383941424344454647484a4b4d4e50515253222c2265706f6368223a317d2c22746f223a22626f62222c227468726561645f6964223a227431222c2273756d6d617279223a226869222c22626f6479223a225c75643833645c7564653030222c226964656d706f74656e63795f6b6579223a226b2d73757272227d7d"
+  },
+  "expected": {
+    "accept": true,
+    "error_code": null,
+    "close_connection": false,
+    "decoded": {
+      "id": 3,
+      "method": "message.send",
+      "params": {
+        "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+        "from": {
+          "session_id": "sess_0123456789ABCDEFGHJKMNPQRS",
+          "epoch": 1
+        },
+        "to": "bob",
+        "thread_id": "t1",
+        "summary": "hi",
+        "body": "😀",
+        "idempotency_key": "k-surr"
+      }
+    }
+  }
+}

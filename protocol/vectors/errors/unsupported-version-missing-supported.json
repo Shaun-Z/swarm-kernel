@@ -1,0 +1,43 @@
+{
+  "id": "errors-unsupported-version-missing-supported",
+  "spec_section": "5, 6",
+  "applies_to": "client",
+  "description": "unsupported_version error missing required data.supported array (or non-array / empty) MUST be treated by client as protocol_error and close. [V1-SEC-17, ATK-013]",
+  "input": {
+    "responses": [
+      {
+        "id": 1,
+        "error": {
+          "code": "unsupported_version",
+          "message": "bad version"
+        }
+      },
+      {
+        "id": 2,
+        "error": {
+          "code": "unsupported_version",
+          "message": "bad version",
+          "data": {
+            "supported": "0.1"
+          }
+        }
+      },
+      {
+        "id": 3,
+        "error": {
+          "code": "unsupported_version",
+          "message": "bad version",
+          "data": {
+            "supported": []
+          }
+        }
+      }
+    ]
+  },
+  "expected": {
+    "all_rejected": true,
+    "error_code": "protocol_error",
+    "client_frames_sent_after": [],
+    "close_connection": true
+  }
+}

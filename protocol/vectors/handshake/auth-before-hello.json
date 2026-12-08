@@ -1,0 +1,34 @@
+{
+  "id": "handshake-auth-before-hello",
+  "spec_section": "5",
+  "applies_to": "kernel",
+  "description": "Sending credential via auth before hello (violating mandatory kernel-proof-first order) MUST fail with protocol_error and close. [V1-SEC-02, ATK-011]",
+  "input": {
+    "context": {
+      "kernel_supported_versions": [
+        "0.1"
+      ],
+      "valid_tokens": [
+        "MzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzM"
+      ]
+    },
+    "steps": [
+      {
+        "direction": "client_to_kernel",
+        "frame": {
+          "id": 1,
+          "method": "auth",
+          "params": {
+            "token": "MzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzM"
+          }
+        }
+      }
+    ]
+  },
+  "expected": {
+    "authenticated": false,
+    "error_code": "protocol_error",
+    "close_connection": true,
+    "must_not_contain_secret": true
+  }
+}

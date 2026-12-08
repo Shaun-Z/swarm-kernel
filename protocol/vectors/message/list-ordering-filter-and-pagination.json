@@ -1,0 +1,82 @@
+{
+  "id": "message-list-ordering-filter-and-pagination",
+  "spec_section": "7.1",
+  "applies_to": "kernel",
+  "description": "SPEC §7.1:235-238 & schema/message.json — message.list returns ascending (origin_node, origin_seq), honors thread_id filter & limit (1..200), omits next_cursor on last page, and rejects cursor reused with different params as invalid_params. [V1-SEC-08, V1-SEC-12, ATK-007, ATK-009]",
+  "input": {
+    "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+    "steps": [
+      {
+        "name": "limit_0_rejected",
+        "method": "message.list",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "limit": 0
+        }
+      },
+      {
+        "name": "limit_201_rejected",
+        "method": "message.list",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "limit": 201
+        }
+      },
+      {
+        "name": "page1_limit_2_thread_a",
+        "method": "message.list",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "thread_id": "thread-a",
+          "limit": 2
+        }
+      },
+      {
+        "name": "cursor_reused_with_changed_thread_rejected",
+        "method": "message.list",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "thread_id": "thread-b",
+          "limit": 2,
+          "use_cursor_from": "page1_limit_2_thread_a"
+        }
+      },
+      {
+        "name": "page2_last_page",
+        "method": "message.list",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "thread_id": "thread-a",
+          "limit": 2,
+          "use_cursor_from": "page1_limit_2_thread_a"
+        }
+      }
+    ]
+  },
+  "expected": {
+    "step_expectations": [
+      {
+        "name": "limit_0_rejected",
+        "error_code": "invalid_params"
+      },
+      {
+        "name": "limit_201_rejected",
+        "error_code": "invalid_params"
+      },
+      {
+        "name": "page1_limit_2_thread_a",
+        "ordered_ascending": true,
+        "next_cursor_present": true
+      },
+      {
+        "name": "cursor_reused_with_changed_thread_rejected",
+        "error_code": "invalid_params"
+      },
+      {
+        "name": "page2_last_page",
+        "ordered_ascending": true,
+        "next_cursor_absent": true
+      }
+    ]
+  }
+}

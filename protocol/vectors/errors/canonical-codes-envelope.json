@@ -1,0 +1,106 @@
+{
+  "id": "errors-canonical-codes-envelope",
+  "spec_section": "4, 6",
+  "applies_to": "both",
+  "description": "All 12 canonical SPEC §6 / error.json response envelopes conform to §4 and error.json (no jsonrpc field, data present iff unsupported_version or busy). [V1-SEC-01, V1-SEC-12, ATK-009]",
+  "input": {
+    "responses": [
+      {
+        "id": 1,
+        "error": {
+          "code": "protocol_error",
+          "message": "Malformed frame"
+        }
+      },
+      {
+        "id": 2,
+        "error": {
+          "code": "unsupported_version",
+          "message": "No common protocol version",
+          "data": {
+            "supported": [
+              "0.1"
+            ]
+          }
+        }
+      },
+      {
+        "id": 3,
+        "error": {
+          "code": "unauthenticated",
+          "message": "Authentication failed"
+        }
+      },
+      {
+        "id": 4,
+        "error": {
+          "code": "unsupported_credential",
+          "message": "Delegated credentials are not supported in 0.1"
+        }
+      },
+      {
+        "id": 5,
+        "error": {
+          "code": "forbidden",
+          "message": "Operation denied"
+        }
+      },
+      {
+        "id": 6,
+        "error": {
+          "code": "not_found",
+          "message": "Resource not found"
+        }
+      },
+      {
+        "id": 7,
+        "error": {
+          "code": "invalid_params",
+          "message": "Invalid parameters"
+        }
+      },
+      {
+        "id": 8,
+        "error": {
+          "code": "conflict",
+          "message": "Idempotency or revision conflict"
+        }
+      },
+      {
+        "id": 9,
+        "error": {
+          "code": "busy",
+          "message": "Queue limit reached",
+          "data": {
+            "retry_after_ms": 250
+          }
+        }
+      },
+      {
+        "id": 10,
+        "error": {
+          "code": "stale_lease",
+          "message": "Stale lease epoch"
+        }
+      },
+      {
+        "id": 11,
+        "error": {
+          "code": "corrupt_store",
+          "message": "Ledger integrity failure"
+        }
+      },
+      {
+        "id": 12,
+        "error": {
+          "code": "internal",
+          "message": "Internal kernel error"
+        }
+      }
+    ]
+  },
+  "expected": {
+    "all_valid": true,
+    "count": 12
+  }
+}

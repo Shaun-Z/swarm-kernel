@@ -1,0 +1,367 @@
+{
+  "id": "policy-policy-commit-validation-errors",
+  "spec_section": "7.1",
+  "applies_to": "kernel",
+  "description": "SPEC §7.1:197-201 — policy.commit MUST reject duplicate member_id/role_id, unknown member role_id, non-member orchestrator_member_id, unknown parent_member_id, self-parent, and parent cycles with invalid_params. [V1-SEC-04, V1-SEC-05, ATK-004, ATK-005]",
+  "input": {
+    "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+    "cases": [
+      {
+        "name": "duplicate_member_id",
+        "policy": {
+          "format": 1,
+          "orchestrator_member_id": "lead",
+          "roles": [
+            {
+              "role_id": "orchestrator"
+            },
+            {
+              "role_id": "worker",
+              "grants": [
+                {
+                  "capability": "team.message",
+                  "scope": "*"
+                }
+              ]
+            }
+          ],
+          "members": [
+            {
+              "member_id": "lead",
+              "role_id": "orchestrator",
+              "provider": "claude"
+            },
+            {
+              "member_id": "alice",
+              "role_id": "worker",
+              "provider": "codex"
+            },
+            {
+              "member_id": "bob",
+              "role_id": "worker",
+              "provider": "codex"
+            },
+            {
+              "member_id": "alice",
+              "role_id": "worker",
+              "provider": "codex"
+            }
+          ],
+          "concurrency": {
+            "per_provider": {
+              "claude": 1,
+              "codex": 2
+            },
+            "expiry_minutes": 30
+          }
+        }
+      },
+      {
+        "name": "duplicate_role_id",
+        "policy": {
+          "format": 1,
+          "orchestrator_member_id": "lead",
+          "roles": [
+            {
+              "role_id": "orchestrator"
+            },
+            {
+              "role_id": "worker",
+              "grants": [
+                {
+                  "capability": "team.message",
+                  "scope": "*"
+                }
+              ]
+            },
+            {
+              "role_id": "worker"
+            }
+          ],
+          "members": [
+            {
+              "member_id": "lead",
+              "role_id": "orchestrator",
+              "provider": "claude"
+            },
+            {
+              "member_id": "alice",
+              "role_id": "worker",
+              "provider": "codex"
+            },
+            {
+              "member_id": "bob",
+              "role_id": "worker",
+              "provider": "codex"
+            }
+          ],
+          "concurrency": {
+            "per_provider": {
+              "claude": 1,
+              "codex": 2
+            },
+            "expiry_minutes": 30
+          }
+        }
+      },
+      {
+        "name": "unknown_role_id",
+        "policy": {
+          "format": 1,
+          "orchestrator_member_id": "lead",
+          "roles": [
+            {
+              "role_id": "orchestrator"
+            },
+            {
+              "role_id": "worker",
+              "grants": [
+                {
+                  "capability": "team.message",
+                  "scope": "*"
+                }
+              ]
+            }
+          ],
+          "members": [
+            {
+              "member_id": "lead",
+              "role_id": "orchestrator",
+              "provider": "claude"
+            },
+            {
+              "member_id": "alice",
+              "role_id": "worker",
+              "provider": "codex"
+            },
+            {
+              "member_id": "bob",
+              "role_id": "worker",
+              "provider": "codex"
+            },
+            {
+              "member_id": "carol",
+              "role_id": "ghost",
+              "provider": "codex"
+            }
+          ],
+          "concurrency": {
+            "per_provider": {
+              "claude": 1,
+              "codex": 2
+            },
+            "expiry_minutes": 30
+          }
+        }
+      },
+      {
+        "name": "unknown_orchestrator",
+        "policy": {
+          "format": 1,
+          "orchestrator_member_id": "nobody",
+          "roles": [
+            {
+              "role_id": "orchestrator"
+            },
+            {
+              "role_id": "worker",
+              "grants": [
+                {
+                  "capability": "team.message",
+                  "scope": "*"
+                }
+              ]
+            }
+          ],
+          "members": [
+            {
+              "member_id": "lead",
+              "role_id": "orchestrator",
+              "provider": "claude"
+            },
+            {
+              "member_id": "alice",
+              "role_id": "worker",
+              "provider": "codex"
+            },
+            {
+              "member_id": "bob",
+              "role_id": "worker",
+              "provider": "codex"
+            }
+          ],
+          "concurrency": {
+            "per_provider": {
+              "claude": 1,
+              "codex": 2
+            },
+            "expiry_minutes": 30
+          }
+        }
+      },
+      {
+        "name": "unknown_parent_member_id",
+        "policy": {
+          "format": 1,
+          "orchestrator_member_id": "lead",
+          "roles": [
+            {
+              "role_id": "orchestrator"
+            },
+            {
+              "role_id": "worker",
+              "grants": [
+                {
+                  "capability": "team.message",
+                  "scope": "*"
+                }
+              ]
+            }
+          ],
+          "members": [
+            {
+              "member_id": "lead",
+              "role_id": "orchestrator",
+              "provider": "claude"
+            },
+            {
+              "member_id": "alice",
+              "role_id": "worker",
+              "provider": "codex"
+            },
+            {
+              "member_id": "bob",
+              "role_id": "worker",
+              "provider": "codex"
+            },
+            {
+              "member_id": "child",
+              "role_id": "worker",
+              "provider": "codex",
+              "parent_member_id": "missing"
+            }
+          ],
+          "concurrency": {
+            "per_provider": {
+              "claude": 1,
+              "codex": 2
+            },
+            "expiry_minutes": 30
+          }
+        }
+      },
+      {
+        "name": "self_parent",
+        "policy": {
+          "format": 1,
+          "orchestrator_member_id": "lead",
+          "roles": [
+            {
+              "role_id": "orchestrator"
+            },
+            {
+              "role_id": "worker",
+              "grants": [
+                {
+                  "capability": "team.message",
+                  "scope": "*"
+                }
+              ]
+            }
+          ],
+          "members": [
+            {
+              "member_id": "lead",
+              "role_id": "orchestrator",
+              "provider": "claude"
+            },
+            {
+              "member_id": "alice",
+              "role_id": "worker",
+              "provider": "codex"
+            },
+            {
+              "member_id": "bob",
+              "role_id": "worker",
+              "provider": "codex"
+            },
+            {
+              "member_id": "loop",
+              "role_id": "worker",
+              "provider": "codex",
+              "parent_member_id": "loop"
+            }
+          ],
+          "concurrency": {
+            "per_provider": {
+              "claude": 1,
+              "codex": 2
+            },
+            "expiry_minutes": 30
+          }
+        }
+      },
+      {
+        "name": "parent_cycle",
+        "policy": {
+          "format": 1,
+          "orchestrator_member_id": "lead",
+          "roles": [
+            {
+              "role_id": "orchestrator"
+            },
+            {
+              "role_id": "worker",
+              "grants": [
+                {
+                  "capability": "team.message",
+                  "scope": "*"
+                }
+              ]
+            }
+          ],
+          "members": [
+            {
+              "member_id": "lead",
+              "role_id": "orchestrator",
+              "provider": "claude"
+            },
+            {
+              "member_id": "alice",
+              "role_id": "worker",
+              "provider": "codex"
+            },
+            {
+              "member_id": "bob",
+              "role_id": "worker",
+              "provider": "codex"
+            },
+            {
+              "member_id": "p1",
+              "role_id": "worker",
+              "provider": "codex",
+              "parent_member_id": "p2"
+            },
+            {
+              "member_id": "p2",
+              "role_id": "worker",
+              "provider": "codex",
+              "parent_member_id": "p1"
+            }
+          ],
+          "concurrency": {
+            "per_provider": {
+              "claude": 1,
+              "codex": 2
+            },
+            "expiry_minutes": 30
+          }
+        }
+      }
+    ]
+  },
+  "expected": {
+    "all_error_code": "invalid_params",
+    "policy_unchanged": true
+  }
+}

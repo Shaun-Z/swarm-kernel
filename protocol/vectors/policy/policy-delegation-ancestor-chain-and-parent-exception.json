@@ -1,0 +1,141 @@
+{
+  "id": "policy-policy-delegation-ancestor-chain-and-parent-exception",
+  "spec_section": "7.1",
+  "applies_to": "kernel",
+  "description": "ADR 034149 §3 rule 4 & ancestor intersection: spawned child with explicit team.message can contact direct parent and orchestrator while ancestor chain is active; empty grants denies parent/orchestrator, widening past parent is denied, and revoking ancestor session revokes exception. [V1-SEC-05, ATK-004]",
+  "input": {
+    "policy": {
+      "format": 1,
+      "orchestrator_member_id": "lead",
+      "roles": [
+        {
+          "role_id": "orchestrator"
+        },
+        {
+          "role_id": "parent-role",
+          "grants": [
+            {
+              "capability": "swarm.spawn"
+            },
+            {
+              "capability": "team.message",
+              "scope": [
+                "peer-a"
+              ]
+            }
+          ]
+        },
+        {
+          "role_id": "child-role",
+          "grants": [
+            {
+              "capability": "team.message",
+              "scope": [
+                "peer-a"
+              ]
+            }
+          ]
+        },
+        {
+          "role_id": "child-empty",
+          "grants": []
+        },
+        {
+          "role_id": "peer-role",
+          "grants": []
+        }
+      ],
+      "members": [
+        {
+          "member_id": "lead",
+          "role_id": "orchestrator",
+          "provider": "claude"
+        },
+        {
+          "member_id": "parent",
+          "role_id": "parent-role",
+          "provider": "codex"
+        },
+        {
+          "member_id": "peer-a",
+          "role_id": "peer-role",
+          "provider": "codex"
+        },
+        {
+          "member_id": "peer-b",
+          "role_id": "peer-role",
+          "provider": "codex"
+        },
+        {
+          "member_id": "child",
+          "role_id": "child-role",
+          "provider": "codex",
+          "parent_member_id": "parent"
+        },
+        {
+          "member_id": "child-no-msg",
+          "role_id": "child-empty",
+          "provider": "codex",
+          "parent_member_id": "parent"
+        }
+      ],
+      "concurrency": {
+        "per_provider": {
+          "claude": 1,
+          "codex": 4
+        },
+        "expiry_minutes": 30
+      }
+    },
+    "cases": [
+      {
+        "name": "child_to_scoped_peer_a",
+        "from": "child",
+        "to": "peer-a",
+        "ancestor_active": true,
+        "expected_allowed": true
+      },
+      {
+        "name": "child_to_direct_parent_exception",
+        "from": "child",
+        "to": "parent",
+        "ancestor_active": true,
+        "expected_allowed": true
+      },
+      {
+        "name": "child_to_orchestrator_exception",
+        "from": "child",
+        "to": "lead",
+        "ancestor_active": true,
+        "expected_allowed": true
+      },
+      {
+        "name": "child_to_unscoped_peer_b_denied",
+        "from": "child",
+        "to": "peer-b",
+        "ancestor_active": true,
+        "expected_allowed": false,
+        "expected_error": "forbidden"
+      },
+      {
+        "name": "child_without_explicit_grant_to_parent_denied",
+        "from": "child-no-msg",
+        "to": "parent",
+        "ancestor_active": true,
+        "expected_allowed": false,
+        "expected_error": "forbidden"
+      },
+      {
+        "name": "child_exception_revoked_when_parent_unbound",
+        "from": "child",
+        "to": "parent",
+        "ancestor_active": false,
+        "expected_allowed": false,
+        "expected_error": "forbidden"
+      }
+    ]
+  },
+  "expected": {
+    "all_cases_match": true
+  }
+}

@@ -1,0 +1,101 @@
+{
+  "id": "state-machine-stale-lease-epoch-fencing",
+  "spec_section": "6, 7.1, 8",
+  "applies_to": "kernel",
+  "description": "Fencing by lease_epoch: stale driver.report(lease_epoch=1) after re-lease at lease_epoch=2 MUST return stale_lease without altering state; late report for current lease_epoch=2 after kernel restart within 60,000 ms grace IS accepted. [V1-SEC-06, V1-SEC-10, V1-SEC-15, ATK-006, ATK-014, ATK-016]",
+  "input": {
+    "driver_capabilities": [
+      "ack",
+      "idempotent_deliver"
+    ],
+    "initial_state": {
+      "delivery_id": "dlv_0123456789ABCDEFGHJKMNPQRS",
+      "state": "dispatching",
+      "outcome_unknown": false,
+      "lease_epoch": 1
+    },
+    "steps": [
+      {
+        "name": "retryable_refusal_epoch_1",
+        "method": "driver.report",
+        "params": {
+          "delivery_id": "dlv_0123456789ABCDEFGHJKMNPQRS",
+          "lease_epoch": 1,
+          "outcome": {
+            "kind": "refused",
+            "retryable": true
+          }
+        }
+      },
+      {
+        "name": "re_lease_epoch_2",
+        "method": "driver.lease",
+        "params": {
+          "max": 1
+        }
+      },
+      {
+        "name": "stale_report_epoch_1",
+        "method": "driver.report",
+        "params": {
+          "delivery_id": "dlv_0123456789ABCDEFGHJKMNPQRS",
+          "lease_epoch": 1,
+          "outcome": {
+            "kind": "handed_off"
+          }
+        }
+      },
+      {
+        "name": "restart_within_grace",
+        "op": "kernel_restart_within_grace"
+      },
+      {
+        "name": "late_current_report_epoch_2",
+        "method": "driver.report",
+        "params": {
+          "delivery_id": "dlv_0123456789ABCDEFGHJKMNPQRS",
+          "lease_epoch": 2,
+          "outcome": {
+            "kind": "handed_off"
+          }
+        }
+      }
+    ]
+  },
+  "expected": {
+    "step_expectations": [
+      {
+        "name": "retryable_refusal_epoch_1",
+        "accepted": true,
+        "state": "queued",
+        "lease_epoch": 1
+      },
+      {
+        "name": "re_lease_epoch_2",
+        "accepted": true,
+        "state": "dispatching",
+        "lease_epoch": 2,
+        "delivery_id": "dlv_0123456789ABCDEFGHJKMNPQRS"
+      },
+      {
+        "name": "stale_report_epoch_1",
+        "accepted": false,
+        "error_code": "stale_lease",
+        "state": "dispatching",
+        "lease_epoch": 2
+      },
+      {
+        "name": "restart_within_grace",
+        "accepted": true,
+        "state": "dispatching",
+        "lease_epoch": 2
+      },
+      {
+        "name": "late_current_report_epoch_2",
+        "accepted": true,
+        "state": "handed_off",
+        "lease_epoch": 2
+      }
+    ]
+  }
+}

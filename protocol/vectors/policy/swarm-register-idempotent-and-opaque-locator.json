@@ -1,0 +1,78 @@
+{
+  "id": "policy-swarm-register-idempotent-and-opaque-locator",
+  "spec_section": "2, 7.1",
+  "applies_to": "kernel",
+  "description": "swarm.register uses natural key (node, locator, team_id): identical retry & second registration return existing project_id/swarm_id (created=true then false), operation_id with altered params returns conflict, and opaque locator is never interpreted as a filesystem path. [V1-SEC-16, V1-SEC-18, ATK-012, ATK-018]",
+  "input": {
+    "caller": {
+      "principal": {
+        "kind": "operator",
+        "id": "op_0123456789ABCDEFGHJKMNPQRS"
+      }
+    },
+    "steps": [
+      {
+        "name": "register_initial",
+        "method": "swarm.register",
+        "params": {
+          "locator": "opaque-project-handle-A",
+          "team_id": "core-swarm",
+          "operation_id": "reg-op-1"
+        }
+      },
+      {
+        "name": "register_same_natural_key_new_op",
+        "method": "swarm.register",
+        "params": {
+          "locator": "opaque-project-handle-A",
+          "team_id": "core-swarm",
+          "operation_id": "reg-op-2"
+        }
+      },
+      {
+        "name": "register_same_op_id_different_params",
+        "method": "swarm.register",
+        "params": {
+          "locator": "opaque-project-handle-B",
+          "team_id": "core-swarm",
+          "operation_id": "reg-op-1"
+        }
+      },
+      {
+        "name": "register_different_team_same_locator_reuses_project",
+        "method": "swarm.register",
+        "params": {
+          "locator": "opaque-project-handle-A",
+          "team_id": "second-swarm",
+          "operation_id": "reg-op-3"
+        }
+      }
+    ]
+  },
+  "expected": {
+    "step_expectations": [
+      {
+        "name": "register_initial",
+        "created": true,
+        "project_id_matches": "^proj_[0-7][0-9A-HJKMNP-TV-Z]{25}$",
+        "swarm_id_matches": "^swarm_[0-7][0-9A-HJKMNP-TV-Z]{25}$"
+      },
+      {
+        "name": "register_same_natural_key_new_op",
+        "created": false,
+        "same_project_id_as": "register_initial",
+        "same_swarm_id_as": "register_initial"
+      },
+      {
+        "name": "register_same_op_id_different_params",
+        "error_code": "conflict"
+      },
+      {
+        "name": "register_different_team_same_locator_reuses_project",
+        "created": true,
+        "same_project_id_as": "register_initial",
+        "different_swarm_id_from": "register_initial"
+      }
+    ]
+  }
+}

@@ -1,0 +1,32 @@
+{
+  "id": "errors-busy-missing-retry-after",
+  "spec_section": "6",
+  "applies_to": "client",
+  "description": "busy error missing non-negative data.retry_after_ms MUST be rejected as malformed protocol_error. [V1-SEC-13, ATK-010]",
+  "input": {
+    "responses": [
+      {
+        "id": 1,
+        "error": {
+          "code": "busy",
+          "message": "Busy"
+        }
+      },
+      {
+        "id": 2,
+        "error": {
+          "code": "busy",
+          "message": "Busy",
+          "data": {
+            "retry_after_ms": -5
+          }
+        }
+      }
+    ]
+  },
+  "expected": {
+    "all_rejected": true,
+    "error_code": "protocol_error",
+    "close_connection": true
+  }
+}

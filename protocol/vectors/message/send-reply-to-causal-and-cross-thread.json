@@ -1,0 +1,101 @@
+{
+  "id": "message-send-reply-to-causal-and-cross-thread",
+  "spec_section": "7.1",
+  "applies_to": "kernel",
+  "description": "SPEC §7.1:221 & ADR 034151 §2 — visible same-thread and cross-thread reply_to are accepted; forward, self/current-seq, missing, and unauthorized third-party reply_to all fail identically with not_found without advancing origin_seq. [V1-SEC-09, V1-SEC-14, ATK-007, ATK-015]",
+  "input": {
+    "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+    "committed_messages": [
+      {
+        "message_id": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "origin_node": "node_0123456789ABCDEFGHJKMNPQRS",
+          "origin_seq": 1
+        },
+        "from": "alice",
+        "to": "bob",
+        "thread_id": "thread-a"
+      },
+      {
+        "message_id": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "origin_node": "node_0123456789ABCDEFGHJKMNPQRS",
+          "origin_seq": 2
+        },
+        "from": "alice",
+        "to": "charlie",
+        "thread_id": "thread-b"
+      }
+    ],
+    "cases": [
+      {
+        "name": "bob_cites_visible_msg1_same_thread",
+        "sender": "bob",
+        "to": "alice",
+        "thread_id": "thread-a",
+        "reply_to": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "origin_node": "node_0123456789ABCDEFGHJKMNPQRS",
+          "origin_seq": 1
+        },
+        "accepted": true
+      },
+      {
+        "name": "bob_cites_visible_msg1_cross_thread",
+        "sender": "bob",
+        "to": "charlie",
+        "thread_id": "thread-c",
+        "reply_to": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "origin_node": "node_0123456789ABCDEFGHJKMNPQRS",
+          "origin_seq": 1
+        },
+        "accepted": true
+      },
+      {
+        "name": "bob_cites_unauthorized_msg2",
+        "sender": "bob",
+        "to": "alice",
+        "thread_id": "thread-a",
+        "reply_to": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "origin_node": "node_0123456789ABCDEFGHJKMNPQRS",
+          "origin_seq": 2
+        },
+        "accepted": false,
+        "error_code": "not_found"
+      },
+      {
+        "name": "bob_cites_nonexistent_msg9999",
+        "sender": "bob",
+        "to": "alice",
+        "thread_id": "thread-a",
+        "reply_to": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "origin_node": "node_0123456789ABCDEFGHJKMNPQRS",
+          "origin_seq": 9999
+        },
+        "accepted": false,
+        "error_code": "not_found"
+      },
+      {
+        "name": "bob_cites_forward_msg_seq_5",
+        "sender": "bob",
+        "to": "alice",
+        "thread_id": "thread-a",
+        "reply_to": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "origin_node": "node_0123456789ABCDEFGHJKMNPQRS",
+          "origin_seq": 5
+        },
+        "accepted": false,
+        "error_code": "not_found"
+      }
+    ]
+  },
+  "expected": {
+    "all_cases_match": true,
+    "unauthorized_and_nonexistent_indistinguishable": true,
+    "failed_sends_consume_zero_seq": true
+  }
+}

@@ -1,0 +1,16 @@
+{
+  "id": "framing-trailing-garbage",
+  "spec_section": "3",
+  "applies_to": "both",
+  "description": "Payload containing trailing non-whitespace bytes after top-level JSON object within declared L MUST fail with protocol_error. [V1-SEC-12, ATK-009]",
+  "input": {
+    "phase": "post_auth",
+    "max_frame": 1048576,
+    "frame_hex": "0000005f7b226964223a312c226d6574686f64223a22706f6c6963792e676574222c22706172616d73223a7b22737761726d5f6964223a22737761726d5f3031323334353637383941424344454647484a4b4d4e50515253227d7d747261696c696e67"
+  },
+  "expected": {
+    "accept": false,
+    "error_code": "protocol_error",
+    "close_connection": true
+  }
+}

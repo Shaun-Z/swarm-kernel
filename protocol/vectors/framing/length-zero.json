@@ -1,0 +1,16 @@
+{
+  "id": "framing-length-zero",
+  "spec_section": "3",
+  "applies_to": "both",
+  "description": "Frame with 4-byte length L=0 is a protocol_error and closes the connection. [V1-SEC-12, ATK-009]",
+  "input": {
+    "phase": "pre_auth",
+    "max_frame": 16384,
+    "frame_hex": "00000000"
+  },
+  "expected": {
+    "accept": false,
+    "error_code": "protocol_error",
+    "close_connection": true
+  }
+}

@@ -1,0 +1,30 @@
+{
+  "id": "handshake-method-before-hello",
+  "spec_section": "5, 6",
+  "applies_to": "kernel",
+  "description": "Calling an application method (policy.get) before hello MUST fail with protocol_error and close connection. [V1-SEC-02, V1-SEC-03, ATK-002]",
+  "input": {
+    "context": {
+      "kernel_supported_versions": [
+        "0.1"
+      ]
+    },
+    "steps": [
+      {
+        "direction": "client_to_kernel",
+        "frame": {
+          "id": 1,
+          "method": "policy.get",
+          "params": {
+            "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS"
+          }
+        }
+      }
+    ]
+  },
+  "expected": {
+    "authenticated": false,
+    "error_code": "protocol_error",
+    "close_connection": true
+  }
+}

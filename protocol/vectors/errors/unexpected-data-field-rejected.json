@@ -1,0 +1,45 @@
+{
+  "id": "errors-unexpected-data-field-rejected",
+  "spec_section": "6",
+  "applies_to": "client",
+  "description": "schema/error.json:35-38 — error codes other than unsupported_version and busy MUST NOT carry a 'data' object. [V1-SEC-12, V1-SEC-14, ATK-009, ATK-015]",
+  "input": {
+    "responses": [
+      {
+        "id": 1,
+        "error": {
+          "code": "forbidden",
+          "message": "Denied",
+          "data": {
+            "reason": "grant_missing"
+          }
+        }
+      },
+      {
+        "id": 2,
+        "error": {
+          "code": "not_found",
+          "message": "Missing",
+          "data": {
+            "thread_id": "secret-thread"
+          }
+        }
+      },
+      {
+        "id": 3,
+        "error": {
+          "code": "internal",
+          "message": "Failed",
+          "data": {
+            "path": "/home/user/.swarm"
+          }
+        }
+      }
+    ]
+  },
+  "expected": {
+    "all_rejected": true,
+    "error_code": "protocol_error",
+    "close_connection": true
+  }
+}

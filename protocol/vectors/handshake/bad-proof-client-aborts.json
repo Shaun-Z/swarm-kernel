@@ -1,0 +1,55 @@
+{
+  "id": "handshake-bad-proof-client-aborts",
+  "spec_section": "5",
+  "applies_to": "client",
+  "description": "When kernel returns invalid HMAC proof in hello result, client MUST close connection immediately without sending auth or any token. [V1-SEC-02, V1-SEC-18, ATK-011]",
+  "input": {
+    "context": {
+      "discovery_file": {
+        "versions": [
+          "0.1"
+        ],
+        "kernel_instance_id": "inst_0123456789ABCDEFGHJKMNPQRS",
+        "discovery_secret": "VVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVU"
+      },
+      "client_token_not_yet_sent": "MzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzM"
+    },
+    "steps": [
+      {
+        "direction": "client_to_kernel",
+        "frame": {
+          "id": 1,
+          "method": "hello",
+          "params": {
+            "versions": [
+              "0.1"
+            ],
+            "role": "driver",
+            "capabilities": [],
+            "client_nonce": "ERERERERERERERERERERERERERERERERERERERERERE"
+          }
+        }
+      },
+      {
+        "direction": "kernel_to_client",
+        "frame": {
+          "id": 1,
+          "result": {
+            "version": "0.1",
+            "kernel_instance_id": "inst_0123456789ABCDEFGHJKMNPQRS",
+            "node_id": "node_0123456789ABCDEFGHJKMNPQRS",
+            "server_nonce": "IiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiI",
+            "capabilities": [],
+            "max_frame": 1048576,
+            "proof": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+          }
+        }
+      }
+    ]
+  },
+  "expected": {
+    "authenticated": false,
+    "client_frames_sent_after": [],
+    "close_connection": true
+  }
+}

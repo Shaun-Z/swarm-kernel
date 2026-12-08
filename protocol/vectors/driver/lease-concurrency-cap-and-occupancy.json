@@ -1,0 +1,117 @@
+{
+  "id": "driver-lease-concurrency-cap-and-occupancy",
+  "spec_section": "7.1",
+  "applies_to": "kernel",
+  "description": "SPEC §7.1:191,245-246 & schema/driver.json — per_provider concurrency cap + driver.occupancy hold leases while busy (running/awaiting_permission/initializing), release on idle, ignore stale/unknown sessions returning {}, enforce max 1..64, and forbid non-driver callers. [V1-SEC-13, ATK-010]",
+  "input": {
+    "per_provider_codex_cap": 1,
+    "steps": [
+      {
+        "name": "operator_forbidden",
+        "caller_role": "operator",
+        "method": "driver.lease",
+        "params": {
+          "max": 1
+        }
+      },
+      {
+        "name": "max_65_invalid",
+        "caller_role": "driver",
+        "method": "driver.lease",
+        "params": {
+          "max": 65
+        }
+      },
+      {
+        "name": "occupancy_busy_and_unknown_ignored",
+        "caller_role": "driver",
+        "method": "driver.occupancy",
+        "params": {
+          "sessions": [
+            {
+              "session": {
+                "session_id": "sess_2123456789ABCDEFGHJKMNPQRS",
+                "epoch": 1
+              },
+              "state": "running"
+            },
+            {
+              "session": {
+                "session_id": "sess_3123456789ABCDEFGHJKMNPQRS",
+                "epoch": 99
+              },
+              "state": "idle"
+            }
+          ]
+        }
+      },
+      {
+        "name": "lease_blocked_while_busy",
+        "caller_role": "driver",
+        "method": "driver.lease",
+        "params": {
+          "max": 16
+        }
+      },
+      {
+        "name": "occupancy_idle",
+        "caller_role": "driver",
+        "method": "driver.occupancy",
+        "params": {
+          "sessions": [
+            {
+              "session": {
+                "session_id": "sess_2123456789ABCDEFGHJKMNPQRS",
+                "epoch": 1
+              },
+              "state": "idle"
+            }
+          ]
+        }
+      },
+      {
+        "name": "lease_succeeds_after_idle",
+        "caller_role": "driver",
+        "method": "driver.lease",
+        "params": {
+          "max": 1
+        }
+      }
+    ]
+  },
+  "expected": {
+    "step_expectations": [
+      {
+        "name": "operator_forbidden",
+        "error_code": "forbidden"
+      },
+      {
+        "name": "max_65_invalid",
+        "error_code": "invalid_params"
+      },
+      {
+        "name": "occupancy_busy_and_unknown_ignored",
+        "result": {}
+      },
+      {
+        "name": "lease_blocked_while_busy",
+        "leases": []
+      },
+      {
+        "name": "occupancy_idle",
+        "result": {}
+      },
+      {
+        "name": "lease_succeeds_after_idle",
+        "lease_count": 1,
+        "expected_fields": [
+          "delivery_id",
+          "lease_epoch",
+          "lease_ttl_ms",
+          "message",
+          "recipient"
+        ]
+      }
+    ]
+  }
+}

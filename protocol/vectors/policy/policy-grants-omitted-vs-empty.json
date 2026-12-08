@@ -1,0 +1,70 @@
+{
+  "id": "policy-policy-grants-omitted-vs-empty",
+  "spec_section": "7.1",
+  "applies_to": "kernel",
+  "description": "ADR 034149 §3 rule 1 & schema/policy.json:88 — absent 'grants' allows messaging all peers, while 'grants: []' grants nothing (message.send -> forbidden). [V1-SEC-04, V1-SEC-05, ATK-004, ATK-005]",
+  "input": {
+    "policy": {
+      "format": 1,
+      "orchestrator_member_id": "lead",
+      "roles": [
+        {
+          "role_id": "default-role"
+        },
+        {
+          "role_id": "empty-role",
+          "grants": []
+        }
+      ],
+      "members": [
+        {
+          "member_id": "lead",
+          "role_id": "default-role",
+          "provider": "claude"
+        },
+        {
+          "member_id": "alice",
+          "role_id": "default-role",
+          "provider": "codex"
+        },
+        {
+          "member_id": "bob",
+          "role_id": "empty-role",
+          "provider": "codex"
+        }
+      ],
+      "concurrency": {
+        "per_provider": {
+          "claude": 1,
+          "codex": 1
+        },
+        "expiry_minutes": 30
+      }
+    },
+    "cases": [
+      {
+        "name": "omitted_grants_alice_to_bob",
+        "from": "alice",
+        "to": "bob",
+        "expected_allowed": true
+      },
+      {
+        "name": "empty_grants_bob_to_alice",
+        "from": "bob",
+        "to": "alice",
+        "expected_allowed": false,
+        "expected_error": "forbidden"
+      },
+      {
+        "name": "empty_grants_bob_to_orchestrator",
+        "from": "bob",
+        "to": "lead",
+        "expected_allowed": false,
+        "expected_error": "forbidden"
+      }
+    ]
+  },
+  "expected": {
+    "all_cases_match": true
+  }
+}

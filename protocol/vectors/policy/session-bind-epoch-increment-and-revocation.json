@@ -1,0 +1,108 @@
+{
+  "id": "policy-session-bind-epoch-increment-and-revocation",
+  "spec_section": "7.1",
+  "applies_to": "kernel",
+  "description": "session.bind increments epoch per member and returns the revoked previous epoch; unknown member returns not_found; operator caller returns forbidden; operation_id is idempotent/conflict-checked. [V1-SEC-03, V1-SEC-15, ATK-002, ATK-014]",
+  "input": {
+    "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+    "steps": [
+      {
+        "name": "bind_first_epoch",
+        "caller_role": "driver",
+        "method": "session.bind",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "member_id": "alice",
+          "binding": {
+            "kind": "paseo",
+            "agent_id": "ag-alice-1"
+          },
+          "operation_id": "bind-1"
+        }
+      },
+      {
+        "name": "bind_retry_same_op",
+        "caller_role": "driver",
+        "method": "session.bind",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "member_id": "alice",
+          "binding": {
+            "kind": "paseo",
+            "agent_id": "ag-alice-1"
+          },
+          "operation_id": "bind-1"
+        }
+      },
+      {
+        "name": "bind_re_bind_revokes_epoch_1",
+        "caller_role": "driver",
+        "method": "session.bind",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "member_id": "alice",
+          "binding": {
+            "kind": "paseo",
+            "agent_id": "ag-alice-2"
+          },
+          "operation_id": "bind-2"
+        }
+      },
+      {
+        "name": "bind_unknown_member",
+        "caller_role": "driver",
+        "method": "session.bind",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "member_id": "ghost",
+          "binding": {
+            "kind": "paseo",
+            "agent_id": "ag-ghost"
+          },
+          "operation_id": "bind-3"
+        }
+      },
+      {
+        "name": "bind_operator_forbidden",
+        "caller_role": "operator",
+        "method": "session.bind",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "member_id": "alice",
+          "binding": {
+            "kind": "paseo",
+            "agent_id": "ag-op"
+          },
+          "operation_id": "bind-4"
+        }
+      }
+    ]
+  },
+  "expected": {
+    "step_expectations": [
+      {
+        "name": "bind_first_epoch",
+        "epoch": 1,
+        "revoked_absent": true
+      },
+      {
+        "name": "bind_retry_same_op",
+        "epoch": 1,
+        "revoked_absent": true
+      },
+      {
+        "name": "bind_re_bind_revokes_epoch_1",
+        "epoch": 2,
+        "revoked_epoch": 1
+      },
+      {
+        "name": "bind_unknown_member",
+        "error_code": "not_found"
+      },
+      {
+        "name": "bind_operator_forbidden",
+        "error_code": "forbidden"
+      }
+    ]
+  }
+}

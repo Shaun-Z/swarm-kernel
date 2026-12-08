@@ -1,0 +1,49 @@
+{
+  "id": "state-machine-illegal-from-queued",
+  "spec_section": "8",
+  "applies_to": "kernel",
+  "description": "All 5 unconditionally illegal transitions from queued ({admitted,queued,handed_off,failed,consumed}) plus both outcome_unknown guard violations MUST be refused. [V1-SEC-10, ATK-008, ATK-016]",
+  "input": {
+    "transitions": [
+      {
+        "from": "queued",
+        "outcome_unknown": false,
+        "to": "admitted"
+      },
+      {
+        "from": "queued",
+        "outcome_unknown": false,
+        "to": "queued"
+      },
+      {
+        "from": "queued",
+        "outcome_unknown": false,
+        "to": "handed_off"
+      },
+      {
+        "from": "queued",
+        "outcome_unknown": false,
+        "to": "failed"
+      },
+      {
+        "from": "queued",
+        "outcome_unknown": false,
+        "to": "consumed"
+      },
+      {
+        "from": "queued",
+        "outcome_unknown": true,
+        "to": "expired"
+      },
+      {
+        "from": "queued",
+        "outcome_unknown": false,
+        "to": "uncertain"
+      }
+    ]
+  },
+  "expected": {
+    "all_rejected": true,
+    "internal_error_if_kernel_attempted": true
+  }
+}

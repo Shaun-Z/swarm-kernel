@@ -1,0 +1,29 @@
+{
+  "id": "errors-unknown-error-code-rejected",
+  "spec_section": "4, 6",
+  "applies_to": "client",
+  "description": "Error responses carrying non-canonical string code ('unknown_error') or numeric JSON-RPC code (-32600) MUST be treated as protocol_error and close. [V1-SEC-12, ATK-009]",
+  "input": {
+    "responses": [
+      {
+        "id": 1,
+        "error": {
+          "code": "unknown_error",
+          "message": "Unknown"
+        }
+      },
+      {
+        "id": 2,
+        "error": {
+          "code": -32600,
+          "message": "Legacy numeric code"
+        }
+      }
+    ]
+  },
+  "expected": {
+    "all_rejected": true,
+    "error_code": "protocol_error",
+    "close_connection": true
+  }
+}

@@ -1,0 +1,66 @@
+{
+  "id": "driver-delivery-resolve-operator-guards",
+  "spec_section": "6, 7.1, 8",
+  "applies_to": "kernel",
+  "description": "SPEC §7.1:275-280 & schema/delivery.json — delivery.resolve rejects non-uncertain states (conflict), abandon with accept_duplicate (invalid_params), requeue without accept_duplicate on non-idempotent driver (conflict), driver caller (forbidden), and enforces operation_id idempotency/conflict. [V1-SEC-10, V1-SEC-11, ATK-006, ATK-016]",
+  "input": {
+    "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+    "cases": [
+      {
+        "name": "resolve_when_queued",
+        "state": "queued",
+        "caller_role": "operator",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "delivery_id": "dlv_0123456789ABCDEFGHJKMNPQRS",
+          "action": "abandon",
+          "operation_id": "r1"
+        },
+        "expected_error": "conflict"
+      },
+      {
+        "name": "abandon_with_accept_duplicate",
+        "state": "uncertain",
+        "caller_role": "operator",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "delivery_id": "dlv_0123456789ABCDEFGHJKMNPQRS",
+          "action": "abandon",
+          "accept_duplicate": true,
+          "operation_id": "r2"
+        },
+        "expected_error": "invalid_params"
+      },
+      {
+        "name": "requeue_non_idempotent_no_flag",
+        "state": "uncertain",
+        "driver_capabilities": [
+          "ack"
+        ],
+        "caller_role": "operator",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "delivery_id": "dlv_0123456789ABCDEFGHJKMNPQRS",
+          "action": "requeue",
+          "operation_id": "r3"
+        },
+        "expected_error": "conflict"
+      },
+      {
+        "name": "driver_cannot_resolve",
+        "state": "uncertain",
+        "caller_role": "driver",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "delivery_id": "dlv_0123456789ABCDEFGHJKMNPQRS",
+          "action": "abandon",
+          "operation_id": "r4"
+        },
+        "expected_error": "forbidden"
+      }
+    ]
+  },
+  "expected": {
+    "all_cases_match": true
+  }
+}

@@ -1,0 +1,36 @@
+{
+  "id": "policy-policy-out-of-scope-swarm-not-found",
+  "spec_section": "7.1",
+  "applies_to": "kernel",
+  "description": "SPEC §7.1:174 — operator or driver acting on a swarm_id outside its auth scopes MUST receive indistinguishable not_found. [V1-SEC-03, V1-SEC-14, ATK-002, ATK-015]",
+  "input": {
+    "auth_scopes": [
+      "swarm_0123456789ABCDEFGHJKMNPQRS"
+    ],
+    "calls": [
+      {
+        "role": "operator",
+        "method": "policy.get",
+        "params": {
+          "swarm_id": "swarm_0987654321ABCDEFGHJKMNPQRS"
+        }
+      },
+      {
+        "role": "driver",
+        "method": "session.bind",
+        "params": {
+          "swarm_id": "swarm_0987654321ABCDEFGHJKMNPQRS",
+          "member_id": "alice",
+          "binding": {
+            "kind": "paseo",
+            "agent_id": "ag-1"
+          },
+          "operation_id": "oos-1"
+        }
+      }
+    ]
+  },
+  "expected": {
+    "all_error_code": "not_found"
+  }
+}

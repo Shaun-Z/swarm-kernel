@@ -1,0 +1,54 @@
+{
+  "id": "handshake-version-not-in-client-list-client-aborts",
+  "spec_section": "5",
+  "applies_to": "client",
+  "description": "SPEC §5.2 check #2: if kernel responds with a downgraded version not in client's hello.versions (even with valid proof), client MUST send nothing and close. [V1-SEC-17, ATK-013]",
+  "input": {
+    "context": {
+      "discovery_file": {
+        "versions": [
+          "0.1"
+        ],
+        "kernel_instance_id": "inst_0123456789ABCDEFGHJKMNPQRS",
+        "discovery_secret": "VVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVU"
+      }
+    },
+    "steps": [
+      {
+        "direction": "client_to_kernel",
+        "frame": {
+          "id": 1,
+          "method": "hello",
+          "params": {
+            "versions": [
+              "0.1"
+            ],
+            "role": "driver",
+            "capabilities": [],
+            "client_nonce": "ERERERERERERERERERERERERERERERERERERERERERE"
+          }
+        }
+      },
+      {
+        "direction": "kernel_to_client",
+        "frame": {
+          "id": 1,
+          "result": {
+            "version": "0.0",
+            "kernel_instance_id": "inst_0123456789ABCDEFGHJKMNPQRS",
+            "node_id": "node_0123456789ABCDEFGHJKMNPQRS",
+            "server_nonce": "IiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiI",
+            "capabilities": [],
+            "max_frame": 1048576,
+            "proof": "tFv-OWtdAPEyR_8WF0VWoLjzV7VktOM3A2MSuC4ecxQ"
+          }
+        }
+      }
+    ]
+  },
+  "expected": {
+    "authenticated": false,
+    "client_frames_sent_after": [],
+    "close_connection": true
+  }
+}

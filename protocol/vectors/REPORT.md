@@ -1,0 +1,100 @@
+> **Channel notice (verifier):** `team_send_message` (and `send_agent_prompt`) remain unavailable in this harness (`antigravity-cli` without "Share Paseo tools with Antigravity"); per Lead's `#37` instructions, this dated `REPORT` is placed in `kernel/protocol/vectors/REPORT.md` and the human has been notified in the verifier conversation.
+
+## REPORT — 2026-12-08 (TASK P1-3, Complete Tranche 1 + Tranche 2, Reconciled with `1e1bd6c`, `#47`, `#49`)
+
+- **Related Task**: `P1-3` (re: `#37`, `#41`, `#47`, `#49`, commit `1e1bd6c`, thread `p1-vectors`)
+- **Owner**: `verifier` (Security Verifier)
+- **Deliverables** (`kernel/protocol/vectors/`, uncommitted on local branch `com-kernel`):
+  - `framing/*.json`: **22** vectors
+  - `handshake/*.json`: **17** vectors (reconciled to `1e1bd6c` `SPEC §5` + `handshake.json`, incl. HMAC-SHA256 `proof` golden vector)
+  - `errors/*.json`: **13** vectors (reconciled to `SPEC §4, §6` + `envelope.json` + `error.json`)
+  - `state-machine/*.json`: **16** vectors (reconciled to `SPEC §7.1, §8` + `driver.json` + `delivery.json` + `#41`)
+  - `policy/*.json`: **10** vectors (`policy.json`, `session.json`, `common.json`, `ADR 034149 §3`, `#49`)
+  - `message/*.json`: **8** vectors (`message.json`, `common.json`, `SPEC §3.5, §7.1`, `#47`, `#49`)
+  - `driver/*.json`: **8** vectors (`driver.json`, `delivery.json`, `events.json`, `SPEC §7.1, §8, §9`, `#47`, `#49`)
+  - Total: **94 conformance vector JSON files** + this `REPORT.md` (**95 files** total)
+- **Normative Sources Read**:
+  - `kernel/protocol/SPEC.md` (`0.1-draft` at `1e1bd6c`)
+  - All 10 committed JSON Schema 2020-12 files under `kernel/protocol/schema/` (`common.json`, `envelope.json`, `error.json`, `handshake.json`, `policy.json`, `session.json`, `message.json`, `driver.json`, `delivery.json`, `events.json` at `1e1bd6c`)
+  - `.forge/adr/261208-034149`..`034153` (`b5db3c7` / `ac1e0c0`)
+  - `kernel/docs/threat-model.md` (committed `c8d6745` baseline for `V1-SEC-01`–`V1-SEC-18` and `ATK-001`–`ATK-019`; pre-existing uncommitted `#30` edits untouched)
+
+---
+
+### Coverage Summary Across All 7 Areas (`#37` + `#41` + `1e1bd6c` + `V1-SEC`)
+
+1. **`framing/` (22 vectors — `SPEC.md §3, §4`, `ADR 034150 §2, §4`)**
+   - `valid-minimal-request`, `valid-utf8-multibyte-length` (`中文😀` = 10 UTF-8 bytes vs. 4 UTF-16 code units), `valid-surrogate-pair-escaped` (`\ud83d\ude00` positive control).
+   - Length/pre-alloc guards: `length-zero` (`L=0`), `preauth-limit-exact` (`L=16384`), `preauth-limit-exceeded` (`L=16385`), `postauth-max-plus-one` (`L=1048577`), `postauth-negotiated-max-plus-one` (`max_frame=16384`, `L=16385`), `uint32-max-no-allocation` (`0xFFFFFFFF`), `truncated-header` (3 bytes + EOF), `truncated-payload` (`L=20`, 6 bytes + EOF).
+   - I-JSON (`RFC 7493`) & structural bounds: `duplicate-keys-top-level`, `duplicate-keys-nested-escaped` (`"a"` vs. `"\u0061"`), `invalid-utf8` (`0xff 0xfe`), `lone-surrogate-raw` (`0xed 0xa0 0x80`), `lone-surrogate-escaped-high` (`\ud800`), `lone-surrogate-escaped-low` (`\udc00`), `nesting-depth-32-accepted`, `nesting-depth-33-rejected`, `non-object-top-level-array`, `non-object-top-level-primitive`, `trailing-garbage`.
+
+2. **`handshake/` (17 vectors — `SPEC.md §1, §3, §4, §5, §6`, `handshake.json`, `common.json`)**
+   - Golden transcript & auth: `valid-proof-and-auth` (verifies exact length-prefixed `swarm-kernel/hello-proof/1` transcript bytes, HMAC-SHA256 `proof = D9PEAyyCuqjqRl2Y-yaY9j52RYP75i8uf1ZtEG9uYUY`, bytewise-sorted accepted capability subset dropping `consumed`/`withdraw`/`future_unknown`, and bearer token authentication).
+   - Mandatory order & client proof verification: `auth-before-hello`, `credential-in-hello-params`, `bad-proof-client-aborts`, `missing-proof-client-aborts`, `stale-instance-id-client-aborts` (valid HMAC over mismatched `inst_...` still rejected at check #1), `version-not-in-client-list-client-aborts` (`SPEC §5.2:118` check #2 even with valid HMAC), `max-frame-out-of-bounds-client-aborts` (`> 1048576` and `< 16384`).
+   - Version negotiation, role checks, & encoding: `unsupported-version`, `unsupported-version-downgrade-0-0`, `method-before-hello`, `method-after-hello-before-auth`, `bad-token-unauthenticated` (`must_not_contain_secret: true`), `reserved-roles-session-observer-unauthenticated` (`SPEC §5:129`), `delegated-credential-unsupported` (`QUESTION-4a`), `invalid-role-rejected` (`peer_node` -> `invalid_params`), `non-canonical-base64url-rejected` (`=` padding, non-base64url alphabet, non-zero trailing pad bits).
+
+3. **`errors/` (13 vectors — `SPEC.md §4, §5, §6`, `envelope.json`, `error.json`)**
+   - `canonical-codes-envelope` (all 12 `SPEC §6` / `error.json` codes), `unknown-error-code-rejected` (`"unknown_error"` and `-32600`), `response-both-result-and-error`, `response-missing-result-and-error`, `invalid-envelope-id-and-params` (negative, string, `2^53`, array `params`, missing `method`, forbidden `"jsonrpc": "2.0"`), `unknown-params-member` (`invalid_params`), `duplicate-inflight-request-id`, `unsupported-version-missing-supported` (missing, non-array, empty `[]`), `busy-missing-retry-after`, `unexpected-data-field-rejected` (`error.json:35-38` forbids `data` on codes other than `unsupported_version` and `busy`), `not-found-indistinguishable`, `forbidden-no-existence-leak`, `corrupt-store-and-internal-no-leak`.
+
+4. **`state-machine/` (16 vectors — `SPEC.md §7.1, §8`, `ADR 034151 §3, §4, §5`, `#41`)**
+   - **64 / 64** coverage of the 8 × 8 transition matrix (`11` legal + `53` unconditionally illegal), updated to `1e1bd6c` wire payloads (`driver.report`, `driver.reconcile`, `delivery.resolve`, `accept_duplicate`, `60,000 ms` restart grace):
+     - `valid-happy-path-handed-off`, `valid-retryable-refusal-then-expired`, `valid-nonretryable-refusal-failed`, `outcome-unknown-deadline-must-become-uncertain` (`#41`), `outcome-unknown-auth-loss-must-become-uncertain` (`#41` + control), `outcome-unknown-cleared-by-retryable-refusal`, `restart-grace-without-idempotent-deliver`, `uncertain-allowed-exits`, `uncertain-forbidden-exits` (missing/`false` `accept_duplicate` -> `conflict`, non-operator -> `forbidden`, `reconcile(not_attempted)` -> stays `uncertain`), `illegal-from-admitted`, `illegal-from-queued`, `illegal-from-dispatching`, `illegal-from-terminal-states` (24 cases), `illegal-consumed-unreachable` (15 cases), `stale-lease-epoch-fencing`, `clock-rollback-does-not-extend-deadline`.
+
+5. **`policy/` (10 vectors — `policy.json`, `session.json`, `common.json`, `SPEC §2, §7.1`, `ADR 034149 §3`, `#49`)**
+   - `swarm-register-idempotent-and-opaque-locator`, `policy-commit-valid-and-jcs-digest` (exact RFC 8785 JCS SHA-256 `policy_digest`), `policy-commit-revision-conflict-and-op-idempotency`, `policy-commit-validation-errors` (duplicate member/role, unknown role/orchestrator/parent, self-parent, cycle), `policy-commit-unknown-scope-member-kept` (`SPEC §7.1:202` + `#49`: kept initially matching nothing, then allows `alice -> future-helper` once rev 2 adds member `future-helper`), `policy-grants-omitted-vs-empty`, `policy-delegation-ancestor-chain-and-parent-exception`, `policy-out-of-scope-swarm-not-found`, `session-bind-epoch-increment-and-revocation`, `identifier-validation-and-no-trim` (Crockford `[0-7][0-9A-HJKMNP-TV-Z]{25}`, no whitespace trim, path traversal/NUL rejection, case preservation).
+
+6. **`message/` (8 vectors — `message.json`, `common.json`, `SPEC §3.5, §7.1`, `#47`, `#49`)**
+   - `send-valid-admit-and-seq` (sequential `origin_seq`, opaque forged tags in `body`), `send-field-utf8-byte-and-control-limits` (3-byte & 4-byte UTF-8 `x-maxUtf8Bytes` exact boundaries on `summary` 480B, `thread_title` 240B, and `body` 196,608B where `code_points <= maxLength`, C0/C1/U+0000 checks, client pre-send escaped frame overflow), `send-stale-or-unknown-session-and-self-send`, `send-idempotency-retry-and-conflict` (survives `from.epoch` bump; scoped to `(swarm, sender, idempotency_key)`), `send-reply-to-causal-and-cross-thread`, `send-queue-backpressure-busy`, `read-acl-member-operator-driver` (`viewer` rules, non-transitive citations, Orchestrator no default extra read), `list-ordering-filter-and-pagination` (`limit` 1..200, cursor binding).
+
+7. **`driver/` (8 vectors — `driver.json`, `delivery.json`, `events.json`, `SPEC §7.1, §8, §9`, `#47`, `#49`)**
+   - `lease-fifo-per-pair-and-no-thread-barrier`, `lease-concurrency-cap-and-occupancy` (`max` 1..64, stale session occupancy ignored -> `{}`), `lease-ttl-expiry-lapse-rule` (`120,000 ms` monotonic), `report-wrong-driver-and-outcome-validation` (`reason` exact 256 UTF-8 byte 3-byte+1/4-byte accept and 257B/258B/260B reject + control checks), `reconcile-evidence-and-stale-sessions` (all 6 table cells + `stale_sessions`), `reconcile-missing-queue-row-is-unknown` (`#49`: `"absent"` rejected with `invalid_params`; missing queue row after handoff must report `"unknown"` and become `uncertain` without returning to `queued`; only durable pre-handoff `"not_attempted"` clears `outcome_unknown`), `delivery-resolve-operator-guards`, `events-envelope-and-scoping` (`delivery.available`, `message.state` scoping, client-sent event -> `protocol_error` + close).
+
+---
+
+### Numbered `QUESTION`s for Lead (Remaining Ambiguities & `1e1bd6c` Schema/SPEC Conflicts)
+
+*(Prior TBDs from `ac1e0c0` on `body` byte limits, `hello.proof` transcript encoding, grace period = `60,000 ms`, idempotency window = `7 days`, and `requeue` missing `accept_duplicate` = `conflict` were resolved in `1e1bd6c` and moved into conformance vectors above.)*
+
+- **`QUESTION-1` (`SPEC.md §3.4:54` — Nesting depth 32/33 counting rule)**:
+  Does nesting depth count the top-level `{` as level 1 (so root `{` -> `"params": {` -> 30 nested `[` = depth 32, and 31 nested `[` = depth 33), or root as depth 0? Also confirm objects `{}` and arrays `[]` count symmetrically. Vectors `framing/nesting-depth-32-accepted` and `framing/nesting-depth-33-rejected` use root = 1 and symmetric `{`/`[` counting.
+
+- **`QUESTION-2` (`SPEC.md §3.3, §4, §6:138` & `envelope.json:44-52` — Error frame vs. silent close when no request `id` is parsed)**:
+  When framing fails *before* a request `id` can be parsed (`L=0`, oversized `L` before allocation, truncated frame, invalid UTF-8, non-object `[1,2,3]`), `envelope.json:45-52` requires every `response_error` to have `id: uint53` (no `null` variant). Confirm that the kernel closes immediately without writing an error frame when no valid `id` exists.
+
+- **`QUESTION-3` (`SPEC.md §3.3:50`, `§5.1–5.2`, `handshake.json` vs. `ADR 034150 §2, §4`)**:
+  1. `SPEC.md §3.3:50` and `ADR 034150 §4:50` state `max_frame` can be negotiated downward during `hello`, yet neither `SPEC.md §5.1:88-92` nor `handshake.json:6-22` (`additionalProperties: false`) includes a client `max_frame` field in `hello.params`. Please add optional `max_frame` to `hello.params` (and transcript if intended) or clarify that only the server chooses `max_frame`.
+  2. Minor doc alignment: `SPEC.md §5.2:94` and `handshake.json:26` agree on `version`, whereas `ADR 034150 §2:35` still says `chosen_version`. Handshake vectors now use `version`.
+
+- **`QUESTION-4` (`handshake.json:37-44`, `SPEC.md §4, §5, §6` — `Delegated` auth schema conflict & handshake edge codes)**:
+  1. **(Schema conflict)** `SPEC.md §5:132` requires rejecting the `Delegated` credential form with `unsupported_credential`, yet `handshake.json:37-44` defines `auth.params` as `{"required": ["token"], "additionalProperties": false}` with no `Delegated` variant! A schema validator running before handler logic would reject any `Delegated` payload with `invalid_params` instead of `unsupported_credential`. Please either add a reserved `Delegated` branch to `auth.params` (`oneOf`) or specify that reserved auth fields map to `unsupported_credential`.
+  2. Clarify exact error codes for: `"token"` inside `hello.params` (`protocol_error` + close per `§4:81`/`§5:86` vs. `invalid_params` per `§4:82`), `"jsonrpc": "2.0"` at envelope top level (`protocol_error` per `envelope.json:33` vs. `invalid_params`), and whether `invalid_params` during `hello` closes the connection.
+
+- **`QUESTION-5` (`driver.json:120-123` & `SPEC.md §7.1:267-271` vs. `SPEC.md §8:299` & `ADR 034151 §3:44` — Missing `failed` reconcile evidence & `recipient` field name)**:
+  1. `SPEC.md §8:299` and `ADR 034151 §3:44` state *"driver reconcile evidence -> `handed_off` or `failed`"*, yet `SPEC.md §7.1:267-271` and `driver.json:122` only define `evidence: "handed_off" | "not_attempted" | "unknown"` (no `"failed"` variant). Should `driver.reconcile` add `"failed"` evidence (e.g., permanent session absence / harness permanent error) or should `SPEC.md §8:299` say `handed_off` only (with `failed` coming only from `driver.report` / `delivery.resolve(abandon)`)?
+  2. Minor doc alignment: `SPEC.md §7:163` summarizes `driver.lease` items with `recipient_binding`, whereas `driver.json:51-60` uses `recipient: {member_id, session, binding}`. Vectors use `driver.json`'s `recipient` shape.
+
+- **`QUESTION-6` (`SPEC.md §7.1:258, 261`, `§8:294, 307` & `ADR 034151 §3, §5` — Security CHALLENGE on clearing `outcome_unknown` & post-grace lease fencing)**:
+  1. **(Security CHALLENGE — `#41` interaction)**: `SPEC.md §7.1:258` and `§8:294` clear `outcome_unknown = false` on any definite `refused{retryable: true}`. Consider a delivery on a **non-`idempotent_deliver`** driver: attempt 1 (`lease_epoch: 1`) went `dispatching -> uncertain (outcome_unknown=true)` after grace expiry; an operator ran `delivery.resolve(action: "requeue", accept_duplicate: true)` -> `queued (outcome_unknown=true)`; attempt 2 (`lease_epoch: 2`) returns `refused{retryable: true}`. Clearing `outcome_unknown` to `false` loses the uncertainty from **attempt 1**, so subsequent deadline expiry emits `expired` (*"确定从未交出"*) even though attempt 1 may already have delivered! (`SPEC.md §7.1:270` already wisely distinguishes `not_attempted` so `uncertain` does not revert.) Recommend clearing `outcome_unknown` on `refused{retryable}` **only** when the driver declared `idempotent_deliver` OR no prior delivery attempt ever happened (only `not_attempted` occurred).
+  2. Confirm `SPEC.md §8:307` vs. `§7.1:255, 261`: when restart grace expires and moves a pre-restart `dispatching` lease (`lease_epoch = k`) to `queued` (`idempotent_deliver`) or `uncertain`, does `lease_epoch` advance/invalidate so a very late `driver.report(lease_epoch: k)` afterwards receives `stale_lease` rather than overwriting `uncertain`?
+
+---
+
+### Vector Runner Contract Summary
+
+Every file in `kernel/protocol/vectors/<area>/*.json` follows `SPEC.md §10` with 6 top-level keys (`id`, `spec_section`, `applies_to`, `description`, `input`, `expected`):
+- `framing/`: `{phase, max_frame, frame_hex, eof_after_bytes?}` -> `{accept, error_code, close_connection, reject_before_alloc?, decoded?}`. Malformed UTF-8/surrogates/duplicate keys sit strictly inside `frame_hex`.
+- `handshake/`: `{context, steps[] | cases[]}` -> `{authenticated, error_code?, close_connection?, kernel_response?, client_frames_sent_after?, transcript_hex?, proof?, principal?, scopes?}`.
+- `errors/`: `{responses | response | requests | request | next_request | probe_pair | scenarios}` -> envelope validity, `error_code`, `close_connection`, indistinguishability, zero secret/data leak.
+- `state-machine/`: `{driver_capabilities?, initial_state?, operations? | steps? | cases? | transitions?}` -> state sequence, `outcome_unknown`, `lease_epoch`, `delivery_id`, `audit_event_written`, or refused transitions.
+- `policy/`, `message/`, `driver/`: method call sequences (`method`, `params`, `caller_role`) & boundary tables matching `kernel/protocol/schema/*.json` (`1e1bd6c`).
+
+---
+
+### Verification Evidence (Observed After Final Edit)
+
+- **Host**: `Linux sandbox 6.12.75+rpt-rpi-2712 #1 SMP PREEMPT Debian 1:6.12.75-1+rpt1~bookworm aarch64` (Note: `npm` is absent from default `PATH`; Rust/TS implementation vector runners & vitest `ajv` schema validation per `#49` arrive in downstream tasks).
+- **Validator run** (`verify_p1_vectors.py` across all `kernel/protocol/vectors/*/*.json` and `kernel/protocol/schema/*.json`):
+  - **94 / 94** JSON vectors passed strict UTF-8 & I-JSON (no duplicate keys, no lone surrogates) parsing, `SPEC.md §10` 6-key structure, unique `<area>-<stem>` IDs, and `V1-SEC` / `ATK` traceability.
+  - All 10 `kernel/protocol/schema/*.json` files parsed cleanly; Crockford base32 IDs (`[0-7][0-9A-HJKMNP-TV-Z]{25}`), canonical `base64url32`, `sha256:` digests, `error.json` `data` restrictions, and `§3.5` 3-byte & 4-byte `x-maxUtf8Bytes` boundary inputs (`480/481/483/484`, `240/241/243/244`, `256/257/258/260`, `196608/196609`) verified.
+  - Recomputed cryptographic vectors matched: `handshake/valid-proof-and-auth` HMAC-SHA256 `proof = D9PEAyyCuqjqRl2Y-yaY9j52RYP75i8uf1ZtEG9uYUY`; `policy/policy-commit-valid-and-jcs-digest` RFC 8785 JCS `policy_digest = sha256:8014be5bdc3a74838313611494a9fb9ada2c4dc22599aa8c856e3c780079fcef`.
+  - Complete **64 / 64** 8 × 8 state-machine matrix (`11` legal + `53` unconditionally illegal), `#41` `outcome_unknown` rules, `#49` missing queue row -> `unknown` (`absent` rejected) & kept scope member activation, all 22 `framing/` byte/depth checks, and all 12 `SPEC §6` canonical error codes verified.

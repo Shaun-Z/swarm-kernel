@@ -1,0 +1,16 @@
+{
+  "id": "framing-non-object-top-level-array",
+  "spec_section": "3",
+  "applies_to": "kernel",
+  "description": "Kernel MUST reject non-object top-level JSON array [1,2,3] as protocol_error. [V1-SEC-12, ATK-009]",
+  "input": {
+    "phase": "post_auth",
+    "max_frame": 1048576,
+    "frame_hex": "000000075b312c322c335d"
+  },
+  "expected": {
+    "accept": false,
+    "error_code": "protocol_error",
+    "close_connection": true
+  }
+}

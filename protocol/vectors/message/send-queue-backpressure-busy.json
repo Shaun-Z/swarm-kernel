@@ -1,0 +1,31 @@
+{
+  "id": "message-send-queue-backpressure-busy",
+  "spec_section": "6, 7.1",
+  "applies_to": "both",
+  "description": "SPEC §7.1:226 & schema/error.json — exceeding per-sender/per-recipient/global queue cap MUST reject with busy, non-negative data.retry_after_ms, and zero origin_seq consumed. [V1-SEC-13, ATK-010]",
+  "input": {
+    "queue_cap": 2,
+    "queued_count_before": 2,
+    "request": {
+      "id": 9,
+      "method": "message.send",
+      "params": {
+        "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+        "from": {
+          "session_id": "sess_0123456789ABCDEFGHJKMNPQRS",
+          "epoch": 1
+        },
+        "to": "bob",
+        "thread_id": "t-1",
+        "summary": "Overflow test",
+        "body": "Body",
+        "idempotency_key": "busy-1"
+      }
+    }
+  },
+  "expected": {
+    "error_code": "busy",
+    "data_has_non_negative_retry_after_ms": true,
+    "origin_seq_allocated": false
+  }
+}

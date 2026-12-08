@@ -1,0 +1,56 @@
+{
+  "id": "state-machine-outcome-unknown-cleared-by-retryable-refusal",
+  "spec_section": "7.1, 8",
+  "applies_to": "kernel",
+  "description": "Queued delivery with outcome_unknown=true leased on an idempotent driver (epoch=2) receives definite refused{retryable:true}; clears outcome_unknown=false so later deadline expiry goes to expired; see QUESTION-6a for non-idempotent challenge. [V1-SEC-10, V1-SEC-11, ATK-016]",
+  "input": {
+    "driver_capabilities": [
+      "ack",
+      "idempotent_deliver"
+    ],
+    "initial_state": {
+      "delivery_id": "dlv_0123456789ABCDEFGHJKMNPQRS",
+      "state": "queued",
+      "outcome_unknown": true,
+      "lease_epoch": 1
+    },
+    "operations": [
+      {
+        "method": "driver.lease",
+        "params": {
+          "max": 1
+        }
+      },
+      {
+        "method": "driver.report",
+        "params": {
+          "delivery_id": "dlv_0123456789ABCDEFGHJKMNPQRS",
+          "lease_epoch": 2,
+          "outcome": {
+            "kind": "refused",
+            "retryable": true
+          }
+        }
+      },
+      {
+        "op": "deadline_elapsed"
+      }
+    ]
+  },
+  "expected": {
+    "all_accepted": true,
+    "intermediate_after_op_2": {
+      "state": "queued",
+      "outcome_unknown": false,
+      "lease_epoch": 2
+    },
+    "final_state": "expired",
+    "outcome_unknown": false,
+    "state_history": [
+      "queued",
+      "dispatching",
+      "queued",
+      "expired"
+    ]
+  }
+}

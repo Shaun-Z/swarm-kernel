@@ -1,0 +1,74 @@
+{
+  "id": "state-machine-illegal-consumed-unreachable",
+  "spec_section": "1, 8",
+  "applies_to": "kernel",
+  "description": "Per R4 and SPEC §8, consumed is reserved and unreachable in 0.1: all 8 transitions into consumed and all 8 transitions out of consumed MUST be refused. [V1-SEC-10, ATK-016]",
+  "input": {
+    "transitions": [
+      {
+        "from": "admitted",
+        "to": "consumed"
+      },
+      {
+        "from": "queued",
+        "to": "consumed"
+      },
+      {
+        "from": "dispatching",
+        "to": "consumed"
+      },
+      {
+        "from": "handed_off",
+        "to": "consumed"
+      },
+      {
+        "from": "uncertain",
+        "to": "consumed"
+      },
+      {
+        "from": "failed",
+        "to": "consumed"
+      },
+      {
+        "from": "expired",
+        "to": "consumed"
+      },
+      {
+        "from": "consumed",
+        "to": "consumed"
+      },
+      {
+        "from": "consumed",
+        "to": "admitted"
+      },
+      {
+        "from": "consumed",
+        "to": "queued"
+      },
+      {
+        "from": "consumed",
+        "to": "dispatching"
+      },
+      {
+        "from": "consumed",
+        "to": "handed_off"
+      },
+      {
+        "from": "consumed",
+        "to": "uncertain"
+      },
+      {
+        "from": "consumed",
+        "to": "failed"
+      },
+      {
+        "from": "consumed",
+        "to": "expired"
+      }
+    ]
+  },
+  "expected": {
+    "all_rejected": true,
+    "internal_error_if_kernel_attempted": true
+  }
+}

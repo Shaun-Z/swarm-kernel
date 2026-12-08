@@ -1,0 +1,48 @@
+{
+  "id": "state-machine-outcome-unknown-auth-loss-must-become-uncertain",
+  "spec_section": "8",
+  "applies_to": "kernel",
+  "description": "Mandatory #41 rule: queued delivery with outcome_unknown=true losing authorization MUST become uncertain (never expired), unlike outcome_unknown=false -> expired. [V1-SEC-10, V1-SEC-15, ATK-014, ATK-016]",
+  "input": {
+    "cases": [
+      {
+        "name": "auth_loss_with_outcome_unknown_true",
+        "initial_state": {
+          "delivery_id": "dlv_0123456789ABCDEFGHJKMNPQRS",
+          "state": "queued",
+          "outcome_unknown": true,
+          "lease_epoch": 1
+        },
+        "operation": {
+          "op": "authorization_lost",
+          "reason": "policy_commit_revoked_grant"
+        },
+        "expected": {
+          "final_state": "uncertain",
+          "outcome_unknown": true,
+          "forbidden_final_state": "expired"
+        }
+      },
+      {
+        "name": "control_auth_loss_with_outcome_unknown_false",
+        "initial_state": {
+          "delivery_id": "dlv_0123456789ABCDEFGHJKMNPQRS",
+          "state": "queued",
+          "outcome_unknown": false,
+          "lease_epoch": 1
+        },
+        "operation": {
+          "op": "authorization_lost",
+          "reason": "policy_commit_revoked_grant"
+        },
+        "expected": {
+          "final_state": "expired",
+          "outcome_unknown": false
+        }
+      }
+    ]
+  },
+  "expected": {
+    "all_cases_match": true
+  }
+}

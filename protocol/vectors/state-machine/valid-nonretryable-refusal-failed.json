@@ -1,0 +1,40 @@
+{
+  "id": "state-machine-valid-nonretryable-refusal-failed",
+  "spec_section": "7.1, 8",
+  "applies_to": "kernel",
+  "description": "Definite non-retryable refusal transitions dispatching -> failed (terminal). [V1-SEC-10, ATK-016]",
+  "input": {
+    "driver_capabilities": [
+      "ack"
+    ],
+    "initial_state": {
+      "delivery_id": "dlv_0123456789ABCDEFGHJKMNPQRS",
+      "state": "dispatching",
+      "outcome_unknown": false,
+      "lease_epoch": 1
+    },
+    "operations": [
+      {
+        "method": "driver.report",
+        "params": {
+          "delivery_id": "dlv_0123456789ABCDEFGHJKMNPQRS",
+          "lease_epoch": 1,
+          "outcome": {
+            "kind": "refused",
+            "retryable": false,
+            "reason": "session permanently closed"
+          }
+        }
+      }
+    ]
+  },
+  "expected": {
+    "all_accepted": true,
+    "final_state": "failed",
+    "outcome_unknown": false,
+    "state_history": [
+      "dispatching",
+      "failed"
+    ]
+  }
+}

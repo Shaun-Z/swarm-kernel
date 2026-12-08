@@ -1,0 +1,76 @@
+{
+  "id": "driver-lease-fifo-per-pair-and-no-thread-barrier",
+  "spec_section": "7.1",
+  "applies_to": "kernel",
+  "description": "SPEC §7.1:244 & ADR 034151 §2 — FIFO is scoped per (sender_member, recipient_member): m2 (alice->bob, thread-2) blocks behind dispatching m1 (alice->bob, thread-1), while (charlie->bob, thread-1) and (alice->dave, thread-1) lease freely; m2 unblocks once m1 enters uncertain or handed_off. [V1-SEC-08, ATK-007]",
+  "input": {
+    "queued_messages": [
+      {
+        "id": "m1",
+        "delivery_id": "dlv_0123456789ABCDEFGHJKMNPQRS",
+        "from": "alice",
+        "to": "bob",
+        "thread_id": "thread-1"
+      },
+      {
+        "id": "m2",
+        "delivery_id": "dlv_1123456789ABCDEFGHJKMNPQRS",
+        "from": "alice",
+        "to": "bob",
+        "thread_id": "thread-2"
+      },
+      {
+        "id": "m3",
+        "delivery_id": "dlv_2123456789ABCDEFGHJKMNPQRS",
+        "from": "charlie",
+        "to": "bob",
+        "thread_id": "thread-1"
+      },
+      {
+        "id": "m4",
+        "delivery_id": "dlv_3123456789ABCDEFGHJKMNPQRS",
+        "from": "alice",
+        "to": "dave",
+        "thread_id": "thread-1"
+      }
+    ],
+    "steps": [
+      {
+        "name": "first_lease_allows_only_pair_heads",
+        "method": "driver.lease",
+        "params": {
+          "max": 16
+        }
+      },
+      {
+        "name": "m1_moves_to_uncertain",
+        "method": "driver.report",
+        "params": {
+          "delivery_id": "dlv_0123456789ABCDEFGHJKMNPQRS",
+          "lease_epoch": 1,
+          "outcome": {
+            "kind": "uncertain"
+          }
+        }
+      },
+      {
+        "name": "second_lease_releases_m2",
+        "method": "driver.lease",
+        "params": {
+          "max": 16
+        }
+      }
+    ]
+  },
+  "expected": {
+    "first_lease_delivery_ids_set": [
+      "dlv_0123456789ABCDEFGHJKMNPQRS",
+      "dlv_2123456789ABCDEFGHJKMNPQRS",
+      "dlv_3123456789ABCDEFGHJKMNPQRS"
+    ],
+    "m2_held_while_m1_dispatching": true,
+    "second_lease_delivery_ids": [
+      "dlv_1123456789ABCDEFGHJKMNPQRS"
+    ]
+  }
+}

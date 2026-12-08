@@ -1,0 +1,23 @@
+{
+  "id": "framing-valid-minimal-request",
+  "spec_section": "3, 4",
+  "applies_to": "both",
+  "description": "Valid length-prefixed request frame post-auth. [V1-SEC-01, V1-SEC-12, ATK-009]",
+  "input": {
+    "phase": "post_auth",
+    "max_frame": 1048576,
+    "frame_hex": "000000577b226964223a312c226d6574686f64223a22706f6c6963792e676574222c22706172616d73223a7b22737761726d5f6964223a22737761726d5f3031323334353637383941424344454647484a4b4d4e50515253227d7d"
+  },
+  "expected": {
+    "accept": true,
+    "error_code": null,
+    "close_connection": false,
+    "decoded": {
+      "id": 1,
+      "method": "policy.get",
+      "params": {
+        "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS"
+      }
+    }
+  }
+}

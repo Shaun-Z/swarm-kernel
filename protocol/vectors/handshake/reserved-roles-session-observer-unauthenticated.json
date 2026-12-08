@@ -1,0 +1,39 @@
+{
+  "id": "handshake-reserved-roles-session-observer-unauthenticated",
+  "spec_section": "5, 6",
+  "applies_to": "kernel",
+  "description": "SPEC §5:129 — Roles 'session' and 'observer' are reserved in 0.1; kernel answers their auth with unauthenticated and closes even for otherwise well-formed bearer tokens. [V1-SEC-02, V1-SEC-03, ATK-002]",
+  "input": {
+    "context": {
+      "hello_completed": true,
+      "version": "0.1"
+    },
+    "cases": [
+      {
+        "role": "session",
+        "auth_frame": {
+          "id": 2,
+          "method": "auth",
+          "params": {
+            "token": "MzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzM"
+          }
+        }
+      },
+      {
+        "role": "observer",
+        "auth_frame": {
+          "id": 2,
+          "method": "auth",
+          "params": {
+            "token": "MzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzM"
+          }
+        }
+      }
+    ]
+  },
+  "expected": {
+    "all_error_code": "unauthenticated",
+    "close_connection": true,
+    "authenticated": false
+  }
+}

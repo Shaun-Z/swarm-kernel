@@ -1,0 +1,17 @@
+{
+  "id": "framing-postauth-max-plus-one",
+  "spec_section": "3",
+  "applies_to": "both",
+  "description": "Post-auth frame declaring L=1048577 (1 MiB max+1) MUST be rejected before payload allocation and close connection. [V1-SEC-12, ATK-009]",
+  "input": {
+    "phase": "post_auth",
+    "max_frame": 1048576,
+    "frame_hex": "001000017b7d"
+  },
+  "expected": {
+    "accept": false,
+    "error_code": "protocol_error",
+    "close_connection": true,
+    "reject_before_alloc": true
+  }
+}

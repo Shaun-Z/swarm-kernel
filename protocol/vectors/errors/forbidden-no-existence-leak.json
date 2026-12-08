@@ -1,0 +1,33 @@
+{
+  "id": "errors-forbidden-no-existence-leak",
+  "spec_section": "6, 7.1",
+  "applies_to": "kernel",
+  "description": "Authorization denial (forbidden) on existing vs ungranted targets MUST NOT reveal grants, membership, or filesystem paths. [V1-SEC-04, V1-SEC-14, ATK-015]",
+  "input": {
+    "caller": {
+      "role": "driver",
+      "session": {
+        "session_id": "sess_0123456789ABCDEFGHJKMNPQRS",
+        "epoch": 1
+      },
+      "member_id": "alice",
+      "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS"
+    },
+    "probe_pair": [
+      {
+        "name": "existing_unpermitted_target",
+        "to": "lead"
+      },
+      {
+        "name": "existing_other_unpermitted_target",
+        "to": "auditor"
+      }
+    ]
+  },
+  "expected": {
+    "both_error_code": "forbidden",
+    "responses_must_be_indistinguishable": true,
+    "data_must_be_absent": true,
+    "must_not_leak_existence": true
+  }
+}

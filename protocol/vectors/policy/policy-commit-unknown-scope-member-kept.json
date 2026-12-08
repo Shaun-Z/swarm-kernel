@@ -1,0 +1,198 @@
+{
+  "id": "policy-policy-commit-unknown-scope-member-kept",
+  "spec_section": "7.1",
+  "applies_to": "kernel",
+  "description": "SPEC §7.1:202 & #49 — team.message scope naming a non-existent member ('future-helper') MUST be kept, matching nothing initially (lead -> forbidden, future-helper -> not_found), and once a later policy.commit adds member 'future-helper', alice MAY message future-helper. [V1-SEC-04, V1-SEC-05, ATK-005]",
+  "input": {
+    "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+    "steps": [
+      {
+        "name": "commit_with_future_scope_member",
+        "caller_role": "operator",
+        "method": "policy.commit",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "expected_revision": 0,
+          "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "policy": {
+            "format": 1,
+            "orchestrator_member_id": "lead",
+            "roles": [
+              {
+                "role_id": "orchestrator"
+              },
+              {
+                "role_id": "worker",
+                "grants": [
+                  {
+                    "capability": "team.message",
+                    "scope": [
+                      "future-helper"
+                    ]
+                  }
+                ]
+              }
+            ],
+            "members": [
+              {
+                "member_id": "lead",
+                "role_id": "orchestrator",
+                "provider": "claude"
+              },
+              {
+                "member_id": "alice",
+                "role_id": "worker",
+                "provider": "codex"
+              }
+            ],
+            "concurrency": {
+              "per_provider": {
+                "claude": 1,
+                "codex": 1
+              },
+              "expiry_minutes": 30
+            }
+          },
+          "operation_id": "fut-1"
+        }
+      },
+      {
+        "name": "get_preserves_scope",
+        "caller_role": "operator",
+        "method": "policy.get",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS"
+        }
+      },
+      {
+        "name": "send_to_lead_denied",
+        "caller": "alice",
+        "to": "lead"
+      },
+      {
+        "name": "send_to_absent_future_helper_not_found",
+        "caller": "alice",
+        "to": "future-helper"
+      },
+      {
+        "name": "commit_adds_future_helper",
+        "caller_role": "operator",
+        "method": "policy.commit",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "expected_revision": 1,
+          "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "policy": {
+            "format": 1,
+            "orchestrator_member_id": "lead",
+            "roles": [
+              {
+                "role_id": "orchestrator"
+              },
+              {
+                "role_id": "worker",
+                "grants": [
+                  {
+                    "capability": "team.message",
+                    "scope": [
+                      "future-helper"
+                    ]
+                  }
+                ]
+              }
+            ],
+            "members": [
+              {
+                "member_id": "lead",
+                "role_id": "orchestrator",
+                "provider": "claude"
+              },
+              {
+                "member_id": "alice",
+                "role_id": "worker",
+                "provider": "codex"
+              },
+              {
+                "member_id": "future-helper",
+                "role_id": "worker",
+                "provider": "codex"
+              }
+            ],
+            "concurrency": {
+              "per_provider": {
+                "claude": 1,
+                "codex": 2
+              },
+              "expiry_minutes": 30
+            }
+          },
+          "operation_id": "fut-2"
+        }
+      },
+      {
+        "name": "bind_future_helper_session",
+        "caller_role": "driver",
+        "method": "session.bind",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "member_id": "future-helper",
+          "binding": {
+            "kind": "paseo",
+            "agent_id": "ag-future-1"
+          },
+          "operation_id": "fut-bind-1"
+        }
+      },
+      {
+        "name": "send_to_future_helper_now_allowed",
+        "caller": "alice",
+        "to": "future-helper",
+        "method": "message.send"
+      },
+      {
+        "name": "send_to_lead_still_denied",
+        "caller": "alice",
+        "to": "lead"
+      }
+    ]
+  },
+  "expected": {
+    "step_expectations": [
+      {
+        "name": "commit_with_future_scope_member",
+        "revision": 1
+      },
+      {
+        "name": "get_preserves_scope",
+        "preserved_scope": [
+          "future-helper"
+        ]
+      },
+      {
+        "name": "send_to_lead_denied",
+        "error_code": "forbidden"
+      },
+      {
+        "name": "send_to_absent_future_helper_not_found",
+        "error_code": "not_found"
+      },
+      {
+        "name": "commit_adds_future_helper",
+        "revision": 2
+      },
+      {
+        "name": "bind_future_helper_session",
+        "epoch": 1
+      },
+      {
+        "name": "send_to_future_helper_now_allowed",
+        "state": "admitted",
+        "duplicate": false
+      },
+      {
+        "name": "send_to_lead_still_denied",
+        "error_code": "forbidden"
+      }
+    ]
+  }
+}

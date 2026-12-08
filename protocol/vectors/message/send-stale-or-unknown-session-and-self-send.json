@@ -1,0 +1,69 @@
+{
+  "id": "message-send-stale-or-unknown-session-and-self-send",
+  "spec_section": "7.1",
+  "applies_to": "kernel",
+  "description": "SPEC §7.1:173,176,216-220 — checks order & reject without advancing origin_seq: operator caller (forbidden), unknown from session (not_found), stale from.epoch (conflict), unknown to (not_found), self-send (invalid_params). [V1-SEC-03, V1-SEC-15, ATK-002, ATK-014]",
+  "input": {
+    "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+    "current_alice_session": {
+      "session_id": "sess_0123456789ABCDEFGHJKMNPQRS",
+      "epoch": 2
+    },
+    "cases": [
+      {
+        "name": "operator_caller",
+        "caller_role": "operator",
+        "from": {
+          "session_id": "sess_0123456789ABCDEFGHJKMNPQRS",
+          "epoch": 2
+        },
+        "to": "bob",
+        "expected_error": "forbidden"
+      },
+      {
+        "name": "unknown_from_session",
+        "caller_role": "driver",
+        "from": {
+          "session_id": "sess_1123456789ABCDEFGHJKMNPQRS",
+          "epoch": 1
+        },
+        "to": "bob",
+        "expected_error": "not_found"
+      },
+      {
+        "name": "stale_from_epoch",
+        "caller_role": "driver",
+        "from": {
+          "session_id": "sess_0123456789ABCDEFGHJKMNPQRS",
+          "epoch": 1
+        },
+        "to": "bob",
+        "expected_error": "conflict"
+      },
+      {
+        "name": "unknown_to_member",
+        "caller_role": "driver",
+        "from": {
+          "session_id": "sess_0123456789ABCDEFGHJKMNPQRS",
+          "epoch": 2
+        },
+        "to": "nobody",
+        "expected_error": "not_found"
+      },
+      {
+        "name": "self_send",
+        "caller_role": "driver",
+        "from": {
+          "session_id": "sess_0123456789ABCDEFGHJKMNPQRS",
+          "epoch": 2
+        },
+        "to": "alice",
+        "expected_error": "invalid_params"
+      }
+    ]
+  },
+  "expected": {
+    "all_cases_match": true,
+    "origin_seq_consumed": 0
+  }
+}

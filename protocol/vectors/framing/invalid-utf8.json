@@ -1,0 +1,16 @@
+{
+  "id": "framing-invalid-utf8",
+  "spec_section": "3",
+  "applies_to": "kernel",
+  "description": "Kernel MUST reject non-UTF-8 byte sequence (0xff 0xfe) inside frame payload and close connection. [V1-SEC-12, ATK-009]",
+  "input": {
+    "phase": "post_auth",
+    "max_frame": 1048576,
+    "frame_hex": "000000327b226964223a312c226d6574686f64223a22706f6c6963792e676574222c22706172616d73223a7b2273223a22fffe227d7d"
+  },
+  "expected": {
+    "accept": false,
+    "error_code": "protocol_error",
+    "close_connection": true
+  }
+}

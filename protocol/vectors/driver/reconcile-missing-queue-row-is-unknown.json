@@ -1,0 +1,102 @@
+{
+  "id": "driver-reconcile-missing-queue-row-is-unknown",
+  "spec_section": "7.1, 8",
+  "applies_to": "both",
+  "description": "SPEC §7.1:267-273 & #49 — schema/driver.json allows only handed_off|not_attempted|unknown ('absent' rejected with invalid_params); missing native queue row after handoff MUST be reported as 'unknown' and move non-idempotent dispatching -> uncertain after grace (never queued); only durable pre-handoff 'not_attempted' moves dispatching -> queued and clears outcome_unknown. [V1-SEC-10, V1-SEC-11, ATK-006, ATK-016]",
+  "input": {
+    "driver_capabilities": [
+      "ack"
+    ],
+    "cases": [
+      {
+        "name": "legacy_absent_evidence_rejected_by_schema",
+        "method": "driver.reconcile",
+        "params": {
+          "sessions": [],
+          "deliveries": [
+            {
+              "delivery_id": "dlv_0123456789ABCDEFGHJKMNPQRS",
+              "lease_epoch": 1,
+              "evidence": "absent"
+            }
+          ]
+        },
+        "expected": {
+          "error_code": "invalid_params"
+        }
+      },
+      {
+        "name": "missing_queue_row_after_handoff_must_report_unknown_and_not_requeue",
+        "initial_state": {
+          "delivery_id": "dlv_0123456789ABCDEFGHJKMNPQRS",
+          "state": "dispatching",
+          "lease_epoch": 1,
+          "outcome_unknown": false
+        },
+        "driver_observations": {
+          "handoff_was_attempted_or_no_durable_pre_handoff_proof": true,
+          "native_queue_row_present": false
+        },
+        "driver_must_report_evidence": "unknown",
+        "operations": [
+          {
+            "method": "driver.reconcile",
+            "params": {
+              "sessions": [],
+              "deliveries": [
+                {
+                  "delivery_id": "dlv_0123456789ABCDEFGHJKMNPQRS",
+                  "lease_epoch": 1,
+                  "evidence": "unknown"
+                }
+              ]
+            }
+          },
+          {
+            "op": "grace_period_60000ms_elapsed"
+          }
+        ],
+        "expected": {
+          "during_grace_state": "dispatching",
+          "final_state": "uncertain",
+          "outcome_unknown": true,
+          "must_not_become_queued": true
+        }
+      },
+      {
+        "name": "durable_pre_handoff_not_attempted_clears_outcome_unknown_from_dispatching",
+        "initial_state": {
+          "delivery_id": "dlv_1123456789ABCDEFGHJKMNPQRS",
+          "state": "dispatching",
+          "lease_epoch": 1,
+          "outcome_unknown": true
+        },
+        "driver_observations": {
+          "durable_pre_handoff_record_proves_never_called_harness": true
+        },
+        "operations": [
+          {
+            "method": "driver.reconcile",
+            "params": {
+              "sessions": [],
+              "deliveries": [
+                {
+                  "delivery_id": "dlv_1123456789ABCDEFGHJKMNPQRS",
+                  "lease_epoch": 1,
+                  "evidence": "not_attempted"
+                }
+              ]
+            }
+          }
+        ],
+        "expected": {
+          "final_state": "queued",
+          "outcome_unknown": false
+        }
+      }
+    ]
+  },
+  "expected": {
+    "all_cases_match": true
+  }
+}

@@ -1,0 +1,56 @@
+{
+  "id": "state-machine-valid-retryable-refusal-then-expired",
+  "spec_section": "7.1, 8",
+  "applies_to": "kernel",
+  "description": "Definite retryable refusal returns dispatching -> queued with outcome_unknown=false; subsequent deadline expiry transitions queued -> expired. [V1-SEC-10, ATK-016]",
+  "input": {
+    "driver_capabilities": [
+      "ack"
+    ],
+    "initial_state": {
+      "delivery_id": "dlv_0123456789ABCDEFGHJKMNPQRS",
+      "state": "admitted",
+      "outcome_unknown": false,
+      "lease_epoch": 0
+    },
+    "operations": [
+      {
+        "op": "enqueue"
+      },
+      {
+        "method": "driver.lease",
+        "params": {
+          "max": 1
+        }
+      },
+      {
+        "method": "driver.report",
+        "params": {
+          "delivery_id": "dlv_0123456789ABCDEFGHJKMNPQRS",
+          "lease_epoch": 1,
+          "outcome": {
+            "kind": "refused",
+            "retryable": true,
+            "reason": "target busy"
+          }
+        }
+      },
+      {
+        "op": "deadline_elapsed"
+      }
+    ]
+  },
+  "expected": {
+    "all_accepted": true,
+    "final_state": "expired",
+    "outcome_unknown": false,
+    "lease_epoch": 1,
+    "state_history": [
+      "admitted",
+      "queued",
+      "dispatching",
+      "queued",
+      "expired"
+    ]
+  }
+}

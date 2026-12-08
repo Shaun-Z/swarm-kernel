@@ -1,0 +1,17 @@
+{
+  "id": "framing-preauth-limit-exceeded",
+  "spec_section": "3",
+  "applies_to": "both",
+  "description": "Pre-auth frame declaring L=16385 (pre-auth max+1) MUST be rejected before payload allocation and close connection. [V1-SEC-12, ATK-009]",
+  "input": {
+    "phase": "pre_auth",
+    "max_frame": 16384,
+    "frame_hex": "000040017b7d"
+  },
+  "expected": {
+    "accept": false,
+    "error_code": "protocol_error",
+    "close_connection": true,
+    "reject_before_alloc": true
+  }
+}

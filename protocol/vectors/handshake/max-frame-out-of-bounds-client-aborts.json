@@ -1,0 +1,94 @@
+{
+  "id": "handshake-max-frame-out-of-bounds-client-aborts",
+  "spec_section": "3, 5",
+  "applies_to": "client",
+  "description": "If kernel returns max_frame > 1048576 (2097152) or < 16384 (16383, handshake.json:31) in hello result, client MUST abort without sending auth and close. [V1-SEC-12, ATK-009]",
+  "input": {
+    "context": {
+      "discovery_file": {
+        "versions": [
+          "0.1"
+        ],
+        "kernel_instance_id": "inst_0123456789ABCDEFGHJKMNPQRS",
+        "discovery_secret": "VVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVU"
+      }
+    },
+    "cases": [
+      {
+        "name": "max_frame_above_1mib",
+        "steps": [
+          {
+            "direction": "client_to_kernel",
+            "frame": {
+              "id": 1,
+              "method": "hello",
+              "params": {
+                "versions": [
+                  "0.1"
+                ],
+                "role": "driver",
+                "capabilities": [],
+                "client_nonce": "ERERERERERERERERERERERERERERERERERERERERERE"
+              }
+            }
+          },
+          {
+            "direction": "kernel_to_client",
+            "frame": {
+              "id": 1,
+              "result": {
+                "version": "0.1",
+                "kernel_instance_id": "inst_0123456789ABCDEFGHJKMNPQRS",
+                "node_id": "node_0123456789ABCDEFGHJKMNPQRS",
+                "server_nonce": "IiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiI",
+                "capabilities": [],
+                "max_frame": 2097152,
+                "proof": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+              }
+            }
+          }
+        ]
+      },
+      {
+        "name": "max_frame_below_16384",
+        "steps": [
+          {
+            "direction": "client_to_kernel",
+            "frame": {
+              "id": 1,
+              "method": "hello",
+              "params": {
+                "versions": [
+                  "0.1"
+                ],
+                "role": "driver",
+                "capabilities": [],
+                "client_nonce": "ERERERERERERERERERERERERERERERERERERERERERE"
+              }
+            }
+          },
+          {
+            "direction": "kernel_to_client",
+            "frame": {
+              "id": 1,
+              "result": {
+                "version": "0.1",
+                "kernel_instance_id": "inst_0123456789ABCDEFGHJKMNPQRS",
+                "node_id": "node_0123456789ABCDEFGHJKMNPQRS",
+                "server_nonce": "IiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiI",
+                "capabilities": [],
+                "max_frame": 16383,
+                "proof": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+              }
+            }
+          }
+        ]
+      }
+    ]
+  },
+  "expected": {
+    "authenticated": false,
+    "client_frames_sent_after": [],
+    "close_connection": true
+  }
+}

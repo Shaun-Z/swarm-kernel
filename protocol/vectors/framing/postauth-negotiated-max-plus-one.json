@@ -1,0 +1,17 @@
+{
+  "id": "framing-postauth-negotiated-max-plus-one",
+  "spec_section": "3",
+  "applies_to": "both",
+  "description": "Post-auth frame exceeding negotiated max_frame=16384 (L=16385; min valid max_frame per schema/handshake.json) MUST be rejected before allocation and close. [V1-SEC-12, ATK-009]",
+  "input": {
+    "phase": "post_auth",
+    "max_frame": 16384,
+    "frame_hex": "000040017b7d"
+  },
+  "expected": {
+    "accept": false,
+    "error_code": "protocol_error",
+    "close_connection": true,
+    "reject_before_alloc": true
+  }
+}

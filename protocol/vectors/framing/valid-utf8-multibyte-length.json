@@ -1,0 +1,32 @@
+{
+  "id": "framing-valid-utf8-multibyte-length",
+  "spec_section": "3",
+  "applies_to": "both",
+  "description": "Valid UTF-8 multibyte payload where decoded byte length (10 bytes for '中文😀') differs from UTF-16 code-unit count (4). [V1-SEC-12, ATK-009]",
+  "input": {
+    "phase": "post_auth",
+    "max_frame": 1048576,
+    "frame_hex": "000000ff7b226964223a322c226d6574686f64223a226d6573736167652e73656e64222c22706172616d73223a7b22737761726d5f6964223a22737761726d5f3031323334353637383941424344454647484a4b4d4e50515253222c2266726f6d223a7b2273657373696f6e5f6964223a22736573735f3031323334353637383941424344454647484a4b4d4e50515253222c2265706f6368223a317d2c22746f223a22626f62222c227468726561645f6964223a227431222c2273756d6d617279223a22e4b8ade69687f09f9880222c22626f6479223a22e4b8ade69687f09f9880222c226964656d706f74656e63795f6b6579223a226b2d757466382d31227d7d"
+  },
+  "expected": {
+    "accept": true,
+    "error_code": null,
+    "close_connection": false,
+    "decoded": {
+      "id": 2,
+      "method": "message.send",
+      "params": {
+        "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+        "from": {
+          "session_id": "sess_0123456789ABCDEFGHJKMNPQRS",
+          "epoch": 1
+        },
+        "to": "bob",
+        "thread_id": "t1",
+        "summary": "中文😀",
+        "body": "中文😀",
+        "idempotency_key": "k-utf8-1"
+      }
+    }
+  }
+}

@@ -1,0 +1,40 @@
+{
+  "id": "driver-lease-ttl-expiry-lapse-rule",
+  "spec_section": "7.1, 8",
+  "applies_to": "kernel",
+  "description": "SPEC §7.1:248-250 — monotonic lease_ttl_ms=120000 lapse without report returns dispatching -> queued(outcome_unknown=true, same delivery_id) for idempotent_deliver driver, and dispatching -> uncertain(outcome_unknown=true) otherwise. [V1-SEC-10, V1-SEC-11, ATK-006, ATK-016]",
+  "input": {
+    "cases": [
+      {
+        "name": "idempotent_driver_lease_ttl_elapsed",
+        "driver_capabilities": [
+          "ack",
+          "idempotent_deliver"
+        ],
+        "lease_ttl_ms": 120000,
+        "monotonic_elapsed_ms": 120000,
+        "expected": {
+          "state": "queued",
+          "outcome_unknown": true,
+          "delivery_id": "dlv_0123456789ABCDEFGHJKMNPQRS"
+        }
+      },
+      {
+        "name": "non_idempotent_driver_lease_ttl_elapsed",
+        "driver_capabilities": [
+          "ack"
+        ],
+        "lease_ttl_ms": 120000,
+        "monotonic_elapsed_ms": 120000,
+        "expected": {
+          "state": "uncertain",
+          "outcome_unknown": true,
+          "delivery_id": "dlv_0123456789ABCDEFGHJKMNPQRS"
+        }
+      }
+    ]
+  },
+  "expected": {
+    "all_cases_match": true
+  }
+}

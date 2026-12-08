@@ -1,0 +1,104 @@
+{
+  "id": "message-send-idempotency-retry-and-conflict",
+  "spec_section": "6, 7.1, 8",
+  "applies_to": "both",
+  "description": "SPEC §7.1:222-225 — identical retry within 7d window returns original message_id/delivery_id with duplicate=true even after from.epoch advances; altered body/to/summary/tag/reply_to/thread gets conflict; different sender with same key gets separate message. [V1-SEC-07, ATK-006]",
+  "input": {
+    "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+    "base_params": {
+      "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+      "from": {
+        "session_id": "sess_0123456789ABCDEFGHJKMNPQRS",
+        "epoch": 1
+      },
+      "to": "bob",
+      "thread_id": "t-1",
+      "summary": "Dedup test",
+      "body": "Payload v1",
+      "idempotency_key": "idem-abc-123"
+    },
+    "steps": [
+      {
+        "name": "initial_send",
+        "from_member": "alice",
+        "epoch_at_call": 1,
+        "overrides": {}
+      },
+      {
+        "name": "retry_same_payload_after_epoch_bump",
+        "from_member": "alice",
+        "epoch_at_call": 2,
+        "overrides": {
+          "from": {
+            "session_id": "sess_0123456789ABCDEFGHJKMNPQRS",
+            "epoch": 2
+          }
+        }
+      },
+      {
+        "name": "reuse_key_altered_body",
+        "from_member": "alice",
+        "epoch_at_call": 2,
+        "overrides": {
+          "from": {
+            "session_id": "sess_0123456789ABCDEFGHJKMNPQRS",
+            "epoch": 2
+          },
+          "body": "Payload v2"
+        }
+      },
+      {
+        "name": "reuse_key_altered_to",
+        "from_member": "alice",
+        "epoch_at_call": 2,
+        "overrides": {
+          "from": {
+            "session_id": "sess_0123456789ABCDEFGHJKMNPQRS",
+            "epoch": 2
+          },
+          "to": "lead"
+        }
+      },
+      {
+        "name": "same_key_different_sender_bob",
+        "from_member": "bob",
+        "epoch_at_call": 1,
+        "overrides": {
+          "from": {
+            "session_id": "sess_2123456789ABCDEFGHJKMNPQRS",
+            "epoch": 1
+          },
+          "to": "alice"
+        }
+      }
+    ]
+  },
+  "expected": {
+    "step_expectations": [
+      {
+        "name": "initial_send",
+        "duplicate": false,
+        "origin_seq": 1
+      },
+      {
+        "name": "retry_same_payload_after_epoch_bump",
+        "duplicate": true,
+        "same_message_id_as": "initial_send",
+        "same_delivery_id_as": "initial_send"
+      },
+      {
+        "name": "reuse_key_altered_body",
+        "error_code": "conflict"
+      },
+      {
+        "name": "reuse_key_altered_to",
+        "error_code": "conflict"
+      },
+      {
+        "name": "same_key_different_sender_bob",
+        "duplicate": false,
+        "origin_seq": 2
+      }
+    ]
+  }
+}

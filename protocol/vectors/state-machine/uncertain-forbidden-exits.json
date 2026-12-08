@@ -1,0 +1,150 @@
+{
+  "id": "state-machine-uncertain-forbidden-exits",
+  "spec_section": "7.1, 8",
+  "applies_to": "kernel",
+  "description": "Rejects every forbidden exit from uncertain: missing/false accept_duplicate (conflict per SPEC §7.1:279), non-operator delivery.resolve (forbidden), reconcile(not_attempted) stays uncertain (SPEC §7.1:270), plain driver.report, deadline expiry, and all 5 illegal targets -> {admitted,dispatching,uncertain,expired,consumed}. [V1-SEC-10, V1-SEC-11, ATK-006, ATK-008, ATK-016]",
+  "input": {
+    "cases": [
+      {
+        "name": "requeue_missing_accept_duplicate_on_non_idempotent",
+        "driver_capabilities": [
+          "ack"
+        ],
+        "caller_role": "operator",
+        "from": "uncertain",
+        "to": "queued",
+        "error_code": "conflict",
+        "operation": {
+          "method": "delivery.resolve",
+          "params": {
+            "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+            "delivery_id": "dlv_0123456789ABCDEFGHJKMNPQRS",
+            "action": "requeue",
+            "operation_id": "res-bad-1"
+          }
+        }
+      },
+      {
+        "name": "requeue_false_accept_duplicate_on_non_idempotent",
+        "driver_capabilities": [
+          "ack"
+        ],
+        "caller_role": "operator",
+        "from": "uncertain",
+        "to": "queued",
+        "error_code": "conflict",
+        "operation": {
+          "method": "delivery.resolve",
+          "params": {
+            "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+            "delivery_id": "dlv_0123456789ABCDEFGHJKMNPQRS",
+            "action": "requeue",
+            "accept_duplicate": false,
+            "operation_id": "res-bad-2"
+          }
+        }
+      },
+      {
+        "name": "non_operator_abandon",
+        "driver_capabilities": [
+          "ack"
+        ],
+        "caller_role": "driver",
+        "from": "uncertain",
+        "to": "failed",
+        "error_code": "forbidden",
+        "operation": {
+          "method": "delivery.resolve",
+          "params": {
+            "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+            "delivery_id": "dlv_0123456789ABCDEFGHJKMNPQRS",
+            "action": "abandon",
+            "operation_id": "res-bad-3"
+          }
+        }
+      },
+      {
+        "name": "reconcile_not_attempted_must_not_requeue_from_uncertain",
+        "driver_capabilities": [
+          "ack"
+        ],
+        "caller_role": "driver",
+        "from": "uncertain",
+        "to": "queued",
+        "operation": {
+          "method": "driver.reconcile",
+          "params": {
+            "sessions": [],
+            "deliveries": [
+              {
+                "delivery_id": "dlv_0123456789ABCDEFGHJKMNPQRS",
+                "lease_epoch": 1,
+                "evidence": "not_attempted"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "name": "plain_driver_report_handed_off_from_uncertain",
+        "driver_capabilities": [
+          "ack"
+        ],
+        "caller_role": "driver",
+        "from": "uncertain",
+        "to": "handed_off",
+        "operation": {
+          "method": "driver.report",
+          "params": {
+            "delivery_id": "dlv_0123456789ABCDEFGHJKMNPQRS",
+            "lease_epoch": 1,
+            "outcome": {
+              "kind": "handed_off"
+            }
+          }
+        }
+      },
+      {
+        "name": "deadline_elapsed_in_uncertain",
+        "driver_capabilities": [
+          "ack"
+        ],
+        "caller_role": "kernel",
+        "from": "uncertain",
+        "to": "expired",
+        "operation": {
+          "op": "deadline_elapsed"
+        }
+      },
+      {
+        "name": "uncertain_to_admitted",
+        "from": "uncertain",
+        "to": "admitted"
+      },
+      {
+        "name": "uncertain_to_dispatching",
+        "from": "uncertain",
+        "to": "dispatching"
+      },
+      {
+        "name": "uncertain_to_uncertain",
+        "from": "uncertain",
+        "to": "uncertain"
+      },
+      {
+        "name": "uncertain_to_expired",
+        "from": "uncertain",
+        "to": "expired"
+      },
+      {
+        "name": "uncertain_to_consumed",
+        "from": "uncertain",
+        "to": "consumed"
+      }
+    ]
+  },
+  "expected": {
+    "all_rejected": true,
+    "state_remains": "uncertain"
+  }
+}

@@ -1,0 +1,16 @@
+{
+  "id": "errors-response-missing-result-and-error",
+  "spec_section": "4",
+  "applies_to": "client",
+  "description": "Response object with neither result nor error violates §4 envelope and MUST trigger protocol_error and close. [V1-SEC-12, ATK-009]",
+  "input": {
+    "response": {
+      "id": 1
+    }
+  },
+  "expected": {
+    "accept": false,
+    "error_code": "protocol_error",
+    "close_connection": true
+  }
+}
