@@ -1,0 +1,7 @@
+# Pinned Rust toolchain for the kernel workspace (ADR 261208-014704).
+# Change only through a reviewed toolchain bump; see AGENTS.md "Toolchain".
+# Cross-compilation targets are installed separately (AGENTS.md "Commands").
+[toolchain]
+channel = "1.100.1"
+profile = "minimal"
+components = ["rustfmt", "clippy"]

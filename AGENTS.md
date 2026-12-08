@@ -1,0 +1,74 @@
+# kernel/AGENTS.md
+
+Rules for the Rust swarm communication kernel in `kernel/`. This file is a contract: change it only through the Kernel Lead. Volatile detail (task status, measurements, open questions) belongs in the swarm's PROJECT_STATE.md, decisions in `.forge/adr/`, and research in `kernel/docs/`.
+
+## Scope and branch
+
+- Kernel work happens on the local branch `com-kernel`. Do not commit kernel work to `main`, and never push, tag or release unless the human asks.
+- `kernel/` is a self-contained Cargo workspace: crates in `kernel/crates/`, the protocol specification and conformance vectors in `kernel/protocol/`, design documents in `kernel/docs/`. Nothing kernel-specific goes into the root `AGENTS.md`.
+- Paseo's native messaging path stays the plugin default until the human approves a switch.
+
+## Toolchain
+
+- The exact toolchain version and components are pinned in `kernel/rust-toolchain.toml`. It lists no targets, so building from source fetches only the host's standard library. Edition 2024; `rust-version` (MSRV) equals the pinned version; `Cargo.lock` is committed.
+- Install: rustup at user level (`~/.rustup`, `~/.cargo`), then run `rustup toolchain install` from `kernel/` to install the pinned version and components. Developers who run cross checks also add the targets listed under Commands. Shells need `. "$HOME/.cargo/env"` (rustup was installed without editing shell profiles).
+- Bumping the toolchain is a reviewed change that updates `rust-toolchain.toml` and `rust-version` together and passes every command below.
+- Installing other toolchains or system packages (cross C compilers, zig, qemu, wine) needs the human's approval.
+
+## Commands
+
+Run cargo from `kernel/` so `kernel/.cargo/config.toml` and the toolchain file apply.
+
+```bash
+cargo fmt --all --check                                             # format
+cargo clippy --workspace --all-targets --locked -- -D warnings      # lint, warnings are errors
+cargo test --workspace --locked                                     # tests
+cargo check --workspace --all-targets --locked --target <target>    # cross check
+```
+
+Cross-check targets (install once, from `kernel/`):
+
+```bash
+rustup target add aarch64-unknown-linux-gnu x86_64-unknown-linux-gnu aarch64-unknown-linux-musl x86_64-unknown-linux-musl aarch64-apple-darwin x86_64-apple-darwin aarch64-pc-windows-msvc x86_64-pc-windows-msvc
+```
+
+All four must pass after the final edit of any kernel change. Cross checks of crates whose build scripts compile C (bundled SQLite) need a C cross compiler; targets without one are checked by CI or reported as not checked.
+
+## Shared host limits
+
+- The agent host is a shared Raspberry Pi (aarch64, 16 KiB pages, little free memory). `kernel/.cargo/config.toml` caps builds at 2 parallel jobs. Do not override it with `-j` or `CARGO_BUILD_JOBS` on this host. CI may raise it.
+- Iterate with `cargo check` and focused tests (`cargo test -p <crate> <filter>`). Announce long or release builds to the other members first; one target directory (`kernel/target/`) is shared and Cargo serializes concurrent builds on its lock.
+
+## Safety policy
+
+- Every crate forbids `unsafe` (`unsafe_code = "forbid"` in the workspace lints). The single exception is one designated platform crate for OS FFI (for example Windows pipe ACLs and peer SIDs), where each `unsafe` block carries a `// SAFETY:` justification approved by the Lead.
+- Input from IPC peers, files, environment and configuration is untrusted: validate it, bound message sizes, queue lengths and nesting, and return typed errors. Non-test code must not panic on untrusted input (no `unwrap`, `expect`, unchecked indexing or arithmetic on such paths).
+- Refuse the operation whenever identity or authorization is uncertain.
+- Never block the async executor; use explicit timeouts and cancellation. Blocking work (SQLite, file sync) runs on dedicated threads.
+- Persistent writes are atomic and crash-recoverable; files and sockets are created owner-only; secrets never appear in logs or error messages.
+- Transports, storage, clocks and session delivery drivers sit behind traits; platform-specific code lives in cfg-gated modules that share one contract.
+
+## Platform claims
+
+Report every platform at one of these levels, with the evidence:
+
+| Level | Meaning |
+|-------|---------|
+| Tested | Format, lint and the full test suite ran on that OS and architecture. |
+| Checked | `cargo check` and `cargo clippy` passed for that target. |
+| Built | A binary was linked for that target, not run. |
+| Unverified | None of the above. |
+
+Only `aarch64-unknown-linux-gnu` can reach Tested on this host. Never describe a platform above the level its evidence supports.
+
+## Dependencies and licences
+
+- Every new crate needs the Lead's approval before it is added: purpose, maintenance status, licence, `unsafe` exposure, transitive footprint and alternatives. Use `default-features = false` and enable only needed features.
+- Anything that adds a network service, a new native build step or a licensing concern also needs the human's approval.
+- The repository is MIT-licensed. Dependency licences must be MIT, Apache-2.0, BSD-2-Clause, BSD-3-Clause, ISC, Zlib, Unicode-3.0 or public domain; anything else is requested case by case.
+
+## Protocol and interfaces
+
+- Wire types derive from the agreed schema in `kernel/protocol/`; Rust and TypeScript must pass the same conformance vectors.
+- Public interfaces, the wire schema and the security model change only through the Lead (QUESTION or CHALLENGE first, then an ADR or spec update).
+- Do not edit TypeScript plugin code from kernel tasks, and do not modify the verifier's tests to make them pass.
