@@ -2,7 +2,7 @@
   "id": "state-machine-outcome-unknown-cleared-by-retryable-refusal",
   "spec_section": "7.1, 8",
   "applies_to": "kernel",
-  "description": "Queued delivery with outcome_unknown=true leased on an idempotent driver (epoch=2) receives definite refused{retryable:true}; clears outcome_unknown=false so later deadline expiry goes to expired; see QUESTION-6a for non-idempotent challenge. [V1-SEC-10, V1-SEC-11, ATK-016]",
+  "description": "Queued delivery with outcome_unknown=true leased on an idempotent driver (epoch=2) receives definite refused{retryable:true}; clearing outcome_unknown requires idempotent_deliver per SPEC §7.1:262 & §8:300 so later deadline expiry goes to expired (contrast outcome-unknown-retained-non-idempotent-retryable-refusal). [V1-SEC-10, V1-SEC-11, ATK-016]",
   "input": {
     "driver_capabilities": [
       "ack",

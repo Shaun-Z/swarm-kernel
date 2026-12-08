@@ -2,7 +2,7 @@
   "id": "handshake-invalid-role-rejected",
   "spec_section": "5, 6",
   "applies_to": "kernel",
-  "description": "Hello claiming reserved role 'peer_node' (not in 0.1 operator|driver|session|observer) MUST fail with invalid_params. [V1-SEC-03, ATK-002]",
+  "description": "Hello claiming unsupported role 'peer_node' (not in 0.1 operator|driver|session|observer) is a pre-auth schema violation per SPEC §5:136 and MUST fail with protocol_error and close connection. [V1-SEC-03, ATK-002]",
   "input": {
     "context": {
       "kernel_supported_versions": [
@@ -29,6 +29,7 @@
   },
   "expected": {
     "authenticated": false,
-    "error_code": "invalid_params"
+    "error_code": "protocol_error",
+    "close_connection": true
   }
 }

@@ -1,0 +1,115 @@
+{
+  "id": "driver-reconcile-refused-from-dispatching-and-uncertain",
+  "spec_section": "7.1, 8",
+  "applies_to": "both",
+  "description": "SPEC §7.1:275,279 & §8:305 — driver.reconcile with evidence='refused' (backed by durable record of definite non-retryable harness refusal for that lease) moves both dispatching and uncertain to failed and returns both in resolved; stale lease_epoch, queued, and terminal entries are ignored. [V1-SEC-10, V1-SEC-11, ATK-006, ATK-016]",
+  "input": {
+    "initial_deliveries": [
+      {
+        "name": "disp_refused",
+        "delivery_id": "dlv_0123456789ABCDEFGHJKMNPQRS",
+        "state": "dispatching",
+        "lease_epoch": 2,
+        "outcome_unknown": false,
+        "durable_nonretryable_refusal_record": true
+      },
+      {
+        "name": "unc_refused",
+        "delivery_id": "dlv_1123456789ABCDEFGHJKMNPQRS",
+        "state": "uncertain",
+        "lease_epoch": 1,
+        "outcome_unknown": true,
+        "durable_nonretryable_refusal_record": true
+      },
+      {
+        "name": "disp_stale_epoch_ignored",
+        "delivery_id": "dlv_2123456789ABCDEFGHJKMNPQRS",
+        "state": "dispatching",
+        "lease_epoch": 2,
+        "outcome_unknown": false
+      },
+      {
+        "name": "queued_ignored",
+        "delivery_id": "dlv_3123456789ABCDEFGHJKMNPQRS",
+        "state": "queued",
+        "lease_epoch": 1,
+        "outcome_unknown": true
+      },
+      {
+        "name": "handed_off_terminal_ignored",
+        "delivery_id": "dlv_4123456789ABCDEFGHJKMNPQRS",
+        "state": "handed_off",
+        "lease_epoch": 1,
+        "outcome_unknown": false
+      }
+    ],
+    "request": {
+      "id": 25,
+      "method": "driver.reconcile",
+      "params": {
+        "sessions": [],
+        "deliveries": [
+          {
+            "delivery_id": "dlv_0123456789ABCDEFGHJKMNPQRS",
+            "lease_epoch": 2,
+            "evidence": "refused"
+          },
+          {
+            "delivery_id": "dlv_1123456789ABCDEFGHJKMNPQRS",
+            "lease_epoch": 1,
+            "evidence": "refused"
+          },
+          {
+            "delivery_id": "dlv_2123456789ABCDEFGHJKMNPQRS",
+            "lease_epoch": 1,
+            "evidence": "refused"
+          },
+          {
+            "delivery_id": "dlv_3123456789ABCDEFGHJKMNPQRS",
+            "lease_epoch": 1,
+            "evidence": "refused"
+          },
+          {
+            "delivery_id": "dlv_4123456789ABCDEFGHJKMNPQRS",
+            "lease_epoch": 1,
+            "evidence": "refused"
+          }
+        ]
+      }
+    }
+  },
+  "expected": {
+    "result": {
+      "resolved": [
+        {
+          "delivery_id": "dlv_0123456789ABCDEFGHJKMNPQRS",
+          "state": "failed"
+        },
+        {
+          "delivery_id": "dlv_1123456789ABCDEFGHJKMNPQRS",
+          "state": "failed"
+        }
+      ],
+      "stale_sessions": []
+    },
+    "delivery_states": {
+      "dlv_0123456789ABCDEFGHJKMNPQRS": {
+        "state": "failed"
+      },
+      "dlv_1123456789ABCDEFGHJKMNPQRS": {
+        "state": "failed"
+      },
+      "dlv_2123456789ABCDEFGHJKMNPQRS": {
+        "state": "dispatching",
+        "lease_epoch": 2
+      },
+      "dlv_3123456789ABCDEFGHJKMNPQRS": {
+        "state": "queued",
+        "outcome_unknown": true
+      },
+      "dlv_4123456789ABCDEFGHJKMNPQRS": {
+        "state": "handed_off"
+      }
+    }
+  }
+}

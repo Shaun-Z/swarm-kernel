@@ -1,8 +1,8 @@
 {
   "id": "driver-events-envelope-and-scoping",
-  "spec_section": "4, 7.1, 9",
+  "spec_section": "3.6, 4, 7.1, 9",
   "applies_to": "both",
-  "description": "SPEC §4, §7.1:282-286, §9 & schema/events.json — delivery.available carries {} only; message.state carries {message_id, delivery_id, state, outcome_unknown} scoped to swarm operator + sender-attesting driver; client-to-kernel event frames are rejected with protocol_error and close. [V1-SEC-01, V1-SEC-14, ATK-009, ATK-015]",
+  "description": "SPEC §3.6, §4, §7.1:289-291, §9 & schema/events.json — delivery.available carries {} only; message.state carries {message_id, delivery_id, state, outcome_unknown} scoped to swarm operator + sender-attesting driver; client-to-kernel event frames carry no valid request id, so kernel closes silently without writing a response and client treats close as protocol_error locally. [V1-SEC-01, V1-SEC-14, ATK-009, ATK-015]",
   "input": {
     "valid_kernel_events": [
       {
@@ -31,8 +31,9 @@
   "expected": {
     "valid_events_match_schema": true,
     "client_to_kernel_event_rejected": {
-      "error_code": "protocol_error",
-      "close_connection": true
+      "response_written": false,
+      "close_connection": true,
+      "client_local_error_code": "protocol_error"
     },
     "message_state_not_sent_to_unrelated_drivers": true
   }

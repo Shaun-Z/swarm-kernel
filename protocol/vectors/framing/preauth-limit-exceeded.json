@@ -12,6 +12,7 @@
     "accept": false,
     "error_code": "protocol_error",
     "close_connection": true,
+    "response_written": false,
     "reject_before_alloc": true
   }
 }

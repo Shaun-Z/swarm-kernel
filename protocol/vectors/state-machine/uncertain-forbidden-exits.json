@@ -2,7 +2,7 @@
   "id": "state-machine-uncertain-forbidden-exits",
   "spec_section": "7.1, 8",
   "applies_to": "kernel",
-  "description": "Rejects every forbidden exit from uncertain: missing/false accept_duplicate (conflict per SPEC §7.1:279), non-operator delivery.resolve (forbidden), reconcile(not_attempted) stays uncertain (SPEC §7.1:270), plain driver.report, deadline expiry, and all 5 illegal targets -> {admitted,dispatching,uncertain,expired,consumed}. [V1-SEC-10, V1-SEC-11, ATK-006, ATK-008, ATK-016]",
+  "description": "Rejects every forbidden exit from uncertain: missing/false accept_duplicate (conflict per SPEC §7.1:285), non-operator delivery.resolve (forbidden), reconcile(not_attempted) stays uncertain (SPEC §7.1:276), stale-epoch or wrong-driver driver.report, deadline expiry, and all 5 illegal targets -> {admitted,dispatching,uncertain,expired,consumed}. [V1-SEC-10, V1-SEC-11, ATK-006, ATK-008, ATK-016]",
   "input": {
     "cases": [
       {
@@ -86,13 +86,48 @@
         }
       },
       {
-        "name": "plain_driver_report_handed_off_from_uncertain",
+        "name": "stale_epoch_driver_report_handed_off_from_uncertain",
         "driver_capabilities": [
           "ack"
         ],
+        "initial_state": {
+          "delivery_id": "dlv_0123456789ABCDEFGHJKMNPQRS",
+          "state": "uncertain",
+          "lease_epoch": 2,
+          "lease_owner": "driver_A"
+        },
         "caller_role": "driver",
+        "caller": "driver_A",
         "from": "uncertain",
         "to": "handed_off",
+        "error_code": "stale_lease",
+        "operation": {
+          "method": "driver.report",
+          "params": {
+            "delivery_id": "dlv_0123456789ABCDEFGHJKMNPQRS",
+            "lease_epoch": 1,
+            "outcome": {
+              "kind": "handed_off"
+            }
+          }
+        }
+      },
+      {
+        "name": "wrong_driver_report_handed_off_from_uncertain",
+        "driver_capabilities": [
+          "ack"
+        ],
+        "initial_state": {
+          "delivery_id": "dlv_0123456789ABCDEFGHJKMNPQRS",
+          "state": "uncertain",
+          "lease_epoch": 1,
+          "lease_owner": "driver_A"
+        },
+        "caller_role": "driver",
+        "caller": "driver_B",
+        "from": "uncertain",
+        "to": "handed_off",
+        "error_code": "not_found",
         "operation": {
           "method": "driver.report",
           "params": {

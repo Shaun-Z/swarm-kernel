@@ -1,0 +1,159 @@
+{
+  "id": "driver-report-late-on-uncertain-outcomes",
+  "spec_section": "7.1, 8",
+  "applies_to": "kernel",
+  "description": "SPEC §7.1:265 — Late driver.report for the lapsed lease_epoch while delivery is uncertain: handed_off -> handed_off; refused{retryable:false} -> failed; refused{retryable:true} and uncertain leave state uncertain (never queued). [V1-SEC-10, V1-SEC-11, ATK-006, ATK-016]",
+  "input": {
+    "driver_capabilities": [
+      "ack"
+    ],
+    "cases": [
+      {
+        "name": "late_handed_off_resolves_to_handed_off",
+        "initial_state": {
+          "delivery_id": "dlv_0123456789ABCDEFGHJKMNPQRS",
+          "state": "dispatching",
+          "lease_epoch": 1,
+          "lease_owner": "driver_A",
+          "outcome_unknown": false
+        },
+        "operations": [
+          {
+            "op": "lease_ttl_elapsed",
+            "monotonic_elapsed_ms": 120000
+          },
+          {
+            "caller": "driver_A",
+            "method": "driver.report",
+            "params": {
+              "delivery_id": "dlv_0123456789ABCDEFGHJKMNPQRS",
+              "lease_epoch": 1,
+              "outcome": {
+                "kind": "handed_off"
+              }
+            }
+          }
+        ],
+        "expected": {
+          "accepted": true,
+          "result": {
+            "state": "handed_off"
+          },
+          "final_state": "handed_off"
+        }
+      },
+      {
+        "name": "late_nonretryable_refusal_resolves_to_failed",
+        "initial_state": {
+          "delivery_id": "dlv_1123456789ABCDEFGHJKMNPQRS",
+          "state": "dispatching",
+          "lease_epoch": 1,
+          "lease_owner": "driver_A",
+          "outcome_unknown": false
+        },
+        "operations": [
+          {
+            "op": "kernel_restart_and_grace_elapsed"
+          },
+          {
+            "caller": "driver_A",
+            "method": "driver.report",
+            "params": {
+              "delivery_id": "dlv_1123456789ABCDEFGHJKMNPQRS",
+              "lease_epoch": 1,
+              "outcome": {
+                "kind": "refused",
+                "retryable": false,
+                "reason": "session permanently gone"
+              }
+            }
+          }
+        ],
+        "expected": {
+          "accepted": true,
+          "result": {
+            "state": "failed"
+          },
+          "final_state": "failed"
+        }
+      },
+      {
+        "name": "late_retryable_refusal_stays_uncertain",
+        "initial_state": {
+          "delivery_id": "dlv_2123456789ABCDEFGHJKMNPQRS",
+          "state": "dispatching",
+          "lease_epoch": 1,
+          "lease_owner": "driver_A",
+          "outcome_unknown": false
+        },
+        "operations": [
+          {
+            "op": "lease_ttl_elapsed",
+            "monotonic_elapsed_ms": 120000
+          },
+          {
+            "caller": "driver_A",
+            "method": "driver.report",
+            "params": {
+              "delivery_id": "dlv_2123456789ABCDEFGHJKMNPQRS",
+              "lease_epoch": 1,
+              "outcome": {
+                "kind": "refused",
+                "retryable": true,
+                "reason": "recipient busy"
+              }
+            }
+          }
+        ],
+        "expected": {
+          "accepted": true,
+          "result": {
+            "state": "uncertain"
+          },
+          "final_state": "uncertain",
+          "outcome_unknown": true,
+          "must_not_become_queued": true
+        }
+      },
+      {
+        "name": "late_uncertain_stays_uncertain",
+        "initial_state": {
+          "delivery_id": "dlv_3123456789ABCDEFGHJKMNPQRS",
+          "state": "dispatching",
+          "lease_epoch": 1,
+          "lease_owner": "driver_A",
+          "outcome_unknown": false
+        },
+        "operations": [
+          {
+            "op": "lease_ttl_elapsed",
+            "monotonic_elapsed_ms": 120000
+          },
+          {
+            "caller": "driver_A",
+            "method": "driver.report",
+            "params": {
+              "delivery_id": "dlv_3123456789ABCDEFGHJKMNPQRS",
+              "lease_epoch": 1,
+              "outcome": {
+                "kind": "uncertain",
+                "reason": "still unknown"
+              }
+            }
+          }
+        ],
+        "expected": {
+          "accepted": true,
+          "result": {
+            "state": "uncertain"
+          },
+          "final_state": "uncertain",
+          "outcome_unknown": true
+        }
+      }
+    ]
+  },
+  "expected": {
+    "all_cases_match": true
+  }
+}

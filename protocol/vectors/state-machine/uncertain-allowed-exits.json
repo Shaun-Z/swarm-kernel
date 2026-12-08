@@ -2,7 +2,7 @@
   "id": "state-machine-uncertain-allowed-exits",
   "spec_section": "7.1, 8",
   "applies_to": "kernel",
-  "description": "All allowed exits from uncertain per SPEC §7.1 & §8 & #41: driver.reconcile(handed_off)->handed_off, reconcile->failed (ADR 034151 §3; see QUESTION-5), delivery.resolve(abandon)->failed, delivery.resolve(requeue)->queued (with accept_duplicate:true + audit on non-idempotent driver). [V1-SEC-10, V1-SEC-11, ATK-006, ATK-016]",
+  "description": "All allowed exits from uncertain per SPEC §7.1 & §8 & ADR 034151 §3: driver.reconcile(handed_off)->handed_off, driver.reconcile(refused)->failed, late driver.report(handed_off)->handed_off and late driver.report(refused{retryable:false})->failed for the lapsed lease, delivery.resolve(abandon)->failed, and delivery.resolve(requeue)->queued (with accept_duplicate:true + audit on non-idempotent driver). [V1-SEC-10, V1-SEC-11, ATK-006, ATK-016]",
   "input": {
     "cases": [
       {
@@ -29,15 +29,64 @@
         }
       },
       {
-        "name": "reconcile_failed_spec_section_8",
+        "name": "reconcile_refused",
         "driver_capabilities": [
           "ack"
         ],
-        "note": "ADR 034151 §3 and SPEC §8:299 allow reconcile evidence -> failed; see QUESTION-5 regarding missing schema/driver.json enum value",
         "operation": {
-          "op": "reconcile_failed_per_adr_034151",
-          "delivery_id": "dlv_0123456789ABCDEFGHJKMNPQRS",
-          "lease_epoch": 1
+          "method": "driver.reconcile",
+          "params": {
+            "sessions": [],
+            "deliveries": [
+              {
+                "delivery_id": "dlv_0123456789ABCDEFGHJKMNPQRS",
+                "lease_epoch": 1,
+                "evidence": "refused"
+              }
+            ]
+          }
+        },
+        "expected": {
+          "accepted": true,
+          "final_state": "failed"
+        }
+      },
+      {
+        "name": "late_report_handed_off",
+        "driver_capabilities": [
+          "ack"
+        ],
+        "operation": {
+          "method": "driver.report",
+          "params": {
+            "delivery_id": "dlv_0123456789ABCDEFGHJKMNPQRS",
+            "lease_epoch": 1,
+            "outcome": {
+              "kind": "handed_off"
+            }
+          }
+        },
+        "expected": {
+          "accepted": true,
+          "final_state": "handed_off"
+        }
+      },
+      {
+        "name": "late_report_refused_non_retryable",
+        "driver_capabilities": [
+          "ack"
+        ],
+        "operation": {
+          "method": "driver.report",
+          "params": {
+            "delivery_id": "dlv_0123456789ABCDEFGHJKMNPQRS",
+            "lease_epoch": 1,
+            "outcome": {
+              "kind": "refused",
+              "retryable": false,
+              "reason": "session permanently closed"
+            }
+          }
         },
         "expected": {
           "accepted": true,

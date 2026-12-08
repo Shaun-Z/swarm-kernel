@@ -11,6 +11,7 @@
   "expected": {
     "accept": false,
     "error_code": "protocol_error",
-    "close_connection": true
+    "close_connection": true,
+    "response_written": false
   }
 }

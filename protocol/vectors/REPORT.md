@@ -98,3 +98,64 @@ Every file in `kernel/protocol/vectors/<area>/*.json` follows `SPEC.md §10` wit
   - All 10 `kernel/protocol/schema/*.json` files parsed cleanly; Crockford base32 IDs (`[0-7][0-9A-HJKMNP-TV-Z]{25}`), canonical `base64url32`, `sha256:` digests, `error.json` `data` restrictions, and `§3.5` 3-byte & 4-byte `x-maxUtf8Bytes` boundary inputs (`480/481/483/484`, `240/241/243/244`, `256/257/258/260`, `196608/196609`) verified.
   - Recomputed cryptographic vectors matched: `handshake/valid-proof-and-auth` HMAC-SHA256 `proof = D9PEAyyCuqjqRl2Y-yaY9j52RYP75i8uf1ZtEG9uYUY`; `policy/policy-commit-valid-and-jcs-digest` RFC 8785 JCS `policy_digest = sha256:8014be5bdc3a74838313611494a9fb9ada2c4dc22599aa8c856e3c780079fcef`.
   - Complete **64 / 64** 8 × 8 state-machine matrix (`11` legal + `53` unconditionally illegal), `#41` `outcome_unknown` rules, `#49` missing queue row -> `unknown` (`absent` rejected) & kept scope member activation, all 22 `framing/` byte/depth checks, and all 12 `SPEC §6` canonical error codes verified.
+
+---
+
+## REPORT — 2026-12-08 (TASK P1-3b, Tranche 3 — Reconciled with `39b6938`, `#53`)
+
+- **Related Task**: `P1-3b` (`#53`, thread `p1-vectors`, rulings commit `39b6938` over `cd3c583`)
+- **Owner**: `verifier` (Security Verifier)
+- **Verification Status**: **Passed**
+- **Scope**: Revised all vectors affected by Lead rulings `Q1`–`Q6` in `39b6938` (including additional pre-existing vector contradictions uncovered during audit), added the 5 new vectors requested in `#53`, and verified `SPEC.md` and `schema/*.json` remain untouched. Updated corpus: **99 conformance vector JSON files** + `REPORT.md` (**100 files** total: `framing` 22, `handshake` 17, `errors` 13, `state-machine` 17, `policy` 10, `message` 8, `driver` 12).
+
+### Summary of Revised Vectors (`29` files updated)
+
+1. **`Q5.1`, `Q6.1` (`driver.reconcile` `not_attempted` & `refused`, `outcome_unknown` retention)**
+   - `driver/reconcile-evidence-and-stale-sessions.json`: Expanded from 6 to all **8** `(state, evidence)` table cells (`SPEC §7.1:272-277`), updated `dlv_2123...` (`dispatching` + `not_attempted`) so `outcome_unknown: true` remains `true`, and added `disp_not_att_false` (`outcome_unknown: false` stays `false`), `disp_refused` (`-> failed`), and `unc_refused` (`-> failed`).
+   - `driver/reconcile-missing-queue-row-is-unknown.json` *(additional contradiction caught)*: Updated description to include `refused` in `schema/driver.json`; revised case 3 (`durable_pre_handoff_not_attempted_preserves_outcome_unknown_from_dispatching` at `lease_epoch: 2`) so `not_attempted` keeps `outcome_unknown: true`.
+   - `state-machine/outcome-unknown-cleared-by-retryable-refusal.json`: Removed stale `QUESTION-6a` note and aligned description with `SPEC §7.1:262, §8:300` (`idempotent_deliver` required to clear `outcome_unknown`).
+
+2. **`Q5.1`, `Q6.2` (`uncertain` exits & late `driver.report`)**
+   - `state-machine/uncertain-allowed-exits.json`: Replaced `reconcile_failed_per_adr_034151` placeholder with real `driver.reconcile` (`evidence: "refused" -> "failed"`), added late `driver.report` exits (`handed_off -> handed_off`, `refused{retryable:false} -> failed`), and removed `QUESTION-5`.
+   - `state-machine/uncertain-forbidden-exits.json` *(additional contradiction caught)*: Removed `plain_driver_report_handed_off_from_uncertain` (valid late reports for the lapsed epoch are now accepted per `Q6.2`); replaced with `stale_epoch_driver_report_handed_off_from_uncertain` (`stale_lease`) and `wrong_driver_report_handed_off_from_uncertain` (`not_found`).
+
+3. **`Q4.1`, `Q4.2` (Pre-auth `protocol_error` + close & `auth.params` `oneOf`)**
+   - `handshake/invalid-role-rejected.json`: Updated expected `error_code` from `invalid_params` to `protocol_error` with `close_connection: true`.
+   - `handshake/non-canonical-base64url-rejected.json`: Updated expected `error_code` from `invalid_params` to `protocol_error` with `close_connection: true` (`SPEC §5:117,136`).
+   - `handshake/delegated-credential-unsupported.json`: Rebuilt around `schema/handshake.json` `auth.params` `oneOf` (`{token}` | `{delegated: string 1..8192}`): tests well-formed `delegated` and max 8192-char `delegated` -> `unsupported_credential` + close, and schema violations (`""`, 8193 chars, both `token`+`delegated`, `{}`) -> `protocol_error` + close (`must_not_contain_secret: true`).
+   - `handshake/credential-in-hello-params.json`: Removed stale `QUESTION-4b` note; aligned description with `SPEC §5:136`.
+
+4. **`Q1`, `Q2` (`SPEC §3.4` depth counting & `SPEC §3.6` silent close when no valid request `id`)**
+   - `errors/invalid-envelope-id-and-params.json`: Split into 5 missing/invalid `id` cases (`absent`, `null`, `-1`, `"1"`, `2^53`) expecting silent close (`response_written: false`, `client_local_error_code: "protocol_error"`) and 3 valid-`id` envelope-violation cases (`params: []`, missing `method`, `"jsonrpc": "2.0"`) expecting wire `protocol_error` on that `id` followed by close.
+   - `driver/events-envelope-and-scoping.json` *(additional alignment)*: Updated `client_to_kernel_event_rejected` to `response_written: false`, `close_connection: true`, `client_local_error_code: "protocol_error"` because event frames carry no valid request `id`.
+   - `framing/*.json`: Added `response_written: false` to all **17** rejected framing vectors (`SPEC §3.6`), and updated `framing/nesting-depth-32-accepted.json` description to cite `SPEC §3.4` (removing `QUESTION-1`).
+
+### Summary of New Vectors Added (`5` files)
+
+1. `state-machine/outcome-unknown-retained-non-idempotent-retryable-refusal.json`: Non-idempotent driver (`["ack"]`) attempt 1 -> `uncertain` (`outcome_unknown: true`) -> operator `requeue(accept_duplicate: true)` -> `queued` -> attempt 2 `refused{retryable: true}` retains `outcome_unknown: true` -> `deadline_elapsed` transitions to `uncertain` (forbidden: `expired`).
+2. `driver/report-late-on-uncertain-outcomes.json`: Late `driver.report` for lapsed `lease_epoch` in `uncertain`: `handed_off -> handed_off`, `refused{retryable:false} -> failed`, `refused{retryable:true} -> uncertain` (not `queued`), `uncertain -> uncertain`.
+3. `driver/report-on-queued-after-lapse-stale-lease.json`: After TTL lapse to `queued` (`idempotent_deliver`) or operator requeue to `queued` (non-idempotent), `driver.report` for the old `lease_epoch` returns `stale_lease` without altering `queued`; next `driver.lease` bumps `lease_epoch` to `2` while keeping epoch `1` fenced.
+4. `driver/report-terminal-repeat-and-conflict.json`: On `handed_off` and `failed`, identical repeat `driver.report` returns `{state}` unchanged; conflicting `driver.report` returns `conflict`; wrong-driver `driver.report` still returns `not_found`.
+5. `driver/reconcile-refused-from-dispatching-and-uncertain.json`: `driver.reconcile(evidence: "refused")` transitions both `dispatching` and `uncertain` (with current `lease_epoch`) to `failed` and returns both in `resolved`, while ignoring stale `lease_epoch`, `queued`, and `handed_off` entries.
+
+### Numbered `QUESTION`s for Lead (`QUESTION-7`..`QUESTION-9`)
+
+- **`QUESTION-7` (`SPEC.md §7.1:265` vs. `SPEC.md §8:305` — Minor doc alignment)**:
+  `SPEC.md §8:305` still lists *"driver reconcile evidence -> `handed_off` or `failed`"* as the only driver path out of `uncertain`, without mentioning late `driver.report` for the lapsed lease (`SPEC.md §7.1:265`). Confirm `§8:305` should be read as including late `driver.report` (or update `§8:305` wording in a future doc pass).
+
+- **`QUESTION-8` (`SPEC.md §7.1:259` — Terminal repeat `driver.report` identity & error precedence)**:
+  1. For `refused{retryable: false}` (`-> failed`), does "identical to the one that produced the current terminal state" require byte-identical `outcome.reason` (presence and string equality), as tested in `driver/report-terminal-repeat-and-conflict.json`, or only `(kind, retryable)` equality?
+  2. If a delivery became `handed_off` or `failed` via `driver.reconcile` or `delivery.resolve(abandon)` rather than `driver.report`, does a matching `driver.report` for that lease return the terminal state unchanged or `conflict`?
+  3. On a terminal delivery, what is the precedence between `stale_lease` (an older `lease_epoch` than the terminal `lease_epoch`) and `conflict`? (Our new vector tests repeat/conflict at the terminal `lease_epoch` only.)
+
+- **`QUESTION-9` (`SPEC.md §7.1:259` — Late `driver.report` after `queued` -> `uncertain` transition)**:
+  When a lease (`lease_epoch: 1`) on an `idempotent_deliver` driver lapses back to `queued` (`outcome_unknown = true`), and `queued` later enters `uncertain` due to deadline expiry or authorization loss before a new lease is issued: `SPEC.md §7.1:259` allows `driver.report` only while `dispatching` or *"is `uncertain` because that lease lapsed"*. Confirm that a late `driver.report(lease_epoch: 1)` in that indirectly-reached `uncertain` state receives `stale_lease` (whereas `driver.reconcile` for `lease_epoch: 1` still sees current `lease_epoch == 1` — or should `lease_epoch` fencing also invalidate reconcile?).
+
+### Verification Evidence (Observed After Final Edit)
+
+- **Host**: `Linux raspi5 6.12.75+rpt-rpi-2712 #1 SMP PREEMPT Debian 1:6.12.75-1+rpt1~bookworm (2026-03-11) aarch64 GNU/Linux` (`Python 3.15.2`, `Node v26.14.0`, `ajv 8.20.0`).
+- **Python strict I-JSON / structural / cryptographic validator**:
+  - **99 / 99** vectors parsed cleanly as strict UTF-8 & I-JSON (no duplicate object keys, no lone surrogates), 6 required top-level keys (`SPEC §10`), unique `<area>-<stem>` IDs, valid Crockford base32 IDs (`[0-7][0-9A-HJKMNP-TV-Z]{25}`), **0** unresolved `QUESTION-` references in vector JSONs, **17 / 17** rejected framing vectors carrying `response_written: false`, golden `handshake/valid-proof-and-auth` HMAC-SHA256 `proof` verified, and `policy/policy-commit-valid-and-jcs-digest` JCS `policy_digest` verified.
+- **Node `Ajv2020` JSON Schema 2020-12 validator across all 11 `kernel/protocol/schema/*.json` files**:
+  - **92 / 92** assertions passed across all revised and newly added vectors (positive payloads passed `Ajv2020` cleanly; negative schema-violation payloads — `absent` reconcile evidence, `peer_node` role, non-canonical `base64url32`, `auth.params` empty / `8193`-char `delegated` / `{token, delegated}`, `token` in `hello.params`, malformed envelope `id` / `params` / `jsonrpc` — failed `Ajv2020` as expected).
+- **Protected file check**: `git diff --stat -- kernel/protocol/SPEC.md kernel/protocol/schema/` returned empty (`0` changes to SPEC or schema).

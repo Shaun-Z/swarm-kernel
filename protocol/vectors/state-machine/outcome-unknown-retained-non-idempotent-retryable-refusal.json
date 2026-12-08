@@ -1,0 +1,131 @@
+{
+  "id": "state-machine-outcome-unknown-retained-non-idempotent-retryable-refusal",
+  "spec_section": "7.1, 8",
+  "applies_to": "kernel",
+  "description": "SPEC §7.1:262 & §8:300 — On a driver lacking idempotent_deliver: attempt 1 -> uncertain (outcome_unknown=true), operator requeue -> queued, attempt 2 -> refused{retryable:true} MUST NOT clear outcome_unknown (flag remains true), and subsequent deadline expiry MUST move queued -> uncertain, never expired. [V1-SEC-10, V1-SEC-11, ATK-006, ATK-008, ATK-016]",
+  "input": {
+    "driver_capabilities": [
+      "ack"
+    ],
+    "initial_state": {
+      "delivery_id": "dlv_0123456789ABCDEFGHJKMNPQRS",
+      "state": "queued",
+      "outcome_unknown": false,
+      "lease_epoch": 0
+    },
+    "operations": [
+      {
+        "name": "attempt_1_lease",
+        "caller_role": "driver",
+        "method": "driver.lease",
+        "params": {
+          "max": 1
+        }
+      },
+      {
+        "name": "attempt_1_uncertain",
+        "caller_role": "driver",
+        "method": "driver.report",
+        "params": {
+          "delivery_id": "dlv_0123456789ABCDEFGHJKMNPQRS",
+          "lease_epoch": 1,
+          "outcome": {
+            "kind": "uncertain",
+            "reason": "harness connection dropped"
+          }
+        }
+      },
+      {
+        "name": "operator_requeue",
+        "caller_role": "operator",
+        "method": "delivery.resolve",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "delivery_id": "dlv_0123456789ABCDEFGHJKMNPQRS",
+          "action": "requeue",
+          "accept_duplicate": true,
+          "operation_id": "res-req-nonidemp-1"
+        }
+      },
+      {
+        "name": "attempt_2_lease",
+        "caller_role": "driver",
+        "method": "driver.lease",
+        "params": {
+          "max": 1
+        }
+      },
+      {
+        "name": "attempt_2_retryable_refusal",
+        "caller_role": "driver",
+        "method": "driver.report",
+        "params": {
+          "delivery_id": "dlv_0123456789ABCDEFGHJKMNPQRS",
+          "lease_epoch": 2,
+          "outcome": {
+            "kind": "refused",
+            "retryable": true,
+            "reason": "recipient busy"
+          }
+        }
+      },
+      {
+        "name": "deadline_elapsed",
+        "op": "deadline_elapsed"
+      }
+    ]
+  },
+  "expected": {
+    "all_accepted": true,
+    "step_expectations": [
+      {
+        "name": "attempt_1_lease",
+        "state": "dispatching",
+        "lease_epoch": 1,
+        "outcome_unknown": false
+      },
+      {
+        "name": "attempt_1_uncertain",
+        "state": "uncertain",
+        "lease_epoch": 1,
+        "outcome_unknown": true
+      },
+      {
+        "name": "operator_requeue",
+        "state": "queued",
+        "lease_epoch": 1,
+        "outcome_unknown": true
+      },
+      {
+        "name": "attempt_2_lease",
+        "state": "dispatching",
+        "lease_epoch": 2,
+        "outcome_unknown": true
+      },
+      {
+        "name": "attempt_2_retryable_refusal",
+        "state": "queued",
+        "lease_epoch": 2,
+        "outcome_unknown": true
+      },
+      {
+        "name": "deadline_elapsed",
+        "state": "uncertain",
+        "lease_epoch": 2,
+        "outcome_unknown": true
+      }
+    ],
+    "final_state": "uncertain",
+    "outcome_unknown": true,
+    "forbidden_final_state": "expired",
+    "state_history": [
+      "queued",
+      "dispatching",
+      "uncertain",
+      "queued",
+      "dispatching",
+      "queued",
+      "uncertain"
+    ]
+  }
+}

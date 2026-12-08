@@ -2,7 +2,7 @@
   "id": "driver-reconcile-missing-queue-row-is-unknown",
   "spec_section": "7.1, 8",
   "applies_to": "both",
-  "description": "SPEC §7.1:267-273 & #49 — schema/driver.json allows only handed_off|not_attempted|unknown ('absent' rejected with invalid_params); missing native queue row after handoff MUST be reported as 'unknown' and move non-idempotent dispatching -> uncertain after grace (never queued); only durable pre-handoff 'not_attempted' moves dispatching -> queued and clears outcome_unknown. [V1-SEC-10, V1-SEC-11, ATK-006, ATK-016]",
+  "description": "SPEC §7.1:268-279 & #49 — schema/driver.json allows handed_off|refused|not_attempted|unknown ('absent' rejected with invalid_params); missing native queue row after handoff MUST be reported as 'unknown' and move non-idempotent dispatching -> uncertain after grace (never queued); durable pre-handoff 'not_attempted' moves dispatching -> queued leaving outcome_unknown unchanged (true stays true, covering only the current lease). [V1-SEC-10, V1-SEC-11, ATK-006, ATK-016]",
   "input": {
     "driver_capabilities": [
       "ack"
@@ -64,11 +64,11 @@
         }
       },
       {
-        "name": "durable_pre_handoff_not_attempted_clears_outcome_unknown_from_dispatching",
+        "name": "durable_pre_handoff_not_attempted_preserves_outcome_unknown_from_dispatching",
         "initial_state": {
           "delivery_id": "dlv_1123456789ABCDEFGHJKMNPQRS",
           "state": "dispatching",
-          "lease_epoch": 1,
+          "lease_epoch": 2,
           "outcome_unknown": true
         },
         "driver_observations": {
@@ -82,7 +82,7 @@
               "deliveries": [
                 {
                   "delivery_id": "dlv_1123456789ABCDEFGHJKMNPQRS",
-                  "lease_epoch": 1,
+                  "lease_epoch": 2,
                   "evidence": "not_attempted"
                 }
               ]
@@ -91,7 +91,7 @@
         ],
         "expected": {
           "final_state": "queued",
-          "outcome_unknown": false
+          "outcome_unknown": true
         }
       }
     ]

@@ -2,7 +2,7 @@
   "id": "driver-reconcile-evidence-and-stale-sessions",
   "spec_section": "7.1, 8",
   "applies_to": "kernel",
-  "description": "SPEC §7.1:263-273 — covers all 6 (state, evidence) table cells: not_attempted clears dispatching->queued(outcome_unknown=false) while uncertain+not_attempted stays uncertain; handed_off resolves both; stale lease_epoch entries ignored; stale sessions returned in stale_sessions. [V1-SEC-10, V1-SEC-11, V1-SEC-15, ATK-006, ATK-014, ATK-016]",
+  "description": "SPEC §7.1:268-279 — covers all 8 (state, evidence) table cells: handed_off resolves both; refused resolves both to failed; not_attempted moves dispatching->queued leaving outcome_unknown unchanged (both true and false tested) while uncertain+not_attempted stays uncertain; unknown leaves both unchanged; stale lease_epoch entries ignored; stale sessions returned in stale_sessions. [V1-SEC-10, V1-SEC-11, V1-SEC-15, ATK-006, ATK-014, ATK-016]",
   "input": {
     "initial_deliveries": [
       {
@@ -23,6 +23,27 @@
         "name": "disp_not_att",
         "delivery_id": "dlv_2123456789ABCDEFGHJKMNPQRS",
         "state": "dispatching",
+        "lease_epoch": 1,
+        "outcome_unknown": true
+      },
+      {
+        "name": "disp_not_att_false",
+        "delivery_id": "dlv_2223456789ABCDEFGHJKMNPQRS",
+        "state": "dispatching",
+        "lease_epoch": 1,
+        "outcome_unknown": false
+      },
+      {
+        "name": "disp_refused",
+        "delivery_id": "dlv_6123456789ABCDEFGHJKMNPQRS",
+        "state": "dispatching",
+        "lease_epoch": 1,
+        "outcome_unknown": false
+      },
+      {
+        "name": "unc_refused",
+        "delivery_id": "dlv_7123456789ABCDEFGHJKMNPQRS",
+        "state": "uncertain",
         "lease_epoch": 1,
         "outcome_unknown": true
       },
@@ -91,6 +112,21 @@
             "evidence": "not_attempted"
           },
           {
+            "delivery_id": "dlv_2223456789ABCDEFGHJKMNPQRS",
+            "lease_epoch": 1,
+            "evidence": "not_attempted"
+          },
+          {
+            "delivery_id": "dlv_6123456789ABCDEFGHJKMNPQRS",
+            "lease_epoch": 1,
+            "evidence": "refused"
+          },
+          {
+            "delivery_id": "dlv_7123456789ABCDEFGHJKMNPQRS",
+            "lease_epoch": 1,
+            "evidence": "refused"
+          },
+          {
             "delivery_id": "dlv_3123456789ABCDEFGHJKMNPQRS",
             "lease_epoch": 1,
             "evidence": "not_attempted"
@@ -124,7 +160,17 @@
       },
       "dlv_2123456789ABCDEFGHJKMNPQRS": {
         "state": "queued",
+        "outcome_unknown": true
+      },
+      "dlv_2223456789ABCDEFGHJKMNPQRS": {
+        "state": "queued",
         "outcome_unknown": false
+      },
+      "dlv_6123456789ABCDEFGHJKMNPQRS": {
+        "state": "failed"
+      },
+      "dlv_7123456789ABCDEFGHJKMNPQRS": {
+        "state": "failed"
       },
       "dlv_3123456789ABCDEFGHJKMNPQRS": {
         "state": "uncertain",

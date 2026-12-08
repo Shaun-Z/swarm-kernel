@@ -1,56 +1,135 @@
 {
   "id": "errors-invalid-envelope-id-and-params",
-  "spec_section": "4, 6",
+  "spec_section": "3.6, 4, 6",
   "applies_to": "kernel",
-  "description": "Malformed request envelopes (negative/string/unrepresentable uint53 id, array params, missing method, unexpected 'jsonrpc' field) MUST fail with protocol_error and close. [V1-SEC-12, ATK-009]",
+  "description": "SPEC §3.6 & §4 — Requests missing a valid id (absent/null/negative/string/>=2^53) MUST cause the kernel to close silently without writing a response (client treats close as protocol_error locally); envelope violations carrying a valid id (array params, missing method, top-level 'jsonrpc' member) MUST receive protocol_error for that id and close. [V1-SEC-12, ATK-009]",
   "input": {
     "phase": "authenticated",
-    "requests": [
+    "cases": [
       {
-        "id": -1,
-        "method": "policy.get",
-        "params": {
-          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS"
+        "name": "missing_id",
+        "request": {
+          "method": "policy.get",
+          "params": {
+            "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS"
+          }
+        },
+        "expected": {
+          "response_written": false,
+          "close_connection": true,
+          "client_local_error_code": "protocol_error"
         }
       },
       {
-        "id": "1",
-        "method": "policy.get",
-        "params": {
-          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS"
+        "name": "null_id",
+        "request": {
+          "id": null,
+          "method": "policy.get",
+          "params": {
+            "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS"
+          }
+        },
+        "expected": {
+          "response_written": false,
+          "close_connection": true,
+          "client_local_error_code": "protocol_error"
         }
       },
       {
-        "id": 9007199254740992,
-        "method": "policy.get",
-        "params": {
-          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS"
+        "name": "negative_id",
+        "request": {
+          "id": -1,
+          "method": "policy.get",
+          "params": {
+            "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS"
+          }
+        },
+        "expected": {
+          "response_written": false,
+          "close_connection": true,
+          "client_local_error_code": "protocol_error"
         }
       },
       {
-        "id": 2,
-        "method": "policy.get",
-        "params": []
-      },
-      {
-        "id": 3,
-        "params": {
-          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS"
+        "name": "string_id",
+        "request": {
+          "id": "1",
+          "method": "policy.get",
+          "params": {
+            "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS"
+          }
+        },
+        "expected": {
+          "response_written": false,
+          "close_connection": true,
+          "client_local_error_code": "protocol_error"
         }
       },
       {
-        "jsonrpc": "2.0",
-        "id": 4,
-        "method": "policy.get",
-        "params": {
-          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS"
+        "name": "overflow_uint53_id",
+        "request": {
+          "id": 9007199254740992,
+          "method": "policy.get",
+          "params": {
+            "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS"
+          }
+        },
+        "expected": {
+          "response_written": false,
+          "close_connection": true,
+          "client_local_error_code": "protocol_error"
+        }
+      },
+      {
+        "name": "array_params_with_valid_id",
+        "request": {
+          "id": 2,
+          "method": "policy.get",
+          "params": []
+        },
+        "expected": {
+          "response_written": true,
+          "response_id": 2,
+          "error_code": "protocol_error",
+          "close_connection": true
+        }
+      },
+      {
+        "name": "missing_method_with_valid_id",
+        "request": {
+          "id": 3,
+          "params": {
+            "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS"
+          }
+        },
+        "expected": {
+          "response_written": true,
+          "response_id": 3,
+          "error_code": "protocol_error",
+          "close_connection": true
+        }
+      },
+      {
+        "name": "forbidden_jsonrpc_member_with_valid_id",
+        "request": {
+          "jsonrpc": "2.0",
+          "id": 4,
+          "method": "policy.get",
+          "params": {
+            "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS"
+          }
+        },
+        "expected": {
+          "response_written": true,
+          "response_id": 4,
+          "error_code": "protocol_error",
+          "close_connection": true
         }
       }
     ]
   },
   "expected": {
-    "all_rejected": true,
-    "error_code": "protocol_error",
-    "close_connection": true
+    "all_cases_match": true,
+    "all_close_connection": true
   }
 }

@@ -1,0 +1,245 @@
+{
+  "id": "driver-report-terminal-repeat-and-conflict",
+  "spec_section": "6, 7.1, 8",
+  "applies_to": "kernel",
+  "description": "SPEC §7.1:259 — On a terminal delivery (handed_off or failed), an identical repeat driver.report returns the terminal state unchanged, any conflicting report gets conflict, and a wrong driver still gets not_found. [V1-SEC-03, V1-SEC-07, V1-SEC-10, ATK-006, ATK-016]",
+  "input": {
+    "cases": [
+      {
+        "name": "handed_off_identical_repeat_and_conflicts",
+        "initial_state": {
+          "delivery_id": "dlv_0123456789ABCDEFGHJKMNPQRS",
+          "state": "dispatching",
+          "lease_epoch": 1,
+          "lease_owner": "driver_A",
+          "outcome_unknown": false
+        },
+        "steps": [
+          {
+            "name": "initial_handed_off",
+            "caller": "driver_A",
+            "method": "driver.report",
+            "params": {
+              "delivery_id": "dlv_0123456789ABCDEFGHJKMNPQRS",
+              "lease_epoch": 1,
+              "outcome": {
+                "kind": "handed_off"
+              }
+            }
+          },
+          {
+            "name": "identical_repeat_handed_off",
+            "caller": "driver_A",
+            "method": "driver.report",
+            "params": {
+              "delivery_id": "dlv_0123456789ABCDEFGHJKMNPQRS",
+              "lease_epoch": 1,
+              "outcome": {
+                "kind": "handed_off"
+              }
+            }
+          },
+          {
+            "name": "conflicting_nonretryable_refusal",
+            "caller": "driver_A",
+            "method": "driver.report",
+            "params": {
+              "delivery_id": "dlv_0123456789ABCDEFGHJKMNPQRS",
+              "lease_epoch": 1,
+              "outcome": {
+                "kind": "refused",
+                "retryable": false,
+                "reason": "late failure"
+              }
+            }
+          },
+          {
+            "name": "conflicting_retryable_refusal",
+            "caller": "driver_A",
+            "method": "driver.report",
+            "params": {
+              "delivery_id": "dlv_0123456789ABCDEFGHJKMNPQRS",
+              "lease_epoch": 1,
+              "outcome": {
+                "kind": "refused",
+                "retryable": true,
+                "reason": "busy"
+              }
+            }
+          },
+          {
+            "name": "conflicting_uncertain",
+            "caller": "driver_A",
+            "method": "driver.report",
+            "params": {
+              "delivery_id": "dlv_0123456789ABCDEFGHJKMNPQRS",
+              "lease_epoch": 1,
+              "outcome": {
+                "kind": "uncertain"
+              }
+            }
+          },
+          {
+            "name": "wrong_driver_still_not_found",
+            "caller": "driver_B",
+            "method": "driver.report",
+            "params": {
+              "delivery_id": "dlv_0123456789ABCDEFGHJKMNPQRS",
+              "lease_epoch": 1,
+              "outcome": {
+                "kind": "handed_off"
+              }
+            }
+          }
+        ],
+        "expected": {
+          "step_expectations": [
+            {
+              "name": "initial_handed_off",
+              "accepted": true,
+              "result": {
+                "state": "handed_off"
+              },
+              "state": "handed_off"
+            },
+            {
+              "name": "identical_repeat_handed_off",
+              "accepted": true,
+              "result": {
+                "state": "handed_off"
+              },
+              "state": "handed_off",
+              "state_changed": false
+            },
+            {
+              "name": "conflicting_nonretryable_refusal",
+              "accepted": false,
+              "error_code": "conflict",
+              "state": "handed_off"
+            },
+            {
+              "name": "conflicting_retryable_refusal",
+              "accepted": false,
+              "error_code": "conflict",
+              "state": "handed_off"
+            },
+            {
+              "name": "conflicting_uncertain",
+              "accepted": false,
+              "error_code": "conflict",
+              "state": "handed_off"
+            },
+            {
+              "name": "wrong_driver_still_not_found",
+              "accepted": false,
+              "error_code": "not_found",
+              "state": "handed_off"
+            }
+          ]
+        }
+      },
+      {
+        "name": "failed_identical_repeat_and_conflicts",
+        "initial_state": {
+          "delivery_id": "dlv_1123456789ABCDEFGHJKMNPQRS",
+          "state": "dispatching",
+          "lease_epoch": 1,
+          "lease_owner": "driver_A",
+          "outcome_unknown": false
+        },
+        "steps": [
+          {
+            "name": "initial_failed",
+            "caller": "driver_A",
+            "method": "driver.report",
+            "params": {
+              "delivery_id": "dlv_1123456789ABCDEFGHJKMNPQRS",
+              "lease_epoch": 1,
+              "outcome": {
+                "kind": "refused",
+                "retryable": false,
+                "reason": "recipient permanently deleted"
+              }
+            }
+          },
+          {
+            "name": "identical_repeat_failed",
+            "caller": "driver_A",
+            "method": "driver.report",
+            "params": {
+              "delivery_id": "dlv_1123456789ABCDEFGHJKMNPQRS",
+              "lease_epoch": 1,
+              "outcome": {
+                "kind": "refused",
+                "retryable": false,
+                "reason": "recipient permanently deleted"
+              }
+            }
+          },
+          {
+            "name": "conflicting_handed_off",
+            "caller": "driver_A",
+            "method": "driver.report",
+            "params": {
+              "delivery_id": "dlv_1123456789ABCDEFGHJKMNPQRS",
+              "lease_epoch": 1,
+              "outcome": {
+                "kind": "handed_off"
+              }
+            }
+          },
+          {
+            "name": "conflicting_retryable_refusal",
+            "caller": "driver_A",
+            "method": "driver.report",
+            "params": {
+              "delivery_id": "dlv_1123456789ABCDEFGHJKMNPQRS",
+              "lease_epoch": 1,
+              "outcome": {
+                "kind": "refused",
+                "retryable": true,
+                "reason": "transient"
+              }
+            }
+          }
+        ],
+        "expected": {
+          "step_expectations": [
+            {
+              "name": "initial_failed",
+              "accepted": true,
+              "result": {
+                "state": "failed"
+              },
+              "state": "failed"
+            },
+            {
+              "name": "identical_repeat_failed",
+              "accepted": true,
+              "result": {
+                "state": "failed"
+              },
+              "state": "failed",
+              "state_changed": false
+            },
+            {
+              "name": "conflicting_handed_off",
+              "accepted": false,
+              "error_code": "conflict",
+              "state": "failed"
+            },
+            {
+              "name": "conflicting_retryable_refusal",
+              "accepted": false,
+              "error_code": "conflict",
+              "state": "failed"
+            }
+          ]
+        }
+      }
+    ]
+  },
+  "expected": {
+    "all_cases_match": true
+  }
+}
