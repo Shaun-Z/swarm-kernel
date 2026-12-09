@@ -323,7 +323,7 @@ Defaults (configurable per kernel home):
 | Event | Recipient | Params |
 |-------|-----------|--------|
 | `delivery.available` | driver | Hint that `driver.lease` has work; carries no message data |
-| `message.state` | operator, the sender's driver | `{message_id, delivery_id, state}` |
+| `message.state` | operator, the sender's driver | `{message_id, delivery_id, state, outcome_unknown}` (all required; schema `events.json`) |
 
 ## 10. Conformance vectors
 
