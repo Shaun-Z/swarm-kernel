@@ -1,0 +1,20 @@
+# cargo-deny configuration (config only; cargo-deny is not installed — ask before installing).
+# Licence allowlist from ADR 261208-014704.
+[graph]
+all-features = false
+
+[licenses]
+allow = ["MIT", "Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "ISC", "Zlib", "Unicode-3.0"]
+# Public domain (SQLite) is not an SPDX licence; libsqlite3-sys declares MIT.
+confidence-threshold = 0.9
+
+[advisories]
+yanked = "deny"
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
