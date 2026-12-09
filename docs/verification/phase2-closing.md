@@ -130,7 +130,7 @@ One fresh approved window on the `1facfec` release binary
 `prj_fc72c60b578405b9`/`wks_02c72391b2d66639`. The verifier independently parsed
 `sanitized-report-fixed.json`: 32 rows, 84 observations at ordinals 0–83 with no
 gaps/duplicates, trust `baseline_trusted:true`, no rollback, one `other` gap
-(`restart_unknown_tail`; same-worker first-restore gap, exact timestamp unavailable
+(`restart_unknown_tail`; checkpoint-before-restore false positive, follow-up P2-17
 — classified below), zero overflow.
 
 | Class | Result |
@@ -228,20 +228,21 @@ gaps.
   mismatches or incompletes. The repeat used generated members admitted in the
   window; parentless historical approvals are covered by the accepted residual and
   P2-15 tests, not by this live window.
-- **P2-16 `restart_unknown_tail`: same-worker first-restore gap.** `run.sh:22–24`
-  reloads before setup, and `live.mjs:100,138` shows the control directory absent
-  twice after that reload, so no pre-reload checkpoint existed in the fixture. No
-  plugin load or daemon restart occurred between setup/window open (11:41:46.032) and
-  the report (11:44:03). The observer restore waits for the first active Shadow
-  enrolment, so the running worker can flush and write its own `clean:false`
-  checkpoint before its first eligible restore; it then reads its own checkpoint
-  (`observer.ts:108`) and counts one conservative `restart_unknown_tail`. Baseline
-  recovery is excluded: the single approved Apply has matching submit/outcome rows
-  emitted only on normal publication (`operator.ts:277–281`; `baseline_recovered`
-  does not emit them). The exact gap timestamp is unavailable in the sanitized
-  snapshot and the cleaned control state. Classification: **same-worker
-  first-restore gap**, host-local and outside the kernel comparison; **not an
-  expected restart gap** and not an interrupted-Apply finding. It is a plugin defect that only over-reports, never hiding a capture; the observed ordinals have no holes. The leftover counter from the P2-13 first trial probably has the same cause. The fix is tracked as P2-17: no checkpoint write before restore() has read the prior one.
+- **P2-16 `restart_unknown_tail`: identified false positive (follow-up P2-17).**
+  In the same worker, `flush()` wrote a `clean:false` checkpoint before `restore()`
+  ran, so `restore()` read the worker's own checkpoint as an unclean prior one
+  (`observer.ts:108`). It was **not a restart** and **not an Apply recovery**
+  (`run.sh:22–24` reloads before setup; the control directory is absent twice after
+  that reload; no plugin load or daemon restart occurs between setup/window open and
+  the report; the single Apply has matching submit/outcome rows from normal
+  publication). The gap over-reports and never hides captures, and the observed
+  ordinals have **no holes** (84 observations, 0–83, zero gaps/duplicates). The
+  P2-13 trial counter is probably the same cause. This is an identified defect with
+  follow-up **P2-17** (integration-dev; tracked in PROJECT_STATE and the
+  P2-13 closing thread), not a blocker. P2-17 regression cases: a fresh process
+  that offers and flushes before `restore()` reports none; a prior process that
+  wrote `clean:false` reports exactly one; a prior process that wrote `clean:true`
+  reports none.
 
 ## 6. Recommended closing actions
 
