@@ -1,0 +1,83 @@
+{
+  "id": "discovery-endpoint-control-characters",
+  "spec_section": "11",
+  "applies_to": "client",
+  "description": "SPEC §11 & schema/discovery.json (QUESTION-11) — a Unix endpoint path containing any C0 or C1 control character (U+0000–U+001F, U+007F–U+009F) MUST make the discovery file unusable: the client treats the kernel as unavailable, connects to nothing and never logs discovery_secret. [V1-SEC-12, V1-SEC-18, ATK-001, ATK-011]",
+  "input": {
+    "platform": "unix",
+    "cases": [
+      {
+        "name": "nul_in_path",
+        "file_content": {
+          "format": 1,
+          "versions": ["0.1"],
+          "endpoint": { "transport": "unix", "path": "/run/user/1000/swarm-kernel\u0000.sock" },
+          "kernel_instance_id": "inst_0123456789ABCDEFGHJKMNPQRS",
+          "pid": 4242,
+          "discovery_secret": "VVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVU"
+        }
+      },
+      {
+        "name": "line_feed_in_path",
+        "file_content": {
+          "format": 1,
+          "versions": ["0.1"],
+          "endpoint": { "transport": "unix", "path": "/run/user/1000/swarm-kernel\n.sock" },
+          "kernel_instance_id": "inst_0123456789ABCDEFGHJKMNPQRS",
+          "pid": 4242,
+          "discovery_secret": "VVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVU"
+        }
+      },
+      {
+        "name": "unit_separator_in_path",
+        "file_content": {
+          "format": 1,
+          "versions": ["0.1"],
+          "endpoint": { "transport": "unix", "path": "/run/user/1000/swarm-kernel\u001f.sock" },
+          "kernel_instance_id": "inst_0123456789ABCDEFGHJKMNPQRS",
+          "pid": 4242,
+          "discovery_secret": "VVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVU"
+        }
+      },
+      {
+        "name": "delete_in_path",
+        "file_content": {
+          "format": 1,
+          "versions": ["0.1"],
+          "endpoint": { "transport": "unix", "path": "/run/user/1000/swarm-kernel\u007f.sock" },
+          "kernel_instance_id": "inst_0123456789ABCDEFGHJKMNPQRS",
+          "pid": 4242,
+          "discovery_secret": "VVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVU"
+        }
+      },
+      {
+        "name": "next_line_c1_in_path",
+        "file_content": {
+          "format": 1,
+          "versions": ["0.1"],
+          "endpoint": { "transport": "unix", "path": "/run/user/1000/swarm-kernel\u0085.sock" },
+          "kernel_instance_id": "inst_0123456789ABCDEFGHJKMNPQRS",
+          "pid": 4242,
+          "discovery_secret": "VVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVU"
+        }
+      },
+      {
+        "name": "last_c1_in_path",
+        "file_content": {
+          "format": 1,
+          "versions": ["0.1"],
+          "endpoint": { "transport": "unix", "path": "/run/user/1000/swarm-kernel\u009f.sock" },
+          "kernel_instance_id": "inst_0123456789ABCDEFGHJKMNPQRS",
+          "pid": 4242,
+          "discovery_secret": "VVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVU"
+        }
+      }
+    ]
+  },
+  "expected": {
+    "all_rejected": true,
+    "kernel_unavailable": true,
+    "connect_attempted": false,
+    "must_not_log_secret": true
+  }
+}

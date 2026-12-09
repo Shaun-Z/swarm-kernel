@@ -227,3 +227,24 @@ Every file in `kernel/protocol/vectors/<area>/*.json` follows `SPEC.md §10` wit
 - **Node `Ajv2020` validator across `kernel/protocol/schema/*.json`**:
   - **52 / 52** assertions passed across the 2 new Q8/Q9 `driver/` vectors (`driver.report.params`, `driver.report.result`, `driver.reconcile.params`, `delivery.resolve.params`) and all 9 `discovery/` vectors (`schema/discovery.json`, `envelope.json`, `handshake.json`).
 - **Protected file check**: `git diff --stat -- kernel/protocol/SPEC.md kernel/protocol/schema/` returned empty (`0` changes to SPEC or schema).
+
+---
+
+## REPORT — 2026-12-08 (TASK P1-3d, discovery filesystem-safety + endpoint control characters)
+
+- **Related Task**: `P1-3d` (Lead follow-up in `#68`; queued after P1-4, approved in `2e34942`; SPEC §11 QUESTION-10/11 rulings in `283f15f`)
+- **Owner**: `verifier` (Security Verifier)
+- **Verification Status**: **Passed**
+- **Deliverables** (`kernel/protocol/vectors/`, uncommitted):
+  - `discovery/filesystem-safety.json` — 7 cases: `0700` kernel home accepted; `0750` and `0701` refused; a symlinked `discovery.json` refused; a symlinked kernel home refused with and without a trailing separator; a non-regular (`mkdir`ed) `discovery.json` refused.
+  - `discovery/endpoint-control-characters.json` — 6 cases: `U+0000`, `U+000A`, `U+001F`, `U+007F`, `U+0085`, `U+009F` inside a Unix `endpoint.path` each make the file unusable.
+  - Corpus: **112 conformance vector JSON files** + `REPORT.md` (113 files): `framing` 22, `handshake` 17, `errors` 13, `state-machine` 17, `policy` 10, `message` 8, `driver` 14, `discovery` **11**.
+- **Runner support** (test-only): `tests/kernel-client/discovery-vectors.ts` gains a generic `discovery-filesystem-safety` handler with the documented setup-operation vocabulary (`chmod_dir`, `write_file`, `remove`, `symlink`, `mkdir`), a `<kernel_home>` path token and an optional per-case `kernel_home` override; `rejectWithoutConnect` can now target an alternate home. The kernel runner already defers both vectors as client-only (no Rust change).
+- **Verification Evidence** (after the final edit):
+  - `npx tsc --noEmit` → exit 0.
+  - `npx vitest run tests/kernel-client` → **203 passed / 203**; the 11 `discovery/` vectors all execute (generic content fallback and the new filesystem handler), and every rejected case asserts `kernel_unavailable`, zero connection attempts, no secret in the error or console.
+  - `cargo test -p swarm-kernel-testkit --test vectors --locked` → **112 total, 59 passed, 0 failed, 0 known-divergent, 53 deferred** (the 2 new vectors are client-only).
+  - Schema/Ajv coverage comes from `tests/kernel-client/schema.test.ts`: every `cases[].file_content` is validated as **invalid** against `schema/discovery.json` (C0/C1 path variants included).
+  - Mutation checks (both reverted): weakening the client's `endpoint.path` control regex to NUL-only fails `discovery-endpoint-control-characters`; deleting the kernel-home `lstat`/owner/mode check fails `discovery-filesystem-safety`.
+  - Protected file check: no changes to `kernel/protocol/SPEC.md` or `kernel/protocol/schema/` (only vectors, the test runner and this report).
+- **Residual gaps**: the kernel-home owner-UID check is exercised for the discovery file (existing `file-permissions-and-ownership` vector) but not separately for the home directory (same `ownerOnly` predicate; mocking `lstat` would need a runner hook); FIFO/socket special files are represented by a directory, avoiding a blocking open; Windows named-pipe ACLs remain part of the platform-crate task.

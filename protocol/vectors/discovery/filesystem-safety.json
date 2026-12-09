@@ -1,0 +1,127 @@
+{
+  "id": "discovery-filesystem-safety",
+  "spec_section": "11",
+  "applies_to": "client",
+  "description": "SPEC §11 (QUESTION-10) — the client MUST lstat the kernel home (a real directory, not a symlink, owner-only) before reading, MUST open discovery.json with O_NOFOLLOW and fstat the descriptor (a regular file), and MUST treat every failure as kernel unavailable with no connection attempt and no secret in logs. Cases are expressed as runner setup_operations against <kernel_home> (chmod_dir, write_file, remove, symlink, mkdir) plus an optional kernel_home override; 0700 is accepted, 0750/0701 refused, a symlinked discovery file, a symlinked kernel home (with and without a trailing separator) and a non-regular discovery file are refused. [V1-SEC-02, V1-SEC-12, V1-SEC-18, ATK-011]",
+  "input": {
+    "platform": "unix",
+    "valid_file_content": {
+      "format": 1,
+      "versions": ["0.1"],
+      "endpoint": { "transport": "unix", "path": "/run/user/1000/swarm-kernel-3f9c2a1b.sock" },
+      "kernel_instance_id": "inst_0123456789ABCDEFGHJKMNPQRS",
+      "pid": 4242,
+      "discovery_secret": "VVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVU"
+    },
+    "cases": [
+      {
+        "name": "owner_only_0700_home_accepted",
+        "setup_operations": [
+          { "op": "chmod_dir", "path": "<kernel_home>", "mode_octal": "0700" }
+        ],
+        "expected": { "accept": true, "kernel_unavailable": false }
+      },
+      {
+        "name": "group_readable_0750_home_refused",
+        "setup_operations": [
+          { "op": "chmod_dir", "path": "<kernel_home>", "mode_octal": "0750" }
+        ],
+        "expected": {
+          "accept": false,
+          "kernel_unavailable": true,
+          "connect_attempted": false,
+          "must_not_log_secret": true
+        }
+      },
+      {
+        "name": "other_writable_0701_home_refused",
+        "setup_operations": [
+          { "op": "chmod_dir", "path": "<kernel_home>", "mode_octal": "0701" }
+        ],
+        "expected": {
+          "accept": false,
+          "kernel_unavailable": true,
+          "connect_attempted": false,
+          "must_not_log_secret": true
+        }
+      },
+      {
+        "name": "symlinked_discovery_file_refused",
+        "setup_operations": [
+          {
+            "op": "write_file",
+            "path": "<kernel_home>/discovery.target.json",
+            "content_ref": "valid_file_content",
+            "mode_octal": "0600"
+          },
+          { "op": "remove", "path": "<kernel_home>/discovery.json" },
+          {
+            "op": "symlink",
+            "path": "<kernel_home>/discovery.json",
+            "target": "<kernel_home>/discovery.target.json"
+          }
+        ],
+        "expected": {
+          "accept": false,
+          "kernel_unavailable": true,
+          "connect_attempted": false,
+          "must_not_log_secret": true
+        }
+      },
+      {
+        "name": "symlinked_kernel_home_refused",
+        "setup_operations": [
+          {
+            "op": "symlink",
+            "path": "<kernel_home>/alias",
+            "target": "<kernel_home>"
+          }
+        ],
+        "kernel_home": "<kernel_home>/alias",
+        "expected": {
+          "accept": false,
+          "kernel_unavailable": true,
+          "connect_attempted": false,
+          "must_not_log_secret": true
+        }
+      },
+      {
+        "name": "symlinked_kernel_home_with_trailing_separator_refused",
+        "setup_operations": [
+          {
+            "op": "symlink",
+            "path": "<kernel_home>/alias",
+            "target": "<kernel_home>"
+          }
+        ],
+        "kernel_home": "<kernel_home>/alias/",
+        "expected": {
+          "accept": false,
+          "kernel_unavailable": true,
+          "connect_attempted": false,
+          "must_not_log_secret": true
+        }
+      },
+      {
+        "name": "non_regular_discovery_file_refused",
+        "setup_operations": [
+          { "op": "remove", "path": "<kernel_home>/discovery.json" },
+          {
+            "op": "mkdir",
+            "path": "<kernel_home>/discovery.json",
+            "mode_octal": "0700"
+          }
+        ],
+        "expected": {
+          "accept": false,
+          "kernel_unavailable": true,
+          "connect_attempted": false,
+          "must_not_log_secret": true
+        }
+      }
+    ]
+  },
+  "expected": {
+    "all_cases_match": true
+  }
+}
