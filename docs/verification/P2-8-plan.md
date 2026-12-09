@@ -53,6 +53,24 @@ thread title, token or secret is captured; off mode opens no guard, queue or con
 - Evidence in `kernel/docs/verification/P2-8.md`: MUST→test table, commands, platform,
   live hashes, residual gaps.
 
+## 3a. Delta probes from review (#602/#603)
+
+Added while the focused delta passes arrive; both also go into the P2-9 live check.
+
+- **Fact dedupe.** Drain occupancy facts are published once per drain pass per distinct
+  `(state, reserved)` per member, not N×M across queue items. Probe: a pass with several
+  waiting items and more than one provider must contain no duplicate occupancy fact for
+  the same member and state in the same run; a state or reservation change publishes a new
+  fact.
+- **Running recipient after a blocked item.** A recipient whose latest bound occupancy is
+  `running`/`awaiting_permission` is allowed even when an earlier item blocked the provider
+  and the drain stage carries `position > 0`; the native queue bypasses both the cap and
+  FIFO for a running recipient. Probe: queued first item at position 0 with `block: "cap"`,
+  then a running recipient at position 1 with `native: allow`, kernel `match`.
+- **Policy cap with native cap absent.** A capped provider whose status count omits `cap`
+  is `cap_differs` (P2-7 B1). Probe: `status_cap_missing`; include the same malformed count
+  in P2-9 if the native panel can omit a configured cap.
+
 ## 4. Open dependencies
 
 - The P2-7 kernel commit (evaluators, `prior_state`, `has_slot`, drain comparator,

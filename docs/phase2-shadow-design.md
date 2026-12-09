@@ -82,6 +82,12 @@ Never queue message bodies, summaries, thread titles, rendered envelopes, prompt
 
 Project send and drain facts with explicit per-endpoint binding state, plus occupancy and reservations where known. Carry normalized requested and delegable grant lists for spawn, up to 32 each, and up to 64 placement changes for Reconnect or Restore. Termination carries up to 64 cascade targets and an indication of truncation. An unavailable required comparison input is omitted and named in `unavailable`, never inferred from the native allow or deny. Include the requested logical scope and native source availability and counts for Feed/status projections.
 
+Before each drain decision, ensure the recipient and participants in the existing provider cap set have occupancy facts. Within one pass, publish a session's fact on first use and again when its state or reservation changes. The stage partitions that set into occupied native sessions, including initializing sessions, and additional outbox reservations. Their counts add to the exact native cap count. The prior item state distinguishes a queued item from a sending retry. A running or permission-wait recipient can accept at the cap. Status uses the native projection's distinct per-provider counts and cap, with initializing excluded from its running count. When the status projection contains more than 32 providers, omit the counts and name `provider_counts` in `unavailable`. Deduplicating otherwise identical occupancy facts across status polls is a follow-up.
+
+Open each window with the opaque Paseo Project and Workspace IDs also used by Feed and status evidence. The scope stays fixed for the window. Reconnect and Restore captures remain in the current window after a move so the evaluator can report `scope_changed`. A live session for a member absent from the window's policy makes status evidence incomplete with `policy_stale`. In either case the Operator approves **Apply saved Swarm as baseline** for the current Workspace to open a new window.
+
+When a window mutation loses its reply, recover the receipt by its operation ID from `shadow.windows`. If a complete search finds no open receipt, clear the pending request and leave the Swarm without a local window. If no close receipt exists, retain the previously recorded window. Both cases require a new Operator action to try the mutation again.
+
 ### Capture points
 
 | Operation and seam | Capture and timing |
