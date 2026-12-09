@@ -341,7 +341,7 @@ Retention rules, when a retention period is configured:
 - A message is pruned, together with its delivery row and its idempotency row, only when both hold: its delivery reached a terminal state more than N days ago, and it was admitted longer ago than the idempotency window. The effective retention is therefore never shorter than the idempotency window, and a duplicate retry never returns the IDs of a pruned message. A message with a non-terminal delivery is never pruned.
 - Sequence counters and local admission order are never pruned: a pruned `origin_seq` is never reused.
 - A pruned message is indistinguishable from one that never existed or is not visible: `message.get` and a `reply_to` naming it get `not_found`.
-- The audit log is append-only. Retention never deletes or rewrites audit events, including those about pruned messages; audit events hold identifiers, states, principals and times, never message content. Each pruning pass adds one audit event with the count and the `origin_seq` range per (swarm, origin node).
+- The audit log is append-only. Retention never deletes or rewrites audit events, including those about pruned messages; audit events hold identifiers, states, principals and times, never message content. Each pruning pass that removes at least one message adds one audit event with the count and the `origin_seq` range per (swarm, origin node); a pass that removes nothing writes nothing.
 - A pruning pass is bounded (default at most 1,000 messages per pass) so that it cannot stall timers; the remainder is pruned by later passes.
 
 ## 9. Events
