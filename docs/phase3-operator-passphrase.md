@@ -10,6 +10,8 @@ Decision being implemented: ADR 261208-201500, section "第三阶段的口令方
 - The audit records `token+passphrase`.
 - The wire protocol stays unchanged: operators still authenticate with `auth{token}`.
 
+Revision 2 aligns this proposal with the threat model's ATK-019 to ATK-025 (verifier #706, commit 26adfc9) and the Lead's backoff preference (#710). §7 holds the Lead's rulings. §8 maps each ATK entry to the section that addresses it.
+
 Evidence levels in this document:
 
 - **Measured**: observed on this host (Raspberry Pi, aarch64 Linux, 4 cores, 8 GB, with some background load).
@@ -39,11 +41,13 @@ New store tables, added in a schema migration (V5):
   - `principal_id`
   - `phc`: the Argon2id PHC string, about 100 bytes
   - `recovery_phc`: the Argon2id hash of the recovery code
+  - `format`: the record format version, starting at `1`
   - `set_at`, `changed_at`
+- `operator_attempts`: one kernel-wide row, not one per operator, so guesses cannot be spread across operators:
   - `failures`: consecutive failed verifications
   - `next_attempt_at`: backoff deadline, wall-clock milliseconds
 - `operator_grant`:
-  - `grant_id`: `grt_` followed by 16 random bytes in hex
+  - `grant_id`: `grt_` followed by 32 random bytes (256 bits) in hex
   - `principal_id`
   - `node_id`
   - `kernel_instance_id`
@@ -55,7 +59,14 @@ New store tables, added in a schema migration (V5):
   - `issued_at`, `expires_at`
   - `consumed_at`: null until used
 
-The hash never leaves the store. No command prints it, it is never logged, and it is excluded from `principal list`. Revoking or rotating the operator deletes its `operator_passphrase` row and all of its grants in the same transaction. Rotation therefore requires setting the passphrase again. That is deliberate: a rotated token means a new credential chain.
+Where the hash lives (ATK-020 says "hash file"):
+
+- The record is a row in `ledger.sqlite3`. That file is already `0600` inside the `0700` kernel home, outside any checkout.
+- The format is versioned twice: by the `format` column and by the PHC string, which names the algorithm, version, parameters and salt.
+- A store row gives one transaction across the hash, the backoff counter, grants and audit events. A separate file would need its own atomic-write and crash-recovery path and could drift from the audit log.
+- If the verifier still prefers a separate `0600` file, the format can stay the same, as a JSON object holding `format` and `phc`.
+
+The hash never leaves the store. No wire method or plugin RPC reads it. No command prints it, it is never logged, and it is excluded from `principal list`. Revoking or rotating the operator deletes its `operator_passphrase` row and all of its grants in the same transaction. Rotation therefore requires setting the passphrase again. That is deliberate: a rotated token means a new credential chain.
 
 ### 2.2 Commands
 
@@ -66,7 +77,7 @@ All commands run with or without `serve`, through store transactions, like `prin
 | `swarm-kernel operator passphrase set --id <op_id>` | Only when no passphrase exists for that operator. Reads the new passphrase twice without echo. Generates a recovery code and shows it once on the terminal, not on stdout. Writes the hash, the recovery hash and an audit event. Prints `{"principal_id", "passphrase_set": true}` |
 | `swarm-kernel operator passphrase change --id <op_id>` | Reads the current passphrase, subject to backoff, then the new one twice. Replaces `phc`. Keeps the recovery code unless `--new-recovery-code` is given. Audited |
 | `swarm-kernel operator passphrase recover --id <op_id>` | Reads the recovery code, subject to the same backoff, then a new passphrase twice. Replaces both hashes and issues a new recovery code. Deletes all of that operator's unconsumed grants. Audited as `recover` |
-| `swarm-kernel operator passphrase status --id <op_id>` | Prints `{"principal_id", "passphrase_set", "failures", "next_attempt_at"?}`. Never prints a hash |
+| `swarm-kernel operator passphrase status --id <op_id>` | Prints `{"principal_id", "passphrase_set", "failures", "next_attempt_at"?}`, using the kernel-wide counters. Never prints a hash |
 | `swarm-kernel operator approve --request <path>` | §2.4 |
 
 Input rules:
@@ -76,6 +87,11 @@ Input rules:
 - The check is a safeguard against accidental scripting, not a security boundary. A pseudo-terminal can be faked (ADR "未采用的方案").
 - Passphrase length is 12 to 1024 bytes of UTF-8. It is not normalized. One trailing `\n` or `\r\n` is stripped.
 - The buffer is zeroed after hashing. This is best effort: `Zeroizing<String>` if `zeroize` is approved (§3.4), otherwise a manual overwrite.
+- On Linux, every command that reads a secret first marks itself non-dumpable (`prctl(PR_SET_DUMPABLE, 0)`). Same-UID ptrace attaches and `/proc/<pid>/mem` reads then fail unless the attacker has `CAP_SYS_PTRACE` (ATK-022). Making that call without our own `unsafe` needs `rustix` with its `process` feature (§4). Other platforms skip the call; this is documented as a gap.
+- The command never retries automatically. One invocation is one attempt.
+- The docs recommend `kernel.yama.ptrace_scope >= 2` on Linux, and OS isolation (ADR option C) as the only way to close terminal capture.
+
+There is no token-only recovery. No command resets or replaces a passphrase given only the operator token. No wire method or plugin RPC can do it either (ATK-024).
 
 #### Removing a passphrase
 
@@ -112,6 +128,7 @@ Proposal:
 - **Raising later:** the parameters are stored in the PHC string. A future release can raise them and rehash on the next successful verification. A stored hash with parameters below the floor (`m ≥ 65536, t ≥ 2`) is rejected as corrupt, so a weakened row written by someone else is not accepted silently.
 - **Salt:** 16 bytes from `getrandom`.
 - **Verification:** constant-time comparison, which the crate provides.
+- **Deterministic format test:** a unit test hashes a fixed passphrase with a fixed salt and the default parameters, and compares the result with a pinned PHC string. A test-only constructor injects the salt; production always uses `getrandom`. If the verifier wants this as a conformance vector, it would live under `protocol/vectors/operator/`.
 - **Memory:** 128 MiB per verification. Verification happens only in the CLI process, never in `serve`, so the kernel's memory footprint is unchanged.
 
 ### 2.4 Approval and grants (the operator session)
@@ -142,7 +159,9 @@ Grant contents and rules:
 
 - **`request_digest`:** SHA-256 over the kernel's canonical JSON of `{"method": m, "params": p}`. Canonical means object keys sorted by UTF-16 code units, no insignificant whitespace, and numbers as they appear in I-JSON integers. SPEC needs a short canonicalization clause. Implementations must not call a general JCS library for floats, because the schema has none.
 - **Lifetime:** `--ttl-seconds` defaults to 300 and is capped at 900. The kernel's wall clock compares `expires_at`. Both processes are on the same host. A clock step backwards can extend a grant by the size of the step, which is accepted and documented.
-- **Single use:** an `operation` grant is consumed in the same store transaction that commits the operation. If the operation fails validation (`invalid_params`, `conflict`, …), the transaction rolls back and the grant stays usable until it expires. The human then does not have to re-approve after a fixable plugin-side race. Retrying the same `operation_id` follows §7.1 idempotency: a replay of a committed operation returns the stored result and needs no grant.
+- **Single use (revised for ATK-023):** an `operation` grant is consumed in its own committed transaction before the operation runs. It stays consumed whatever the operation's outcome, including `invalid_params` or `conflict`. A failed operation therefore needs a fresh approval, and a held grant can never be retried later, after the state it was approved against has changed. Revision 1 rolled consumption back on failure; that is withdrawn. Retrying the same `operation_id` follows SPEC §7.1 idempotency: a replay of a committed operation returns the stored result and needs no grant.
+- **Uniform deny:** a missing, mismatched, expired, already consumed or foreign-instance grant gets the same response, `forbidden` with `data.reason: "approval_required"` (ruling 3). It never says which check failed.
+- **The grant ID is not a bearer secret:** nothing presents `grant_id` to the kernel. The kernel matches by `request_digest`, which binds the whole action tuple, because the params carry the Swarm, the revisions, the candidate digest and the operation ID. ATK-023 asks for a random 256-bit identifier stored hashed. The ID is 256-bit random, but it unlocks nothing, so storing it hashed adds nothing. If the verifier disagrees, the receipt can carry it and the store can keep a SHA-256 of it.
 - **Read grants:** a `read` grant covers `{method set: shadow.report.*, shadow.stage.*; swarm}`, is multi-use and expires after at most 900 s. This matches the phase-2 "15 minutes after one confirmation".
 - **Kernel restart:**
   - Grants carry `kernel_instance_id`, and `serve` deletes every grant from earlier instances at start, with an audit event carrying the count.
@@ -152,7 +171,10 @@ Grant contents and rules:
 
 ### 2.5 Kernel enforcement
 
-- **When gating applies:** only to operators that have a passphrase row. Operators without one behave exactly as today, so tests, phase-2 deployments and automation are unchanged. Their operations record `auth_method: "token"` and never count as phase-3 evidence.
+- **When gating applies (as amended by ruling 4):**
+  - For a Swarm in `kernel_primary` or a later mode, and for the mode switch itself, every gated method needs a grant, whichever operator calls it. An operator without a passphrase cannot perform these operations (ATK-025).
+  - For `off` and `shadow` Swarms, gating applies only to operators that have a passphrase row. Operators without one behave exactly as today, so tests, phase-2 deployments and automation are unchanged.
+  - Token-only operations record `auth_method: "token"` and never count as phase-3 evidence.
 - **Gated methods:** `swarm.register`, `policy.commit`, `delivery.resolve`, `shadow.window.open`, `shadow.window.close`, `shadow.window.discard`, the reads `shadow.report.*` and `shadow.stage.*`, and the future mode switch. The Lead should confirm this list against SPEC §7.
 - **Check order:**
   1. Role authorization (§7).
@@ -169,9 +191,10 @@ Grant contents and rules:
 
 ### 2.6 Backoff against guessing
 
-- **Where it applies:** to `approve`, `change` and `recover`, per operator, persisted in `operator_passphrase`.
+- **Where it applies:** to `approve`, `change` and `recover`, kernel-wide, persisted in `operator_attempts`. One counter covers every operator, so a guesser gains nothing from trying several operators.
 - **Free attempts:** the first 3 consecutive failures have no delay.
-- **Delay:** after failure n > 3, `next_attempt_at = now + min(2^(n-3) s, 900 s)`. An attempt before then is refused without reading the passphrase (`backoff`, with the remaining time).
+- **Delay:** after failure n > 3, `next_attempt_at = now + min(2^(n-3) s, 60 s)`. The cap is 60 s per ruling 7. An attempt before then is refused without reading the passphrase (`backoff`, with the remaining time).
+- **Uniform failure:** verification is constant-time. A wrong passphrase, a wrong recovery code, or a missing or corrupt hash row all produce the same message and the same audit event.
 - **Audit:** every failure writes `operator.passphrase.failed` with the failure count.
 - **No permanent lockout:** a lockout would let anyone who can run the CLI lock the human out.
 - **Reset:** success resets the counter.
@@ -271,6 +294,35 @@ The ADR requires reading without echo. The standard library cannot do this porta
 
 Licence note: `rpassword` and `rtoolbox` are Apache-2.0 only, not dual-licensed. That is compatible with our MIT/Apache tree, but the human may want to see it, since it adds a crate that is Apache-only.
 
+### 4.1 Lock delta for ruling 2 (`rustix` + `zeroize`)
+
+Measured in a scratch crate with this configuration:
+
+```toml
+[dependencies]
+zeroize = { version = "1", default-features = false, features = ["alloc"] }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", default-features = false, features = ["std", "termios", "process"] }
+```
+
+Crates new to `kernel/Cargo.lock`:
+
+| Crate | Licence | MSRV |
+|---|---|---|
+| `rustix` 1.1.6 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | 1.65 |
+| `linux-raw-sys` 0.12.1 (Linux only) | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | 1.63 |
+| `zeroize` 1.9.2 | Apache-2.0 OR MIT | 1.85 |
+
+- `zeroize` with only `alloc` has no dependencies. It therefore meets ruling 2's condition, and `Zeroizing<String>` is available.
+- `rustix` brings `bitflags` 2.13.2, `errno` 0.3.15, `libc` and `windows-sys`, all already locked at the same versions.
+- `cargo check` passed with no errors or warnings on all 8 targets: the 7 in the cross-check list plus `aarch64-unknown-linux-gnu`. Windows compiles without `rustix`, so the passphrase commands there fail closed.
+- `process` gives the safe `set_dumpable_behavior` (`PR_SET_DUMPABLE`) on Linux for ATK-022, so no FFI of our own is needed.
+- `rustix` contains a large amount of internal `unsafe`, as expected for a syscall layer (raw syscalls on Linux, `libc` elsewhere). It is maintained by the Bytecode Alliance and used by `std`-adjacent crates such as `tempfile`. Our crates keep `#![forbid(unsafe_code)]`.
+- Optional: enabling `argon2`'s `zeroize` feature would also zero argon2's internal memory blocks after hashing. It adds no crate beyond `zeroize` itself. This changes the approved `argon2` feature set, so it is the Lead's call.
+
+Echo handling: the reader turns `ECHO` off with `tcsetattr` on `/dev/tty`. It restores the saved attributes on every exit path through a drop guard. SIGINT is handled by restoring the attributes and then exiting non-zero. A kill by SIGKILL can leave echo off; `stty sane` recovers the terminal, and this is documented.
+
 ## 5. Multi-device implications
 
 - **Node-local credential:** the passphrase hash, recovery hash and grants live in the node's own store and are verified only by that node's CLI and kernel. Grants carry `node_id`. Nothing about the passphrase is replicated or sent over any transport.
@@ -298,3 +350,30 @@ Licence note: `rpassword` and `rtoolbox` are Apache-2.0 only, not dual-licensed.
 8. **Recovery code:** accepted as proposed; the docs tell the human to keep it off the host.
 
 The SPEC §12 text and the phase-3 ADR are drafted from this proposal and these rulings.
+
+## 8. Threat-model mapping (ATK-019 to ATK-025)
+
+| Entry | Where this proposal addresses it | Remaining under R1 |
+|---|---|---|
+| ATK-019 passphrase bypass | §8.1 (pinned binary) | An owner-writable binary or launch path |
+| ATK-020 offline brute force | §2.1 (store row, `0600` in `0700` home, never on the wire), §2.3 (parameters, floor, deterministic format test), 12-byte minimum | A same-UID reader of `ledger.sqlite3` guessing a weak passphrase |
+| ATK-021 online guessing | §2.6 (kernel-wide counter, 3 free attempts, doubling to 60 s, constant-time, uniform failure, every failure audited, no lockout); one attempt per invocation | A same-UID process driving the CLI |
+| ATK-022 terminal capture | §2.2 input rules (TTY only, echo off, never argv/env/stdin, zeroize, non-dumpable on Linux, Yama guidance) | Keyloggers, a ptrace-capable parent, a replaced CLI |
+| ATK-023 session replay | §2.4 (digest binds the whole action, single use consumed before execution, ≤900 s, instance and node binding, uniform deny) | A captured live grant for the one approved action |
+| ATK-024 recovery abuse | §2.2 (terminal-only, old passphrase or recovery code, same backoff, audited, no token-only or RPC path; downgrade only by a visible revoke-and-recreate) | A same-UID holder of the recovery code |
+| ATK-025 token-only evidence | §2.5 (ruling 4: `kernel_primary` and the mode switch always need a grant), §2.7 (`auth_method` on every gated event), ruling 5 (reports expose it) | A replaced binary or store forging the method |
+
+### 8.1 Pinned binary (ATK-019)
+
+- **Launch path:** the plugin launches `swarm-kernel` only from a path outside the Project checkout and outside any directory a member session can write. The phase-2 procedure already follows this pattern: build from a `git archive` into a `0700` directory, then `install -m 0700`.
+- **Pinned hash:** the plugin records the binary's SHA-256 when the human approves the kernel configuration. It refuses to start a binary whose hash differs. That check is integration-dev's to implement.
+- **Same pin for the CLI:** the approval command the plugin shows the human uses the same absolute path. The human can compare the hash shown in the UI with `sha256sum` on the terminal.
+- **Residual:** a same-UID process that can write that directory can still replace the binary, and the pin check only moves the race. This is the ATK-019 residual under R1; OS isolation is the only fix.
+
+## 9. Lead rulings on revision 2 (2026-12-09)
+
+- **Dependency delta approved exactly as measured:** `rustix` 1.1.6 as a `cfg(unix)` dependency with `default-features = false` and features `std`, `termios` and `process`; `linux-raw-sys` 0.12.1 (Linux, through rustix); `zeroize` 1.9.2 with `default-features = false` and `alloc`. The crates' own code may contain `unsafe`; ours keeps `forbid(unsafe_code)`. No other additions without a new approval.
+- **argon2 `zeroize` feature:** enabled, because it adds no crate beyond the approved `zeroize`.
+- **Kernel-wide backoff counter:** accepted.
+- **Grant consumed in its own transaction before the operation, and kept consumed on failure:** accepted. A failed operation needs a new approval.
+- **Hashing `grant_id`:** not required, because the ID is never presented or used for matching. Matching is by request digest.
