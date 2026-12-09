@@ -1,0 +1,665 @@
+//! The Unix domain socket transport and the service thread.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Instant;
+
+use swarm_kernel_core::error::KernelError;
+use swarm_kernel_core::traits::PrincipalRef;
+use swarm_kernel_proto::envelope::{self, Envelope, EventName};
+use swarm_kernel_proto::frame::{self, FrameDecoder, MAX_FRAME, PRE_AUTH_MAX_FRAME, READ_CHUNK};
+use swarm_kernel_proto::preauth::{KernelHello, PreAuth};
+use swarm_kernel_proto::wire::Empty;
+use swarm_kernel_server::auth::PrincipalVerifier;
+use swarm_kernel_server::conn::{Connection, Step};
+use swarm_kernel_server::{Event, Service, Store};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::UnixListener;
+use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::sync::{Notify, mpsc as amsc, oneshot};
+
+use crate::{Limits, Log};
+
+/// What happened at shutdown.
+#[derive(Debug)]
+pub struct Report<S: Store> {
+    /// Every request accepted before shutdown finished within the drain deadline.
+    pub drained: bool,
+    /// The service, returned so the caller can close the store.
+    pub service: Service<S>,
+}
+
+/// Locks a mutex, recovering the data if a holder panicked (refuse nothing silently:
+/// the sets guarded here stay consistent across a panic).
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+enum Out {
+    Frame(Vec<u8>),
+    Close,
+}
+
+/// State shared by one connection's tasks and the service thread.
+struct Shared {
+    authenticated: AtomicBool,
+    /// Counted against the unauthenticated cap until authenticated or closed.
+    counts_unauthenticated: AtomicBool,
+    max_frame: AtomicU32,
+    in_flight: Mutex<BTreeSet<u64>>,
+    /// An unauthenticated connection may have one request queued or executing.
+    preauth_pending: AtomicBool,
+    out: amsc::UnboundedSender<Out>,
+    out_bytes: AtomicUsize,
+    closed: Notify,
+}
+
+/// Kernel-wide counters.
+struct Global {
+    queued: AtomicUsize,
+    unauthenticated: AtomicUsize,
+    shutting_down: AtomicBool,
+}
+
+impl Global {
+    fn release_unauthenticated(&self, shared: &Shared) {
+        if shared.counts_unauthenticated.swap(false, Ordering::AcqRel) {
+            self.unauthenticated.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
+
+enum ToService {
+    Open {
+        conn: u64,
+        shared: Arc<Shared>,
+    },
+    Frame {
+        conn: u64,
+        payload: Vec<u8>,
+        id: Option<u64>,
+    },
+    Closed {
+        conn: u64,
+    },
+    Shutdown {
+        deadline: Instant,
+    },
+}
+
+/// Queues an encoded frame for a connection. An event that does not fit in the
+/// outbound budget is dropped; anything else that does not fit closes the connection.
+/// Returns whether the frame was queued. An event is best-effort (SPEC §9): one that
+/// cannot be framed or does not fit is dropped and the connection stays open; a
+/// response that cannot be framed or does not fit closes it.
+fn send(shared: &Shared, payload: &[u8], is_event: bool, budget: usize) -> bool {
+    let limit = shared.max_frame.load(Ordering::Acquire);
+    let Ok(bytes) = frame::encode_frame(payload, limit) else {
+        if !is_event {
+            let _ = shared.out.send(Out::Close);
+        }
+        return false;
+    };
+    let len = bytes.len();
+    let used = shared.out_bytes.load(Ordering::Acquire);
+    if used.saturating_add(len) > budget {
+        if !is_event {
+            let _ = shared.out.send(Out::Close);
+        }
+        return false;
+    }
+    shared.out_bytes.fetch_add(len, Ordering::AcqRel);
+    shared.out.send(Out::Frame(bytes)).is_ok()
+}
+
+fn close(shared: &Shared) {
+    let _ = shared.out.send(Out::Close);
+    shared.closed.notify_waiters();
+    shared.closed.notify_one();
+}
+
+/// The id of a request payload, if it is one.
+fn request_id(payload: &[u8]) -> Option<u64> {
+    match envelope::decode(payload) {
+        Ok(Envelope::Request { id, .. }) => Some(id),
+        Err(e) => e.id,
+        _ => None,
+    }
+}
+
+fn error_frame(id: u64, error: &KernelError) -> Vec<u8> {
+    envelope::encode_error(id, error).unwrap_or_default()
+}
+
+// ---------------------------------------------------------------- service thread
+
+struct ConnState {
+    conn: Connection,
+    shared: Arc<Shared>,
+}
+
+struct Engine<S: Store> {
+    service: Service<S>,
+    hello: KernelHello,
+    limits: Limits,
+    conns: BTreeMap<u64, ConnState>,
+    authenticated: usize,
+    global: Arc<Global>,
+    log: Arc<dyn Log>,
+}
+
+impl<S: Store> Engine<S> {
+    fn budget(&self) -> usize {
+        self.limits.outbound_bytes.max(twice(self.hello.max_frame))
+    }
+
+    fn open(&mut self, conn: u64, shared: Arc<Shared>) {
+        match PreAuth::new(self.hello.clone()) {
+            Some(pre) => {
+                self.conns.insert(
+                    conn,
+                    ConnState {
+                        conn: Connection::new(pre),
+                        shared,
+                    },
+                );
+            }
+            None => close(&shared),
+        }
+    }
+
+    fn closed(&mut self, conn: u64) {
+        if let Some(state) = self.conns.remove(&conn)
+            && state.shared.authenticated.load(Ordering::Acquire)
+        {
+            self.authenticated = self.authenticated.saturating_sub(1);
+        }
+    }
+
+    fn frame(&mut self, conn: u64, payload: &[u8], id: Option<u64>) {
+        let budget = self.budget();
+        let Some(state) = self.conns.get_mut(&conn) else {
+            return;
+        };
+        let shared = state.shared.clone();
+        let verifier = PrincipalVerifier::new(self.service.store());
+        let step = state
+            .conn
+            .on_payload(payload, self.service.random(), &verifier);
+        let epoch = verifier.epoch();
+        // Every state change happens before the response is written: a client may send
+        // its next request (or reuse the id) as soon as it reads the response.
+        let release = || {
+            if let Some(id) = id {
+                lock(&shared.in_flight).remove(&id);
+            }
+            shared.preauth_pending.store(false, Ordering::Release);
+        };
+        match step {
+            Step::Respond {
+                reply,
+                close: closing,
+            } => {
+                release();
+                if let Some(reply) = reply {
+                    send(&shared, &reply, false, budget);
+                }
+                if closing {
+                    close(&shared);
+                }
+            }
+            Step::Authenticated { reply, max_frame } => {
+                if self.authenticated >= self.limits.authenticated {
+                    release();
+                    // Closed right after `auth` succeeds, with `busy` (SPEC §8).
+                    let busy = KernelError::Busy {
+                        retry_after_ms: self.limits.retry_after_ms,
+                    };
+                    if let Some(id) = request_id(payload) {
+                        send(&shared, &error_frame(id, &busy), false, budget);
+                    }
+                    self.log
+                        .warn(&format!("conn {conn}: authenticated cap reached"));
+                    close(&shared);
+                } else {
+                    state.conn.set_credential_epoch(epoch);
+                    // The post-auth frame limit applies to every frame after this
+                    // reply, so it is in place before the reply can be read.
+                    shared.max_frame.store(max_frame, Ordering::Release);
+                    shared.authenticated.store(true, Ordering::Release);
+                    self.global.release_unauthenticated(&shared);
+                    self.authenticated = self.authenticated.saturating_add(1);
+                    release();
+                    send(&shared, &reply, false, budget);
+                    if let Some(caller) = state.conn.caller() {
+                        self.log.info(&format!(
+                            "conn {conn}: authenticated as {}",
+                            principal_name(&caller.principal)
+                        ));
+                    }
+                }
+            }
+            Step::Execute {
+                id: req,
+                method,
+                params,
+            } => {
+                let Some(caller) = state.conn.caller().cloned() else {
+                    release();
+                    close(&shared);
+                    return;
+                };
+                let reply = self.service.handle(&caller, method, params);
+                for note in &reply.notes {
+                    self.log.warn(&format!("conn {conn}: {note}"));
+                }
+                if let Err(e) = &reply.result {
+                    self.log.info(&format!(
+                        "conn {conn}: {} -> {}",
+                        method.as_str(),
+                        e.code().as_str()
+                    ));
+                }
+                let encoded = state.conn.complete(req, &reply);
+                release();
+                match encoded {
+                    Ok(bytes) => {
+                        send(&shared, &bytes, false, budget);
+                    }
+                    Err(_) => close(&shared),
+                }
+                if reply.closes() {
+                    close(&shared);
+                }
+                self.route(&reply.events);
+            }
+        }
+    }
+
+    /// Routes committed events (SPEC §7.1, §9): `delivery.available` to the driver's
+    /// connections; `message.state` to operators scoped to the swarm and to the
+    /// driver that attested the sender. Events never displace responses.
+    fn route(&self, events: &[Event]) {
+        let budget = self.budget();
+        for event in events {
+            let (payload, targets): (Vec<u8>, Vec<&ConnState>) = match event {
+                Event::DeliveryAvailable { driver } => (
+                    envelope::encode_event(EventName::DeliveryAvailable, &Empty {})
+                        .unwrap_or_default(),
+                    self.conns
+                        .values()
+                        .filter(|c| {
+                            c.conn
+                                .caller()
+                                .is_some_and(|k| k.principal == PrincipalRef::Driver(*driver))
+                        })
+                        .collect(),
+                ),
+                Event::MessageState {
+                    swarm,
+                    driver,
+                    params,
+                } => (
+                    envelope::encode_event(EventName::MessageState, params).unwrap_or_default(),
+                    self.conns
+                        .values()
+                        .filter(|c| {
+                            c.conn.caller().is_some_and(|k| match k.principal {
+                                PrincipalRef::Driver(d) => d == *driver,
+                                PrincipalRef::Operator(_) => {
+                                    self.service.caller_sees_swarm(k, swarm)
+                                }
+                            })
+                        })
+                        .collect(),
+                ),
+            };
+            let kind = match event {
+                Event::DeliveryAvailable { .. } => "delivery.available",
+                Event::MessageState { .. } => "message.state",
+            };
+            if payload.is_empty() {
+                self.log
+                    .warn(&format!("event {kind} could not be encoded; dropped"));
+                continue;
+            }
+            for target in targets {
+                if !send(&target.shared, &payload, true, budget) {
+                    self.log.warn(&format!(
+                        "event {kind} ({} bytes) dropped for a connection",
+                        payload.len()
+                    ));
+                }
+            }
+        }
+    }
+
+    fn tick(&mut self) {
+        match self.service.tick() {
+            Ok(events) => self.route(&events),
+            Err(e) => self
+                .log
+                .warn(&format!("tick failed: {}", e.code().as_str())),
+        }
+    }
+
+    /// Answers a frame still queued after the drain deadline: `internal`.
+    fn refuse(&mut self, conn: u64, payload: &[u8]) {
+        let budget = self.budget();
+        if let (Some(state), Some(id)) = (self.conns.get(&conn), request_id(payload)) {
+            send(
+                &state.shared,
+                &error_frame(id, &KernelError::Internal),
+                false,
+                budget,
+            );
+        }
+    }
+
+    fn close_all(&mut self) {
+        for state in self.conns.values() {
+            close(&state.shared);
+        }
+        self.conns.clear();
+    }
+}
+
+/// Two frames of `max_frame`: the outbound budget is never below it (SPEC §8).
+fn twice(max_frame: u32) -> usize {
+    usize::try_from(max_frame)
+        .unwrap_or(usize::MAX)
+        .saturating_mul(2)
+}
+
+fn principal_name(p: &PrincipalRef) -> String {
+    match p {
+        PrincipalRef::Operator(o) => o.to_string(),
+        PrincipalRef::Driver(d) => d.to_string(),
+    }
+}
+
+fn run_engine<S: Store>(mut engine: Engine<S>, rx: mpsc::Receiver<ToService>) -> Report<S> {
+    let mut last_tick = Instant::now();
+    let mut deadline: Option<Instant> = None;
+    loop {
+        let wait = engine
+            .limits
+            .tick_interval
+            .saturating_sub(last_tick.elapsed());
+        match rx.recv_timeout(wait) {
+            Ok(ToService::Open { conn, shared }) => engine.open(conn, shared),
+            Ok(ToService::Frame { conn, payload, id }) => {
+                engine.global.queued.fetch_sub(1, Ordering::AcqRel);
+                if deadline.is_some_and(|d| Instant::now() >= d) {
+                    engine.refuse(conn, &payload);
+                } else {
+                    engine.frame(conn, &payload, id);
+                }
+            }
+            Ok(ToService::Closed { conn }) => engine.closed(conn),
+            Ok(ToService::Shutdown { deadline: d }) => deadline = Some(d),
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+        if last_tick.elapsed() >= engine.limits.tick_interval {
+            engine.tick();
+            last_tick = Instant::now();
+        }
+        if let Some(d) = deadline
+            && (engine.global.queued.load(Ordering::Acquire) == 0 || Instant::now() >= d)
+        {
+            // Frames that raced the shutdown are answered with `internal`.
+            let late = Instant::now() >= d;
+            while let Ok(msg) = rx.try_recv() {
+                if let ToService::Frame { conn, payload, .. } = msg {
+                    engine.global.queued.fetch_sub(1, Ordering::AcqRel);
+                    engine.refuse(conn, &payload);
+                }
+            }
+            let drained = !late;
+            engine.close_all();
+            return Report {
+                drained,
+                service: engine.service,
+            };
+        }
+    }
+    engine.close_all();
+    Report {
+        drained: false,
+        service: engine.service,
+    }
+}
+
+// ---------------------------------------------------------------- tokio side
+
+/// Serves `listener` until `shutdown` completes, then drains (SPEC §12.1 order: the
+/// caller removes `discovery.json` before triggering `shutdown`). Accepts only peers
+/// whose user ID is `owner_uid`.
+pub async fn serve<S: Store + Send + 'static>(
+    listener: UnixListener,
+    service: Service<S>,
+    hello: KernelHello,
+    limits: Limits,
+    owner_uid: u32,
+    shutdown: impl std::future::Future<Output = ()>,
+    log: Arc<dyn Log>,
+) -> Result<Report<S>, KernelError> {
+    let global = Arc::new(Global {
+        queued: AtomicUsize::new(0),
+        unauthenticated: AtomicUsize::new(0),
+        shutting_down: AtomicBool::new(false),
+    });
+    let (tx, rx) = mpsc::channel::<ToService>();
+    let (done_tx, done_rx) = oneshot::channel();
+    let engine = Engine {
+        service,
+        hello,
+        limits,
+        conns: BTreeMap::new(),
+        authenticated: 0,
+        global: global.clone(),
+        log: log.clone(),
+    };
+    std::thread::Builder::new()
+        .name("swarm-kernel-service".into())
+        .spawn(move || {
+            let report = run_engine(engine, rx);
+            let _ = done_tx.send(report);
+        })
+        .map_err(|_| KernelError::Internal)?;
+
+    let next_conn = AtomicU64::new(1);
+    tokio::pin!(shutdown);
+    loop {
+        tokio::select! {
+            () = &mut shutdown => break,
+            accepted = listener.accept() => {
+                let Ok((stream, _)) = accepted else { continue };
+                let conn = next_conn.fetch_add(1, Ordering::Relaxed);
+                let cred = stream.peer_cred();
+                let peer_ok = cred.as_ref().is_ok_and(|c| c.uid() == owner_uid);
+                if !peer_ok {
+                    log.warn(&format!("conn {conn}: refused: peer is not the kernel home's owner"));
+                    continue;
+                }
+                if global.unauthenticated.load(Ordering::Acquire) >= limits.unauthenticated {
+                    // Closed at once, without reading (SPEC §5).
+                    log.warn(&format!("conn {conn}: refused: unauthenticated cap"));
+                    continue;
+                }
+                let pid = cred.ok().and_then(|c| c.pid());
+                log.info(&format!("conn {conn}: opened, peer pid {pid:?}"));
+                global.unauthenticated.fetch_add(1, Ordering::AcqRel);
+                let (out_tx, out_rx) = amsc::unbounded_channel();
+                let shared = Arc::new(Shared {
+                    authenticated: AtomicBool::new(false),
+                    counts_unauthenticated: AtomicBool::new(true),
+                    max_frame: AtomicU32::new(PRE_AUTH_MAX_FRAME),
+                    in_flight: Mutex::new(BTreeSet::new()),
+                    preauth_pending: AtomicBool::new(false),
+                    out: out_tx,
+                    out_bytes: AtomicUsize::new(0),
+                    closed: Notify::new(),
+                });
+                if tx.send(ToService::Open { conn, shared: shared.clone() }).is_err() {
+                    break;
+                }
+                let (read, write) = stream.into_split();
+                tokio::spawn(writer(write, out_rx, shared.clone()));
+                tokio::spawn(reader(read, conn, shared, global.clone(), tx.clone(), limits, log.clone()));
+            }
+        }
+    }
+    // Stop accepting, then let the service thread drain up to the deadline.
+    global.shutting_down.store(true, Ordering::Release);
+    drop(listener);
+    let now = Instant::now();
+    let deadline = now.checked_add(limits.drain_deadline).unwrap_or(now);
+    let _ = tx.send(ToService::Shutdown { deadline });
+    drop(tx);
+    done_rx.await.map_err(|_| KernelError::Internal)
+}
+
+async fn writer(
+    mut write: OwnedWriteHalf,
+    mut rx: amsc::UnboundedReceiver<Out>,
+    shared: Arc<Shared>,
+) {
+    while let Some(out) = rx.recv().await {
+        match out {
+            Out::Frame(bytes) => {
+                let len = bytes.len();
+                if write.write_all(&bytes).await.is_err() {
+                    break;
+                }
+                shared.out_bytes.fetch_sub(len, Ordering::AcqRel);
+            }
+            Out::Close => break,
+        }
+    }
+    let _ = write.shutdown().await;
+    shared.closed.notify_waiters();
+    shared.closed.notify_one();
+}
+
+async fn reader(
+    mut read: OwnedReadHalf,
+    conn: u64,
+    shared: Arc<Shared>,
+    global: Arc<Global>,
+    tx: mpsc::Sender<ToService>,
+    limits: Limits,
+    log: Arc<dyn Log>,
+) {
+    let mut decoder = FrameDecoder::new();
+    let mut buf = vec![0u8; READ_CHUNK];
+    let handshake = tokio::time::sleep(limits.handshake_deadline);
+    tokio::pin!(handshake);
+    let budget = limits.outbound_bytes.max(twice(MAX_FRAME));
+    'conn: loop {
+        let limit = shared.max_frame.load(Ordering::Acquire);
+        if decoder.limit() != limit && decoder.set_limit(limit).is_err() {
+            break;
+        }
+        // Never buffer more than one maximal frame and its header.
+        let room = usize::try_from(limit)
+            .unwrap_or(0)
+            .saturating_add(4)
+            .saturating_sub(decoder.buffered())
+            .min(READ_CHUNK);
+        if room == 0 {
+            break;
+        }
+        let Some(chunk) = buf.get_mut(..room) else {
+            break;
+        };
+        let authenticated = shared.authenticated.load(Ordering::Acquire);
+        let n = tokio::select! {
+            () = &mut handshake, if !authenticated => {
+                log.info(&format!("conn {conn}: handshake deadline"));
+                break;
+            }
+            () = shared.closed.notified() => break,
+            r = read.read(chunk) => match r {
+                Ok(0) | Err(_) => break,
+                Ok(n) => n,
+            },
+        };
+        let Some(data) = buf.get(..n) else { break };
+        if decoder.push(data).is_err() {
+            break;
+        }
+        loop {
+            let payload = match decoder.next_frame() {
+                Ok(Some(p)) => p,
+                Ok(None) => break,
+                // An oversized or empty frame: close without a response (SPEC §3).
+                Err(_) => break 'conn,
+            };
+            if global.shutting_down.load(Ordering::Acquire) {
+                break 'conn;
+            }
+            // One decoder: the strict envelope decoder of proto. Anything that is not a
+            // well-formed request is closed here and never reaches the service (SPEC
+            // §3 rule 6, §4): with `protocol_error` when it carries a valid id.
+            let request = match envelope::decode(&payload) {
+                Ok(Envelope::Request { id, .. }) => id,
+                Ok(Envelope::Event { .. }) => break 'conn,
+                Ok(Envelope::Response { id, .. } | Envelope::Error { id, .. }) => {
+                    let e = KernelError::Protocol("clients send only requests");
+                    send(&shared, &error_frame(id, &e), false, budget);
+                    break 'conn;
+                }
+                Err(e) => {
+                    if let Some(id) = e.id {
+                        send(&shared, &error_frame(id, &e.error), false, budget);
+                    }
+                    break 'conn;
+                }
+            };
+            let id = if shared.authenticated.load(Ordering::Acquire) {
+                let mut in_flight = lock(&shared.in_flight);
+                if in_flight.contains(&request) {
+                    drop(in_flight);
+                    let e = KernelError::Protocol("request id is already in flight");
+                    send(&shared, &error_frame(request, &e), false, budget);
+                    break 'conn;
+                }
+                let busy = in_flight.len() >= limits.in_flight
+                    || global.queued.load(Ordering::Acquire) >= limits.queue;
+                if busy {
+                    // Same encoding and retry_after_ms as the service's `busy`; the id
+                    // is not marked in flight and the connection stays open.
+                    drop(in_flight);
+                    let e = KernelError::Busy {
+                        retry_after_ms: limits.retry_after_ms,
+                    };
+                    send(&shared, &error_frame(request, &e), false, budget);
+                    continue;
+                }
+                in_flight.insert(request);
+                Some(request)
+            } else {
+                // One request at a time before authentication; a second closes.
+                if shared.preauth_pending.swap(true, Ordering::AcqRel)
+                    || global.queued.load(Ordering::Acquire) >= limits.queue
+                {
+                    break 'conn;
+                }
+                None
+            };
+            global.queued.fetch_add(1, Ordering::AcqRel);
+            if tx.send(ToService::Frame { conn, payload, id }).is_err() {
+                global.queued.fetch_sub(1, Ordering::AcqRel);
+                break 'conn;
+            }
+        }
+    }
+    global.release_unauthenticated(&shared);
+    let _ = shared.out.send(Out::Close);
+    let _ = tx.send(ToService::Closed { conn });
+    log.info(&format!("conn {conn}: closed"));
+}

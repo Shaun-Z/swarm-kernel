@@ -1,0 +1,74 @@
+//! Local IPC transport of the swarm communication kernel (SPEC §3, §5, §8, §12.1).
+//!
+//! Threading model: the synchronous request [`Service`] and its store run on one
+//! dedicated thread, together with every connection's protocol state machine
+//! ([`Connection`]), so token verification and the per-request credential check read
+//! the store directly. The tokio side does only I/O and the transport-level limits:
+//!
+//! - peer user ID equal to the kernel home's owner;
+//! - the handshake deadline and the cap on unauthenticated connections;
+//! - a bounded read loop (chunked reads; never more than `max_frame + 4` buffered);
+//! - the kernel request queue, the per-connection in-flight cap and unique request
+//!   ids (it is the only side that knows what is queued);
+//! - a bounded outbound queue per connection: events are dropped first, and a
+//!   connection whose responses do not fit is closed (the client is not reading).
+//!
+//! The authenticated-connection cap and event routing live on the service thread.
+
+#[cfg(unix)]
+mod unix;
+
+#[cfg(unix)]
+pub use unix::{Report, serve};
+
+use std::time::Duration;
+
+/// Connection and queue limits (SPEC §5, §8). Every value is configurable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Limits {
+    pub handshake_deadline: Duration,
+    pub unauthenticated: usize,
+    pub authenticated: usize,
+    /// Requests accepted from all connections and not yet executed.
+    pub queue: usize,
+    pub in_flight: usize,
+    /// Encoded frames waiting to be written to one connection.
+    pub outbound_bytes: usize,
+    pub retry_after_ms: u64,
+    /// How often the service's timers run.
+    pub tick_interval: Duration,
+    /// How long requests already accepted may run at shutdown.
+    pub drain_deadline: Duration,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            handshake_deadline: Duration::from_millis(5_000),
+            unauthenticated: 16,
+            authenticated: 64,
+            queue: 1_024,
+            in_flight: 64,
+            outbound_bytes: 4 * 1_024 * 1_024,
+            retry_after_ms: 1_000,
+            tick_interval: Duration::from_millis(100),
+            drain_deadline: Duration::from_millis(5_000),
+        }
+    }
+}
+
+/// Where the transport writes its diagnostics: identifiers, method names, error
+/// codes, lengths and timings only (SPEC §12.1 logs).
+pub trait Log: Send + Sync {
+    fn info(&self, message: &str);
+    fn warn(&self, message: &str);
+}
+
+/// A log that discards everything.
+#[derive(Debug, Default)]
+pub struct NoLog;
+
+impl Log for NoLog {
+    fn info(&self, _message: &str) {}
+    fn warn(&self, _message: &str) {}
+}

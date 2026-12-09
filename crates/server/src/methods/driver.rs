@@ -50,6 +50,11 @@ fn session_ref(s: &SessionRecord) -> Result<SessionRef, KernelError> {
     })
 }
 
+/// Bytes reserved for the response envelope around a result's items:
+/// `{"id":…,"result":{"leases":[…]}}` or the `message.list` equivalent with its
+/// cursor (at most 256 bytes).
+pub(crate) const RESPONSE_OVERHEAD: usize = 512;
+
 /// One swarm's lease state during a `driver.lease` call, updated after each selection.
 struct SwarmView {
     policy: std::sync::Arc<swarm_kernel_core::policy::Policy>,
@@ -60,6 +65,8 @@ struct SwarmView {
     occupied: BTreeSet<SessionId>,
     /// Lease service order per recipient: sender → position (higher is more recent).
     lanes: BTreeMap<MemberId, BTreeMap<MemberId, u64>>,
+    /// Indexes into `pending` skipped in this call because they can never fit.
+    skipped: BTreeSet<usize>,
 }
 
 impl SwarmView {
@@ -165,33 +172,39 @@ impl<S: Store> Service<S> {
         if !(1..=usize::from(DriverLeaseParams::MAX)).contains(&max) {
             return Err(invalid("max must be 1-64"));
         }
-        let holder = DriverRef {
-            driver,
-            idempotent_deliver: caller.idempotent_deliver,
-        };
         let mut grants: Vec<Grant> = Vec::new();
         let mut lost: Vec<TransitionWrite> = Vec::new();
         self.select_leases(caller, max, &mut grants, &mut lost)?;
         let mono = self.mono();
         let ttl = self.config.lease_ttl_ms;
-        let mut writes = Vec::with_capacity(grants.len());
+        // Build each lease as it will be after the commit, and keep the prefix whose
+        // encoded result fits in `max_frame` (at least one, SPEC §7.1).
+        let mut leases = Vec::with_capacity(grants.len());
+        let mut used = RESPONSE_OVERHEAD;
         for g in &grants {
-            let epoch = LeaseEpoch::new(
-                g.record
-                    .lease_epoch
-                    .checked_add(1)
-                    .ok_or(KernelError::Internal)?,
-            )
-            .map_err(|_| KernelError::Internal)?;
-            let next = transition(g.record.status, DeliveryEvent::Lease, traits(caller))
+            let (lease, epoch, next) = self.lease_item(caller, &g.record, &g.session)?;
+            let size = serde_json::to_vec(&lease)
                 .map_err(|_| KernelError::Internal)?
-                .next;
+                .len()
+                .saturating_add(1);
+            if !leases.is_empty() && used.saturating_add(size) > self.config.max_frame {
+                break;
+            }
+            used = used.saturating_add(size);
+            leases.push((lease, epoch, next, g.record.clone()));
+        }
+        let holder = DriverRef {
+            driver,
+            idempotent_deliver: caller.idempotent_deliver,
+        };
+        let mut writes = Vec::with_capacity(leases.len());
+        for (_, epoch, next, record) in &leases {
             writes.push(TransitionWrite {
-                delivery_id: g.record.delivery_id,
-                expected: g.record.status,
-                expected_lease: g.record.lease_epoch,
-                next,
-                lease: Some((epoch, holder)),
+                delivery_id: record.delivery_id,
+                expected: record.status,
+                expected_lease: record.lease_epoch,
+                next: *next,
+                lease: Some((*epoch, holder)),
                 at: self.wall_now(),
                 audit: audit(
                     "delivery.leased",
@@ -216,29 +229,64 @@ impl<S: Store> Service<S> {
         }
         self.committed()?;
         let events = self.committed_events(&all)?;
-        let mut leases = Vec::with_capacity(grants.len());
-        for g in &grants {
-            let stored = self
-                .store
-                .message(&g.record.message_id)?
-                .ok_or(KernelError::CorruptStore)?;
-            let (message, _) = record(&stored)?;
-            let binding: DriverBinding = serde_json::from_slice(&g.session.binding)
-                .map_err(|_| KernelError::CorruptStore)?;
-            leases.push(Lease {
-                delivery_id: Str(stored.delivery.delivery_id),
-                lease_epoch: Positive::try_from(stored.delivery.lease_epoch)
-                    .map_err(|_| KernelError::Internal)?,
-                lease_ttl_ms: Uint53::try_from(ttl).map_err(|_| KernelError::Internal)?,
-                message,
-                recipient: LeaseRecipient {
-                    member_id: Str(g.session.member.clone()),
-                    session: session_ref(&g.session)?,
-                    binding,
-                },
-            });
-        }
+        let leases: Vec<Lease> = leases.into_iter().map(|(l, ..)| l).collect();
         Ok((to_object(&DriverLeaseResult { leases })?, events))
+    }
+
+    /// The lease of `record` to `session` as it will be after the commit, with its new
+    /// epoch and status.
+    fn lease_item(
+        &self,
+        caller: &Caller,
+        delivery: &DeliveryRecord,
+        session: &SessionRecord,
+    ) -> Result<(Lease, LeaseEpoch, DeliveryStatus), KernelError> {
+        let epoch = LeaseEpoch::new(
+            delivery
+                .lease_epoch
+                .checked_add(1)
+                .ok_or(KernelError::Internal)?,
+        )
+        .map_err(|_| KernelError::Internal)?;
+        let next = transition(delivery.status, DeliveryEvent::Lease, traits(caller))
+            .map_err(|_| KernelError::Internal)?
+            .next;
+        let stored = self
+            .store
+            .message(&delivery.message_id)?
+            .ok_or(KernelError::CorruptStore)?;
+        let (mut message, _) = record(&stored)?;
+        message.delivery.state = StateWire::from(next.state);
+        message.delivery.outcome_unknown = next.outcome_unknown;
+        let binding: DriverBinding =
+            serde_json::from_slice(&session.binding).map_err(|_| KernelError::CorruptStore)?;
+        let lease = Lease {
+            delivery_id: Str(delivery.delivery_id),
+            lease_epoch: Positive::try_from(epoch.get()).map_err(|_| KernelError::Internal)?,
+            lease_ttl_ms: Uint53::try_from(self.config.lease_ttl_ms)
+                .map_err(|_| KernelError::Internal)?,
+            message,
+            recipient: LeaseRecipient {
+                member_id: Str(session.member.clone()),
+                session: session_ref(session)?,
+                binding,
+            },
+        };
+        Ok((lease, epoch, next))
+    }
+
+    /// The encoded size of a lease item in a `driver.lease` result.
+    fn lease_size(
+        &self,
+        caller: &Caller,
+        record: &DeliveryRecord,
+        session: &SessionRecord,
+    ) -> Result<usize, KernelError> {
+        let (lease, ..) = self.lease_item(caller, record, session)?;
+        Ok(serde_json::to_vec(&lease)
+            .map_err(|_| KernelError::Internal)?
+            .len()
+            .saturating_add(1))
     }
 
     /// Selects deliveries one at a time (SPEC §7.1 `driver.lease`, e2f9a6e) until `max`
@@ -283,6 +331,7 @@ impl<S: Store> Service<S> {
                     let lane = v.lanes.get(recipient);
                     let Some((di, d)) = heads
                         .iter()
+                        .filter(|di| !v.skipped.contains(di))
                         .filter_map(|&di| v.pending.get(di).map(|d| (di, d)))
                         .min_by_key(|(_, d)| {
                             let order = lane.and_then(|l| l.get(&d.sender)).copied();
@@ -319,12 +368,24 @@ impl<S: Store> Service<S> {
             let Some((vi, di, _)) = best else {
                 break;
             };
-            let v = views.get_mut(vi).ok_or(KernelError::Internal)?;
+            let v = views.get(vi).ok_or(KernelError::Internal)?;
             let d = v.pending.get(di).ok_or(KernelError::Internal)?.clone();
             let session = v
                 .session_of(&d.recipient)
                 .ok_or(KernelError::Internal)?
                 .clone();
+            // An item that could never fit (max_frame lowered after its admission) is
+            // skipped without counting against `max`. It stays queued in `pending`, so
+            // its pair's later messages stay behind it (FIFO, SPEC §7, f416c6e).
+            let size = self.lease_size(caller, &d, &session)?;
+            if size.saturating_add(RESPONSE_OVERHEAD) > self.config.max_frame {
+                self.note_oversized(&d, size);
+                if let Some(v) = views.get_mut(vi) {
+                    v.skipped.insert(di);
+                }
+                continue;
+            }
+            let v = views.get_mut(vi).ok_or(KernelError::Internal)?;
             served = served.checked_add(1).ok_or(KernelError::Internal)?;
             v.lanes
                 .entry(d.recipient.clone())
@@ -382,6 +443,7 @@ impl<S: Store> Service<S> {
             pending,
             occupied,
             lanes,
+            skipped: BTreeSet::new(),
         }))
     }
 

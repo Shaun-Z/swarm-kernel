@@ -360,3 +360,14 @@ A `dispatching` delivery in a fixture is a **live lease issued by the current pr
 - `npx tsc --noEmit` 0; `npx vitest run tests/kernel-client` **215/215** (schema validates both vectors).
 - `cargo fmt` clean for `crates/testkit` after formatting the adapter; clippy clean for the testkit crate.
 - The current working tree is mid-P1-7 (`crates/store`, `core/traits.rs`, `server` edits; the workspace does not currently build), so the full gate run is deferred to the P1-7 handoff; the P1-3g files are independent of that work.
+
+---
+
+## REPORT — 2026-12-08 (TASK P1-3h, response-size vector, pending P1-8)
+
+- **Related Task**: `P1-3h` (Lead `#214`; SPEC `b8d2a19` §7 response-size rule).
+- **Owner**: `verifier`.
+- **Status**: **Pending** — the vector is written from SPEC; its service adapter needs P1-8's negotiated `max_frame` plumbing.
+- **Vector**: `message/send-lease-result-exceeds-max-frame.json` (`applies_to: kernel`). The `message.send` request fits `max_frame: 16384`, but encoding the message as the single item of a `driver.lease` result does not; the kernel MUST answer `invalid_params` and admit nothing (no `origin_seq`, no audit). The vector carries `body_utf8_bytes`, a precomputed request, and `request_fits_max_frame`/`lease_result_exceeds_max_frame` preconditions for the adapter.
+- **Current corpus**: **125** = **102 executed** + **23 deferred** (the new vector has no adapter yet; it is reported by id, never passed). Once kernel-dev adds `max_frame` to the service call and I add the test-only runner arm, the target is **125 = 103 executed + 22 client-only deferred** on both stores.
+- **Not committed**: this vector and the note stay with the P1-8 tranche; the committed 914482c tree remains 124/102/22.

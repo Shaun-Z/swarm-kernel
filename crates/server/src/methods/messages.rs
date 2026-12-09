@@ -87,6 +87,12 @@ impl<S: Store> Service<S> {
             .checked_mul(MS_PER_MINUTE)
             .and_then(|ms| now.0.checked_add(ms))
             .ok_or(KernelError::Internal)?;
+        // Every admitted message must fit, as the single item of a `driver.lease`
+        // result, in `max_frame` (SPEC §7.1): measure it with the longest values the
+        // kernel adds.
+        if !self.fits_in_a_lease(&p, &to, &sender)? {
+            return Err(invalid("the message is too large to be delivered"));
+        }
         let content = StoredContent {
             thread_id: p.thread_id.clone(),
             thread_title: p.thread_title.clone(),
@@ -151,6 +157,54 @@ impl<S: Store> Service<S> {
         Ok((result, events))
     }
 
+    /// Whether `p`, encoded as the only lease of a `driver.lease` response, stays
+    /// within `max_frame`. Identifiers have fixed lengths; numbers take their longest
+    /// form; the lease wrapper (recipient, session, a binding of at most 128 bytes
+    /// escaped six-fold, epoch, TTL) and the envelope get a fixed allowance.
+    fn fits_in_a_lease(
+        &self,
+        p: &MessageSendParams,
+        to: &MemberId,
+        sender: &MemberId,
+    ) -> Result<bool, KernelError> {
+        use swarm_kernel_proto::text::Uint53;
+        use swarm_kernel_proto::wire::{DeliveryView, MessageRecord, StateWire};
+        const MAX: u64 = 9_007_199_254_740_991;
+        const LEASE_WRAPPER: usize = 2_048;
+        let id = MessageIdWire {
+            swarm_id: p.swarm_id,
+            origin_node: Str(self.config.node_id),
+            origin_seq: swarm_kernel_proto::text::Positive::try_from(MAX)
+                .map_err(|_| KernelError::Internal)?,
+        };
+        let longest = Uint53::try_from(MAX).map_err(|_| KernelError::Internal)?;
+        let record = MessageRecord {
+            message_id: id,
+            from_member_id: Str(sender.clone()),
+            to_member_id: Str(to.clone()),
+            thread_id: p.thread_id.clone(),
+            thread_title: p.thread_title.clone(),
+            reply_to: p.reply_to.map(|_| id),
+            summary: p.summary.clone(),
+            tag: p.tag,
+            body: p.body.clone(),
+            admitted_at_ms: longest,
+            delivery: DeliveryView {
+                delivery_id: Str(DeliveryId::from_u128(u128::MAX)),
+                state: StateWire::Dispatching,
+                outcome_unknown: false,
+                expires_at_ms: longest,
+            },
+        };
+        let size = serde_json::to_vec(&record)
+            .map_err(|_| KernelError::Internal)?
+            .len();
+        Ok(size
+            .saturating_add(LEASE_WRAPPER)
+            .saturating_add(super::driver::RESPONSE_OVERHEAD)
+            <= self.config.max_frame)
+    }
+
     /// The viewer of a read request (SPEC §7.1 read rules): operators must not send
     /// `viewer`; drivers must, naming a current session they bound in `swarm`.
     fn viewer(
@@ -185,7 +239,16 @@ impl<S: Store> Service<S> {
             .filter(|m| viewer.sees(m))
             .ok_or_else(not_found)?;
         let (message, _) = record(&stored)?;
-        Ok((to_object(&MessageGetResult { message })?, Vec::new()))
+        let result = to_object(&MessageGetResult { message })?;
+        // Only possible after max_frame was lowered by configuration (SPEC §7).
+        let size = serde_json::to_vec(&result)
+            .map_err(|_| KernelError::Internal)?
+            .len();
+        if size.saturating_add(super::driver::RESPONSE_OVERHEAD) > self.config.max_frame {
+            self.note_oversized(&stored.delivery, size);
+            return Err(KernelError::Internal);
+        }
+        Ok((result, Vec::new()))
     }
 
     pub(crate) fn message_list(&mut self, caller: &Caller, p: MessageListParams) -> Outcome {
@@ -209,6 +272,7 @@ impl<S: Store> Service<S> {
         let limit = usize::from(p.limit.unwrap_or(MessageListParams::DEFAULT_LIMIT));
         let mut page = Vec::new();
         let mut more = false;
+        let mut used = super::driver::RESPONSE_OVERHEAD;
         for m in self.store.messages_after(&swarm, after.as_ref())? {
             if !viewer.sees(&m) {
                 continue;
@@ -220,10 +284,24 @@ impl<S: Store> Service<S> {
             {
                 continue;
             }
-            if page.len() == limit {
+            // Fewer items than asked when the encoded result would not fit in
+            // `max_frame`, but at least one (SPEC §7.1).
+            let size = serde_json::to_vec(&message)
+                .map_err(|_| KernelError::Internal)?
+                .len()
+                .saturating_add(1);
+            // An item that could never fit (max_frame lowered after its admission)
+            // is skipped, not allowed to block the page (SPEC §7, 865d532).
+            if size.saturating_add(super::driver::RESPONSE_OVERHEAD) > self.config.max_frame {
+                self.note_oversized(&m.delivery, size);
+                continue;
+            }
+            let full = !page.is_empty() && used.saturating_add(size) > self.config.max_frame;
+            if page.len() == limit || full {
                 more = true;
                 break;
             }
+            used = used.saturating_add(size);
             page.push((m.delivery.message_id, message));
         }
         let next_cursor = match (more, page.last()) {

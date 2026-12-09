@@ -6,6 +6,7 @@
 //! [`conn::Connection`] is the per-connection state machine in front of the service:
 //! handshake, envelope rules, role checks and request ids in flight.
 
+pub mod auth;
 pub mod caller;
 pub mod config;
 pub mod conn;

@@ -25,8 +25,8 @@ use swarm_kernel_core::ids::{
 use swarm_kernel_core::policy::Policy;
 use swarm_kernel_core::traits::{
     AuditEvent, Clock, ControlStore, DeliveryRecord, FaultInjector, LedgerStore, MessageStore,
-    MonoMs, OperationKey, OperationRecord, OutboxStore, PrincipalRef, RandomSource, SessionRecord,
-    TransitionWrite, WallMs,
+    MonoMs, OperationKey, OperationRecord, OutboxStore, PrincipalRef, PrincipalStore, RandomSource,
+    SessionRecord, TransitionWrite, WallMs,
 };
 use swarm_kernel_proto::envelope::{Method, Params};
 use swarm_kernel_proto::wire::{OccupancyState, PolicyWire, SessionRef};
@@ -44,8 +44,8 @@ pub(crate) fn holder_traits(d: &DeliveryRecord) -> DriverTraits {
 }
 
 /// Every store trait the service needs.
-pub trait Store: LedgerStore + MessageStore + OutboxStore + ControlStore {}
-impl<T: LedgerStore + MessageStore + OutboxStore + ControlStore> Store for T {}
+pub trait Store: LedgerStore + MessageStore + OutboxStore + ControlStore + PrincipalStore {}
+impl<T: LedgerStore + MessageStore + OutboxStore + ControlStore + PrincipalStore> Store for T {}
 
 /// Failpoint checked after a state change committed and before its result is
 /// returned: a fault there loses the response, never the change (SPEC §7.1, results
@@ -100,6 +100,8 @@ pub struct Service<S: Store> {
     available: BTreeMap<DriverId, (Option<MonoMs>, bool)>,
     /// When the last retention pass committed.
     last_prune: Option<MonoMs>,
+    /// Diagnostics gathered while handling the current request.
+    pub(crate) notes: Vec<String>,
 }
 
 impl<S: Store> std::fmt::Debug for Service<S> {
@@ -163,6 +165,7 @@ impl<S: Store> Service<S> {
             policies: BTreeMap::new(),
             available: BTreeMap::new(),
             last_prune: None,
+            notes: Vec::new(),
         };
         let mut pending = BTreeMap::new();
         for swarm in service.store.swarms()? {
@@ -195,6 +198,11 @@ impl<S: Store> Service<S> {
                 self.leases.insert(id, (epoch, deadline));
             }
         }
+    }
+
+    /// The randomness source (handshake nonces, identifiers).
+    pub fn random(&self) -> &dyn RandomSource {
+        self.random.as_ref()
     }
 
     pub fn store(&self) -> &S {
@@ -239,6 +247,18 @@ impl<S: Store> Service<S> {
         if !method.allowed(caller.role()) {
             return Reply::error(KernelError::Forbidden);
         }
+        // The principal's credential must still be current (SPEC §12.2): a rotated
+        // or revoked principal gets `unauthenticated`, and the connection closes.
+        if let Some(epoch) = caller.credential_epoch {
+            let live = match self.store.principal(&caller.principal) {
+                Ok(Some(p)) => !p.revoked && p.epoch == epoch,
+                Ok(None) => false,
+                Err(e) => return Reply::error(e.into()),
+            };
+            if !live {
+                return Reply::error(KernelError::Unauthenticated);
+            }
+        }
         // Observe the clock once, so every write of this request carries its time.
         self.now();
         let out = match params {
@@ -259,10 +279,12 @@ impl<S: Store> Service<S> {
             Ok((result, events)) => Reply {
                 result: Ok(result),
                 events,
+                notes: Vec::new(),
             },
             Err(e) => Reply::error(e),
         };
         reply.events.extend(self.flush_available());
+        reply.notes = std::mem::take(&mut self.notes);
         reply
     }
 
@@ -277,6 +299,23 @@ impl<S: Store> Service<S> {
         } else {
             Err(not_found())
         }
+    }
+
+    /// Notes that a stored message no longer fits `max_frame` (SPEC §7, 865d532).
+    pub(crate) fn note_oversized(&mut self, message: &DeliveryRecord, bytes: usize) {
+        self.notes.push(format!(
+            "message {}/{}/{} (delivery {}) encodes to {bytes} bytes, above max_frame {}",
+            message.message_id.swarm,
+            message.message_id.origin_node,
+            message.message_id.origin_seq.get(),
+            message.delivery_id,
+            self.config.max_frame
+        ));
+    }
+
+    /// Whether `caller` may see events of `swarm` (event routing, SPEC §7.1).
+    pub fn caller_sees_swarm(&self, caller: &Caller, swarm: &SwarmId) -> bool {
+        self.in_scope(caller, swarm).is_ok()
     }
 
     /// Every registered swarm the caller may act on.

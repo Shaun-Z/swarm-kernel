@@ -82,6 +82,14 @@ impl Connection {
         self
     }
 
+    /// Records the authenticated principal's credential epoch, so every request is
+    /// re-validated against it (SPEC §12.2).
+    pub fn set_credential_epoch(&mut self, epoch: Option<u64>) {
+        if let Phase::Ready(caller) = &mut self.phase {
+            caller.credential_epoch = epoch;
+        }
+    }
+
     pub fn caller(&self) -> Option<&Caller> {
         match &self.phase {
             Phase::Ready(caller) => Some(caller),
@@ -182,9 +190,14 @@ impl Connection {
         }
     }
 
-    /// Encodes the response to request `id` and removes it from the in-flight set.
+    /// Encodes the response to request `id` and removes it from the in-flight set. A
+    /// reply that ends the connection ([`Reply::closes`]) moves it to closed: write the
+    /// response, then close.
     pub fn complete(&mut self, id: u64, reply: &Reply) -> Result<Vec<u8>, KernelError> {
         self.in_flight.remove(&id);
+        if reply.closes() {
+            self.phase = Phase::Closed;
+        }
         match &reply.result {
             Ok(result) => envelope::encode_response(id, result),
             Err(error) => envelope::encode_error(id, error),

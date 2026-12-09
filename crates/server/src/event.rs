@@ -25,13 +25,25 @@ pub enum Event {
 pub struct Reply {
     pub result: Result<Map<String, Value>, KernelError>,
     pub events: Vec<Event>,
+    /// Diagnostics for the operator's log: identifiers and lengths only.
+    pub notes: Vec<String>,
 }
 
 impl Reply {
+    /// The connection must close after this reply: a protocol violation, or a
+    /// credential that is no longer current.
+    pub fn closes(&self) -> bool {
+        matches!(
+            self.result,
+            Err(KernelError::Protocol(_) | KernelError::Unauthenticated)
+        )
+    }
+
     pub fn error(error: KernelError) -> Self {
         Self {
             result: Err(error),
             events: Vec::new(),
+            notes: Vec::new(),
         }
     }
 }

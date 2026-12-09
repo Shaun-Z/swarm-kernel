@@ -1,0 +1,643 @@
+//! End-to-end tests: the real `swarm-kernel` binary in a temporary kernel home,
+//! driven over its Unix socket by a minimal client (SPEC §3, §5, §8, §11, §12).
+
+#![cfg(unix)]
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixStream;
+    use std::path::{Path, PathBuf};
+    use std::process::{Child, Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    use serde_json::{Value, json};
+    use swarm_kernel_proto::b64;
+    use swarm_kernel_proto::handshake::{HelloParams, HelloResult, transcript, verify_proof};
+
+    const BIN: &str = env!("CARGO_BIN_EXE_swarm-kernel");
+    const SWARM_TEAM: &str = "core";
+
+    // ------------------------------------------------------------ harness
+
+    struct Home {
+        path: PathBuf,
+        root: PathBuf,
+    }
+
+    impl Home {
+        fn new(config: Option<Value>) -> Self {
+            use std::os::unix::fs::DirBuilderExt;
+            static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            // Short paths: the socket path limit is 103 bytes.
+            let root = PathBuf::from(format!("/tmp/skt{}-{n}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .recursive(true)
+                .create(&root)
+                .unwrap();
+            let path = root.join("h");
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&path)
+                .unwrap();
+            if let Some(c) = config {
+                use std::os::unix::fs::OpenOptionsExt;
+                let mut f = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(path.join("config.json"))
+                    .unwrap();
+                f.write_all(c.to_string().as_bytes()).unwrap();
+            }
+            Self { path, root }
+        }
+
+        fn cli(&self, args: &[&str]) -> (bool, Value) {
+            let out = Command::new(BIN)
+                .arg("--home")
+                .arg(&self.path)
+                .args(args)
+                .env("XDG_RUNTIME_DIR", &self.root)
+                .output()
+                .unwrap();
+            let v = serde_json::from_slice(&out.stdout).unwrap_or(Value::Null);
+            (out.status.success(), v)
+        }
+
+        /// Creates a principal and returns (id, token) via a token file.
+        fn principal(&self, kind: &str, operator: Option<&str>) -> (String, String) {
+            let file = self.root.join(format!("tok-{}", rand_suffix()));
+            let file_s = file.to_str().unwrap().to_owned();
+            let mut args = vec![
+                "principal",
+                "create",
+                "--kind",
+                kind,
+                "--token-file",
+                &file_s,
+            ];
+            if let Some(op) = operator {
+                args.extend(["--operator", op]);
+            }
+            let (ok, v) = self.cli(&args);
+            assert!(ok, "{v}");
+            let token = std::fs::read_to_string(&file).unwrap().trim().to_owned();
+            (v["principal_id"].as_str().unwrap().to_owned(), token)
+        }
+
+        fn serve(&self) -> Kernel {
+            let child = Command::new(BIN)
+                .arg("--home")
+                .arg(&self.path)
+                .arg("serve")
+                .env("XDG_RUNTIME_DIR", &self.root)
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            // Wait for a discovery file written by this start (a stale one from a
+            // killed kernel may still be there).
+            let previous = self.instance();
+            let deadline = Instant::now().checked_add(Duration::from_secs(20)).unwrap();
+            while self.instance().is_none() || self.instance() == previous {
+                assert!(Instant::now() < deadline, "kernel did not start");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Kernel { child: Some(child) }
+        }
+
+        fn instance(&self) -> Option<String> {
+            let bytes = std::fs::read(self.path.join("discovery.json")).ok()?;
+            let v: Value = serde_json::from_slice(&bytes).ok()?;
+            v["kernel_instance_id"].as_str().map(str::to_owned)
+        }
+
+        fn discovery(&self) -> Value {
+            serde_json::from_slice(&std::fs::read(self.path.join("discovery.json")).unwrap())
+                .unwrap()
+        }
+
+        fn socket(&self) -> PathBuf {
+            PathBuf::from(self.discovery()["endpoint"]["path"].as_str().unwrap())
+        }
+    }
+
+    impl Drop for Home {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn rand_suffix() -> u64 {
+        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    }
+
+    struct Kernel {
+        child: Option<Child>,
+    }
+
+    impl Kernel {
+        fn signal(&self, sig: &str) {
+            let pid = self.child.as_ref().unwrap().id().to_string();
+            assert!(
+                Command::new("kill")
+                    .args(["-s", sig, &pid])
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+
+        /// Waits for exit; returns (success, stderr).
+        fn wait(mut self) -> (bool, String) {
+            let mut child = self.child.take().unwrap();
+            let status = child.wait().unwrap();
+            let mut err = String::new();
+            child
+                .stderr
+                .take()
+                .unwrap()
+                .read_to_string(&mut err)
+                .unwrap();
+            (status.success(), err)
+        }
+    }
+
+    impl Drop for Kernel {
+        fn drop(&mut self) {
+            if let Some(mut c) = self.child.take() {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+        }
+    }
+
+    struct Client {
+        stream: UnixStream,
+        next: u64,
+        events: Vec<Value>,
+    }
+
+    fn frame(payload: &[u8]) -> Vec<u8> {
+        let mut out = u32::try_from(payload.len()).unwrap().to_be_bytes().to_vec();
+        out.extend_from_slice(payload);
+        out
+    }
+
+    impl Client {
+        fn raw(home: &Home) -> UnixStream {
+            let s = UnixStream::connect(home.socket()).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            s
+        }
+
+        /// hello (verifying the kernel's proof against the discovery file), then auth.
+        fn connect(home: &Home, role: &str, token: &str) -> Result<Self, Value> {
+            let d = home.discovery();
+            let secret = b64::decode_32(d["discovery_secret"].as_str().unwrap()).unwrap();
+            let mut c = Self {
+                stream: Self::raw(home),
+                next: 1,
+                events: Vec::new(),
+            };
+            let hello = json!({"versions": ["0.1"], "role": role,
+                "capabilities": if role == "driver" { json!(["ack"]) } else { json!([]) },
+                "client_nonce": b64::encode(&[7u8; 32])});
+            let r = c.call("hello", hello.clone())?;
+            let params: HelloParams = serde_json::from_value(hello).unwrap();
+            let result: HelloResult = serde_json::from_value(Value::Object(r.clone())).unwrap();
+            assert_eq!(r["kernel_instance_id"], d["kernel_instance_id"]);
+            let t = transcript(&params, &result).unwrap();
+            assert!(verify_proof(&secret, &t, &result.proof.0), "kernel proof");
+            c.call("auth", json!({"token": token}))?;
+            Ok(c)
+        }
+
+        fn send(&mut self, payload: &[u8]) {
+            self.stream.write_all(&frame(payload)).unwrap();
+        }
+
+        fn read(&mut self) -> Option<Value> {
+            let mut len = [0u8; 4];
+            self.stream.read_exact(&mut len).ok()?;
+            let mut buf = vec![0u8; u32::from_be_bytes(len) as usize];
+            self.stream.read_exact(&mut buf).ok()?;
+            serde_json::from_slice(&buf).ok()
+        }
+
+        /// One request; events received meanwhile are kept. `Err` holds the error.
+        fn call(
+            &mut self,
+            method: &str,
+            params: Value,
+        ) -> Result<serde_json::Map<String, Value>, Value> {
+            let id = self.next;
+            self.next = self.next.saturating_add(1);
+            self.send(
+                json!({"id": id, "method": method, "params": params})
+                    .to_string()
+                    .as_bytes(),
+            );
+            loop {
+                let Some(v) = self.read() else {
+                    return Err(json!({"code": "closed"}));
+                };
+                if v.get("event").is_some() {
+                    self.events.push(v);
+                    continue;
+                }
+                assert_eq!(v["id"], json!(id));
+                return match (v.get("result"), v.get("error")) {
+                    (Some(Value::Object(r)), _) => Ok(r.clone()),
+                    (_, Some(e)) => Err(e.clone()),
+                    _ => panic!("bad response {v}"),
+                };
+            }
+        }
+
+        fn closed(&mut self) -> bool {
+            self.stream
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            let mut b = [0u8; 1];
+            matches!(self.stream.read(&mut b), Ok(0) | Err(_))
+        }
+    }
+
+    fn code(e: &Value) -> &str {
+        e["code"].as_str().unwrap_or("")
+    }
+
+    fn policy() -> Value {
+        json!({"format": 1, "orchestrator_member_id": "alice",
+            "roles": [{"role_id": "worker"}],
+            "members": [
+                {"member_id": "alice", "role_id": "worker", "provider": "codex"},
+                {"member_id": "bob", "role_id": "worker", "provider": "codex"}],
+            "concurrency": {"per_provider": {"codex": 4}, "expiry_minutes": 30}})
+    }
+
+    /// Operator and driver principals, a registered swarm with a policy, and both
+    /// members bound through the driver.
+    struct Setup {
+        op: Client,
+        drv: Client,
+        swarm: String,
+        alice: Value,
+        driver_token: String,
+        op_token: String,
+        driver_id: String,
+    }
+
+    fn setup(home: &Home) -> Setup {
+        let (op_id, op_token) = home.principal("operator", None);
+        let (driver_id, driver_token) = home.principal("driver", Some(&op_id));
+        let mut op = Client::connect(home, "operator", &op_token).unwrap();
+        let reg = op
+            .call(
+                "swarm.register",
+                json!({"locator": "loc", "team_id": SWARM_TEAM, "operation_id": "r1"}),
+            )
+            .unwrap();
+        let swarm = reg["swarm_id"].as_str().unwrap().to_owned();
+        op.call("policy.commit", json!({"swarm_id": swarm, "expected_revision": 0,
+            "digest": format!("sha256:{}", "a".repeat(64)), "policy": policy(), "operation_id": "p1"}))
+            .unwrap();
+        // swarm.register granted the swarm to the operator's driver too (SPEC §12.2).
+        let mut drv = Client::connect(home, "driver", &driver_token).unwrap();
+        let mut bind = |member: &str| {
+            drv.call(
+                "session.bind",
+                json!({"swarm_id": swarm, "member_id": member,
+                "binding": {"kind": "paseo", "agent_id": format!("ag-{member}")},
+                "operation_id": format!("b-{member}")}),
+            )
+            .unwrap()["session"]
+                .clone()
+        };
+        let alice = bind("alice");
+        bind("bob");
+        Setup {
+            op,
+            drv,
+            swarm,
+            alice,
+            driver_token,
+            op_token,
+            driver_id,
+        }
+    }
+
+    const SECRET_BODY: &str = "SECRET_BODY_e2e_7f3a";
+
+    fn send(s: &mut Setup, key: &str) -> serde_json::Map<String, Value> {
+        let swarm = s.swarm.clone();
+        let alice = s.alice.clone();
+        s.drv
+            .call(
+                "message.send",
+                json!({"swarm_id": swarm, "from": alice, "to": "bob",
+                "thread_id": "t", "summary": "s", "body": SECRET_BODY, "idempotency_key": key}),
+            )
+            .unwrap()
+    }
+
+    // ------------------------------------------------------------ tests
+
+    #[test]
+    fn full_message_flow_and_logs_hold_no_secrets() {
+        let home = Home::new(None);
+        let kernel = home.serve();
+        let mut s = setup(&home);
+        let sent = send(&mut s, "k1");
+        let leased = s.drv.call("driver.lease", json!({"max": 4})).unwrap();
+        let lease = &leased["leases"][0];
+        assert_eq!(lease["message"]["body"], json!(SECRET_BODY));
+        let st = s
+            .drv
+            .call(
+                "driver.report",
+                json!({"delivery_id": lease["delivery_id"],
+            "lease_epoch": lease["lease_epoch"], "outcome": {"kind": "handed_off"}}),
+            )
+            .unwrap();
+        assert_eq!(st["state"], json!("handed_off"));
+        let got =
+            s.op.call("message.get", json!({"message_id": sent["message_id"]}))
+                .unwrap();
+        assert_eq!(got["message"]["delivery"]["state"], json!("handed_off"));
+        // The operator received message.state events for its swarm.
+        assert!(
+            s.op.events
+                .iter()
+                .any(|e| e["event"] == json!("message.state"))
+        );
+        let discovery_secret = home.discovery()["discovery_secret"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        kernel.signal("TERM");
+        let (ok, stderr) = kernel.wait();
+        assert!(ok, "{stderr}");
+        let log = std::fs::read_to_string(home.path.join("logs/kernel.log")).unwrap();
+        for secret in [
+            SECRET_BODY,
+            s.driver_token.as_str(),
+            s.op_token.as_str(),
+            discovery_secret.as_str(),
+        ] {
+            assert!(
+                !log.contains(secret) && !stderr.contains(secret),
+                "secret in logs"
+            );
+        }
+    }
+
+    #[test]
+    fn the_authenticated_cap_closes_after_auth_with_busy() {
+        let home = Home::new(Some(json!({"format": 1, "authenticated_connections": 1})));
+        let _kernel = home.serve();
+        let (_, token) = home.principal("operator", None);
+        let mut first = Client::connect(&home, "operator", &token).unwrap();
+        let err = Client::connect(&home, "operator", &token).err().unwrap();
+        assert_eq!(code(&err), "busy");
+        let reg = json!({"locator": "l", "team_id": "t", "operation_id": "o"});
+        assert!(first.call("swarm.register", reg).is_ok());
+    }
+
+    #[test]
+    fn token_files_are_created_exclusively_and_never_half_committed() {
+        let home = Home::new(None);
+        let file = home.root.join("existing");
+        std::fs::write(&file, "keep").unwrap();
+        let create = |path: &Path| {
+            home.cli(&[
+                "principal",
+                "create",
+                "--kind",
+                "operator",
+                "--token-file",
+                path.to_str().unwrap(),
+            ])
+        };
+        assert!(!create(&file).0);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "keep");
+        assert_eq!(home.cli(&["principal", "list"]).1["principals"], json!([]));
+        // A token file that cannot be created: nothing is committed either.
+        assert!(!create(&home.root.join("missing/dir/tok")).0);
+        assert_eq!(home.cli(&["principal", "list"]).1["principals"], json!([]));
+        // A driver needs a live operator.
+        let (ok, _) = home.cli(&[
+            "principal",
+            "create",
+            "--kind",
+            "driver",
+            "--operator",
+            "op_0123456789ABCDEFGHJKMNPQRS",
+        ]);
+        assert!(!ok);
+        // A created token file is owner-only.
+        let fresh = home.root.join("fresh");
+        assert!(create(&fresh).0);
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&fresh).unwrap().permissions().mode();
+        assert_eq!(mode & 0o077, 0);
+    }
+
+    #[test]
+    fn wrong_token_and_oversized_frames_close_the_connection() {
+        let home = Home::new(None);
+        let _kernel = home.serve();
+        home.principal("operator", None);
+        let err = Client::connect(&home, "operator", &b64::encode(&[1u8; 32]))
+            .err()
+            .unwrap();
+        assert_eq!(code(&err), "unauthenticated");
+        // A pre-auth frame above 16,384 bytes is closed without a response.
+        let mut raw = Client::raw(&home);
+        raw.write_all(&20_000u32.to_be_bytes()).unwrap();
+        let mut b = [0u8; 1];
+        assert!(matches!(raw.read(&mut b), Ok(0) | Err(_)));
+    }
+
+    #[test]
+    fn handshake_deadline_and_unauthenticated_cap() {
+        let home = Home::new(Some(json!({"format": 1, "handshake_deadline_ms": 300,
+            "unauthenticated_connections": 2})));
+        let _kernel = home.serve();
+        let a = Client::raw(&home);
+        let b = Client::raw(&home);
+        std::thread::sleep(Duration::from_millis(50));
+        // A third unauthenticated connection is closed at once.
+        let mut c = Client::raw(&home);
+        let mut buf = [0u8; 1];
+        assert!(matches!(c.read(&mut buf), Ok(0) | Err(_)));
+        // The first two are closed at the handshake deadline.
+        for mut s in [a, b] {
+            let start = Instant::now();
+            assert!(matches!(s.read(&mut buf), Ok(0) | Err(_)));
+            assert!(start.elapsed() < Duration::from_secs(5));
+        }
+    }
+
+    #[test]
+    fn second_instance_is_refused_and_sigterm_cleans_up() {
+        let home = Home::new(None);
+        let kernel = home.serve();
+        let socket = home.socket();
+        let (ok, status) = home.cli(&["status"]);
+        assert!(ok && status["running"] == json!(true) && status.get("pid").is_some());
+        let second = Command::new(BIN)
+            .arg("--home")
+            .arg(&home.path)
+            .arg("serve")
+            .env("XDG_RUNTIME_DIR", &home.root)
+            .output()
+            .unwrap();
+        assert!(!second.status.success());
+        assert!(home.path.join("discovery.json").exists() && socket.exists());
+        kernel.signal("TERM");
+        let (ok, stderr) = kernel.wait();
+        assert!(ok, "{stderr}");
+        assert!(!home.path.join("discovery.json").exists() && !socket.exists());
+        assert_eq!(home.cli(&["status"]).1["running"], json!(false));
+    }
+
+    #[test]
+    fn sigkill_then_restart_cleans_stale_files_keeps_state_and_applies_grace() {
+        let home = Home::new(Some(json!({"format": 1, "restart_grace_ms": 500})));
+        let kernel = home.serve();
+        let mut s = setup(&home);
+        let sent = send(&mut s, "k1");
+        s.drv.call("driver.lease", json!({"max": 4})).unwrap();
+        kernel.signal("KILL");
+        let _ = kernel.wait();
+        assert!(
+            home.path.join("discovery.json").exists(),
+            "stale discovery left by SIGKILL"
+        );
+        let kernel = home.serve();
+        let mut op = Client::connect(&home, "operator", &s.op_token).unwrap();
+        let get = |op: &mut Client| {
+            op.call("message.get", json!({"message_id": sent["message_id"]}))
+                .unwrap()["message"]["delivery"]["state"]
+                .clone()
+        };
+        // Inside the grace period the lease from before the crash is untouched.
+        assert_eq!(get(&mut op), json!("dispatching"));
+        std::thread::sleep(Duration::from_millis(900));
+        // After it, the lapse rule applies (the driver declared no idempotent_deliver).
+        assert_eq!(get(&mut op), json!("uncertain"));
+        drop(kernel);
+    }
+
+    #[test]
+    fn rotation_and_revocation_end_live_connections() {
+        let home = Home::new(None);
+        let _kernel = home.serve();
+        let mut s = setup(&home);
+        // principal commands work while serve runs (a second process).
+        let (ok, v) = home.cli(&["principal", "rotate", "--id", &s.driver_id]);
+        assert!(ok, "{v}");
+        let new_token = v["token"].as_str().unwrap().to_owned();
+        let err = s.drv.call("driver.lease", json!({})).err().unwrap();
+        assert_eq!(code(&err), "unauthenticated");
+        assert!(s.drv.closed());
+        let mut drv = Client::connect(&home, "driver", &new_token).unwrap();
+        drv.call("driver.lease", json!({})).unwrap();
+        assert!(Client::connect(&home, "driver", &s.driver_token).is_err());
+        // Revoking the operator revokes its driver too.
+        let op_id = home.cli(&["principal", "list"]).1["principals"][0]["principal_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(home.cli(&["principal", "revoke", "--id", &op_id]).0);
+        assert_eq!(
+            code(&drv.call("driver.lease", json!({})).err().unwrap()),
+            "unauthenticated"
+        );
+        assert_eq!(
+            code(
+                &s.op
+                    .call("policy.get", json!({"swarm_id": s.swarm}))
+                    .err()
+                    .unwrap()
+            ),
+            "unauthenticated"
+        );
+    }
+
+    #[test]
+    fn a_client_that_does_not_read_is_disconnected() {
+        let home = Home::new(Some(json!({"format": 1, "max_frame": 16384,
+            "outbound_queue_bytes": 32768})));
+        let _kernel = home.serve();
+        let mut s = setup(&home);
+        let swarm = s.swarm.clone();
+        let alice = s.alice.clone();
+        for i in 0..10 {
+            s.drv
+                .call(
+                    "message.send",
+                    json!({"swarm_id": swarm, "from": alice, "to": "bob",
+                "thread_id": "t", "summary": "s", "body": "x".repeat(1_400),
+                "idempotency_key": format!("b{i}")}),
+                )
+                .unwrap();
+        }
+        // Pipeline many large responses without reading any of them.
+        let mut op = s.op;
+        for i in 0..64u64 {
+            let req = json!({"id": 1_000u64.saturating_add(i), "method": "message.list", "params": {"swarm_id": swarm}});
+            if op
+                .stream
+                .write_all(&frame(req.to_string().as_bytes()))
+                .is_err()
+            {
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(500));
+        let mut responses = 0;
+        while op.read().is_some() {
+            responses += 1;
+        }
+        assert!(
+            responses < 64,
+            "the kernel should have disconnected the slow client"
+        );
+    }
+
+    #[test]
+    fn status_and_version_print_no_secrets() {
+        let home = Home::new(None);
+        let (ok, v) = home.cli(&["version"]);
+        assert!(ok && v["protocol_versions"] == json!(["0.1"]));
+        let _kernel = home.serve();
+        let secret = home.discovery()["discovery_secret"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        // `status` creates nothing (SPEC §12.3): the home is unchanged by it.
+        let listing = |p: &Path| {
+            let mut v: Vec<_> = std::fs::read_dir(p)
+                .unwrap()
+                .map(|e| e.unwrap().file_name())
+                .collect();
+            v.sort();
+            v
+        };
+        let before = listing(&home.path);
+        let (ok, status) = home.cli(&["status"]);
+        assert_eq!(listing(&home.path), before);
+        assert!(ok && !status.to_string().contains(&secret));
+        let (ok, list) = home.cli(&["principal", "list"]);
+        assert!(ok && list["principals"] == json!([]));
+        assert!(!Path::new(&home.root.join("nonexistent")).exists());
+    }
+}

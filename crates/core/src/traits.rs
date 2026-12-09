@@ -368,7 +368,9 @@ pub trait ControlStore {
     -> Result<Option<SwarmRecord>, StoreError>;
     /// The Project already registered for `locator` on this node.
     fn project_by_locator(&self, locator: &str) -> Result<Option<ProjectId>, StoreError>;
-    /// Creates the swarm and grants it to `scope_to` (the registering principal).
+    /// Creates the swarm and grants it to `scope_to` (the registering principal) and,
+    /// when `scope_to` is an operator, to every live driver created under it, in the
+    /// same transaction (SPEC §12.2).
     /// [`StoreError::Conflict`] if the natural key or the swarm ID exists.
     fn register_swarm(
         &mut self,
@@ -403,4 +405,54 @@ pub trait ControlStore {
         session: SessionRecord,
         operation: OperationRecord,
     ) -> Result<(), StoreError>;
+}
+
+/// A principal of SPEC §12.2: an operator, or a driver created under one operator.
+/// Scopes are the swarms granted to it (by creation, for a driver, or by
+/// `swarm.register`). Tokens exist only as their SHA-256 hash.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PrincipalRecord {
+    pub id: PrincipalRef,
+    /// The operator a driver was created under; `None` for operators.
+    pub operator: Option<OperatorId>,
+    pub scopes: std::collections::BTreeSet<SwarmId>,
+    /// Raised by every rotation; requests are re-validated against it.
+    pub epoch: u64,
+    /// SHA-256 of the current token; `None` once revoked.
+    pub token_hash: Option<[u8; 32]>,
+    pub revoked: bool,
+}
+
+/// Principals and node identity (SPEC §12). Every write is one transaction with its
+/// audit event (`principal.*`, no secrets).
+pub trait PrincipalStore {
+    fn principal(&self, id: &PrincipalRef) -> Result<Option<PrincipalRecord>, StoreError>;
+    /// The live (not revoked) principal whose current token hashes to `token_hash`.
+    fn principal_by_token(
+        &self,
+        token_hash: &[u8; 32],
+    ) -> Result<Option<PrincipalRecord>, StoreError>;
+    fn principals(&self) -> Result<Vec<PrincipalRecord>, StoreError>;
+    /// Creates a principal at epoch 1. A driver needs a live `operator` and starts with
+    /// that operator's current scopes; [`StoreError::Conflict`] if the ID exists or the
+    /// operator is unknown or revoked.
+    fn create_principal(
+        &mut self,
+        id: PrincipalRef,
+        operator: Option<OperatorId>,
+        token_hash: [u8; 32],
+        at: WallMs,
+    ) -> Result<(), StoreError>;
+    /// Replaces the token and raises the epoch; `None` if unknown or revoked.
+    fn rotate_principal(
+        &mut self,
+        id: &PrincipalRef,
+        token_hash: [u8; 32],
+        at: WallMs,
+    ) -> Result<Option<u64>, StoreError>;
+    /// Revokes: the token stops working, the scopes are emptied and the epoch rises.
+    /// Revoking an operator also revokes every driver under it. `false` if unknown.
+    fn revoke_principal(&mut self, id: &PrincipalRef, at: WallMs) -> Result<bool, StoreError>;
+    /// The node's persisted `node_id`, storing `fresh` the first time (SPEC §12.1).
+    fn node_id(&mut self, fresh: NodeId) -> Result<NodeId, StoreError>;
 }

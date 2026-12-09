@@ -1,0 +1,25 @@
+[package]
+name = "swarm-kernel"
+description = "The swarm-kernel binary: serves the kernel protocol over a local socket and administers principals (SPEC §12)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "swarm-kernel"
+path = "src/main.rs"
+
+[dependencies]
+swarm-kernel-core.workspace = true
+swarm-kernel-proto.workspace = true
+swarm-kernel-server.workspace = true
+swarm-kernel-store.workspace = true
+swarm-kernel-transport.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio = { workspace = true, features = ["rt", "net", "sync", "time", "signal", "macros"] }
+
+[lints]
+workspace = true

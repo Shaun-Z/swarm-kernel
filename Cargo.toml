@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/core", "crates/proto", "crates/server", "crates/store", "crates/testkit"]
+members = ["crates/core", "crates/proto", "crates/server", "crates/store", "crates/testkit", "crates/transport", "crates/kernel"]
 
 [workspace.package]
 version = "0.1.0"
@@ -23,6 +23,9 @@ swarm-kernel-server = { path = "crates/server" }
 swarm-kernel-store = { path = "crates/store" }
 # P1-1 approval (ADR 261208-014704): SQLite compiled from source, no system library.
 rusqlite = { version = "0.43", default-features = false, features = ["bundled"] }
+# P1-1 approval: the 1.53 line; crates enable only the features they use.
+tokio = { version = "~1.53", default-features = false }
+swarm-kernel-transport = { path = "crates/transport" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

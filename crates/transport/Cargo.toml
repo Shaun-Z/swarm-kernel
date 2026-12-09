@@ -1,0 +1,21 @@
+[package]
+name = "swarm-kernel-transport"
+description = "Local IPC transport of the swarm communication kernel: the Unix socket listener, connection limits, and the runtime that runs the request service on one dedicated thread."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+swarm-kernel-core.workspace = true
+swarm-kernel-proto.workspace = true
+swarm-kernel-server.workspace = true
+tokio = { workspace = true, features = ["rt", "net", "sync", "time", "io-util", "macros"] }
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+swarm-kernel-testkit = { path = "../testkit" }
+serde_json.workspace = true

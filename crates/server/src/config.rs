@@ -26,6 +26,8 @@ pub struct Config {
     pub retention_interval_ms: u64,
     /// Most messages one retention pass prunes (SPEC §8: bounded passes).
     pub retention_batch: u64,
+    /// The negotiated frame limit; no response may exceed it (SPEC §7.1).
+    pub max_frame: usize,
 }
 
 impl Config {
@@ -50,6 +52,7 @@ impl Config {
             retention_ms: None,
             retention_interval_ms: 60 * 60 * 1_000,
             retention_batch: 1_000,
+            max_frame: 1_048_576,
         }
     }
 }

@@ -1,0 +1,227 @@
+//! `config.json` (SPEC §12.1): I-JSON with `"format": 1`, holding only the
+//! configurable defaults named in §7.1 and §8. An unknown member or format refuses
+//! start. Absent means every default.
+
+use std::path::Path;
+use std::time::Duration;
+
+use serde_json::{Map, Value};
+use swarm_kernel_proto::frame::{MAX_FRAME, PRE_AUTH_MAX_FRAME};
+use swarm_kernel_server::Config;
+use swarm_kernel_transport::Limits;
+
+/// Smallest idempotency window: the longest `expiry_minutes` a policy may set.
+const MIN_WINDOW_MS: u64 = 10_080 * 60_000;
+const DAY_MS: u64 = 86_400_000;
+
+/// The settings `serve` runs with.
+#[derive(Debug)]
+pub struct Settings {
+    pub config: Config,
+    pub limits: Limits,
+    pub max_frame: u32,
+}
+
+const MEMBERS: [&str; 19] = [
+    "format",
+    "per_sender",
+    "per_recipient",
+    "per_swarm",
+    "per_kernel",
+    "retry_after_ms",
+    "lease_ttl_ms",
+    "restart_grace_ms",
+    "idempotency_window_days",
+    "retention_days",
+    "handshake_deadline_ms",
+    "unauthenticated_connections",
+    "authenticated_connections",
+    "in_flight_requests",
+    "request_queue",
+    "outbound_queue_bytes",
+    "drain_deadline_ms",
+    "max_frame",
+    "retention_batch",
+];
+
+/// Reads `<home>/config.json` if present.
+pub fn load(home: &Path, base: Config) -> Result<Settings, String> {
+    let path = home.join(super::home::CONFIG_FILE);
+    let map = match std::fs::symlink_metadata(&path) {
+        Err(_) => Map::new(),
+        Ok(m) if m.file_type().is_symlink() || !m.is_file() => {
+            return Err("config.json is not a regular file".into());
+        }
+        Ok(m) if m.len() > 65_536 => return Err("config.json is too large".into()),
+        Ok(m) if writable_by_others(&m) => {
+            return Err("config.json is writable by group or other".into());
+        }
+        Ok(_) => {
+            let bytes = std::fs::read(&path).map_err(|_| "cannot read config.json")?;
+            swarm_kernel_proto::strict::check(&bytes).map_err(|_| "config.json is not I-JSON")?;
+            match serde_json::from_slice::<Value>(&bytes) {
+                Ok(Value::Object(map)) => map,
+                _ => return Err("config.json is not a JSON object".into()),
+            }
+        }
+    };
+    parse(&map, base)
+}
+
+/// `config.json` is trusted input: refuse one that others could have written.
+#[cfg(unix)]
+fn writable_by_others(meta: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    meta.permissions().mode() & 0o022 != 0
+}
+
+#[cfg(not(unix))]
+fn writable_by_others(_meta: &std::fs::Metadata) -> bool {
+    false
+}
+
+fn parse(map: &Map<String, Value>, mut config: Config) -> Result<Settings, String> {
+    if let Some(unknown) = map.keys().find(|k| !MEMBERS.contains(&k.as_str())) {
+        return Err(format!("config.json: unknown member {unknown}"));
+    }
+    if !map.is_empty() && map.get("format").and_then(Value::as_u64) != Some(1) {
+        return Err("config.json: format must be 1".into());
+    }
+    let num = |k: &str| -> Result<Option<u64>, String> {
+        match map.get(k) {
+            None => Ok(None),
+            Some(v) => v
+                .as_u64()
+                .filter(|n| *n > 0)
+                .map(Some)
+                .ok_or(format!("config.json: {k} must be a positive integer")),
+        }
+    };
+    let small = |k: &str| -> Result<Option<u32>, String> {
+        num(k)?
+            .map(|n| u32::try_from(n).map_err(|_| format!("config.json: {k} is too large")))
+            .transpose()
+    };
+    let size = |k: &str| -> Result<Option<usize>, String> {
+        num(k)?
+            .map(|n| usize::try_from(n).map_err(|_| format!("config.json: {k} is too large")))
+            .transpose()
+    };
+    let ms =
+        |k: &str| -> Result<Option<Duration>, String> { Ok(num(k)?.map(Duration::from_millis)) };
+    let mut limits = Limits::default();
+    if let Some(v) = small("per_sender")? {
+        config.queue.per_sender = v;
+    }
+    if let Some(v) = small("per_recipient")? {
+        config.queue.per_recipient = v;
+    }
+    if let Some(v) = small("per_swarm")? {
+        config.queue.per_swarm = v;
+    }
+    if let Some(v) = small("per_kernel")? {
+        config.queue.per_kernel = v;
+    }
+    if let Some(v) = num("retry_after_ms")? {
+        config.busy_retry_after_ms = v;
+        limits.retry_after_ms = v;
+    }
+    if let Some(v) = num("lease_ttl_ms")? {
+        config.lease_ttl_ms = v;
+    }
+    if let Some(v) = num("restart_grace_ms")? {
+        config.restart_grace_ms = v;
+    }
+    if let Some(days) = num("idempotency_window_days")? {
+        let window = days.saturating_mul(DAY_MS);
+        if window < MIN_WINDOW_MS {
+            return Err("config.json: idempotency_window_days must be at least 7".into());
+        }
+        config.idempotency_window_ms = window;
+    }
+    if let Some(days) = num("retention_days")? {
+        config.retention_ms = Some(days.saturating_mul(DAY_MS));
+    }
+    if let Some(v) = num("retention_batch")? {
+        config.retention_batch = v;
+    }
+    if let Some(v) = ms("handshake_deadline_ms")? {
+        limits.handshake_deadline = v;
+    }
+    if let Some(v) = size("unauthenticated_connections")? {
+        limits.unauthenticated = v;
+    }
+    if let Some(v) = size("authenticated_connections")? {
+        limits.authenticated = v;
+    }
+    if let Some(v) = size("in_flight_requests")? {
+        limits.in_flight = v;
+    }
+    if let Some(v) = size("request_queue")? {
+        limits.queue = v;
+    }
+    if let Some(v) = size("outbound_queue_bytes")? {
+        limits.outbound_bytes = v;
+    }
+    if let Some(v) = ms("drain_deadline_ms")? {
+        limits.drain_deadline = v;
+    }
+    let max_frame = small("max_frame")?.unwrap_or(MAX_FRAME);
+    if !(PRE_AUTH_MAX_FRAME..=MAX_FRAME).contains(&max_frame) {
+        return Err("config.json: max_frame must be 16384-1048576".into());
+    }
+    config.max_frame = usize::try_from(max_frame).map_err(|_| "max_frame")?;
+    // The outbound queue is never below two frames (SPEC §8).
+    let two = config.max_frame.saturating_mul(2);
+    limits.outbound_bytes = limits.outbound_bytes.max(two);
+    Ok(Settings {
+        config,
+        limits,
+        max_frame,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use swarm_kernel_core::ids::NodeId;
+
+    fn p(v: Value) -> Result<Settings, String> {
+        parse(v.as_object().unwrap(), Config::new(NodeId::from_u128(1)))
+    }
+
+    #[test]
+    fn defaults_and_overrides() {
+        let s = p(serde_json::json!({})).unwrap();
+        assert_eq!(s.max_frame, MAX_FRAME);
+        let s = p(serde_json::json!({"format": 1, "per_sender": 5, "retention_days": 30})).unwrap();
+        assert_eq!(s.config.queue.per_sender, 5);
+        assert_eq!(s.config.retention_ms, Some(30 * DAY_MS));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuses_a_config_file_writable_by_others() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = std::env::temp_dir().join(format!("skc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        let path = home.join("config.json");
+        std::fs::write(&path, br#"{"format": 1}"#).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o620)).unwrap();
+        assert!(load(&home, Config::new(NodeId::from_u128(1))).is_err());
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(load(&home, Config::new(NodeId::from_u128(1))).is_ok());
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn refuses_unknown_members_formats_and_bad_values() {
+        assert!(p(serde_json::json!({"format": 2})).is_err());
+        assert!(p(serde_json::json!({"format": 1, "colour": "red"})).is_err());
+        assert!(p(serde_json::json!({"per_sender": 5})).is_err());
+        assert!(p(serde_json::json!({"format": 1, "per_sender": 0})).is_err());
+        assert!(p(serde_json::json!({"format": 1, "idempotency_window_days": 3})).is_err());
+        assert!(p(serde_json::json!({"format": 1, "max_frame": 100})).is_err());
+    }
+}

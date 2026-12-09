@@ -16,6 +16,9 @@ pub struct Caller {
     pub scopes: BTreeSet<SwarmId>,
     /// The driver declared `idempotent_deliver` and the kernel accepted it.
     pub idempotent_deliver: bool,
+    /// The principal's credential epoch at authentication; re-validated on every
+    /// request when set (SPEC §12.2). `None` only for in-process callers in tests.
+    pub credential_epoch: Option<u64>,
 }
 
 impl Caller {
@@ -24,6 +27,7 @@ impl Caller {
             principal: PrincipalRef::Operator(id),
             scopes: scopes.into_iter().collect(),
             idempotent_deliver: false,
+            credential_epoch: None,
         }
     }
 
@@ -36,6 +40,7 @@ impl Caller {
             principal: PrincipalRef::Driver(id),
             scopes: scopes.into_iter().collect(),
             idempotent_deliver,
+            credential_epoch: None,
         }
     }
 

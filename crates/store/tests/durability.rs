@@ -368,6 +368,82 @@ mod tests {
         assert!(SqliteStore::open(&dir, faults()).is_ok());
     }
 
+    /// A v1 database written by the P1-7 schema opens with this build: it migrates to
+    /// v2 in place, keeps every row, and gains the principal tables.
+    #[test]
+    fn a_v1_database_migrates_to_v2_with_its_data() {
+        let dir = temp_store_dir().unwrap();
+        let _guard = DirGuard(dir.clone());
+        let path = swarm_kernel_store::create_v1_database(&dir).unwrap();
+        let c = Connection::open(&path).unwrap();
+        c.execute_batch(&format!(
+            "INSERT INTO swarms VALUES ('{SWARM}', 'proj_0123456789ABCDEFGHJKMNPQRS', 'loc', 'team');
+             INSERT INTO grants VALUES ('op_0123456789ABCDEFGHJKMNPQRS', '{SWARM}');
+             INSERT INTO seqs VALUES ('{SWARM}', '{NODE}', 1);
+             INSERT INTO messages VALUES ('{SWARM}', '{NODE}', 1, '{D1}', {NOW}, X'7B7D');
+             INSERT INTO deliveries VALUES ('{D1}', '{SWARM}', '{NODE}', 1, 'alice', 'bob',
+               'queued', 0, 0, 0, NULL, 0, {}, 1, NULL);
+             INSERT INTO audit (at, swarm, delivery_id, kind, detail)
+               VALUES ({NOW}, '{SWARM}', '{D1}', 'message.admitted', '');",
+            NOW + 1_800_000
+        ))
+        .unwrap();
+        let v: u32 = c
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(v, 1);
+        drop(c);
+        let before: (i64, i64, i64) = {
+            let c = Connection::open(&path).unwrap();
+            c.query_row(
+                "SELECT (SELECT COUNT(*) FROM deliveries), (SELECT COUNT(*) FROM audit),
+                        (SELECT COUNT(*) FROM grants)",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap()
+        };
+        // Without permission to migrate (another process holds the lock), it refuses.
+        assert_eq!(
+            SqliteStore::open_with(&dir, Arc::new(NoFaults), false).err(),
+            Some(OpenError::NeedsMigration(1))
+        );
+        let mut store = SqliteStore::open(&dir, Arc::new(NoFaults)).unwrap();
+        let pragmas: BTreeMap<String, String> = store.pragmas().unwrap().into_iter().collect();
+        assert_eq!(
+            pragmas["user_version"],
+            format!("Integer({SCHEMA_VERSION})")
+        );
+        assert_eq!(SCHEMA_VERSION, 2);
+        use swarm_kernel_core::traits::{ControlStore, OutboxStore, PrincipalRef, PrincipalStore};
+        assert!(store.swarm(&SWARM.parse().unwrap()).unwrap().is_some());
+        assert!(store.delivery(&D1.parse().unwrap()).unwrap().is_some());
+        let op: PrincipalRef =
+            PrincipalRef::Operator("op_0123456789ABCDEFGHJKMNPQRS".parse().unwrap());
+        assert_eq!(store.granted_swarms(op).unwrap().len(), 1);
+        assert!(store.principals().unwrap().is_empty());
+        store
+            .create_principal(op, None, [9; 32], WallMs(NOW))
+            .unwrap();
+        // The pre-existing grant becomes the new principal's scope.
+        assert_eq!(store.principal(&op).unwrap().unwrap().scopes.len(), 1);
+        drop(store);
+        let c = Connection::open(&path).unwrap();
+        let after: (i64, i64, i64) = c
+            .query_row(
+                "SELECT (SELECT COUNT(*) FROM deliveries), (SELECT COUNT(*) FROM audit) - 1,
+                        (SELECT COUNT(*) FROM grants)",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            before, after,
+            "rows kept (one principal.created audit added)"
+        );
+        check_invariants(&path, None);
+    }
+
     #[test]
     fn refuses_a_newer_schema_and_reports_corruption() {
         let faults = || Arc::new(NoFaults) as Arc<dyn FaultInjector>;

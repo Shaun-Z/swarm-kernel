@@ -27,8 +27,9 @@ use swarm_kernel_core::ids::{
 };
 use swarm_kernel_core::traits::{
     Admission, AdmitOutcome, AuditEvent, ControlStore, DeliveryRecord, FaultInjector, LedgerStore,
-    MessageStore, OperationKey, OperationRecord, OutboxStore, PolicyRecord, PrincipalRef,
-    PruneReport, SessionRecord, StoreError, StoredMessage, SwarmRecord, TransitionWrite, WallMs,
+    MessageStore, OperationKey, OperationRecord, OutboxStore, PolicyRecord, PrincipalRecord,
+    PrincipalRef, PrincipalStore, PruneReport, SessionRecord, StoreError, StoredMessage,
+    SwarmRecord, TransitionWrite, WallMs,
 };
 
 use codec::{Row, corrupt, int, parse, principal, sql_err, uint};
@@ -68,6 +69,8 @@ pub mod points {
     pub const BIND_COMMIT: &str = "store.bind_session.commit";
     pub const PRUNE: &str = "store.prune";
     pub const PRUNE_COMMIT: &str = "store.prune.commit";
+    pub const PRINCIPAL: &str = "store.principal";
+    pub const PRINCIPAL_COMMIT: &str = "store.principal.commit";
     /// Simulated integrity failure: when it fires, the call fails with `Corrupt`.
     pub const INTEGRITY: &str = "store.integrity";
 
@@ -106,6 +109,9 @@ pub enum OpenError {
     /// An existing database file (or its `-wal`/`-shm`) is a symlink, not a regular
     /// file, or grants group or other access.
     UnsafeFile(&'static str),
+    /// The schema is older and migrating was not allowed: only the process holding the
+    /// instance lock may migrate (SPEC §12.3).
+    NeedsMigration(u32),
     /// The database was written by a newer kernel (`user_version` above ours).
     NewerVersion(u32),
     /// The integrity check failed, or the file is not a database.
@@ -120,6 +126,10 @@ impl std::fmt::Display for OpenError {
             OpenError::UnsafeDirectory(why) => write!(f, "unsafe store directory: {why}"),
             OpenError::UnsafeFile(why) => write!(f, "unsafe database file: {why}"),
             OpenError::NewerVersion(v) => write!(f, "database schema version {v} is newer"),
+            OpenError::NeedsMigration(v) => write!(
+                f,
+                "database schema version {v} needs an upgrade; stop the kernel to upgrade"
+            ),
             OpenError::Corrupt => f.write_str("the database failed an integrity check"),
             OpenError::Unavailable => f.write_str("the database could not be opened"),
         }
@@ -250,6 +260,16 @@ fn create_owner_only(_path: &Path) -> Result<(), OpenError> {
 impl SqliteStore {
     /// Opens or creates the database in `dir`, migrating it forward.
     pub fn open(dir: &Path, faults: Arc<dyn FaultInjector>) -> Result<Self, OpenError> {
+        Self::open_with(dir, faults, true)
+    }
+
+    /// Opens the database; when `migrate` is false an older schema is refused with
+    /// [`OpenError::NeedsMigration`] instead of being upgraded.
+    pub fn open_with(
+        dir: &Path,
+        faults: Arc<dyn FaultInjector>,
+        migrate: bool,
+    ) -> Result<Self, OpenError> {
         check_directory(dir)?;
         let path = dir.join(DB_FILE);
         check_files(&path)?;
@@ -257,7 +277,7 @@ impl SqliteStore {
         let conn = Connection::open(&path).map_err(|e| OpenError::from(sql_err(&e)))?;
         let mut store = Self { conn, faults, path };
         store.configure()?;
-        store.migrate()?;
+        store.migrate(migrate)?;
         store.integrity()?;
         Ok(store)
     }
@@ -301,13 +321,17 @@ impl SqliteStore {
         Ok(())
     }
 
-    fn migrate(&mut self) -> Result<(), OpenError> {
+    fn migrate(&mut self, allowed: bool) -> Result<(), OpenError> {
         let version: u32 = self
             .conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .map_err(|e| OpenError::from(sql_err(&e)))?;
         if version > schema::VERSION {
             return Err(OpenError::NewerVersion(version));
+        }
+        // A fresh file (version 0) is initialised by whoever creates it.
+        if !allowed && version != 0 && version < schema::VERSION {
+            return Err(OpenError::NeedsMigration(version));
         }
         let pending = schema::MIGRATIONS
             .iter()
@@ -1188,6 +1212,16 @@ impl ControlStore for SqliteStore {
                 params![principal(&scope_to), swarm.swarm_id.to_string()],
             )
             .map_err(|e| sql_err(&e))?;
+            // The registering operator's live drivers gain the swarm too (SPEC §12.2).
+            if let PrincipalRef::Operator(_) = scope_to {
+                tx.execute(
+                    "INSERT OR IGNORE INTO grants (principal, swarm_id)
+                     SELECT principal_id, ?2 FROM principals
+                     WHERE operator = ?1 AND revoked = 0",
+                    params![principal(&scope_to), swarm.swarm_id.to_string()],
+                )
+                .map_err(|e| sql_err(&e))?;
+            }
             push_audit(
                 tx,
                 AuditCtx {
@@ -1377,11 +1411,266 @@ impl ControlStore for SqliteStore {
     }
 }
 
+// ---------------------------------------------------------------- principals
+
+fn parse_principal(text: &str) -> Result<PrincipalRef, StoreError> {
+    if text.starts_with("op_") {
+        Ok(PrincipalRef::Operator(parse(text)?))
+    } else {
+        Ok(PrincipalRef::Driver(parse(text)?))
+    }
+}
+
+const PRINCIPAL_COLUMNS: &str = "principal_id, operator, epoch, token_hash, revoked";
+
+type PrincipalRow = (String, Option<String>, i64, Option<Vec<u8>>, bool);
+
+fn principal_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<PrincipalRow> {
+    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+}
+
+fn principal_from(c: &Connection, row: PrincipalRow) -> Result<PrincipalRecord, StoreError> {
+    let (id, operator, epoch, hash, revoked) = row;
+    let mut stmt = c
+        .prepare("SELECT swarm_id FROM grants WHERE principal = ?1")
+        .map_err(|e| sql_err(&e))?;
+    let scopes = stmt
+        .query_map([&id], |r| r.get::<_, String>(0))
+        .map_err(|e| sql_err(&e))?
+        .map(|r| parse(&r.map_err(|e| sql_err(&e))?))
+        .collect::<Result<_, _>>()?;
+    Ok(PrincipalRecord {
+        id: parse_principal(&id)?,
+        operator: operator.map(|o| parse(&o)).transpose()?,
+        scopes,
+        epoch: uint(epoch)?,
+        token_hash: hash
+            .map(|h| <[u8; 32]>::try_from(h.as_slice()).map_err(|_| corrupt()))
+            .transpose()?,
+        revoked,
+    })
+}
+
+fn principal_audit(
+    tx: &Transaction<'_>,
+    kind: &'static str,
+    id: &PrincipalRef,
+    at: WallMs,
+) -> Result<(), StoreError> {
+    push_audit(
+        tx,
+        AuditCtx {
+            at,
+            swarm: None,
+            delivery: None,
+        },
+        &AuditEvent {
+            kind,
+            detail: principal(id),
+        },
+    )
+}
+
+impl PrincipalStore for SqliteStore {
+    fn principal(&self, id: &PrincipalRef) -> Result<Option<PrincipalRecord>, StoreError> {
+        self.read(|c| {
+            c.query_row(
+                &format!("SELECT {PRINCIPAL_COLUMNS} FROM principals WHERE principal_id = ?1"),
+                [principal(id)],
+                principal_row,
+            )
+            .optional()
+            .map_err(|e| sql_err(&e))?
+            .map(|row| principal_from(c, row))
+            .transpose()
+        })
+    }
+
+    fn principal_by_token(
+        &self,
+        token_hash: &[u8; 32],
+    ) -> Result<Option<PrincipalRecord>, StoreError> {
+        self.read(|c| {
+            c.query_row(
+                &format!(
+                    "SELECT {PRINCIPAL_COLUMNS} FROM principals
+                     WHERE token_hash = ?1 AND revoked = 0"
+                ),
+                [&token_hash[..]],
+                principal_row,
+            )
+            .optional()
+            .map_err(|e| sql_err(&e))?
+            .map(|row| principal_from(c, row))
+            .transpose()
+        })
+    }
+
+    fn principals(&self) -> Result<Vec<PrincipalRecord>, StoreError> {
+        self.read(|c| {
+            let mut stmt = c
+                .prepare(&format!(
+                    "SELECT {PRINCIPAL_COLUMNS} FROM principals ORDER BY rowid"
+                ))
+                .map_err(|e| sql_err(&e))?;
+            let rows: Vec<PrincipalRow> = stmt
+                .query_map([], principal_row)
+                .map_err(|e| sql_err(&e))?
+                .collect::<Result<_, _>>()
+                .map_err(|e| sql_err(&e))?;
+            rows.into_iter().map(|r| principal_from(c, r)).collect()
+        })
+    }
+
+    fn create_principal(
+        &mut self,
+        id: PrincipalRef,
+        operator: Option<swarm_kernel_core::ids::OperatorId>,
+        token_hash: [u8; 32],
+        at: WallMs,
+    ) -> Result<(), StoreError> {
+        self.write(points::PRINCIPAL, points::PRINCIPAL_COMMIT, |tx, _| {
+            let (kind, parent) = match (id, operator) {
+                (PrincipalRef::Operator(_), None) => ("operator", None),
+                (PrincipalRef::Driver(_), Some(op)) => {
+                    let op = PrincipalRef::Operator(op);
+                    let live: Option<bool> = tx
+                        .query_row(
+                            "SELECT revoked = 0 FROM principals WHERE principal_id = ?1",
+                            [principal(&op)],
+                            |r| r.get(0),
+                        )
+                        .optional()
+                        .map_err(|e| sql_err(&e))?;
+                    if live != Some(true) {
+                        return Err(StoreError::Conflict);
+                    }
+                    ("driver", Some(principal(&op)))
+                }
+                _ => return Err(StoreError::Conflict),
+            };
+            let inserted = tx
+                .execute(
+                    "INSERT INTO principals (principal_id, kind, operator, epoch, token_hash, revoked)
+                     VALUES (?1, ?2, ?3, 1, ?4, 0) ON CONFLICT DO NOTHING",
+                    params![principal(&id), kind, parent, &token_hash[..]],
+                )
+                .map_err(|e| sql_err(&e))?;
+            if inserted != 1 {
+                return Err(StoreError::Conflict);
+            }
+            if let Some(parent) = parent {
+                tx.execute(
+                    "INSERT OR IGNORE INTO grants (principal, swarm_id)
+                     SELECT ?1, swarm_id FROM grants WHERE principal = ?2",
+                    params![principal(&id), parent],
+                )
+                .map_err(|e| sql_err(&e))?;
+            }
+            principal_audit(tx, "principal.created", &id, at)
+        })
+    }
+
+    fn rotate_principal(
+        &mut self,
+        id: &PrincipalRef,
+        token_hash: [u8; 32],
+        at: WallMs,
+    ) -> Result<Option<u64>, StoreError> {
+        self.write(points::PRINCIPAL, points::PRINCIPAL_COMMIT, |tx, _| {
+            let changed = tx
+                .execute(
+                    "UPDATE principals SET epoch = epoch + 1, token_hash = ?2
+                     WHERE principal_id = ?1 AND revoked = 0",
+                    params![principal(id), &token_hash[..]],
+                )
+                .map_err(|e| sql_err(&e))?;
+            if changed != 1 {
+                return Ok(None);
+            }
+            let epoch: i64 = tx
+                .query_row(
+                    "SELECT epoch FROM principals WHERE principal_id = ?1",
+                    [principal(id)],
+                    |r| r.get(0),
+                )
+                .map_err(|e| sql_err(&e))?;
+            principal_audit(tx, "principal.rotated", id, at)?;
+            Ok(Some(uint(epoch)?))
+        })
+    }
+
+    fn revoke_principal(&mut self, id: &PrincipalRef, at: WallMs) -> Result<bool, StoreError> {
+        self.write(points::PRINCIPAL, points::PRINCIPAL_COMMIT, |tx, _| {
+            let mut targets: Vec<String> = {
+                let mut stmt = tx
+                    .prepare("SELECT principal_id FROM principals WHERE principal_id = ?1 OR operator = ?1")
+                    .map_err(|e| sql_err(&e))?;
+                stmt.query_map([principal(id)], |r| r.get(0))
+                    .map_err(|e| sql_err(&e))?
+                    .collect::<Result<_, _>>()
+                    .map_err(|e| sql_err(&e))?
+            };
+            if !targets.contains(&principal(id)) {
+                return Ok(false);
+            }
+            targets.sort();
+            for target in &targets {
+                // Revoking a revoked principal changes nothing (SPEC §12.2).
+                let changed = tx
+                    .execute(
+                        "UPDATE principals SET epoch = epoch + 1, revoked = 1, token_hash = NULL
+                         WHERE principal_id = ?1 AND revoked = 0",
+                        [target],
+                    )
+                    .map_err(|e| sql_err(&e))?;
+                if changed == 0 {
+                    continue;
+                }
+                tx.execute("DELETE FROM grants WHERE principal = ?1", [target])
+                    .map_err(|e| sql_err(&e))?;
+                principal_audit(tx, "principal.revoked", &parse_principal(target)?, at)?;
+            }
+            Ok(true)
+        })
+    }
+
+    fn node_id(&mut self, fresh: NodeId) -> Result<NodeId, StoreError> {
+        self.write(points::PRINCIPAL, points::PRINCIPAL_COMMIT, |tx, _| {
+            tx.execute(
+                "INSERT OR IGNORE INTO meta (key, value) VALUES ('node_id', ?1)",
+                [fresh.to_string()],
+            )
+            .map_err(|e| sql_err(&e))?;
+            let stored: String = tx
+                .query_row("SELECT value FROM meta WHERE key = 'node_id'", [], |r| {
+                    r.get(0)
+                })
+                .map_err(|e| sql_err(&e))?;
+            parse(&stored)
+        })
+    }
+}
+
 // ---------------------------------------------------------------- fixtures
 
 /// Fixture seeding and inspection for tests; each seeder is its own transaction and
 /// bypasses the protocol checks. Compiled only with the `test-fixtures` feature, which
 /// only the test support crate enables: production builds carry no unchecked mutators.
+/// Creates `<dir>/ledger.sqlite3` with exactly the v1 schema (as committed in P1-7),
+/// for migration tests. Test fixtures only.
+#[cfg(feature = "test-fixtures")]
+pub fn create_v1_database(dir: &Path) -> Result<PathBuf, StoreError> {
+    let path = dir.join(DB_FILE);
+    create_owner_only(&path).map_err(|_| StoreError::Unavailable)?;
+    let conn = Connection::open(&path).map_err(|e| sql_err(&e))?;
+    conn.execute_batch(schema::MIGRATIONS[0])
+        .map_err(|e| sql_err(&e))?;
+    conn.execute_batch("PRAGMA user_version=1")
+        .map_err(|e| sql_err(&e))?;
+    Ok(path)
+}
+
 #[cfg(feature = "test-fixtures")]
 impl SqliteStore {
     pub fn seed_swarm(&mut self, s: &SwarmRecord) -> Result<(), StoreError> {

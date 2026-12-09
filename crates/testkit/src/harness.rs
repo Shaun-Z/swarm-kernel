@@ -241,6 +241,9 @@ impl<S: FixtureStore> Harness<S> {
             config.busy_retry_after_ms = ms("retry_after_ms", config.busy_retry_after_ms);
             config.lease_ttl_ms = ms("lease_ttl_ms", config.lease_ttl_ms);
             config.restart_grace_ms = ms("restart_grace_ms", config.restart_grace_ms);
+            if let Some(m) = c.get("max_frame").and_then(Value::as_u64) {
+                config.max_frame = usize::try_from(m).map_err(|_| "max_frame")?;
+            }
             if let Some(days) = c.get("window_days").and_then(Value::as_u64) {
                 config.idempotency_window_ms = days.saturating_mul(86_400_000);
             }
@@ -572,6 +575,11 @@ impl<S: FixtureStore> Harness<S> {
     /// Restarts the service over the same store and clock: volatile state is lost and
     /// `dispatching` deliveries get the grace period.
     pub fn restart(self) -> Result<Self, String> {
+        self.restart_with(|_| {})
+    }
+
+    /// Restarts with a changed configuration (for example a lower `max_frame`).
+    pub fn restart_with(self, adjust: impl FnOnce(&mut Config)) -> Result<Self, String> {
         let Self {
             service,
             clock,
@@ -582,7 +590,8 @@ impl<S: FixtureStore> Harness<S> {
             next_id,
             _dir,
         } = self;
-        let config = *service.config();
+        let mut config = *service.config();
+        adjust(&mut config);
         let store = service.into_store().reopen(faults.clone())?;
         let service = Service::new(
             store,

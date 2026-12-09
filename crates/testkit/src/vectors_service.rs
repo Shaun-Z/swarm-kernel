@@ -41,6 +41,7 @@ pub(crate) fn run<S: FixtureStore>(v: &Vector) -> Option<R> {
         "message-read-acl-member-operator-driver" => read_acl::<S>,
         "message-list-ordering-filter-and-pagination" => steps_vector::<S>,
         "message-send-field-utf8-byte-and-control-limits" => send_field_limits::<S>,
+        "message-send-lease-result-exceeds-max-frame" => send_max_frame::<S>,
         "policy-swarm-register-scope-and-foreign-natural-key" => steps_vector::<S>,
         "message-cross-driver-attestation-not-found" => cross_driver::<S>,
         "driver-lease-provider-cap-and-occupancy" => case_steps::<S>,
@@ -892,6 +893,77 @@ fn send_field_limits<S: FixtureStore>(v: &Vector) -> R {
         want_code(&r, want).map_err(|m| format!("{}: {m}", text(case, "reason").unwrap_or("?")))?;
     }
     exp.ignore(&["client_fails_locally_before_send"]); // a client-side check
+    exp.finish()
+}
+
+/// SPEC §7.1 (b8d2a19): a message whose encoding as the single item of a
+/// `driver.lease` result exceeds `max_frame` is refused at admission, even though the
+/// send request itself fits; nothing is admitted. The lease side is checked by
+/// admitting the same body under a large `max_frame` and measuring the real lease
+/// response, so a wrong body size cannot pass vacuously.
+fn send_max_frame<S: FixtureStore>(v: &Vector) -> R {
+    let exp = Expect::new(&v.expected)?;
+    let max_frame = v
+        .input
+        .get("max_frame")
+        .and_then(Value::as_u64)
+        .ok_or("max_frame")?;
+    let max_frame = usize::try_from(max_frame).map_err(|e| e.to_string())?;
+    let request = field(&v.input, "request")?;
+    let params = field(request, "params")?.clone();
+    let request_len = serde_json::to_vec(request)
+        .map_err(|e| e.to_string())?
+        .len();
+    check(
+        "request_fits_max_frame",
+        Some(request_len <= max_frame),
+        exp.bool("request_fits_max_frame"),
+    )?;
+
+    let mut h = harness_for::<S>(v, None)?;
+    let driver = h.driver_of("alice")?;
+    let before_seq = last_seq(&h);
+    let before_audit = h.service.store().audit_len();
+    let refused = h.call(&driver, "message.send", &params);
+    want_code(&refused, exp.str("error_code").ok_or("error_code")?)?;
+    check(
+        "admitted",
+        Some(refused.ok().is_some()),
+        exp.bool("admitted"),
+    )?;
+    check(
+        "origin_seq_consumed",
+        Some(last_seq(&h) != before_seq),
+        exp.bool("origin_seq_consumed"),
+    )?;
+    let delta = h.service.store().audit_len().saturating_sub(before_audit);
+    check(
+        "audit_delta",
+        Some(u64::try_from(delta).unwrap_or(u64::MAX)),
+        exp.get("audit_delta").and_then(Value::as_u64),
+    )?;
+
+    // The same body fits a 1 MiB frame; the real single-item lease result is
+    // measured there and must exceed the small frame.
+    let mut big = Harness::<S>::from_fixture_with(fixture(v)?, |c| {
+        c.max_frame = 1_048_576;
+    })
+    .map_err(|e| e.to_string())?;
+    let big_driver = big.driver_of("alice")?;
+    let sent = big.call(&big_driver, "message.send", &params);
+    ok(&sent, "large-max_frame admission")?;
+    let leased = big.call(&big_driver, "driver.lease", &json!({"max": 1}));
+    let leases = ok(&leased, "large-max_frame lease")?;
+    check(
+        "lease items",
+        leases.get("leases").and_then(Value::as_array).map(Vec::len),
+        Some(1),
+    )?;
+    check(
+        "lease_result_exceeds_max_frame",
+        Some(leased.raw.len() > max_frame),
+        exp.bool("lease_result_exceeds_max_frame"),
+    )?;
     exp.finish()
 }
 

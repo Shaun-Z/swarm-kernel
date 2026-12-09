@@ -218,6 +218,244 @@ macro_rules! service_tests {
         assert_eq!(h.status(&id(D1)).unwrap().state, DeliveryState::Expired);
     }
 
+    /// Responses never exceed `max_frame` (SPEC §7.1, b8d2a19): lists and leases
+    /// return fewer items (at least one), and a message that could not be leased
+    /// alone is refused at admission.
+    #[test]
+    fn responses_fit_in_max_frame() {
+        let mut h = Harness::<S>::from_fixture_with(&fixture(false), |c| c.max_frame = 6_000).unwrap();
+        let d = h.caller("driver").unwrap();
+        let body = |n: usize| "x".repeat(n);
+        let send_body = |h: &mut Harness<S>, key: &str, b: String| {
+            let params = json!({"swarm_id": SWARM, "from": h.session_of("alice").unwrap(),
+                "to": "carol", "thread_id": "big", "summary": "s", "body": b,
+                "idempotency_key": key});
+            h.call(&d, "message.send", &params)
+        };
+        // Too large to ever be leased alone: refused, no sequence number used.
+        assert_eq!(send_body(&mut h, "huge", body(5_000)).code(), Some("invalid_params"));
+        for i in 0..3 {
+            send_body(&mut h, &format!("k{i}"), body(1_500)).ok().unwrap();
+        }
+        // Three 1.5 KB messages do not fit in one 6 KB list page with the envelope.
+        let o = h.caller("operator").unwrap();
+        let page = h.call(&o, "message.list", &json!({"swarm_id": SWARM, "thread_id": "big"}));
+        let page = page.ok().unwrap();
+        let n = page["messages"].as_array().unwrap().len();
+        assert!((1..3).contains(&n), "{n} messages");
+        assert!(page.get("next_cursor").is_some());
+        assert!(serde_json::to_vec(&page).unwrap().len() <= 6_000);
+        // Leases too: fewer than eligible, never more than the frame.
+        let leased = h.call(&d, "driver.lease", &json!({"max": 16}));
+        let raw = leased.raw.len();
+        let n = leased.ok().unwrap()["leases"].as_array().unwrap().len();
+        assert!(n >= 1 && raw <= 6_000, "{n} leases in {raw} bytes");
+    }
+
+    /// A stored message that no longer fits after `max_frame` was lowered (SPEC §7,
+    /// 865d532): get answers `internal`, list and lease skip it and return the others,
+    /// it stays queued until its deadline, and the reply carries a note for the log.
+    #[test]
+    fn a_stored_message_that_no_longer_fits_is_skipped() {
+        let mut h = harness();
+        let d = h.caller("driver").unwrap();
+        let params = json!({"swarm_id": SWARM, "from": h.session_of("alice").unwrap(),
+            "to": "carol", "thread_id": "t", "summary": "s", "body": "x".repeat(20_000),
+            "idempotency_key": "big"});
+        let big = h.call(&d, "message.send", &params);
+        let big_id = big.ok().unwrap()["message_id"].clone();
+        let big_dlv: DeliveryId = big.ok().unwrap()["delivery_id"].as_str().unwrap().parse().unwrap();
+        let mut h = h.restart_with(|c| c.max_frame = 16_384).unwrap();
+        let o = h.caller("operator").unwrap();
+        let get = h.call(&o, "message.get", &json!({"message_id": big_id}));
+        assert_eq!(get.code(), Some("internal"));
+        let list = h.call(&o, "message.list", &json!({"swarm_id": SWARM}));
+        let seqs: Vec<Value> = list.ok().unwrap()["messages"].as_array().unwrap().iter()
+            .map(|m| m["message_id"]["origin_seq"].clone()).collect();
+        assert_eq!(seqs, vec![json!(1), json!(2), json!(3)]);
+        let leased = h.call(&d, "driver.lease", &json!({"max": 16}));
+        let ids: Vec<Value> = leased.ok().unwrap()["leases"].as_array().unwrap().iter()
+            .map(|l| l["delivery_id"].clone()).collect();
+        assert_eq!(ids, vec![json!(D1), json!(D2)]);
+        assert_eq!(h.status(&big_dlv).unwrap().state, DeliveryState::Queued);
+        // The connection is not closed by any of this; the item expires at its deadline.
+        h.clock.advance(1_800_000);
+        h.tick().unwrap();
+        assert_eq!(h.status(&big_dlv).unwrap().state, DeliveryState::Expired);
+        // The skip is noted for the log with identifiers and sizes only.
+        let reply = h.service.handle(
+            &o,
+            swarm_kernel_proto::envelope::Method::MessageGet,
+            swarm_kernel_proto::envelope::parse_params(
+                swarm_kernel_proto::envelope::Method::MessageGet,
+                json!({"message_id": big_id}).as_object().unwrap().clone(),
+            )
+            .unwrap(),
+        );
+        assert!(reply.notes.iter().any(|n| n.contains("above max_frame") && !n.contains("xxxx")));
+    }
+
+    /// F3 (SPEC f416c6e): oversized items are skipped without counting against
+    /// `max`, and a skipped head still blocks the later messages of its own pair.
+    #[test]
+    fn oversized_heads_do_not_use_up_max_and_keep_their_pair_fifo() {
+        // Fixture: D1 alice→bob and D2 carol→bob queued (small). Admit two large
+        // messages first under the full frame: big1 alice→carol, big2 bob→carol.
+        let mut h = harness();
+        let d = h.caller("driver").unwrap();
+        let big = |h: &mut Harness<S>, from: &str, key: &str| {
+            let params = json!({"swarm_id": SWARM, "from": h.session_of(from).unwrap(),
+                "to": "carol", "thread_id": "t", "summary": "s", "body": "x".repeat(20_000),
+                "idempotency_key": key});
+            h.call(&d, "message.send", &params).ok().unwrap()["delivery_id"].clone()
+        };
+        let big1 = big(&mut h, "alice", "b1");
+        let big2 = big(&mut h, "bob", "b2");
+        // A small message behind big1 in the same pair (alice→carol), admitted ten
+        // minutes later so it outlives big1's deadline.
+        h.clock.advance(600_000);
+        let behind = send(&mut h, "alice", "carol", "behind").ok().unwrap()["delivery_id"].clone();
+        let mut h = h.restart_with(|c| c.max_frame = 16_384).unwrap();
+        let lease = |h: &mut Harness<S>, max: u64| -> Vec<Value> {
+            h.call(&d, "driver.lease", &json!({"max": max})).ok().unwrap()["leases"]
+                .as_array().unwrap().iter().map(|l| l["delivery_id"].clone()).collect()
+        };
+        // Oldest candidates are big1 and big2 (carol's lane) and D1/D2 (bob's lane);
+        // max 1 skips the oversized ones and still leases one that fits.
+        let first = lease(&mut h, 1);
+        assert_eq!(first.len(), 1, "max 1 must not be used up by an oversized head");
+        assert!(first[0] == json!(D1) || first[0] == json!(D2));
+        // max 2 behind two oversized heads: the remaining small delivery.
+        let second = lease(&mut h, 2);
+        assert_eq!(second.len(), 1);
+        assert!(!second.contains(&behind), "a skipped head must keep its pair's FIFO");
+        // Nothing else is leasable: the pair alice→carol stays behind big1.
+        assert!(lease(&mut h, 16).is_empty());
+        for dl in [&big1, &big2, &behind] {
+            let id: DeliveryId = dl.as_str().unwrap().parse().unwrap();
+            assert_eq!(h.status(&id).unwrap().state, DeliveryState::Queued);
+        }
+        // message.list with limit 1: the oversized messages are skipped without
+        // counting, and the page holds the next one that fits.
+        let o = h.caller("operator").unwrap();
+        let page = h.call(&o, "message.list", &json!({"swarm_id": SWARM, "limit": 1}));
+        let page = page.ok().unwrap();
+        assert_eq!(page["messages"].as_array().unwrap().len(), 1);
+        let mut seen = vec![page["messages"][0]["message_id"]["origin_seq"].clone()];
+        let mut cursor = page.get("next_cursor").cloned();
+        while let Some(c) = cursor {
+            let next = h.call(&o, "message.list",
+                &json!({"swarm_id": SWARM, "limit": 1, "cursor": c}));
+            let next = next.ok().unwrap();
+            for m in next["messages"].as_array().unwrap() {
+                seen.push(m["message_id"]["origin_seq"].clone());
+            }
+            cursor = next.get("next_cursor").cloned();
+        }
+        // seq 4 and 5 are big1 and big2; every other message is listed once.
+        assert_eq!(seen, vec![json!(1), json!(2), json!(3), json!(6)]);
+        // Once big1 expires at its deadline, the next message of its pair leases.
+        h.clock.advance(1_200_000);
+        h.tick().unwrap();
+        let big1_id: DeliveryId = big1.as_str().unwrap().parse().unwrap();
+        assert_eq!(h.status(&big1_id).unwrap().state, DeliveryState::Expired);
+        let after = lease(&mut h, 16);
+        assert_eq!(after, vec![behind.clone()]);
+    }
+
+    /// Principals (SPEC §12.2) on every backend: a driver inherits its operator's
+    /// scopes, swarm.register fans out to the operator's drivers, tokens verify only
+    /// while current, and rotation or revocation ends a live connection.
+    #[test]
+    fn principals_scopes_tokens_rotation_and_revocation() {
+        use swarm_kernel_core::traits::{PrincipalRef, PrincipalStore, WallMs};
+        use swarm_kernel_proto::b64;
+        use swarm_kernel_proto::preauth::TokenVerifier;
+        use swarm_kernel_server::auth::{
+            PrincipalVerifier, create_principal, revoke_principal, rotate_principal,
+        };
+        let mut h = harness();
+        let rng = SeededRandom::new(77);
+        let at = WallMs(NOW);
+        let store = h.service.store_mut();
+        let op = create_principal(store, &rng, None, false, at).unwrap();
+        let PrincipalRef::Operator(op_id) = op.principal else { panic!() };
+        let early = create_principal(store, &rng, Some(op_id), true, at).unwrap();
+        // A driver needs a live operator.
+        let ghost = "op_7123456789ABCDEFGHJKMNPQRS".parse().unwrap();
+        assert!(create_principal(store, &rng, Some(ghost), true, at).is_err());
+
+        // The operator registers a swarm: it and its driver gain it.
+        let mut operator = swarm_kernel_server::Caller::operator(op_id, []);
+        operator.credential_epoch = Some(1);
+        let reg = h.call(&operator, "swarm.register",
+            &json!({"locator": "loc", "team_id": "t", "operation_id": "r"}));
+        let swarm: swarm_kernel_core::ids::SwarmId =
+            reg.ok().unwrap()["swarm_id"].as_str().unwrap().parse().unwrap();
+        let scopes = |h: &Harness<S>, id: &PrincipalRef| {
+            h.service.store().principal(id).unwrap().unwrap().scopes
+        };
+        assert!(scopes(&h, &op.principal).contains(&swarm));
+        assert!(scopes(&h, &early.principal).contains(&swarm));
+        // A driver created later starts with the operator's current scopes.
+        let late = create_principal(h.service.store_mut(), &rng, Some(op_id), true, at).unwrap();
+        assert!(scopes(&h, &late.principal).contains(&swarm));
+
+        // Tokens verify only as issued; rotation replaces the token and the epoch.
+        let token = |t: &str| -> [u8; 32] { b64::decode_32(t).unwrap() };
+        let verify = |h: &Harness<S>, t: &[u8; 32]| {
+            let v = PrincipalVerifier::new(h.service.store());
+            v.verify(t).map(|r| (r.principal.id, v.epoch()))
+        };
+        assert_eq!(verify(&h, &token(&late.token)).unwrap().1, Some(1));
+        assert!(verify(&h, &[7u8; 32]).is_none());
+        let rotated = rotate_principal(h.service.store_mut(), &rng, &late.principal, at).unwrap();
+        assert!(verify(&h, &token(&late.token)).is_none());
+        assert_eq!(verify(&h, &token(&rotated.token)).unwrap().1, Some(2));
+
+        // A live connection authenticated before the rotation is closed.
+        let PrincipalRef::Driver(late_id) = late.principal else { panic!() };
+        let mut driver = swarm_kernel_server::Caller::driver(late_id, [swarm], false);
+        driver.credential_epoch = Some(1);
+        let r = h.call(&driver, "driver.lease", &json!({}));
+        assert_eq!(r.code(), Some("unauthenticated"));
+        let mut conn = Connection::authenticated(driver.clone());
+        let step = conn.on_payload(br#"{"id":1,"method":"driver.lease","params":{}}"#,
+            &SeededRandom::new(1), &NoTokens);
+        let Step::Execute { id, method, params } = step else { panic!("{step:?}") };
+        let reply = h.service.handle(&driver, method, params);
+        conn.complete(id, &reply).unwrap();
+        assert!(conn.is_closed());
+        driver.credential_epoch = Some(2);
+        assert!(h.call(&driver, "driver.lease", &json!({})).ok().is_some());
+
+        // Revoking the operator revokes its drivers: tokens dead, scopes emptied.
+        revoke_principal(h.service.store_mut(), &op.principal, at).unwrap();
+        for id in [&op.principal, &early.principal, &late.principal] {
+            let p = h.service.store().principal(id).unwrap().unwrap();
+            assert!(p.revoked && p.scopes.is_empty() && p.token_hash.is_none());
+        }
+        assert!(verify(&h, &token(&rotated.token)).is_none());
+        assert_eq!(h.call(&driver, "driver.lease", &json!({})).code(), Some("unauthenticated"));
+        assert!(rotate_principal(h.service.store_mut(), &rng, &late.principal, at).is_err());
+        // Audit events name principals, never tokens.
+        let view = h.service.store().audit_view();
+        assert!(view.iter().any(|(.., k)| k == "principal.revoked"));
+        // Revocation is idempotent: a second one succeeds and writes nothing.
+        let audits = h.service.store().audit_len();
+        revoke_principal(h.service.store_mut(), &late.principal, at).unwrap();
+        assert_eq!(h.service.store().audit_len(), audits);
+        // Unknown principals are an error; the list is in creation order.
+        let unknown = PrincipalRef::Driver("drv_7123456789ABCDEFGHJKMNPQRS".parse().unwrap());
+        assert!(revoke_principal(h.service.store_mut(), &unknown, at).is_err());
+        let ids: Vec<_> = swarm_kernel_server::auth::list_principals(h.service.store())
+            .unwrap()
+            .into_iter()
+            .map(|p| p.id)
+            .collect();
+        assert_eq!(ids, vec![op.principal, early.principal, late.principal]);
+    }
+
     /// Retention (SPEC §8, 20fa43a) on every backend: only messages terminal for the
     /// period AND admitted before the idempotency window are pruned, in bounded passes;
     /// audit events and sequence numbers survive.

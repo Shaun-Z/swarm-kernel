@@ -10,14 +10,14 @@ use std::sync::Arc;
 use swarm_kernel_core::delivery::{DeliveryState, DeliveryStatus, lease_open_after};
 use swarm_kernel_core::fingerprint::Fingerprint;
 use swarm_kernel_core::ids::{
-    DeliveryId, IdempotencyKey, MemberId, MessageId, NodeId, ProjectId, Seq, SessionId, SwarmId,
-    TeamId,
+    DeliveryId, IdempotencyKey, MemberId, MessageId, NodeId, OperatorId, ProjectId, Seq, SessionId,
+    SwarmId, TeamId,
 };
 use swarm_kernel_core::traits::{
     Admission, AdmitOutcome, AuditEvent, ControlStore, DeliveryRecord, FaultInjector, LedgerStore,
-    MessageStore, NoFaults, OperationKey, OperationRecord, OutboxStore, PolicyRecord, PrincipalRef,
-    PruneReport, QueueLimits, SessionRecord, StoreError, StoredMessage, SwarmRecord,
-    TransitionWrite, WallMs,
+    MessageStore, NoFaults, OperationKey, OperationRecord, OutboxStore, PolicyRecord,
+    PrincipalRecord, PrincipalRef, PrincipalStore, PruneReport, QueueLimits, SessionRecord,
+    StoreError, StoredMessage, SwarmRecord, TransitionWrite, WallMs,
 };
 
 /// Failpoint names checked by [`MemoryStore`], one per write method. Each is checked
@@ -30,7 +30,8 @@ pub mod points {
     pub const COMMIT_POLICY: &str = "store.commit_policy";
     pub const BIND_SESSION: &str = "store.bind_session";
     pub const PRUNE: &str = "store.prune";
-    pub const ALL: [&str; 7] = [
+    pub const PRINCIPAL: &str = "store.principal";
+    pub const ALL: [&str; 8] = [
         ADMIT,
         APPLY,
         AUDIT,
@@ -38,6 +39,7 @@ pub mod points {
         COMMIT_POLICY,
         BIND_SESSION,
         PRUNE,
+        PRINCIPAL,
     ];
 }
 
@@ -96,6 +98,18 @@ pub struct Tables {
     admission_counter: u64,
     /// When each terminal delivery became terminal (retention).
     terminal_at: BTreeMap<DeliveryId, WallMs>,
+    principals: BTreeMap<PrincipalRef, Principal>,
+    node_id: Option<NodeId>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Principal {
+    /// Creation order (`principal list`).
+    order: usize,
+    operator: Option<OperatorId>,
+    epoch: u64,
+    token_hash: Option<[u8; 32]>,
+    revoked: bool,
 }
 
 /// The in-memory store.
@@ -632,6 +646,18 @@ impl ControlStore for MemoryStore {
                 return Err(StoreError::Conflict);
             }
             t.grants.insert((scope_to, swarm.swarm_id));
+            // The registering operator's live drivers gain the swarm too (SPEC §12.2).
+            if let PrincipalRef::Operator(op) = scope_to {
+                let drivers: Vec<PrincipalRef> = t
+                    .principals
+                    .iter()
+                    .filter(|(_, p)| p.operator == Some(op) && !p.revoked)
+                    .map(|(id, _)| *id)
+                    .collect();
+                for d in drivers {
+                    t.grants.insert((d, swarm.swarm_id));
+                }
+            }
             t.audit.push(row(
                 operation.at,
                 Some(swarm.swarm_id),
@@ -734,6 +760,169 @@ impl ControlStore for MemoryStore {
             t.sessions.insert(session.session_id, session);
             record_operation(t, operation)
         })
+    }
+}
+
+impl PrincipalStore for MemoryStore {
+    fn principal(&self, id: &PrincipalRef) -> Result<Option<PrincipalRecord>, StoreError> {
+        let t = self.read()?;
+        Ok(t.principals.get(id).map(|p| principal_record(t, *id, p)))
+    }
+
+    fn principal_by_token(
+        &self,
+        token_hash: &[u8; 32],
+    ) -> Result<Option<PrincipalRecord>, StoreError> {
+        let t = self.read()?;
+        Ok(t.principals
+            .iter()
+            .find(|(_, p)| !p.revoked && p.token_hash.as_ref() == Some(token_hash))
+            .map(|(id, p)| principal_record(t, *id, p)))
+    }
+
+    fn principals(&self) -> Result<Vec<PrincipalRecord>, StoreError> {
+        let t = self.read()?;
+        let mut all: Vec<_> = t.principals.iter().collect();
+        all.sort_by_key(|(_, p)| p.order);
+        Ok(all
+            .into_iter()
+            .map(|(id, p)| principal_record(t, *id, p))
+            .collect())
+    }
+
+    fn create_principal(
+        &mut self,
+        id: PrincipalRef,
+        operator: Option<OperatorId>,
+        token_hash: [u8; 32],
+        at: WallMs,
+    ) -> Result<(), StoreError> {
+        self.write(points::PRINCIPAL, |t| {
+            if t.principals.contains_key(&id) {
+                return Err(StoreError::Conflict);
+            }
+            let inherited: Vec<SwarmId> = match (id, operator) {
+                (PrincipalRef::Driver(_), Some(op)) => {
+                    t.principals
+                        .get(&PrincipalRef::Operator(op))
+                        .filter(|p| !p.revoked)
+                        .ok_or(StoreError::Conflict)?;
+                    t.grants
+                        .iter()
+                        .filter(|(p, _)| *p == PrincipalRef::Operator(op))
+                        .map(|(_, s)| *s)
+                        .collect()
+                }
+                (PrincipalRef::Operator(_), None) => Vec::new(),
+                _ => return Err(StoreError::Conflict),
+            };
+            for s in inherited {
+                t.grants.insert((id, s));
+            }
+            let order = t.principals.len();
+            t.principals.insert(
+                id,
+                Principal {
+                    order,
+                    operator,
+                    epoch: 1,
+                    token_hash: Some(token_hash),
+                    revoked: false,
+                },
+            );
+            t.audit.push(row(
+                at,
+                None,
+                None,
+                "principal.created",
+                principal_name(&id),
+            ));
+            Ok(())
+        })
+    }
+
+    fn rotate_principal(
+        &mut self,
+        id: &PrincipalRef,
+        token_hash: [u8; 32],
+        at: WallMs,
+    ) -> Result<Option<u64>, StoreError> {
+        self.write(points::PRINCIPAL, |t| {
+            let Some(p) = t.principals.get_mut(id).filter(|p| !p.revoked) else {
+                return Ok(None);
+            };
+            p.epoch = p.epoch.checked_add(1).ok_or(StoreError::Exhausted)?;
+            p.token_hash = Some(token_hash);
+            let epoch = p.epoch;
+            t.audit
+                .push(row(at, None, None, "principal.rotated", principal_name(id)));
+            Ok(Some(epoch))
+        })
+    }
+
+    fn revoke_principal(&mut self, id: &PrincipalRef, at: WallMs) -> Result<bool, StoreError> {
+        self.write(points::PRINCIPAL, |t| {
+            if !t.principals.contains_key(id) {
+                return Ok(false);
+            }
+            let mut targets = vec![*id];
+            if let PrincipalRef::Operator(op) = id {
+                targets.extend(
+                    t.principals
+                        .iter()
+                        .filter(|(_, p)| p.operator == Some(*op))
+                        .map(|(d, _)| *d),
+                );
+            }
+            for target in targets {
+                // Revoking a revoked principal changes nothing (SPEC §12.2).
+                let Some(p) = t.principals.get_mut(&target).filter(|p| !p.revoked) else {
+                    continue;
+                };
+                p.epoch = p.epoch.checked_add(1).ok_or(StoreError::Exhausted)?;
+                p.revoked = true;
+                p.token_hash = None;
+                t.grants.retain(|(p, _)| *p != target);
+                t.audit.push(row(
+                    at,
+                    None,
+                    None,
+                    "principal.revoked",
+                    principal_name(&target),
+                ));
+            }
+            Ok(true)
+        })
+    }
+
+    fn node_id(&mut self, fresh: NodeId) -> Result<NodeId, StoreError> {
+        if let Some(id) = self.read()?.node_id {
+            return Ok(id);
+        }
+        self.write(points::PRINCIPAL, |t| Ok(*t.node_id.get_or_insert(fresh)))
+    }
+}
+
+fn principal_name(id: &PrincipalRef) -> String {
+    match id {
+        PrincipalRef::Operator(o) => o.to_string(),
+        PrincipalRef::Driver(d) => d.to_string(),
+    }
+}
+
+fn principal_record(t: &Tables, id: PrincipalRef, p: &Principal) -> PrincipalRecord {
+    PrincipalRecord {
+        id,
+        operator: p.operator,
+        scopes: t
+            .grants
+            .iter()
+            .filter(|(g, _)| *g == id)
+            .map(|(_, s)| *s)
+            .collect(),
+        epoch: p.epoch,
+        token_hash: p.token_hash,
+        revoked: p.revoked,
     }
 }
 

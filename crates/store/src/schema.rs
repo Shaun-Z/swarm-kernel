@@ -5,10 +5,10 @@
 
 /// The schema version this build writes. A database with a higher version was
 /// written by a newer kernel and is refused (no downgrade).
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 
 /// Migration `n` (index `n - 1`) moves the schema from version `n - 1` to `n`.
-pub const MIGRATIONS: [&str; 1] = [V1];
+pub const MIGRATIONS: [&str; 2] = [V1, V2];
 
 const V1: &str = r"
 CREATE TABLE counters (
@@ -144,5 +144,26 @@ CREATE TABLE lanes (
     sender TEXT NOT NULL,
     position INTEGER NOT NULL,
     PRIMARY KEY (swarm, recipient, sender)
+) STRICT;
+";
+
+/// v2 (P1-8): principals and node identity (SPEC §12). Scopes stay in `grants`.
+const V2: &str = r"
+CREATE TABLE principals (
+    principal_id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL CHECK (kind IN ('operator', 'driver')),
+    operator TEXT REFERENCES principals (principal_id),
+    epoch INTEGER NOT NULL,
+    token_hash BLOB,
+    revoked INTEGER NOT NULL
+) STRICT;
+
+CREATE UNIQUE INDEX principals_by_token ON principals (token_hash)
+    WHERE token_hash IS NOT NULL;
+CREATE INDEX principals_by_operator ON principals (operator) WHERE operator IS NOT NULL;
+
+CREATE TABLE meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
 ) STRICT;
 ";
