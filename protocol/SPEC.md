@@ -418,7 +418,7 @@ This section is node-local and not part of the wire protocol. It defines how pri
 
 ### 12.3 Commands
 
-All commands accept `--home`. Output is one JSON object on stdout; diagnostics go to stderr; the exit status is 0 on success and non-zero otherwise. No command prints a token except those that create one.
+The form is `swarm-kernel [--home <absolute path>] <command> [<subcommand>] [options]`: `--home` is a global option and comes before the command; command options come after it. Each option takes its value as the next argument (`--home /path`, not `--home=/path`). An unknown option, a repeated option or a missing value is an error. Output is one JSON object on stdout; diagnostics go to stderr; the exit status is 0 on success and non-zero otherwise. No command prints a token except those that create one.
 
 | Command | Effect |
 |---------|--------|
