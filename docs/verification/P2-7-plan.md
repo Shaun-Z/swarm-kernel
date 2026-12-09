@@ -97,3 +97,117 @@ goes to the Lead.
 
 The P2-4 plugin changes and the live P2-6 run (separate evidence), multi-device, and any
 change to the 0.1 path.
+
+## 7. Verifier evidence (independent, after the HANDOFF_TO_TEST)
+
+Environment: Linux aarch64 (Raspberry Pi kernel), rustc/cargo 1.100.1, Node v26.14.0.
+Working tree: kernel-dev's P2-7 package plus the verifier-owned vector/adapter changes below;
+no production code changed by the verifier.
+
+### Schema
+
+- `kernel/protocol/schema/shadow.json` sha256
+  `c13419e8b660220f3e76ed000baeb0eadc5a831fb5d9673ae0477053f6fcc35d` (the addendum over
+  `b8fb87f4`, with `stage.drain.prior_state` required per SPEC `1cccfe9`/`a3d3ac2`); the
+  changes are additive: the comparator-version pattern at both occurrences,
+  `scope`/`window_scope`/`provider_counts`, the `shadow.stages` `attempt_id`/`code`
+  filters, and required `stage.drain.prior_state` (`queued|sending`).
+- `tests/kernel-client` (schema part): **161 passed**; `tests/kernel-client` full:
+  **245 passed / 4 skipped**.
+
+### Vectors
+
+Verifier-owned additions/fixes (test-only):
+
+- `vectors/shadow/drain-cap-and-prior-state.json` — six cases: running at the cap (allow),
+  awaiting_permission at the cap (allow), initializing at the cap (queued/cap), a `sending`
+  retry at the cap (allow after authorization, no cap/FIFO), a later-ordinal idle fact whose
+  `observed_at` is earlier than the running fact (ordinal wins → queued/cap), and an
+  occupancy fact of a replaced agent (not in the run → queued/cap).
+- `vectors/driver/lease-provider-cap-run-and-hold.json` — running and awaiting_permission
+  bypass the cap; initializing counts itself and is blocked until idle; a `handed_off` hold
+  counts toward the cap without bypassing it until a running report, and a second delivery
+  to the same idle recipient waits in the same call.
+- `vectors/shadow/status-provider-counts.json` — adds a live-bound member outside the
+  window policy (`dave`) to assert `incomplete`/`policy_stale` (SPEC `a3d3ac2`), and a
+  third window where only `alice` (codex) is live: the live-only provider set `{codex}`
+  pairs (`match`), while adding `claude` with no live claude member is
+  `provider_set_differs`. The earlier `status_provider_set` case covers a live member's
+  provider missing from the report.
+- The adapter gains only the mapping for the new driver vector; `prior_state` was added to
+  every generated drain observation, and the no-scope feed expectation remains
+  `scope_baseline_missing`. `vectors/shadow/README.md` records that `input.requires` is
+  informational, not a skip.
+
+Run (both stores in one invocation): `cargo test -p swarm-kernel-testkit --test vectors --
+--nocapture` → **148 total, 123 passed, 0 failed, 25 deferred** for memory and SQLite.
+The 3 shadow deferrals are `gap-idempotency-and-reporting`, `submit-reasons-and-limits`
+(transport queue-share) and `observer-principal` (preauth/transport); both stores match.
+
+### Delta pass (#583 B1/T1)
+
+- **B1, `cap_differs` both directions**: `status_cap_missing` (codex has policy cap 8, the
+  native counts omit `cap`) and `status_cap_uncapped` (claude is uncapped, native reports
+  cap 2) both classify `mismatch`/`cap_differs`; both stores. The earlier
+  `status_cap` still covers a wrong cap value, and `status_match` covers an uncapped
+  provider with no cap. The comparator now compares `Option` on both sides, so a missing
+  policy cap cannot pair as a false match.
+- **B2, a running recipient bypasses FIFO too**: `drain_running_after_blocked` submits a
+  running recipient at the cap with `position: 2` after an earlier blocked item; native
+  allows and the kernel must allow (`match`). `drain_idle_after_blocked` submits an idle
+  recipient under the cap (1 of 3) at `position: 2`; native queues (`block: fifo`) and the
+  kernel queues/fifo (`match`). The comparator returns early on `bound_in_run == Some(true)`,
+  so neither the cap nor the FIFO check applies; the idle path is unchanged. Both pass on
+  both stores.
+- **T1, merged placed-member bound**: `placed_members` applies the 1024 bound after merging
+  the store listing, this submission's pending facts and the latest snapshot; past it the
+  status stage is `incomplete[facts_missing]`, never a partial set. Verified by the new
+  server test `a_status_beyond_the_placed_member_bound_is_incomplete_not_partially_paired`
+  (1023 placed → match; the 1024th in the same submission → incomplete; 1024 stored →
+  incomplete) and by code review; shadow suite now 50.
+- `N1` was not taken; drain behaviour is unchanged, so the drain vectors still apply.
+- Re-run after the B2 delta: vectors **148/123/0/25** both stores (the new case is inside
+  the existing `shadow-drain-cap-and-prior-state` vector); `--test shadow` **50**;
+  `--test service` **54**; `cargo fmt --all --check` clean. The schema is unchanged
+  (`c13419e8`), so the client suite was not re-run; the prior result (245/4) stands.
+
+### Rust suites
+
+- `cargo test -p swarm-kernel-server --test shadow`: **48 passed**.
+- `cargo test -p swarm-kernel-server --test service`: **54 passed** (includes the three
+  lease regressions `only_a_recipient_reported_in_a_run_bypasses_the_cap`,
+  `a_handoff_hold_counts_toward_the_cap_without_bypassing_it`,
+  `facts_of_one_run_are_ordered_by_ordinal_not_observed_at`).
+- `cargo fmt --all --check`: clean. `cargo clippy -p swarm-kernel-testkit --all-targets --
+  -D warnings`: clean.
+- The current tree also carries the plugin-side P2-8 work; this evidence covers the kernel
+  package and its vectors only.
+
+### Acceptance coverage
+
+The five `f5aedfd`/`#543` drain fixtures map to the two vectors above: idle allowed and
+idle cap-blocked (driver `lease-provider-cap-*`), running/awaiting_permission allowed at the
+cap, initializing cap-blocked, and a `sending` retry allowed at the cap (drain vector); no
+fixture expects `recipient_busy`, which the kernel no longer produces. Feed/status scope,
+provider counts, spawn-approval order and stages filters remain green in
+`feed-status-scope-and-feed`, `status-provider-counts`, `spawn-approval-capture-order` and
+`stages-attempt-and-code-filters`.
+
+### Residual gaps and risks
+
+- Live evidence is P2-9 with this kernel; no live run was made for P2-7.
+- The `a3d3ac2`/`#571` live-session provider set is verified at the evaluator: live-only
+  set matches, a non-live extra provider is `provider_set_differs`, a foreign live member
+  is `incomplete`/`policy_stale`, on both stores. The remaining part of risk 1 is native:
+  the plugin builds its count provider set from live swarm sessions plus `perProvider`
+  keys, so a live policy member absent from those inputs could still cause a spurious
+  `provider_set_differs` (a false mismatch, never a false match). P2-8 native-equivalence
+  and P2-9 live.
+- `scope_changed` is raised for a Workspace reconnect/restore at any stage and with any
+  native outcome. The Lead accepted this as conservative (incomplete, never a false match)
+  and a known limitation to refine from P2-9 evidence.
+- The `fact_members`/merged listing limit (1024, then `incomplete`/`facts_missing`) is
+  covered by `a_status_beyond_the_placed_member_bound_is_incomplete_not_partially_paired`
+  (pending and stored cases); no vector inserts 1025 members. Server tests cover the
+  live-only, extra-provider and foreign-live behaviour on both stores.
+- Parser hardening (`captures[].run_id`, `by_code`) is plugin-side and verified in P2-8.

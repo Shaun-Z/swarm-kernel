@@ -129,13 +129,13 @@ fn version_rule(text: &str) -> Result<(), TextError> {
     if text.is_empty() {
         return Err(TextError::Empty);
     }
-    if text.chars().count() > 64 {
+    if text.len() > 64 {
         return Err(TextError::TooLong);
     }
-    if text.chars().any(char::is_control) {
-        return Err(TextError::Control);
-    }
-    Ok(())
+    let ok = text
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'/' | b'+' | b'-'));
+    if ok { Ok(()) } else { Err(TextError::Control) }
 }
 
 pattern_text!(
@@ -155,7 +155,7 @@ pattern_text!(
     agent_ref_rule
 );
 pattern_text!(
-    /// `comparator_version`: at most 64 code points.
+    /// `comparator_version`: `^[A-Za-z0-9._:/+-]{1,64}$` (SPEC §13.5).
     ComparatorVersion,
     version_rule
 );
@@ -991,6 +991,8 @@ pub struct Drain {
         skip_serializing_if = "Option::is_none"
     )]
     pub claimed: Option<bool>,
+    /// The native item's state before this drain (SPEC §13.5, bbfb317).
+    pub prior_state: DrainPriorState,
     #[serde(
         default,
         deserialize_with = "present",
@@ -1467,6 +1469,13 @@ pub struct Projection {
         skip_serializing_if = "Option::is_none"
     )]
     pub providers: Option<Uint53>,
+    /// Per-provider counts of the native status projection, one entry per provider.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub provider_counts: Option<Vec<ProviderCount>>,
     pub source: ProjectionSource,
     #[serde(
         default,
@@ -1499,10 +1508,32 @@ pub struct Projection {
 
 impl Bounded for Projection {
     fn within_limits(&self) -> bool {
-        self.unavailable
-            .as_ref()
-            .is_none_or(|v| !v.is_empty() && v.len() <= 32 && unique(v))
+        // At most one entry per provider (SPEC §13.5; the schema cannot say it).
+        let counts_ok = self.provider_counts.as_ref().is_none_or(|v| {
+            let providers: Vec<&str> = v.iter().map(|c| c.provider.0.as_str()).collect();
+            v.len() <= 32 && unique(&providers)
+        });
+        counts_ok
+            && self
+                .unavailable
+                .as_ref()
+                .is_none_or(|v| !v.is_empty() && v.len() <= 32 && unique(v))
     }
+}
+
+/// One entry of `Projection.provider_counts` (schema/shadow.json).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderCount {
+    pub provider: Str<ProviderId>,
+    pub running: Uint53,
+    pub queued: Uint53,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub cap: Option<Uint53>,
 }
 
 /// `PlacementChanges` (schema/shadow.json).
@@ -1759,6 +1790,13 @@ pub struct WindowRecord {
         skip_serializing_if = "Option::is_none"
     )]
     pub observed_from: Option<Uint53>,
+    /// The Project and Workspace the window protects, when opened with one.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub scope: Option<WindowScope>,
     pub open_operation_id: Str<IdempotencyKey>,
     #[serde(
         default,
@@ -1783,6 +1821,14 @@ impl Bounded for WindowRecord {
     }
 }
 
+/// `WindowScope` (schema/shadow.json).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WindowScope {
+    pub project_ref: OpaqueRef,
+    pub workspace_ref: OpaqueRef,
+}
+
 /// `ShadowWindowOpenParams` (schema/shadow.json).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1794,6 +1840,13 @@ pub struct ShadowWindowOpenParams {
     pub control_revision: Uint53,
     pub mode_revision: Uint53,
     pub trust: Trust,
+    /// The Project and Workspace placement the window protects (operator-supplied).
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub scope: Option<WindowScope>,
     /// Optional; at most 600,000 ms before the open (runtime check). Observations captured from this instant are accepted.
     #[serde(
         default,
@@ -2043,6 +2096,19 @@ pub struct ShadowStagesParams {
         deserialize_with = "present",
         skip_serializing_if = "Option::is_none"
     )]
+    pub attempt_id: Option<Str<IdempotencyKey>>,
+    /// Rows whose classification code, or one of whose missing inputs, equals this.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub code: Option<Code>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub cursor: Option<Cursor>,
     #[serde(
         default,
@@ -2259,6 +2325,14 @@ pub enum Persisted {
     Written,
     Failed,
     NotApplicable,
+}
+
+/// `DrainPriorState` (schema/shadow.json): `sending` already holds a slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DrainPriorState {
+    Queued,
+    Sending,
 }
 
 /// `DrainBlock` (schema/shadow.json).

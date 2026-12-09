@@ -297,6 +297,353 @@ macro_rules! shadow_tests {
             .unwrap()
     }
 
+    fn open_scoped(h: &mut Harness<S>, op: &str) -> String {
+        let o = who(h, "operator");
+        let mut params = open_params(op, 2, 1);
+        params["scope"] = json!({"project_ref": "proj-1", "workspace_ref": "ws-1"});
+        let r = h.call(&o, "shadow.window.open", &params);
+        r.ok().unwrap()["window_id"].as_str().unwrap().to_owned()
+    }
+
+    fn projection(id: &str, ordinal: u64, op: &str, extra: Value) -> Value {
+        let mut data = json!({"source": "available", "rows": 3,
+            "project_ref": "proj-1", "workspace_ref": "ws-1", "placement": "matched"});
+        for (k, v) in extra.as_object().unwrap() {
+            if v.is_null() {
+                data.as_object_mut().unwrap().remove(k);
+            } else {
+                data[k] = v.clone();
+            }
+        }
+        stage(id, ordinal, &format!("a-{id}"), op, "outcome", "allow", data)
+    }
+
+    fn occupied(id: &str, ordinal: u64, member: &str, agent: &str, state: &str) -> Value {
+        json!({"observation_id": id, "observed_at": NOW - 2_000,
+            "capture": {"run_id": "run-1", "ordinal": ordinal}, "kind": "fact",
+            "fact": "occupancy", "data": {"member_id": member, "agent_ref": agent,
+                "state": state, "reserved": false}})
+    }
+
+    fn classification(h: &mut Harness<S>, w: &str, id: &str) -> (Value, Value) {
+        let row = stage_row(h, w, id);
+        (row["classification"].clone(), row["kernel"].clone())
+    }
+
+    #[test]
+    fn the_window_scope_is_stored_and_returned() {
+        let mut h = harness();
+        commit(&mut h);
+        let w = open_scoped(&mut h, "w1");
+        let o = who(&h, "operator");
+        let r = h.call(&o, "shadow.windows", &json!({"swarm_id": SWARM}));
+        let windows = r.ok().unwrap()["windows"].as_array().unwrap().clone();
+        let record = windows.iter().find(|x| x["window_id"] == w.as_str()).unwrap();
+        assert_eq!(record["scope"], json!({"project_ref": "proj-1", "workspace_ref": "ws-1"}));
+        let w2 = open(&mut h, "w2", 2);
+        let r = h.call(&o, "shadow.windows", &json!({"swarm_id": SWARM}));
+        let windows = r.ok().unwrap()["windows"].as_array().unwrap().clone();
+        let record = windows.iter().find(|x| x["window_id"] == w2.as_str()).unwrap();
+        assert!(record.get("scope").is_none(), "{record}");
+    }
+
+    #[test]
+    fn feed_pairs_the_requested_scope_with_the_window_scope() {
+        let mut h = harness();
+        commit(&mut h);
+        let w = open_scoped(&mut h, "w1");
+        let r = submit(&mut h, "observer", &w, vec![
+            projection("f-ok", 1, "feed", json!({})),
+            // Observed effects are never compared.
+            projection("f-fx", 2, "feed", json!({"source": "partial", "rows": 0,
+                "placement": "mismatch"})),
+            projection("f-ws", 3, "feed", json!({"workspace_ref": "ws-2"})),
+            projection("f-pr", 4, "feed", json!({"project_ref": "proj-2"})),
+            projection("f-um", 5, "feed", json!({"member_id": "mallory"})),
+            projection("f-km", 6, "feed", json!({"member_id": "alice"})),
+            projection("f-nw", 7, "feed", json!({"workspace_ref": null})),
+            projection("f-np", 8, "feed", json!({"project_ref": null, "workspace_ref": null})),
+        ]);
+        assert!(statuses(&r).iter().all(|(s, _)| s == "recorded"), "{r:?}");
+        for id in ["f-ok", "f-fx", "f-km"] {
+            let (c, k) = classification(&mut h, &w, id);
+            assert_eq!(c, json!({"kind": "match"}), "{id}");
+            assert_eq!(k["outcome"], "allow", "{id}");
+        }
+        for (id, cause) in [("f-ws", "scope_mismatch"), ("f-pr", "scope_mismatch"),
+            ("f-um", "unknown_member")] {
+            let (c, k) = classification(&mut h, &w, id);
+            assert_eq!(c, json!({"kind": "mismatch", "code": cause}), "{id}");
+            assert_eq!(k, json!({"outcome": "deny", "cause": cause}), "{id}");
+        }
+        let (c, _) = classification(&mut h, &w, "f-nw");
+        assert_eq!(c, json!({"kind": "incomplete", "missing": ["workspace_ref"]}));
+        let (c, _) = classification(&mut h, &w, "f-np");
+        assert_eq!(c, json!({"kind": "incomplete",
+            "missing": ["project_ref", "workspace_ref"]}));
+    }
+
+    #[test]
+    fn a_window_without_scope_has_no_feed_baseline() {
+        let mut h = harness();
+        commit(&mut h);
+        let w = open(&mut h, "w1", 2);
+        let r = submit(&mut h, "observer", &w, vec![
+            projection("f-1", 1, "feed", json!({})),
+            projection("s-1", 2, "status", json!({})),
+        ]);
+        assert!(statuses(&r).iter().all(|(s, _)| s == "recorded"));
+        for id in ["f-1", "s-1"] {
+            let (c, _) = classification(&mut h, &w, id);
+            assert_eq!(c, json!({"kind": "incomplete", "missing": ["scope_baseline_missing"]}),
+                "{id}");
+        }
+    }
+
+    #[test]
+    fn a_workspace_reconnect_earlier_in_capture_order_ends_the_scope_baseline() {
+        let mut h = harness();
+        commit(&mut h);
+        let w = open_scoped(&mut h, "w1");
+        let reconnect = |id: &str, ordinal: u64, at: u64, scope: &str| {
+            json!({"observation_id": id, "observed_at": at,
+                "capture": {"run_id": "run-1", "ordinal": ordinal}, "kind": "stage",
+                "attempt_id": format!("a-{id}"), "operation": "reconnect", "stage": "submit",
+                "policy_revision": 2, "native": {"outcome": "allow"},
+                "data": {"scope": scope, "changes": []}})
+        };
+        let r = submit(&mut h, "observer", &w, vec![
+            projection("f-0", 1, "feed", json!({})),
+            // A Member-scope reconnect keeps the baseline.
+            reconnect("rc-m", 2, NOW - 1_000, "member"),
+            projection("f-1", 3, "feed", json!({})),
+            reconnect("rc-w", 5, NOW - 1_000, "workspace"),
+            projection("f-2", 4, "feed", json!({})),
+            projection("f-3", 6, "feed", json!({})),
+        ]);
+        assert!(statuses(&r).iter().all(|(s, _)| s == "recorded"), "{r:?}");
+        for id in ["f-0", "f-1", "f-2"] {
+            assert_eq!(classification(&mut h, &w, id).0, json!({"kind": "match"}), "{id}");
+        }
+        assert_eq!(classification(&mut h, &w, "f-3").0,
+            json!({"kind": "incomplete", "missing": ["scope_changed"]}));
+        // Another run orders by observed_at, also across submissions.
+        let other = |id: &str, at: u64| {
+            let mut s = projection(id, 1, "status", json!({"provider_counts": []}));
+            s["capture"]["run_id"] = json!("run-2");
+            s["observed_at"] = json!(at);
+            s
+        };
+        let r = submit(&mut h, "observer", &w, vec![other("s-early", NOW - 1_500),
+            other("s-late", NOW - 500)]);
+        assert!(statuses(&r).iter().all(|(s, _)| s == "recorded"), "{r:?}");
+        assert_ne!(classification(&mut h, &w, "s-early").0,
+            json!({"kind": "incomplete", "missing": ["scope_changed"]}));
+        assert_eq!(classification(&mut h, &w, "s-late").0,
+            json!({"kind": "incomplete", "missing": ["scope_changed"]}));
+    }
+
+    #[test]
+    fn status_pairs_provider_counts_with_the_policy_and_occupancy() {
+        let mut h = harness();
+        commit(&mut h);
+        let w = open_scoped(&mut h, "w1");
+        let counts = |codex_running: u64, codex_cap: Value, claude: bool| {
+            let mut codex = json!({"provider": "codex", "running": codex_running, "queued": 4});
+            if !codex_cap.is_null() {
+                codex["cap"] = codex_cap;
+            }
+            let mut c = vec![codex];
+            if claude {
+                c.push(json!({"provider": "claude", "running": 0, "queued": 0}));
+            }
+            json!({"provider_counts": c})
+        };
+        // Missing occupancy for a member: incomplete, never a partial pairing.
+        let r = submit(&mut h, "observer", &w, vec![
+            // lead is live, so its provider (claude) is in the expected set.
+            bound("b-l", 0, "lead"),
+            bound("b-a", 1, "alice"),
+            bound("b-b", 2, "bob"),
+            occupied("o-a", 3, "alice", "agent-alice", "running"),
+            projection("s-gap", 4, "status", counts(1, json!(8), true)),
+        ]);
+        assert!(statuses(&r).iter().all(|(s, _)| s == "recorded"), "{r:?}");
+        assert_eq!(classification(&mut h, &w, "s-gap").0,
+            json!({"kind": "incomplete", "missing": ["facts_missing"]}));
+        // bob is busy with a stale agent, so it does not count as running.
+        let r = submit(&mut h, "observer", &w, vec![
+            occupied("o-b", 5, "bob", "agent-old", "running"),
+            occupied("o-l", 6, "lead", "agent-lead", "idle"),
+            projection("s-ok", 7, "status", counts(1, json!(8), true)),
+            projection("s-nocap", 8, "status", counts(1, Value::Null, true)),
+            projection("s-run", 9, "status", counts(2, json!(8), true)),
+            projection("s-cap", 10, "status", counts(1, json!(3), true)),
+            projection("s-set", 11, "status", counts(1, json!(8), false)),
+            // A cap native reports for a provider the policy leaves uncapped.
+            projection("s-claude-cap", 14, "status", json!({"provider_counts": [
+                {"provider": "codex", "running": 1, "queued": 4, "cap": 8},
+                {"provider": "claude", "running": 0, "queued": 0, "cap": 2}]})),
+            projection("s-none", 12, "status", json!({})),
+            projection("s-scope", 13, "status",
+                json!({"workspace_ref": "ws-2", "provider_counts": []})),
+        ]);
+        assert!(statuses(&r).iter().all(|(s, _)| s == "recorded"), "{r:?}");
+        assert_eq!(classification(&mut h, &w, "s-ok").0, json!({"kind": "match"}));
+        // A policy cap that native omits differs (and claude, uncapped, reports none).
+        for (id, code) in [("s-nocap", "cap_differs"), ("s-claude-cap", "cap_differs"),
+            ("s-run", "running_differs"), ("s-cap", "cap_differs"),
+            ("s-set", "provider_set_differs")] {
+            let (c, k) = classification(&mut h, &w, id);
+            assert_eq!(c, json!({"kind": "mismatch", "code": code}), "{id}");
+            assert_eq!(k["outcome"], "allow", "{id}");
+        }
+        assert_eq!(classification(&mut h, &w, "s-none").0,
+            json!({"kind": "incomplete", "missing": ["provider_counts"]}));
+        // A scope deny is decided before the counts.
+        let (c, k) = classification(&mut h, &w, "s-scope");
+        assert_eq!(c, json!({"kind": "mismatch", "code": "scope_mismatch"}));
+        assert_eq!(k, json!({"outcome": "deny", "cause": "scope_mismatch"}));
+    }
+
+    #[test]
+    fn a_drain_without_prior_state_is_invalid_params() {
+        let mut h = harness();
+        commit(&mut h);
+        let w = open(&mut h, "w1", 2);
+        let r = submit(&mut h, "observer", &w, vec![stage("dr-1", 1, "a-dr", "drain", "drain",
+            "allow", json!({"delivery_ref": "d-1", "from_member_id": "alice",
+                "to_member_id": "bob"}))]);
+        assert_eq!(r.code(), Some("invalid_params"), "{r:?}");
+    }
+
+    #[test]
+    fn the_status_provider_set_follows_live_members_and_a_foreign_live_member_is_policy_stale() {
+        let mut h = harness();
+        commit(&mut h);
+        let w = open_scoped(&mut h, "w1");
+        let codex = json!({"provider": "codex", "running": 0, "queued": 0, "cap": 8});
+        let claude = json!({"provider": "claude", "running": 0, "queued": 0});
+        let r = submit(&mut h, "observer", &w, vec![
+            // Only alice is live: lead (claude) and bob have no session.
+            bound("b-a", 1, "alice"),
+            occupied("o-a", 2, "alice", "agent-alice", "idle"),
+            projection("s-live", 3, "status", json!({"provider_counts": [codex.clone()]})),
+            projection("s-extra", 4, "status",
+                json!({"provider_counts": [codex.clone(), claude]})),
+            // A live session for a member outside the window's policy.
+            bound("b-m", 5, "mallory"),
+            projection("s-stale", 6, "status", json!({"provider_counts": [codex]})),
+        ]);
+        assert!(statuses(&r).iter().all(|(s, _)| s == "recorded"), "{r:?}");
+        assert_eq!(classification(&mut h, &w, "s-live").0, json!({"kind": "match"}));
+        assert_eq!(classification(&mut h, &w, "s-extra").0,
+            json!({"kind": "mismatch", "code": "provider_set_differs"}));
+        assert_eq!(classification(&mut h, &w, "s-stale").0,
+            json!({"kind": "incomplete", "missing": ["policy_stale"]}));
+    }
+
+    /// Facts that place `n` members outside the policy and then archive them, so
+    /// none is live, starting at capture ordinal `first`.
+    fn archived_members(range: std::ops::Range<u64>, first: u64) -> Vec<Value> {
+        let mut obs = Vec::new();
+        let mut ordinal = first;
+        for i in range {
+            let member = format!("x{i:04}");
+            for (kind, data) in [
+                ("session_bound", json!({"member_id": member,
+                    "agent_ref": format!("agent-{member}"), "provider": "codex",
+                    "generation": 1})),
+                ("archive", json!({"member_id": member, "agent_ref": format!("agent-{member}")})),
+            ] {
+                obs.push(json!({"observation_id": format!("{kind}-{member}"),
+                    "observed_at": NOW - 2_000, "capture": {"run_id": "run-1",
+                    "ordinal": ordinal}, "kind": "fact", "fact": kind, "data": data}));
+                ordinal = ordinal.saturating_add(1);
+            }
+        }
+        obs
+    }
+
+    #[test]
+    fn a_status_beyond_the_placed_member_bound_is_incomplete_not_partially_paired() {
+        let mut h = harness_with(|c| c.shadow.rate_per_second = 1_000_000);
+        commit(&mut h);
+        let w = open_scoped(&mut h, "w1");
+        let codex = json!([{"provider": "codex", "running": 0, "queued": 0, "cap": 8}]);
+        // alice is live; 1022 archived members bring the placed set to 1023.
+        let mut obs = vec![bound("b-a", 1, "alice"),
+            occupied("o-a", 2, "alice", "agent-alice", "idle")];
+        obs.extend(archived_members(0..1022, 3));
+        for chunk in obs.chunks(256) {
+            let r = submit(&mut h, "observer", &w, chunk.to_vec());
+            assert!(statuses(&r).iter().all(|(s, _)| s == "recorded"), "{r:?}");
+        }
+        let next = 3 + 2 * 1022;
+        let r = submit(&mut h, "observer", &w, vec![projection("s-1023", next, "status",
+            json!({"provider_counts": codex}))]);
+        assert!(statuses(&r).iter().all(|(s, _)| s == "recorded"), "{r:?}");
+        assert_eq!(classification(&mut h, &w, "s-1023").0, json!({"kind": "match"}));
+        // One more member reaches the bound: the set cannot be listed in full.
+        let mut obs = archived_members(1022..1023, next + 1);
+        obs.push(projection("s-1024", next + 3, "status", json!({"provider_counts": codex})));
+        let r = submit(&mut h, "observer", &w, obs);
+        assert!(statuses(&r).iter().all(|(s, _)| s == "recorded"), "{r:?}");
+        assert_eq!(classification(&mut h, &w, "s-1024").0,
+            json!({"kind": "incomplete", "missing": ["facts_missing"]}));
+        // Later, with all 1024 stored: the store listing reaches the bound itself.
+        let r = submit(&mut h, "observer", &w, vec![projection("s-stored", next + 4, "status",
+            json!({"provider_counts": codex}))]);
+        assert!(statuses(&r).iter().all(|(s, _)| s == "recorded"), "{r:?}");
+        assert_eq!(classification(&mut h, &w, "s-stored").0,
+            json!({"kind": "incomplete", "missing": ["facts_missing"]}));
+    }
+
+    #[test]
+    fn duplicate_providers_in_status_counts_are_invalid_params() {
+        let mut h = harness();
+        commit(&mut h);
+        let w = open_scoped(&mut h, "w1");
+        let c = json!({"provider": "codex", "running": 0, "queued": 0});
+        let r = submit(&mut h, "observer", &w, vec![projection("s-1", 1, "status",
+            json!({"provider_counts": [c.clone(), c]}))]);
+        assert_eq!(r.code(), Some("invalid_params"), "{r:?}");
+    }
+
+    #[test]
+    fn stages_filter_by_attempt_and_code() {
+        let mut h = harness();
+        commit(&mut h);
+        let w = open_scoped(&mut h, "w1");
+        let r = submit(&mut h, "observer", &w, vec![
+            send_submit("s-1", 1, "a-1"),
+            send_handoff("s-2", 2, "a-1", 1),
+            send_submit("s-3", 3, "a-2"),
+            projection("f-1", 4, "feed", json!({"workspace_ref": null})),
+            projection("f-2", 5, "feed", json!({"workspace_ref": "ws-2"})),
+        ]);
+        assert!(statuses(&r).iter().all(|(s, _)| s == "recorded"), "{r:?}");
+        let o = who(&h, "operator");
+        let mut ids = |filter: Value| {
+            let mut params = json!({"swarm_id": SWARM, "window_id": w, "limit": 200});
+            for (k, v) in filter.as_object().unwrap() {
+                params[k] = v.clone();
+            }
+            let r = h.call(&o, "shadow.stages", &params);
+            let stages = r.ok().unwrap()["stages"].as_array().unwrap().clone();
+            assert!(stages.iter().all(|s| s.get("data").is_none()));
+            let mut v: Vec<String> = stages.iter()
+                .map(|s| s["observation_id"].as_str().unwrap().to_owned()).collect();
+            v.sort();
+            v
+        };
+        assert_eq!(ids(json!({"attempt_id": "a-1"})), ["s-1", "s-2"]);
+        assert_eq!(ids(json!({"code": "workspace_ref"})), ["f-1"]);
+        assert_eq!(ids(json!({"code": "scope_mismatch"})), ["f-2"]);
+        assert_eq!(ids(json!({"attempt_id": "a-1", "stage": "handoff"})), ["s-2"]);
+        assert!(ids(json!({"attempt_id": "a-1", "code": "workspace_ref"})).is_empty());
+    }
+
     #[test]
     fn a_spawn_approval_sees_a_proposal_from_an_earlier_submission() {
         let mut h = harness();
@@ -322,30 +669,110 @@ macro_rules! shadow_tests {
     }
 
     #[test]
+    fn a_spawn_approval_only_sees_a_spawn_that_precedes_it() {
+        let mut h = harness();
+        commit(&mut h);
+        let w = open(&mut h, "w1", 2);
+        let digest = format!("sha256:{}", "0".repeat(64));
+        // The approval is earlier in capture order than the spawn it names.
+        let r = submit(&mut h, "observer", &w, vec![
+            stage("ap-1", 1, "a-ap", "spawn_approval", "submit", "allow",
+                json!({"proposal_ref": "p-1", "proposal_digest": digest})),
+            stage("sp-1", 2, "a-sp", "spawn", "submit", "queued",
+                json!({"parent_member_id": "lead", "proposal_ref": "p-1"})),
+        ]);
+        assert!(statuses(&r).iter().all(|(s, _)| s == "recorded"));
+        // A later submission with an earlier ordinal sees it neither.
+        let r = submit(&mut h, "observer", &w, vec![stage("ap-2", 0, "a-ap2",
+            "spawn_approval", "submit", "allow",
+            json!({"proposal_ref": "p-1", "proposal_digest": digest}))]);
+        assert!(statuses(&r).iter().all(|(s, _)| s == "recorded"));
+        for id in ["ap-1", "ap-2"] {
+            let row = stage_row(&mut h, &w, id);
+            assert_eq!(
+                row["classification"],
+                json!({"kind": "incomplete", "missing": ["proposal_missing"]}),
+                "{id}: {row}"
+            );
+        }
+    }
+
+    #[test]
     fn facts_of_one_run_are_ordered_by_ordinal_not_observed_at() {
         let mut h = harness();
         commit(&mut h);
         let w = open(&mut h, "w1", 2);
-        let fact = |id: &str, ordinal: u64, at: u64, state: &str| {
+        let fact = |id: &str, ordinal: u64, at: u64, agent: &str, state: &str| {
             json!({"observation_id": id, "observed_at": at,
                 "capture": {"run_id": "run-1", "ordinal": ordinal}, "kind": "fact",
-                "fact": "occupancy", "data": {"member_id": "bob", "agent_ref": "agent-bob",
+                "fact": "occupancy", "data": {"member_id": "bob", "agent_ref": agent,
                     "state": state, "reserved": false}})
         };
-        // The later ordinal says running, with an earlier observed_at.
-        let drain = stage("dr-1", 4, "a-dr", "drain", "drain", "allow", json!({
-            "delivery_ref": "d-1", "from_member_id": "alice", "to_member_id": "bob",
-            "running": 0, "reserved": 0, "cap": 3, "position": 0}));
+        // Every drain finds the provider at its cap (SPEC §7.1, f5aedfd).
+        let drain = |id: &str, ordinal: u64, native: &str| {
+            let mut data = json!({"delivery_ref": format!("d-{id}"), "from_member_id": "alice",
+                "to_member_id": "bob", "running": 3, "reserved": 0, "cap": 3, "position": 0,
+                "prior_state": "queued"});
+            if native == "queued" {
+                data["block"] = json!("cap");
+            }
+            stage(id, ordinal, &format!("a-{id}"), "drain", "drain", native, data)
+        };
         let r = submit(&mut h, "observer", &w, vec![
             bound("b-0", 0, "alice"),
-            fact("f-1", 1, NOW - 1_000, "idle"),
-            fact("f-2", 2, NOW - 2_000, "running"),
-            drain,
+            bound("b-1", 1, "bob"),
+            // The later ordinal says running, with an earlier observed_at: the
+            // running recipient joins its run without a slot.
+            fact("f-1", 2, NOW - 1_000, "agent-bob", "idle"),
+            fact("f-2", 3, NOW - 2_000, "agent-bob", "running"),
+            drain("dr-1", 4, "allow"),
+            // Initializing counts toward the cap and does not bypass it.
+            fact("f-3", 5, NOW - 3_000, "agent-bob", "initializing"),
+            drain("dr-2", 6, "queued"),
+            // A running fact of a replaced session does not bypass either.
+            fact("f-4", 7, NOW - 3_000, "agent-old", "running"),
+            drain("dr-3", 8, "queued"),
+            fact("f-5", 9, NOW - 3_000, "agent-bob", "awaiting_permission"),
+            drain("dr-4", 10, "allow"),
+            // A sending retry keeps its slot: no cap or FIFO check (bbfb317).
+            fact("f-6", 11, NOW - 3_000, "agent-bob", "initializing"),
+            {
+                let mut s = drain("dr-5", 12, "allow");
+                s["data"]["prior_state"] = json!("sending");
+                s["data"]["position"] = json!(2);
+                s
+            },
+            // In a run: neither the cap nor an earlier blocked item holds it back.
+            fact("f-7", 13, NOW - 3_000, "agent-bob", "running"),
+            {
+                let mut s = drain("dr-6", 14, "allow");
+                s["data"]["position"] = json!(2);
+                s
+            },
+            // Idle and under the cap, behind earlier blocked items: FIFO.
+            fact("f-8", 15, NOW - 3_000, "agent-bob", "idle"),
+            {
+                let mut s = drain("dr-7", 16, "queued");
+                s["data"]["running"] = json!(1);
+                s["data"]["position"] = json!(2);
+                s["data"]["block"] = json!("fifo");
+                s
+            },
         ]);
         assert!(statuses(&r).iter().all(|(s, _)| s == "recorded"), "{:?}", statuses(&r));
-        let row = stage_row(&mut h, &w, "dr-1");
-        assert_eq!(row["kernel"]["outcome"], json!("queued"), "{row}");
-        assert_eq!(row["kernel"]["cause"], json!("recipient_busy"), "{row}");
+        for (id, kernel) in [
+            ("dr-6", json!({"outcome": "allow"})),
+            ("dr-7", json!({"outcome": "queued", "cause": "fifo"})),
+            ("dr-1", json!({"outcome": "allow"})),
+            ("dr-2", json!({"outcome": "queued", "cause": "cap"})),
+            ("dr-3", json!({"outcome": "queued", "cause": "cap"})),
+            ("dr-4", json!({"outcome": "allow"})),
+            ("dr-5", json!({"outcome": "allow"})),
+        ] {
+            let row = stage_row(&mut h, &w, id);
+            assert_eq!(row["kernel"], kernel, "{id}: {row}");
+            assert_eq!(row["classification"], json!({"kind": "match"}), "{id}: {row}");
+        }
     }
 
     #[test]

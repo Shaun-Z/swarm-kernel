@@ -84,11 +84,24 @@ pub fn operation_digest(params: &Params) -> Option<[u8; 32]> {
 pub(crate) struct Occupancy {
     pub epoch: Epoch,
     pub state: OccupancyState,
+    /// Set by a `handed_off` report, not by the driver's occupancy report: the
+    /// session counts as occupied but does not bypass the provider cap (SPEC §7.1).
+    pub held: bool,
 }
 
 impl Occupancy {
     pub fn busy(self) -> bool {
         !matches!(self.state, OccupancyState::Idle)
+    }
+
+    /// The driver last reported the session `running` or `awaiting_permission`: a
+    /// delivery joins that run without a slot (the plugin's `running` test).
+    pub fn in_run(self) -> bool {
+        !self.held
+            && matches!(
+                self.state,
+                OccupancyState::Running | OccupancyState::AwaitingPermission
+            )
     }
 }
 

@@ -1,0 +1,1127 @@
+{
+  "id": "shadow-drain-cap-and-prior-state",
+  "spec_section": "13.5",
+  "applies_to": "kernel",
+  "description": "SPEC f5aedfd/bbfb317 \u2014 after authorization a sending retry is allow with no cap/FIFO; only a recipient whose latest occupancy is running/awaiting_permission bypasses the cap; initializing counts itself and is queued/cap; the kernel no longer produces recipient_busy. Within a run the latest fact is the highest ordinal, not the latest observed_at; an occupancy fact of a replaced agent does not count as in a run. A recipient in a run bypasses both the cap and the FIFO block at position 2 (allow), while an idle recipient at position 2 under the cap is queued/fifo. Each case pairs as match.",
+  "input": {
+    "requires": "p2-7",
+    "fixture": {
+      "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+      "now_utc_ms": 1100000,
+      "principals": {
+        "operator": {
+          "kind": "operator",
+          "id": "op_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ]
+        },
+        "other_operator": {
+          "kind": "operator",
+          "id": "op_1123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ]
+        },
+        "observer": {
+          "kind": "observer",
+          "id": "obs_0123456789ABCDEFGHJKMNPQRS",
+          "operator": "op_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ]
+        },
+        "observer2": {
+          "kind": "observer",
+          "id": "obs_1123456789ABCDEFGHJKMNPQRS",
+          "operator": "op_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ]
+        },
+        "driver": {
+          "kind": "driver",
+          "id": "drv_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ]
+        },
+        "foreign_observer": {
+          "kind": "observer",
+          "id": "obs_3123456789ABCDEFGHJKMNPQRS",
+          "operator": "op_1123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ]
+        },
+        "unscoped_observer": {
+          "kind": "observer",
+          "id": "obs_4123456789ABCDEFGHJKMNPQRS",
+          "operator": "op_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": []
+        }
+      },
+      "windows": [
+        {
+          "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
+          "opened_at": 1000000,
+          "policy_revision": 3,
+          "control_revision": 2,
+          "mode_revision": 1,
+          "trust": {
+            "host": "sandboxed",
+            "operator_approved_baseline": true,
+            "members_sandboxed": true
+          },
+          "comparator_version": "shadow-comparator/1",
+          "baseline_trusted": true,
+          "control_rollback": false,
+          "observer": "obs_0123456789ABCDEFGHJKMNPQRS",
+          "state": "open",
+          "open_operation_id": "open-window-1",
+          "captures": [],
+          "captures_truncated": false
+        }
+      ],
+      "policy": {
+        "format": 1,
+        "orchestrator_member_id": "lead",
+        "roles": [
+          {
+            "role_id": "orchestrator"
+          },
+          {
+            "role_id": "worker"
+          }
+        ],
+        "members": [
+          {
+            "member_id": "lead",
+            "role_id": "orchestrator",
+            "provider": "claude"
+          },
+          {
+            "member_id": "alice",
+            "role_id": "worker",
+            "provider": "codex"
+          },
+          {
+            "member_id": "bob",
+            "role_id": "worker",
+            "provider": "codex"
+          }
+        ],
+        "concurrency": {
+          "per_provider": {
+            "codex": 8
+          },
+          "expiry_minutes": 30
+        }
+      },
+      "policy_revision": 3,
+      "policy_committer": "op_0123456789ABCDEFGHJKMNPQRS"
+    },
+    "steps": [
+      {
+        "name": "drain_running_at_cap",
+        "caller": "observer",
+        "method": "shadow.submit",
+        "params": {
+          "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
+          "observations": [
+            {
+              "observation_id": "d-bound-a1",
+              "observed_at": 1050000,
+              "capture": {
+                "run_id": "run-drain-r",
+                "ordinal": 1
+              },
+              "kind": "fact",
+              "fact": "session_bound",
+              "data": {
+                "member_id": "alice",
+                "agent_ref": "agent-alice",
+                "provider": "codex",
+                "generation": 1
+              }
+            },
+            {
+              "observation_id": "d-bound-b1",
+              "observed_at": 1050000,
+              "capture": {
+                "run_id": "run-drain-r",
+                "ordinal": 2
+              },
+              "kind": "fact",
+              "fact": "session_bound",
+              "data": {
+                "member_id": "bob",
+                "agent_ref": "agent-bob",
+                "provider": "codex",
+                "generation": 1
+              }
+            },
+            {
+              "observation_id": "d-occ-r",
+              "observed_at": 1050000,
+              "capture": {
+                "run_id": "run-drain-r",
+                "ordinal": 3
+              },
+              "kind": "fact",
+              "fact": "occupancy",
+              "data": {
+                "member_id": "bob",
+                "agent_ref": "agent-bob",
+                "state": "running",
+                "reserved": false
+              }
+            },
+            {
+              "observation_id": "d-run",
+              "observed_at": 1050000,
+              "capture": {
+                "run_id": "run-drain-r",
+                "ordinal": 4
+              },
+              "kind": "stage",
+              "attempt_id": "attempt-d-run",
+              "operation": "drain",
+              "stage": "drain",
+              "policy_revision": 3,
+              "native": {
+                "outcome": "allow"
+              },
+              "data": {
+                "delivery_ref": "delivery-1",
+                "from_member_id": "alice",
+                "to_member_id": "bob",
+                "provider": "codex",
+                "running": 0,
+                "reserved": 1,
+                "cap": 1,
+                "position": 0,
+                "claimed": true,
+                "prior_state": "queued",
+                "block": "none",
+                "checks": {
+                  "live_sender": "passed",
+                  "grants": "passed",
+                  "ancestry": "passed",
+                  "project": "passed",
+                  "workspace": "passed"
+                },
+                "sender_binding": "matched",
+                "recipient_binding": "matched"
+              }
+            }
+          ]
+        }
+      },
+      {
+        "name": "drain_initializing_at_cap",
+        "caller": "observer",
+        "method": "shadow.submit",
+        "params": {
+          "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
+          "observations": [
+            {
+              "observation_id": "d-bound-a2",
+              "observed_at": 1050100,
+              "capture": {
+                "run_id": "run-drain-i",
+                "ordinal": 1
+              },
+              "kind": "fact",
+              "fact": "session_bound",
+              "data": {
+                "member_id": "alice",
+                "agent_ref": "agent-alice",
+                "provider": "codex",
+                "generation": 1
+              }
+            },
+            {
+              "observation_id": "d-bound-b2",
+              "observed_at": 1050100,
+              "capture": {
+                "run_id": "run-drain-i",
+                "ordinal": 2
+              },
+              "kind": "fact",
+              "fact": "session_bound",
+              "data": {
+                "member_id": "bob",
+                "agent_ref": "agent-bob",
+                "provider": "codex",
+                "generation": 1
+              }
+            },
+            {
+              "observation_id": "d-occ-i",
+              "observed_at": 1050100,
+              "capture": {
+                "run_id": "run-drain-i",
+                "ordinal": 3
+              },
+              "kind": "fact",
+              "fact": "occupancy",
+              "data": {
+                "member_id": "bob",
+                "agent_ref": "agent-bob",
+                "state": "initializing",
+                "reserved": false
+              }
+            },
+            {
+              "observation_id": "d-init",
+              "observed_at": 1050100,
+              "capture": {
+                "run_id": "run-drain-i",
+                "ordinal": 4
+              },
+              "kind": "stage",
+              "attempt_id": "attempt-d-init",
+              "operation": "drain",
+              "stage": "drain",
+              "policy_revision": 3,
+              "native": {
+                "outcome": "queued"
+              },
+              "data": {
+                "delivery_ref": "delivery-1",
+                "from_member_id": "alice",
+                "to_member_id": "bob",
+                "provider": "codex",
+                "running": 0,
+                "reserved": 1,
+                "cap": 1,
+                "position": 0,
+                "claimed": true,
+                "prior_state": "queued",
+                "block": "none",
+                "checks": {
+                  "live_sender": "passed",
+                  "grants": "passed",
+                  "ancestry": "passed",
+                  "project": "passed",
+                  "workspace": "passed"
+                },
+                "sender_binding": "matched",
+                "recipient_binding": "matched"
+              }
+            }
+          ]
+        }
+      },
+      {
+        "name": "drain_awaiting_at_cap",
+        "caller": "observer",
+        "method": "shadow.submit",
+        "params": {
+          "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
+          "observations": [
+            {
+              "observation_id": "d-bound-a3",
+              "observed_at": 1050200,
+              "capture": {
+                "run_id": "run-drain-a",
+                "ordinal": 1
+              },
+              "kind": "fact",
+              "fact": "session_bound",
+              "data": {
+                "member_id": "alice",
+                "agent_ref": "agent-alice",
+                "provider": "codex",
+                "generation": 1
+              }
+            },
+            {
+              "observation_id": "d-bound-b3",
+              "observed_at": 1050200,
+              "capture": {
+                "run_id": "run-drain-a",
+                "ordinal": 2
+              },
+              "kind": "fact",
+              "fact": "session_bound",
+              "data": {
+                "member_id": "bob",
+                "agent_ref": "agent-bob",
+                "provider": "codex",
+                "generation": 1
+              }
+            },
+            {
+              "observation_id": "d-occ-a",
+              "observed_at": 1050200,
+              "capture": {
+                "run_id": "run-drain-a",
+                "ordinal": 3
+              },
+              "kind": "fact",
+              "fact": "occupancy",
+              "data": {
+                "member_id": "bob",
+                "agent_ref": "agent-bob",
+                "state": "awaiting_permission",
+                "reserved": false
+              }
+            },
+            {
+              "observation_id": "d-await",
+              "observed_at": 1050200,
+              "capture": {
+                "run_id": "run-drain-a",
+                "ordinal": 4
+              },
+              "kind": "stage",
+              "attempt_id": "attempt-d-await",
+              "operation": "drain",
+              "stage": "drain",
+              "policy_revision": 3,
+              "native": {
+                "outcome": "allow"
+              },
+              "data": {
+                "delivery_ref": "delivery-1",
+                "from_member_id": "alice",
+                "to_member_id": "bob",
+                "provider": "codex",
+                "running": 0,
+                "reserved": 1,
+                "cap": 1,
+                "position": 0,
+                "claimed": true,
+                "prior_state": "queued",
+                "block": "none",
+                "checks": {
+                  "live_sender": "passed",
+                  "grants": "passed",
+                  "ancestry": "passed",
+                  "project": "passed",
+                  "workspace": "passed"
+                },
+                "sender_binding": "matched",
+                "recipient_binding": "matched"
+              }
+            }
+          ]
+        }
+      },
+      {
+        "name": "drain_sending_retry",
+        "caller": "observer",
+        "method": "shadow.submit",
+        "params": {
+          "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
+          "observations": [
+            {
+              "observation_id": "d-bound-a4",
+              "observed_at": 1050300,
+              "capture": {
+                "run_id": "run-drain-s",
+                "ordinal": 1
+              },
+              "kind": "fact",
+              "fact": "session_bound",
+              "data": {
+                "member_id": "alice",
+                "agent_ref": "agent-alice",
+                "provider": "codex",
+                "generation": 1
+              }
+            },
+            {
+              "observation_id": "d-bound-b4",
+              "observed_at": 1050300,
+              "capture": {
+                "run_id": "run-drain-s",
+                "ordinal": 2
+              },
+              "kind": "fact",
+              "fact": "session_bound",
+              "data": {
+                "member_id": "bob",
+                "agent_ref": "agent-bob",
+                "provider": "codex",
+                "generation": 1
+              }
+            },
+            {
+              "observation_id": "d-occ-s",
+              "observed_at": 1050300,
+              "capture": {
+                "run_id": "run-drain-s",
+                "ordinal": 3
+              },
+              "kind": "fact",
+              "fact": "occupancy",
+              "data": {
+                "member_id": "bob",
+                "agent_ref": "agent-bob",
+                "state": "idle",
+                "reserved": false
+              }
+            },
+            {
+              "observation_id": "d-send",
+              "observed_at": 1050300,
+              "capture": {
+                "run_id": "run-drain-s",
+                "ordinal": 4
+              },
+              "kind": "stage",
+              "attempt_id": "attempt-d-send",
+              "operation": "drain",
+              "stage": "drain",
+              "policy_revision": 3,
+              "native": {
+                "outcome": "allow"
+              },
+              "data": {
+                "delivery_ref": "delivery-1",
+                "from_member_id": "alice",
+                "to_member_id": "bob",
+                "provider": "codex",
+                "running": 0,
+                "reserved": 1,
+                "cap": 1,
+                "position": 0,
+                "claimed": true,
+                "prior_state": "sending",
+                "block": "none",
+                "checks": {
+                  "live_sender": "passed",
+                  "grants": "passed",
+                  "ancestry": "passed",
+                  "project": "passed",
+                  "workspace": "passed"
+                },
+                "sender_binding": "matched",
+                "recipient_binding": "matched"
+              }
+            }
+          ]
+        }
+      },
+      {
+        "name": "drain_ordinal_over_observed_at",
+        "caller": "observer",
+        "method": "shadow.submit",
+        "params": {
+          "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
+          "observations": [
+            {
+              "observation_id": "d-bound-a5",
+              "observed_at": 1050400,
+              "capture": {
+                "run_id": "run-drain-o",
+                "ordinal": 1
+              },
+              "kind": "fact",
+              "fact": "session_bound",
+              "data": {
+                "member_id": "alice",
+                "agent_ref": "agent-alice",
+                "provider": "codex",
+                "generation": 1
+              }
+            },
+            {
+              "observation_id": "d-bound-b5",
+              "observed_at": 1050400,
+              "capture": {
+                "run_id": "run-drain-o",
+                "ordinal": 2
+              },
+              "kind": "fact",
+              "fact": "session_bound",
+              "data": {
+                "member_id": "bob",
+                "agent_ref": "agent-bob",
+                "provider": "codex",
+                "generation": 1
+              }
+            },
+            {
+              "observation_id": "d-occ-o1",
+              "observed_at": 1050500,
+              "capture": {
+                "run_id": "run-drain-o",
+                "ordinal": 3
+              },
+              "kind": "fact",
+              "fact": "occupancy",
+              "data": {
+                "member_id": "bob",
+                "agent_ref": "agent-bob",
+                "state": "running",
+                "reserved": false
+              }
+            },
+            {
+              "observation_id": "d-occ-o2",
+              "observed_at": 1050400,
+              "capture": {
+                "run_id": "run-drain-o",
+                "ordinal": 5
+              },
+              "kind": "fact",
+              "fact": "occupancy",
+              "data": {
+                "member_id": "bob",
+                "agent_ref": "agent-bob",
+                "state": "idle",
+                "reserved": false
+              }
+            },
+            {
+              "observation_id": "d-order",
+              "observed_at": 1050500,
+              "capture": {
+                "run_id": "run-drain-o",
+                "ordinal": 6
+              },
+              "kind": "stage",
+              "attempt_id": "attempt-d-order",
+              "operation": "drain",
+              "stage": "drain",
+              "policy_revision": 3,
+              "native": {
+                "outcome": "queued"
+              },
+              "data": {
+                "delivery_ref": "delivery-1",
+                "from_member_id": "alice",
+                "to_member_id": "bob",
+                "provider": "codex",
+                "running": 0,
+                "reserved": 1,
+                "cap": 1,
+                "position": 0,
+                "claimed": true,
+                "prior_state": "queued",
+                "block": "none",
+                "checks": {
+                  "live_sender": "passed",
+                  "grants": "passed",
+                  "ancestry": "passed",
+                  "project": "passed",
+                  "workspace": "passed"
+                },
+                "sender_binding": "matched",
+                "recipient_binding": "matched"
+              }
+            }
+          ]
+        }
+      },
+      {
+        "name": "drain_stale_agent_at_cap",
+        "caller": "observer",
+        "method": "shadow.submit",
+        "params": {
+          "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
+          "observations": [
+            {
+              "observation_id": "d-bound-a6",
+              "observed_at": 1050600,
+              "capture": {
+                "run_id": "run-drain-st",
+                "ordinal": 1
+              },
+              "kind": "fact",
+              "fact": "session_bound",
+              "data": {
+                "member_id": "alice",
+                "agent_ref": "agent-alice",
+                "provider": "codex",
+                "generation": 1
+              }
+            },
+            {
+              "observation_id": "d-bound-b6",
+              "observed_at": 1050600,
+              "capture": {
+                "run_id": "run-drain-st",
+                "ordinal": 2
+              },
+              "kind": "fact",
+              "fact": "session_bound",
+              "data": {
+                "member_id": "bob",
+                "agent_ref": "agent-bob",
+                "provider": "codex",
+                "generation": 1
+              }
+            },
+            {
+              "observation_id": "d-occ-st",
+              "observed_at": 1050600,
+              "capture": {
+                "run_id": "run-drain-st",
+                "ordinal": 3
+              },
+              "kind": "fact",
+              "fact": "occupancy",
+              "data": {
+                "member_id": "bob",
+                "agent_ref": "agent-bob-old",
+                "state": "running",
+                "reserved": false
+              }
+            },
+            {
+              "observation_id": "d-stale",
+              "observed_at": 1050600,
+              "capture": {
+                "run_id": "run-drain-st",
+                "ordinal": 4
+              },
+              "kind": "stage",
+              "attempt_id": "attempt-d-stale",
+              "operation": "drain",
+              "stage": "drain",
+              "policy_revision": 3,
+              "native": {
+                "outcome": "queued"
+              },
+              "data": {
+                "delivery_ref": "delivery-1",
+                "from_member_id": "alice",
+                "to_member_id": "bob",
+                "provider": "codex",
+                "running": 0,
+                "reserved": 1,
+                "cap": 1,
+                "position": 0,
+                "claimed": true,
+                "prior_state": "queued",
+                "block": "none",
+                "checks": {
+                  "live_sender": "passed",
+                  "grants": "passed",
+                  "ancestry": "passed",
+                  "project": "passed",
+                  "workspace": "passed"
+                },
+                "sender_binding": "matched",
+                "recipient_binding": "matched"
+              }
+            }
+          ]
+        }
+      },
+      {
+        "name": "drain_running_after_blocked",
+        "caller": "observer",
+        "method": "shadow.submit",
+        "params": {
+          "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
+          "observations": [
+            {
+              "observation_id": "d-bound-a7",
+              "observed_at": 1050700,
+              "capture": {
+                "run_id": "run-drain-b2",
+                "ordinal": 1
+              },
+              "kind": "fact",
+              "fact": "session_bound",
+              "data": {
+                "member_id": "alice",
+                "agent_ref": "agent-alice",
+                "provider": "codex",
+                "generation": 1
+              }
+            },
+            {
+              "observation_id": "d-bound-b7",
+              "observed_at": 1050700,
+              "capture": {
+                "run_id": "run-drain-b2",
+                "ordinal": 2
+              },
+              "kind": "fact",
+              "fact": "session_bound",
+              "data": {
+                "member_id": "bob",
+                "agent_ref": "agent-bob",
+                "provider": "codex",
+                "generation": 1
+              }
+            },
+            {
+              "observation_id": "d-occ-b2",
+              "observed_at": 1050700,
+              "capture": {
+                "run_id": "run-drain-b2",
+                "ordinal": 3
+              },
+              "kind": "fact",
+              "fact": "occupancy",
+              "data": {
+                "member_id": "bob",
+                "agent_ref": "agent-bob",
+                "state": "running",
+                "reserved": false
+              }
+            },
+            {
+              "observation_id": "d-b2",
+              "observed_at": 1050700,
+              "capture": {
+                "run_id": "run-drain-b2",
+                "ordinal": 4
+              },
+              "kind": "stage",
+              "attempt_id": "attempt-d-b2",
+              "operation": "drain",
+              "stage": "drain",
+              "policy_revision": 3,
+              "native": {
+                "outcome": "allow"
+              },
+              "data": {
+                "delivery_ref": "delivery-1",
+                "from_member_id": "alice",
+                "to_member_id": "bob",
+                "provider": "codex",
+                "running": 1,
+                "reserved": 0,
+                "cap": 1,
+                "position": 2,
+                "claimed": true,
+                "prior_state": "queued",
+                "block": "none",
+                "checks": {
+                  "live_sender": "passed",
+                  "grants": "passed",
+                  "ancestry": "passed",
+                  "project": "passed",
+                  "workspace": "passed"
+                },
+                "sender_binding": "matched",
+                "recipient_binding": "matched"
+              }
+            }
+          ]
+        }
+      },
+      {
+        "name": "drain_idle_after_blocked",
+        "caller": "observer",
+        "method": "shadow.submit",
+        "params": {
+          "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
+          "observations": [
+            {
+              "observation_id": "d-bound-a8",
+              "observed_at": 1050800,
+              "capture": {
+                "run_id": "run-drain-b2i",
+                "ordinal": 1
+              },
+              "kind": "fact",
+              "fact": "session_bound",
+              "data": {
+                "member_id": "alice",
+                "agent_ref": "agent-alice",
+                "provider": "codex",
+                "generation": 1
+              }
+            },
+            {
+              "observation_id": "d-bound-b8",
+              "observed_at": 1050800,
+              "capture": {
+                "run_id": "run-drain-b2i",
+                "ordinal": 2
+              },
+              "kind": "fact",
+              "fact": "session_bound",
+              "data": {
+                "member_id": "bob",
+                "agent_ref": "agent-bob",
+                "provider": "codex",
+                "generation": 1
+              }
+            },
+            {
+              "observation_id": "d-occ-b2i",
+              "observed_at": 1050800,
+              "capture": {
+                "run_id": "run-drain-b2i",
+                "ordinal": 3
+              },
+              "kind": "fact",
+              "fact": "occupancy",
+              "data": {
+                "member_id": "bob",
+                "agent_ref": "agent-bob",
+                "state": "idle",
+                "reserved": false
+              }
+            },
+            {
+              "observation_id": "d-b2i",
+              "observed_at": 1050800,
+              "capture": {
+                "run_id": "run-drain-b2i",
+                "ordinal": 4
+              },
+              "kind": "stage",
+              "attempt_id": "attempt-d-b2i",
+              "operation": "drain",
+              "stage": "drain",
+              "policy_revision": 3,
+              "native": {
+                "outcome": "queued"
+              },
+              "data": {
+                "delivery_ref": "delivery-1",
+                "from_member_id": "alice",
+                "to_member_id": "bob",
+                "provider": "codex",
+                "running": 1,
+                "reserved": 0,
+                "cap": 3,
+                "position": 2,
+                "claimed": true,
+                "prior_state": "queued",
+                "block": "fifo",
+                "checks": {
+                  "live_sender": "passed",
+                  "grants": "passed",
+                  "ancestry": "passed",
+                  "project": "passed",
+                  "workspace": "passed"
+                },
+                "sender_binding": "matched",
+                "recipient_binding": "matched"
+              }
+            }
+          ]
+        }
+      }
+    ]
+  },
+  "expected": {
+    "step_expectations": [
+      {
+        "name": "drain_running_at_cap",
+        "result": {
+          "results": [
+            {
+              "observation_id": "d-bound-a1",
+              "status": "recorded"
+            },
+            {
+              "observation_id": "d-bound-b1",
+              "status": "recorded"
+            },
+            {
+              "observation_id": "d-occ-r",
+              "status": "recorded"
+            },
+            {
+              "observation_id": "d-run",
+              "status": "recorded"
+            }
+          ]
+        },
+        "stage_classification_any": [
+          "match"
+        ]
+      },
+      {
+        "name": "drain_initializing_at_cap",
+        "result": {
+          "results": [
+            {
+              "observation_id": "d-bound-a2",
+              "status": "recorded"
+            },
+            {
+              "observation_id": "d-bound-b2",
+              "status": "recorded"
+            },
+            {
+              "observation_id": "d-occ-i",
+              "status": "recorded"
+            },
+            {
+              "observation_id": "d-init",
+              "status": "recorded"
+            }
+          ]
+        },
+        "stage_classification_any": [
+          "match"
+        ]
+      },
+      {
+        "name": "drain_awaiting_at_cap",
+        "result": {
+          "results": [
+            {
+              "observation_id": "d-bound-a3",
+              "status": "recorded"
+            },
+            {
+              "observation_id": "d-bound-b3",
+              "status": "recorded"
+            },
+            {
+              "observation_id": "d-occ-a",
+              "status": "recorded"
+            },
+            {
+              "observation_id": "d-await",
+              "status": "recorded"
+            }
+          ]
+        },
+        "stage_classification_any": [
+          "match"
+        ]
+      },
+      {
+        "name": "drain_sending_retry",
+        "result": {
+          "results": [
+            {
+              "observation_id": "d-bound-a4",
+              "status": "recorded"
+            },
+            {
+              "observation_id": "d-bound-b4",
+              "status": "recorded"
+            },
+            {
+              "observation_id": "d-occ-s",
+              "status": "recorded"
+            },
+            {
+              "observation_id": "d-send",
+              "status": "recorded"
+            }
+          ]
+        },
+        "stage_classification_any": [
+          "match"
+        ]
+      },
+      {
+        "name": "drain_ordinal_over_observed_at",
+        "result": {
+          "results": [
+            {
+              "observation_id": "d-bound-a5",
+              "status": "recorded"
+            },
+            {
+              "observation_id": "d-bound-b5",
+              "status": "recorded"
+            },
+            {
+              "observation_id": "d-occ-o1",
+              "status": "recorded"
+            },
+            {
+              "observation_id": "d-occ-o2",
+              "status": "recorded"
+            },
+            {
+              "observation_id": "d-order",
+              "status": "recorded"
+            }
+          ]
+        },
+        "stage_classification_any": [
+          "match"
+        ]
+      },
+      {
+        "name": "drain_stale_agent_at_cap",
+        "result": {
+          "results": [
+            {
+              "observation_id": "d-bound-a6",
+              "status": "recorded"
+            },
+            {
+              "observation_id": "d-bound-b6",
+              "status": "recorded"
+            },
+            {
+              "observation_id": "d-occ-st",
+              "status": "recorded"
+            },
+            {
+              "observation_id": "d-stale",
+              "status": "recorded"
+            }
+          ]
+        },
+        "stage_classification_any": [
+          "match"
+        ]
+      },
+      {
+        "name": "drain_running_after_blocked",
+        "result": {
+          "results": [
+            {
+              "observation_id": "d-bound-a7",
+              "status": "recorded"
+            },
+            {
+              "observation_id": "d-bound-b7",
+              "status": "recorded"
+            },
+            {
+              "observation_id": "d-occ-b2",
+              "status": "recorded"
+            },
+            {
+              "observation_id": "d-b2",
+              "status": "recorded"
+            }
+          ]
+        },
+        "stage_classification_any": [
+          "match"
+        ]
+      },
+      {
+        "name": "drain_idle_after_blocked",
+        "result": {
+          "results": [
+            {
+              "observation_id": "d-bound-a8",
+              "status": "recorded"
+            },
+            {
+              "observation_id": "d-bound-b8",
+              "status": "recorded"
+            },
+            {
+              "observation_id": "d-occ-b2i",
+              "status": "recorded"
+            },
+            {
+              "observation_id": "d-b2i",
+              "status": "recorded"
+            }
+          ]
+        },
+        "stage_classification_any": [
+          "match"
+        ]
+      }
+    ]
+  }
+}

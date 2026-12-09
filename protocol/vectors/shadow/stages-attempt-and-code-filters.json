@@ -1,0 +1,408 @@
+{
+  "id": "shadow-stages-attempt-and-code-filters",
+  "spec_section": "13.6",
+  "applies_to": "kernel",
+  "description": "P2-7 \u2014 shadow.stages filters by attempt_id (all stages of one attempt) and by code (a classification code or a missing-list entry); combined filters and pagination still apply; stage data is not returned.",
+  "input": {
+    "requires": "p2-7",
+    "fixture": {
+      "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+      "now_utc_ms": 1100000,
+      "principals": {
+        "operator": {
+          "kind": "operator",
+          "id": "op_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ]
+        },
+        "other_operator": {
+          "kind": "operator",
+          "id": "op_1123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ]
+        },
+        "observer": {
+          "kind": "observer",
+          "id": "obs_0123456789ABCDEFGHJKMNPQRS",
+          "operator": "op_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ]
+        },
+        "observer2": {
+          "kind": "observer",
+          "id": "obs_1123456789ABCDEFGHJKMNPQRS",
+          "operator": "op_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ]
+        },
+        "driver": {
+          "kind": "driver",
+          "id": "drv_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ]
+        },
+        "foreign_observer": {
+          "kind": "observer",
+          "id": "obs_3123456789ABCDEFGHJKMNPQRS",
+          "operator": "op_1123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ]
+        },
+        "unscoped_observer": {
+          "kind": "observer",
+          "id": "obs_4123456789ABCDEFGHJKMNPQRS",
+          "operator": "op_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": []
+        }
+      },
+      "policy": {
+        "format": 1,
+        "orchestrator_member_id": "lead",
+        "roles": [
+          {
+            "role_id": "orchestrator"
+          },
+          {
+            "role_id": "worker"
+          }
+        ],
+        "members": [
+          {
+            "member_id": "lead",
+            "role_id": "orchestrator",
+            "provider": "claude"
+          },
+          {
+            "member_id": "alice",
+            "role_id": "worker",
+            "provider": "codex"
+          },
+          {
+            "member_id": "bob",
+            "role_id": "worker",
+            "provider": "codex"
+          }
+        ],
+        "concurrency": {
+          "per_provider": {
+            "codex": 8
+          },
+          "expiry_minutes": 30
+        }
+      },
+      "policy_revision": 3,
+      "policy_committer": "op_0123456789ABCDEFGHJKMNPQRS"
+    },
+    "steps": [
+      {
+        "name": "open_open-filters",
+        "caller": "operator",
+        "method": "shadow.window.open",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "observer": "obs_0123456789ABCDEFGHJKMNPQRS",
+          "operation_id": "open-filters",
+          "policy_revision": 3,
+          "control_revision": 2,
+          "mode_revision": 1,
+          "trust": {
+            "host": "sandboxed",
+            "operator_approved_baseline": true,
+            "members_sandboxed": true
+          },
+          "observed_from": 940000,
+          "scope": {
+            "project_ref": "proj-ref",
+            "workspace_ref": "ws-ref"
+          }
+        },
+        "at_utc_ms": 1100000
+      },
+      {
+        "name": "attempt_a",
+        "caller": "observer",
+        "method": "shadow.submit",
+        "params": {
+          "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
+          "observations": [
+            {
+              "observation_id": "fa-1",
+              "observed_at": 1050000,
+              "capture": {
+                "run_id": "run-1",
+                "ordinal": 1
+              },
+              "kind": "stage",
+              "attempt_id": "attempt-a",
+              "operation": "direct_send",
+              "stage": "submit",
+              "policy_revision": 3,
+              "native": {
+                "outcome": "allow"
+              },
+              "data": {
+                "from_member_id": "alice",
+                "to_member_id": "bob",
+                "target_count": "one",
+                "thread_id": "thread-1",
+                "body_bytes": 120,
+                "summary_bytes": 5,
+                "checks": {
+                  "live_sender": "passed",
+                  "grants": "passed",
+                  "ancestry": "passed",
+                  "project": "passed",
+                  "workspace": "passed"
+                },
+                "label_routing": true,
+                "sender_binding": "matched",
+                "recipient_binding": "matched",
+                "recipient_occupancy": "idle",
+                "recipient_reserved": false
+              }
+            },
+            {
+              "observation_id": "fa-2",
+              "observed_at": 1050000,
+              "capture": {
+                "run_id": "run-1",
+                "ordinal": 2
+              },
+              "kind": "stage",
+              "attempt_id": "attempt-a",
+              "operation": "direct_send",
+              "stage": "handoff",
+              "policy_revision": 3,
+              "native": {
+                "outcome": "handed_off"
+              },
+              "data": {
+                "native_alias": 7,
+                "delivery_ref": "delivery-1",
+                "paseo_attempted": true,
+                "paseo_accepted": true
+              }
+            },
+            {
+              "observation_id": "fa-3",
+              "observed_at": 1050000,
+              "capture": {
+                "run_id": "run-1",
+                "ordinal": 3
+              },
+              "kind": "stage",
+              "attempt_id": "attempt-a",
+              "operation": "direct_send",
+              "stage": "outcome",
+              "policy_revision": 3,
+              "native": {
+                "outcome": "handed_off"
+              },
+              "data": {
+                "native_alias": 7,
+                "delivery_ref": "delivery-1",
+                "ledger_marker": "written"
+              }
+            }
+          ]
+        }
+      },
+      {
+        "name": "attempt_b",
+        "caller": "observer",
+        "method": "shadow.submit",
+        "params": {
+          "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
+          "observations": [
+            {
+              "observation_id": "fb-1",
+              "observed_at": 1050000,
+              "capture": {
+                "run_id": "run-1",
+                "ordinal": 4
+              },
+              "kind": "stage",
+              "attempt_id": "attempt-b",
+              "operation": "direct_send",
+              "stage": "submit",
+              "policy_revision": 3,
+              "native": {
+                "outcome": "allow"
+              },
+              "data": {
+                "from_member_id": "alice",
+                "to_member_id": "bob",
+                "target_count": "one",
+                "thread_id": "thread-1",
+                "body_bytes": 120,
+                "summary_bytes": 5,
+                "checks": {
+                  "live_sender": "passed",
+                  "grants": "passed",
+                  "ancestry": "passed",
+                  "project": "passed",
+                  "workspace": "passed"
+                },
+                "label_routing": true,
+                "sender_binding": "matched",
+                "recipient_binding": "matched",
+                "recipient_occupancy": "idle",
+                "recipient_reserved": false
+              }
+            }
+          ]
+        }
+      },
+      {
+        "name": "feed_code",
+        "caller": "observer",
+        "method": "shadow.submit",
+        "params": {
+          "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
+          "observations": [
+            {
+              "observation_id": "fc-1",
+              "observed_at": 1050000,
+              "capture": {
+                "run_id": "run-1",
+                "ordinal": 5
+              },
+              "kind": "stage",
+              "attempt_id": "attempt-fc",
+              "operation": "feed",
+              "stage": "outcome",
+              "policy_revision": 3,
+              "native": {
+                "outcome": "allow"
+              },
+              "data": {
+                "source": "available",
+                "project_ref": "proj-ref",
+                "workspace_ref": "other"
+              }
+            }
+          ]
+        }
+      },
+      {
+        "name": "stages_attempt_a",
+        "caller": "operator",
+        "method": "shadow.stages",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
+          "limit": 200,
+          "attempt_id": "attempt-a"
+        }
+      },
+      {
+        "name": "stages_code_scope",
+        "caller": "operator",
+        "method": "shadow.stages",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
+          "limit": 200,
+          "code": "scope_mismatch"
+        }
+      },
+      {
+        "name": "stages_combined",
+        "caller": "operator",
+        "method": "shadow.stages",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
+          "limit": 200,
+          "operation": "feed",
+          "code": "scope_mismatch"
+        }
+      }
+    ]
+  },
+  "expected": {
+    "step_expectations": [
+      {
+        "name": "open_open-filters",
+        "result": {
+          "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
+          "opened_at": 1100000
+        }
+      },
+      {
+        "name": "attempt_a",
+        "result": {
+          "results": [
+            {
+              "observation_id": "fa-1",
+              "status": "recorded"
+            },
+            {
+              "observation_id": "fa-2",
+              "status": "recorded"
+            },
+            {
+              "observation_id": "fa-3",
+              "status": "recorded"
+            }
+          ]
+        }
+      },
+      {
+        "name": "attempt_b",
+        "result": {
+          "results": [
+            {
+              "observation_id": "fb-1",
+              "status": "recorded"
+            }
+          ]
+        }
+      },
+      {
+        "name": "feed_code",
+        "result": {
+          "results": [
+            {
+              "observation_id": "fc-1",
+              "status": "recorded"
+            }
+          ]
+        },
+        "stage_classification_any": [
+          "mismatch"
+        ],
+        "stage_code_any": [
+          "scope_mismatch"
+        ]
+      },
+      {
+        "name": "stages_attempt_a",
+        "stage_count": 3,
+        "stage_attempts": [
+          "attempt-a"
+        ]
+      },
+      {
+        "name": "stages_code_scope",
+        "stage_count": 1,
+        "stage_observation_ids": [
+          "fc-1"
+        ]
+      },
+      {
+        "name": "stages_combined",
+        "stage_count": 1,
+        "stage_observation_ids": [
+          "fc-1"
+        ]
+      }
+    ]
+  }
+}

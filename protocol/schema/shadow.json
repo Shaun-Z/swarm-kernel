@@ -36,6 +36,23 @@
       "maxLength": 128,
       "pattern": "^[A-Za-z0-9._:-]+$"
     },
+    "window_scope": {
+      "description": "The Project and Workspace placement a window protects, supplied by the operator with the same trust as the policy baseline (SPEC §13.3); the kernel's reference for the feed and status evaluators.",
+      "type": "object",
+      "properties": {
+        "project_ref": {
+          "$ref": "#/$defs/opaque_ref"
+        },
+        "workspace_ref": {
+          "$ref": "#/$defs/opaque_ref"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "project_ref",
+        "workspace_ref"
+      ]
+    },
     "check": {
       "description": "Whether the native path ran a check, and its result.",
       "enum": [
@@ -523,6 +540,13 @@
         "claimed": {
           "type": "boolean"
         },
+        "prior_state": {
+          "description": "The native item's state before this drain: `sending` is a retry that already holds a slot, evaluated as allow after authorization with no cap or FIFO check (SPEC §13.5).",
+          "enum": [
+            "queued",
+            "sending"
+          ]
+        },
         "block": {
           "enum": [
             "none",
@@ -578,7 +602,8 @@
       },
       "additionalProperties": false,
       "required": [
-        "delivery_ref"
+        "delivery_ref",
+        "prior_state"
       ]
     },
     "stage.expiry": {
@@ -893,6 +918,34 @@
         },
         "providers": {
           "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+        },
+        "provider_counts": {
+          "description": "Per-provider counts of the native status projection (providerCounts), at most one entry per provider; `cap` is the native per-provider limit when one is configured. Compared by the status evaluator (SPEC §13.5); `queued` is an observed effect.",
+          "type": "array",
+          "maxItems": 32,
+          "items": {
+            "type": "object",
+            "properties": {
+              "provider": {
+                "$ref": "urn:swarm-kernel:0.1:common#/$defs/provider"
+              },
+              "running": {
+                "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+              },
+              "queued": {
+                "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+              },
+              "cap": {
+                "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "provider",
+              "running",
+              "queued"
+            ]
+          }
         },
         "source": {
           "enum": [
@@ -2404,6 +2457,9 @@
         "trust": {
           "$ref": "#/$defs/trust"
         },
+        "scope": {
+          "$ref": "#/$defs/window_scope"
+        },
         "observed_from": {
           "$ref": "urn:swarm-kernel:0.1:common#/$defs/timestamp_ms",
           "description": "Optional; at most 600,000 ms before the open (runtime check). Observations captured from this instant are accepted."
@@ -2811,6 +2867,13 @@
             "recorded_only"
           ]
         },
+        "attempt_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/idempotency_key"
+        },
+        "code": {
+          "$ref": "#/$defs/code",
+          "description": "Rows whose classification code, or one of whose missing inputs, equals this code."
+        },
         "cursor": {
           "$ref": "urn:swarm-kernel:0.1:common#/$defs/cursor"
         },
@@ -2906,7 +2969,7 @@
               },
               "comparator_version": {
                 "type": "string",
-                "maxLength": 64
+                "pattern": "^[A-Za-z0-9._:/+-]{1,64}$"
               },
               "fact_high_water": {
                 "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
@@ -3217,7 +3280,7 @@
         },
         "comparator_version": {
           "type": "string",
-          "maxLength": 64
+          "pattern": "^[A-Za-z0-9._:/+-]{1,64}$"
         },
         "baseline_trusted": {
           "type": "boolean"
@@ -3240,6 +3303,9 @@
         },
         "observed_from": {
           "$ref": "urn:swarm-kernel:0.1:common#/$defs/timestamp_ms"
+        },
+        "scope": {
+          "$ref": "#/$defs/window_scope"
         },
         "open_operation_id": {
           "$ref": "urn:swarm-kernel:0.1:common#/$defs/idempotency_key"

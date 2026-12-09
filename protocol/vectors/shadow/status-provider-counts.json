@@ -1,0 +1,1243 @@
+{
+  "id": "shadow-status-provider-counts",
+  "spec_section": "13.5",
+  "applies_to": "kernel",
+  "description": "P2-7 \u2014 status pairs only when the scope matches and provider_counts is present; the provider set must equal the per_provider keys plus the providers of live-bound policy members (provider_set_differs), each cap must equal the policy cap in both directions: a capped provider whose native cap is missing and an uncapped provider whose native cap is present both differ (cap_differs), running must equal the busy policy members of that provider with matching session_bound facts (running_differs), any live-bound member without an occupancy fact is incomplete/facts_missing, a live member outside the policy is incomplete/policy_stale, absent provider_counts is incomplete/provider_counts, and duplicate provider entries are invalid_params.",
+  "input": {
+    "requires": "p2-7",
+    "fixture": {
+      "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+      "now_utc_ms": 1100000,
+      "principals": {
+        "operator": {
+          "kind": "operator",
+          "id": "op_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ]
+        },
+        "other_operator": {
+          "kind": "operator",
+          "id": "op_1123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ]
+        },
+        "observer": {
+          "kind": "observer",
+          "id": "obs_0123456789ABCDEFGHJKMNPQRS",
+          "operator": "op_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ]
+        },
+        "observer2": {
+          "kind": "observer",
+          "id": "obs_1123456789ABCDEFGHJKMNPQRS",
+          "operator": "op_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ]
+        },
+        "driver": {
+          "kind": "driver",
+          "id": "drv_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ]
+        },
+        "foreign_observer": {
+          "kind": "observer",
+          "id": "obs_3123456789ABCDEFGHJKMNPQRS",
+          "operator": "op_1123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ]
+        },
+        "unscoped_observer": {
+          "kind": "observer",
+          "id": "obs_4123456789ABCDEFGHJKMNPQRS",
+          "operator": "op_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": []
+        }
+      },
+      "policy": {
+        "format": 1,
+        "orchestrator_member_id": "lead",
+        "roles": [
+          {
+            "role_id": "orchestrator"
+          },
+          {
+            "role_id": "worker"
+          }
+        ],
+        "members": [
+          {
+            "member_id": "lead",
+            "role_id": "orchestrator",
+            "provider": "claude"
+          },
+          {
+            "member_id": "alice",
+            "role_id": "worker",
+            "provider": "codex"
+          },
+          {
+            "member_id": "bob",
+            "role_id": "worker",
+            "provider": "codex"
+          }
+        ],
+        "concurrency": {
+          "per_provider": {
+            "codex": 8
+          },
+          "expiry_minutes": 30
+        }
+      },
+      "policy_revision": 3,
+      "policy_committer": "op_0123456789ABCDEFGHJKMNPQRS"
+    },
+    "steps": [
+      {
+        "name": "open_open-status",
+        "caller": "operator",
+        "method": "shadow.window.open",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "observer": "obs_0123456789ABCDEFGHJKMNPQRS",
+          "operation_id": "open-status",
+          "policy_revision": 3,
+          "control_revision": 2,
+          "mode_revision": 1,
+          "trust": {
+            "host": "sandboxed",
+            "operator_approved_baseline": true,
+            "members_sandboxed": true
+          },
+          "observed_from": 940000,
+          "scope": {
+            "project_ref": "proj-ref",
+            "workspace_ref": "ws-ref"
+          }
+        },
+        "at_utc_ms": 1100000
+      },
+      {
+        "name": "status_facts",
+        "caller": "observer",
+        "method": "shadow.submit",
+        "params": {
+          "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
+          "observations": [
+            {
+              "observation_id": "b-lead",
+              "observed_at": 1050000,
+              "capture": {
+                "run_id": "run-1",
+                "ordinal": 1
+              },
+              "kind": "fact",
+              "fact": "session_bound",
+              "data": {
+                "member_id": "lead",
+                "agent_ref": "agent-lead",
+                "provider": "codex",
+                "generation": 1
+              }
+            },
+            {
+              "observation_id": "b-alice",
+              "observed_at": 1050000,
+              "capture": {
+                "run_id": "run-1",
+                "ordinal": 2
+              },
+              "kind": "fact",
+              "fact": "session_bound",
+              "data": {
+                "member_id": "alice",
+                "agent_ref": "agent-alice",
+                "provider": "codex",
+                "generation": 1
+              }
+            },
+            {
+              "observation_id": "b-bob",
+              "observed_at": 1050000,
+              "capture": {
+                "run_id": "run-1",
+                "ordinal": 3
+              },
+              "kind": "fact",
+              "fact": "session_bound",
+              "data": {
+                "member_id": "bob",
+                "agent_ref": "agent-bob",
+                "provider": "codex",
+                "generation": 1
+              }
+            },
+            {
+              "observation_id": "o-lead",
+              "observed_at": 1050000,
+              "capture": {
+                "run_id": "run-1",
+                "ordinal": 4
+              },
+              "kind": "fact",
+              "fact": "occupancy",
+              "data": {
+                "member_id": "lead",
+                "agent_ref": "agent-lead",
+                "state": "idle",
+                "reserved": false
+              }
+            },
+            {
+              "observation_id": "o-alice",
+              "observed_at": 1050000,
+              "capture": {
+                "run_id": "run-1",
+                "ordinal": 5
+              },
+              "kind": "fact",
+              "fact": "occupancy",
+              "data": {
+                "member_id": "alice",
+                "agent_ref": "agent-alice",
+                "state": "running",
+                "reserved": false
+              }
+            },
+            {
+              "observation_id": "o-bob",
+              "observed_at": 1050000,
+              "capture": {
+                "run_id": "run-1",
+                "ordinal": 6
+              },
+              "kind": "fact",
+              "fact": "occupancy",
+              "data": {
+                "member_id": "bob",
+                "agent_ref": "agent-bob",
+                "state": "running",
+                "reserved": false
+              }
+            }
+          ]
+        }
+      },
+      {
+        "name": "status_match",
+        "caller": "observer",
+        "method": "shadow.submit",
+        "params": {
+          "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
+          "observations": [
+            {
+              "observation_id": "status-1",
+              "observed_at": 1050000,
+              "capture": {
+                "run_id": "run-1",
+                "ordinal": 7
+              },
+              "kind": "stage",
+              "attempt_id": "attempt-status-1",
+              "operation": "status",
+              "stage": "outcome",
+              "policy_revision": 3,
+              "native": {
+                "outcome": "allow"
+              },
+              "data": {
+                "source": "available",
+                "project_ref": "proj-ref",
+                "workspace_ref": "ws-ref",
+                "provider_counts": [
+                  {
+                    "provider": "claude",
+                    "running": 0,
+                    "queued": 0
+                  },
+                  {
+                    "provider": "codex",
+                    "running": 2,
+                    "queued": 0,
+                    "cap": 8
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      },
+      {
+        "name": "status_provider_set",
+        "caller": "observer",
+        "method": "shadow.submit",
+        "params": {
+          "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
+          "observations": [
+            {
+              "observation_id": "status-2",
+              "observed_at": 1050000,
+              "capture": {
+                "run_id": "run-1",
+                "ordinal": 8
+              },
+              "kind": "stage",
+              "attempt_id": "attempt-status-2",
+              "operation": "status",
+              "stage": "outcome",
+              "policy_revision": 3,
+              "native": {
+                "outcome": "allow"
+              },
+              "data": {
+                "source": "available",
+                "project_ref": "proj-ref",
+                "workspace_ref": "ws-ref",
+                "provider_counts": [
+                  {
+                    "provider": "codex",
+                    "running": 2,
+                    "queued": 0,
+                    "cap": 8
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      },
+      {
+        "name": "status_cap",
+        "caller": "observer",
+        "method": "shadow.submit",
+        "params": {
+          "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
+          "observations": [
+            {
+              "observation_id": "status-3",
+              "observed_at": 1050000,
+              "capture": {
+                "run_id": "run-1",
+                "ordinal": 9
+              },
+              "kind": "stage",
+              "attempt_id": "attempt-status-3",
+              "operation": "status",
+              "stage": "outcome",
+              "policy_revision": 3,
+              "native": {
+                "outcome": "allow"
+              },
+              "data": {
+                "source": "available",
+                "project_ref": "proj-ref",
+                "workspace_ref": "ws-ref",
+                "provider_counts": [
+                  {
+                    "provider": "claude",
+                    "running": 0,
+                    "queued": 0
+                  },
+                  {
+                    "provider": "codex",
+                    "running": 2,
+                    "queued": 0,
+                    "cap": 7
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      },
+      {
+        "name": "status_running",
+        "caller": "observer",
+        "method": "shadow.submit",
+        "params": {
+          "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
+          "observations": [
+            {
+              "observation_id": "status-4",
+              "observed_at": 1050000,
+              "capture": {
+                "run_id": "run-1",
+                "ordinal": 10
+              },
+              "kind": "stage",
+              "attempt_id": "attempt-status-4",
+              "operation": "status",
+              "stage": "outcome",
+              "policy_revision": 3,
+              "native": {
+                "outcome": "allow"
+              },
+              "data": {
+                "source": "available",
+                "project_ref": "proj-ref",
+                "workspace_ref": "ws-ref",
+                "provider_counts": [
+                  {
+                    "provider": "claude",
+                    "running": 0,
+                    "queued": 0
+                  },
+                  {
+                    "provider": "codex",
+                    "running": 1,
+                    "queued": 0,
+                    "cap": 8
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      },
+      {
+        "name": "status_absent_counts",
+        "caller": "observer",
+        "method": "shadow.submit",
+        "params": {
+          "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
+          "observations": [
+            {
+              "observation_id": "status-5",
+              "observed_at": 1050000,
+              "capture": {
+                "run_id": "run-1",
+                "ordinal": 11
+              },
+              "kind": "stage",
+              "attempt_id": "attempt-status-5",
+              "operation": "status",
+              "stage": "outcome",
+              "policy_revision": 3,
+              "native": {
+                "outcome": "allow"
+              },
+              "data": {
+                "source": "available",
+                "project_ref": "proj-ref",
+                "workspace_ref": "ws-ref"
+              }
+            }
+          ]
+        }
+      },
+      {
+        "name": "status_duplicate_provider",
+        "caller": "observer",
+        "method": "shadow.submit",
+        "params": {
+          "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
+          "observations": [
+            {
+              "observation_id": "status-6",
+              "observed_at": 1050000,
+              "capture": {
+                "run_id": "run-1",
+                "ordinal": 12
+              },
+              "kind": "stage",
+              "attempt_id": "attempt-status-6",
+              "operation": "status",
+              "stage": "outcome",
+              "policy_revision": 3,
+              "native": {
+                "outcome": "allow"
+              },
+              "data": {
+                "source": "available",
+                "project_ref": "proj-ref",
+                "workspace_ref": "ws-ref",
+                "provider_counts": [
+                  {
+                    "provider": "codex",
+                    "running": 2,
+                    "queued": 0,
+                    "cap": 8
+                  },
+                  {
+                    "provider": "codex",
+                    "running": 2,
+                    "queued": 0,
+                    "cap": 8
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      },
+      {
+        "name": "status_cap_missing",
+        "caller": "observer",
+        "method": "shadow.submit",
+        "params": {
+          "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
+          "observations": [
+            {
+              "observation_id": "status-cap-missing",
+              "observed_at": 1050000,
+              "capture": {
+                "run_id": "run-1",
+                "ordinal": 13
+              },
+              "kind": "stage",
+              "attempt_id": "attempt-status-cap-missing",
+              "operation": "status",
+              "stage": "outcome",
+              "policy_revision": 3,
+              "native": {
+                "outcome": "allow"
+              },
+              "data": {
+                "source": "available",
+                "project_ref": "proj-ref",
+                "workspace_ref": "ws-ref",
+                "provider_counts": [
+                  {
+                    "provider": "claude",
+                    "running": 0,
+                    "queued": 0
+                  },
+                  {
+                    "provider": "codex",
+                    "running": 2,
+                    "queued": 0
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      },
+      {
+        "name": "status_cap_uncapped",
+        "caller": "observer",
+        "method": "shadow.submit",
+        "params": {
+          "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
+          "observations": [
+            {
+              "observation_id": "status-cap-uncapped",
+              "observed_at": 1050000,
+              "capture": {
+                "run_id": "run-1",
+                "ordinal": 14
+              },
+              "kind": "stage",
+              "attempt_id": "attempt-status-cap-uncapped",
+              "operation": "status",
+              "stage": "outcome",
+              "policy_revision": 3,
+              "native": {
+                "outcome": "allow"
+              },
+              "data": {
+                "source": "available",
+                "project_ref": "proj-ref",
+                "workspace_ref": "ws-ref",
+                "provider_counts": [
+                  {
+                    "provider": "claude",
+                    "running": 0,
+                    "queued": 0,
+                    "cap": 2
+                  },
+                  {
+                    "provider": "codex",
+                    "running": 2,
+                    "queued": 0,
+                    "cap": 8
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      },
+      {
+        "name": "status_facts_stale",
+        "caller": "observer",
+        "method": "shadow.submit",
+        "params": {
+          "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
+          "observations": [
+            {
+              "observation_id": "b-stale",
+              "observed_at": 1050000,
+              "capture": {
+                "run_id": "run-1",
+                "ordinal": 15
+              },
+              "kind": "fact",
+              "fact": "session_bound",
+              "data": {
+                "member_id": "dave",
+                "agent_ref": "agent-dave",
+                "provider": "codex",
+                "generation": 1
+              }
+            }
+          ]
+        }
+      },
+      {
+        "name": "status_policy_stale",
+        "caller": "observer",
+        "method": "shadow.submit",
+        "params": {
+          "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
+          "observations": [
+            {
+              "observation_id": "status-stale",
+              "observed_at": 1050000,
+              "capture": {
+                "run_id": "run-1",
+                "ordinal": 16
+              },
+              "kind": "stage",
+              "attempt_id": "attempt-status-stale",
+              "operation": "status",
+              "stage": "outcome",
+              "policy_revision": 3,
+              "native": {
+                "outcome": "allow"
+              },
+              "data": {
+                "source": "available",
+                "project_ref": "proj-ref",
+                "workspace_ref": "ws-ref",
+                "provider_counts": [
+                  {
+                    "provider": "claude",
+                    "running": 0,
+                    "queued": 0
+                  },
+                  {
+                    "provider": "codex",
+                    "running": 2,
+                    "queued": 0,
+                    "cap": 8
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      },
+      {
+        "name": "open_open-status-fresh",
+        "caller": "operator",
+        "method": "shadow.window.open",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "observer": "obs_0123456789ABCDEFGHJKMNPQRS",
+          "operation_id": "open-status-fresh",
+          "policy_revision": 3,
+          "control_revision": 2,
+          "mode_revision": 1,
+          "trust": {
+            "host": "sandboxed",
+            "operator_approved_baseline": true,
+            "members_sandboxed": true
+          },
+          "observed_from": 940000,
+          "scope": {
+            "project_ref": "proj-ref",
+            "workspace_ref": "ws-ref"
+          }
+        },
+        "at_utc_ms": 1100000
+      },
+      {
+        "name": "status_facts_partial",
+        "caller": "observer",
+        "method": "shadow.submit",
+        "params": {
+          "window_id": "win_1123456789ABCDEFGHJKMNPQRS",
+          "observations": [
+            {
+              "observation_id": "b2-lead",
+              "observed_at": 1050000,
+              "capture": {
+                "run_id": "run-1",
+                "ordinal": 1
+              },
+              "kind": "fact",
+              "fact": "session_bound",
+              "data": {
+                "member_id": "lead",
+                "agent_ref": "agent-lead",
+                "provider": "codex",
+                "generation": 1
+              }
+            },
+            {
+              "observation_id": "b2-alice",
+              "observed_at": 1050000,
+              "capture": {
+                "run_id": "run-1",
+                "ordinal": 2
+              },
+              "kind": "fact",
+              "fact": "session_bound",
+              "data": {
+                "member_id": "alice",
+                "agent_ref": "agent-alice",
+                "provider": "codex",
+                "generation": 1
+              }
+            },
+            {
+              "observation_id": "b2-bob",
+              "observed_at": 1050000,
+              "capture": {
+                "run_id": "run-1",
+                "ordinal": 3
+              },
+              "kind": "fact",
+              "fact": "session_bound",
+              "data": {
+                "member_id": "bob",
+                "agent_ref": "agent-bob",
+                "provider": "codex",
+                "generation": 1
+              }
+            },
+            {
+              "observation_id": "o2-lead",
+              "observed_at": 1050000,
+              "capture": {
+                "run_id": "run-1",
+                "ordinal": 4
+              },
+              "kind": "fact",
+              "fact": "occupancy",
+              "data": {
+                "member_id": "lead",
+                "agent_ref": "agent-lead",
+                "state": "idle",
+                "reserved": false
+              }
+            },
+            {
+              "observation_id": "o2-alice",
+              "observed_at": 1050000,
+              "capture": {
+                "run_id": "run-1",
+                "ordinal": 5
+              },
+              "kind": "fact",
+              "fact": "occupancy",
+              "data": {
+                "member_id": "alice",
+                "agent_ref": "agent-alice",
+                "state": "running",
+                "reserved": false
+              }
+            }
+          ]
+        }
+      },
+      {
+        "name": "status_facts_missing",
+        "caller": "observer",
+        "method": "shadow.submit",
+        "params": {
+          "window_id": "win_1123456789ABCDEFGHJKMNPQRS",
+          "observations": [
+            {
+              "observation_id": "status-7",
+              "observed_at": 1050000,
+              "capture": {
+                "run_id": "run-1",
+                "ordinal": 5
+              },
+              "kind": "stage",
+              "attempt_id": "attempt-status-7",
+              "operation": "status",
+              "stage": "outcome",
+              "policy_revision": 3,
+              "native": {
+                "outcome": "allow"
+              },
+              "data": {
+                "source": "available",
+                "project_ref": "proj-ref",
+                "workspace_ref": "ws-ref",
+                "provider_counts": [
+                  {
+                    "provider": "claude",
+                    "running": 0,
+                    "queued": 0
+                  },
+                  {
+                    "provider": "codex",
+                    "running": 2,
+                    "queued": 0,
+                    "cap": 8
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      },
+      {
+        "name": "open_open-status-live",
+        "caller": "operator",
+        "method": "shadow.window.open",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "observer": "obs_0123456789ABCDEFGHJKMNPQRS",
+          "operation_id": "open-status-live",
+          "policy_revision": 3,
+          "control_revision": 2,
+          "mode_revision": 1,
+          "trust": {
+            "host": "sandboxed",
+            "operator_approved_baseline": true,
+            "members_sandboxed": true
+          },
+          "observed_from": 940000,
+          "scope": {
+            "project_ref": "proj-ref",
+            "workspace_ref": "ws-ref"
+          }
+        },
+        "at_utc_ms": 1100000
+      },
+      {
+        "name": "status_facts_live",
+        "caller": "observer",
+        "method": "shadow.submit",
+        "params": {
+          "window_id": "win_2123456789ABCDEFGHJKMNPQRS",
+          "observations": [
+            {
+              "observation_id": "b3-alice",
+              "observed_at": 1050000,
+              "capture": {
+                "run_id": "run-1",
+                "ordinal": 1
+              },
+              "kind": "fact",
+              "fact": "session_bound",
+              "data": {
+                "member_id": "alice",
+                "agent_ref": "agent-alice",
+                "provider": "codex",
+                "generation": 1
+              }
+            },
+            {
+              "observation_id": "o3-alice",
+              "observed_at": 1050000,
+              "capture": {
+                "run_id": "run-1",
+                "ordinal": 2
+              },
+              "kind": "fact",
+              "fact": "occupancy",
+              "data": {
+                "member_id": "alice",
+                "agent_ref": "agent-alice",
+                "state": "idle",
+                "reserved": false
+              }
+            }
+          ]
+        }
+      },
+      {
+        "name": "status_live_set_match",
+        "caller": "observer",
+        "method": "shadow.submit",
+        "params": {
+          "window_id": "win_2123456789ABCDEFGHJKMNPQRS",
+          "observations": [
+            {
+              "observation_id": "status-live-match",
+              "observed_at": 1050000,
+              "capture": {
+                "run_id": "run-1",
+                "ordinal": 3
+              },
+              "kind": "stage",
+              "attempt_id": "attempt-status-live-match",
+              "operation": "status",
+              "stage": "outcome",
+              "policy_revision": 3,
+              "native": {
+                "outcome": "allow"
+              },
+              "data": {
+                "source": "available",
+                "project_ref": "proj-ref",
+                "workspace_ref": "ws-ref",
+                "provider_counts": [
+                  {
+                    "provider": "codex",
+                    "running": 0,
+                    "queued": 0,
+                    "cap": 8
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      },
+      {
+        "name": "status_live_extra_provider",
+        "caller": "observer",
+        "method": "shadow.submit",
+        "params": {
+          "window_id": "win_2123456789ABCDEFGHJKMNPQRS",
+          "observations": [
+            {
+              "observation_id": "status-live-extra",
+              "observed_at": 1050000,
+              "capture": {
+                "run_id": "run-1",
+                "ordinal": 4
+              },
+              "kind": "stage",
+              "attempt_id": "attempt-status-live-extra",
+              "operation": "status",
+              "stage": "outcome",
+              "policy_revision": 3,
+              "native": {
+                "outcome": "allow"
+              },
+              "data": {
+                "source": "available",
+                "project_ref": "proj-ref",
+                "workspace_ref": "ws-ref",
+                "provider_counts": [
+                  {
+                    "provider": "claude",
+                    "running": 0,
+                    "queued": 0
+                  },
+                  {
+                    "provider": "codex",
+                    "running": 0,
+                    "queued": 0,
+                    "cap": 8
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      }
+    ]
+  },
+  "expected": {
+    "step_expectations": [
+      {
+        "name": "open_open-status",
+        "result": {
+          "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
+          "opened_at": 1100000
+        }
+      },
+      {
+        "name": "status_facts",
+        "result": {
+          "results": [
+            {
+              "observation_id": "b-lead",
+              "status": "recorded"
+            },
+            {
+              "observation_id": "b-alice",
+              "status": "recorded"
+            },
+            {
+              "observation_id": "b-bob",
+              "status": "recorded"
+            },
+            {
+              "observation_id": "o-lead",
+              "status": "recorded"
+            },
+            {
+              "observation_id": "o-alice",
+              "status": "recorded"
+            },
+            {
+              "observation_id": "o-bob",
+              "status": "recorded"
+            }
+          ]
+        }
+      },
+      {
+        "name": "status_match",
+        "result": {
+          "results": [
+            {
+              "observation_id": "status-1",
+              "status": "recorded"
+            }
+          ]
+        },
+        "stage_classification_any": [
+          "match"
+        ]
+      },
+      {
+        "name": "status_provider_set",
+        "result": {
+          "results": [
+            {
+              "observation_id": "status-2",
+              "status": "recorded"
+            }
+          ]
+        },
+        "stage_classification_any": [
+          "mismatch"
+        ],
+        "stage_code_any": [
+          "provider_set_differs"
+        ]
+      },
+      {
+        "name": "status_cap",
+        "result": {
+          "results": [
+            {
+              "observation_id": "status-3",
+              "status": "recorded"
+            }
+          ]
+        },
+        "stage_classification_any": [
+          "mismatch"
+        ],
+        "stage_code_any": [
+          "cap_differs"
+        ]
+      },
+      {
+        "name": "status_running",
+        "result": {
+          "results": [
+            {
+              "observation_id": "status-4",
+              "status": "recorded"
+            }
+          ]
+        },
+        "stage_classification_any": [
+          "mismatch"
+        ],
+        "stage_code_any": [
+          "running_differs"
+        ]
+      },
+      {
+        "name": "status_absent_counts",
+        "result": {
+          "results": [
+            {
+              "observation_id": "status-5",
+              "status": "recorded"
+            }
+          ]
+        },
+        "stage_classification_any": [
+          "incomplete"
+        ],
+        "stage_missing_contains": [
+          "provider_counts"
+        ]
+      },
+      {
+        "name": "status_duplicate_provider",
+        "error_code": "invalid_params"
+      },
+      {
+        "name": "status_cap_missing",
+        "result": {
+          "results": [
+            {
+              "observation_id": "status-cap-missing",
+              "status": "recorded"
+            }
+          ]
+        },
+        "stage_classification_any": [
+          "mismatch"
+        ],
+        "stage_code_any": [
+          "cap_differs"
+        ]
+      },
+      {
+        "name": "status_cap_uncapped",
+        "result": {
+          "results": [
+            {
+              "observation_id": "status-cap-uncapped",
+              "status": "recorded"
+            }
+          ]
+        },
+        "stage_classification_any": [
+          "mismatch"
+        ],
+        "stage_code_any": [
+          "cap_differs"
+        ]
+      },
+      {
+        "name": "status_facts_stale",
+        "result": {
+          "results": [
+            {
+              "observation_id": "b-stale",
+              "status": "recorded"
+            }
+          ]
+        }
+      },
+      {
+        "name": "status_policy_stale",
+        "result": {
+          "results": [
+            {
+              "observation_id": "status-stale",
+              "status": "recorded"
+            }
+          ]
+        },
+        "stage_classification_any": [
+          "incomplete"
+        ],
+        "stage_missing_contains": [
+          "policy_stale"
+        ]
+      },
+      {
+        "name": "open_open-status-fresh",
+        "result": {
+          "window_id": "win_1123456789ABCDEFGHJKMNPQRS",
+          "opened_at": 1100000,
+          "closed_window_id": "win_0123456789ABCDEFGHJKMNPQRS"
+        }
+      },
+      {
+        "name": "status_facts_partial",
+        "result": {
+          "results": [
+            {
+              "observation_id": "b2-lead",
+              "status": "recorded"
+            },
+            {
+              "observation_id": "b2-alice",
+              "status": "recorded"
+            },
+            {
+              "observation_id": "b2-bob",
+              "status": "recorded"
+            },
+            {
+              "observation_id": "o2-lead",
+              "status": "recorded"
+            },
+            {
+              "observation_id": "o2-alice",
+              "status": "recorded"
+            }
+          ]
+        }
+      },
+      {
+        "name": "status_facts_missing",
+        "result": {
+          "results": [
+            {
+              "observation_id": "status-7",
+              "status": "recorded"
+            }
+          ]
+        },
+        "stage_classification_any": [
+          "incomplete"
+        ],
+        "stage_missing_contains": [
+          "facts_missing"
+        ]
+      },
+      {
+        "name": "open_open-status-live",
+        "result": {
+          "window_id": "win_2123456789ABCDEFGHJKMNPQRS",
+          "opened_at": 1100000,
+          "closed_window_id": "win_1123456789ABCDEFGHJKMNPQRS"
+        }
+      },
+      {
+        "name": "status_facts_live",
+        "result": {
+          "results": [
+            {
+              "observation_id": "b3-alice",
+              "status": "recorded"
+            },
+            {
+              "observation_id": "o3-alice",
+              "status": "recorded"
+            }
+          ]
+        }
+      },
+      {
+        "name": "status_live_set_match",
+        "result": {
+          "results": [
+            {
+              "observation_id": "status-live-match",
+              "status": "recorded"
+            }
+          ]
+        },
+        "stage_classification_any": [
+          "match"
+        ]
+      },
+      {
+        "name": "status_live_extra_provider",
+        "result": {
+          "results": [
+            {
+              "observation_id": "status-live-extra",
+              "status": "recorded"
+            }
+          ]
+        },
+        "stage_classification_any": [
+          "mismatch"
+        ],
+        "stage_code_any": [
+          "provider_set_differs"
+        ]
+      }
+    ]
+  }
+}

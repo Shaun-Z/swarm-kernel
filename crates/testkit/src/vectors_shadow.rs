@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 use serde_json::{Map, Value, json};
 use swarm_kernel_core::ids::{ObserverId, OperatorId, WindowId};
 use swarm_kernel_core::shadow::{
-    AggregateKey, CaptureRow, GapRow, ShadowBatch, WindowRecord, WindowState,
+    AggregateKey, CaptureRow, GapRow, ShadowBatch, WindowRecord, WindowScope, WindowState,
 };
 use swarm_kernel_core::traits::{Clock, OperationKey, OperationRecord, PrincipalRef, WallMs};
 use swarm_kernel_proto::handshake::Version;
@@ -176,6 +176,13 @@ fn seed_window<S: FixtureStore>(
         observations: 0,
         facts: 0,
         simulated_seq: 0,
+        scope: match w.get("scope") {
+            Some(sc) => Some(WindowScope {
+                project_ref: text(sc, "project_ref")?.to_owned(),
+                workspace_ref: text(sc, "workspace_ref")?.to_owned(),
+            }),
+            None => None,
+        },
     };
     let op = OperationRecord {
         key: OperationKey {
@@ -446,6 +453,7 @@ fn steps<S: FixtureStore>(v: &Vector) -> Out {
             return Err(format!("{name}: no step expectation"));
         };
         expect_response(name, method, &r, w, &mut binds, &mut diffs);
+        expect_stages(&mut h, name, method, &params, &r, w, &mut diffs)?;
     }
     // `input_notes` documents the vector; it is never an adapter assertion.
     let checked = ["step_expectations", "input_notes"];
@@ -586,6 +594,148 @@ fn expect_response(
         (None, _) => diffs.push(format!("{name}: refused with {:?}", r.code())),
         (Some(_), None) => {}
     }
+}
+
+/// Step expectation keys the adapter executes; any other key fails the vector, so
+/// an assertion is never passed unexecuted.
+const STEP_KEYS: [&str; 10] = [
+    "name",
+    "result",
+    "error_code",
+    "stage_classification_any",
+    "stage_missing_contains_any",
+    "stage_code_any",
+    "stage_missing_contains",
+    "stage_count",
+    "stage_attempts",
+    "stage_observation_ids",
+];
+
+fn strings(v: &Value) -> Vec<&str> {
+    v.as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect()
+}
+
+/// The README step assertions on stage rows: for `shadow.submit`, the stage of the
+/// submitted stage observation (the last one) looked up in `shadow.stages`; for
+/// `shadow.stages`, the filtered result itself.
+fn expect_stages<S: FixtureStore>(
+    h: &mut Harness<S>,
+    name: &str,
+    method: &str,
+    params: &Value,
+    r: &Response,
+    w: &Value,
+    diffs: &mut Vec<String>,
+) -> R {
+    let unknown: Vec<&String> = w
+        .as_object()
+        .into_iter()
+        .flat_map(|o| o.keys())
+        .filter(|k| !STEP_KEYS.contains(&k.as_str()))
+        .collect();
+    if !unknown.is_empty() {
+        diffs.push(format!("{name}: expectations not executed: {unknown:?}"));
+    }
+    if method == "shadow.stages" {
+        let rows: Vec<Value> = r
+            .ok()
+            .and_then(|x| x.get("stages")?.as_array().cloned())
+            .unwrap_or_default();
+        if let Some(n) = uint(w, "stage_count")
+            && u64::try_from(rows.len()).ok() != Some(n)
+        {
+            diffs.push(format!("{name}: {} stage rows, want {n}", rows.len()));
+        }
+        for (key, field_name) in [
+            ("stage_attempts", "attempt_id"),
+            ("stage_observation_ids", "observation_id"),
+        ] {
+            if let Some(want) = w.get(key) {
+                let want: std::collections::BTreeSet<&str> = strings(want).into_iter().collect();
+                let got: std::collections::BTreeSet<&str> = rows
+                    .iter()
+                    .filter_map(|row| at(row, field_name).as_str())
+                    .collect();
+                if got != want {
+                    diffs.push(format!("{name}: {key} {got:?}, want {want:?}"));
+                }
+            }
+        }
+        return Ok(());
+    }
+    let keys = [
+        "stage_classification_any",
+        "stage_missing_contains_any",
+        "stage_code_any",
+        "stage_missing_contains",
+    ];
+    if !keys.iter().any(|k| w.get(*k).is_some()) {
+        return Ok(());
+    }
+    let Some(id) = at(params, "observations")
+        .as_array()
+        .and_then(|a| a.iter().rev().find(|o| at(o, "kind") == "stage"))
+        .map(|o| at(o, "observation_id").clone())
+    else {
+        diffs.push(format!(
+            "{name}: stage assertions without a stage observation"
+        ));
+        return Ok(());
+    };
+    let op = h.caller("operator")?;
+    let stages = h.call(
+        &op,
+        "shadow.stages",
+        &json!({"swarm_id": h.swarm.to_string(), "window_id": at(params, "window_id"),
+            "limit": 200}),
+    );
+    let row = stages
+        .ok()
+        .and_then(|s| s.get("stages")?.as_array().cloned())
+        .unwrap_or_default()
+        .into_iter()
+        .find(|s| at(s, "observation_id") == &id);
+    let Some(row) = row else {
+        diffs.push(format!("{name}: no stage row for {id}"));
+        return Ok(());
+    };
+    let class = at(&row, "classification");
+    let kind = at(class, "kind").as_str().unwrap_or("");
+    let missing = strings(at(class, "missing"));
+    if let Some(any) = w.get("stage_classification_any")
+        && !strings(any).contains(&kind)
+    {
+        diffs.push(format!("{name}: classification {class}, want one of {any}"));
+    }
+    if let Some(any) = w.get("stage_code_any")
+        && !at(class, "code")
+            .as_str()
+            .is_some_and(|c| strings(any).contains(&c))
+    {
+        diffs.push(format!(
+            "{name}: classification {class}, want code one of {any}"
+        ));
+    }
+    if let Some(any) = w.get("stage_missing_contains_any")
+        && kind == "incomplete"
+        && !strings(any).iter().any(|m| missing.contains(m))
+    {
+        diffs.push(format!(
+            "{name}: classification {class}, want missing with one of {any}"
+        ));
+    }
+    if let Some(all) = w.get("stage_missing_contains")
+        && !strings(all).iter().all(|m| missing.contains(m))
+    {
+        diffs.push(format!(
+            "{name}: classification {class}, want missing containing {all}"
+        ));
+    }
+    Ok(())
 }
 
 /// `shadow.stages` is a row subset (README): each expected row is matched by

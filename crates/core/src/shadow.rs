@@ -68,6 +68,16 @@ pub struct WindowRecord {
     pub facts: u64,
     /// The last simulated sequence number assigned (SPEC §13.5).
     pub simulated_seq: u64,
+    /// The operator-supplied Project and Workspace the window protects (SPEC
+    /// §13.3), the feed and status evaluators' reference.
+    pub scope: Option<WindowScope>,
+}
+
+/// A window's protected placement: opaque Project and Workspace references.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WindowScope {
+    pub project_ref: String,
+    pub workspace_ref: String,
 }
 
 /// Where an observation sits in its capture run (SPEC §13.4).
@@ -124,6 +134,8 @@ pub enum ObservationBody {
         stage: String,
         attempt_id: String,
         classification: String,
+        /// The classification code and missing inputs, for the `code` filter.
+        codes: Vec<String>,
         record: Vec<u8>,
     },
 }
@@ -197,7 +209,10 @@ pub struct ShadowBatch {
     pub simulated_seq: Option<u64>,
     /// Spawn proposals the native path left pending for approval (`proposal_ref`),
     /// for later `spawn_approval` stages.
-    pub proposals: Vec<String>,
+    pub proposals: Vec<(String, CapturePoint)>,
+    /// Capture points of recorded `reconnect`/`restore` stages with Workspace
+    /// scope (SPEC §13.5 `scope_changed`).
+    pub scope_changes: Vec<CapturePoint>,
 }
 
 /// Shadow comparison storage (SPEC §13). Every write is one transaction of its own.
@@ -277,8 +292,30 @@ pub trait ShadowStore {
         alias: u64,
         run_id: &str,
     ) -> Result<Vec<AliasRow>, StoreError>;
-    /// Whether a spawn with `proposal_ref` was recorded pending in the window.
-    fn shadow_proposal(&self, window: &WindowId, proposal_ref: &str) -> Result<bool, StoreError>;
+    /// The capture point of the spawn that left `proposal_ref` pending in the
+    /// window; `None` if there is none or its capture point is unknown (a row from
+    /// before schema v4).
+    fn shadow_proposal(
+        &self,
+        window: &WindowId,
+        proposal_ref: &str,
+    ) -> Result<Option<CapturePoint>, StoreError>;
+    /// Whether a Workspace-scope `reconnect`/`restore` was recorded in the window
+    /// before `before` in capture order.
+    fn scope_changed_before(
+        &self,
+        window: &WindowId,
+        before: &CapturePoint,
+    ) -> Result<bool, StoreError>;
+    /// The distinct members named by facts of `kind` that precede `before` in
+    /// capture order, in member order, at most `limit`.
+    fn fact_members(
+        &self,
+        window: &WindowId,
+        kind: &str,
+        before: &CapturePoint,
+        limit: usize,
+    ) -> Result<Vec<String>, StoreError>;
     /// The digest and status of an observer gap.
     fn observer_gap(&self, window: &WindowId, gap_id: &str)
     -> Result<Option<[u8; 32]>, StoreError>;
@@ -333,4 +370,7 @@ pub struct StageFilter {
     pub operation: Option<String>,
     pub stage: Option<String>,
     pub classification: Option<String>,
+    pub attempt_id: Option<String>,
+    /// Rows whose classification code or one of whose missing inputs equals this.
+    pub code: Option<String>,
 }

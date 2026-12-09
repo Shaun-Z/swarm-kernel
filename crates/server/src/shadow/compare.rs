@@ -6,12 +6,12 @@
 use swarm_kernel_core::authz::{Action, Decision as CoreDecision, DenyReason, Liveness, authorize};
 use swarm_kernel_core::ids::MemberId;
 use swarm_kernel_core::policy::{Grant, Policy};
-use swarm_kernel_core::shadow::CapturePoint;
+use swarm_kernel_core::shadow::{CapturePoint, WindowScope};
 use swarm_kernel_proto::shadow::{
-    Apply, Check, Classification, Code, Drain, DrainBlock, EndpointBinding, Expiry, FactKind,
-    KernelOutcome, ModelGuide, ModelGuideAction, NativeOutcome, Operation, PlacementChange,
-    SendSubmit, Spawn, SpawnApproval, StageData, StageName, StageObservation, Terminate,
-    TerminateScope,
+    Apply, Check, Classification, Code, Drain, DrainBlock, DrainPriorState, EndpointBinding,
+    Expiry, FactKind, KernelOutcome, ModelGuide, ModelGuideAction, NativeOutcome, Operation,
+    PlacementChange, Projection, SendSubmit, Spawn, SpawnApproval, StageData, StageName,
+    StageObservation, Terminate, TerminateScope,
 };
 use swarm_kernel_proto::wire::{PolicyWire, grant_to_core};
 
@@ -25,18 +25,50 @@ pub struct MemberFacts {
     /// `Some(true)` bound and live, `Some(false)` archived or retired, `None` unknown.
     pub live: Option<bool>,
     pub agent_ref: Option<String>,
-    /// Occupancy busy (`running`, `awaiting_permission`, `initializing`).
-    pub busy: Option<bool>,
-    pub reserved: Option<bool>,
+    /// The agent of the latest occupancy fact.
+    pub occupancy_agent_ref: Option<String>,
+    /// The latest occupancy fact is `running` or `awaiting_permission` (the native
+    /// `running` test, `server/team-messenger.ts` `sessionActivity`).
+    pub in_run: Option<bool>,
+}
+
+impl MemberFacts {
+    /// Whether the latest occupancy fact belongs to the bound, live session:
+    /// `None` when the occupancy or the placement is unknown.
+    fn occupancy_bound(&self) -> Option<bool> {
+        self.in_run?;
+        match (self.live, &self.agent_ref) {
+            (Some(true), Some(agent)) => Some(self.occupancy_agent_ref.as_ref() == Some(agent)),
+            (Some(false), _) => Some(false),
+            _ => None,
+        }
+    }
+
+    /// The recipient is in a run the native queue joins without a slot.
+    /// An occupancy fact that is not in a run decides without the placement.
+    fn bound_in_run(&self) -> Option<bool> {
+        match self.in_run? {
+            false => Some(false),
+            true => self.occupancy_bound(),
+        }
+    }
 }
 
 /// Fact lookups in capture order, provided by the method over the store.
 pub trait Facts {
     fn member(&self, member: &str, before: &CapturePoint) -> MemberFacts;
-    /// Whether a recorded spawn stage of this window queued `proposal_ref`.
-    fn proposal_pending(&self, proposal_ref: &str) -> bool;
+    /// Whether a spawn left `proposal_ref` pending at a capture point before `before`.
+    fn proposal_pending(&self, proposal_ref: &str, before: &CapturePoint) -> bool;
     /// The committed policy digest of `revision`, if the kernel still has it.
     fn committed_digest(&self, revision: u64) -> Option<String>;
+    /// The operator-supplied window scope (SPEC §13.3), if the window has one.
+    fn window_scope(&self) -> Option<WindowScope>;
+    /// Whether a `reconnect` or `restore` with Workspace scope was recorded at a
+    /// capture point before `before`.
+    fn scope_changed(&self, before: &CapturePoint) -> bool;
+    /// Every member a placement fact (`session_bound` or a snapshot) before
+    /// `before` names, in or out of the policy; `None` if it cannot be listed.
+    fn placed_members(&self, before: &CapturePoint) -> Option<Vec<String>>;
 }
 
 /// The kernel's decision for a stage.
@@ -93,6 +125,9 @@ struct Draft {
     outcome: KernelOutcome,
     cause: Option<&'static str>,
     missing: Vec<&'static str>,
+    /// A difference found beyond the decision (status provider counts): the stage
+    /// is a mismatch with this code even when both outcomes agree.
+    differs: Option<&'static str>,
 }
 
 impl Draft {
@@ -101,6 +136,7 @@ impl Draft {
             outcome,
             cause,
             missing: Vec::new(),
+            differs: None,
         }
     }
 
@@ -109,6 +145,7 @@ impl Draft {
             outcome: KernelOutcome::Unavailable,
             cause: None,
             missing: vec![missing],
+            differs: None,
         }
     }
 }
@@ -156,8 +193,10 @@ fn send_submit(policy: &Policy, facts: &dyn Facts, at: &CapturePoint, d: &SendSu
     authz(policy, facts, at, from.as_str(), Action::MessageSend { to })
 }
 
-/// Drain eligibility with the core rules: authorization, then the provider cap, the
-/// recipient's occupancy, and FIFO position.
+/// Drain eligibility with the core rules (SPEC §7.1, f5aedfd): authorization; a
+/// `sending` retry is allowed; a recipient whose latest bound occupancy is `running`
+/// or `awaiting_permission` joins its run with no cap or FIFO check; any other
+/// recipient needs the provider below its cap, then FIFO position.
 fn drain(policy: &Policy, facts: &dyn Facts, at: &CapturePoint, d: &Drain) -> Draft {
     let (Some(from), Some(to)) = (member(&d.from_member_id), member(&d.to_member_id)) else {
         return Draft::unavailable("endpoints_missing");
@@ -166,22 +205,24 @@ fn drain(policy: &Policy, facts: &dyn Facts, at: &CapturePoint, d: &Drain) -> Dr
     if draft.outcome != KernelOutcome::Allow {
         return draft;
     }
+    // A `sending` retry keeps the slot its dispatching lease holds (§7, bbfb317).
+    if d.prior_state == DrainPriorState::Sending {
+        return draft;
+    }
+    // A recipient in a run bypasses both the cap and the provider FIFO block
+    // (native `!target.running && (blocked || cap)`, provider-queue.ts).
+    let in_run = facts.member(to.as_str(), at).bound_in_run();
+    match in_run {
+        Some(true) => return draft,
+        Some(false) => {}
+        None => draft.missing.push("facts_missing"),
+    }
     if let (Some(cap), Some(running), Some(reserved)) = (d.cap, d.running, d.reserved)
         && running.get().saturating_add(reserved.get()) >= cap.get()
     {
         draft.outcome = KernelOutcome::Queued;
         draft.cause = Some("cap");
         return draft;
-    }
-    let recipient = facts.member(to.as_str(), at);
-    match recipient.busy {
-        Some(true) => {
-            draft.outcome = KernelOutcome::Queued;
-            draft.cause = Some("recipient_busy");
-            return draft;
-        }
-        Some(false) => {}
-        None => draft.missing.push("facts_missing"),
     }
     if d.position.is_some_and(|p| p.get() > 0) {
         draft.outcome = KernelOutcome::Queued;
@@ -225,8 +266,8 @@ fn spawn(policy: &Policy, facts: &dyn Facts, at: &CapturePoint, d: &Spawn) -> Dr
     )
 }
 
-fn spawn_approval(facts: &dyn Facts, d: &SpawnApproval) -> Draft {
-    if facts.proposal_pending(d.proposal_ref.as_str()) {
+fn spawn_approval(facts: &dyn Facts, at: &CapturePoint, d: &SpawnApproval) -> Draft {
+    if facts.proposal_pending(d.proposal_ref.as_str(), at) {
         Draft::decided(KernelOutcome::Allow, None)
     } else {
         Draft::unavailable("proposal_missing")
@@ -323,6 +364,133 @@ fn placement(
     draft
 }
 
+/// `feed` and `status` outcomes (SPEC §13.5): the requested references against the
+/// window `scope`, the member against the policy and, for `status`, the provider
+/// counts against the policy and the occupancy facts. `rows`, `source`, wake,
+/// `queued` and the plugin's `placement` report are observed effects.
+fn projection(
+    policy: &Policy,
+    facts: &dyn Facts,
+    at: &CapturePoint,
+    operation: Operation,
+    d: &Projection,
+) -> Draft {
+    let Some(scope) = facts.window_scope() else {
+        return Draft::unavailable("scope_baseline_missing");
+    };
+    let mut missing = Vec::new();
+    if d.project_ref.is_none() {
+        missing.push("project_ref");
+    }
+    if d.workspace_ref.is_none() {
+        missing.push("workspace_ref");
+    }
+    if facts.scope_changed(at) {
+        missing.push("scope_changed");
+    }
+    if !missing.is_empty() {
+        return Draft {
+            outcome: KernelOutcome::Unavailable,
+            cause: None,
+            missing,
+            differs: None,
+        };
+    }
+    let same = d
+        .project_ref
+        .as_ref()
+        .is_some_and(|r| r.as_str() == scope.project_ref)
+        && d.workspace_ref
+            .as_ref()
+            .is_some_and(|r| r.as_str() == scope.workspace_ref);
+    if !same {
+        return Draft::decided(KernelOutcome::Deny, Some("scope_mismatch"));
+    }
+    if let Some(m) = &d.member_id
+        && policy.member(&m.0).is_none()
+    {
+        return Draft::decided(KernelOutcome::Deny, Some("unknown_member"));
+    }
+    let mut draft = Draft::decided(KernelOutcome::Allow, None);
+    if operation == Operation::Status {
+        match &d.provider_counts {
+            Some(counts) => provider_counts(policy, facts, at, counts, &mut draft),
+            None => draft.missing.push("provider_counts"),
+        }
+    }
+    draft
+}
+
+/// The status provider counts (SPEC §13.5, a3d3ac2): a live member outside the
+/// window's policy makes the stage `incomplete` / `policy_stale`; then the provider
+/// set (per_provider keys and the providers of live-bound policy members, as the
+/// native set counts only live sessions), each cap, then the running members (bound
+/// occupancy `running` or `awaiting_permission`, the native `running` count). A
+/// live-bound member without an occupancy fact makes the whole stage `incomplete`,
+/// never a partial pairing.
+fn provider_counts(
+    policy: &Policy,
+    facts: &dyn Facts,
+    at: &CapturePoint,
+    counts: &[swarm_kernel_proto::shadow::ProviderCount],
+    draft: &mut Draft,
+) {
+    use std::collections::{BTreeMap, BTreeSet};
+    let Some(placed) = facts.placed_members(at) else {
+        draft.missing.push("facts_missing");
+        return;
+    };
+    // At most `placed_members`' bound (1024) member lookups per status stage.
+    let stale = placed.iter().any(|m| {
+        let in_policy = MemberId::parse(m).is_ok_and(|id| policy.member(&id).is_some());
+        !in_policy && facts.member(m, at).live == Some(true)
+    });
+    if stale {
+        draft.missing.push("policy_stale");
+        return;
+    }
+    let live: Vec<(&swarm_kernel_core::policy::Member, MemberFacts)> = policy
+        .members()
+        .map(|m| (m, facts.member(m.id.as_str(), at)))
+        .filter(|(_, f)| f.live == Some(true))
+        .collect();
+    let per_provider = &policy.concurrency().per_provider;
+    let mut expected: BTreeSet<&str> = per_provider.keys().map(|p| p.as_str()).collect();
+    expected.extend(live.iter().map(|(m, _)| m.provider.as_str()));
+    let reported: BTreeSet<&str> = counts.iter().map(|c| c.provider.0.as_str()).collect();
+    if reported != expected {
+        draft.differs = Some("provider_set_differs");
+        return;
+    }
+    // Both directions: a policy cap native omits differs as much as a cap the
+    // policy does not have.
+    let cap_differs = counts
+        .iter()
+        .any(|c| c.cap.map(|v| v.get()) != per_provider.get(&c.provider.0).map(|v| u64::from(*v)));
+    if cap_differs {
+        draft.differs = Some("cap_differs");
+        return;
+    }
+    let mut running: BTreeMap<&str, u64> = BTreeMap::new();
+    for (m, f) in &live {
+        let Some(in_run) = f.in_run else {
+            draft.missing.push("facts_missing");
+            return;
+        };
+        // An occupancy fact of a replaced session does not count.
+        if in_run && f.occupancy_bound() == Some(true) {
+            let n = running.entry(m.provider.as_str()).or_insert(0);
+            *n = n.saturating_add(1);
+        }
+    }
+    let running_differs = counts
+        .iter()
+        .any(|c| running.get(c.provider.0.as_str()).copied().unwrap_or(0) != c.running.get());
+    if running_differs {
+        draft.differs = Some("running_differs");
+    }
+}
+
 fn decide(
     policy: &Policy,
     facts: &dyn Facts,
@@ -337,7 +505,7 @@ fn decide(
         (StageData::Drain(d), _, _) => drain(policy, facts, at, d),
         (StageData::Expiry(d), _, _) => expiry(d),
         (StageData::Spawn(d), O::Spawn, StageName::Submit) => spawn(policy, facts, at, d),
-        (StageData::SpawnApproval(d), _, StageName::Submit) => spawn_approval(facts, d),
+        (StageData::SpawnApproval(d), _, StageName::Submit) => spawn_approval(facts, at, d),
         (StageData::Terminate(d), _, StageName::Submit) => terminate(policy, facts, at, d),
         (StageData::ModelGuide(d), _, StageName::Submit) => model_guide(policy, facts, at, d),
         (StageData::Apply(d), _, s) => apply(facts, s, d),
@@ -347,7 +515,9 @@ fn decide(
         (StageData::PlacementChanges(d), _, StageName::Submit) => {
             placement(policy, facts, at, &d.changes)
         }
-        (StageData::Projection(_), _, _) => Draft::unavailable("evaluator_unavailable"),
+        (StageData::Projection(d), op @ (O::Feed | O::Status), StageName::Outcome) => {
+            projection(policy, facts, at, op, d)
+        }
         _ => Draft::unavailable("evaluator_unavailable"),
     }
 }
@@ -411,9 +581,8 @@ fn expected_difference(stage: &StageObservation, kernel: &Draft) -> Option<&'sta
 
 /// Stages that only report a native effect (SPEC §13.5 `recorded_only`, 04cbb97):
 /// every `handoff` and `outcome`, the outcome of agent open, turn and archive
-/// included. Two outcome stages keep their own rule: `apply` compares the committed
-/// digest there, and `feed`/`status` stay `incomplete` / `evaluator_unavailable`
-/// until their evaluators exist.
+/// included. Two outcome stages are paired instead: `apply` compares the committed
+/// digest there, and `feed`/`status` compare against the window scope and the policy.
 fn recorded_only(stage: &StageObservation) -> bool {
     match stage.data {
         StageData::Apply(_) | StageData::Projection(_) => false,
@@ -469,13 +638,20 @@ pub fn evaluate(
     {
         Classification::incomplete([code("native_error")])
     } else if kernel_of(stage.native.outcome) == draft.outcome {
-        Classification::Match
+        match draft.differs {
+            Some(c) => Classification::Mismatch { code: code(c) },
+            None => Classification::Match,
+        }
     } else if let Some(c) = expected_difference(stage, &draft) {
         Classification::ExpectedDifference { code: code(c) }
     } else {
-        Classification::Mismatch {
-            code: code("decision_differs"),
-        }
+        // Feed and status name their own mismatch (SPEC §13.5: `scope_mismatch`,
+        // `unknown_member`); other operations report `decision_differs`.
+        let c = match (&stage.data, draft.cause) {
+            (StageData::Projection(_), Some(cause)) => cause,
+            _ => "decision_differs",
+        };
+        Classification::Mismatch { code: code(c) }
     };
     Evaluation {
         kernel,
@@ -498,7 +674,11 @@ mod tests {
     use serde_json::{Value, json};
     use swarm_kernel_proto::shadow::Observation;
 
-    fn stage(op: &str, stage: &str, native: &str, data: Value) -> StageObservation {
+    fn stage(op: &str, stage: &str, native: &str, mut data: Value) -> StageObservation {
+        // `prior_state` is required on drain data; these cases are fresh items.
+        if stage == "drain" && data.get("prior_state").is_none() {
+            data["prior_state"] = json!("queued");
+        }
         let v = json!({"observation_id": "o-1", "observed_at": 1_000,
             "capture": {"run_id": "run-1", "ordinal": 1}, "kind": "stage",
             "attempt_id": "a-1", "operation": op, "stage": stage, "policy_revision": 1,

@@ -63,6 +63,8 @@ struct SwarmView {
     /// `queued` and `dispatching` deliveries in local admission order.
     pending: Vec<DeliveryRecord>,
     occupied: BTreeSet<SessionId>,
+    /// Sessions the driver last reported `running` or `awaiting_permission`.
+    in_run: BTreeSet<SessionId>,
     /// Lease service order per recipient: sender → position (higher is more recent).
     lanes: BTreeMap<MemberId, BTreeMap<MemberId, u64>>,
     /// Indexes into `pending` skipped in this call because they can never fit.
@@ -101,11 +103,14 @@ impl SwarmView {
         self.policy.member(&s.member).map(|m| m.provider.clone())
     }
 
-    /// An occupied recipient needs no extra slot (the harness queues the delivery
-    /// into its run); an idle one needs its provider's occupied count below the cap.
-    /// A provider absent from `per_provider` is uncapped.
+    /// A recipient the driver last reported `running` or `awaiting_permission`
+    /// needs no extra slot (the harness queues the delivery into its run). Any other
+    /// recipient, including an `initializing` one or one occupied only by a
+    /// `dispatching` or `handed_off` hold, needs its provider's occupied count, which
+    /// counts itself when occupied, below the cap (SPEC §7.1, f5aedfd). A provider
+    /// absent from `per_provider` is uncapped.
     fn has_slot(&self, session: &SessionRecord) -> bool {
-        if self.occupied.contains(&session.session_id) {
+        if self.in_run.contains(&session.session_id) {
             return true;
         }
         let provider = self.provider_of(session);
@@ -419,6 +424,15 @@ impl<S: Store> Service<S> {
             })
             .map(|s| s.session_id)
             .collect();
+        let in_run: BTreeSet<SessionId> = sessions
+            .iter()
+            .filter(|s| {
+                self.occupancy
+                    .get(&s.session_id)
+                    .is_some_and(|o| o.epoch == s.epoch && o.in_run())
+            })
+            .map(|s| s.session_id)
+            .collect();
         for d in pending
             .iter()
             .filter(|d| d.status.state == DeliveryState::Dispatching)
@@ -442,6 +456,7 @@ impl<S: Store> Service<S> {
             live,
             pending,
             occupied,
+            in_run,
             lanes,
             skipped: BTreeSet::new(),
         }))
@@ -516,6 +531,7 @@ impl<S: Store> Service<S> {
                 Occupancy {
                     epoch: s.epoch,
                     state: swarm_kernel_proto::wire::OccupancyState::Running,
+                    held: true,
                 },
             );
         }
@@ -556,6 +572,7 @@ impl<S: Store> Service<S> {
                     Occupancy {
                         epoch: s.epoch,
                         state: e.state,
+                        held: false,
                     },
                 )),
                 None => stale.push(e.session),

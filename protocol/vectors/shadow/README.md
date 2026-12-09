@@ -30,7 +30,20 @@ The existing `SPEC §10` top-level fields still apply (`id`, `spec_section`, `ap
 - `gaps` — optional rows to seed the report gaps:
   `{source, reason, count, from, to}` (`source` is `observer` or `kernel`).
 
+## Stage data
+
+`stage.drain` data must carry `prior_state` (`queued` or `sending`, SPEC §13.5,
+bbfb317); a drain without it makes the submit call `invalid_params`. A `sending` retry is
+evaluated as allow after authorization, with no cap or FIFO check. A recipient whose
+latest bound occupancy fact is `running` or `awaiting_permission` needs no slot; any
+other recipient, `initializing` included, is checked against `running + reserved < cap`
+(f5aedfd).
+
 ## Clock
+
+A vector may carry `input.requires` to document the feature it exercises (for example
+`p2-7` for the feed/status evaluators and the new `shadow.stages` filters). Once that
+feature is in the adapter executes the vector; the field is informational, not a skip.
 
 A step may carry `at_utc_ms` (integer, UTC ms). The adapter sets the kernel wall clock to
 that value before the step; steps without it keep the current clock. The initial clock is
@@ -79,6 +92,10 @@ Its `expected` may carry `status` (one item), `statuses` (one per item), `reason
 `classification`/`code`/`missing`/`missing_contains` (checked in `shadow.stages`), and for a
 step, `stage_classification_any`/`stage_missing_contains_any` (find the stage by the
 observation id and accept any listed class; if incomplete, accept any listed missing name),
+`stage_code_any` (the classification code is one of the listed values),
+`stage_missing_contains` (the incomplete missing list contains every listed name),
+`stage_count`/`stage_attempts`/`stage_observation_ids` (the filtered `shadow.stages`
+result has exactly that many rows and only those attempts/observation ids),
 `after_ms` (advance the wall clock to that UTC ms and tick the service before checking
 `missing`), and `closes_attempt`. A case with `method` but no observation is a
 connection-level case.

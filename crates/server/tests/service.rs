@@ -696,6 +696,66 @@ macro_rules! service_tests {
         assert_eq!(next.ok().unwrap()["leases"][0]["delivery_id"], json!(D2));
     }
 
+    /// D1 alice→bob and D2 carol→bob queued, one codex slot.
+    fn capped_at_one() -> Harness<S> {
+        let mut fx = fixture(false);
+        fx["policy"]["concurrency"]["per_provider"]["codex"] = json!(1);
+        Harness::<S>::from_fixture(&fx).unwrap()
+    }
+
+    fn leased(h: &mut Harness<S>) -> Vec<Value> {
+        let d = h.caller("driver").unwrap();
+        let r = h.call(&d, "driver.lease", &json!({"max": 16}));
+        r.ok().unwrap()["leases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|l| l["delivery_id"].clone())
+            .collect()
+    }
+
+    fn report_occupancy(h: &mut Harness<S>, member: &str, state: &str) {
+        let d = h.caller("driver").unwrap();
+        let o = json!({"sessions": [{"session": h.session_of(member).unwrap(), "state": state}]});
+        h.call(&d, "driver.occupancy", &o).ok().unwrap();
+    }
+
+    #[test]
+    fn only_a_recipient_reported_in_a_run_bypasses_the_cap() {
+        // SPEC §7.1, f5aedfd: running and awaiting_permission join the run.
+        for state in ["running", "awaiting_permission"] {
+            let mut h = capped_at_one();
+            report_occupancy(&mut h, "bob", state);
+            assert_eq!(leased(&mut h), vec![json!(D1), json!(D2)], "{state}");
+        }
+        // initializing counts itself toward the cap and does not bypass it.
+        let mut h = capped_at_one();
+        report_occupancy(&mut h, "bob", "initializing");
+        assert_eq!(leased(&mut h), Vec::<Value>::new());
+        report_occupancy(&mut h, "bob", "idle");
+        assert_eq!(leased(&mut h), vec![json!(D1)]);
+    }
+
+    #[test]
+    fn a_handoff_hold_counts_toward_the_cap_without_bypassing_it() {
+        let mut h = capped_at_one();
+        // bob is idle: D1 takes the slot; D2, to the same recipient, waits for it.
+        assert_eq!(leased(&mut h), vec![json!(D1)]);
+        let d = h.caller("driver").unwrap();
+        h.call(
+            &d,
+            "driver.report",
+            &json!({"delivery_id": D1, "lease_epoch": 1, "outcome": {"kind": "handed_off"}}),
+        )
+        .ok()
+        .unwrap();
+        // Handed off but not yet reported running: held, so D2 stays blocked.
+        assert_eq!(leased(&mut h), Vec::<Value>::new());
+        // The driver reports the run: D2 joins it.
+        report_occupancy(&mut h, "bob", "running");
+        assert_eq!(leased(&mut h), vec![json!(D2)]);
+    }
+
     #[test]
     fn leases_are_listed_in_selection_order() {
         // Within one recipient lane with both senders never served, the earliest

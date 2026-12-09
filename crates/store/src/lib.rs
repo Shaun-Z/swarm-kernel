@@ -1710,6 +1710,21 @@ pub fn create_v2_database(dir: &Path) -> Result<PathBuf, StoreError> {
     Ok(path)
 }
 
+/// Creates `<dir>/ledger.sqlite3` with exactly the v3 schema (as committed in P2-2,
+/// fa256fc), for migration tests. Test fixtures only.
+#[cfg(feature = "test-fixtures")]
+pub fn create_v3_database(dir: &Path) -> Result<PathBuf, StoreError> {
+    let path = dir.join(DB_FILE);
+    create_owner_only(&path).map_err(|_| StoreError::Unavailable)?;
+    let conn = Connection::open(&path).map_err(|e| sql_err(&e))?;
+    for migration in schema::MIGRATIONS.get(..3).unwrap_or_default() {
+        conn.execute_batch(migration).map_err(|e| sql_err(&e))?;
+    }
+    conn.execute_batch("PRAGMA user_version=3")
+        .map_err(|e| sql_err(&e))?;
+    Ok(path)
+}
+
 #[cfg(feature = "test-fixtures")]
 impl SqliteStore {
     pub fn seed_swarm(&mut self, s: &SwarmRecord) -> Result<(), StoreError> {
@@ -1879,6 +1894,7 @@ impl SqliteStore {
             "shadow_aggregates",
             "shadow_captures",
             "shadow_proposals",
+            "shadow_scope_changes",
             "shadow_gaps",
         ])?);
         Ok(out)

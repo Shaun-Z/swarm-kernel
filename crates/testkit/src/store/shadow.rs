@@ -34,7 +34,8 @@ pub struct ShadowTables {
     aliases: Vec<(WindowId, AliasRow)>,
     aggregates: BTreeMap<(WindowId, AggregateKey), u64>,
     captures: BTreeMap<(WindowId, String), CaptureRow>,
-    proposals: std::collections::BTreeSet<(WindowId, String)>,
+    proposals: BTreeMap<(WindowId, String), CapturePoint>,
+    scope_changes: Vec<(WindowId, CapturePoint)>,
     /// (window, gap key) → (digest for observer gaps, row).
     gaps: BTreeMap<(WindowId, String), StoredGap>,
     pub(super) committers: BTreeMap<SwarmId, PrincipalRef>,
@@ -59,7 +60,8 @@ fn delete_rows(s: &mut ShadowTables, w: &WindowId) -> (u64, u64) {
     s.aliases.retain(|(win, _)| win != w);
     s.aggregates.retain(|(win, _), _| win != w);
     s.captures.retain(|(win, _), _| win != w);
-    s.proposals.retain(|(win, _)| win != w);
+    s.proposals.retain(|(win, _), _| win != w);
+    s.scope_changes.retain(|(win, _)| win != w);
     (
         u64::try_from(observations).unwrap_or(u64::MAX),
         u64::try_from(gaps).unwrap_or(u64::MAX),
@@ -259,12 +261,55 @@ impl ShadowStore for MemoryStore {
             .cloned())
     }
 
-    fn shadow_proposal(&self, window: &WindowId, proposal_ref: &str) -> Result<bool, StoreError> {
+    fn scope_changed_before(
+        &self,
+        window: &WindowId,
+        before: &CapturePoint,
+    ) -> Result<bool, StoreError> {
+        Ok(self
+            .read()?
+            .shadow
+            .scope_changes
+            .iter()
+            .any(|(w, at)| w == window && precedes(at, before)))
+    }
+
+    fn fact_members(
+        &self,
+        window: &WindowId,
+        kind: &str,
+        before: &CapturePoint,
+        limit: usize,
+    ) -> Result<Vec<String>, StoreError> {
+        let s = &self.read()?.shadow;
+        let mut members = std::collections::BTreeSet::new();
+        for o in &s.observations {
+            if let ObservationBody::Fact {
+                kind: k,
+                member: Some(m),
+                ..
+            } = &o.body
+                && o.window == *window
+                && k == kind
+                && precedes(&o.at, before)
+            {
+                members.insert(m.clone());
+            }
+        }
+        Ok(members.into_iter().take(limit).collect())
+    }
+
+    fn shadow_proposal(
+        &self,
+        window: &WindowId,
+        proposal_ref: &str,
+    ) -> Result<Option<CapturePoint>, StoreError> {
         Ok(self
             .read()?
             .shadow
             .proposals
-            .contains(&(*window, proposal_ref.to_owned())))
+            .get(&(*window, proposal_ref.to_owned()))
+            .cloned())
     }
 
     fn latest_fact(
@@ -444,8 +489,13 @@ impl ShadowStore for MemoryStore {
             if let Some(seq) = batch.simulated_seq {
                 w.simulated_seq = seq;
             }
-            for p in &batch.proposals {
-                s.proposals.insert((*window, p.clone()));
+            for at in &batch.scope_changes {
+                s.scope_changes.push((*window, at.clone()));
+            }
+            for (p, at) in &batch.proposals {
+                s.proposals
+                    .entry((*window, p.clone()))
+                    .or_insert_with(|| at.clone());
             }
             Ok(())
         })
@@ -550,6 +600,7 @@ impl ShadowStore for MemoryStore {
                 stage,
                 attempt_id,
                 classification,
+                codes,
                 record,
             } = &o.body
             else {
@@ -562,7 +613,9 @@ impl ShadowStore for MemoryStore {
                 && filter
                     .classification
                     .as_ref()
-                    .is_none_or(|f| f == classification);
+                    .is_none_or(|f| f == classification)
+                && filter.attempt_id.as_ref().is_none_or(|f| f == attempt_id)
+                && filter.code.as_ref().is_none_or(|f| codes.contains(f));
             if keep {
                 out.push(StageRow {
                     window_id: o.window,

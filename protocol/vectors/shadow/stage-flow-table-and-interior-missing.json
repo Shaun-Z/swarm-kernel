@@ -280,6 +280,7 @@
             "cap": 3,
             "position": 1,
             "claimed": true,
+            "prior_state": "queued",
             "block": "none",
             "checks": {
               "live_sender": "passed",
@@ -403,7 +404,7 @@
           "status": "recorded",
           "classification": "incomplete",
           "missing": [
-            "evaluator_unavailable"
+            "scope_baseline_missing"
           ]
         }
       },
@@ -780,6 +781,7 @@
               "cap": 3,
               "position": 1,
               "claimed": true,
+              "prior_state": "queued",
               "block": "none",
               "checks": {
                 "live_sender": "passed",

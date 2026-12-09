@@ -45,6 +45,7 @@ pub(crate) fn run<S: FixtureStore>(v: &Vector) -> Option<R> {
         "policy-swarm-register-scope-and-foreign-natural-key" => steps_vector::<S>,
         "message-cross-driver-attestation-not-found" => cross_driver::<S>,
         "driver-lease-provider-cap-and-occupancy" => case_steps::<S>,
+        "driver-lease-provider-cap-run-and-hold" => case_steps::<S>,
         "driver-lease-round-robin-across-senders" => case_steps::<S>,
         "driver-lease-authorization-loss-outcome-unknown" => steps_vector::<S>,
         "driver-reconcile-ignores-closed-lease" => steps_vector::<S>,

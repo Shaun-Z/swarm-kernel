@@ -414,7 +414,7 @@ mod tests {
             pragmas["user_version"],
             format!("Integer({SCHEMA_VERSION})")
         );
-        assert_eq!(SCHEMA_VERSION, 3);
+        assert_eq!(SCHEMA_VERSION, 4);
         use swarm_kernel_core::traits::{ControlStore, OutboxStore, PrincipalRef, PrincipalStore};
         assert!(store.swarm(&SWARM.parse().unwrap()).unwrap().is_some());
         assert!(store.delivery(&D1.parse().unwrap()).unwrap().is_some());
@@ -445,7 +445,40 @@ mod tests {
     }
 
     #[test]
-    fn a_v2_database_migrates_to_v3_keeping_principals_and_policies() {
+    fn a_v3_database_migrates_to_v4_and_old_proposals_have_no_capture_point() {
+        use swarm_kernel_core::shadow::ShadowStore;
+        const WIN: &str = "win_0123456789ABCDEFGHJKMNPQRS";
+        let dir = temp_store_dir().unwrap();
+        let _guard = DirGuard(dir.clone());
+        let path = swarm_kernel_store::create_v3_database(&dir).unwrap();
+        let c = Connection::open(&path).unwrap();
+        // A pending proposal written by v3 (no capture point); foreign keys are off,
+        // so no window row is needed.
+        c.execute_batch(&format!(
+            "PRAGMA foreign_keys=OFF;
+             INSERT INTO shadow_proposals (window_id, proposal_ref) VALUES ('{WIN}', 'p-1');"
+        ))
+        .unwrap();
+        drop(c);
+        assert_eq!(
+            SqliteStore::open_with(&dir, Arc::new(NoFaults), false).err(),
+            Some(OpenError::NeedsMigration(3))
+        );
+        let store = SqliteStore::open(&dir, Arc::new(NoFaults)).unwrap();
+        let pragmas: BTreeMap<String, String> = store.pragmas().unwrap().into_iter().collect();
+        assert_eq!(
+            pragmas["user_version"],
+            format!("Integer({SCHEMA_VERSION})")
+        );
+        // Its order is unknown, so an approval cannot see it.
+        assert_eq!(
+            store.shadow_proposal(&WIN.parse().unwrap(), "p-1").unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn a_v2_database_migrates_to_the_current_schema_keeping_principals_and_policies() {
         use swarm_kernel_core::shadow::ShadowStore;
         use swarm_kernel_core::traits::{PrincipalRef, PrincipalStore};
         const OP: &str = "op_0123456789ABCDEFGHJKMNPQRS";

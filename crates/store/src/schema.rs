@@ -5,10 +5,10 @@
 
 /// The schema version this build writes. A database with a higher version was
 /// written by a newer kernel and is refused (no downgrade).
-pub const VERSION: u32 = 3;
+pub const VERSION: u32 = 4;
 
 /// Migration `n` (index `n - 1`) moves the schema from version `n - 1` to `n`.
-pub const MIGRATIONS: [&str; 3] = [V1, V2, V3];
+pub const MIGRATIONS: [&str; 4] = [V1, V2, V3, V4];
 
 const V1: &str = r"
 CREATE TABLE counters (
@@ -315,4 +315,33 @@ CREATE TABLE shadow_gaps (
     to_ms INTEGER NOT NULL,
     PRIMARY KEY (window_id, gap_id)
 ) STRICT;
+";
+
+/// v4 (P2-7): the capture point of a pending spawn proposal, so a `spawn_approval`
+/// only sees a spawn that precedes it (SPEC §13.5). Rows written by v3 keep NULLs:
+/// their order is unknown and an approval does not see them.
+///
+/// Also (P2-7): the window's operator-supplied `scope` (both columns NULL when not
+/// given),
+/// stage `codes` (`,code,…,` for the `shadow.stages` `code` filter; NULL on v3 rows,
+/// which that filter then never matches), the capture points of Workspace-scope
+/// placement changes, and an index for the `attempt_id` filter.
+const V4: &str = r"
+ALTER TABLE shadow_proposals ADD COLUMN run_id TEXT;
+ALTER TABLE shadow_proposals ADD COLUMN ordinal INTEGER;
+ALTER TABLE shadow_proposals ADD COLUMN observed_at INTEGER;
+ALTER TABLE shadow_windows ADD COLUMN scope_project TEXT;
+ALTER TABLE shadow_windows ADD COLUMN scope_workspace TEXT;
+ALTER TABLE shadow_observations ADD COLUMN codes TEXT;
+
+CREATE TABLE shadow_scope_changes (
+    window_id TEXT NOT NULL REFERENCES shadow_windows (window_id),
+    run_id TEXT NOT NULL,
+    ordinal INTEGER NOT NULL,
+    observed_at INTEGER NOT NULL
+) STRICT;
+
+CREATE INDEX shadow_scope_changes_by_window ON shadow_scope_changes (window_id);
+CREATE INDEX shadow_attempt_stages ON shadow_observations (window_id, attempt_id)
+    WHERE kind = 'stage';
 ";

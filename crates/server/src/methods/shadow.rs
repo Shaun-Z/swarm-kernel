@@ -2,7 +2,7 @@
 //! submissions (observer), reports (operator), and the timer passes for missing
 //! stages and retention. Shadow writes never touch delivery state.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use sha2::{Digest, Sha256};
 use swarm_kernel_core::error::KernelError;
@@ -10,7 +10,8 @@ use swarm_kernel_core::ids::{ObserverId, WindowId};
 use swarm_kernel_core::policy::Policy;
 use swarm_kernel_core::shadow::{
     AggregateKey, AliasRow, AttemptRow, CapturePoint, FactRow, GapRow, ObservationBody,
-    ObservationWrite, ShadowBatch, StageFilter, WindowRecord as Window, WindowState as StoredState,
+    ObservationWrite, ShadowBatch, StageFilter, WindowRecord as Window, WindowScope,
+    WindowState as StoredState,
 };
 use swarm_kernel_core::traits::{
     AuditEvent, MonoMs, OperationRecord, PrincipalRef, StoreError, WallMs,
@@ -18,13 +19,14 @@ use swarm_kernel_core::traits::{
 use swarm_kernel_proto::envelope::Method;
 use swarm_kernel_proto::shadow::{
     CaptureSummary, Classification, ComparatorVersion, FactData, FactKind, GapSource, GapStatus,
-    KernelDecision, Observation, OpaqueRef, Operation, ReportCounts, ReportGap, ReportRow,
-    ResultReason, ShadowGapParams, ShadowGapResult, ShadowReportParams, ShadowReportResult,
-    ShadowStagesParams, ShadowStagesResult, ShadowSubmitParams, ShadowSubmitResult,
-    ShadowWindowCloseParams, ShadowWindowCloseResult, ShadowWindowDiscardParams,
-    ShadowWindowDiscardResult, ShadowWindowOpenParams, ShadowWindowOpenResult, ShadowWindowsParams,
-    ShadowWindowsResult, StageData, StageName, StageRecord, SubmitItem, SubmitItemResult,
-    SubmitStatus, Trust, WindowRecord as WireWindow, WindowState as WireState,
+    KernelDecision, Observation, OpaqueRef, Operation, PlacementChangesScope, ReportCounts,
+    ReportGap, ReportRow, ResultReason, ShadowGapParams, ShadowGapResult, ShadowReportParams,
+    ShadowReportResult, ShadowStagesParams, ShadowStagesResult, ShadowSubmitParams,
+    ShadowSubmitResult, ShadowWindowCloseParams, ShadowWindowCloseResult,
+    ShadowWindowDiscardParams, ShadowWindowDiscardResult, ShadowWindowOpenParams,
+    ShadowWindowOpenResult, ShadowWindowsParams, ShadowWindowsResult, StageData, StageName,
+    StageRecord, SubmitItem, SubmitItemResult, SubmitStatus, Trust, WindowRecord as WireWindow,
+    WindowScope as WireScope, WindowState as WireState,
 };
 use swarm_kernel_proto::text::{Cursor, Str, Uint53};
 use swarm_kernel_proto::wire::{OccupancyState, PolicyWire};
@@ -115,6 +117,19 @@ fn name<T: serde::Serialize>(value: &T) -> Result<String, KernelError> {
 }
 
 /// Capture order across runs (SPEC §13.5).
+/// The classification's code and missing inputs (the `shadow.stages` `code` filter).
+fn codes_of(c: &Classification) -> Vec<String> {
+    match c {
+        Classification::Match | Classification::RecordedOnly => Vec::new(),
+        Classification::ExpectedDifference { code } | Classification::Mismatch { code } => {
+            vec![code.as_str().to_owned()]
+        }
+        Classification::Incomplete { missing } => {
+            missing.iter().map(|m| m.as_str().to_owned()).collect()
+        }
+    }
+}
+
 fn precedes(a: &CapturePoint, b: &CapturePoint) -> bool {
     if a.run_id == b.run_id {
         a.ordinal < b.ordinal
@@ -200,7 +215,11 @@ struct View<'a, S: Store> {
     store: &'a S,
     window: WindowId,
     facts: Vec<PendingFact>,
-    spawns: BTreeSet<String>,
+    /// Spawns this submission left pending, with their capture points.
+    spawns: BTreeMap<String, CapturePoint>,
+    /// Workspace-scope placement changes this submission recorded.
+    scope_changes: Vec<CapturePoint>,
+    scope: Option<WindowScope>,
     current: Option<(u64, String)>,
 }
 
@@ -233,10 +252,6 @@ impl<S: Store> View<'_, S> {
             (s, p) => s.or(p),
         }
     }
-}
-
-fn is_busy(state: OccupancyState) -> bool {
-    !matches!(state, OccupancyState::Idle)
 }
 
 impl<S: Store> Facts for View<'_, S> {
@@ -283,19 +298,29 @@ impl<S: Store> Facts for View<'_, S> {
         MemberFacts {
             live,
             agent_ref,
-            busy: occupancy.as_ref().map(|o| is_busy(o.state)),
-            reserved: occupancy.map(|o| o.reserved),
+            in_run: occupancy.as_ref().map(|o| {
+                matches!(
+                    o.state,
+                    OccupancyState::Running | OccupancyState::AwaitingPermission
+                )
+            }),
+            occupancy_agent_ref: occupancy.map(|o| o.agent_ref.as_str().to_owned()),
         }
     }
 
-    fn proposal_pending(&self, proposal_ref: &str) -> bool {
+    fn proposal_pending(&self, proposal_ref: &str, before: &CapturePoint) -> bool {
         // This submission's pending spawns, then those recorded earlier in the
-        // window. A store error counts as unknown (`proposal_missing`).
-        self.spawns.contains(proposal_ref)
-            || self
+        // window; only a spawn that precedes the approval in capture order counts.
+        // A store error counts as unknown (`proposal_missing`).
+        let spawn = match self.spawns.get(proposal_ref) {
+            Some(at) => Some(at.clone()),
+            None => self
                 .store
                 .shadow_proposal(&self.window, proposal_ref)
-                .unwrap_or(false)
+                .ok()
+                .flatten(),
+        };
+        spawn.is_some_and(|at| precedes(&at, before))
     }
 
     fn committed_digest(&self, revision: u64) -> Option<String> {
@@ -303,6 +328,54 @@ impl<S: Store> Facts for View<'_, S> {
             .as_ref()
             .filter(|(r, _)| *r == revision)
             .map(|(_, d)| d.clone())
+    }
+
+    fn window_scope(&self) -> Option<WindowScope> {
+        self.scope.clone()
+    }
+
+    fn placed_members(&self, before: &CapturePoint) -> Option<Vec<String>> {
+        // Bounded: more members than this cannot be listed, so the stage is then
+        // `incomplete` rather than paired on a partial set.
+        const LIMIT: usize = 1024;
+        let stored = self
+            .store
+            .fact_members(&self.window, "session_bound", before, LIMIT)
+            .ok()?;
+        if stored.len() >= LIMIT {
+            return None;
+        }
+        let mut members: std::collections::BTreeSet<String> = stored.into_iter().collect();
+        members.extend(
+            self.facts
+                .iter()
+                .filter(|f| f.kind == "session_bound" && precedes(&f.at, before))
+                .filter_map(|f| f.member.clone()),
+        );
+        if let Some(f) = self.latest("snapshot", None, before) {
+            let d = serde_json::from_slice::<swarm_kernel_proto::shadow::FactSnapshotData>(&f.data)
+                .ok()?;
+            members.extend(
+                d.placements
+                    .iter()
+                    .map(|p| p.member_id.0.as_str().to_owned()),
+            );
+        }
+        // The bound holds for the merged set, this submission's facts included.
+        if members.len() >= LIMIT {
+            return None;
+        }
+        Some(members.into_iter().collect())
+    }
+
+    fn scope_changed(&self, before: &CapturePoint) -> bool {
+        // A store error counts as changed: the stage is then `incomplete`, never
+        // paired against a baseline that may no longer hold.
+        self.scope_changes.iter().any(|at| precedes(at, before))
+            || self
+                .store
+                .scope_changed_before(&self.window, before)
+                .unwrap_or(true)
     }
 }
 
@@ -473,6 +546,10 @@ impl<S: Store> Service<S> {
             observations: 0,
             facts: 0,
             simulated_seq: 0,
+            scope: p.scope.as_ref().map(|s| WindowScope {
+                project_ref: s.project_ref.as_str().to_owned(),
+                workspace_ref: s.workspace_ref.as_str().to_owned(),
+            }),
         };
         let op = self.operation(key, params_digest, &result)?;
         self.store.open_window(window, op, events)?;
@@ -635,7 +712,9 @@ impl<S: Store> Service<S> {
             store: &self.store,
             window: window.window_id,
             facts: Vec::new(),
-            spawns: BTreeSet::new(),
+            spawns: BTreeMap::new(),
+            scope_changes: Vec::new(),
+            scope: window.scope.clone(),
             current: current.map(|c| (c.revision, c.policy_digest)),
         };
         let mut batch = ShadowBatch::default();
@@ -846,8 +925,19 @@ impl<S: Store> Service<S> {
                             && let StageData::Spawn(d) = &stage.data
                             && let Some(r) = &d.proposal_ref
                         {
-                            view.spawns.insert(r.as_str().to_owned());
-                            batch.proposals.push(r.as_str().to_owned());
+                            view.spawns
+                                .entry(r.as_str().to_owned())
+                                .or_insert_with(|| at.clone());
+                            batch.proposals.push((r.as_str().to_owned(), at.clone()));
+                        }
+                        // A Workspace-scope reconnect or restore ends the window's
+                        // scope baseline for later feed/status stages (SPEC §13.5).
+                        if matches!(stage.operation, Operation::Reconnect | Operation::Restore)
+                            && let StageData::PlacementChanges(d) = &stage.data
+                            && d.scope == PlacementChangesScope::Workspace
+                        {
+                            view.scope_changes.push(at.clone());
+                            batch.scope_changes.push(at.clone());
                         }
                         attempt.record(row, limits.stage_horizon_ms);
                         let record = StageRecord {
@@ -892,6 +982,7 @@ impl<S: Store> Service<S> {
                             stage: stage_name.clone().unwrap_or_default(),
                             attempt_id: attempt_key,
                             classification: name(&eval.classification.kind())?,
+                            codes: codes_of(&eval.classification),
                             record: encode(&record)?,
                         }
                     }
@@ -1049,6 +1140,16 @@ impl<S: Store> Service<S> {
             state: stored_state(w.state),
             discarded_at: w.discarded_at.map(|t| uint53(t.0)).transpose()?,
             observed_from: w.observed_from.map(|t| uint53(t.0)).transpose()?,
+            scope: w
+                .scope
+                .as_ref()
+                .map(|s| {
+                    Ok::<_, KernelError>(WireScope {
+                        project_ref: OpaqueRef::new(&s.project_ref).map_err(corrupt)?,
+                        workspace_ref: OpaqueRef::new(&s.workspace_ref).map_err(corrupt)?,
+                    })
+                })
+                .transpose()?,
             open_operation_id: key(&w.open_operation)?,
             close_operation_id: w.close_operation.as_deref().map(key).transpose()?,
             discard_operation_id: w.discard_operation.as_deref().map(key).transpose()?,
@@ -1247,6 +1348,8 @@ impl<S: Store> Service<S> {
             operation: p.operation.map(|o| o.as_str().to_owned()),
             stage: p.stage.map(|s| s.as_str().to_owned()),
             classification: p.classification.as_ref().map(name).transpose()?,
+            attempt_id: p.attempt_id.as_ref().map(|a| a.0.as_str().to_owned()),
+            code: p.code.as_ref().map(|c| c.as_str().to_owned()),
         };
         let limit = p.limit.map_or(DEFAULT_LIMIT, |l| l as usize);
         let rows = self

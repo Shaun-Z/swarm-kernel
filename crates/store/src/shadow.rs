@@ -5,7 +5,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use swarm_kernel_core::ids::{SwarmId, WindowId};
 use swarm_kernel_core::shadow::{
     AggregateKey, AliasRow, AttemptRow, CapturePoint, CaptureRow, FactRow, GapRow, ObservationBody,
-    ShadowBatch, ShadowStore, StageFilter, StageRow, WindowRecord, WindowState,
+    ShadowBatch, ShadowStore, StageFilter, StageRow, WindowRecord, WindowScope, WindowState,
 };
 use swarm_kernel_core::traits::{AuditEvent, OperationRecord, PrincipalRef, StoreError, WallMs};
 
@@ -15,7 +15,8 @@ use crate::{AuditCtx, SqliteStore, points, push_audit, record_operation};
 const WINDOW_COLUMNS: &str = "window_id, swarm_id, observer, operator, state, opened_at, \
      closed_at, discarded_at, observed_from, policy_revision, control_revision, mode_revision, \
      trust, baseline_trusted, control_rollback, comparator_version, policy, open_operation, \
-     close_operation, discard_operation, observations, facts, simulated_seq";
+     close_operation, discard_operation, observations, facts, simulated_seq, scope_project, \
+     scope_workspace";
 
 fn opt_time(v: Option<i64>) -> Result<Option<WallMs>, StoreError> {
     v.map(|t| uint(t).map(WallMs)).transpose()
@@ -42,6 +43,7 @@ fn window_from(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<WindowRecord, S
     let close_operation: Option<String> = r.get(18)?;
     let discard_operation: Option<String> = r.get(19)?;
     let counts: [i64; 3] = [r.get(20)?, r.get(21)?, r.get(22)?];
+    let scope: (Option<String>, Option<String>) = (r.get(23)?, r.get(24)?);
     Ok((|| {
         Ok(WindowRecord {
             window_id: parse(&id)?,
@@ -67,6 +69,14 @@ fn window_from(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<WindowRecord, S
             observations: uint(counts[0])?,
             facts: uint(counts[1])?,
             simulated_seq: uint(counts[2])?,
+            scope: match scope {
+                (Some(project_ref), Some(workspace_ref)) => Some(WindowScope {
+                    project_ref,
+                    workspace_ref,
+                }),
+                (None, None) => None,
+                _ => return Err(corrupt()),
+            },
         })
     })())
 }
@@ -135,6 +145,7 @@ fn delete_rows(tx: &Transaction<'_>, window: &str) -> Result<(u64, u64), StoreEr
         "shadow_aggregates",
         "shadow_captures",
         "shadow_proposals",
+        "shadow_scope_changes",
     ] {
         tx.execute(
             &format!("DELETE FROM {table} WHERE window_id = ?1"),
@@ -185,6 +196,7 @@ fn write_batch(tx: &Transaction<'_>, window: &str, batch: &ShadowBatch) -> Resul
                 stage,
                 attempt_id,
                 classification,
+                codes: _,
                 record,
             } => (
                 "stage",
@@ -196,6 +208,11 @@ fn write_batch(tx: &Transaction<'_>, window: &str, batch: &ShadowBatch) -> Resul
                 Some(classification.as_str()),
                 record,
             ),
+        };
+        // `,code,…,` so the `code` filter matches whole codes (codes hold no commas).
+        let codes = match &o.body {
+            ObservationBody::Stage { codes, .. } => Some(format!(",{},", codes.join(","))),
+            ObservationBody::Fact { .. } => None,
         };
         // Whether the run already holds this ordinal (checked before this row exists).
         let duplicate: bool = tx
@@ -209,8 +226,8 @@ fn write_batch(tx: &Transaction<'_>, window: &str, batch: &ShadowBatch) -> Resul
         tx.execute(
             "INSERT INTO shadow_observations (window_id, observation_id, digest, run_id, ordinal,
                observed_at, recorded_at, kind, fact, member, operation, stage, attempt_id,
-               classification, body)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+               classification, body, codes)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
             params![
                 window,
                 o.observation_id,
@@ -226,7 +243,8 @@ fn write_batch(tx: &Transaction<'_>, window: &str, batch: &ShadowBatch) -> Resul
                 stage,
                 attempt,
                 classification,
-                body
+                body,
+                codes
             ],
         )
         .map_err(|e| sql_err(&e))?;
@@ -288,10 +306,26 @@ fn write_batch(tx: &Transaction<'_>, window: &str, batch: &ShadowBatch) -> Resul
     for gap in &batch.kernel_gaps {
         add_gap(tx, window, gap)?;
     }
-    for p in &batch.proposals {
+    for at in &batch.scope_changes {
         tx.execute(
-            "INSERT OR IGNORE INTO shadow_proposals (window_id, proposal_ref) VALUES (?1, ?2)",
-            params![window, p],
+            "INSERT INTO shadow_scope_changes (window_id, run_id, ordinal, observed_at)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![window, at.run_id, int(at.ordinal)?, int(at.observed_at.0)?],
+        )
+        .map_err(|e| sql_err(&e))?;
+    }
+    for (p, at) in &batch.proposals {
+        tx.execute(
+            "INSERT OR IGNORE INTO shadow_proposals
+               (window_id, proposal_ref, run_id, ordinal, observed_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                window,
+                p,
+                at.run_id,
+                int(at.ordinal)?,
+                int(at.observed_at.0)?
+            ],
         )
         .map_err(|e| sql_err(&e))?;
     }
@@ -329,7 +363,7 @@ impl SqliteStore {
                 &format!(
                     "INSERT INTO shadow_windows ({WINDOW_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5,
                        ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20,
-                       ?21, ?22, ?23)"
+                       ?21, ?22, ?23, ?24, ?25)"
                 ),
                 params![
                     w.window_id.to_string(),
@@ -354,7 +388,9 @@ impl SqliteStore {
                     w.discard_operation,
                     int(w.observations)?,
                     int(w.facts)?,
-                    int(w.simulated_seq)?
+                    int(w.simulated_seq)?,
+                    w.scope.as_ref().map(|s| s.project_ref.as_str()),
+                    w.scope.as_ref().map(|s| s.workspace_ref.as_str())
                 ],
             )
             .map_err(|e| sql_err(&e))
@@ -460,7 +496,7 @@ impl ShadowStore for SqliteStore {
                     &format!(
                         "INSERT INTO shadow_windows ({WINDOW_COLUMNS})
                      VALUES (?1, ?2, ?3, ?4, 'open', ?5, NULL, NULL, ?6, ?7, ?8, ?9, ?10, ?11,
-                       ?12, ?13, ?14, ?15, NULL, NULL, 0, 0, 0)"
+                       ?12, ?13, ?14, ?15, NULL, NULL, 0, 0, 0, ?16, ?17)"
                     ),
                     params![
                         id,
@@ -477,7 +513,9 @@ impl ShadowStore for SqliteStore {
                         w.control_rollback,
                         w.comparator_version,
                         w.policy,
-                        w.open_operation
+                        w.open_operation,
+                        w.scope.as_ref().map(|s| s.project_ref.as_str()),
+                        w.scope.as_ref().map(|s| s.workspace_ref.as_str())
                     ],
                 )
                 .map_err(|e| sql_err(&e))?;
@@ -609,15 +647,83 @@ impl ShadowStore for SqliteStore {
         })
     }
 
-    fn shadow_proposal(&self, window: &WindowId, proposal_ref: &str) -> Result<bool, StoreError> {
+    fn scope_changed_before(
+        &self,
+        window: &WindowId,
+        before: &CapturePoint,
+    ) -> Result<bool, StoreError> {
         self.read(|c| {
             c.query_row(
-                "SELECT EXISTS(SELECT 1 FROM shadow_proposals
-                   WHERE window_id = ?1 AND proposal_ref = ?2)",
-                params![window.to_string(), proposal_ref],
+                "SELECT EXISTS(SELECT 1 FROM shadow_scope_changes WHERE window_id = ?1
+                   AND ((run_id = ?2 AND ordinal < ?3) OR (run_id <> ?2 AND observed_at < ?4)))",
+                params![
+                    window.to_string(),
+                    before.run_id,
+                    int(before.ordinal)?,
+                    int(before.observed_at.0)?
+                ],
                 |r| r.get(0),
             )
             .map_err(|e| sql_err(&e))
+        })
+    }
+
+    fn fact_members(
+        &self,
+        window: &WindowId,
+        kind: &str,
+        before: &CapturePoint,
+        limit: usize,
+    ) -> Result<Vec<String>, StoreError> {
+        self.read(|c| {
+            let mut stmt = c
+                .prepare(
+                    "SELECT DISTINCT member FROM shadow_observations
+                     WHERE window_id = ?1 AND kind = 'fact' AND fact = ?2 AND member IS NOT NULL
+                       AND ((run_id = ?3 AND ordinal < ?4) OR (run_id <> ?3 AND observed_at < ?5))
+                     ORDER BY member LIMIT ?6",
+                )
+                .map_err(|e| sql_err(&e))?;
+            let rows = stmt
+                .query_map(
+                    params![
+                        window.to_string(),
+                        kind,
+                        before.run_id,
+                        int(before.ordinal)?,
+                        int(before.observed_at.0)?,
+                        i64::try_from(limit).map_err(|_| StoreError::Exhausted)?
+                    ],
+                    |r| r.get::<_, String>(0),
+                )
+                .map_err(|e| sql_err(&e))?;
+            rows.map(|r| r.map_err(|e| sql_err(&e))).collect()
+        })
+    }
+
+    fn shadow_proposal(
+        &self,
+        window: &WindowId,
+        proposal_ref: &str,
+    ) -> Result<Option<CapturePoint>, StoreError> {
+        self.read(|c| {
+            let row: Option<(Option<String>, Option<i64>, Option<i64>)> = c
+                .query_row(
+                    "SELECT run_id, ordinal, observed_at FROM shadow_proposals
+                     WHERE window_id = ?1 AND proposal_ref = ?2",
+                    params![window.to_string(), proposal_ref],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()
+                .map_err(|e| sql_err(&e))?;
+            match row {
+                Some((Some(run_id), Some(ordinal), Some(at))) => Ok(Some(CapturePoint {
+                    run_id,
+                    ordinal: uint(ordinal)?,
+                    observed_at: WallMs(uint(at)?),
+                })),
+                _ => Ok(None),
+            }
         })
     }
 
@@ -948,7 +1054,9 @@ impl ShadowStore for SqliteStore {
                      WHERE window_id = ?1 AND kind = 'stage' AND seq > ?2
                        AND (?3 IS NULL OR operation = ?3) AND (?4 IS NULL OR stage = ?4)
                        AND (?5 IS NULL OR classification = ?5)
-                     ORDER BY seq LIMIT ?6",
+                       AND (?6 IS NULL OR attempt_id = ?6)
+                       AND (?7 IS NULL OR instr(codes, ',' || ?7 || ',') > 0)
+                     ORDER BY seq LIMIT ?8",
                 )
                 .map_err(|e| sql_err(&e))?;
             for window in windows {
@@ -960,6 +1068,8 @@ impl ShadowStore for SqliteStore {
                             filter.operation,
                             filter.stage,
                             filter.classification,
+                            filter.attempt_id,
+                            filter.code,
                             limit_sql
                         ],
                         |r| {

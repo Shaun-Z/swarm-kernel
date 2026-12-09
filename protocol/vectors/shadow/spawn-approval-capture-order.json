@@ -1,0 +1,505 @@
+{
+  "id": "shadow-spawn-approval-capture-order",
+  "spec_section": "13.5",
+  "applies_to": "kernel",
+  "description": "P2-7 \u2014 spawn_approval sees a pending proposal only if its spawn was captured earlier (same run lower ordinal, otherwise earlier observed_at); an approval before its spawn, or a later submission with a lower ordinal, is incomplete/proposal_missing; a spawn in another window does not count.",
+  "input": {
+    "requires": "p2-7",
+    "fixture": {
+      "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+      "now_utc_ms": 1100000,
+      "principals": {
+        "operator": {
+          "kind": "operator",
+          "id": "op_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ]
+        },
+        "other_operator": {
+          "kind": "operator",
+          "id": "op_1123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ]
+        },
+        "observer": {
+          "kind": "observer",
+          "id": "obs_0123456789ABCDEFGHJKMNPQRS",
+          "operator": "op_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ]
+        },
+        "observer2": {
+          "kind": "observer",
+          "id": "obs_1123456789ABCDEFGHJKMNPQRS",
+          "operator": "op_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ]
+        },
+        "driver": {
+          "kind": "driver",
+          "id": "drv_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ]
+        },
+        "foreign_observer": {
+          "kind": "observer",
+          "id": "obs_3123456789ABCDEFGHJKMNPQRS",
+          "operator": "op_1123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ]
+        },
+        "unscoped_observer": {
+          "kind": "observer",
+          "id": "obs_4123456789ABCDEFGHJKMNPQRS",
+          "operator": "op_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": []
+        }
+      },
+      "policy": {
+        "format": 1,
+        "orchestrator_member_id": "lead",
+        "roles": [
+          {
+            "role_id": "orchestrator",
+            "grants": [
+              {
+                "capability": "swarm.spawn"
+              }
+            ]
+          },
+          {
+            "role_id": "worker"
+          }
+        ],
+        "members": [
+          {
+            "member_id": "lead",
+            "role_id": "orchestrator",
+            "provider": "claude"
+          },
+          {
+            "member_id": "alice",
+            "role_id": "worker",
+            "provider": "codex"
+          },
+          {
+            "member_id": "bob",
+            "role_id": "worker",
+            "provider": "codex"
+          }
+        ],
+        "concurrency": {
+          "per_provider": {
+            "codex": 8
+          },
+          "expiry_minutes": 30
+        }
+      },
+      "policy_revision": 3,
+      "policy_committer": "op_0123456789ABCDEFGHJKMNPQRS"
+    },
+    "steps": [
+      {
+        "name": "open_open-approval-before",
+        "caller": "operator",
+        "method": "shadow.window.open",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "observer": "obs_0123456789ABCDEFGHJKMNPQRS",
+          "operation_id": "open-approval-before",
+          "policy_revision": 3,
+          "control_revision": 2,
+          "mode_revision": 1,
+          "trust": {
+            "host": "sandboxed",
+            "operator_approved_baseline": true,
+            "members_sandboxed": true
+          },
+          "observed_from": 940000
+        },
+        "at_utc_ms": 1100000
+      },
+      {
+        "name": "approval_before_spawn",
+        "caller": "observer",
+        "method": "shadow.submit",
+        "params": {
+          "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
+          "observations": [
+            {
+              "observation_id": "ap-1",
+              "observed_at": 1050000,
+              "capture": {
+                "run_id": "run-1",
+                "ordinal": 1
+              },
+              "kind": "stage",
+              "attempt_id": "attempt-ap-1",
+              "operation": "spawn_approval",
+              "stage": "submit",
+              "policy_revision": 3,
+              "native": {
+                "outcome": "allow"
+              },
+              "data": {
+                "proposal_ref": "p-1",
+                "proposal_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+              }
+            }
+          ]
+        }
+      },
+      {
+        "name": "open_open-approval-after",
+        "caller": "operator",
+        "method": "shadow.window.open",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "observer": "obs_0123456789ABCDEFGHJKMNPQRS",
+          "operation_id": "open-approval-after",
+          "policy_revision": 3,
+          "control_revision": 2,
+          "mode_revision": 1,
+          "trust": {
+            "host": "sandboxed",
+            "operator_approved_baseline": true,
+            "members_sandboxed": true
+          },
+          "observed_from": 940000
+        },
+        "at_utc_ms": 1100000
+      },
+      {
+        "name": "lead_bound_after",
+        "caller": "observer",
+        "method": "shadow.submit",
+        "params": {
+          "window_id": "win_1123456789ABCDEFGHJKMNPQRS",
+          "observations": [
+            {
+              "observation_id": "fact-lead-after",
+              "observed_at": 1050000,
+              "capture": {
+                "run_id": "run-1",
+                "ordinal": 0
+              },
+              "kind": "fact",
+              "fact": "session_bound",
+              "data": {
+                "member_id": "lead",
+                "agent_ref": "agent-lead",
+                "provider": "codex",
+                "generation": 1
+              }
+            }
+          ]
+        }
+      },
+      {
+        "name": "spawn_before_approval",
+        "caller": "observer",
+        "method": "shadow.submit",
+        "params": {
+          "window_id": "win_1123456789ABCDEFGHJKMNPQRS",
+          "observations": [
+            {
+              "observation_id": "sp-1",
+              "observed_at": 1050000,
+              "capture": {
+                "run_id": "run-1",
+                "ordinal": 1
+              },
+              "kind": "stage",
+              "attempt_id": "attempt-sp-1",
+              "operation": "spawn",
+              "stage": "submit",
+              "policy_revision": 3,
+              "native": {
+                "outcome": "queued"
+              },
+              "data": {
+                "parent_member_id": "lead",
+                "requested_grants": [],
+                "proposal_ref": "p-1"
+              }
+            }
+          ]
+        }
+      },
+      {
+        "name": "approval_after_spawn",
+        "caller": "observer",
+        "method": "shadow.submit",
+        "params": {
+          "window_id": "win_1123456789ABCDEFGHJKMNPQRS",
+          "observations": [
+            {
+              "observation_id": "ap-2",
+              "observed_at": 1050000,
+              "capture": {
+                "run_id": "run-1",
+                "ordinal": 2
+              },
+              "kind": "stage",
+              "attempt_id": "attempt-ap-2",
+              "operation": "spawn_approval",
+              "stage": "submit",
+              "policy_revision": 3,
+              "native": {
+                "outcome": "allow"
+              },
+              "data": {
+                "proposal_ref": "p-1",
+                "proposal_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+              }
+            }
+          ]
+        }
+      },
+      {
+        "name": "open_open-approval-lower-ordinal",
+        "caller": "operator",
+        "method": "shadow.window.open",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "observer": "obs_0123456789ABCDEFGHJKMNPQRS",
+          "operation_id": "open-approval-lower-ordinal",
+          "policy_revision": 3,
+          "control_revision": 2,
+          "mode_revision": 1,
+          "trust": {
+            "host": "sandboxed",
+            "operator_approved_baseline": true,
+            "members_sandboxed": true
+          },
+          "observed_from": 940000
+        },
+        "at_utc_ms": 1100000
+      },
+      {
+        "name": "lead_bound_lower",
+        "caller": "observer",
+        "method": "shadow.submit",
+        "params": {
+          "window_id": "win_2123456789ABCDEFGHJKMNPQRS",
+          "observations": [
+            {
+              "observation_id": "fact-lead-lower",
+              "observed_at": 1050000,
+              "capture": {
+                "run_id": "run-1",
+                "ordinal": 0
+              },
+              "kind": "fact",
+              "fact": "session_bound",
+              "data": {
+                "member_id": "lead",
+                "agent_ref": "agent-lead",
+                "provider": "codex",
+                "generation": 1
+              }
+            }
+          ]
+        }
+      },
+      {
+        "name": "spawn_high_ordinal",
+        "caller": "observer",
+        "method": "shadow.submit",
+        "params": {
+          "window_id": "win_2123456789ABCDEFGHJKMNPQRS",
+          "observations": [
+            {
+              "observation_id": "sp-2",
+              "observed_at": 1050000,
+              "capture": {
+                "run_id": "run-1",
+                "ordinal": 2
+              },
+              "kind": "stage",
+              "attempt_id": "attempt-sp-2",
+              "operation": "spawn",
+              "stage": "submit",
+              "policy_revision": 3,
+              "native": {
+                "outcome": "queued"
+              },
+              "data": {
+                "parent_member_id": "lead",
+                "requested_grants": [],
+                "proposal_ref": "p-2"
+              }
+            }
+          ]
+        }
+      },
+      {
+        "name": "approval_low_ordinal",
+        "caller": "observer",
+        "method": "shadow.submit",
+        "params": {
+          "window_id": "win_2123456789ABCDEFGHJKMNPQRS",
+          "observations": [
+            {
+              "observation_id": "ap-3",
+              "observed_at": 1050000,
+              "capture": {
+                "run_id": "run-1",
+                "ordinal": 1
+              },
+              "kind": "stage",
+              "attempt_id": "attempt-ap-3",
+              "operation": "spawn_approval",
+              "stage": "submit",
+              "policy_revision": 3,
+              "native": {
+                "outcome": "allow"
+              },
+              "data": {
+                "proposal_ref": "p-2",
+                "proposal_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+              }
+            }
+          ]
+        }
+      }
+    ]
+  },
+  "expected": {
+    "step_expectations": [
+      {
+        "name": "open_open-approval-before",
+        "result": {
+          "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
+          "opened_at": 1100000
+        }
+      },
+      {
+        "name": "approval_before_spawn",
+        "result": {
+          "results": [
+            {
+              "observation_id": "ap-1",
+              "status": "recorded"
+            }
+          ]
+        },
+        "stage_classification_any": [
+          "incomplete"
+        ],
+        "stage_missing_contains": [
+          "proposal_missing"
+        ]
+      },
+      {
+        "name": "open_open-approval-after",
+        "result": {
+          "window_id": "win_1123456789ABCDEFGHJKMNPQRS",
+          "opened_at": 1100000,
+          "closed_window_id": "win_0123456789ABCDEFGHJKMNPQRS"
+        }
+      },
+      {
+        "name": "lead_bound_after",
+        "result": {
+          "results": [
+            {
+              "observation_id": "fact-lead-after",
+              "status": "recorded"
+            }
+          ]
+        }
+      },
+      {
+        "name": "spawn_before_approval",
+        "result": {
+          "results": [
+            {
+              "observation_id": "sp-1",
+              "status": "recorded"
+            }
+          ]
+        },
+        "stage_classification_any": [
+          "expected_difference"
+        ],
+        "stage_code_any": [
+          "manual_approval_pending"
+        ]
+      },
+      {
+        "name": "approval_after_spawn",
+        "result": {
+          "results": [
+            {
+              "observation_id": "ap-2",
+              "status": "recorded"
+            }
+          ]
+        },
+        "stage_classification_any": [
+          "match"
+        ]
+      },
+      {
+        "name": "open_open-approval-lower-ordinal",
+        "result": {
+          "window_id": "win_2123456789ABCDEFGHJKMNPQRS",
+          "opened_at": 1100000,
+          "closed_window_id": "win_1123456789ABCDEFGHJKMNPQRS"
+        }
+      },
+      {
+        "name": "lead_bound_lower",
+        "result": {
+          "results": [
+            {
+              "observation_id": "fact-lead-lower",
+              "status": "recorded"
+            }
+          ]
+        }
+      },
+      {
+        "name": "spawn_high_ordinal",
+        "result": {
+          "results": [
+            {
+              "observation_id": "sp-2",
+              "status": "recorded"
+            }
+          ]
+        },
+        "stage_classification_any": [
+          "expected_difference"
+        ],
+        "stage_code_any": [
+          "manual_approval_pending"
+        ]
+      },
+      {
+        "name": "approval_low_ordinal",
+        "result": {
+          "results": [
+            {
+              "observation_id": "ap-3",
+              "status": "recorded"
+            }
+          ]
+        },
+        "stage_classification_any": [
+          "incomplete"
+        ],
+        "stage_missing_contains": [
+          "proposal_missing"
+        ]
+      }
+    ]
+  }
+}
