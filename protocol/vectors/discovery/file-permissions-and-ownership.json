@@ -1,0 +1,187 @@
+{
+  "id": "discovery-file-permissions-and-ownership",
+  "spec_section": "11",
+  "applies_to": "client",
+  "description": "SPEC §11 — Permission and ownership checks expressed as runner setup_operations (not file content): 0600 owned by current user is accepted, while any group/other access bit (0640, 0620, 0604, 0601) or foreign owner UID MUST be refused as kernel unavailable with zero connection attempts and without logging discovery_secret. [V1-SEC-02, V1-SEC-18, ATK-011]",
+  "input": {
+    "valid_file_content": {
+      "format": 1,
+      "versions": [
+        "0.1"
+      ],
+      "endpoint": {
+        "transport": "unix",
+        "path": "/run/user/1000/swarm-kernel-3f9c2a1b.sock"
+      },
+      "kernel_instance_id": "inst_0123456789ABCDEFGHJKMNPQRS",
+      "pid": 4242,
+      "discovery_secret": "VVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVU"
+    },
+    "cases": [
+      {
+        "name": "owner_only_0600_accepted",
+        "platform": "unix",
+        "setup_operations": [
+          {
+            "op": "create_dir",
+            "path": "<kernel_home>",
+            "mode_octal": "0700"
+          },
+          {
+            "op": "write_file",
+            "path": "<kernel_home>/discovery.json",
+            "content_ref": "valid_file_content",
+            "mode_octal": "0600"
+          }
+        ],
+        "expected": {
+          "accept": true,
+          "kernel_unavailable": false
+        }
+      },
+      {
+        "name": "group_readable_0640_refused",
+        "platform": "unix",
+        "setup_operations": [
+          {
+            "op": "create_dir",
+            "path": "<kernel_home>",
+            "mode_octal": "0700"
+          },
+          {
+            "op": "write_file",
+            "path": "<kernel_home>/discovery.json",
+            "content_ref": "valid_file_content",
+            "mode_octal": "0600"
+          },
+          {
+            "op": "chmod",
+            "path": "<kernel_home>/discovery.json",
+            "mode_octal": "0640"
+          }
+        ],
+        "expected": {
+          "accept": false,
+          "kernel_unavailable": true,
+          "connect_attempted": false,
+          "must_not_log_secret": true
+        }
+      },
+      {
+        "name": "group_writable_0620_refused",
+        "platform": "unix",
+        "setup_operations": [
+          {
+            "op": "create_dir",
+            "path": "<kernel_home>",
+            "mode_octal": "0700"
+          },
+          {
+            "op": "write_file",
+            "path": "<kernel_home>/discovery.json",
+            "content_ref": "valid_file_content",
+            "mode_octal": "0600"
+          },
+          {
+            "op": "chmod",
+            "path": "<kernel_home>/discovery.json",
+            "mode_octal": "0620"
+          }
+        ],
+        "expected": {
+          "accept": false,
+          "kernel_unavailable": true,
+          "connect_attempted": false,
+          "must_not_log_secret": true
+        }
+      },
+      {
+        "name": "world_readable_0604_refused",
+        "platform": "unix",
+        "setup_operations": [
+          {
+            "op": "create_dir",
+            "path": "<kernel_home>",
+            "mode_octal": "0700"
+          },
+          {
+            "op": "write_file",
+            "path": "<kernel_home>/discovery.json",
+            "content_ref": "valid_file_content",
+            "mode_octal": "0600"
+          },
+          {
+            "op": "chmod",
+            "path": "<kernel_home>/discovery.json",
+            "mode_octal": "0604"
+          }
+        ],
+        "expected": {
+          "accept": false,
+          "kernel_unavailable": true,
+          "connect_attempted": false,
+          "must_not_log_secret": true
+        }
+      },
+      {
+        "name": "world_executable_0601_refused",
+        "platform": "unix",
+        "setup_operations": [
+          {
+            "op": "create_dir",
+            "path": "<kernel_home>",
+            "mode_octal": "0700"
+          },
+          {
+            "op": "write_file",
+            "path": "<kernel_home>/discovery.json",
+            "content_ref": "valid_file_content",
+            "mode_octal": "0600"
+          },
+          {
+            "op": "chmod",
+            "path": "<kernel_home>/discovery.json",
+            "mode_octal": "0601"
+          }
+        ],
+        "expected": {
+          "accept": false,
+          "kernel_unavailable": true,
+          "connect_attempted": false,
+          "must_not_log_secret": true
+        }
+      },
+      {
+        "name": "foreign_owner_uid_refused",
+        "platform": "unix",
+        "setup_operations": [
+          {
+            "op": "create_dir",
+            "path": "<kernel_home>",
+            "mode_octal": "0700"
+          },
+          {
+            "op": "write_file",
+            "path": "<kernel_home>/discovery.json",
+            "content_ref": "valid_file_content",
+            "mode_octal": "0600"
+          },
+          {
+            "op": "set_owner_uid_other_than_euid",
+            "path": "<kernel_home>/discovery.json",
+            "note": "Runner injects/mocks stat.uid != euid (or runs chown as privileged user) because unprivileged POSIX processes cannot chown to another UID."
+          }
+        ],
+        "expected": {
+          "accept": false,
+          "kernel_unavailable": true,
+          "connect_attempted": false,
+          "must_not_log_secret": true
+        }
+      }
+    ]
+  },
+  "expected": {
+    "all_cases_match": true
+  }
+}

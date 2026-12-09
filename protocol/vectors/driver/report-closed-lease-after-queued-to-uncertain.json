@@ -1,0 +1,239 @@
+{
+  "id": "driver-report-closed-lease-after-queued-to-uncertain",
+  "spec_section": "6, 7.1, 8",
+  "applies_to": "kernel",
+  "description": "SPEC §7.1:260 (Q9, f0cf2f6) — A lease closes when the delivery leaves dispatching for queued or when a new lease is issued. A report for a closed lease MUST return stale_lease even after the delivery later becomes uncertain through queued (deadline expiry, authorization loss, or operator requeue roundtrip); only a direct dispatching -> uncertain lapse keeps the lease open. [V1-SEC-06, V1-SEC-10, V1-SEC-15, ATK-006, ATK-014, ATK-016]",
+  "input": {
+    "cases": [
+      {
+        "name": "idempotent_lapse_to_queued_then_deadline_to_uncertain",
+        "driver_capabilities": [
+          "ack",
+          "idempotent_deliver"
+        ],
+        "initial_state": {
+          "delivery_id": "dlv_0123456789ABCDEFGHJKMNPQRS",
+          "state": "dispatching",
+          "lease_epoch": 1,
+          "lease_owner": "driver_A",
+          "outcome_unknown": false
+        },
+        "steps": [
+          {
+            "name": "lapse_to_queued",
+            "op": "lease_ttl_elapsed",
+            "monotonic_elapsed_ms": 120000
+          },
+          {
+            "name": "deadline_to_uncertain",
+            "op": "deadline_elapsed"
+          },
+          {
+            "name": "late_handed_off_closed_lease_stale",
+            "caller": "driver_A",
+            "method": "driver.report",
+            "params": {
+              "delivery_id": "dlv_0123456789ABCDEFGHJKMNPQRS",
+              "lease_epoch": 1,
+              "outcome": {
+                "kind": "handed_off"
+              }
+            }
+          },
+          {
+            "name": "late_failed_closed_lease_stale",
+            "caller": "driver_A",
+            "method": "driver.report",
+            "params": {
+              "delivery_id": "dlv_0123456789ABCDEFGHJKMNPQRS",
+              "lease_epoch": 1,
+              "outcome": {
+                "kind": "refused",
+                "retryable": false,
+                "reason": "gone"
+              }
+            }
+          }
+        ],
+        "expected": {
+          "step_expectations": [
+            {
+              "name": "lapse_to_queued",
+              "state": "queued",
+              "outcome_unknown": true,
+              "lease_epoch": 1,
+              "lease_open": false
+            },
+            {
+              "name": "deadline_to_uncertain",
+              "state": "uncertain",
+              "outcome_unknown": true,
+              "lease_epoch": 1,
+              "lease_open": false
+            },
+            {
+              "name": "late_handed_off_closed_lease_stale",
+              "accepted": false,
+              "error_code": "stale_lease",
+              "state": "uncertain",
+              "outcome_unknown": true
+            },
+            {
+              "name": "late_failed_closed_lease_stale",
+              "accepted": false,
+              "error_code": "stale_lease",
+              "state": "uncertain",
+              "outcome_unknown": true
+            }
+          ]
+        }
+      },
+      {
+        "name": "idempotent_lapse_to_queued_then_auth_loss_to_uncertain",
+        "driver_capabilities": [
+          "ack",
+          "idempotent_deliver"
+        ],
+        "initial_state": {
+          "delivery_id": "dlv_1123456789ABCDEFGHJKMNPQRS",
+          "state": "dispatching",
+          "lease_epoch": 1,
+          "lease_owner": "driver_A",
+          "outcome_unknown": false
+        },
+        "steps": [
+          {
+            "name": "restart_grace_lapse_to_queued",
+            "op": "kernel_restart_and_grace_elapsed"
+          },
+          {
+            "name": "auth_loss_to_uncertain",
+            "op": "authorization_lost",
+            "reason": "policy_commit_revoked_grant"
+          },
+          {
+            "name": "late_handed_off_closed_lease_stale",
+            "caller": "driver_A",
+            "method": "driver.report",
+            "params": {
+              "delivery_id": "dlv_1123456789ABCDEFGHJKMNPQRS",
+              "lease_epoch": 1,
+              "outcome": {
+                "kind": "handed_off"
+              }
+            }
+          }
+        ],
+        "expected": {
+          "step_expectations": [
+            {
+              "name": "restart_grace_lapse_to_queued",
+              "state": "queued",
+              "outcome_unknown": true,
+              "lease_epoch": 1,
+              "lease_open": false
+            },
+            {
+              "name": "auth_loss_to_uncertain",
+              "state": "uncertain",
+              "outcome_unknown": true,
+              "lease_epoch": 1,
+              "lease_open": false
+            },
+            {
+              "name": "late_handed_off_closed_lease_stale",
+              "accepted": false,
+              "error_code": "stale_lease",
+              "state": "uncertain",
+              "outcome_unknown": true
+            }
+          ]
+        }
+      },
+      {
+        "name": "non_idempotent_requeue_then_deadline_to_uncertain_closes_lease",
+        "driver_capabilities": [
+          "ack"
+        ],
+        "initial_state": {
+          "delivery_id": "dlv_2123456789ABCDEFGHJKMNPQRS",
+          "state": "dispatching",
+          "lease_epoch": 1,
+          "lease_owner": "driver_A",
+          "outcome_unknown": false
+        },
+        "steps": [
+          {
+            "name": "direct_lapse_to_uncertain",
+            "op": "lease_ttl_elapsed",
+            "monotonic_elapsed_ms": 120000
+          },
+          {
+            "name": "operator_requeue_to_queued",
+            "caller_role": "operator",
+            "method": "delivery.resolve",
+            "params": {
+              "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+              "delivery_id": "dlv_2123456789ABCDEFGHJKMNPQRS",
+              "action": "requeue",
+              "accept_duplicate": true,
+              "operation_id": "res-q9-req-1"
+            }
+          },
+          {
+            "name": "deadline_back_to_uncertain",
+            "op": "deadline_elapsed"
+          },
+          {
+            "name": "late_report_after_requeue_roundtrip_stale",
+            "caller": "driver_A",
+            "method": "driver.report",
+            "params": {
+              "delivery_id": "dlv_2123456789ABCDEFGHJKMNPQRS",
+              "lease_epoch": 1,
+              "outcome": {
+                "kind": "handed_off"
+              }
+            }
+          }
+        ],
+        "expected": {
+          "step_expectations": [
+            {
+              "name": "direct_lapse_to_uncertain",
+              "state": "uncertain",
+              "outcome_unknown": true,
+              "lease_epoch": 1,
+              "lease_open": true
+            },
+            {
+              "name": "operator_requeue_to_queued",
+              "accepted": true,
+              "state": "queued",
+              "outcome_unknown": true,
+              "lease_epoch": 1,
+              "lease_open": false
+            },
+            {
+              "name": "deadline_back_to_uncertain",
+              "state": "uncertain",
+              "outcome_unknown": true,
+              "lease_epoch": 1,
+              "lease_open": false
+            },
+            {
+              "name": "late_report_after_requeue_roundtrip_stale",
+              "accepted": false,
+              "error_code": "stale_lease",
+              "state": "uncertain",
+              "outcome_unknown": true
+            }
+          ]
+        }
+      }
+    ]
+  },
+  "expected": {
+    "all_cases_match": true
+  }
+}

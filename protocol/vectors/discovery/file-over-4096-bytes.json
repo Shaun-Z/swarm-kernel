@@ -1,0 +1,47 @@
+{
+  "id": "discovery-file-over-4096-bytes",
+  "spec_section": "11",
+  "applies_to": "client",
+  "description": "SPEC §11 — client MUST accept a valid discovery file of exact size 4096 bytes and MUST refuse a file of 4097 bytes (otherwise schema-valid JSON padded only with trailing ASCII spaces) as kernel unavailable without connecting. [V1-SEC-12, ATK-009, ATK-010]",
+  "input": {
+    "platform": "unix",
+    "base_valid_file": {
+      "format": 1,
+      "versions": [
+        "0.1"
+      ],
+      "endpoint": {
+        "transport": "unix",
+        "path": "/run/user/1000/swarm-kernel-3f9c2a1b.sock"
+      },
+      "kernel_instance_id": "inst_0123456789ABCDEFGHJKMNPQRS",
+      "pid": 4242,
+      "discovery_secret": "VVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVU"
+    },
+    "cases": [
+      {
+        "name": "exact_4096_bytes_accepted",
+        "pad_trailing_ascii_space_to_bytes": 4096,
+        "expected": {
+          "accept": true,
+          "kernel_unavailable": false,
+          "byte_length": 4096
+        }
+      },
+      {
+        "name": "over_limit_4097_bytes_rejected",
+        "pad_trailing_ascii_space_to_bytes": 4097,
+        "expected": {
+          "accept": false,
+          "kernel_unavailable": true,
+          "connect_attempted": false,
+          "byte_length": 4097,
+          "must_not_log_secret": true
+        }
+      }
+    ]
+  },
+  "expected": {
+    "all_cases_match": true
+  }
+}

@@ -19,7 +19,7 @@
           "type": "object",
           "properties": {
             "transport": { "const": "unix" },
-            "path": { "type": "string", "pattern": "^/", "minLength": 2, "maxLength": 1024 }
+            "path": { "type": "string", "pattern": "^/[^\\u0000-\\u001F\\u007F-\\u009F]+$", "minLength": 2, "maxLength": 1024 }
           },
           "required": ["transport", "path"],
           "additionalProperties": false
@@ -28,7 +28,7 @@
           "type": "object",
           "properties": {
             "transport": { "const": "named_pipe" },
-            "name": { "type": "string", "pattern": "^\\\\\\\\\\.\\\\pipe\\\\", "minLength": 10, "maxLength": 256 }
+            "name": { "type": "string", "pattern": "^\\\\\\\\\\.\\\\pipe\\\\[^\\u0000-\\u001F\\u007F-\\u009F]+$", "minLength": 10, "maxLength": 256 }
           },
           "required": ["transport", "name"],
           "additionalProperties": false

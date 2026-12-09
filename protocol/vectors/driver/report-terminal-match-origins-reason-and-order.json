@@ -1,0 +1,414 @@
+{
+  "id": "driver-report-terminal-match-origins-reason-and-order",
+  "spec_section": "6, 7.1, 8",
+  "applies_to": "kernel",
+  "description": "SPEC §7.1:259-261 (Q8, f0cf2f6) — driver.report check order is not_found -> stale_lease -> terminal rule; a report matching current terminal state (handed_off for handed_off, refused{retryable:false} for failed) returns that state unchanged regardless of origin (report, reconcile, or operator abandon) and ignores free-text reason; any conflicting report gets conflict and writes an audit event. [V1-SEC-03, V1-SEC-06, V1-SEC-10, ATK-006, ATK-016]",
+  "input": {
+    "cases": [
+      {
+        "name": "match_and_conflict_after_operator_abandon",
+        "initial_state": {
+          "delivery_id": "dlv_0123456789ABCDEFGHJKMNPQRS",
+          "state": "uncertain",
+          "lease_epoch": 1,
+          "lease_owner": "driver_A",
+          "outcome_unknown": true,
+          "entered_uncertain_via": "direct_dispatching_lapse"
+        },
+        "steps": [
+          {
+            "name": "operator_abandon",
+            "caller_role": "operator",
+            "method": "delivery.resolve",
+            "params": {
+              "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+              "delivery_id": "dlv_0123456789ABCDEFGHJKMNPQRS",
+              "action": "abandon",
+              "operation_id": "res-q8-abandon-1"
+            }
+          },
+          {
+            "name": "report_refused_matches_operator_failed",
+            "caller": "driver_A",
+            "method": "driver.report",
+            "params": {
+              "delivery_id": "dlv_0123456789ABCDEFGHJKMNPQRS",
+              "lease_epoch": 1,
+              "outcome": {
+                "kind": "refused",
+                "retryable": false,
+                "reason": "harness rejected"
+              }
+            }
+          },
+          {
+            "name": "report_refused_different_reason_matches",
+            "caller": "driver_A",
+            "method": "driver.report",
+            "params": {
+              "delivery_id": "dlv_0123456789ABCDEFGHJKMNPQRS",
+              "lease_epoch": 1,
+              "outcome": {
+                "kind": "refused",
+                "retryable": false,
+                "reason": "different free-text reason"
+              }
+            }
+          },
+          {
+            "name": "report_refused_omitted_reason_matches",
+            "caller": "driver_A",
+            "method": "driver.report",
+            "params": {
+              "delivery_id": "dlv_0123456789ABCDEFGHJKMNPQRS",
+              "lease_epoch": 1,
+              "outcome": {
+                "kind": "refused",
+                "retryable": false
+              }
+            }
+          },
+          {
+            "name": "report_handed_off_conflicts_and_audits",
+            "caller": "driver_A",
+            "method": "driver.report",
+            "params": {
+              "delivery_id": "dlv_0123456789ABCDEFGHJKMNPQRS",
+              "lease_epoch": 1,
+              "outcome": {
+                "kind": "handed_off"
+              }
+            }
+          }
+        ],
+        "expected": {
+          "step_expectations": [
+            {
+              "name": "operator_abandon",
+              "accepted": true,
+              "state": "failed",
+              "audit_event_written": true
+            },
+            {
+              "name": "report_refused_matches_operator_failed",
+              "accepted": true,
+              "result": {
+                "state": "failed"
+              },
+              "state": "failed",
+              "state_changed": false
+            },
+            {
+              "name": "report_refused_different_reason_matches",
+              "accepted": true,
+              "result": {
+                "state": "failed"
+              },
+              "state": "failed",
+              "state_changed": false
+            },
+            {
+              "name": "report_refused_omitted_reason_matches",
+              "accepted": true,
+              "result": {
+                "state": "failed"
+              },
+              "state": "failed",
+              "state_changed": false
+            },
+            {
+              "name": "report_handed_off_conflicts_and_audits",
+              "accepted": false,
+              "error_code": "conflict",
+              "state": "failed",
+              "audit_event_written": true
+            }
+          ]
+        }
+      },
+      {
+        "name": "match_and_conflict_after_reconcile_handed_off",
+        "initial_state": {
+          "delivery_id": "dlv_1123456789ABCDEFGHJKMNPQRS",
+          "state": "dispatching",
+          "lease_epoch": 1,
+          "lease_owner": "driver_A",
+          "outcome_unknown": false
+        },
+        "steps": [
+          {
+            "name": "reconcile_handed_off",
+            "caller": "driver_A",
+            "method": "driver.reconcile",
+            "params": {
+              "sessions": [],
+              "deliveries": [
+                {
+                  "delivery_id": "dlv_1123456789ABCDEFGHJKMNPQRS",
+                  "lease_epoch": 1,
+                  "evidence": "handed_off"
+                }
+              ]
+            }
+          },
+          {
+            "name": "report_handed_off_matches_reconcile",
+            "caller": "driver_A",
+            "method": "driver.report",
+            "params": {
+              "delivery_id": "dlv_1123456789ABCDEFGHJKMNPQRS",
+              "lease_epoch": 1,
+              "outcome": {
+                "kind": "handed_off"
+              }
+            }
+          },
+          {
+            "name": "report_refused_conflicts_and_audits",
+            "caller": "driver_A",
+            "method": "driver.report",
+            "params": {
+              "delivery_id": "dlv_1123456789ABCDEFGHJKMNPQRS",
+              "lease_epoch": 1,
+              "outcome": {
+                "kind": "refused",
+                "retryable": false,
+                "reason": "late refusal"
+              }
+            }
+          }
+        ],
+        "expected": {
+          "step_expectations": [
+            {
+              "name": "reconcile_handed_off",
+              "accepted": true,
+              "state": "handed_off"
+            },
+            {
+              "name": "report_handed_off_matches_reconcile",
+              "accepted": true,
+              "result": {
+                "state": "handed_off"
+              },
+              "state": "handed_off",
+              "state_changed": false
+            },
+            {
+              "name": "report_refused_conflicts_and_audits",
+              "accepted": false,
+              "error_code": "conflict",
+              "state": "handed_off",
+              "audit_event_written": true
+            }
+          ]
+        }
+      },
+      {
+        "name": "report_failed_different_reason_still_matches",
+        "initial_state": {
+          "delivery_id": "dlv_2123456789ABCDEFGHJKMNPQRS",
+          "state": "dispatching",
+          "lease_epoch": 1,
+          "lease_owner": "driver_A",
+          "outcome_unknown": false
+        },
+        "steps": [
+          {
+            "name": "initial_report_failed",
+            "caller": "driver_A",
+            "method": "driver.report",
+            "params": {
+              "delivery_id": "dlv_2123456789ABCDEFGHJKMNPQRS",
+              "lease_epoch": 1,
+              "outcome": {
+                "kind": "refused",
+                "retryable": false,
+                "reason": "initial reason A"
+              }
+            }
+          },
+          {
+            "name": "repeat_different_reason_matches",
+            "caller": "driver_A",
+            "method": "driver.report",
+            "params": {
+              "delivery_id": "dlv_2123456789ABCDEFGHJKMNPQRS",
+              "lease_epoch": 1,
+              "outcome": {
+                "kind": "refused",
+                "retryable": false,
+                "reason": "different reason B"
+              }
+            }
+          },
+          {
+            "name": "repeat_omitted_reason_matches",
+            "caller": "driver_A",
+            "method": "driver.report",
+            "params": {
+              "delivery_id": "dlv_2123456789ABCDEFGHJKMNPQRS",
+              "lease_epoch": 1,
+              "outcome": {
+                "kind": "refused",
+                "retryable": false
+              }
+            }
+          }
+        ],
+        "expected": {
+          "step_expectations": [
+            {
+              "name": "initial_report_failed",
+              "accepted": true,
+              "result": {
+                "state": "failed"
+              },
+              "state": "failed"
+            },
+            {
+              "name": "repeat_different_reason_matches",
+              "accepted": true,
+              "result": {
+                "state": "failed"
+              },
+              "state": "failed",
+              "state_changed": false
+            },
+            {
+              "name": "repeat_omitted_reason_matches",
+              "accepted": true,
+              "result": {
+                "state": "failed"
+              },
+              "state": "failed",
+              "state_changed": false
+            }
+          ]
+        }
+      },
+      {
+        "name": "check_order_not_found_then_stale_lease_then_terminal",
+        "initial_state": {
+          "delivery_id": "dlv_3123456789ABCDEFGHJKMNPQRS",
+          "state": "handed_off",
+          "lease_epoch": 2,
+          "lease_owner": "driver_A",
+          "prior_lease_epochs": [
+            1
+          ],
+          "outcome_unknown": false
+        },
+        "steps": [
+          {
+            "name": "wrong_driver_stale_epoch_conflicting_gets_not_found",
+            "caller": "driver_B",
+            "method": "driver.report",
+            "params": {
+              "delivery_id": "dlv_3123456789ABCDEFGHJKMNPQRS",
+              "lease_epoch": 1,
+              "outcome": {
+                "kind": "refused",
+                "retryable": false,
+                "reason": "spoof"
+              }
+            }
+          },
+          {
+            "name": "owner_stale_epoch_matching_gets_stale_lease",
+            "caller": "driver_A",
+            "method": "driver.report",
+            "params": {
+              "delivery_id": "dlv_3123456789ABCDEFGHJKMNPQRS",
+              "lease_epoch": 1,
+              "outcome": {
+                "kind": "handed_off"
+              }
+            }
+          },
+          {
+            "name": "owner_stale_epoch_conflicting_gets_stale_lease",
+            "caller": "driver_A",
+            "method": "driver.report",
+            "params": {
+              "delivery_id": "dlv_3123456789ABCDEFGHJKMNPQRS",
+              "lease_epoch": 1,
+              "outcome": {
+                "kind": "refused",
+                "retryable": false,
+                "reason": "old epoch"
+              }
+            }
+          },
+          {
+            "name": "owner_current_epoch_matching_returns_state",
+            "caller": "driver_A",
+            "method": "driver.report",
+            "params": {
+              "delivery_id": "dlv_3123456789ABCDEFGHJKMNPQRS",
+              "lease_epoch": 2,
+              "outcome": {
+                "kind": "handed_off"
+              }
+            }
+          },
+          {
+            "name": "owner_current_epoch_conflicting_gets_conflict_and_audit",
+            "caller": "driver_A",
+            "method": "driver.report",
+            "params": {
+              "delivery_id": "dlv_3123456789ABCDEFGHJKMNPQRS",
+              "lease_epoch": 2,
+              "outcome": {
+                "kind": "refused",
+                "retryable": false,
+                "reason": "contradiction"
+              }
+            }
+          }
+        ],
+        "expected": {
+          "step_expectations": [
+            {
+              "name": "wrong_driver_stale_epoch_conflicting_gets_not_found",
+              "accepted": false,
+              "error_code": "not_found",
+              "state": "handed_off"
+            },
+            {
+              "name": "owner_stale_epoch_matching_gets_stale_lease",
+              "accepted": false,
+              "error_code": "stale_lease",
+              "state": "handed_off"
+            },
+            {
+              "name": "owner_stale_epoch_conflicting_gets_stale_lease",
+              "accepted": false,
+              "error_code": "stale_lease",
+              "state": "handed_off"
+            },
+            {
+              "name": "owner_current_epoch_matching_returns_state",
+              "accepted": true,
+              "result": {
+                "state": "handed_off"
+              },
+              "state": "handed_off",
+              "state_changed": false
+            },
+            {
+              "name": "owner_current_epoch_conflicting_gets_conflict_and_audit",
+              "accepted": false,
+              "error_code": "conflict",
+              "state": "handed_off",
+              "audit_event_written": true
+            }
+          ]
+        }
+      }
+    ]
+  },
+  "expected": {
+    "all_cases_match": true
+  }
+}

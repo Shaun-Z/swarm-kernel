@@ -159,3 +159,71 @@ Every file in `kernel/protocol/vectors/<area>/*.json` follows `SPEC.md §10` wit
 - **Node `Ajv2020` JSON Schema 2020-12 validator across all 11 `kernel/protocol/schema/*.json` files**:
   - **92 / 92** assertions passed across all revised and newly added vectors (positive payloads passed `Ajv2020` cleanly; negative schema-violation payloads — `absent` reconcile evidence, `peer_node` role, non-canonical `base64url32`, `auth.params` empty / `8193`-char `delegated` / `{token, delegated}`, `token` in `hello.params`, malformed envelope `id` / `params` / `jsonrpc` — failed `Ajv2020` as expected).
 - **Protected file check**: `git diff --stat -- kernel/protocol/SPEC.md kernel/protocol/schema/` returned empty (`0` changes to SPEC or schema).
+
+---
+
+## REPORT — 2026-12-08 (TASK P1-3b Addition, Discovery Vectors — Reconciled with `c17658c`, `#58`)
+
+- **Related Task**: `P1-3b` addition (`#58`, thread `p1-vectors`, commit `c17658c` adding `SPEC §11` and `schema/discovery.json`)
+- **Owner**: `verifier` (Security Verifier)
+- **Verification Status**: **Passed**
+- **Scope**: Added `kernel/protocol/vectors/discovery/` (**9** client-side vectors, all `applies_to: "client"`), covering every requirement in `#58` (`SPEC §11`, `schema/discovery.json`, `V1-SEC-02`, `V1-SEC-12`, `V1-SEC-15`, `V1-SEC-16`, `V1-SEC-17`, `V1-SEC-18`). Updated corpus: **108 conformance vector JSON files** + `REPORT.md` (**109 files** total: `framing` 22, `handshake` 17, `errors` 13, `state-machine` 17, `policy` 10, `message` 8, `driver` 12, `discovery` 9).
+
+### Summary of New `discovery/` Vectors (`9` files, all `applies_to: "client"`)
+
+1. `discovery/valid-file.json`: Valid owner-only (`0600` inside `0700` kernel home) format-1 discovery file (`<= 4096` bytes) with absolute unix socket path, Crockford `kernel_instance_id`, `pid`, and canonical 32-byte base64url `discovery_secret`; asserts acceptance and `must_not_log_secret`.
+2. `discovery/unknown-format.json`: Unknown `format` values (`2`, `0`, `"1"`) MUST be treated as `kernel_unavailable: true` with `connect_attempted: false`.
+3. `discovery/unknown-member.json`: Unknown top-level (`extra_field`) and unknown `endpoint` (`host`) members (`additionalProperties: false`) MUST be treated as `kernel_unavailable: true` with `connect_attempted: false`.
+4. `discovery/named-pipe-unsupported-on-unix.json`: Schema-valid Windows `named_pipe` endpoint (`\\.\pipe\swarm-kernel-3f9c2a1b`) on Unix is unsupported and MUST be treated as `kernel_unavailable: true` with `connect_attempted: false`.
+5. `discovery/relative-unix-path.json`: Relative unix paths (`swarm-kernel.sock`, `./swarm-kernel.sock`, `../other/swarm-kernel.sock`) and bare `"/"` MUST be refused as `kernel_unavailable: true` with `connect_attempted: false`.
+6. `discovery/non-canonical-base64url-secret.json`: Non-canonical `discovery_secret` (`=` padding, `+`, `/`, non-zero trailing pad bits in 43rd char, wrong length 42) MUST be refused as `kernel_unavailable: true` without connecting or logging the secret.
+7. `discovery/file-over-4096-bytes.json`: Exact 4096-byte valid JSON (padded with trailing ASCII spaces) is accepted, whereas 4097 bytes MUST be refused as `kernel_unavailable: true` with `connect_attempted: false`.
+8. `discovery/stale-instance-id-proof-fails.json`: Stale `discovery.json` (`inst_0123...`, `VVV...U`, reused `pid: 4242`) against a restarted kernel (`inst_7123...`, `ZmZ...Y`) fails `hello` verification (both `kernel_instance_id` mismatch and HMAC-SHA256 `proof` mismatch); client closes immediately, sends zero further frames (no `auth`/token), and never logs `discovery_secret`.
+9. `discovery/file-permissions-and-ownership.json`: Runner `setup_operations` (not file content) verify `0600` owned by current user succeeds while `0640`, `0620`, `0604`, `0601`, and foreign owner UID (`stat.uid != euid`) are refused as `kernel_unavailable: true` with `connect_attempted: false` and `must_not_log_secret: true`.
+
+### Follow-up `QUESTION`s for Lead (`QUESTION-10`..`QUESTION-11`)
+
+- **`QUESTION-10` (`SPEC.md §11` — Directory permissions & symlink handling on `discovery.json`)**:
+  `SPEC §11` states permissions are owner-only (*"Unix 0600 in a 0700 kernel home"*) and requires refusing a file with group/other access or foreign owner. Confirm whether clients MUST also refuse a symlink at `<kernel home>/discovery.json` (`O_NOFOLLOW`) and/or a `<kernel home>` directory with group/other bits (`dir_mode & 0o077 != 0`), or whether file-only `fstat` (after `O_NOFOLLOW`) is the normative client check.
+
+- **`QUESTION-11` (`schema/discovery.json:22, 31` — Control characters / NUL in `endpoint.path` & `endpoint.name`)**:
+  Unlike `common.json`'s `locator` (`^[^\u0000-\u001F\u007F-\u009F]+$`), `discovery.json` constrains `endpoint.path` only to `^/` (len `2..1024`) and `endpoint.name` to `^\\\\\.\\pipe\\` (len `10..256`). Flagging as a minor schema hardening candidate (disallow NUL/C0/C1 control characters in `endpoint.path` and `endpoint.name`).
+
+### Verification Evidence (Observed After Final Edit)
+
+- **Host**: `Linux raspi5 6.12.75+rpt-rpi-2712 #1 SMP PREEMPT Debian 1:6.12.75-1+rpt1~bookworm (2026-03-11) aarch64 GNU/Linux` (`Python 3.15.2`, `Node v26.14.0`, `ajv 8.20.0`).
+- **Python strict I-JSON / structural / cryptographic validator**:
+  - **108 / 108** vectors parsed cleanly as strict UTF-8 & I-JSON (no duplicate object keys, no lone surrogates), 6 required top-level keys (`SPEC §10`), unique `<area>-<stem>` IDs, **9 / 9** `discovery/*.json` vectors marked `applies_to: "client"`, valid Crockford base32 IDs (`[0-7][0-9A-HJKMNP-TV-Z]{25}`), **0** unresolved `QUESTION-` references in vector JSONs, **17 / 17** rejected framing vectors carrying `response_written: false`, both `handshake/valid-proof-and-auth` and `discovery/stale-instance-id-proof-fails` HMAC-SHA256 transcripts/proofs verified (plus old secret non-verification), 4096/4097-byte padded JSON constructibility verified, and JCS `policy_digest` verified.
+- **Node `Ajv2020` validator across `discovery.json` + `envelope.json` + `handshake.json` + `common.json`**:
+  - **23 / 23** assertions passed across all 9 `discovery/` vectors: `valid-file`, `named-pipe-unsupported-on-unix`, `file-over-4096-bytes/base_valid_file`, `stale-instance-id-proof-fails` (`discovery_file` + both `hello` envelope/handshake frames), and `file-permissions-and-ownership/valid_file_content` passed cleanly; all 14 negative cases (`unknown-format` × 3, `unknown-member` × 2, `relative-unix-path` × 4, `non-canonical-base64url-secret` × 5) failed `urn:swarm-kernel:0.1:discovery` as expected.
+- **Protected file check**: `git diff --stat -- kernel/protocol/SPEC.md kernel/protocol/schema/` returned empty (`0` changes to SPEC or schema).
+
+---
+
+## REPORT — 2026-12-08 (TASK P1-3b Follow-Up, Q8 & Q9 Vectors — Reconciled with `f0cf2f6`, `#60`)
+
+- **Related Task**: `P1-3b` follow-up (`#60`, thread `p1-vectors`, rulings commit `f0cf2f6` over `be2f598`; paired with `#58` `discovery/` vectors above)
+- **Owner**: `verifier` (Security Verifier)
+- **Verification Status**: **Passed**
+- **Scope**: Added the 2 new `driver/` conformance vectors requested in `#60` for `Q8` and `Q9`, verified together with the 9 client-side `discovery/` vectors from `#58` (`11` new uncommitted vector JSON files total). Updated corpus: **110 conformance vector JSON files** + `REPORT.md` (**111 files** total: `framing` 22, `handshake` 17, `errors` 13, `state-machine` 17, `policy` 10, `message` 8, `driver` 14, `discovery` 9).
+
+### Summary of New `driver/` Vectors (`2` files, `applies_to: "kernel"`)
+
+1. `driver/report-terminal-match-origins-reason-and-order.json` (`Q8`, `SPEC §7.1:259-261`):
+   - `match_and_conflict_after_operator_abandon`: `delivery.resolve(abandon) -> failed` followed by `driver.report(refused{retryable:false})` (matching reason, different reason, and omitted reason) returns `{state: "failed"}` unchanged; `driver.report(handed_off)` gets `conflict` and writes an audit event.
+   - `match_and_conflict_after_reconcile_handed_off`: `driver.reconcile(handed_off) -> handed_off` followed by `driver.report(handed_off)` returns `{state: "handed_off"}` unchanged; conflicting `driver.report(refused{retryable:false})` gets `conflict` and writes an audit event.
+   - `report_failed_different_reason_still_matches`: `driver.report(refused{retryable:false, reason: "initial reason A"}) -> failed` followed by repeat `refused{retryable:false}` with `"different reason B"` or omitted `reason` returns `{state: "failed"}` unchanged (`reason` is not compared).
+   - `check_order_not_found_then_stale_lease_then_terminal`: verifies strict precedence `not_found -> stale_lease -> terminal rule` on a `handed_off` delivery at `lease_epoch: 2`: wrong driver with stale epoch 1 gets `not_found`; owner with stale epoch 1 (matching or conflicting) gets `stale_lease`; owner with current epoch 2 gets `{state: "handed_off"}` on match and `conflict` + audit event on contradiction.
+2. `driver/report-closed-lease-after-queued-to-uncertain.json` (`Q9`, `SPEC §7.1:260`):
+   - `idempotent_lapse_to_queued_then_deadline_to_uncertain`: `idempotent_deliver` lease lapses `dispatching -> queued` (closing lease 1), `deadline_elapsed` moves `queued -> uncertain`, and late `driver.report(lease_epoch: 1)` (`handed_off` or `refused{retryable:false}`) returns `stale_lease`.
+   - `idempotent_lapse_to_queued_then_auth_loss_to_uncertain`: restart grace lapse `dispatching -> queued` followed by `authorization_lost -> uncertain` keeps lease 1 closed, so `driver.report(lease_epoch: 1)` returns `stale_lease`.
+   - `non_idempotent_requeue_then_deadline_to_uncertain_closes_lease`: direct `dispatching -> uncertain` lapse initially keeps lease 1 open, then `delivery.resolve(requeue, accept_duplicate: true) -> queued` closes lease 1; after `deadline_elapsed -> uncertain`, `driver.report(lease_epoch: 1)` returns `stale_lease`.
+
+### Verification Evidence (Observed After Final Edit)
+
+- **Host**: `Linux raspi5 6.12.75+rpt-rpi-2712 #1 SMP PREEMPT Debian 1:6.12.75-1+rpt1~bookworm (2026-03-11) aarch64 GNU/Linux` (`Python 3.15.2`, `Node v26.14.0`, `ajv 8.20.0`).
+- **Python strict I-JSON / structural / cryptographic validator**:
+  - **110 / 110** vectors parsed cleanly as strict UTF-8 & I-JSON (no duplicate object keys, no lone surrogates), 6 required top-level keys (`SPEC §10`), unique `<area>-<stem>` IDs, **9 / 9** `discovery/*.json` marked `applies_to: "client"`, **17 / 17** rejected framing vectors carrying `response_written: false`, valid Crockford base32 IDs (`[0-7][0-9A-HJKMNP-TV-Z]{25}`), **0** unresolved `QUESTION-` references in vector JSONs, golden handshake + stale discovery HMACs, 4096/4097-byte JSON padding, and JCS `policy_digest` verified.
+- **Node `Ajv2020` validator across `kernel/protocol/schema/*.json`**:
+  - **52 / 52** assertions passed across the 2 new Q8/Q9 `driver/` vectors (`driver.report.params`, `driver.report.result`, `driver.reconcile.params`, `delivery.resolve.params`) and all 9 `discovery/` vectors (`schema/discovery.json`, `envelope.json`, `handshake.json`).
+- **Protected file check**: `git diff --stat -- kernel/protocol/SPEC.md kernel/protocol/schema/` returned empty (`0` changes to SPEC or schema).

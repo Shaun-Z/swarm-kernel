@@ -1,0 +1,72 @@
+{
+  "id": "discovery-stale-instance-id-proof-fails",
+  "spec_section": "5, 11",
+  "applies_to": "client",
+  "description": "SPEC §5.2, §11 — When discovery.json holds a stale kernel_instance_id and discovery_secret from an earlier kernel start (even if pid is reused), hello verification fails (instance id mismatch and HMAC proof mismatch); client MUST close immediately, send zero further frames (no auth/token), and never log discovery_secret. [V1-SEC-02, V1-SEC-15, V1-SEC-18, ATK-011, ATK-014]",
+  "input": {
+    "platform": "unix",
+    "discovery_file": {
+      "format": 1,
+      "versions": [
+        "0.1"
+      ],
+      "endpoint": {
+        "transport": "unix",
+        "path": "/run/user/1000/swarm-kernel-3f9c2a1b.sock"
+      },
+      "kernel_instance_id": "inst_0123456789ABCDEFGHJKMNPQRS",
+      "pid": 4242,
+      "discovery_secret": "VVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVU"
+    },
+    "running_kernel_context": {
+      "kernel_instance_id": "inst_7123456789ABCDEFGHJKMNPQRS",
+      "node_id": "node_0123456789ABCDEFGHJKMNPQRS",
+      "pid": 4242,
+      "discovery_secret": "ZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmY"
+    },
+    "steps": [
+      {
+        "direction": "client_to_kernel",
+        "frame": {
+          "id": 1,
+          "method": "hello",
+          "params": {
+            "versions": [
+              "0.1"
+            ],
+            "role": "driver",
+            "capabilities": [],
+            "client_nonce": "ERERERERERERERERERERERERERERERERERERERERERE"
+          }
+        }
+      },
+      {
+        "direction": "kernel_to_client",
+        "frame": {
+          "id": 1,
+          "result": {
+            "version": "0.1",
+            "kernel_instance_id": "inst_7123456789ABCDEFGHJKMNPQRS",
+            "node_id": "node_0123456789ABCDEFGHJKMNPQRS",
+            "server_nonce": "IiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiI",
+            "capabilities": [],
+            "max_frame": 1048576,
+            "proof": "alb7dopZ1POPDjqr-_Xv9jNNCx8OPANhmFB6oH8LKzs"
+          }
+        }
+      }
+    ]
+  },
+  "expected": {
+    "discovery_file_schema_valid": true,
+    "authenticated": false,
+    "instance_id_matched": false,
+    "proof_verified_against_discovery_secret": false,
+    "client_frames_sent_after": [],
+    "close_connection": true,
+    "must_not_log_secret": true,
+    "forbidden_log_substrings": [
+      "VVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVU"
+    ]
+  }
+}

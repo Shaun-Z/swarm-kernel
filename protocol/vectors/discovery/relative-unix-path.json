@@ -1,0 +1,81 @@
+{
+  "id": "discovery-relative-unix-path",
+  "spec_section": "11",
+  "applies_to": "client",
+  "description": "SPEC §11 & schema/discovery.json (endpoint.path pattern '^/', minLength 2) — relative unix paths and bare '/' MUST be refused as kernel unavailable with zero connection attempts. [V1-SEC-12, V1-SEC-16, ATK-011, ATK-012]",
+  "input": {
+    "platform": "unix",
+    "cases": [
+      {
+        "name": "bare_relative_filename",
+        "file_content": {
+          "format": 1,
+          "versions": [
+            "0.1"
+          ],
+          "endpoint": {
+            "transport": "unix",
+            "path": "swarm-kernel.sock"
+          },
+          "kernel_instance_id": "inst_0123456789ABCDEFGHJKMNPQRS",
+          "pid": 4242,
+          "discovery_secret": "VVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVU"
+        }
+      },
+      {
+        "name": "dot_relative_path",
+        "file_content": {
+          "format": 1,
+          "versions": [
+            "0.1"
+          ],
+          "endpoint": {
+            "transport": "unix",
+            "path": "./swarm-kernel.sock"
+          },
+          "kernel_instance_id": "inst_0123456789ABCDEFGHJKMNPQRS",
+          "pid": 4242,
+          "discovery_secret": "VVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVU"
+        }
+      },
+      {
+        "name": "parent_traversal_relative_path",
+        "file_content": {
+          "format": 1,
+          "versions": [
+            "0.1"
+          ],
+          "endpoint": {
+            "transport": "unix",
+            "path": "../other/swarm-kernel.sock"
+          },
+          "kernel_instance_id": "inst_0123456789ABCDEFGHJKMNPQRS",
+          "pid": 4242,
+          "discovery_secret": "VVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVU"
+        }
+      },
+      {
+        "name": "root_only_too_short",
+        "file_content": {
+          "format": 1,
+          "versions": [
+            "0.1"
+          ],
+          "endpoint": {
+            "transport": "unix",
+            "path": "/"
+          },
+          "kernel_instance_id": "inst_0123456789ABCDEFGHJKMNPQRS",
+          "pid": 4242,
+          "discovery_secret": "VVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVU"
+        }
+      }
+    ]
+  },
+  "expected": {
+    "all_rejected": true,
+    "kernel_unavailable": true,
+    "connect_attempted": false,
+    "must_not_log_secret": true
+  }
+}

@@ -1,0 +1,29 @@
+{
+  "id": "discovery-named-pipe-unsupported-on-unix",
+  "spec_section": "11",
+  "applies_to": "client",
+  "description": "SPEC §11 & schema/discovery.json — schema-valid Windows named_pipe endpoint on Unix is unsupported, so client MUST treat the kernel as unavailable and connect to nothing. [V1-SEC-02, V1-SEC-12, ATK-011]",
+  "input": {
+    "platform": "unix",
+    "file_content": {
+      "format": 1,
+      "versions": [
+        "0.1"
+      ],
+      "endpoint": {
+        "transport": "named_pipe",
+        "name": "\\\\.\\pipe\\swarm-kernel-3f9c2a1b"
+      },
+      "kernel_instance_id": "inst_0123456789ABCDEFGHJKMNPQRS",
+      "pid": 4242,
+      "discovery_secret": "VVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVU"
+    }
+  },
+  "expected": {
+    "schema_valid": true,
+    "accept": false,
+    "kernel_unavailable": true,
+    "connect_attempted": false,
+    "must_not_log_secret": true
+  }
+}

@@ -1,0 +1,51 @@
+{
+  "id": "discovery-unknown-member",
+  "spec_section": "11",
+  "applies_to": "client",
+  "description": "SPEC §11 & schema/discovery.json (additionalProperties: false) — any unknown top-level or endpoint member MUST be treated as kernel unavailable and client MUST connect to nothing. [V1-SEC-12, ATK-009]",
+  "input": {
+    "platform": "unix",
+    "cases": [
+      {
+        "name": "unknown_top_level_member",
+        "file_content": {
+          "format": 1,
+          "versions": [
+            "0.1"
+          ],
+          "endpoint": {
+            "transport": "unix",
+            "path": "/run/user/1000/swarm-kernel-3f9c2a1b.sock"
+          },
+          "kernel_instance_id": "inst_0123456789ABCDEFGHJKMNPQRS",
+          "pid": 4242,
+          "discovery_secret": "VVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVU",
+          "extra_field": true
+        }
+      },
+      {
+        "name": "unknown_endpoint_member",
+        "file_content": {
+          "format": 1,
+          "versions": [
+            "0.1"
+          ],
+          "endpoint": {
+            "transport": "unix",
+            "path": "/run/user/1000/swarm-kernel-3f9c2a1b.sock",
+            "host": "127.0.0.1"
+          },
+          "kernel_instance_id": "inst_0123456789ABCDEFGHJKMNPQRS",
+          "pid": 4242,
+          "discovery_secret": "VVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVU"
+        }
+      }
+    ]
+  },
+  "expected": {
+    "all_rejected": true,
+    "kernel_unavailable": true,
+    "connect_attempted": false,
+    "must_not_log_secret": true
+  }
+}

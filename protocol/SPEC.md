@@ -344,6 +344,10 @@ The discovery file is node-local operational data, not part of the wire protocol
 
 - Location: `<kernel home>/discovery.json`.
 - Permissions: owner-only (Unix 0600 in a 0700 kernel home; on Windows an ACL granting only the owner SID). A client MUST refuse a file that grants group or other access or is owned by another user, and MUST refuse a file larger than 4096 bytes.
+- Client checks on Unix (Lead ruling on verifier QUESTION-10), all before reading the contents; any failure is "kernel unavailable":
+  1. `lstat` the kernel home: it MUST be a directory (not a symlink), owned by the effective UID, with `mode & 0o077 == 0`. Ancestors of the kernel home are not checked.
+  2. Open `discovery.json` with `O_NOFOLLOW` (a symlink is refused), then `fstat` the opened descriptor: a regular file, owned by the effective UID, `mode & 0o077 == 0`, size at most 4096 bytes. Read at most 4097 bytes from that descriptor, so a file that grows after `fstat` is still refused.
+  The kernel applies the same ownership and mode rules to its kernel home at start-up and refuses to start otherwise (ADR 034150 §2).
 - Lifecycle: the kernel writes it atomically (temporary file in the same directory, then rename) after it is listening, and removes it on clean shutdown. `discovery_secret` and `kernel_instance_id` change at every start.
 - Contents:
 
@@ -359,7 +363,7 @@ The discovery file is node-local operational data, not part of the wire protocol
   ```
 
   - `format` is the file format version, independent of the protocol version. A client MUST treat an unknown `format` or any unknown member as "kernel unavailable" and connect to nothing.
-  - `endpoint` is a tagged union. `unix` carries an absolute `path`. `named_pipe` (Windows, reserved until the platform crate exists) carries `name`, a pipe name of the form `\\.\pipe\…`. Network transports never appear here: TypeScript clients reach only the local kernel (ADR 034150 §3).
+  - `endpoint` is a tagged union. `unix` carries an absolute `path`. `named_pipe` (Windows, reserved until the platform crate exists) carries `name`, a pipe name of the form `\\.\pipe\…`. Neither may contain C0 or C1 control characters, including NUL (QUESTION-11). Network transports never appear here: TypeScript clients reach only the local kernel (ADR 034150 §3).
   - `pid` is informational only (diagnostics and stale-file hints). Liveness and identity come from connecting and verifying the hello proof, never from the PID, because PIDs are reused.
 - A missing file, a refused connection or a missing endpoint is "kernel unavailable" (ADR 034152 §3). A proof that does not verify means the file is stale or foreign: the client sends nothing further (§5).
 - Clients MUST NOT log `discovery_secret`.

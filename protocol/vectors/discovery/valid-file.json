@@ -1,0 +1,52 @@
+{
+  "id": "discovery-valid-file",
+  "spec_section": "11",
+  "applies_to": "client",
+  "description": "SPEC §11 & schema/discovery.json — valid owner-only (0600 in 0700 kernel home) format-1 discovery file <= 4096 bytes with absolute unix socket path, Crockford kernel_instance_id, pid, and canonical 32-byte base64url discovery_secret is accepted; client MUST NOT log discovery_secret. [V1-SEC-02, V1-SEC-12, V1-SEC-18, ATK-011]",
+  "input": {
+    "platform": "unix",
+    "setup_operations": [
+      {
+        "op": "create_dir",
+        "path": "<kernel_home>",
+        "mode_octal": "0700"
+      },
+      {
+        "op": "write_file",
+        "path": "<kernel_home>/discovery.json",
+        "content_ref": "file_content",
+        "mode_octal": "0600"
+      }
+    ],
+    "file_content": {
+      "format": 1,
+      "versions": [
+        "0.1"
+      ],
+      "endpoint": {
+        "transport": "unix",
+        "path": "/run/user/1000/swarm-kernel-3f9c2a1b.sock"
+      },
+      "kernel_instance_id": "inst_0123456789ABCDEFGHJKMNPQRS",
+      "pid": 4242,
+      "discovery_secret": "VVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVU"
+    }
+  },
+  "expected": {
+    "accept": true,
+    "kernel_unavailable": false,
+    "endpoint": {
+      "transport": "unix",
+      "path": "/run/user/1000/swarm-kernel-3f9c2a1b.sock"
+    },
+    "kernel_instance_id": "inst_0123456789ABCDEFGHJKMNPQRS",
+    "versions": [
+      "0.1"
+    ],
+    "discovery_secret_bytes_len": 32,
+    "must_not_log_secret": true,
+    "forbidden_log_substrings": [
+      "VVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVU"
+    ]
+  }
+}
