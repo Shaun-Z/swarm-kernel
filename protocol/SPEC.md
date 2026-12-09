@@ -493,33 +493,35 @@ Status: draft for phase 2 (ADR 261208-034153). Sources: the plugin-side design `
 - `shadow.window.open` (operator). Params: `swarm_id`, `operation_id`, `policy_revision` (the committed revision the window compares against; it must be current, else `conflict`), `control_revision` and `mode_revision` (unsigned integers recorded as given; the plugin's host control record), `trust` (an object of at most 16 members with string or boolean values, recorded as given; for example the host-trust label). Result: `window_id` (`win_` + base32), `opened_at`. At most one window per swarm is open; opening another closes the previous one in the same transaction.
 - `shadow.window.close` (operator). Params: `window_id`, `operation_id`, `reason` (as §3 rule 5 `reason`). Result: `closed_at`.
 - A policy commit while a window is open does not close it. Observations name the revision they were evaluated against; a revision other than the window's is classified as snapshot drift (§13.5).
-- Both are idempotent per `operation_id` (§7.1).
+- Both are idempotent per `operation_id` (§7.1). Opening and closing a window write an audit event (swarm, operator, window, revisions); observations do not.
+- The kernel derives `baseline_trusted` for a window: true only if its `policy_revision` was committed by the operator principal that opens the window and the window's `control_revision` is not lower than that of the swarm's previous window. A lower `control_revision` marks the window `control_rollback`. `trust` is recorded as given; judging the host is outside the kernel (see the human's evidence rule in ADR 261208-034153).
 
 ### 13.4 Submitting observations
 
-- `shadow.submit` (observer). Params: `window_id`, `observations` (1 to 256 items). The window must be open and the swarm in the observer's scopes; otherwise `not_found`.
-- Each observation: `observation_id` (as `idempotency_key`), `observed_at` (UTC ms, the plugin's clock), `kind` (`fact` or `stage`), and:
+- `shadow.submit` (observer). Params: `window_id`, `observations` (1 to 256 items). An unknown window, or one whose swarm is outside the observer's scopes, gets `not_found`. A known window that is closed answers normally, with every item `refused` / `window_closed`, so the plugin can count what it lost.
+- Each observation: `observation_id` (as `idempotency_key`), `observed_at` (UTC ms, the plugin's clock), `capture` (`{run_id, ordinal}`: the plugin's capture-run identifier as `idempotency_key` and a per-run monotone unsigned ordinal, used for ordering and restart tails), `kind` (`fact` or `stage`), and:
   - for `fact`: `fact` (`session_bound`, `session_epoch`, `turn`, `archive`, `occupancy`, `snapshot`) and `data`;
   - for `stage`: `attempt_id` (as `idempotency_key`), `operation` (one of the critical classes of the P2-1 design: `direct_send`, `capped_send`, `drain`, `expiry`, `agent_open`, `agent_turn`, `agent_archive`, `spawn`, `spawn_approval`, `terminate`, `model_guide`, `apply`, `reset`, `reconnect`, `restore`, `feed`, `status`), `stage` (`submit`, `enqueue`, `drain`, `handoff`, `expiry`, `outcome`), `policy_revision`, `native` (`{outcome, cause?}` with `outcome` one of `allow`, `deny`, `queued`, `expired`, `uncertain`, `handed_off`, `error`, and `cause` a code as `reason`), and `data`.
   - `data` is an object holding the comparator inputs for that fact or stage, defined per kind in `schema/shadow.json`. It carries identifiers, member IDs, counts, digests and lengths. It MUST NOT carry message `body`, `summary`, `thread_title` or any credential; the kernel rejects members it does not know (`invalid_params`). Encoded size of one observation: at most 16 KiB.
 - Result: `{results: [{observation_id, status, classification?}]}` in input order. `status` is one of:
   - `recorded`: stored; for a stage, `classification` is present (§13.5);
-  - `duplicate`: the same `observation_id` was already recorded for this observer and swarm; the original classification is returned;
+  - `duplicate`: the same `observation_id` with the same encoded content was already recorded for this observer and swarm; the original classification is returned. The same `observation_id` with different content is `refused` with `observation_conflict`;
   - `dropped`: a limit (§13.7) was reached; counted as a gap, nothing stored;
-  - `refused`: invalid for this window (for example an unknown `attempt_id` stage order that cannot be stored); counted as a gap.
+  - `refused` with a `reason`, counted as a gap: `unknown_revision` (the `policy_revision` was never committed for the swarm), `attempt_closed` (a stage after the attempt's `outcome`), `stage_not_allowed` (the (operation, stage) pair is not in the §13.8 table), `observation_conflict`, `too_large` (over 16 KiB), `window_closed` (see below). Everything else, including out-of-order and late observations, is recorded.
 - A submission never waits: the kernel either records or drops each observation before answering. It never answers `busy` to `shadow.submit`; the observer treats `dropped` as final.
 - `shadow.gap` (observer). Params: `window_id`, `gap_id` (as `idempotency_key`), `reason` (`queue_overflow`, `restart`, `unreachable`, `mapping_missing`, `baseline_missing`, `other`), `count` (unsigned, may be 0 when unknown), `from` and `to` (UTC ms). Records gaps the plugin saw before submission. Result: `{}`.
 
 ### 13.5 Comparison
 
 - The kernel evaluates each stage when it records it, independently of the native decision, using the core rules (authorization, FIFO eligibility, expiry, concurrency, round-robin) against the referenced policy revision and the facts recorded for the window up to that observation. It stores both decisions, the references used and `comparator_version` (a string identifying the evaluation code), so a later comparator can re-classify without new input.
-- Simulated decisions use a separate, simulated sequence namespace. A shadow observation never creates a message, delivery, lease, session or idempotency row, never consumes an `origin_seq`, and never shares a transaction with delivery state.
+- Simulated decisions use a separate, simulated sequence namespace: per window and (swarm, origin node), starting at 1, assigned to send stages the kernel decides `allow`. The comparator checks that the native aliases (`#N`) of a window are unique and increasing, and reports `mismatch` with `alias_reused` or `alias_not_monotone` otherwise. A shadow observation never creates a message, delivery, lease, session or idempotency row, never consumes an `origin_seq`, and never shares a transaction with delivery state.
 - `classification` is one of:
   - `match`: both decisions agree;
   - `expected_difference` with a `code` from the registered list (initially `member_level_lease_authorization`, `label_routing_recovery`, `round_robin_order`, `native_provider_block`);
   - `mismatch` with a `code`;
   - `incomplete` with the missing inputs (for example `baseline_missing`, `facts_missing`, `snapshot_drift`, `evaluator_unavailable`).
-- A window whose policy commit was not made by an operator is marked untrusted; its comparisons are kept but reported separately and never counted as gate evidence.
+- A window with `baseline_trusted` false or `control_rollback` is reported separately and never counted as gate evidence; its comparisons are kept.
+- Evaluators in 0.2: sends, drain, expiry, spawn, spawn approval, terminate, model guide and agent events are evaluated with the core rules. `apply` compares candidate validation and the committed policy digest. `reset`, `reconnect` and `restore` check that the target member exists in the referenced policy and that the placement change is consistent with the recorded facts. `feed` and `status` may be recorded as `incomplete` / `evaluator_unavailable`; their gate stays unsatisfied until an evaluator exists.
 
 ### 13.6 Reports
 
@@ -528,7 +530,7 @@ Status: draft for phase 2 (ADR 261208-034153). Sources: the plugin-side design `
   - `missing`: a stage implied by earlier stages of the same attempt that has not arrived by the attempt's native deadline plus the late threshold, or, for stages without a native deadline, by the stage horizon (default 300,000 ms) plus the late threshold.
   - `expired`: an observation whose `observed_at` was older than the stage horizon when it arrived; it is stored but not paired.
 - `shadow.stages` (operator). Params: `swarm_id`, `window_id?`, filters (`operation`, `stage`, `classification`), `cursor?`, `limit?` (as `message.list`). Result: stage records with both decisions and their references.
-- Both are bounded by §7 response-size rules.
+- Both are bounded by §7 response-size rules. `shadow.report` lists at most 256 gaps and 256 codes per row, with `gaps_truncated` / `codes_truncated` flags; details are in `shadow.stages`.
 
 ### 13.7 Limits and retention
 
@@ -542,3 +544,7 @@ Defaults, configurable per kernel home:
 | Late threshold | 60,000 ms |
 | Stage horizon | 300,000 ms |
 | Shadow retention | 30 days, bounded passes as §8; shadow rows write no audit events |
+
+### 13.8 Stage flow
+
+TBD (kernel-dev with integration-dev, reviewed by the Lead): a normative table keyed by (operation, last recorded stage, `native.outcome`) giving the next expected stage or `closed`. `missing` (§13.6) and `stage_not_allowed` / `attempt_closed` (§13.4) are defined by it. Example rows: `direct_send` `submit` `allow` → `handoff`, then `outcome`; `direct_send` `submit` `deny` → `closed`; `capped_send` `submit` `allow` → `enqueue`, then `drain` or `expiry`, then `outcome`.
