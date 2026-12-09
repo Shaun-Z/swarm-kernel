@@ -16,6 +16,17 @@ bounded observation capture and submission, the approved Apply baseline, the sco
 diagnostics view, the evidence labels, and the documentation limits. Paseo and the native
 plugin remain the decider and deliverer in `off` and `shadow`.
 
+**Platform scope (Lead ruling #404; P2-4 is Linux-procfs only).** The P2-4 control store
+binds protected operations to a held directory descriptor through Linux procfs. On any
+other host, provisioning MUST fail closed: refuse before creating any control directory,
+kernel home, marker, index or credential file, show a translated "shadow unavailable on
+this host" reason, provide no weaker guard, no partial protection and no fallback, and
+leave native Swarm operation unchanged. A **macOS adapter is P2-5**, a separate task to
+start after slice 1 reports feasibility and to finish before phase 2 is declared complete;
+any native addon it needs goes to the human as a decision, and it may never weaken or
+bypass the Linux guard. **Windows stays out of scope.** The human may overturn this and
+keep shadow Linux-only for all of phase 2.
+
 Acceptance target:
 - Every MUST in design §1–§8 and ADR §2a has a test, a vector, or a recorded risk.
 - Normal `off`/unregistered traffic does exactly what the pre-P2-4 tree does: same
@@ -44,7 +55,7 @@ file before/after comparison.
 
 | Area | MUSTs to verify | Method |
 |---|---|---|
-| **A. Control store & path guard** (§1) | Daemon home from `PASEO_HOME`, validated; private control dir and kernel home rejected if they overlap any Project root, Workspace checkout or managed worktree (lexical and resolved; nearest existing parent for absent paths); incomplete paginated inventory refuses setup and suspends shadow; owner-only `0700`/`0600`; no symlink at protected boundaries; control index versioned, monotone revision, one commit ID and operation ID; `off` with no enrolment, `unavailable` for missing/corrupt/unreadable index after provisioning; unsupported future format refuses attach; protected-path guard covers browse/Load/Export/prompts/records/Git/drafts/receipts/model-guide/Feed/status and deputies; traversal, symlink aliases and prospective destinations refused; the actual operation's destination is rechecked; caller flags never bypass. | Unit + integration with temp homes, fake inventory, symlink/parent swaps; mutation (disable one guard, expect the test to fail); assert no control/kernel file is created when inventory fails. |
+| **A. Control store & path guard** (§1) | Daemon home from `PASEO_HOME`, validated; private control dir and kernel home rejected if they overlap any Project root, Workspace checkout or managed worktree (lexical and resolved; nearest existing parent for absent paths); incomplete paginated inventory refuses setup and suspends shadow; owner-only `0700`/`0600`; no symlink at protected boundaries; protected opens/writes follow the held directory descriptor, not a re-resolved path; control index versioned, monotone revision, one commit ID and operation ID; `off` with no enrolment, `unavailable` for missing/corrupt/unreadable index after provisioning; unsupported future format refuses attach; protected-path guard covers browse/Load/Export/prompts/records/Git/drafts/receipts/model-guide/Feed/status and deputies; traversal, symlink aliases and prospective destinations refused; the actual operation's destination is rechecked; caller flags never bypass; unsupported/faked non-Linux platform fails closed before creating any control/kernel/marker/index/credential file, with a translated reason and no partial guard. | Unit + integration with temp homes, fake inventory, symlink/parent swaps and the injectable platform/host-API seam; post-validation rename/symlink swap proves the held descriptor is used; unsupported-platform case asserts zero control/kernel files and unchanged native behaviour; mutation (disable one guard, expect the test to fail). |
 | **B. Operator approval gate** (§2) | UI continuation from platform CSPRNG, memory only, never returned by prepare; prepare commits an intent, returns opaque ID + safe description, grants no authority, reveals no continuation/status/data; bound to daemon, kernel home, action, Project/Workspace/Swarm, control and expected mode/baseline revisions, credential generation, candidate digest, operation ID, expiry; bounded intent count and lifetime; consume opens the receipt with `O_NOFOLLOW`, checks owner/mode/type/size, complete binding and continuation, rechecks revisions under the protected host lock; atomically creates the exclusive spent record before any side effect, then removes the receipt; crash before the spent record may leave an unused approval; crash after it cannot replay; recovery by bound operation ID; records `0600`; retention min(1,000 records, 30 days) but never shorter than approval validity; cap new approvals if retention cannot free space; diagnostics view grant ≤15 min after one consume. | Unit + integration: absent/duplicated/replayed/expired/wrong-daemon/wrong-Project/wrong-revision/wrong-digest/wrong-continuation receipts; interrupted consume on both sides of the spent write (injectable failpoint); forged `isHuman`, RPC name, UI placement and agent labels; direct generic RPC invocation; two concurrent consumes (one wins); retention boundary 999/1,000 records and 30 d; 15-minute view expiry with a fake clock. |
 | **C. Credentials** (§2) | Operator and Observer tokens in distinct `0600` files under `credentials/`; immutable generation identifies Node, principals, roles, token files; check size, owner, mode, type, canonical 32-byte base64url on open; load only in the plugin server; no raw token/discovery secret in RPC inputs/results, settings, env, command arguments, prompts, agent config, observations, logs; Observer created under the Operator, parent verified from the authenticated auth result; activation is atomic; rotation/revocation handled with a paused lane on failure; a revoked Operator revokes Observers; `driver` slot empty in phase 2. | Unit with token-file fixtures (wrong owner/mode/size/symlink/truncated/non-canonical); activation/rotation/revocation sequences; fake kernel auth results; scan captured RPC/log/observation payloads for token bytes and secret; generic RPC cannot read `credentials/`. |
 | **D. Kernel lifecycle** (§3) | Fixed per-daemon home; absolute `--home` on every invocation; never adopt shell default, env, Project setting or agent path; attach only after validating the full inventory; start action uses the configured absolute executable, `lstat` regular/current owner/no group-other write, containing-dir checks, optional SHA-256 pin, recheck at spawn, no shell, private cwd, minimal env, detached child; version probe never replaces location/permission checks; manual start outside scope; transient outage bounded backoff with jitter; refused credential/unsupported protocol/missing shadow capability suspends the generation until config/instance changes or human retry; no automatic start, protocol downgrade, fallback credential or readiness probe inside a native handler; plugin stop/reload disposes clients/observer worker but leaves the kernel. | Unit with a fake executable and fake spawn; inventory blocked; symlink swap at spawn; hash mismatch; 0.1-only kernel and 0.2 observer refusal; kernel stop mid-submit; backoff/clock; assert no spawn on off traffic and no auto-start after an outage. |
@@ -147,13 +158,19 @@ its origin, not present the plugin cap as the protocol cap (P2-1 recheck note).
   implementation claim.
 - Kernel 0.2 shadow adapter (kernel-dev) and the observer provisioning CLI are required
   for dev-daemon integration; the 13 shadow vectors stay deferred until the adapter exists.
-- Human decisions are recorded (`d7a331a`); no open product decision blocks the plan.
+- Platform scope is decided (#404): P2-4 is Linux-procfs only and fails closed elsewhere;
+  the macOS adapter is the separate P2-5 task, to start after slice 1 reports feasibility
+  and to finish before phase 2 is declared complete; Windows is out of scope. P2-5
+  verification and any native-addon decision are outside this plan.
+- Human decisions on the operator proof and evidence rule are recorded (`d7a331a`); the
+  human may still overturn the macOS scope to Linux-only for all of phase 2.
 - Dev-daemon integration must be scheduled with the Lead; it is not part of the default
   `npm test`.
 
 ## 8. Out of scope
 
-Kernel shadow implementation (P2-2/P2-3), kernel-primary switching, multi-device, any
-change to native delivery behaviour, and OS-level isolation beyond the documented R1
-boundary. The plan never assumes the kernel or plugin is tamper-proof against an
-unsandboxed same-UID process; tests prove the documented boundary, not a claim beyond it.
+Kernel shadow implementation (P2-2/P2-3), the macOS adapter (P2-5, separate task), Windows
+support, kernel-primary switching, multi-device, any change to native delivery behaviour,
+and OS-level isolation beyond the documented R1 boundary. The plan never assumes the
+kernel or plugin is tamper-proof against an unsandboxed same-UID process; tests prove the
+documented boundary, not a claim beyond it.
