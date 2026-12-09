@@ -7,7 +7,11 @@ Run `node .github/probes/held-directory.mjs` from the repository root. The probe
 | Environment | Result | Evidence |
 | --- | --- | --- |
 | Local Linux arm64, Node v26.14.0 | **Pass** | 16 checks passed, 0 failed. Replacing the descriptor path with the original pathname in an in-memory negative control gave 8 passing and 8 failing checks, including the decoy integrity failure. |
-| Ubuntu 24.04 x64 and arm64 | Pending | CI runs await review. |
-| macOS 15 arm64 and Intel x64 | Pending | CI runs await review. |
+| Ubuntu 24.04 x64, Node v22.23.5 | **Pass** | 16 passed, 0 failed. [Job log](https://github.com/Shaun-Z/paseo-agent-swarm/actions/runs/48289866206/job/148254177791) |
+| Ubuntu 24.04 arm64, Node v22.23.5 | **Pass** | 16 passed, 0 failed. [Job log](https://github.com/Shaun-Z/paseo-agent-swarm/actions/runs/48289866206/job/148254178277) |
+| macOS 15 arm64, Node v22.23.5 | **Fail** | 2 passed, 14 failed with `ENOENT`. [Job log](https://github.com/Shaun-Z/paseo-agent-swarm/actions/runs/48289866206/job/148254178255) |
+| macOS 15 Intel x64, Node v22.23.2 | **Fail** | 2 passed, 14 failed with `ENOENT`. [Job log](https://github.com/Shaun-Z/paseo-agent-swarm/actions/runs/48289866206/job/148254178763) |
 
-The [standalone workflow](../../.github/workflows/directory-fd-probe.yml) runs only the probe. Add the Actions run links and each runner's outcome here after the first run. A macOS pass informs a separate adapter proposal. That proposal would still need to verify the held directory's actual location against protected roots and exercise the complete guard, including path validation and recursive operations.
+All seven child operations failed through `/dev/fd/<fd>/<entry>` on both macOS runners, before and after the swap. The two passing checks verified the swap fixture and the untouched decoy. [Workflow run 48289866206](https://github.com/Shaun-Z/paseo-agent-swarm/actions/runs/48289866206)
+
+This rules out the tested Node-only route on macOS. Phase 2 shadow stays Linux-only. A native addon or helper requires separate human approval.
