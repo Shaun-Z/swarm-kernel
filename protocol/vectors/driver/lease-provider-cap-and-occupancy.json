@@ -244,7 +244,7 @@
         "fixture": {
           "occupancy": [
             {
-              "session_id": "sess_4123456789ABCDEFGHJKMNPQRS",
+              "session_id": "sess_2123456789ABCDEFGHJKMNPQRS",
               "state": "running"
             }
           ],
@@ -292,7 +292,7 @@
         "fixture": {
           "occupancy": [
             {
-              "session_id": "sess_4123456789ABCDEFGHJKMNPQRS",
+              "session_id": "sess_2123456789ABCDEFGHJKMNPQRS",
               "state": "idle"
             },
             {
