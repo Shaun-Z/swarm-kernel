@@ -341,7 +341,55 @@
         }
       },
       {
-        "name": "unknown_member_invalid_params",
+        "name": "unknown_data_member_invalid_params",
+        "caller": "observer",
+        "method": "shadow.submit",
+        "params": {
+          "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
+          "observations": [
+            {
+              "observation_id": "reason-data",
+              "observed_at": 1050000,
+              "capture": {
+                "run_id": "run-1",
+                "ordinal": 1
+              },
+              "kind": "stage",
+              "attempt_id": "attempt-1",
+              "operation": "direct_send",
+              "stage": "submit",
+              "policy_revision": 3,
+              "native": {
+                "outcome": "allow"
+              },
+              "data": {
+                "from_member_id": "alice",
+                "to_member_id": "bob",
+                "target_count": "one",
+                "thread_id": "thread-1",
+                "body_bytes": 120,
+                "summary_bytes": 5,
+                "checks": {
+                  "live_sender": "passed",
+                  "grants": "passed",
+                  "ancestry": "passed",
+                  "project": "passed",
+                  "workspace": "passed"
+                },
+                "label_routing": true,
+                "sender_binding": "matched",
+                "recipient_binding": "matched",
+                "recipient_occupancy": "idle",
+                "recipient_reserved": false,
+                "body": "must not travel"
+              }
+            }
+          ]
+        },
+        "schema_invalid": true
+      },
+      {
+        "name": "unknown_member_id_recorded",
         "caller": "observer",
         "method": "shadow.submit",
         "params": {
@@ -707,8 +755,26 @@
         }
       },
       {
-        "name": "unknown_member_invalid_params",
+        "name": "unknown_data_member_invalid_params",
         "error_code": "invalid_params"
+      },
+      {
+        "name": "unknown_member_id_recorded",
+        "result": {
+          "results": [
+            {
+              "observation_id": "reason-member",
+              "status": "recorded"
+            }
+          ]
+        },
+        "stage_classification_any": [
+          "mismatch",
+          "incomplete"
+        ],
+        "stage_missing_contains_any": [
+          "member_missing"
+        ]
       },
       {
         "name": "submit_257_observations",

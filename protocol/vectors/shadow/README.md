@@ -76,7 +76,9 @@ Do not silently skip a case.
 
 A case with `observation`/`observations` submits the listed observation(s) in one call.
 Its `expected` may carry `status` (one item), `statuses` (one per item), `reason`,
-`classification`/`code`/`missing`/`missing_contains` (checked in `shadow.stages`),
+`classification`/`code`/`missing`/`missing_contains` (checked in `shadow.stages`), and for a
+step, `stage_classification_any`/`stage_missing_contains_any` (find the stage by the
+observation id and accept any listed class; if incomplete, accept any listed missing name),
 `after_ms` (advance the wall clock to that UTC ms and tick the service before checking
 `missing`), and `closes_attempt`. A case with `method` but no observation is a
 connection-level case.
