@@ -600,6 +600,76 @@ macro_rules! shadow_tests {
     }
 
     #[test]
+    fn an_extra_queued_only_provider_row_is_accepted_and_any_other_set_difference_is_not() {
+        // SPEC 66d1814 (P2-9 #632): waiting items keep naming the provider of an
+        // ended session, so native reports it with running 0 and queued > 0.
+        let mut h = harness();
+        commit(&mut h);
+        let w = open_scoped(&mut h, "w1");
+        let codex = json!({"provider": "codex", "running": 0, "queued": 0, "cap": 8});
+        // Only alice (codex) is live: the expected set is {codex}.
+        let with = |extra: Value| json!({"provider_counts": [codex.clone(), extra]});
+        let r = submit(&mut h, "observer", &w, vec![
+            bound("b-a", 1, "alice"),
+            occupied("o-a", 2, "alice", "agent-alice", "idle"),
+            projection("s-queued", 3, "status",
+                with(json!({"provider": "claude", "running": 0, "queued": 2}))),
+            projection("s-running", 4, "status",
+                with(json!({"provider": "claude", "running": 1, "queued": 2}))),
+            // The set check comes before the cap check: provider_set_differs.
+            projection("s-capped", 5, "status",
+                with(json!({"provider": "claude", "running": 0, "queued": 2, "cap": 2}))),
+            projection("s-empty", 6, "status",
+                with(json!({"provider": "claude", "running": 0, "queued": 0}))),
+            // codex is expected (per_provider) but missing; the extra row alone
+            // does not stand in for it.
+            projection("s-missing", 7, "status", json!({"provider_counts": [
+                {"provider": "claude", "running": 0, "queued": 2}]})),
+        ]);
+        assert!(statuses(&r).iter().all(|(s, _)| s == "recorded"), "{r:?}");
+        assert_eq!(classification(&mut h, &w, "s-queued").0, json!({"kind": "match"}));
+        for id in ["s-running", "s-capped", "s-empty", "s-missing"] {
+            assert_eq!(classification(&mut h, &w, id).0,
+                json!({"kind": "mismatch", "code": "provider_set_differs"}), "{id}");
+        }
+    }
+
+    #[test]
+    fn an_authorization_expiry_is_recorded_only_and_a_deadline_expiry_is_evaluated() {
+        // SPEC d05dfa5 (P2-9 #642): native drain expires an unauthorized item before
+        // its deadline; that decision is paired at the drain stage.
+        let mut h = harness();
+        commit(&mut h);
+        let w = open(&mut h, "w1", 2);
+        let expiry = |id: &str, ordinal: u64, native: &str, now: u64, trigger: &str| {
+            stage(id, ordinal, &format!("a-{id}"), "expiry", "expiry", native, json!({
+                "delivery_ref": format!("d-{id}"), "deadline_ms": 2_000, "now_ms": now,
+                "was_handed_off": "failed", "trigger": trigger}))
+        };
+        let r = submit(&mut h, "observer", &w, vec![
+            expiry("ex-auth", 1, "expired", 1_000, "authorization"),
+            expiry("ex-early", 2, "expired", 1_000, "deadline"),
+            expiry("ex-due", 3, "expired", 3_000, "deadline"),
+        ]);
+        assert!(statuses(&r).iter().all(|(s, _)| s == "recorded"), "{r:?}");
+        let row = stage_row(&mut h, &w, "ex-auth");
+        assert_eq!(row["classification"], json!({"kind": "recorded_only"}), "{row}");
+        // The deadline rule is unchanged: before it, the kernel keeps the item.
+        let row = stage_row(&mut h, &w, "ex-early");
+        assert_eq!(row["kernel"], json!({"outcome": "queued", "cause": "deadline_not_reached"}));
+        assert_eq!(row["classification"],
+            json!({"kind": "mismatch", "code": "decision_differs"}), "{row}");
+        let row = stage_row(&mut h, &w, "ex-due");
+        assert_eq!(row["kernel"], json!({"outcome": "expired"}), "{row}");
+        assert_eq!(row["classification"], json!({"kind": "match"}), "{row}");
+        // `trigger` is required.
+        let mut missing = expiry("ex-none", 4, "expired", 3_000, "deadline");
+        missing["data"].as_object_mut().unwrap().remove("trigger");
+        let r = submit(&mut h, "observer", &w, vec![missing]);
+        assert_eq!(r.code(), Some("invalid_params"), "{r:?}");
+    }
+
+    #[test]
     fn duplicate_providers_in_status_counts_are_invalid_params() {
         let mut h = harness();
         commit(&mut h);

@@ -1055,6 +1055,8 @@ pub struct Expiry {
     pub native_alias: Option<Uint53>,
     pub deadline_ms: Uint53,
     pub now_ms: Uint53,
+    /// What expired the native item (SPEC §13.5, d05dfa5).
+    pub trigger: ExpiryTrigger,
     #[serde(
         default,
         deserialize_with = "present",
@@ -2325,6 +2327,15 @@ pub enum Persisted {
     Written,
     Failed,
     NotApplicable,
+}
+
+/// `ExpiryTrigger` (schema/shadow.json): an `authorization` expiry is
+/// `recorded_only`, paired at its drain stage instead.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExpiryTrigger {
+    Deadline,
+    Authorization,
 }
 
 /// `DrainPriorState` (schema/shadow.json): `sending` already holds a slot.

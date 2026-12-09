@@ -345,11 +345,130 @@
             "delivery_ref": "delivery-3",
             "deadline_ms": 1500000,
             "now_ms": 1600000,
-            "was_handed_off": "passed"
+            "was_handed_off": "passed",
+            "trigger": "deadline"
           }
         },
         "expected": {
           "status": "recorded"
+        }
+      },
+      {
+        "name": "expiry_authorization_recorded_only",
+        "observation": {
+          "observation_id": "flow-expiry-auth",
+          "observed_at": 1050000,
+          "capture": {
+            "run_id": "run-1",
+            "ordinal": 1
+          },
+          "kind": "stage",
+          "attempt_id": "attempt-expiry-auth",
+          "operation": "expiry",
+          "stage": "expiry",
+          "policy_revision": 3,
+          "native": {
+            "outcome": "expired"
+          },
+          "data": {
+            "delivery_ref": "delivery-expiry-auth",
+            "deadline_ms": 2000,
+            "now_ms": 1000,
+            "was_handed_off": "failed",
+            "trigger": "authorization"
+          }
+        },
+        "expected": {
+          "status": "recorded",
+          "classification": "recorded_only"
+        }
+      },
+      {
+        "name": "expiry_deadline_before_deadline",
+        "observation": {
+          "observation_id": "flow-expiry-early",
+          "observed_at": 1050000,
+          "capture": {
+            "run_id": "run-1",
+            "ordinal": 1
+          },
+          "kind": "stage",
+          "attempt_id": "attempt-expiry-early",
+          "operation": "expiry",
+          "stage": "expiry",
+          "policy_revision": 3,
+          "native": {
+            "outcome": "expired"
+          },
+          "data": {
+            "delivery_ref": "delivery-expiry-early",
+            "deadline_ms": 2000,
+            "now_ms": 1000,
+            "was_handed_off": "failed",
+            "trigger": "deadline"
+          }
+        },
+        "expected": {
+          "status": "recorded",
+          "classification": "mismatch"
+        }
+      },
+      {
+        "name": "expiry_deadline_expired",
+        "observation": {
+          "observation_id": "flow-expiry-expired",
+          "observed_at": 1050000,
+          "capture": {
+            "run_id": "run-1",
+            "ordinal": 1
+          },
+          "kind": "stage",
+          "attempt_id": "attempt-expiry-expired",
+          "operation": "expiry",
+          "stage": "expiry",
+          "policy_revision": 3,
+          "native": {
+            "outcome": "expired"
+          },
+          "data": {
+            "delivery_ref": "delivery-expiry-expired",
+            "deadline_ms": 2000,
+            "now_ms": 3000,
+            "was_handed_off": "failed",
+            "trigger": "deadline"
+          }
+        },
+        "expected": {
+          "status": "recorded",
+          "classification": "match"
+        }
+      },
+      {
+        "name": "expiry_missing_trigger",
+        "observation": {
+          "observation_id": "flow-expiry-no-trigger",
+          "observed_at": 1050000,
+          "capture": {
+            "run_id": "run-1",
+            "ordinal": 1
+          },
+          "kind": "stage",
+          "attempt_id": "attempt-expiry-no-trigger",
+          "operation": "expiry",
+          "stage": "expiry",
+          "policy_revision": 3,
+          "native": {
+            "outcome": "expired"
+          },
+          "data": {
+            "delivery_ref": "delivery-expiry-no-trigger",
+            "deadline_ms": 2000,
+            "now_ms": 3000,
+            "was_handed_off": "failed"
+          }
+        },
+        "expected": {
+          "error_code": "invalid_params"
         }
       },
       {

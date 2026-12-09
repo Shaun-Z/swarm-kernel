@@ -813,6 +813,12 @@ fn flow_cases<S: FixtureStore>(v: &Vector) -> Out {
             &json!({"window_id": window, "observations": observations}),
         );
         let e = field(case, "expected")?;
+        if let Some(code) = e.get("error_code") {
+            if r.code() != code.as_str() {
+                diffs.push(format!("{name}: code {:?}, want {code}", r.code()));
+            }
+            continue;
+        }
         let Some(result) = r.ok() else {
             diffs.push(format!("{name}: refused with {:?}", r.code()));
             continue;

@@ -37,7 +37,13 @@ bbfb317); a drain without it makes the submit call `invalid_params`. A `sending`
 evaluated as allow after authorization, with no cap or FIFO check. A recipient whose
 latest bound occupancy fact is `running` or `awaiting_permission` needs no slot; any
 other recipient, `initializing` included, is checked against `running + reserved < cap`
-(f5aedfd).
+(f5aedfd). A recipient in a run also skips the FIFO check.
+
+`stage.expiry` data must carry `trigger` (`deadline` or `authorization`, SPEC §13.5,
+d05dfa5); an expiry without it makes the submit call `invalid_params`. A `deadline`
+expiry is evaluated with the deadline rule; an `authorization` expiry (a failed drain
+re-check before the deadline) is `recorded_only`, because its decision is paired at the
+drain stage.
 
 ## Clock
 

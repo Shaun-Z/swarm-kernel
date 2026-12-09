@@ -762,7 +762,7 @@ mod tests {
                  "attempt_id": "a-1", "operation": "expiry", "stage": "expiry",
                  "policy_revision": 1, "native": {"outcome": "expired"},
                  "data": {"delivery_ref": "d-1", "deadline_ms": NOW - 5_000,
-                    "now_ms": NOW - 1_000}}]}),
+                    "now_ms": NOW - 1_000, "trigger": "deadline"}}]}),
             )
         };
         let close = |h: &mut H| {

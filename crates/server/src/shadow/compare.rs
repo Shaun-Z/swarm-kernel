@@ -9,8 +9,8 @@ use swarm_kernel_core::policy::{Grant, Policy};
 use swarm_kernel_core::shadow::{CapturePoint, WindowScope};
 use swarm_kernel_proto::shadow::{
     Apply, Check, Classification, Code, Drain, DrainBlock, DrainPriorState, EndpointBinding,
-    Expiry, FactKind, KernelOutcome, ModelGuide, ModelGuideAction, NativeOutcome, Operation,
-    PlacementChange, Projection, SendSubmit, Spawn, SpawnApproval, StageData, StageName,
+    Expiry, ExpiryTrigger, FactKind, KernelOutcome, ModelGuide, ModelGuideAction, NativeOutcome,
+    Operation, PlacementChange, Projection, SendSubmit, Spawn, SpawnApproval, StageData, StageName,
     StageObservation, Terminate, TerminateScope,
 };
 use swarm_kernel_proto::wire::{PolicyWire, grant_to_core};
@@ -424,7 +424,8 @@ fn projection(
 /// The status provider counts (SPEC §13.5, a3d3ac2): a live member outside the
 /// window's policy makes the stage `incomplete` / `policy_stale`; then the provider
 /// set (per_provider keys and the providers of live-bound policy members, as the
-/// native set counts only live sessions), each cap, then the running members (bound
+/// native set counts only live sessions; an extra queued-only row is accepted and
+/// ignored, SPEC 66d1814), each cap, then the running members (bound
 /// occupancy `running` or `awaiting_permission`, the native `running` count). A
 /// live-bound member without an occupancy fact makes the whole stage `incomplete`,
 /// never a partial pairing.
@@ -457,8 +458,19 @@ fn provider_counts(
     let per_provider = &policy.concurrency().per_provider;
     let mut expected: BTreeSet<&str> = per_provider.keys().map(|p| p.as_str()).collect();
     expected.extend(live.iter().map(|(m, _)| m.provider.as_str()));
+    // A provider outside the expected set is accepted only as a queued-only row
+    // (running 0, queued > 0, no cap): native waiting items name their provider
+    // even after its sessions ended (SPEC 66d1814, P2-9 #632). Such a row takes no
+    // further part in the comparison; any other extra row, or a missing expected
+    // provider, is a set difference.
+    let (counts, extra): (Vec<_>, Vec<_>) = counts
+        .iter()
+        .partition(|c| expected.contains(c.provider.0.as_str()));
+    let extra_ok = extra
+        .iter()
+        .all(|c| c.running.get() == 0 && c.queued.get() > 0 && c.cap.is_none());
     let reported: BTreeSet<&str> = counts.iter().map(|c| c.provider.0.as_str()).collect();
-    if reported != expected {
+    if !extra_ok || reported != expected {
         draft.differs = Some("provider_set_differs");
         return;
     }
@@ -581,11 +593,16 @@ fn expected_difference(stage: &StageObservation, kernel: &Draft) -> Option<&'sta
 
 /// Stages that only report a native effect (SPEC §13.5 `recorded_only`, 04cbb97):
 /// every `handoff` and `outcome`, the outcome of agent open, turn and archive
-/// included. Two outcome stages are paired instead: `apply` compares the committed
-/// digest there, and `feed`/`status` compare against the window scope and the policy.
+/// included, and an `expiry` triggered by a failed authorization re-check (paired
+/// at its drain stage). Two outcome stages are paired instead: `apply` compares the
+/// committed digest there, and `feed`/`status` compare against the window scope and
+/// the policy.
 fn recorded_only(stage: &StageObservation) -> bool {
-    match stage.data {
+    match &stage.data {
         StageData::Apply(_) | StageData::Projection(_) => false,
+        // A drain's failed authorization re-check expires the item early; that
+        // decision is paired at the drain stage (SPEC §13.5, d05dfa5).
+        StageData::Expiry(d) if d.trigger == ExpiryTrigger::Authorization => true,
         _ => matches!(stage.stage, StageName::Handoff | StageName::Outcome),
     }
 }
@@ -678,6 +695,10 @@ mod tests {
         // `prior_state` is required on drain data; these cases are fresh items.
         if stage == "drain" && data.get("prior_state").is_none() {
             data["prior_state"] = json!("queued");
+        }
+        // `trigger` is required on expiry data; these cases are deadline expiries.
+        if stage == "expiry" && data.get("trigger").is_none() {
+            data["trigger"] = json!("deadline");
         }
         let v = json!({"observation_id": "o-1", "observed_at": 1_000,
             "capture": {"run_id": "run-1", "ordinal": 1}, "kind": "stage",

@@ -621,6 +621,13 @@
         "now_ms": {
           "$ref": "urn:swarm-kernel:0.1:common#/$defs/timestamp_ms"
         },
+        "trigger": {
+          "description": "What expired the native item: its `deadline`, or a failed `authorization` re-check at drain before the deadline. An authorization expiry is recorded_only; the decision is paired at the drain stage (SPEC §13.5).",
+          "enum": [
+            "deadline",
+            "authorization"
+          ]
+        },
         "was_handed_off": {
           "$ref": "#/$defs/check"
         },
@@ -632,7 +639,8 @@
       "required": [
         "delivery_ref",
         "deadline_ms",
-        "now_ms"
+        "now_ms",
+        "trigger"
       ]
     },
     "stage.agent_event": {

@@ -941,6 +941,177 @@
             }
           ]
         }
+      },
+      {
+        "name": "status_extra_queued_only",
+        "caller": "observer",
+        "method": "shadow.submit",
+        "params": {
+          "window_id": "win_2123456789ABCDEFGHJKMNPQRS",
+          "observations": [
+            {
+              "observation_id": "status-extra-queued",
+              "observed_at": 1050000,
+              "capture": {
+                "run_id": "run-1",
+                "ordinal": 5
+              },
+              "kind": "stage",
+              "attempt_id": "attempt-status-extra-queued",
+              "operation": "status",
+              "stage": "outcome",
+              "policy_revision": 3,
+              "native": {
+                "outcome": "allow"
+              },
+              "data": {
+                "source": "available",
+                "project_ref": "proj-ref",
+                "workspace_ref": "ws-ref",
+                "provider_counts": [
+                  {
+                    "provider": "codex",
+                    "running": 0,
+                    "queued": 0,
+                    "cap": 8
+                  },
+                  {
+                    "provider": "claude",
+                    "running": 0,
+                    "queued": 2
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      },
+      {
+        "name": "status_extra_running",
+        "caller": "observer",
+        "method": "shadow.submit",
+        "params": {
+          "window_id": "win_2123456789ABCDEFGHJKMNPQRS",
+          "observations": [
+            {
+              "observation_id": "status-extra-running",
+              "observed_at": 1050000,
+              "capture": {
+                "run_id": "run-1",
+                "ordinal": 6
+              },
+              "kind": "stage",
+              "attempt_id": "attempt-status-extra-running",
+              "operation": "status",
+              "stage": "outcome",
+              "policy_revision": 3,
+              "native": {
+                "outcome": "allow"
+              },
+              "data": {
+                "source": "available",
+                "project_ref": "proj-ref",
+                "workspace_ref": "ws-ref",
+                "provider_counts": [
+                  {
+                    "provider": "codex",
+                    "running": 0,
+                    "queued": 0,
+                    "cap": 8
+                  },
+                  {
+                    "provider": "claude",
+                    "running": 1,
+                    "queued": 2
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      },
+      {
+        "name": "status_extra_cap",
+        "caller": "observer",
+        "method": "shadow.submit",
+        "params": {
+          "window_id": "win_2123456789ABCDEFGHJKMNPQRS",
+          "observations": [
+            {
+              "observation_id": "status-extra-cap",
+              "observed_at": 1050000,
+              "capture": {
+                "run_id": "run-1",
+                "ordinal": 7
+              },
+              "kind": "stage",
+              "attempt_id": "attempt-status-extra-cap",
+              "operation": "status",
+              "stage": "outcome",
+              "policy_revision": 3,
+              "native": {
+                "outcome": "allow"
+              },
+              "data": {
+                "source": "available",
+                "project_ref": "proj-ref",
+                "workspace_ref": "ws-ref",
+                "provider_counts": [
+                  {
+                    "provider": "codex",
+                    "running": 0,
+                    "queued": 0,
+                    "cap": 8
+                  },
+                  {
+                    "provider": "claude",
+                    "running": 0,
+                    "queued": 2,
+                    "cap": 2
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      },
+      {
+        "name": "status_missing_expected",
+        "caller": "observer",
+        "method": "shadow.submit",
+        "params": {
+          "window_id": "win_2123456789ABCDEFGHJKMNPQRS",
+          "observations": [
+            {
+              "observation_id": "status-missing-expected",
+              "observed_at": 1050000,
+              "capture": {
+                "run_id": "run-1",
+                "ordinal": 8
+              },
+              "kind": "stage",
+              "attempt_id": "attempt-status-missing-expected",
+              "operation": "status",
+              "stage": "outcome",
+              "policy_revision": 3,
+              "native": {
+                "outcome": "allow"
+              },
+              "data": {
+                "source": "available",
+                "project_ref": "proj-ref",
+                "workspace_ref": "ws-ref",
+                "provider_counts": [
+                  {
+                    "provider": "claude",
+                    "running": 0,
+                    "queued": 2
+                  }
+                ]
+              }
+            }
+          ]
+        }
       }
     ]
   },
@@ -1227,6 +1398,71 @@
           "results": [
             {
               "observation_id": "status-live-extra",
+              "status": "recorded"
+            }
+          ]
+        },
+        "stage_classification_any": [
+          "mismatch"
+        ],
+        "stage_code_any": [
+          "provider_set_differs"
+        ]
+      },
+      {
+        "name": "status_extra_queued_only",
+        "result": {
+          "results": [
+            {
+              "observation_id": "status-extra-queued",
+              "status": "recorded"
+            }
+          ]
+        },
+        "stage_classification_any": [
+          "match"
+        ]
+      },
+      {
+        "name": "status_extra_running",
+        "result": {
+          "results": [
+            {
+              "observation_id": "status-extra-running",
+              "status": "recorded"
+            }
+          ]
+        },
+        "stage_classification_any": [
+          "mismatch"
+        ],
+        "stage_code_any": [
+          "provider_set_differs"
+        ]
+      },
+      {
+        "name": "status_extra_cap",
+        "result": {
+          "results": [
+            {
+              "observation_id": "status-extra-cap",
+              "status": "recorded"
+            }
+          ]
+        },
+        "stage_classification_any": [
+          "mismatch"
+        ],
+        "stage_code_any": [
+          "provider_set_differs"
+        ]
+      },
+      {
+        "name": "status_missing_expected",
+        "result": {
+          "results": [
+            {
+              "observation_id": "status-missing-expected",
               "status": "recorded"
             }
           ]
