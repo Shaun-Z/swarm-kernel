@@ -20,6 +20,8 @@ use swarm_kernel_core::traits::{
     StoreError, StoredMessage, SwarmRecord, TransitionWrite, WallMs,
 };
 
+mod shadow;
+
 /// Failpoint names checked by [`MemoryStore`], one per write method. Each is checked
 /// before the write, so an injected fault leaves no trace.
 pub mod points {
@@ -31,6 +33,11 @@ pub mod points {
     pub const BIND_SESSION: &str = "store.bind_session";
     pub const PRUNE: &str = "store.prune";
     pub const PRINCIPAL: &str = "store.principal";
+    pub const SHADOW_WINDOW: &str = "store.shadow_window";
+    pub const SHADOW_RECORD: &str = "store.shadow_record";
+    pub const SHADOW_PRUNE: &str = "store.shadow_prune";
+    /// The shadow write points (SPEC §13).
+    pub const SHADOW: [&str; 3] = [SHADOW_WINDOW, SHADOW_RECORD, SHADOW_PRUNE];
     pub const ALL: [&str; 8] = [
         ADMIT,
         APPLY,
@@ -100,6 +107,7 @@ pub struct Tables {
     terminal_at: BTreeMap<DeliveryId, WallMs>,
     principals: BTreeMap<PrincipalRef, Principal>,
     node_id: Option<NodeId>,
+    shadow: shadow::ShadowTables,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -145,6 +153,15 @@ impl MemoryStore {
     /// A copy of every table, to compare before and after a failed call.
     pub fn snapshot(&self) -> Tables {
         self.t.clone()
+    }
+
+    /// A copy of the delivery, control and audit tables (no principals, no shadow
+    /// rows; the policy committers are shadow bookkeeping here).
+    pub fn delivery_snapshot(&self) -> Tables {
+        let mut t = self.t.clone();
+        t.shadow = shadow::ShadowTables::default();
+        t.principals = BTreeMap::new();
+        t
     }
 
     /// Simulates a tampered or truncated database: every call fails with
@@ -701,6 +718,9 @@ impl ControlStore for MemoryStore {
                 "policy.committed",
                 format!("{} revision {}", policy.swarm, policy.revision),
             ));
+            t.shadow
+                .committers
+                .insert(policy.swarm, operation.key.principal);
             t.policies.insert(policy.swarm, policy);
             record_operation(t, operation)
         })
@@ -802,7 +822,7 @@ impl PrincipalStore for MemoryStore {
                 return Err(StoreError::Conflict);
             }
             let inherited: Vec<SwarmId> = match (id, operator) {
-                (PrincipalRef::Driver(_), Some(op)) => {
+                (PrincipalRef::Driver(_) | PrincipalRef::Observer(_), Some(op)) => {
                     t.principals
                         .get(&PrincipalRef::Operator(op))
                         .filter(|p| !p.revoked)
@@ -904,10 +924,7 @@ impl PrincipalStore for MemoryStore {
 }
 
 fn principal_name(id: &PrincipalRef) -> String {
-    match id {
-        PrincipalRef::Operator(o) => o.to_string(),
-        PrincipalRef::Driver(d) => d.to_string(),
-    }
+    id.to_string()
 }
 
 fn principal_record(t: &Tables, id: PrincipalRef, p: &Principal) -> PrincipalRecord {

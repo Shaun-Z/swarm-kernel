@@ -11,6 +11,7 @@ use std::collections::BTreeSet;
 use swarm_kernel_core::error::KernelError;
 use swarm_kernel_core::traits::RandomSource;
 use swarm_kernel_proto::envelope::{self, Envelope, Method, Params};
+use swarm_kernel_proto::handshake::Version;
 use swarm_kernel_proto::preauth::{PreAuth, PreAuthStep, TokenVerifier};
 
 use crate::caller::Caller;
@@ -41,6 +42,8 @@ enum Phase {
 #[derive(Debug)]
 pub struct Connection {
     phase: Phase,
+    /// The negotiated protocol version; methods defined later are unknown (SPEC §13.1).
+    version: Version,
     in_flight: BTreeSet<u64>,
     max_in_flight: usize,
     retry_after_ms: u64,
@@ -59,16 +62,24 @@ impl Connection {
     pub fn new(handshake: PreAuth) -> Self {
         Self {
             phase: Phase::Handshake(handshake),
+            version: Version::V0_1,
             in_flight: BTreeSet::new(),
             max_in_flight: MAX_IN_FLIGHT,
             retry_after_ms: IN_FLIGHT_RETRY_AFTER_MS,
         }
     }
 
-    /// A connection that is already authenticated as `caller` (tests and in-process use).
+    /// A connection that is already authenticated as `caller` at the newest version
+    /// (tests and in-process use).
     pub fn authenticated(caller: Caller) -> Self {
+        Self::authenticated_at(caller, Version::V0_2)
+    }
+
+    /// A connection already authenticated as `caller` at `version`.
+    pub fn authenticated_at(caller: Caller, version: Version) -> Self {
         Self {
             phase: Phase::Ready(caller),
+            version,
             in_flight: BTreeSet::new(),
             max_in_flight: MAX_IN_FLIGHT,
             retry_after_ms: IN_FLIGHT_RETRY_AFTER_MS,
@@ -88,6 +99,11 @@ impl Connection {
         if let Phase::Ready(caller) = &mut self.phase {
             caller.credential_epoch = epoch;
         }
+    }
+
+    /// The negotiated protocol version (0.1 until authenticated).
+    pub fn version(&self) -> Version {
+        self.version
     }
 
     pub fn caller(&self) -> Option<&Caller> {
@@ -126,6 +142,7 @@ impl Connection {
                     match Caller::from_authenticated(&session) {
                         Some(caller) => {
                             self.phase = Phase::Ready(caller);
+                            self.version = session.version;
                             Step::Authenticated {
                                 reply,
                                 max_frame: session.max_frame,
@@ -155,6 +172,12 @@ impl Connection {
                                 Some(id),
                                 &KernelError::Protocol("request id is already in flight"),
                             );
+                        }
+                        // A method of a later version is unknown here: the same
+                        // `protocol_error` and close as an undefined name (SPEC §4, §13.1).
+                        if method.since() > self.version {
+                            return self
+                                .close_with(Some(id), &KernelError::Protocol("unknown method"));
                         }
                         if matches!(method, Method::Hello | Method::Auth) {
                             return self.close_with(

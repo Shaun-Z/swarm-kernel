@@ -21,7 +21,7 @@ use swarm_kernel_store::{OpenError, SqliteStore};
 use crate::cli::{Command, Invocation};
 use crate::home::LockState;
 
-const PROTOCOL_VERSIONS: [&str; 1] = ["0.1"];
+const PROTOCOL_VERSIONS: [&str; 2] = ["0.1", "0.2"];
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -88,22 +88,21 @@ fn run(inv: Invocation) -> Result<(), String> {
             emit(&json!({ "principal_id": name(&id), "revoked": true }))
         }
         Command::Create {
-            operator: _,
-            driver_of,
+            kind,
+            operator,
             token_file,
         } => {
             let home = home::resolve(inv.home.as_deref())?;
             home::ensure_dir(&home)?;
             home::check_home(&home)?;
-            let operator = driver_of
+            let operator = operator
                 .map(|o| {
                     o.parse()
                         .map_err(|_| "--operator is not an operator ID".to_owned())
                 })
                 .transpose()?;
             let (mut store, _lock) = open_store(&home)?;
-            let (id, token) =
-                auth::new_principal(&os::OsRandom, operator.is_some()).map_err(admin)?;
+            let (id, token) = auth::new_principal(&os::OsRandom, kind).map_err(admin)?;
             deliver(token_file.as_deref(), &id, &token, |t| {
                 auth::commit_principal(&mut store, id, operator, t, os::now())
             })
@@ -170,22 +169,19 @@ fn admin(e: AdminError) -> String {
 }
 
 fn name(id: &PrincipalRef) -> String {
-    match id {
-        PrincipalRef::Operator(o) => o.to_string(),
-        PrincipalRef::Driver(d) => d.to_string(),
-    }
+    id.to_string()
 }
 
 fn kind(id: &PrincipalRef) -> &'static str {
-    match id {
-        PrincipalRef::Operator(_) => "operator",
-        PrincipalRef::Driver(_) => "driver",
-    }
+    id.kind()
 }
 
 fn parse_principal(text: &str) -> Result<PrincipalRef, String> {
     if let Ok(o) = text.parse() {
         return Ok(PrincipalRef::Operator(o));
+    }
+    if let Ok(o) = text.parse() {
+        return Ok(PrincipalRef::Observer(o));
     }
     text.parse()
         .map(PrincipalRef::Driver)

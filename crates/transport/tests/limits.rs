@@ -17,6 +17,7 @@ mod tests {
     use swarm_kernel_core::ids::{KernelInstanceId, NodeId};
     use swarm_kernel_core::traits::{FaultInjector, InjectedFault, WallMs};
     use swarm_kernel_proto::b64;
+    use swarm_kernel_proto::handshake::PrincipalKind;
     use swarm_kernel_proto::preauth::KernelHello;
     use swarm_kernel_server::auth::create_principal;
     use swarm_kernel_server::{Config, Service};
@@ -53,6 +54,7 @@ mod tests {
     struct Kernel {
         path: std::path::PathBuf,
         token: String,
+        observer_token: String,
         gate: Arc<Gate>,
         stop: Option<tokio::sync::oneshot::Sender<()>>,
         thread: Option<std::thread::JoinHandle<()>>,
@@ -72,10 +74,26 @@ mod tests {
     }
 
     fn start(tag: &str) -> Kernel {
+        start_with(tag, Limits::default())
+    }
+
+    fn start_with(tag: &str, limits: Limits) -> Kernel {
         let gate = Arc::new(Gate::default());
         let mut store = MemoryStore::new(gate.clone());
         let rng = SeededRandom::new(5);
-        let issued = create_principal(&mut store, &rng, None, false, WallMs(1)).unwrap();
+        let issued =
+            create_principal(&mut store, &rng, None, PrincipalKind::Operator, WallMs(1)).unwrap();
+        let swarm_kernel_core::traits::PrincipalRef::Operator(op) = issued.principal else {
+            panic!("operator expected")
+        };
+        let observer = create_principal(
+            &mut store,
+            &rng,
+            Some(op),
+            PrincipalKind::Observer,
+            WallMs(1),
+        )
+        .unwrap();
         let dir = std::env::temp_dir().join(format!("skl-{}-{tag}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -117,7 +135,7 @@ mod tests {
                     listener,
                     service,
                     hello,
-                    Limits::default(),
+                    limits,
                     uid.unwrap(),
                     shutdown,
                     Arc::new(NoLog),
@@ -129,6 +147,7 @@ mod tests {
         Kernel {
             path,
             token: issued.token,
+            observer_token: observer.token,
             gate,
             stop: Some(stop),
             thread: Some(thread),
@@ -153,6 +172,25 @@ mod tests {
             c.send(json!({"id": 0, "method": "auth", "params": {"token": k.token}}));
             assert!(c.read().unwrap().get("result").is_some());
             c
+        }
+
+        /// Connects as the observer (protocol 0.2); `None` if the kernel refused `auth`.
+        fn observer(k: &Kernel) -> Result<Self, Value> {
+            let s = UnixStream::connect(&k.path).unwrap();
+            let _ = s.set_read_timeout(Some(Duration::from_secs(10)));
+            let mut c = Self(s);
+            c.send(
+                json!({"id": 0, "method": "hello", "params": {"versions": ["0.2"],
+                "role": "observer", "capabilities": [], "client_nonce": b64::encode(&[1; 32])}}),
+            );
+            assert!(c.read().unwrap().get("result").is_some());
+            c.send(json!({"id": 0, "method": "auth", "params": {"token": k.observer_token}}));
+            let r = c.read().unwrap();
+            if r.get("result").is_some() {
+                Ok(c)
+            } else {
+                Err(r)
+            }
         }
 
         fn send_raw(&mut self, payload: &[u8]) {
@@ -237,5 +275,95 @@ mod tests {
         let mut c = Client::connect(&k);
         c.send(json!({"event": "delivery.available", "params": {}}));
         assert!(c.read().is_none());
+    }
+
+    fn submission(id: u64) -> Value {
+        json!({"id": id, "method": "shadow.submit", "params": {
+            "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
+            "observations": [
+                {"observation_id": format!("o-{id}-1"), "observed_at": 1_700_000_000_000_u64,
+                 "capture": {"run_id": "run-1", "ordinal": id}, "kind": "fact",
+                 "fact": "occupancy", "data": {"member_id": "bob", "agent_ref": "agent-bob",
+                    "state": "idle", "reserved": false}},
+                {"observation_id": format!("o-{id}-2"), "observed_at": 1_700_000_000_000_u64,
+                 "capture": {"run_id": "run-2", "ordinal": id}, "kind": "fact",
+                 "fact": "occupancy", "data": {"member_id": "bob", "agent_ref": "agent-bob",
+                    "state": "running", "reserved": false}}]}})
+    }
+
+    #[test]
+    fn an_observer_holds_at_most_four_connections() {
+        let k = start("observers");
+        let held: Vec<Client> = (0..4).map(|_| Client::observer(&k).unwrap()).collect();
+        let refused = Client::observer(&k).err().unwrap();
+        assert_eq!(refused["error"]["code"], json!("busy"));
+        // Operators are not counted against the observer cap.
+        let _op = Client::connect(&k);
+        drop(held);
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(Client::observer(&k).is_ok());
+    }
+
+    #[test]
+    fn a_full_shadow_share_answers_at_once_and_never_busy_for_submissions() {
+        let limits = Limits {
+            shadow_queue: 2,
+            ..Limits::default()
+        };
+        let k = start_with("share", limits);
+        let mut op = Client::connect(&k);
+        let mut obs = Client::observer(&k).unwrap();
+        // Block the service thread inside an operator request.
+        k.gate.set(true);
+        op.register(1);
+        std::thread::sleep(Duration::from_millis(200));
+        obs.send(submission(1));
+        obs.send(submission(2));
+        std::thread::sleep(Duration::from_millis(100));
+        // The share is full: answered by the transport while the service is blocked.
+        obs.send(submission(3));
+        let dropped = obs.read().unwrap();
+        assert_eq!(dropped["id"], json!(3));
+        let results = dropped["result"]["results"].as_array().unwrap();
+        assert_eq!(results.len(), 2);
+        for (r, n) in results.iter().zip(1..) {
+            assert_eq!(r["observation_id"], json!(format!("o-3-{n}")));
+            assert_eq!(r["status"], json!("dropped"));
+            assert_eq!(r["reason"], json!("queue_share"));
+        }
+        // A gap is answered `busy`; a malformed submission `invalid_params`.
+        obs.send(json!({"id": 4, "method": "shadow.gap", "params": {
+            "window_id": "win_0123456789ABCDEFGHJKMNPQRS", "gap_id": "g", "reason": "restart",
+            "count": 1, "from": 1, "to": 2}}));
+        let busy = obs.read().unwrap();
+        assert_eq!(
+            (busy["id"].clone(), busy["error"]["code"].clone()),
+            (json!(4), json!("busy"))
+        );
+        // A method that is not the observer's is `forbidden`, as from the service.
+        obs.send(json!({"id": 6, "method": "shadow.report", "params": {
+            "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+            "window_id": "win_0123456789ABCDEFGHJKMNPQRS"}}));
+        let forbidden = obs.read().unwrap();
+        assert_eq!(
+            (forbidden["id"].clone(), forbidden["error"]["code"].clone()),
+            (json!(6), json!("forbidden"))
+        );
+        obs.send(json!({"id": 5, "method": "shadow.submit", "params": {
+            "window_id": "win_0123456789ABCDEFGHJKMNPQRS", "observations": []}}));
+        let invalid = obs.read().unwrap();
+        assert_eq!(invalid["error"]["code"], json!("invalid_params"));
+        // Unblocked, the queued submissions are executed (the window is unknown here).
+        k.gate.set(false);
+        assert_eq!(op.read().unwrap()["id"], json!(1));
+        let mut ids: Vec<u64> = (0..2)
+            .map(|_| {
+                let r = obs.read().unwrap();
+                assert_eq!(r["error"]["code"], json!("not_found"));
+                r["id"].as_u64().unwrap()
+            })
+            .collect();
+        ids.sort_unstable();
+        assert_eq!(ids, vec![1, 2]);
     }
 }

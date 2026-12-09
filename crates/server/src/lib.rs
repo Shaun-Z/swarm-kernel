@@ -15,6 +15,7 @@ mod cursor;
 pub mod event;
 mod methods;
 pub mod service;
+pub mod shadow;
 
 pub use caller::Caller;
 pub use config::Config;

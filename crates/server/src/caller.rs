@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 
-use swarm_kernel_core::ids::{DriverId, OperatorId, SwarmId};
+use swarm_kernel_core::ids::{DriverId, ObserverId, OperatorId, SwarmId};
 use swarm_kernel_core::traits::PrincipalRef;
 use swarm_kernel_proto::handshake::{ClientRole, PrincipalKind};
 use swarm_kernel_proto::preauth::Authenticated;
@@ -44,8 +44,17 @@ impl Caller {
         }
     }
 
-    /// The caller of an authenticated connection; `None` unless the principal is an
-    /// operator or driver whose kind matches the role (refuse when uncertain).
+    pub fn observer(id: ObserverId, scopes: impl IntoIterator<Item = SwarmId>) -> Self {
+        Self {
+            principal: PrincipalRef::Observer(id),
+            scopes: scopes.into_iter().collect(),
+            idempotent_deliver: false,
+            credential_epoch: None,
+        }
+    }
+
+    /// The caller of an authenticated connection; `None` unless the principal's kind
+    /// matches the role (refuse when uncertain).
     pub fn from_authenticated(auth: &Authenticated) -> Option<Self> {
         let scopes = auth.auth.scopes.iter().map(|s| s.0);
         let principal = &auth.auth.principal;
@@ -65,6 +74,10 @@ impl Caller {
                     idempotent,
                 ))
             }
+            (ClientRole::Observer, PrincipalKind::Observer) => Some(Self::observer(
+                ObserverId::parse(&principal.id).ok()?,
+                scopes,
+            )),
             _ => None,
         }
     }
@@ -73,13 +86,28 @@ impl Caller {
         match self.principal {
             PrincipalRef::Operator(_) => ClientRole::Operator,
             PrincipalRef::Driver(_) => ClientRole::Driver,
+            PrincipalRef::Observer(_) => ClientRole::Observer,
         }
     }
 
     pub fn driver_id(&self) -> Option<DriverId> {
         match self.principal {
             PrincipalRef::Driver(id) => Some(id),
-            PrincipalRef::Operator(_) => None,
+            _ => None,
+        }
+    }
+
+    pub fn operator_id(&self) -> Option<OperatorId> {
+        match self.principal {
+            PrincipalRef::Operator(id) => Some(id),
+            _ => None,
+        }
+    }
+
+    pub fn observer_id(&self) -> Option<ObserverId> {
+        match self.principal {
+            PrincipalRef::Observer(id) => Some(id),
+            _ => None,
         }
     }
 }

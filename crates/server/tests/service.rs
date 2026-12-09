@@ -371,6 +371,7 @@ macro_rules! service_tests {
         use swarm_kernel_core::traits::{PrincipalRef, PrincipalStore, WallMs};
         use swarm_kernel_proto::b64;
         use swarm_kernel_proto::preauth::TokenVerifier;
+        use swarm_kernel_proto::handshake::PrincipalKind;
         use swarm_kernel_server::auth::{
             PrincipalVerifier, create_principal, revoke_principal, rotate_principal,
         };
@@ -378,12 +379,12 @@ macro_rules! service_tests {
         let rng = SeededRandom::new(77);
         let at = WallMs(NOW);
         let store = h.service.store_mut();
-        let op = create_principal(store, &rng, None, false, at).unwrap();
+        let op = create_principal(store, &rng, None, PrincipalKind::Operator, at).unwrap();
         let PrincipalRef::Operator(op_id) = op.principal else { panic!() };
-        let early = create_principal(store, &rng, Some(op_id), true, at).unwrap();
+        let early = create_principal(store, &rng, Some(op_id), PrincipalKind::Driver, at).unwrap();
         // A driver needs a live operator.
         let ghost = "op_7123456789ABCDEFGHJKMNPQRS".parse().unwrap();
-        assert!(create_principal(store, &rng, Some(ghost), true, at).is_err());
+        assert!(create_principal(store, &rng, Some(ghost), PrincipalKind::Driver, at).is_err());
 
         // The operator registers a swarm: it and its driver gain it.
         let mut operator = swarm_kernel_server::Caller::operator(op_id, []);
@@ -398,7 +399,7 @@ macro_rules! service_tests {
         assert!(scopes(&h, &op.principal).contains(&swarm));
         assert!(scopes(&h, &early.principal).contains(&swarm));
         // A driver created later starts with the operator's current scopes.
-        let late = create_principal(h.service.store_mut(), &rng, Some(op_id), true, at).unwrap();
+        let late = create_principal(h.service.store_mut(), &rng, Some(op_id), PrincipalKind::Driver, at).unwrap();
         assert!(scopes(&h, &late.principal).contains(&swarm));
 
         // Tokens verify only as issued; rotation replaces the token and the epoch.

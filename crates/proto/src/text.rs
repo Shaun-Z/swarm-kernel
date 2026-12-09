@@ -318,6 +318,12 @@ impl TryFrom<String> for Cursor {
     }
 }
 
+impl Cursor {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
 impl From<Cursor> for String {
     fn from(value: Cursor) -> String {
         value.0

@@ -11,3 +11,4 @@ pub mod sim;
 pub mod store;
 pub mod vectors;
 mod vectors_service;
+mod vectors_shadow;

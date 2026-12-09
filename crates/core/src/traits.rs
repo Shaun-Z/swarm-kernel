@@ -5,7 +5,7 @@ use crate::delivery::{DeliveryState, DeliveryStatus};
 use crate::fingerprint::Fingerprint;
 use crate::ids::{
     DeliveryId, DriverId, Epoch, IdempotencyKey, LeaseEpoch, MemberId, MessageId, NodeId,
-    OperationId, OperatorId, ProjectId, Seq, SessionId, SwarmId, TeamId,
+    ObserverId, OperationId, OperatorId, ProjectId, Seq, SessionId, SwarmId, TeamId,
 };
 
 /// Milliseconds since the Unix epoch, UTC. Only for persisted deadlines and display.
@@ -300,6 +300,34 @@ pub trait MessageStore {
 pub enum PrincipalRef {
     Operator(OperatorId),
     Driver(DriverId),
+    /// 0.2 (SPEC §13.2): submits shadow observations only.
+    Observer(ObserverId),
+}
+
+impl PrincipalRef {
+    /// Whether the principal is created under an operator (drivers and observers).
+    pub fn has_operator(&self) -> bool {
+        !matches!(self, PrincipalRef::Operator(_))
+    }
+
+    /// The principal kind as written in audit details and the store.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            PrincipalRef::Operator(_) => "operator",
+            PrincipalRef::Driver(_) => "driver",
+            PrincipalRef::Observer(_) => "observer",
+        }
+    }
+}
+
+impl std::fmt::Display for PrincipalRef {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            PrincipalRef::Operator(id) => id.fmt(f),
+            PrincipalRef::Driver(id) => id.fmt(f),
+            PrincipalRef::Observer(id) => id.fmt(f),
+        }
+    }
 }
 
 /// Key of an idempotent operation (SPEC §7.1): (principal, method, `operation_id`).

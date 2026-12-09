@@ -5,10 +5,10 @@
 
 /// The schema version this build writes. A database with a higher version was
 /// written by a newer kernel and is refused (no downgrade).
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
 
 /// Migration `n` (index `n - 1`) moves the schema from version `n - 1` to `n`.
-pub const MIGRATIONS: [&str; 2] = [V1, V2];
+pub const MIGRATIONS: [&str; 3] = [V1, V2, V3];
 
 const V1: &str = r"
 CREATE TABLE counters (
@@ -165,5 +165,154 @@ CREATE INDEX principals_by_operator ON principals (operator) WHERE operator IS N
 CREATE TABLE meta (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
+) STRICT;
+";
+
+/// v3 (P2-2, protocol 0.2): observer principals (SPEC §13.2) and the shadow tables
+/// (SPEC §13). `principals` is rebuilt because SQLite cannot alter a CHECK
+/// constraint; foreign keys stay enforced, so the new table refers to itself before
+/// the rename. Shadow rows never share a transaction with delivery state and write no
+/// audit events, except window open, close and discard (SPEC §13.3).
+const V3: &str = r"
+CREATE TABLE principals_v3 (
+    principal_id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL CHECK (kind IN ('operator', 'driver', 'observer')),
+    operator TEXT REFERENCES principals_v3 (principal_id),
+    epoch INTEGER NOT NULL,
+    token_hash BLOB,
+    revoked INTEGER NOT NULL,
+    CHECK ((kind = 'operator') = (operator IS NULL))
+) STRICT;
+
+INSERT INTO principals_v3 (principal_id, kind, operator, epoch, token_hash, revoked)
+    SELECT principal_id, kind, operator, epoch, token_hash, revoked FROM principals
+    ORDER BY operator IS NOT NULL;
+
+DROP TABLE principals;
+ALTER TABLE principals_v3 RENAME TO principals;
+
+CREATE UNIQUE INDEX principals_by_token ON principals (token_hash)
+    WHERE token_hash IS NOT NULL;
+CREATE INDEX principals_by_operator ON principals (operator) WHERE operator IS NOT NULL;
+
+-- The principal that committed the current revision (NULL for commits before v3:
+-- unknown, so a window over such a revision is never baseline-trusted).
+ALTER TABLE policies ADD COLUMN committed_by TEXT;
+
+CREATE TABLE shadow_windows (
+    window_id TEXT PRIMARY KEY,
+    swarm_id TEXT NOT NULL REFERENCES swarms (swarm_id),
+    observer TEXT NOT NULL,
+    operator TEXT NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('open', 'closed', 'discarded')),
+    opened_at INTEGER NOT NULL,
+    closed_at INTEGER,
+    discarded_at INTEGER,
+    observed_from INTEGER,
+    policy_revision INTEGER NOT NULL,
+    control_revision INTEGER NOT NULL,
+    mode_revision INTEGER NOT NULL,
+    trust BLOB NOT NULL,
+    baseline_trusted INTEGER NOT NULL,
+    control_rollback INTEGER NOT NULL,
+    comparator_version TEXT NOT NULL,
+    policy BLOB NOT NULL,
+    open_operation TEXT NOT NULL,
+    close_operation TEXT,
+    discard_operation TEXT,
+    observations INTEGER NOT NULL,
+    facts INTEGER NOT NULL,
+    simulated_seq INTEGER NOT NULL
+) STRICT;
+
+CREATE INDEX shadow_windows_by_swarm ON shadow_windows (swarm_id, opened_at, window_id);
+CREATE UNIQUE INDEX shadow_windows_open ON shadow_windows (swarm_id) WHERE state = 'open';
+
+CREATE TABLE shadow_observations (
+    seq INTEGER PRIMARY KEY,
+    window_id TEXT NOT NULL REFERENCES shadow_windows (window_id),
+    observation_id TEXT NOT NULL,
+    digest BLOB NOT NULL,
+    run_id TEXT NOT NULL,
+    ordinal INTEGER NOT NULL,
+    observed_at INTEGER NOT NULL,
+    recorded_at INTEGER NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('fact', 'stage')),
+    -- facts: the fact kind and member; stages: operation, stage, attempt
+    fact TEXT,
+    member TEXT,
+    operation TEXT,
+    stage TEXT,
+    attempt_id TEXT,
+    classification TEXT,
+    body BLOB NOT NULL,
+    UNIQUE (window_id, observation_id)
+) STRICT;
+
+CREATE INDEX shadow_facts ON shadow_observations (window_id, fact, member, observed_at)
+    WHERE kind = 'fact';
+CREATE INDEX shadow_stage_rows ON shadow_observations (window_id, seq) WHERE kind = 'stage';
+CREATE INDEX shadow_ordinals ON shadow_observations (window_id, run_id, ordinal);
+
+CREATE TABLE shadow_attempts (
+    window_id TEXT NOT NULL REFERENCES shadow_windows (window_id),
+    attempt_id TEXT NOT NULL,
+    state BLOB NOT NULL,
+    next_deadline INTEGER,
+    PRIMARY KEY (window_id, attempt_id)
+) STRICT;
+
+CREATE INDEX shadow_attempts_due ON shadow_attempts (next_deadline)
+    WHERE next_deadline IS NOT NULL;
+
+CREATE TABLE shadow_aliases (
+    window_id TEXT NOT NULL REFERENCES shadow_windows (window_id),
+    alias INTEGER NOT NULL,
+    lineage TEXT NOT NULL,
+    run_id TEXT NOT NULL,
+    ordinal INTEGER NOT NULL,
+    PRIMARY KEY (window_id, alias, lineage)
+) STRICT;
+
+CREATE INDEX shadow_aliases_by_run ON shadow_aliases (window_id, run_id, ordinal);
+
+CREATE TABLE shadow_aggregates (
+    window_id TEXT NOT NULL REFERENCES shadow_windows (window_id),
+    operation TEXT NOT NULL,
+    stage TEXT NOT NULL,
+    counter TEXT NOT NULL,
+    code TEXT NOT NULL,
+    n INTEGER NOT NULL,
+    PRIMARY KEY (window_id, operation, stage, counter, code)
+) STRICT;
+
+CREATE TABLE shadow_proposals (
+    window_id TEXT NOT NULL REFERENCES shadow_windows (window_id),
+    proposal_ref TEXT NOT NULL,
+    PRIMARY KEY (window_id, proposal_ref)
+) STRICT;
+
+CREATE TABLE shadow_captures (
+    window_id TEXT NOT NULL REFERENCES shadow_windows (window_id),
+    run_id TEXT NOT NULL,
+    count INTEGER NOT NULL,
+    min_ordinal INTEGER NOT NULL,
+    max_ordinal INTEGER NOT NULL,
+    duplicates INTEGER NOT NULL,
+    last_at INTEGER NOT NULL,
+    PRIMARY KEY (window_id, run_id)
+) STRICT;
+
+-- Observer gaps are keyed by gap_id; kernel gaps by reason (gap_id = 'kernel:' || reason).
+CREATE TABLE shadow_gaps (
+    window_id TEXT NOT NULL REFERENCES shadow_windows (window_id),
+    gap_id TEXT NOT NULL,
+    source TEXT NOT NULL CHECK (source IN ('observer', 'kernel')),
+    digest BLOB,
+    reason TEXT NOT NULL,
+    count INTEGER NOT NULL,
+    from_ms INTEGER NOT NULL,
+    to_ms INTEGER NOT NULL,
+    PRIMARY KEY (window_id, gap_id)
 ) STRICT;
 ";

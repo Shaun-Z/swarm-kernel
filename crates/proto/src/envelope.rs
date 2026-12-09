@@ -11,14 +11,15 @@ use serde_json::{Map, Value};
 use swarm_kernel_core::error::{ErrorCode, KernelError};
 use swarm_kernel_core::ids::MAX_SAFE_INTEGER;
 
-use crate::handshake::ClientRole;
+use crate::handshake::{ClientRole, Version};
+use crate::shadow;
 use crate::strict::{self, StrictError};
 use crate::text::{ErrorMessage, present};
 use crate::wire::{self, Limits};
 
 pub type Object = Map<String, Value>;
 
-/// The 0.1 methods.
+/// The 0.1 methods and the 0.2 shadow methods (SPEC §13).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Method {
     Hello,
@@ -35,10 +36,18 @@ pub enum Method {
     DriverReconcile,
     DriverOccupancy,
     DeliveryResolve,
+    ShadowWindowOpen,
+    ShadowWindowClose,
+    ShadowWindowDiscard,
+    ShadowSubmit,
+    ShadowGap,
+    ShadowReport,
+    ShadowWindows,
+    ShadowStages,
 }
 
 impl Method {
-    pub const ALL: [Method; 14] = [
+    pub const ALL: [Method; 22] = [
         Method::Hello,
         Method::Auth,
         Method::PolicyCommit,
@@ -53,6 +62,14 @@ impl Method {
         Method::DriverReconcile,
         Method::DriverOccupancy,
         Method::DeliveryResolve,
+        Method::ShadowWindowOpen,
+        Method::ShadowWindowClose,
+        Method::ShadowWindowDiscard,
+        Method::ShadowSubmit,
+        Method::ShadowGap,
+        Method::ShadowReport,
+        Method::ShadowWindows,
+        Method::ShadowStages,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -71,7 +88,37 @@ impl Method {
             Method::DriverReconcile => "driver.reconcile",
             Method::DriverOccupancy => "driver.occupancy",
             Method::DeliveryResolve => "delivery.resolve",
+            Method::ShadowWindowOpen => "shadow.window.open",
+            Method::ShadowWindowClose => "shadow.window.close",
+            Method::ShadowWindowDiscard => "shadow.window.discard",
+            Method::ShadowSubmit => "shadow.submit",
+            Method::ShadowGap => "shadow.gap",
+            Method::ShadowReport => "shadow.report",
+            Method::ShadowWindows => "shadow.windows",
+            Method::ShadowStages => "shadow.stages",
         }
+    }
+
+    /// The first protocol version that defines the method. In a session negotiated
+    /// at an earlier version it is an unknown method (SPEC §13.1).
+    pub const fn since(self) -> Version {
+        match self {
+            Method::ShadowWindowOpen
+            | Method::ShadowWindowClose
+            | Method::ShadowWindowDiscard
+            | Method::ShadowSubmit
+            | Method::ShadowGap
+            | Method::ShadowReport
+            | Method::ShadowWindows
+            | Method::ShadowStages => Version::V0_2,
+            _ => Version::V0_1,
+        }
+    }
+
+    /// Whether the method is answered from the shadow share of the request queue
+    /// (SPEC §13.7): the observer methods.
+    pub const fn is_shadow_submission(self) -> bool {
+        matches!(self, Method::ShadowSubmit | Method::ShadowGap)
     }
 
     pub fn parse(text: &str) -> Option<Self> {
@@ -96,6 +143,14 @@ impl Method {
             Method::MessageGet | Method::MessageList => {
                 matches!(role, ClientRole::Operator | ClientRole::Driver)
             }
+            Method::ShadowWindowOpen
+            | Method::ShadowWindowClose
+            | Method::ShadowWindowDiscard
+            | Method::ShadowReport
+            | Method::ShadowWindows
+            | Method::ShadowStages => role == ClientRole::Operator,
+            // An observer may call only these (SPEC §13.2).
+            Method::ShadowSubmit | Method::ShadowGap => role == ClientRole::Observer,
         }
     }
 }
@@ -371,6 +426,14 @@ pub enum Params {
     DriverReconcile(wire::DriverReconcileParams),
     DriverOccupancy(wire::DriverOccupancyParams),
     DeliveryResolve(wire::DeliveryResolveParams),
+    ShadowWindowOpen(shadow::ShadowWindowOpenParams),
+    ShadowWindowClose(shadow::ShadowWindowCloseParams),
+    ShadowWindowDiscard(shadow::ShadowWindowDiscardParams),
+    ShadowSubmit(shadow::ShadowSubmitParams),
+    ShadowGap(shadow::ShadowGapParams),
+    ShadowReport(shadow::ShadowReportParams),
+    ShadowWindows(shadow::ShadowWindowsParams),
+    ShadowStages(shadow::ShadowStagesParams),
 }
 
 /// Parses the `params` of a post-authentication request: `invalid_params` when they
@@ -393,7 +456,27 @@ pub fn parse_params(method: Method, params: Object) -> Result<Params, KernelErro
         Method::DriverReconcile => Params::DriverReconcile(typed_checked(params)?),
         Method::DriverOccupancy => Params::DriverOccupancy(typed_checked(params)?),
         Method::DeliveryResolve => Params::DeliveryResolve(typed_checked(params)?),
+        Method::ShadowWindowOpen => Params::ShadowWindowOpen(bounded(params)?),
+        Method::ShadowWindowClose => Params::ShadowWindowClose(bounded(params)?),
+        Method::ShadowWindowDiscard => Params::ShadowWindowDiscard(bounded(params)?),
+        Method::ShadowSubmit => Params::ShadowSubmit(typed(params)?),
+        Method::ShadowGap => Params::ShadowGap(bounded(params)?),
+        Method::ShadowReport => Params::ShadowReport(bounded(params)?),
+        Method::ShadowWindows => Params::ShadowWindows(bounded(params)?),
+        Method::ShadowStages => Params::ShadowStages(bounded(params)?),
     })
+}
+
+/// [`typed`] plus the shadow schema's list and range rules.
+fn bounded<T: DeserializeOwned + shadow::Bounded>(object: Object) -> Result<T, KernelError> {
+    let value: T = typed(object)?;
+    if value.within_limits() {
+        Ok(value)
+    } else {
+        Err(KernelError::InvalidParams(
+            "params are outside the schema limits".into(),
+        ))
+    }
 }
 
 fn to_object<T: Serialize>(value: &T) -> Result<Object, KernelError> {
@@ -584,11 +667,29 @@ mod tests {
                 && Method::MessageList.allowed(ClientRole::Driver)
         );
         for m in Method::ALL {
-            assert!(
-                !m.allowed(ClientRole::Session) && !m.allowed(ClientRole::Observer),
+            assert!(!m.allowed(ClientRole::Session), "{m:?}");
+            // An observer may call only the two shadow submissions (SPEC §13.2).
+            assert_eq!(
+                m.allowed(ClientRole::Observer),
+                m.is_shadow_submission(),
                 "{m:?}"
             );
+            if m.is_shadow_submission() {
+                assert!(!m.allowed(ClientRole::Operator) && !m.allowed(ClientRole::Driver));
+            }
         }
+        for m in [
+            Method::ShadowWindowOpen,
+            Method::ShadowWindowClose,
+            Method::ShadowWindowDiscard,
+            Method::ShadowReport,
+            Method::ShadowWindows,
+            Method::ShadowStages,
+        ] {
+            assert!(m.allowed(ClientRole::Operator) && !m.allowed(ClientRole::Driver));
+            assert_eq!(m.since(), Version::V0_2);
+        }
+        assert_eq!(Method::PolicyCommit.since(), Version::V0_1);
         assert!(!Method::Hello.allowed(ClientRole::Operator));
     }
 }

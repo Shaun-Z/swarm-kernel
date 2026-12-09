@@ -336,7 +336,7 @@ fn unique<T: Ord>(items: &[T]) -> bool {
     items.iter().collect::<BTreeSet<_>>().len() == items.len()
 }
 
-fn grant_to_core(grant: &GrantWire) -> Result<Grant, PolicyWireError> {
+pub fn grant_to_core(grant: &GrantWire) -> Result<Grant, PolicyWireError> {
     let strings = |scope: &Option<Vec<ScopeText>>| -> Result<Option<Vec<String>>, PolicyWireError> {
         match scope {
             None => Ok(None),

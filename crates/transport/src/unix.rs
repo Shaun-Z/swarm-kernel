@@ -1,16 +1,20 @@
 //! The Unix domain socket transport and the service thread.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
 use swarm_kernel_core::error::KernelError;
+use swarm_kernel_core::ids::{ObserverId, WindowId};
 use swarm_kernel_core::traits::PrincipalRef;
-use swarm_kernel_proto::envelope::{self, Envelope, EventName};
+use swarm_kernel_proto::envelope::{self, Envelope, EventName, Method, Params};
 use swarm_kernel_proto::frame::{self, FrameDecoder, MAX_FRAME, PRE_AUTH_MAX_FRAME, READ_CHUNK};
 use swarm_kernel_proto::preauth::{KernelHello, PreAuth};
+use swarm_kernel_proto::shadow::{
+    ResultReason, ShadowSubmitResult, SubmitItemResult, SubmitStatus,
+};
 use swarm_kernel_proto::wire::Empty;
 use swarm_kernel_server::auth::PrincipalVerifier;
 use swarm_kernel_server::conn::{Connection, Step};
@@ -54,11 +58,17 @@ struct Shared {
     out: amsc::UnboundedSender<Out>,
     out_bytes: AtomicUsize,
     closed: Notify,
+    /// Set when authenticated as an observer: requests go to the shadow share of the
+    /// queue (SPEC §13.7).
+    observer: Mutex<Option<ObserverId>>,
 }
 
 /// Kernel-wide counters.
 struct Global {
     queued: AtomicUsize,
+    /// Observer requests waiting (also counted in `queued`).
+    shadow_queued: AtomicUsize,
+    shadow_frames: Mutex<VecDeque<ShadowFrame>>,
     unauthenticated: AtomicUsize,
     shutting_down: AtomicBool,
 }
@@ -71,7 +81,22 @@ impl Global {
     }
 }
 
+/// An observer request waiting for the service.
+struct ShadowFrame {
+    conn: u64,
+    payload: Vec<u8>,
+    id: Option<u64>,
+}
+
 enum ToService {
+    /// A shadow frame was queued: wake the service if it is idle.
+    Wake,
+    /// The transport answered observations `dropped` / `queue_share` itself.
+    QueueShareDrops {
+        observer: ObserverId,
+        window: WindowId,
+        count: u64,
+    },
     Open {
         conn: u64,
         shared: Arc<Shared>,
@@ -211,7 +236,26 @@ impl<S: Store> Engine<S> {
                 }
             }
             Step::Authenticated { reply, max_frame } => {
-                if self.authenticated >= self.limits.authenticated {
+                let principal = state.conn.caller().map(|c| c.principal);
+                let observer = match principal {
+                    Some(PrincipalRef::Observer(id)) => Some(id),
+                    _ => None,
+                };
+                let observer_full = observer.is_some() && {
+                    let open = self
+                        .conns
+                        .values()
+                        .filter(|c| {
+                            c.shared.authenticated.load(Ordering::Acquire)
+                                && c.conn.caller().map(|k| k.principal) == principal
+                        })
+                        .count();
+                    open >= self.limits.observer_connections
+                };
+                let Some(state) = self.conns.get_mut(&conn) else {
+                    return;
+                };
+                if self.authenticated >= self.limits.authenticated || observer_full {
                     release();
                     // Closed right after `auth` succeeds, with `busy` (SPEC §8).
                     let busy = KernelError::Busy {
@@ -220,11 +264,18 @@ impl<S: Store> Engine<S> {
                     if let Some(id) = request_id(payload) {
                         send(&shared, &error_frame(id, &busy), false, budget);
                     }
-                    self.log
-                        .warn(&format!("conn {conn}: authenticated cap reached"));
+                    self.log.warn(&format!(
+                        "conn {conn}: {} cap reached",
+                        if observer_full {
+                            "observer connection"
+                        } else {
+                            "authenticated"
+                        }
+                    ));
                     close(&shared);
                 } else {
                     state.conn.set_credential_epoch(epoch);
+                    *lock(&shared.observer) = observer;
                     // The post-auth frame limit applies to every frame after this
                     // reply, so it is in place before the reply can be read.
                     shared.max_frame.store(max_frame, Ordering::Release);
@@ -311,6 +362,8 @@ impl<S: Store> Engine<S> {
                                 PrincipalRef::Operator(_) => {
                                     self.service.caller_sees_swarm(k, swarm)
                                 }
+                                // Observers receive no events (SPEC §13.2).
+                                PrincipalRef::Observer(_) => false,
                             })
                         })
                         .collect(),
@@ -374,33 +427,68 @@ fn twice(max_frame: u32) -> usize {
 }
 
 fn principal_name(p: &PrincipalRef) -> String {
-    match p {
-        PrincipalRef::Operator(o) => o.to_string(),
-        PrincipalRef::Driver(d) => d.to_string(),
+    p.to_string()
+}
+
+/// Takes the next message: operator and driver traffic first; a waiting shadow frame
+/// only when nothing else is (SPEC §13.7); otherwise blocks until `wait`.
+fn next_message(
+    rx: &mpsc::Receiver<ToService>,
+    global: &Global,
+    wait: std::time::Duration,
+) -> Result<ToService, RecvTimeoutError> {
+    loop {
+        match rx.try_recv() {
+            Ok(ToService::Wake) => continue,
+            Ok(msg) => return Ok(msg),
+            Err(mpsc::TryRecvError::Disconnected) => return Err(RecvTimeoutError::Disconnected),
+            Err(mpsc::TryRecvError::Empty) => {}
+        }
+        if let Some(f) = lock(&global.shadow_frames).pop_front() {
+            global.shadow_queued.fetch_sub(1, Ordering::AcqRel);
+            return Ok(ToService::Frame {
+                conn: f.conn,
+                payload: f.payload,
+                id: f.id,
+            });
+        }
+        match rx.recv_timeout(wait) {
+            // A shadow frame was queued: serve it unless main traffic arrived too.
+            Ok(ToService::Wake) => {}
+            other => return other,
+        }
     }
 }
 
 fn run_engine<S: Store>(mut engine: Engine<S>, rx: mpsc::Receiver<ToService>) -> Report<S> {
     let mut last_tick = Instant::now();
     let mut deadline: Option<Instant> = None;
+    let global = engine.global.clone();
     loop {
         let wait = engine
             .limits
             .tick_interval
             .saturating_sub(last_tick.elapsed());
-        match rx.recv_timeout(wait) {
+        match next_message(&rx, &global, wait) {
             Ok(ToService::Open { conn, shared }) => engine.open(conn, shared),
             Ok(ToService::Frame { conn, payload, id }) => {
-                engine.global.queued.fetch_sub(1, Ordering::AcqRel);
+                global.queued.fetch_sub(1, Ordering::AcqRel);
                 if deadline.is_some_and(|d| Instant::now() >= d) {
                     engine.refuse(conn, &payload);
                 } else {
                     engine.frame(conn, &payload, id);
                 }
             }
+            Ok(ToService::QueueShareDrops {
+                observer,
+                window,
+                count,
+            }) => engine
+                .service
+                .note_queue_share_drops(observer, window, count),
             Ok(ToService::Closed { conn }) => engine.closed(conn),
             Ok(ToService::Shutdown { deadline: d }) => deadline = Some(d),
-            Err(RecvTimeoutError::Timeout) => {}
+            Ok(ToService::Wake) | Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
         }
         if last_tick.elapsed() >= engine.limits.tick_interval {
@@ -408,15 +496,21 @@ fn run_engine<S: Store>(mut engine: Engine<S>, rx: mpsc::Receiver<ToService>) ->
             last_tick = Instant::now();
         }
         if let Some(d) = deadline
-            && (engine.global.queued.load(Ordering::Acquire) == 0 || Instant::now() >= d)
+            && (global.queued.load(Ordering::Acquire) == 0 || Instant::now() >= d)
         {
             // Frames that raced the shutdown are answered with `internal`.
             let late = Instant::now() >= d;
             while let Ok(msg) = rx.try_recv() {
                 if let ToService::Frame { conn, payload, .. } = msg {
-                    engine.global.queued.fetch_sub(1, Ordering::AcqRel);
+                    global.queued.fetch_sub(1, Ordering::AcqRel);
                     engine.refuse(conn, &payload);
                 }
+            }
+            let waiting: Vec<ShadowFrame> = lock(&global.shadow_frames).drain(..).collect();
+            for f in waiting {
+                global.shadow_queued.fetch_sub(1, Ordering::AcqRel);
+                global.queued.fetch_sub(1, Ordering::AcqRel);
+                engine.refuse(f.conn, &f.payload);
             }
             let drained = !late;
             engine.close_all();
@@ -430,6 +524,50 @@ fn run_engine<S: Store>(mut engine: Engine<S>, rx: mpsc::Receiver<ToService>) ->
     Report {
         drained: false,
         service: engine.service,
+    }
+}
+
+/// Answers an observer request that does not fit in the shadow share at once (SPEC
+/// §13.7): `shadow.submit` with every item `dropped` / `queue_share`, `shadow.gap`
+/// with `busy`, and any other method with `forbidden` (not an observer method). Returns the frame and, for a submission, the drops to count.
+fn shadow_full(
+    request: u64,
+    method: Method,
+    params: envelope::Object,
+    retry_after_ms: u64,
+) -> (Vec<u8>, Option<(WindowId, u64)>) {
+    match method {
+        Method::ShadowSubmit => {}
+        // The observer's other method waits for room.
+        Method::ShadowGap => {
+            let busy = KernelError::Busy { retry_after_ms };
+            return (error_frame(request, &busy), None);
+        }
+        // Nothing else is an observer method (SPEC §13.2): the same answer the
+        // service gives, whatever the queue state.
+        _ => return (error_frame(request, &KernelError::Forbidden), None),
+    }
+    let decoded = match envelope::parse_params(method, params) {
+        Ok(Params::ShadowSubmit(p)) => p.decode(),
+        Ok(_) => Err(KernelError::Internal),
+        Err(e) => Err(e),
+    };
+    let (window, items) = match decoded {
+        Ok(d) => d,
+        Err(e) => return (error_frame(request, &e), None),
+    };
+    let results: Vec<SubmitItemResult> = items
+        .iter()
+        .map(|i| SubmitItemResult {
+            observation_id: i.observation.head().observation_id.clone(),
+            status: SubmitStatus::Dropped,
+            reason: Some(ResultReason::QueueShare),
+        })
+        .collect();
+    let count = u64::try_from(results.len()).unwrap_or(u64::MAX);
+    match envelope::encode_response(request, &ShadowSubmitResult { results }) {
+        Ok(frame) => (frame, Some((window.0, count))),
+        Err(e) => (error_frame(request, &e), None),
     }
 }
 
@@ -449,6 +587,8 @@ pub async fn serve<S: Store + Send + 'static>(
 ) -> Result<Report<S>, KernelError> {
     let global = Arc::new(Global {
         queued: AtomicUsize::new(0),
+        shadow_queued: AtomicUsize::new(0),
+        shadow_frames: Mutex::new(VecDeque::new()),
         unauthenticated: AtomicUsize::new(0),
         shutting_down: AtomicBool::new(false),
     });
@@ -503,6 +643,7 @@ pub async fn serve<S: Store + Send + 'static>(
                     out: out_tx,
                     out_bytes: AtomicUsize::new(0),
                     closed: Notify::new(),
+                    observer: Mutex::new(None),
                 });
                 if tx.send(ToService::Open { conn, shared: shared.clone() }).is_err() {
                     break;
@@ -605,8 +746,8 @@ async fn reader(
             // One decoder: the strict envelope decoder of proto. Anything that is not a
             // well-formed request is closed here and never reaches the service (SPEC
             // §3 rule 6, §4): with `protocol_error` when it carries a valid id.
-            let request = match envelope::decode(&payload) {
-                Ok(Envelope::Request { id, .. }) => id,
+            let (request, method, params) = match envelope::decode(&payload) {
+                Ok(Envelope::Request { id, method, params }) => (id, method, params),
                 Ok(Envelope::Event { .. }) => break 'conn,
                 Ok(Envelope::Response { id, .. } | Envelope::Error { id, .. }) => {
                     let e = KernelError::Protocol("clients send only requests");
@@ -620,6 +761,52 @@ async fn reader(
                     break 'conn;
                 }
             };
+            let observer = *lock(&shared.observer);
+            if let Some(observer) = observer {
+                // Observer traffic waits in the shadow share and never answers `busy`
+                // to a submission (SPEC §13.7).
+                let mut in_flight = lock(&shared.in_flight);
+                if in_flight.contains(&request) {
+                    drop(in_flight);
+                    let e = KernelError::Protocol("request id is already in flight");
+                    send(&shared, &error_frame(request, &e), false, budget);
+                    break 'conn;
+                }
+                let full = in_flight.len() >= limits.in_flight
+                    || global.shadow_queued.load(Ordering::Acquire) >= limits.shadow_queue
+                    || global.queued.load(Ordering::Acquire) >= limits.queue;
+                if full {
+                    drop(in_flight);
+                    let (frame, drops) =
+                        shadow_full(request, method, params, limits.retry_after_ms);
+                    send(&shared, &frame, false, budget);
+                    if let Some((window, count)) = drops
+                        && tx
+                            .send(ToService::QueueShareDrops {
+                                observer,
+                                window,
+                                count,
+                            })
+                            .is_err()
+                    {
+                        break 'conn;
+                    }
+                    continue;
+                }
+                in_flight.insert(request);
+                drop(in_flight);
+                global.queued.fetch_add(1, Ordering::AcqRel);
+                global.shadow_queued.fetch_add(1, Ordering::AcqRel);
+                lock(&global.shadow_frames).push_back(ShadowFrame {
+                    conn,
+                    payload,
+                    id: Some(request),
+                });
+                if tx.send(ToService::Wake).is_err() {
+                    break 'conn;
+                }
+                continue;
+            }
             let id = if shared.authenticated.load(Ordering::Acquire) {
                 let mut in_flight = lock(&shared.in_flight);
                 if in_flight.contains(&request) {
@@ -662,4 +849,75 @@ async fn reader(
     let _ = shared.out.send(Out::Close);
     let _ = tx.send(ToService::Closed { conn });
     log.info(&format!("conn {conn}: closed"));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn global() -> Global {
+        Global {
+            queued: AtomicUsize::new(0),
+            shadow_queued: AtomicUsize::new(0),
+            shadow_frames: Mutex::new(VecDeque::new()),
+            unauthenticated: AtomicUsize::new(0),
+            shutting_down: AtomicBool::new(false),
+        }
+    }
+
+    fn push_shadow(g: &Global, tx: &mpsc::Sender<ToService>, conn: u64) {
+        g.shadow_queued.fetch_add(1, Ordering::AcqRel);
+        lock(&g.shadow_frames).push_back(ShadowFrame {
+            conn,
+            payload: Vec::new(),
+            id: Some(conn),
+        });
+        tx.send(ToService::Wake).unwrap();
+    }
+
+    fn conn_of(m: Result<ToService, RecvTimeoutError>) -> Option<u64> {
+        match m {
+            Ok(ToService::Frame { conn, .. }) => Some(conn),
+            _ => None,
+        }
+    }
+
+    /// SPEC §13.7: shadow work is served only when no operator or driver request is
+    /// waiting, however early it arrived.
+    #[test]
+    fn shadow_frames_wait_for_the_main_queue() {
+        let g = global();
+        let (tx, rx) = mpsc::channel();
+        let wait = std::time::Duration::from_millis(10);
+        push_shadow(&g, &tx, 100);
+        push_shadow(&g, &tx, 101);
+        for conn in [1, 2] {
+            tx.send(ToService::Frame {
+                conn,
+                payload: Vec::new(),
+                id: Some(conn),
+            })
+            .unwrap();
+        }
+        let order: Vec<Option<u64>> = (0..4)
+            .map(|_| conn_of(next_message(&rx, &g, wait)))
+            .collect();
+        assert_eq!(order, vec![Some(1), Some(2), Some(100), Some(101)]);
+        assert_eq!(g.shadow_queued.load(Ordering::Acquire), 0);
+        // Nothing left: the wait times out.
+        assert!(matches!(
+            next_message(&rx, &g, wait),
+            Err(RecvTimeoutError::Timeout)
+        ));
+        // A main frame that arrives with a wake-up still goes first.
+        push_shadow(&g, &tx, 102);
+        tx.send(ToService::Frame {
+            conn: 3,
+            payload: Vec::new(),
+            id: Some(3),
+        })
+        .unwrap();
+        assert_eq!(conn_of(next_message(&rx, &g, wait)), Some(3));
+        assert_eq!(conn_of(next_message(&rx, &g, wait)), Some(102));
+    }
 }

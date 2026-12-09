@@ -4,7 +4,7 @@
 use std::cell::Cell;
 
 use sha2::{Digest, Sha256};
-use swarm_kernel_core::ids::{DriverId, OperatorId};
+use swarm_kernel_core::ids::{DriverId, ObserverId, OperatorId};
 use swarm_kernel_core::traits::{
     PrincipalRecord, PrincipalRef, PrincipalStore, RandomSource, StoreError, WallMs,
 };
@@ -23,17 +23,33 @@ fn equal(a: &[u8; 32], b: &[u8; 32]) -> bool {
     a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
-fn wire_principal(id: &PrincipalRef) -> Principal {
-    match id {
-        PrincipalRef::Operator(o) => Principal {
-            kind: PrincipalKind::Operator,
-            id: o.to_string(),
-        },
-        PrincipalRef::Driver(d) => Principal {
-            kind: PrincipalKind::Driver,
-            id: d.to_string(),
-        },
-    }
+fn wire_principal(record: &PrincipalRecord) -> Option<Principal> {
+    let (kind, operator) = match record.id {
+        PrincipalRef::Operator(_) => (PrincipalKind::Operator, None),
+        PrincipalRef::Driver(_) => (PrincipalKind::Driver, None),
+        // The parent link is part of the observer's auth result (SPEC §13.2).
+        PrincipalRef::Observer(_) => (PrincipalKind::Observer, Some(record.operator?.to_string())),
+    };
+    Some(Principal {
+        kind,
+        id: record.id.to_string(),
+        operator,
+    })
+}
+
+/// A new principal ID of `kind`.
+fn generate(random: &dyn RandomSource, kind: PrincipalKind) -> Result<PrincipalRef, AdminError> {
+    Ok(match kind {
+        PrincipalKind::Operator => {
+            PrincipalRef::Operator(OperatorId::generate(random).map_err(|_| AdminError::Random)?)
+        }
+        PrincipalKind::Driver => {
+            PrincipalRef::Driver(DriverId::generate(random).map_err(|_| AdminError::Random)?)
+        }
+        PrincipalKind::Observer => {
+            PrincipalRef::Observer(ObserverId::generate(random).map_err(|_| AdminError::Random)?)
+        }
+    })
 }
 
 /// Verifies `auth` tokens against the principal store. After a successful
@@ -72,9 +88,10 @@ impl<S: PrincipalStore> TokenVerifier for PrincipalVerifier<'_, S> {
         if record.revoked || !equal(&stored, &hash) {
             return None;
         }
+        let principal = wire_principal(&record)?;
         self.epoch.set(Some(record.epoch));
         Some(AuthResult {
-            principal: wire_principal(&record.id),
+            principal,
             scopes: record.scopes.iter().map(|s| Str(*s)).collect(),
         })
     }
@@ -117,19 +134,16 @@ fn new_token(random: &dyn RandomSource) -> Result<[u8; 32], AdminError> {
     Ok(token)
 }
 
-/// Creates an operator, or a driver under `operator` (which then inherits its scopes).
+/// Creates an operator, or a driver or observer under `operator` (which then inherits
+/// its scopes).
 pub fn create_principal(
     store: &mut impl PrincipalStore,
     random: &dyn RandomSource,
     operator: Option<OperatorId>,
-    driver: bool,
+    kind: PrincipalKind,
     at: WallMs,
 ) -> Result<IssuedToken, AdminError> {
-    let id = if driver {
-        PrincipalRef::Driver(DriverId::generate(random).map_err(|_| AdminError::Random)?)
-    } else {
-        PrincipalRef::Operator(OperatorId::generate(random).map_err(|_| AdminError::Random)?)
-    };
+    let id = generate(random, kind)?;
     let token = new_token(random)?;
     match store.create_principal(id, operator, token_hash(&token), at) {
         Ok(()) => Ok(IssuedToken {
@@ -187,14 +201,9 @@ pub fn list_principals(store: &impl PrincipalStore) -> Result<Vec<PrincipalRecor
 /// file can be written and synced first, SPEC §12.2 token delivery).
 pub fn new_principal(
     random: &dyn RandomSource,
-    driver: bool,
+    kind: PrincipalKind,
 ) -> Result<(PrincipalRef, [u8; 32]), AdminError> {
-    let id = if driver {
-        PrincipalRef::Driver(DriverId::generate(random).map_err(|_| AdminError::Random)?)
-    } else {
-        PrincipalRef::Operator(OperatorId::generate(random).map_err(|_| AdminError::Random)?)
-    };
-    Ok((id, new_token(random)?))
+    Ok((generate(random, kind)?, new_token(random)?))
 }
 
 /// A fresh token for a rotation.

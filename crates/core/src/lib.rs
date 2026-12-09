@@ -12,6 +12,7 @@ pub mod fifo;
 pub mod fingerprint;
 pub mod ids;
 pub mod policy;
+pub mod shadow;
 pub mod traits;
 
 pub use error::{ErrorCode, KernelError};

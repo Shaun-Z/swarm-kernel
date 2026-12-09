@@ -50,6 +50,8 @@ pub trait TokenVerifier {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Authenticated {
     pub role: ClientRole,
+    /// The negotiated, proof-bound protocol version (SPEC §5, §13.1).
+    pub version: Version,
     pub auth: AuthResult,
     /// Driver capabilities the kernel accepted (empty for operators).
     pub capabilities: Vec<Str<CapabilityName>>,
@@ -75,6 +77,7 @@ enum Phase {
     AwaitHello,
     AwaitAuth {
         role: ClientRole,
+        version: Version,
         capabilities: Vec<Str<CapabilityName>>,
     },
     Done,
@@ -133,14 +136,21 @@ impl PreAuth {
                 };
                 self.hello(id, &hello, random)
             }
-            (Phase::AwaitAuth { role, capabilities }, Method::Auth) => {
+            (
+                Phase::AwaitAuth {
+                    role,
+                    version,
+                    capabilities,
+                },
+                Method::Auth,
+            ) => {
                 let Ok(auth) = envelope::typed::<AuthParams>(params) else {
                     return close(
                         Some(id),
                         &KernelError::Protocol("auth params do not match the schema"),
                     );
                 };
-                self.auth(id, role, capabilities, &auth, tokens)
+                self.auth(id, role, version, capabilities, &auth, tokens)
             }
             (Phase::Done, _) => close(None, &KernelError::Protocol("connection is closed")),
             _ => close(
@@ -192,6 +202,7 @@ impl PreAuth {
             Ok(reply) => {
                 self.phase = Phase::AwaitAuth {
                     role: hello.role,
+                    version,
                     capabilities,
                 };
                 PreAuthStep::Continue { reply }
@@ -204,6 +215,7 @@ impl PreAuth {
         &mut self,
         id: u64,
         role: ClientRole,
+        version: Version,
         capabilities: Vec<Str<CapabilityName>>,
         auth: &AuthParams,
         tokens: &dyn TokenVerifier,
@@ -217,7 +229,9 @@ impl PreAuth {
         let expected = match role {
             ClientRole::Operator => PrincipalKind::Operator,
             ClientRole::Driver => PrincipalKind::Driver,
-            // Reserved in 0.1 (SPEC §5).
+            // Defined from 0.2 (SPEC §13.1); reserved in a 0.1 session.
+            ClientRole::Observer if version >= Version::V0_2 => PrincipalKind::Observer,
+            // Reserved (SPEC §5).
             ClientRole::Session | ClientRole::Observer => {
                 return close(Some(id), &KernelError::Unauthenticated);
             }
@@ -233,6 +247,7 @@ impl PreAuth {
                 reply,
                 session: Authenticated {
                     role,
+                    version,
                     auth: result,
                     capabilities,
                     max_frame: self.kernel.max_frame,
@@ -273,6 +288,7 @@ mod tests {
                 principal: Principal {
                     kind: PrincipalKind::Driver,
                     id: "drv_0123456789ABCDEFGHJKMNPQRS".into(),
+                    operator: None,
                 },
                 scopes: vec![Str(SwarmId::from_u128(1))],
             })

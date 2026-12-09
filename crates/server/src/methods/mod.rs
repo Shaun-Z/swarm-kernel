@@ -4,6 +4,7 @@
 mod control;
 mod driver;
 mod messages;
+pub(crate) mod shadow;
 
 use serde_json::{Map, Value};
 use swarm_kernel_core::error::KernelError;

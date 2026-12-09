@@ -28,6 +28,36 @@ pub struct Config {
     pub retention_batch: u64,
     /// The negotiated frame limit; no response may exceed it (SPEC §7.1).
     pub max_frame: usize,
+    /// Shadow comparison limits (SPEC §13.7).
+    pub shadow: ShadowLimits,
+}
+
+/// Shadow comparison defaults (SPEC §13.7), configurable per kernel home.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ShadowLimits {
+    pub per_window: u64,
+    pub per_kernel: u64,
+    /// Observations accepted per observer principal per second.
+    pub rate_per_second: u64,
+    pub clock_skew_ms: u64,
+    pub late_threshold_ms: u64,
+    pub stage_horizon_ms: u64,
+    pub retention_ms: u64,
+    /// The farthest `observed_from` may lie before the open.
+    pub observed_from_max_ms: u64,
+}
+
+impl ShadowLimits {
+    pub const DEFAULT: Self = Self {
+        per_window: 1_000_000,
+        per_kernel: 5_000_000,
+        rate_per_second: 2_000,
+        clock_skew_ms: 60_000,
+        late_threshold_ms: 60_000,
+        stage_horizon_ms: 300_000,
+        retention_ms: 30 * 24 * 60 * 60 * 1_000,
+        observed_from_max_ms: 600_000,
+    };
 }
 
 impl Config {
@@ -53,6 +83,7 @@ impl Config {
             retention_interval_ms: 60 * 60 * 1_000,
             retention_batch: 1_000,
             max_frame: 1_048_576,
+            shadow: ShadowLimits::DEFAULT,
         }
     }
 }

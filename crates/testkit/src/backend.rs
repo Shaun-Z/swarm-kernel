@@ -33,8 +33,31 @@ pub trait FixtureStore: Store + Sized {
         content: Vec<u8>,
     ) -> Result<(), String>;
     fn remove_member_sessions(&mut self, swarm: &SwarmId, member: &MemberId) -> Result<(), String>;
+    /// Inserts a shadow window record exactly as given, closing nothing.
+    fn seed_window(&mut self, w: swarm_kernel_core::shadow::WindowRecord) -> Result<(), String>;
+    /// Records who committed the swarm's current policy (shadow fixtures).
+    fn seed_policy_committer(
+        &mut self,
+        swarm: &SwarmId,
+        who: swarm_kernel_core::traits::PrincipalRef,
+    ) -> Result<(), String>;
+    /// Inserts a gap row whatever the window's state (shadow fixtures).
+    fn seed_gap(
+        &mut self,
+        window: &swarm_kernel_core::ids::WindowId,
+        key: &str,
+        row: swarm_kernel_core::shadow::GapRow,
+    ) -> Result<(), String>;
+    /// Sets a window's capture summary for one run (shadow fixtures).
+    fn seed_capture(
+        &mut self,
+        window: &swarm_kernel_core::ids::WindowId,
+        row: swarm_kernel_core::shadow::CaptureRow,
+    ) -> Result<(), String>;
     /// Every row, for before/after comparisons.
     fn snapshot_text(&self) -> String;
+    /// Every delivery, control and audit row: neither principals nor shadow rows.
+    fn delivery_snapshot_text(&self) -> String;
     /// Number of audit events.
     fn audit_len(&self) -> usize {
         self.audit_view().len()
@@ -78,6 +101,35 @@ impl FixtureStore for MemoryStore {
         MemoryStore::seed_operation(self, op);
         Ok(())
     }
+    fn seed_capture(
+        &mut self,
+        window: &swarm_kernel_core::ids::WindowId,
+        row: swarm_kernel_core::shadow::CaptureRow,
+    ) -> Result<(), String> {
+        MemoryStore::seed_capture(self, window, row);
+        Ok(())
+    }
+    fn seed_gap(
+        &mut self,
+        window: &swarm_kernel_core::ids::WindowId,
+        key: &str,
+        row: swarm_kernel_core::shadow::GapRow,
+    ) -> Result<(), String> {
+        MemoryStore::seed_gap(self, window, key, row);
+        Ok(())
+    }
+    fn seed_policy_committer(
+        &mut self,
+        swarm: &SwarmId,
+        who: swarm_kernel_core::traits::PrincipalRef,
+    ) -> Result<(), String> {
+        MemoryStore::seed_policy_committer(self, swarm, who);
+        Ok(())
+    }
+    fn seed_window(&mut self, w: swarm_kernel_core::shadow::WindowRecord) -> Result<(), String> {
+        MemoryStore::seed_window(self, w);
+        Ok(())
+    }
     fn seed_session(&mut self, s: SessionRecord) -> Result<(), String> {
         MemoryStore::seed_session(self, s);
         Ok(())
@@ -97,6 +149,9 @@ impl FixtureStore for MemoryStore {
     }
     fn snapshot_text(&self) -> String {
         format!("{:?}", self.snapshot())
+    }
+    fn delivery_snapshot_text(&self) -> String {
+        format!("{:?}", self.delivery_snapshot())
     }
     fn audit_view(&self) -> Vec<swarm_kernel_store::AuditView> {
         self.audit()
@@ -165,6 +220,31 @@ impl FixtureStore for SqliteStore {
     fn seed_operation(&mut self, op: OperationRecord) -> Result<(), String> {
         SqliteStore::seed_operation(self, &op).map_err(err)
     }
+    fn seed_capture(
+        &mut self,
+        window: &swarm_kernel_core::ids::WindowId,
+        row: swarm_kernel_core::shadow::CaptureRow,
+    ) -> Result<(), String> {
+        SqliteStore::seed_capture(self, window, &row).map_err(err)
+    }
+    fn seed_gap(
+        &mut self,
+        window: &swarm_kernel_core::ids::WindowId,
+        key: &str,
+        row: swarm_kernel_core::shadow::GapRow,
+    ) -> Result<(), String> {
+        SqliteStore::seed_gap(self, window, key, &row).map_err(err)
+    }
+    fn seed_policy_committer(
+        &mut self,
+        swarm: &SwarmId,
+        who: swarm_kernel_core::traits::PrincipalRef,
+    ) -> Result<(), String> {
+        SqliteStore::seed_policy_committer(self, swarm, &who).map_err(err)
+    }
+    fn seed_window(&mut self, w: swarm_kernel_core::shadow::WindowRecord) -> Result<(), String> {
+        SqliteStore::seed_window(self, &w).map_err(err)
+    }
     fn seed_session(&mut self, s: SessionRecord) -> Result<(), String> {
         SqliteStore::seed_session(self, &s).map_err(err)
     }
@@ -181,6 +261,10 @@ impl FixtureStore for SqliteStore {
     }
     fn snapshot_text(&self) -> String {
         self.snapshot()
+            .unwrap_or_else(|e| format!("snapshot failed: {e}"))
+    }
+    fn delivery_snapshot_text(&self) -> String {
+        self.delivery_snapshot()
             .unwrap_or_else(|e| format!("snapshot failed: {e}"))
     }
     fn audit_view(&self) -> Vec<swarm_kernel_store::AuditView> {

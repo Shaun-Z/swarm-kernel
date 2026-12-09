@@ -23,9 +23,10 @@ use swarm_kernel_core::ids::{
     DeliveryId, DriverId, Epoch, MemberId, OperationId, SessionId, SwarmId,
 };
 use swarm_kernel_core::policy::Policy;
+use swarm_kernel_core::shadow::ShadowStore;
 use swarm_kernel_core::traits::{
     AuditEvent, Clock, ControlStore, DeliveryRecord, FaultInjector, LedgerStore, MessageStore,
-    MonoMs, OperationKey, OperationRecord, OutboxStore, PrincipalRef, PrincipalStore, RandomSource,
+    MonoMs, OperationKey, OperationRecord, OutboxStore, PrincipalStore, RandomSource,
     SessionRecord, TransitionWrite, WallMs,
 };
 use swarm_kernel_proto::envelope::{Method, Params};
@@ -44,8 +45,14 @@ pub(crate) fn holder_traits(d: &DeliveryRecord) -> DriverTraits {
 }
 
 /// Every store trait the service needs.
-pub trait Store: LedgerStore + MessageStore + OutboxStore + ControlStore + PrincipalStore {}
-impl<T: LedgerStore + MessageStore + OutboxStore + ControlStore + PrincipalStore> Store for T {}
+pub trait Store:
+    LedgerStore + MessageStore + OutboxStore + ControlStore + PrincipalStore + ShadowStore
+{
+}
+impl<T: LedgerStore + MessageStore + OutboxStore + ControlStore + PrincipalStore + ShadowStore>
+    Store for T
+{
+}
 
 /// Failpoint checked after a state change committed and before its result is
 /// returned: a fault there loses the response, never the change (SPEC §7.1, results
@@ -65,6 +72,9 @@ pub fn operation_digest(params: &Params) -> Option<[u8; 32]> {
         Params::PolicyCommit(p) => digest(&**p),
         Params::SessionBind(p) => digest(p),
         Params::DeliveryResolve(p) => digest(p),
+        Params::ShadowWindowOpen(p) => digest(p),
+        Params::ShadowWindowClose(p) => digest(p),
+        Params::ShadowWindowDiscard(p) => digest(p),
         _ => None,
     }
 }
@@ -102,6 +112,8 @@ pub struct Service<S: Store> {
     last_prune: Option<MonoMs>,
     /// Diagnostics gathered while handling the current request.
     pub(crate) notes: Vec<String>,
+    /// Shadow comparison rate buckets and pending counters (SPEC §13.7).
+    pub(crate) shadow: crate::methods::shadow::ShadowState,
 }
 
 impl<S: Store> std::fmt::Debug for Service<S> {
@@ -166,6 +178,7 @@ impl<S: Store> Service<S> {
             available: BTreeMap::new(),
             last_prune: None,
             notes: Vec::new(),
+            shadow: Default::default(),
         };
         let mut pending = BTreeMap::new();
         for swarm in service.store.swarms()? {
@@ -274,6 +287,14 @@ impl<S: Store> Service<S> {
             Params::DriverReconcile(p) => self.driver_reconcile(caller, p),
             Params::DriverOccupancy(p) => self.driver_occupancy(caller, p),
             Params::DeliveryResolve(p) => self.delivery_resolve(caller, p),
+            Params::ShadowWindowOpen(p) => self.shadow_window_open(caller, p),
+            Params::ShadowWindowClose(p) => self.shadow_window_close(caller, p),
+            Params::ShadowWindowDiscard(p) => self.shadow_window_discard(caller, p),
+            Params::ShadowSubmit(p) => self.shadow_submit(caller, p),
+            Params::ShadowGap(p) => self.shadow_gap(caller, p),
+            Params::ShadowReport(p) => self.shadow_report(caller, p),
+            Params::ShadowWindows(p) => self.shadow_windows(caller, p),
+            Params::ShadowStages(p) => self.shadow_stages(caller, p),
         };
         let mut reply = match out {
             Ok((result, events)) => Reply {
@@ -624,6 +645,7 @@ impl<S: Store> Service<S> {
             }
         }
         self.retention(now, mono);
+        self.shadow_tick(now, mono);
         events.extend(self.flush_available());
         Ok(events)
     }
@@ -683,9 +705,6 @@ impl<S: Store> Service<S> {
 
     /// `PrincipalRef` of the caller, for audit details.
     pub(crate) fn who(caller: &Caller) -> String {
-        match caller.principal {
-            PrincipalRef::Operator(id) => id.to_string(),
-            PrincipalRef::Driver(id) => id.to_string(),
-        }
+        caller.principal.to_string()
     }
 }

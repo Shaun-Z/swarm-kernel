@@ -15,6 +15,7 @@
 
 mod codec;
 mod schema;
+mod shadow;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -71,6 +72,13 @@ pub mod points {
     pub const PRUNE_COMMIT: &str = "store.prune.commit";
     pub const PRINCIPAL: &str = "store.principal";
     pub const PRINCIPAL_COMMIT: &str = "store.principal.commit";
+    pub const SHADOW_WINDOW: &str = "store.shadow_window";
+    pub const SHADOW_WINDOW_COMMIT: &str = "store.shadow_window.commit";
+    pub const SHADOW_RECORD: &str = "store.shadow_record";
+    pub const SHADOW_RECORD_AFTER_ROWS: &str = "store.shadow_record.after_rows";
+    pub const SHADOW_RECORD_COMMIT: &str = "store.shadow_record.commit";
+    pub const SHADOW_PRUNE: &str = "store.shadow_prune";
+    pub const SHADOW_PRUNE_COMMIT: &str = "store.shadow_prune.commit";
     /// Simulated integrity failure: when it fires, the call fails with `Corrupt`.
     pub const INTEGRITY: &str = "store.integrity";
 
@@ -98,6 +106,17 @@ pub mod points {
         BIND_AFTER_EPOCH,
         BIND_COMMIT,
         PRUNE,
+    ];
+
+    /// Every point inside a shadow write transaction (SPEC §13), for crash tests.
+    pub const SHADOW_WRITE_POINTS: [&str; 7] = [
+        SHADOW_WINDOW,
+        SHADOW_WINDOW_COMMIT,
+        SHADOW_RECORD,
+        SHADOW_RECORD_AFTER_ROWS,
+        SHADOW_RECORD_COMMIT,
+        SHADOW_PRUNE,
+        SHADOW_PRUNE_COMMIT,
     ];
 }
 
@@ -1295,18 +1314,21 @@ impl ControlStore for SqliteStore {
             }
             faults.check(points::POLICY_AFTER_CAS)?;
             tx.execute(
-                "INSERT INTO policies (swarm_id, revision, digest, policy_digest, policy, committed_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                "INSERT INTO policies (swarm_id, revision, digest, policy_digest, policy, committed_at,
+                   committed_by)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
                  ON CONFLICT (swarm_id) DO UPDATE SET revision = excluded.revision,
                    digest = excluded.digest, policy_digest = excluded.policy_digest,
-                   policy = excluded.policy, committed_at = excluded.committed_at",
+                   policy = excluded.policy, committed_at = excluded.committed_at,
+                   committed_by = excluded.committed_by",
                 params![
                     policy.swarm.to_string(),
                     int(policy.revision)?,
                     policy.digest,
                     policy.policy_digest,
                     policy.policy,
-                    int(policy.committed_at.0)?
+                    int(policy.committed_at.0)?,
+                    principal(&operation.key.principal)
                 ],
             )
             .map_err(|e| sql_err(&e))?;
@@ -1416,6 +1438,8 @@ impl ControlStore for SqliteStore {
 fn parse_principal(text: &str) -> Result<PrincipalRef, StoreError> {
     if text.starts_with("op_") {
         Ok(PrincipalRef::Operator(parse(text)?))
+    } else if text.starts_with("obs_") {
+        Ok(PrincipalRef::Observer(parse(text)?))
     } else {
         Ok(PrincipalRef::Driver(parse(text)?))
     }
@@ -1532,7 +1556,7 @@ impl PrincipalStore for SqliteStore {
         self.write(points::PRINCIPAL, points::PRINCIPAL_COMMIT, |tx, _| {
             let (kind, parent) = match (id, operator) {
                 (PrincipalRef::Operator(_), None) => ("operator", None),
-                (PrincipalRef::Driver(_), Some(op)) => {
+                (PrincipalRef::Driver(_) | PrincipalRef::Observer(_), Some(op)) => {
                     let op = PrincipalRef::Operator(op);
                     let live: Option<bool> = tx
                         .query_row(
@@ -1545,7 +1569,7 @@ impl PrincipalStore for SqliteStore {
                     if live != Some(true) {
                         return Err(StoreError::Conflict);
                     }
-                    ("driver", Some(principal(&op)))
+                    (id.kind(), Some(principal(&op)))
                 }
                 _ => return Err(StoreError::Conflict),
             };
@@ -1671,6 +1695,21 @@ pub fn create_v1_database(dir: &Path) -> Result<PathBuf, StoreError> {
     Ok(path)
 }
 
+/// Creates `<dir>/ledger.sqlite3` with exactly the v2 schema (as committed in P1-8),
+/// for migration tests. Test fixtures only.
+#[cfg(feature = "test-fixtures")]
+pub fn create_v2_database(dir: &Path) -> Result<PathBuf, StoreError> {
+    let path = dir.join(DB_FILE);
+    create_owner_only(&path).map_err(|_| StoreError::Unavailable)?;
+    let conn = Connection::open(&path).map_err(|e| sql_err(&e))?;
+    for migration in schema::MIGRATIONS.get(..2).unwrap_or_default() {
+        conn.execute_batch(migration).map_err(|e| sql_err(&e))?;
+    }
+    conn.execute_batch("PRAGMA user_version=2")
+        .map_err(|e| sql_err(&e))?;
+    Ok(path)
+}
+
 #[cfg(feature = "test-fixtures")]
 impl SqliteStore {
     pub fn seed_swarm(&mut self, s: &SwarmRecord) -> Result<(), StoreError> {
@@ -1719,6 +1758,78 @@ impl SqliteStore {
             .map(drop)
     }
 
+    /// Records who committed the swarm's current policy (shadow `baseline_trusted`).
+    pub fn seed_policy_committer(
+        &mut self,
+        swarm: &SwarmId,
+        who: &PrincipalRef,
+    ) -> Result<(), StoreError> {
+        self.conn
+            .execute(
+                "UPDATE policies SET committed_by = ?2 WHERE swarm_id = ?1",
+                params![swarm.to_string(), principal(who)],
+            )
+            .map_err(|e| sql_err(&e))
+            .map(drop)
+    }
+
+    /// Inserts a gap row as a fixture writes it, whatever the window's state; an
+    /// observer gap is keyed by `key`, a kernel gap by its reason.
+    pub fn seed_gap(
+        &mut self,
+        window: &swarm_kernel_core::ids::WindowId,
+        key: &str,
+        g: &swarm_kernel_core::shadow::GapRow,
+    ) -> Result<(), StoreError> {
+        let (gap_id, digest) = if g.source == "observer" {
+            (format!("observer:{key}"), Some(vec![0u8; 32]))
+        } else {
+            (format!("kernel:{}", g.reason), None)
+        };
+        self.conn
+            .execute(
+                "INSERT INTO shadow_gaps (window_id, gap_id, source, digest, reason, count,
+                   from_ms, to_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    window.to_string(),
+                    gap_id,
+                    g.source,
+                    digest,
+                    g.reason,
+                    int(g.count)?,
+                    int(g.from.0)?,
+                    int(g.to.0)?
+                ],
+            )
+            .map_err(|e| sql_err(&e))
+            .map(drop)
+    }
+
+    /// Sets a window's capture summary for one run, as a fixture writes it.
+    pub fn seed_capture(
+        &mut self,
+        window: &swarm_kernel_core::ids::WindowId,
+        c: &swarm_kernel_core::shadow::CaptureRow,
+    ) -> Result<(), StoreError> {
+        self.conn
+            .execute(
+                "INSERT OR REPLACE INTO shadow_captures
+                   (window_id, run_id, count, min_ordinal, max_ordinal, duplicates, last_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    window.to_string(),
+                    c.run_id,
+                    int(c.count)?,
+                    int(c.min_ordinal)?,
+                    int(c.max_ordinal)?,
+                    int(c.duplicates)?,
+                    int(c.last_at.0)?
+                ],
+            )
+            .map_err(|e| sql_err(&e))
+            .map(drop)
+    }
+
     pub fn seed_operation(&mut self, op: &OperationRecord) -> Result<(), StoreError> {
         let tx = self.conn.transaction().map_err(|e| sql_err(&e))?;
         record_operation(&tx, op)?;
@@ -1758,7 +1869,25 @@ impl SqliteStore {
 
     /// Every row of every table, in a fixed order, for before/after comparisons.
     pub fn snapshot(&self) -> Result<String, StoreError> {
-        let tables = [
+        let mut out = self.delivery_snapshot()?;
+        out.push_str(&self.snapshot_of(&[
+            "principals",
+            "shadow_windows",
+            "shadow_observations",
+            "shadow_attempts",
+            "shadow_aliases",
+            "shadow_aggregates",
+            "shadow_captures",
+            "shadow_proposals",
+            "shadow_gaps",
+        ])?);
+        Ok(out)
+    }
+
+    /// Every row of the delivery, control and audit tables: everything but the
+    /// principals and the shadow tables (SPEC §13.3: shadow writes never touch these).
+    pub fn delivery_snapshot(&self) -> Result<String, StoreError> {
+        self.snapshot_of(&[
             "counters",
             "seqs",
             "messages",
@@ -1771,9 +1900,12 @@ impl SqliteStore {
             "policies",
             "sessions",
             "lanes",
-        ];
+        ])
+    }
+
+    fn snapshot_of(&self, tables: &[&str]) -> Result<String, StoreError> {
         let mut out = String::new();
-        for t in tables {
+        for &t in tables {
             let mut stmt = self
                 .conn
                 .prepare(&format!("SELECT * FROM {t} ORDER BY 1, 2"))

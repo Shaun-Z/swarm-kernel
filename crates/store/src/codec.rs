@@ -43,10 +43,7 @@ pub fn int(v: u64) -> Result<i64, StoreError> {
 
 /// The stable text form of a principal (its prefixed ID).
 pub fn principal(p: &PrincipalRef) -> String {
-    match p {
-        PrincipalRef::Operator(id) => id.to_string(),
-        PrincipalRef::Driver(id) => id.to_string(),
-    }
+    p.to_string()
 }
 
 pub struct Row;

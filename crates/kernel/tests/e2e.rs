@@ -201,6 +201,11 @@ mod tests {
 
         /// hello (verifying the kernel's proof against the discovery file), then auth.
         fn connect(home: &Home, role: &str, token: &str) -> Result<Self, Value> {
+            Self::connect_at(home, role, token, "0.1")
+        }
+
+        /// As [`Client::connect`], offering only protocol `version`.
+        fn connect_at(home: &Home, role: &str, token: &str, version: &str) -> Result<Self, Value> {
             let d = home.discovery();
             let secret = b64::decode_32(d["discovery_secret"].as_str().unwrap()).unwrap();
             let mut c = Self {
@@ -208,7 +213,7 @@ mod tests {
                 next: 1,
                 events: Vec::new(),
             };
-            let hello = json!({"versions": ["0.1"], "role": role,
+            let hello = json!({"versions": [version], "role": role,
                 "capabilities": if role == "driver" { json!(["ack"]) } else { json!([]) },
                 "client_nonce": b64::encode(&[7u8; 32])});
             let r = c.call("hello", hello.clone())?;
@@ -294,6 +299,7 @@ mod tests {
         alice: Value,
         driver_token: String,
         op_token: String,
+        op_id: String,
         driver_id: String,
     }
 
@@ -332,6 +338,7 @@ mod tests {
             alice,
             driver_token,
             op_token,
+            op_id,
             driver_id,
         }
     }
@@ -617,10 +624,148 @@ mod tests {
     }
 
     #[test]
+    fn an_observer_shadows_a_send_without_touching_delivery_state() {
+        let home = Home::new(None);
+        let _kernel = home.serve();
+        let mut s = setup(&home);
+        let (obs_id, obs_token) = home.principal("observer", Some(&s.op_id));
+        assert!(obs_id.starts_with("obs_"));
+        // Protocol 0.1 knows neither the observer role nor the shadow methods.
+        assert_eq!(
+            code(
+                &Client::connect(&home, "observer", &obs_token)
+                    .err()
+                    .unwrap()
+            ),
+            "unauthenticated"
+        );
+        let mut old = Client::connect(&home, "operator", &s.op_token).unwrap();
+        assert_eq!(
+            code(
+                &old.call("shadow.windows", json!({"swarm_id": s.swarm}))
+                    .unwrap_err()
+            ),
+            "protocol_error"
+        );
+        assert!(old.closed());
+        let swarm = s.swarm.clone();
+        let messages = |s: &mut Setup| {
+            s.op.call("message.list", json!({"swarm_id": swarm}))
+                .unwrap()
+        };
+        let before = messages(&mut s);
+
+        let mut op = Client::connect_at(&home, "operator", &s.op_token, "0.2").unwrap();
+        let opened = op
+            .call(
+                "shadow.window.open",
+                json!({"swarm_id": s.swarm, "observer": obs_id,
+                "operation_id": "w1", "policy_revision": 1, "control_revision": 1,
+                "mode_revision": 1, "trust": {"host": "sandboxed",
+                "operator_approved_baseline": true, "members_sandboxed": true}}),
+            )
+            .unwrap();
+        let window = opened["window_id"].as_str().unwrap().to_owned();
+        let mut obs = Client::connect_at(&home, "observer", &obs_token, "0.2").unwrap();
+        assert_eq!(
+            code(
+                &obs.call("policy.get", json!({"swarm_id": s.swarm}))
+                    .unwrap_err()
+            ),
+            "forbidden"
+        );
+        let at = opened["opened_at"].as_u64().unwrap();
+        let head = |id: &str, ordinal: u64| {
+            json!({"observation_id": id, "observed_at": at,
+            "capture": {"run_id": "run-1", "ordinal": ordinal}})
+        };
+        let with = |mut h: Value, rest: Value| {
+            for (k, v) in rest.as_object().unwrap() {
+                h[k] = v.clone();
+            }
+            h
+        };
+        let observations = json!([
+            with(
+                head("b-1", 1),
+                json!({"kind": "fact", "fact": "session_bound",
+                "data": {"member_id": "alice", "agent_ref": "ag-alice", "provider": "codex",
+                    "generation": 1}})
+            ),
+            with(
+                head("s-1", 2),
+                json!({"kind": "stage", "attempt_id": "a-1",
+                "operation": "direct_send", "stage": "submit", "policy_revision": 1,
+                "native": {"outcome": "allow"}, "data": {"from_member_id": "alice",
+                    "to_member_id": "bob", "target_count": "one", "thread_id": "t",
+                    "body_bytes": 10, "summary_bytes": 1,
+                    "checks": {"live_sender": "passed", "grants": "passed",
+                        "ancestry": "passed", "project": "passed", "workspace": "passed"},
+                    "label_routing": true, "sender_binding": "matched",
+                    "recipient_binding": "matched", "recipient_occupancy": "idle",
+                    "recipient_reserved": false}})
+            ),
+            with(
+                head("s-2", 3),
+                json!({"kind": "stage", "attempt_id": "a-1",
+                "operation": "direct_send", "stage": "handoff", "policy_revision": 1,
+                "native": {"outcome": "handed_off"}, "data": {"native_alias": 1,
+                    "delivery_ref": "d-1", "paseo_attempted": true, "paseo_accepted": true}})
+            )
+        ]);
+        let r = obs
+            .call(
+                "shadow.submit",
+                json!({"window_id": window, "observations": observations}),
+            )
+            .unwrap();
+        let statuses: Vec<&str> = r["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|x| x["status"].as_str().unwrap())
+            .collect();
+        assert_eq!(statuses, vec!["recorded"; 3]);
+        let report = op
+            .call(
+                "shadow.report",
+                json!({"swarm_id": s.swarm, "window_id": window}),
+            )
+            .unwrap();
+        assert_eq!(report["window"]["baseline_trusted"], json!(true));
+        assert_eq!(report["window"]["observer"], json!(obs_id));
+        let submit = report["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["operation"] == "direct_send" && r["stage"] == "submit")
+            .unwrap()
+            .clone();
+        assert_eq!(submit["counts"]["match"], json!(1), "{submit}");
+        // No message, delivery or sequence number came from the observations.
+        assert_eq!(messages(&mut s), before);
+        op.call(
+            "shadow.window.close",
+            json!({"window_id": window, "operation_id": "x1", "reason": "done"}),
+        )
+        .unwrap();
+        let late = obs
+            .call(
+                "shadow.submit",
+                json!({"window_id": window,
+                "observations": [with(head("f-9", 9), json!({"kind": "fact",
+                    "fact": "occupancy", "data": {"member_id": "bob", "agent_ref": "ag-bob",
+                    "state": "idle", "reserved": false}}))]}),
+            )
+            .unwrap();
+        assert_eq!(late["results"][0]["reason"], json!("window_closed"));
+    }
+
+    #[test]
     fn status_and_version_print_no_secrets() {
         let home = Home::new(None);
         let (ok, v) = home.cli(&["version"]);
-        assert!(ok && v["protocol_versions"] == json!(["0.1"]));
+        assert!(ok && v["protocol_versions"] == json!(["0.1", "0.2"]));
         let _kernel = home.serve();
         let secret = home.discovery()["discovery_secret"]
             .as_str()

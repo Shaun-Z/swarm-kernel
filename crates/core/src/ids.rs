@@ -92,6 +92,16 @@ random_id!(
 random_id!(KernelInstanceId, "inst_");
 random_id!(OperatorId, "op_");
 random_id!(DriverId, "drv_");
+random_id!(
+    /// A shadow observer principal (SPEC §13.2), created under an operator.
+    ObserverId,
+    "obs_"
+);
+random_id!(
+    /// A shadow comparison window (SPEC §13.3).
+    WindowId,
+    "win_"
+);
 
 /// `^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$` — the plugin's `TEAM_ID_PATTERN` capped at 64.
 pub fn is_valid_name(text: &str) -> bool {

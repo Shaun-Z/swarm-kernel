@@ -9,7 +9,7 @@ use std::str::FromStr;
 use hmac::{Hmac, KeyInit, Mac};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
-use swarm_kernel_core::ids::{DriverId, KernelInstanceId, NodeId, OperatorId, SwarmId};
+use swarm_kernel_core::ids::{DriverId, KernelInstanceId, NodeId, ObserverId, OperatorId, SwarmId};
 
 use crate::text::{Bytes32, Str};
 
@@ -29,6 +29,8 @@ pub struct Version {
 
 impl Version {
     pub const V0_1: Version = Version { major: 0, minor: 1 };
+    /// 0.1 plus shadow comparison (SPEC §13).
+    pub const V0_2: Version = Version { major: 0, minor: 2 };
 }
 
 fn parse_component(text: &str) -> Option<u16> {
@@ -234,22 +236,32 @@ impl std::fmt::Debug for Delegated {
 pub enum PrincipalKind {
     Operator,
     Driver,
+    /// 0.2 only (SPEC §13.2).
+    Observer,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Principal {
     pub kind: PrincipalKind,
-    /// `op_…` for operators, `drv_…` for drivers.
+    /// `op_…` for operators, `drv_…` for drivers, `obs_…` for observers.
     pub id: String,
+    /// The `op_…` an observer was created under (SPEC §13.2); absent for operators
+    /// and drivers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operator: Option<String>,
 }
 
 impl Principal {
     /// Validates that `id` has the prefix matching `kind`.
     pub fn is_valid(&self) -> bool {
-        match self.kind {
-            PrincipalKind::Operator => OperatorId::parse(&self.id).is_ok(),
-            PrincipalKind::Driver => DriverId::parse(&self.id).is_ok(),
+        match (self.kind, &self.operator) {
+            (PrincipalKind::Operator, None) => OperatorId::parse(&self.id).is_ok(),
+            (PrincipalKind::Driver, None) => DriverId::parse(&self.id).is_ok(),
+            (PrincipalKind::Observer, Some(op)) => {
+                ObserverId::parse(&self.id).is_ok() && OperatorId::parse(op).is_ok()
+            }
+            _ => false,
         }
     }
 }
@@ -560,11 +572,13 @@ mod tests {
         let op = Principal {
             kind: PrincipalKind::Operator,
             id: OperatorId::from_u128(1).to_string(),
+            operator: None,
         };
         assert!(op.is_valid());
         let wrong = Principal {
             kind: PrincipalKind::Driver,
             id: OperatorId::from_u128(1).to_string(),
+            operator: None,
         };
         assert!(!wrong.is_valid());
     }

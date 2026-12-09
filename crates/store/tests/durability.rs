@@ -371,7 +371,7 @@ mod tests {
     /// A v1 database written by the P1-7 schema opens with this build: it migrates to
     /// v2 in place, keeps every row, and gains the principal tables.
     #[test]
-    fn a_v1_database_migrates_to_v2_with_its_data() {
+    fn a_v1_database_migrates_to_the_current_schema_with_its_data() {
         let dir = temp_store_dir().unwrap();
         let _guard = DirGuard(dir.clone());
         let path = swarm_kernel_store::create_v1_database(&dir).unwrap();
@@ -414,7 +414,7 @@ mod tests {
             pragmas["user_version"],
             format!("Integer({SCHEMA_VERSION})")
         );
-        assert_eq!(SCHEMA_VERSION, 2);
+        assert_eq!(SCHEMA_VERSION, 3);
         use swarm_kernel_core::traits::{ControlStore, OutboxStore, PrincipalRef, PrincipalStore};
         assert!(store.swarm(&SWARM.parse().unwrap()).unwrap().is_some());
         assert!(store.delivery(&D1.parse().unwrap()).unwrap().is_some());
@@ -441,6 +441,98 @@ mod tests {
             before, after,
             "rows kept (one principal.created audit added)"
         );
+        check_invariants(&path, None);
+    }
+
+    #[test]
+    fn a_v2_database_migrates_to_v3_keeping_principals_and_policies() {
+        use swarm_kernel_core::shadow::ShadowStore;
+        use swarm_kernel_core::traits::{PrincipalRef, PrincipalStore};
+        const OP: &str = "op_0123456789ABCDEFGHJKMNPQRS";
+        const DRV: &str = "drv_0123456789ABCDEFGHJKMNPQRS";
+        const OBS: &str = "obs_0123456789ABCDEFGHJKMNPQRS";
+        let dir = temp_store_dir().unwrap();
+        let _guard = DirGuard(dir.clone());
+        let path = swarm_kernel_store::create_v2_database(&dir).unwrap();
+        let c = Connection::open(&path).unwrap();
+        // The driver row comes first on disk: the copy must still satisfy the
+        // self-referencing foreign key.
+        c.execute_batch(&format!(
+            "PRAGMA foreign_keys=OFF;
+             INSERT INTO swarms VALUES ('{SWARM}', 'proj_0123456789ABCDEFGHJKMNPQRS', 'loc', 'team');
+             INSERT INTO principals VALUES ('{DRV}', 'driver', '{OP}', 2, X'{h}', 0);
+             INSERT INTO principals VALUES ('{OP}', 'operator', NULL, 1, X'{k}', 0);
+             INSERT INTO grants VALUES ('{OP}', '{SWARM}');
+             INSERT INTO policies VALUES ('{SWARM}', 4, 'd', 'pd', X'7B7D', {NOW});",
+            h = "AB".repeat(32),
+            k = "CD".repeat(32)
+        ))
+        .unwrap();
+        drop(c);
+        assert_eq!(
+            SqliteStore::open_with(&dir, Arc::new(NoFaults), false).err(),
+            Some(OpenError::NeedsMigration(2))
+        );
+        let mut store = SqliteStore::open(&dir, Arc::new(NoFaults)).unwrap();
+        let op = PrincipalRef::Operator(OP.parse().unwrap());
+        let drv = PrincipalRef::Driver(DRV.parse().unwrap());
+        let all = store.principals().unwrap();
+        assert_eq!(all.len(), 2);
+        let d = store.principal(&drv).unwrap().unwrap();
+        assert_eq!(d.operator, Some(OP.parse().unwrap()));
+        assert_eq!(
+            (d.epoch, d.token_hash, d.revoked),
+            (2, Some([0xAB; 32]), false)
+        );
+        let o = store.principal(&op).unwrap().unwrap();
+        assert_eq!(
+            (o.epoch, o.token_hash, o.revoked),
+            (1, Some([0xCD; 32]), false)
+        );
+        assert_eq!((o.operator, o.scopes.len()), (None, 1));
+        // A revision committed before v3 has no known committer: never trusted.
+        assert_eq!(
+            store.policy_committer(&SWARM.parse().unwrap()).unwrap(),
+            None
+        );
+        assert_eq!(store.shadow_total().unwrap(), 0);
+        let obs = PrincipalRef::Observer(OBS.parse().unwrap());
+        store
+            .create_principal(obs, Some(OP.parse().unwrap()), [7; 32], WallMs(NOW))
+            .unwrap();
+        assert_eq!(
+            store.principal(&obs).unwrap().unwrap().operator,
+            Some(OP.parse().unwrap())
+        );
+        drop(store);
+        let c = Connection::open(&path).unwrap();
+        // The rebuilt table enforces the observer kind and its operator link.
+        let orphan = c.execute(
+            "INSERT INTO principals VALUES ('obs_1123456789ABCDEFGHJKMNPQRS', 'observer', NULL, 1, NULL, 0)",
+            [],
+        );
+        assert!(orphan.is_err(), "an observer needs an operator");
+        let bad_kind = c.execute(
+            "INSERT INTO principals VALUES ('x_1', 'session', '{OP}', 1, NULL, 0)",
+            [],
+        );
+        assert!(bad_kind.is_err());
+        let fk: i64 = c
+            .query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(fk, 0);
+        let indexes: i64 = c
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index'
+                   AND name IN ('principals_by_token', 'principals_by_operator')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(indexes, 2);
+        drop(c);
         check_invariants(&path, None);
     }
 
@@ -591,6 +683,143 @@ mod tests {
             tested += 1;
         }
         assert_eq!(tested, points::WRITE_POINTS.len() - 1);
+    }
+
+    /// The shadow write points (SPEC §13.3): a failure inside each transaction leaves
+    /// nothing behind after a reopen, and the retry succeeds. Shadow rows are written
+    /// apart from delivery state, so the delivery invariants hold throughout.
+    #[test]
+    fn every_shadow_crash_point_rolls_back_completely() {
+        const OBS: &str = "obs_0123456789ABCDEFGHJKMNPQRS";
+        let mut fx = fixture();
+        fx["principals"]["observer"] = json!({"kind": "observer", "id": OBS,
+            "operator": "op_0123456789ABCDEFGHJKMNPQRS", "scopes": [SWARM]});
+        let open = |h: &mut H, op: &str| {
+            let o = h.caller("operator").unwrap();
+            h.call(
+                &o,
+                "shadow.window.open",
+                &json!({"swarm_id": SWARM, "observer": OBS,
+                "operation_id": op, "policy_revision": 1, "control_revision": 1,
+                "mode_revision": 1, "trust": {"host": "unknown",
+                "operator_approved_baseline": false, "members_sandboxed": false}}),
+            )
+        };
+        let window = |h: &mut H| {
+            let o = h.caller("operator").unwrap();
+            let r = h.call(&o, "shadow.windows", &json!({"swarm_id": SWARM}));
+            r.ok().unwrap()["windows"][0]["window_id"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        let submit = |h: &mut H| {
+            let w = window(h);
+            let obs = h.caller("observer").unwrap();
+            h.call(
+                &obs,
+                "shadow.submit",
+                &json!({"window_id": w, "observations": [
+                {"observation_id": "f-1", "observed_at": NOW - 1_000,
+                 "capture": {"run_id": "r", "ordinal": 1}, "kind": "fact",
+                 "fact": "occupancy", "data": {"member_id": "bob", "agent_ref": "ag-bob",
+                    "state": "idle", "reserved": false}},
+                {"observation_id": "s-1", "observed_at": NOW - 1_000,
+                 "capture": {"run_id": "r", "ordinal": 2}, "kind": "stage",
+                 "attempt_id": "a-1", "operation": "expiry", "stage": "expiry",
+                 "policy_revision": 1, "native": {"outcome": "expired"},
+                 "data": {"delivery_ref": "d-1", "deadline_ms": NOW - 5_000,
+                    "now_ms": NOW - 1_000}}]}),
+            )
+        };
+        let close = |h: &mut H| {
+            let w = window(h);
+            let o = h.caller("operator").unwrap();
+            h.call(
+                &o,
+                "shadow.window.close",
+                &json!({"window_id": w, "operation_id": "x1", "reason": "done"}),
+            )
+        };
+        let mut tested = 0;
+        for point in points::SHADOW_WRITE_POINTS {
+            if point.starts_with("store.shadow_prune") {
+                continue; // reached by the retention pass below
+            }
+            let mut h = Harness::<SqliteStore>::from_fixture(&fx).unwrap();
+            let opened = point.starts_with("store.shadow_record");
+            if opened {
+                open(&mut h, "w1").ok().unwrap();
+            }
+            let op = |h: &mut H| match point {
+                p if p.starts_with("store.shadow_window") => open(h, "w1"),
+                _ => submit(h),
+            };
+            let before_rows = h.service.store().snapshot_text();
+            let before = states(&db(&h));
+            h.faults.arm(point, 1);
+            assert_eq!(op(&mut h).code(), Some("internal"), "{point}");
+            assert_eq!(h.faults.hits(point), 1, "{point} was not reached");
+            let mut h = h.restart().unwrap();
+            assert_eq!(
+                h.service.store().snapshot_text(),
+                before_rows,
+                "{point}: partial state"
+            );
+            check_invariants(&db(&h), Some(&before));
+            let again = op(&mut h);
+            assert!(
+                again.ok().is_some(),
+                "{point}: retry gave {:?}",
+                again.code()
+            );
+            if opened {
+                // Closing writes through the window point too, after the records.
+                close(&mut h).ok().unwrap();
+            }
+            check_invariants(&db(&h), Some(&before));
+            tested += 1;
+        }
+        assert_eq!(tested, points::SHADOW_WRITE_POINTS.len() - 2);
+
+        // Retention: a prune failure keeps every row; the next pass removes them.
+        let mut h = Harness::<SqliteStore>::from_fixture_with(&fx, |c| {
+            c.shadow.retention_ms = 1_000;
+            c.retention_interval_ms = 1;
+        })
+        .unwrap();
+        open(&mut h, "w1").ok().unwrap();
+        submit(&mut h).ok().unwrap();
+        close(&mut h).ok().unwrap();
+        // Unrelated tick work (the queued deliveries expire) happens first, while the
+        // closed window is still inside retention.
+        h.clock.advance_monotonic(2_000_000);
+        h.tick().unwrap();
+        h.clock.set_wall(WallMs(NOW + 10_000));
+        for point in [points::SHADOW_PRUNE, points::SHADOW_PRUNE_COMMIT] {
+            let before_rows = h.service.store().snapshot_text();
+            let hits = h.faults.hits(point);
+            h.faults.arm(point, 1);
+            h.clock.advance_monotonic(10);
+            let _ = h.tick();
+            assert_eq!(h.faults.hits(point), hits + 1, "{point} was not reached");
+            h = h.restart().unwrap();
+            h.clock.set_wall(WallMs(NOW + 10_000));
+            assert_eq!(
+                h.service.store().snapshot_text(),
+                before_rows,
+                "{point}: partial prune"
+            );
+        }
+        h.clock.advance_monotonic(10);
+        h.tick().unwrap();
+        let o = h.caller("operator").unwrap();
+        let listed = h.call(&o, "shadow.windows", &json!({"swarm_id": SWARM}));
+        assert_eq!(
+            listed.ok().unwrap()["windows"],
+            json!([]),
+            "pruned after retention"
+        );
     }
 
     /// A crash after COMMIT and before the response: after reopening the change is

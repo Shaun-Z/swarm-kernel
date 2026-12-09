@@ -9,11 +9,12 @@ use std::sync::Arc;
 use serde_json::{Map, Value, json};
 use swarm_kernel_core::delivery::{DeliveryState, DeliveryStatus};
 use swarm_kernel_core::ids::{
-    DeliveryId, DriverId, Epoch, MessageId, NodeId, OperatorId, ProjectId, Seq, SessionId, SwarmId,
+    DeliveryId, DriverId, Epoch, MessageId, NodeId, ObserverId, OperatorId, ProjectId, Seq,
+    SessionId, SwarmId,
 };
 use swarm_kernel_core::traits::{
     DeliveryRecord, DriverRef, OperationKey, OperationRecord, PolicyRecord, PrincipalRef,
-    SessionRecord, SwarmRecord, WallMs,
+    PrincipalStore, SessionRecord, SwarmRecord, WallMs,
 };
 use swarm_kernel_proto::envelope::{self, Envelope, ErrorWire, Method};
 use swarm_kernel_proto::handshake::AuthResult;
@@ -26,6 +27,16 @@ use swarm_kernel_server::{Caller, Config, Event, Service};
 use crate::backend::FixtureStore;
 use crate::fakes::{Failpoints, ManualClock, SeededRandom};
 use crate::store::MemoryStore;
+
+/// A distinct token hash per fixture principal (no token is ever issued for it).
+fn sha_placeholder(id: &PrincipalRef) -> [u8; 32] {
+    // Principal IDs are 30 to 31 ASCII bytes: copying them keeps hashes distinct.
+    let mut out = [0u8; 32];
+    for (o, b) in out.iter_mut().zip(id.to_string().bytes()) {
+        *o = b;
+    }
+    out
+}
 
 /// A different randomness seed per service instance, so a service restarted over the
 /// same store (or a second process) never draws identifiers already used.
@@ -155,6 +166,10 @@ fn principal(label: &str, p: &Value) -> Result<Caller, String> {
             scopes,
             idempotent,
         )),
+        "observer" => Ok(Caller::observer(
+            parse::<ObserverId>(text(p, "id")?)?,
+            scopes,
+        )),
         other => Err(format!("principal {label}: unknown kind `{other}`")),
     }
 }
@@ -223,6 +238,29 @@ impl<S: FixtureStore> Harness<S> {
                 locator: format!("fixture-locator-{i}"),
                 team_id: parse("fixture-team")?,
             })?;
+        }
+
+        // Observers live in the store (a window binds one, SPEC §13.3), created under
+        // their operator, which is created first. Both get a placeholder token hash.
+        if let Some(map) = fixture.get("principals").and_then(Value::as_object) {
+            let mut operators: Vec<OperatorId> = Vec::new();
+            for p in map
+                .values()
+                .filter(|p| p.get("kind") == Some(&json!("observer")))
+            {
+                let op: OperatorId = parse(text(p, "operator")?)?;
+                if !operators.contains(&op) {
+                    operators.push(op);
+                    let id = PrincipalRef::Operator(op);
+                    let hash = sha_placeholder(&id);
+                    PrincipalStore::create_principal(&mut store, id, None, hash, WallMs(now))
+                        .map_err(|e| format!("fixture operator: {e}"))?;
+                }
+                let id = PrincipalRef::Observer(parse(text(p, "id")?)?);
+                let hash = sha_placeholder(&id);
+                PrincipalStore::create_principal(&mut store, id, Some(op), hash, WallMs(now))
+                    .map_err(|e| format!("fixture observer: {e}"))?;
+            }
         }
 
         let mut config = Config::new(node);

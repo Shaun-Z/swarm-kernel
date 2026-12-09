@@ -39,6 +39,11 @@ pub struct Limits {
     pub tick_interval: Duration,
     /// How long requests already accepted may run at shutdown.
     pub drain_deadline: Duration,
+    /// The shadow share of `queue` (SPEC §13.7): observer requests waiting, served
+    /// only when no operator or driver request is waiting.
+    pub shadow_queue: usize,
+    /// Authenticated connections per observer principal (SPEC §13.2).
+    pub observer_connections: usize,
 }
 
 impl Default for Limits {
@@ -53,6 +58,8 @@ impl Default for Limits {
             retry_after_ms: 1_000,
             tick_interval: Duration::from_millis(100),
             drain_deadline: Duration::from_millis(5_000),
+            shadow_queue: 256,
+            observer_connections: 4,
         }
     }
 }

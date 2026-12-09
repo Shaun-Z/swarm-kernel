@@ -5,12 +5,15 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
+use swarm_kernel_proto::handshake::PrincipalKind;
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum Command {
     Serve,
     Create {
-        driver_of: Option<String>,
-        operator: bool,
+        kind: PrincipalKind,
+        /// The parent operator of a driver or observer.
+        operator: Option<String>,
         token_file: Option<PathBuf>,
     },
     Rotate {
@@ -73,16 +76,21 @@ pub fn parse(args: &[String]) -> Result<Invocation, String> {
             allow(&["--kind", "--operator", "--token-file"])?;
             let kind = get("--kind").ok_or("--kind is required")?;
             let operator = get("--operator");
-            match (kind.as_str(), &operator) {
-                ("operator", None) => {}
-                ("driver", Some(_)) => {}
-                ("operator", Some(_)) => return Err("--operator is only for drivers".into()),
-                ("driver", None) => return Err("a driver needs --operator".into()),
-                _ => return Err("--kind is operator or driver".into()),
-            }
+            let kind = match (kind.as_str(), &operator) {
+                ("operator", None) => PrincipalKind::Operator,
+                ("driver", Some(_)) => PrincipalKind::Driver,
+                ("observer", Some(_)) => PrincipalKind::Observer,
+                ("operator", Some(_)) => {
+                    return Err("--operator is only for drivers and observers".into());
+                }
+                ("driver" | "observer", None) => {
+                    return Err(format!("a {kind} needs --operator"));
+                }
+                _ => return Err("--kind is operator, driver or observer".into()),
+            };
             Command::Create {
-                operator: kind == "operator",
-                driver_of: operator,
+                kind,
+                operator,
                 token_file: get("--token-file").map(PathBuf::from),
             }
         }
@@ -150,7 +158,7 @@ mod tests {
         assert!(matches!(
             i.command,
             Command::Create {
-                operator: false,
+                kind: PrincipalKind::Driver,
                 ..
             }
         ));
@@ -176,6 +184,7 @@ mod tests {
             ],
             &["principal", "create", "--kind"],
             &["principal", "create", "--kind", "driver"],
+            &["principal", "create", "--kind", "observer"],
             &["principal", "revoke"],
             &["principal", "list", "--x", "1"],
             &["status", "extra"],
