@@ -495,7 +495,7 @@ Status: draft for phase 2 (ADR 261208-034153). Sources: the plugin-side design `
 - `shadow.window.open` (operator). Params: `swarm_id`, `observer` (the `obs_…` principal allowed to submit to this window; it must be created under this operator and not revoked), `operation_id`, `policy_revision` (the committed revision the window compares against; it must be current, else `conflict`), `control_revision` and `mode_revision` (unsigned integers recorded as given; the plugin's host control record), `trust` (the closed object defined in `schema/shadow.json`: enumerated host-trust values and booleans only, no free text; recorded as given). Result: `window_id` (`win_` + base32 of 128 random bits), `opened_at`. At most one window per swarm is open; opening another closes the previous one in the same transaction.
 - `shadow.window.close` (operator). Params: `window_id`, `operation_id`, `reason` (as §3 rule 5 `reason`). Result: `closed_at`.
 - A policy commit while a window is open does not close it. Observations name the revision they were evaluated against; a revision other than the window's is classified as snapshot drift (§13.5).
-- `shadow.window.discard` (operator). Params: `window_id`, `operation_id`. Deletes the stored observations and comparisons of a closed window (for example after a flood) and keeps an audit event with the counts. An open window must be closed first (`conflict`).
+- `shadow.window.discard` (operator). Params: `window_id`, `operation_id`. Deletes the stored observations and comparisons of a closed window (for example after a flood) and keeps an audit event with the counts. A discarded window stays listed in reports as `discarded`; any evidence period that contains one is incomplete and never counts as gate evidence, so a history cannot be improved by discarding selected windows. An open window must be closed first (`conflict`).
 - All three are idempotent per `operation_id` (§7.1). Opening, closing and discarding a window write an audit event (swarm, operator, window, revisions); observations do not.
 - The kernel derives `baseline_trusted` for a window: true only if its `policy_revision` was committed by the operator principal that opens the window and the window's `control_revision` is not lower than that of the swarm's previous window. A lower `control_revision` marks the window `control_rollback`. `trust` is recorded as given; judging the host is outside the kernel (see the human's evidence rule in ADR 261208-034153).
 
@@ -546,7 +546,7 @@ Defaults, configurable per kernel home:
 | Stored observations per window | 1,000,000; beyond that `dropped` |
 | Stored shadow observations per kernel | 5,000,000; beyond that `dropped` |
 | Observations accepted per observer principal (all its connections together) | 2,000 per second; beyond that `dropped` |
-| Shadow share of the kernel request queue (§8) | 256 of the 1,024 slots; a `shadow.submit` or `shadow.gap` that would exceed it is answered at once with every item `dropped` (for `shadow.gap`: `busy`), so operator and driver requests always find room |
+| Shadow share of the kernel request queue (§8) | 256 of the 1,024 slots, served only when no operator or driver request is waiting (operator and driver requests are always executed first); a `shadow.submit` or `shadow.gap` that would exceed it is answered at once with every item `dropped` (for `shadow.gap`: `busy`), so operator and driver requests always find room |
 | Observer connections per principal | 4 |
 | Clock skew for `observed_at` | 60,000 ms |
 | Late threshold | 60,000 ms |
