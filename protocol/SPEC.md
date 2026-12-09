@@ -144,7 +144,7 @@ Additional rules:
 | `unsupported_version` | No common version; `data.supported` lists the versions the kernel supports |
 | `unauthenticated` | Bad or missing credential |
 | `unsupported_credential` | A reserved credential form was used |
-| `forbidden` | Authorization denied; the message MUST NOT reveal whether the resource exists |
+| `forbidden` | Authorization denied; the message MUST NOT reveal whether the resource exists. Member IDs of the caller's own swarm are not confidential: every member receives the member directory, so `message.send` may answer `not_found` for an unknown `to` and `forbidden` for a member the sender may not message. Grants, other swarms, sessions and messages stay indistinguishable |
 | `not_found` | The resource does not exist or is not visible to the caller (indistinguishable) |
 | `invalid_params` | Schema violation |
 | `conflict` | Idempotency key reused with a different request fingerprint, or a stale expected revision or epoch |
@@ -303,7 +303,7 @@ Sent after (re)connecting. For each delivery whose `lease_epoch` is current and 
 **Events**
 
 - `delivery.available` goes to every authenticated driver whose swarms gained leasable work. At most one is sent per driver per 100 ms.
-- `message.state` goes to operator connections scoped to the swarm and to the driver that attested the sender. It is sent after every committed state change.
+- `message.state` goes to operator connections scoped to the swarm and to the driver that attested the sender. It is emitted after every committed state change, on a best-effort basis (§9).
 
 ## 8. Delivery state machine
 
@@ -330,6 +330,7 @@ Defaults (configurable per kernel home):
 | Lease TTL | 120,000 ms | See §7.1 `driver.lease` |
 | Handshake deadline | 5,000 ms | See §5 |
 | Unauthenticated connection cap | 16 | See §5 |
+| In-flight requests per connection | 64 | A request that would exceed it gets `busy` with `retry_after_ms`; the connection stays open |
 | Ledger retention | Unlimited (no pruning) | Matches `feed.jsonl` today, which keeps every message. When set to N days, see the retention rules below |
 
 Retention rules, when a retention period is configured:
@@ -346,6 +347,8 @@ Retention rules, when a retention period is configured:
 |-------|-----------|--------|
 | `delivery.available` | driver | Hint that `driver.lease` has work; carries no message data |
 | `message.state` | operator, the sender's driver | `{message_id, delivery_id, state, outcome_unknown}` (all required; schema `events.json`) |
+
+Events are hints, not a reliable channel. The kernel emits them only after the change is committed, never before, but an event can be lost: the connection may drop, or the kernel may fail between the commit and the send. 0.1 has no event replay. The ledger is the source of truth: a client that needs the current state reads it (`message.get`, `message.list`, `driver.lease`, `driver.reconcile`), and MUST do so after (re)connecting. A driver MUST also poll `driver.lease` periodically instead of relying on `delivery.available`.
 
 ## 10. Conformance vectors
 
