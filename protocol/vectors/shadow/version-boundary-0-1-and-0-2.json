@@ -81,7 +81,44 @@
           "captures": [],
           "captures_truncated": false
         }
-      ]
+      ],
+      "policy": {
+        "format": 1,
+        "orchestrator_member_id": "lead",
+        "roles": [
+          {
+            "role_id": "orchestrator"
+          },
+          {
+            "role_id": "worker"
+          }
+        ],
+        "members": [
+          {
+            "member_id": "lead",
+            "role_id": "orchestrator",
+            "provider": "claude"
+          },
+          {
+            "member_id": "alice",
+            "role_id": "worker",
+            "provider": "codex"
+          },
+          {
+            "member_id": "bob",
+            "role_id": "worker",
+            "provider": "codex"
+          }
+        ],
+        "concurrency": {
+          "per_provider": {
+            "codex": 8
+          },
+          "expiry_minutes": 30
+        }
+      },
+      "policy_revision": 3,
+      "policy_committer": "op_0123456789ABCDEFGHJKMNPQRS"
     },
     "cases": [
       {
@@ -146,6 +183,8 @@
   },
   "expected": {
     "all_cases_match": true,
-    "unknown_method_closes_connection": true
+    "input_notes": {
+      "unknown_method_closes_connection": true
+    }
   }
 }

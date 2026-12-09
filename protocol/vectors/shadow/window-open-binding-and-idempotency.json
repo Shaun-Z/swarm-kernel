@@ -59,7 +59,44 @@
           "operator": "op_0123456789ABCDEFGHJKMNPQRS",
           "scopes": []
         }
-      }
+      },
+      "policy": {
+        "format": 1,
+        "orchestrator_member_id": "lead",
+        "roles": [
+          {
+            "role_id": "orchestrator"
+          },
+          {
+            "role_id": "worker"
+          }
+        ],
+        "members": [
+          {
+            "member_id": "lead",
+            "role_id": "orchestrator",
+            "provider": "claude"
+          },
+          {
+            "member_id": "alice",
+            "role_id": "worker",
+            "provider": "codex"
+          },
+          {
+            "member_id": "bob",
+            "role_id": "worker",
+            "provider": "codex"
+          }
+        ],
+        "concurrency": {
+          "per_provider": {
+            "codex": 8
+          },
+          "expiry_minutes": 30
+        }
+      },
+      "policy_revision": 3,
+      "policy_committer": "op_0123456789ABCDEFGHJKMNPQRS"
     },
     "steps": [
       {
@@ -79,7 +116,8 @@
             "members_sandboxed": true
           },
           "observed_from": 940000
-        }
+        },
+        "at_utc_ms": 1000000
       },
       {
         "name": "open_idempotent_repeat",
@@ -98,7 +136,8 @@
             "members_sandboxed": true
           },
           "observed_from": 940000
-        }
+        },
+        "at_utc_ms": 1000000
       },
       {
         "name": "open_second_window_closes_previous",
@@ -117,7 +156,8 @@
             "members_sandboxed": true
           },
           "observed_from": 940000
-        }
+        },
+        "at_utc_ms": 1100000
       },
       {
         "name": "open_with_foreign_observer",
@@ -238,10 +278,12 @@
         "error_code": "invalid_params"
       }
     ],
-    "audit_events": [
-      "open_window",
-      "open_second_window_closes_previous"
-    ],
-    "no_observation_audit": true
+    "input_notes": {
+      "audit_events": [
+        "open_window",
+        "open_second_window_closes_previous"
+      ],
+      "no_observation_audit": true
+    }
   }
 }

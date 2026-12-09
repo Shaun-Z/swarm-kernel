@@ -6,7 +6,7 @@
   "input": {
     "fixture": {
       "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
-      "now_utc_ms": 2000000,
+      "now_utc_ms": 1100000,
       "principals": {
         "operator": {
           "kind": "operator",
@@ -81,7 +81,44 @@
           "captures": [],
           "captures_truncated": false
         }
-      ]
+      ],
+      "policy": {
+        "format": 1,
+        "orchestrator_member_id": "lead",
+        "roles": [
+          {
+            "role_id": "orchestrator"
+          },
+          {
+            "role_id": "worker"
+          }
+        ],
+        "members": [
+          {
+            "member_id": "lead",
+            "role_id": "orchestrator",
+            "provider": "claude"
+          },
+          {
+            "member_id": "alice",
+            "role_id": "worker",
+            "provider": "codex"
+          },
+          {
+            "member_id": "bob",
+            "role_id": "worker",
+            "provider": "codex"
+          }
+        ],
+        "concurrency": {
+          "per_provider": {
+            "codex": 8
+          },
+          "expiry_minutes": 30
+        }
+      },
+      "policy_revision": 3,
+      "policy_committer": "op_0123456789ABCDEFGHJKMNPQRS"
     },
     "cases": [
       {
@@ -468,27 +505,49 @@
       },
       {
         "name": "unlisted_native_outcome_recorded_and_closes",
-        "observation": {
-          "observation_id": "flow-13",
-          "observed_at": 1050000,
-          "capture": {
-            "run_id": "run-1",
-            "ordinal": 1
+        "observations": [
+          {
+            "observation_id": "flow-13a",
+            "observed_at": 1050000,
+            "capture": {
+              "run_id": "run-1",
+              "ordinal": 1
+            },
+            "kind": "stage",
+            "attempt_id": "attempt-flow-13",
+            "operation": "capped_send",
+            "stage": "submit",
+            "policy_revision": 3,
+            "native": {
+              "outcome": "allow"
+            },
+            "data": {}
           },
-          "kind": "stage",
-          "attempt_id": "attempt-flow-13",
-          "operation": "capped_send",
-          "stage": "outcome",
-          "policy_revision": 3,
-          "native": {
-            "outcome": "deny"
-          },
-          "data": {
-            "ledger_marker": "written"
+          {
+            "observation_id": "flow-13",
+            "observed_at": 1050000,
+            "capture": {
+              "run_id": "run-1",
+              "ordinal": 2
+            },
+            "kind": "stage",
+            "attempt_id": "attempt-flow-13",
+            "operation": "capped_send",
+            "stage": "outcome",
+            "policy_revision": 3,
+            "native": {
+              "outcome": "deny"
+            },
+            "data": {
+              "ledger_marker": "written"
+            }
           }
-        },
+        ],
         "expected": {
-          "status": "recorded",
+          "statuses": [
+            "recorded",
+            "recorded"
+          ],
           "closes_attempt": true
         }
       },
@@ -771,7 +830,9 @@
   },
   "expected": {
     "all_cases_match": true,
-    "deadline_horizon_ms": 300000,
-    "late_threshold_ms": 60000
+    "input_notes": {
+      "deadline_horizon_ms": 300000,
+      "late_threshold_ms": 60000
+    }
   }
 }

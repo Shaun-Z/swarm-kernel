@@ -127,7 +127,44 @@
           "closed_at": 1200000,
           "close_operation_id": "close-window-3"
         }
-      ]
+      ],
+      "policy": {
+        "format": 1,
+        "orchestrator_member_id": "lead",
+        "roles": [
+          {
+            "role_id": "orchestrator"
+          },
+          {
+            "role_id": "worker"
+          }
+        ],
+        "members": [
+          {
+            "member_id": "lead",
+            "role_id": "orchestrator",
+            "provider": "claude"
+          },
+          {
+            "member_id": "alice",
+            "role_id": "worker",
+            "provider": "codex"
+          },
+          {
+            "member_id": "bob",
+            "role_id": "worker",
+            "provider": "codex"
+          }
+        ],
+        "concurrency": {
+          "per_provider": {
+            "codex": 8
+          },
+          "expiry_minutes": 30
+        }
+      },
+      "policy_revision": 3,
+      "policy_committer": "op_0123456789ABCDEFGHJKMNPQRS"
     },
     "steps": [
       {
@@ -215,7 +252,584 @@
             "closed_at": 1200000,
             "close_operation_id": "close-window-1"
           },
-          "rows": [],
+          "rows": [
+            {
+              "operation": "direct_send",
+              "stage": "submit",
+              "counts": {
+                "match": 0,
+                "expected_difference": 0,
+                "mismatch": 0,
+                "incomplete": 0,
+                "recorded_only": 0,
+                "missing": 0,
+                "late": 0,
+                "expired": 0,
+                "dropped": 0,
+                "by_code": {},
+                "no_evidence": true,
+                "codes_truncated": false
+              }
+            },
+            {
+              "operation": "direct_send",
+              "stage": "handoff",
+              "counts": {
+                "match": 0,
+                "expected_difference": 0,
+                "mismatch": 0,
+                "incomplete": 0,
+                "recorded_only": 0,
+                "missing": 0,
+                "late": 0,
+                "expired": 0,
+                "dropped": 0,
+                "by_code": {},
+                "no_evidence": true,
+                "codes_truncated": false
+              }
+            },
+            {
+              "operation": "direct_send",
+              "stage": "outcome",
+              "counts": {
+                "match": 0,
+                "expected_difference": 0,
+                "mismatch": 0,
+                "incomplete": 0,
+                "recorded_only": 0,
+                "missing": 0,
+                "late": 0,
+                "expired": 0,
+                "dropped": 0,
+                "by_code": {},
+                "no_evidence": true,
+                "codes_truncated": false
+              }
+            },
+            {
+              "operation": "capped_send",
+              "stage": "submit",
+              "counts": {
+                "match": 0,
+                "expected_difference": 0,
+                "mismatch": 0,
+                "incomplete": 0,
+                "recorded_only": 0,
+                "missing": 0,
+                "late": 0,
+                "expired": 0,
+                "dropped": 0,
+                "by_code": {},
+                "no_evidence": true,
+                "codes_truncated": false
+              }
+            },
+            {
+              "operation": "capped_send",
+              "stage": "enqueue",
+              "counts": {
+                "match": 0,
+                "expected_difference": 0,
+                "mismatch": 0,
+                "incomplete": 0,
+                "recorded_only": 0,
+                "missing": 0,
+                "late": 0,
+                "expired": 0,
+                "dropped": 0,
+                "by_code": {},
+                "no_evidence": true,
+                "codes_truncated": false
+              }
+            },
+            {
+              "operation": "capped_send",
+              "stage": "outcome",
+              "counts": {
+                "match": 0,
+                "expected_difference": 0,
+                "mismatch": 0,
+                "incomplete": 0,
+                "recorded_only": 0,
+                "missing": 0,
+                "late": 0,
+                "expired": 0,
+                "dropped": 0,
+                "by_code": {},
+                "no_evidence": true,
+                "codes_truncated": false
+              }
+            },
+            {
+              "operation": "drain",
+              "stage": "drain",
+              "counts": {
+                "match": 0,
+                "expected_difference": 0,
+                "mismatch": 0,
+                "incomplete": 0,
+                "recorded_only": 0,
+                "missing": 0,
+                "late": 0,
+                "expired": 0,
+                "dropped": 0,
+                "by_code": {},
+                "no_evidence": true,
+                "codes_truncated": false
+              }
+            },
+            {
+              "operation": "drain",
+              "stage": "handoff",
+              "counts": {
+                "match": 0,
+                "expected_difference": 0,
+                "mismatch": 0,
+                "incomplete": 0,
+                "recorded_only": 0,
+                "missing": 0,
+                "late": 0,
+                "expired": 0,
+                "dropped": 0,
+                "by_code": {},
+                "no_evidence": true,
+                "codes_truncated": false
+              }
+            },
+            {
+              "operation": "drain",
+              "stage": "outcome",
+              "counts": {
+                "match": 0,
+                "expected_difference": 0,
+                "mismatch": 0,
+                "incomplete": 0,
+                "recorded_only": 0,
+                "missing": 0,
+                "late": 0,
+                "expired": 0,
+                "dropped": 0,
+                "by_code": {},
+                "no_evidence": true,
+                "codes_truncated": false
+              }
+            },
+            {
+              "operation": "expiry",
+              "stage": "expiry",
+              "counts": {
+                "match": 0,
+                "expected_difference": 0,
+                "mismatch": 0,
+                "incomplete": 0,
+                "recorded_only": 0,
+                "missing": 0,
+                "late": 0,
+                "expired": 0,
+                "dropped": 0,
+                "by_code": {},
+                "no_evidence": true,
+                "codes_truncated": false
+              }
+            },
+            {
+              "operation": "expiry",
+              "stage": "outcome",
+              "counts": {
+                "match": 0,
+                "expected_difference": 0,
+                "mismatch": 0,
+                "incomplete": 0,
+                "recorded_only": 0,
+                "missing": 0,
+                "late": 0,
+                "expired": 0,
+                "dropped": 0,
+                "by_code": {},
+                "no_evidence": true,
+                "codes_truncated": false
+              }
+            },
+            {
+              "operation": "agent_open",
+              "stage": "outcome",
+              "counts": {
+                "match": 0,
+                "expected_difference": 0,
+                "mismatch": 0,
+                "incomplete": 0,
+                "recorded_only": 0,
+                "missing": 0,
+                "late": 0,
+                "expired": 0,
+                "dropped": 0,
+                "by_code": {},
+                "no_evidence": true,
+                "codes_truncated": false
+              }
+            },
+            {
+              "operation": "agent_turn",
+              "stage": "outcome",
+              "counts": {
+                "match": 0,
+                "expected_difference": 0,
+                "mismatch": 0,
+                "incomplete": 0,
+                "recorded_only": 0,
+                "missing": 0,
+                "late": 0,
+                "expired": 0,
+                "dropped": 0,
+                "by_code": {},
+                "no_evidence": true,
+                "codes_truncated": false
+              }
+            },
+            {
+              "operation": "agent_archive",
+              "stage": "outcome",
+              "counts": {
+                "match": 0,
+                "expected_difference": 0,
+                "mismatch": 0,
+                "incomplete": 0,
+                "recorded_only": 0,
+                "missing": 0,
+                "late": 0,
+                "expired": 0,
+                "dropped": 0,
+                "by_code": {},
+                "no_evidence": true,
+                "codes_truncated": false
+              }
+            },
+            {
+              "operation": "spawn",
+              "stage": "submit",
+              "counts": {
+                "match": 0,
+                "expected_difference": 0,
+                "mismatch": 0,
+                "incomplete": 0,
+                "recorded_only": 0,
+                "missing": 0,
+                "late": 0,
+                "expired": 0,
+                "dropped": 0,
+                "by_code": {},
+                "no_evidence": true,
+                "codes_truncated": false
+              }
+            },
+            {
+              "operation": "spawn",
+              "stage": "outcome",
+              "counts": {
+                "match": 0,
+                "expected_difference": 0,
+                "mismatch": 0,
+                "incomplete": 0,
+                "recorded_only": 0,
+                "missing": 0,
+                "late": 0,
+                "expired": 0,
+                "dropped": 0,
+                "by_code": {},
+                "no_evidence": true,
+                "codes_truncated": false
+              }
+            },
+            {
+              "operation": "spawn_approval",
+              "stage": "submit",
+              "counts": {
+                "match": 0,
+                "expected_difference": 0,
+                "mismatch": 0,
+                "incomplete": 0,
+                "recorded_only": 0,
+                "missing": 0,
+                "late": 0,
+                "expired": 0,
+                "dropped": 0,
+                "by_code": {},
+                "no_evidence": true,
+                "codes_truncated": false
+              }
+            },
+            {
+              "operation": "spawn_approval",
+              "stage": "outcome",
+              "counts": {
+                "match": 0,
+                "expected_difference": 0,
+                "mismatch": 0,
+                "incomplete": 0,
+                "recorded_only": 0,
+                "missing": 0,
+                "late": 0,
+                "expired": 0,
+                "dropped": 0,
+                "by_code": {},
+                "no_evidence": true,
+                "codes_truncated": false
+              }
+            },
+            {
+              "operation": "terminate",
+              "stage": "submit",
+              "counts": {
+                "match": 0,
+                "expected_difference": 0,
+                "mismatch": 0,
+                "incomplete": 0,
+                "recorded_only": 0,
+                "missing": 0,
+                "late": 0,
+                "expired": 0,
+                "dropped": 0,
+                "by_code": {},
+                "no_evidence": true,
+                "codes_truncated": false
+              }
+            },
+            {
+              "operation": "terminate",
+              "stage": "outcome",
+              "counts": {
+                "match": 0,
+                "expected_difference": 0,
+                "mismatch": 0,
+                "incomplete": 0,
+                "recorded_only": 0,
+                "missing": 0,
+                "late": 0,
+                "expired": 0,
+                "dropped": 0,
+                "by_code": {},
+                "no_evidence": true,
+                "codes_truncated": false
+              }
+            },
+            {
+              "operation": "model_guide",
+              "stage": "submit",
+              "counts": {
+                "match": 0,
+                "expected_difference": 0,
+                "mismatch": 0,
+                "incomplete": 0,
+                "recorded_only": 0,
+                "missing": 0,
+                "late": 0,
+                "expired": 0,
+                "dropped": 0,
+                "by_code": {},
+                "no_evidence": true,
+                "codes_truncated": false
+              }
+            },
+            {
+              "operation": "model_guide",
+              "stage": "outcome",
+              "counts": {
+                "match": 0,
+                "expected_difference": 0,
+                "mismatch": 0,
+                "incomplete": 0,
+                "recorded_only": 0,
+                "missing": 0,
+                "late": 0,
+                "expired": 0,
+                "dropped": 0,
+                "by_code": {},
+                "no_evidence": true,
+                "codes_truncated": false
+              }
+            },
+            {
+              "operation": "apply",
+              "stage": "submit",
+              "counts": {
+                "match": 0,
+                "expected_difference": 0,
+                "mismatch": 0,
+                "incomplete": 0,
+                "recorded_only": 0,
+                "missing": 0,
+                "late": 0,
+                "expired": 0,
+                "dropped": 0,
+                "by_code": {},
+                "no_evidence": true,
+                "codes_truncated": false
+              }
+            },
+            {
+              "operation": "apply",
+              "stage": "outcome",
+              "counts": {
+                "match": 0,
+                "expected_difference": 0,
+                "mismatch": 0,
+                "incomplete": 0,
+                "recorded_only": 0,
+                "missing": 0,
+                "late": 0,
+                "expired": 0,
+                "dropped": 0,
+                "by_code": {},
+                "no_evidence": true,
+                "codes_truncated": false
+              }
+            },
+            {
+              "operation": "reset",
+              "stage": "submit",
+              "counts": {
+                "match": 0,
+                "expected_difference": 0,
+                "mismatch": 0,
+                "incomplete": 0,
+                "recorded_only": 0,
+                "missing": 0,
+                "late": 0,
+                "expired": 0,
+                "dropped": 0,
+                "by_code": {},
+                "no_evidence": true,
+                "codes_truncated": false
+              }
+            },
+            {
+              "operation": "reset",
+              "stage": "outcome",
+              "counts": {
+                "match": 0,
+                "expected_difference": 0,
+                "mismatch": 0,
+                "incomplete": 0,
+                "recorded_only": 0,
+                "missing": 0,
+                "late": 0,
+                "expired": 0,
+                "dropped": 0,
+                "by_code": {},
+                "no_evidence": true,
+                "codes_truncated": false
+              }
+            },
+            {
+              "operation": "reconnect",
+              "stage": "submit",
+              "counts": {
+                "match": 0,
+                "expected_difference": 0,
+                "mismatch": 0,
+                "incomplete": 0,
+                "recorded_only": 0,
+                "missing": 0,
+                "late": 0,
+                "expired": 0,
+                "dropped": 0,
+                "by_code": {},
+                "no_evidence": true,
+                "codes_truncated": false
+              }
+            },
+            {
+              "operation": "reconnect",
+              "stage": "outcome",
+              "counts": {
+                "match": 0,
+                "expected_difference": 0,
+                "mismatch": 0,
+                "incomplete": 0,
+                "recorded_only": 0,
+                "missing": 0,
+                "late": 0,
+                "expired": 0,
+                "dropped": 0,
+                "by_code": {},
+                "no_evidence": true,
+                "codes_truncated": false
+              }
+            },
+            {
+              "operation": "restore",
+              "stage": "submit",
+              "counts": {
+                "match": 0,
+                "expected_difference": 0,
+                "mismatch": 0,
+                "incomplete": 0,
+                "recorded_only": 0,
+                "missing": 0,
+                "late": 0,
+                "expired": 0,
+                "dropped": 0,
+                "by_code": {},
+                "no_evidence": true,
+                "codes_truncated": false
+              }
+            },
+            {
+              "operation": "restore",
+              "stage": "outcome",
+              "counts": {
+                "match": 0,
+                "expected_difference": 0,
+                "mismatch": 0,
+                "incomplete": 0,
+                "recorded_only": 0,
+                "missing": 0,
+                "late": 0,
+                "expired": 0,
+                "dropped": 0,
+                "by_code": {},
+                "no_evidence": true,
+                "codes_truncated": false
+              }
+            },
+            {
+              "operation": "feed",
+              "stage": "outcome",
+              "counts": {
+                "match": 0,
+                "expected_difference": 0,
+                "mismatch": 0,
+                "incomplete": 0,
+                "recorded_only": 0,
+                "missing": 0,
+                "late": 0,
+                "expired": 0,
+                "dropped": 0,
+                "by_code": {},
+                "no_evidence": true,
+                "codes_truncated": false
+              }
+            },
+            {
+              "operation": "status",
+              "stage": "outcome",
+              "counts": {
+                "match": 0,
+                "expected_difference": 0,
+                "mismatch": 0,
+                "incomplete": 0,
+                "recorded_only": 0,
+                "missing": 0,
+                "late": 0,
+                "expired": 0,
+                "dropped": 0,
+                "by_code": {},
+                "no_evidence": true,
+                "codes_truncated": false
+              }
+            }
+          ],
           "gaps": [],
           "gaps_truncated": false
         }
@@ -245,7 +859,584 @@
             "closed_at": 1200000,
             "close_operation_id": "close-window-2"
           },
-          "rows": [],
+          "rows": [
+            {
+              "operation": "direct_send",
+              "stage": "submit",
+              "counts": {
+                "match": 0,
+                "expected_difference": 0,
+                "mismatch": 0,
+                "incomplete": 0,
+                "recorded_only": 0,
+                "missing": 0,
+                "late": 0,
+                "expired": 0,
+                "dropped": 0,
+                "by_code": {},
+                "no_evidence": true,
+                "codes_truncated": false
+              }
+            },
+            {
+              "operation": "direct_send",
+              "stage": "handoff",
+              "counts": {
+                "match": 0,
+                "expected_difference": 0,
+                "mismatch": 0,
+                "incomplete": 0,
+                "recorded_only": 0,
+                "missing": 0,
+                "late": 0,
+                "expired": 0,
+                "dropped": 0,
+                "by_code": {},
+                "no_evidence": true,
+                "codes_truncated": false
+              }
+            },
+            {
+              "operation": "direct_send",
+              "stage": "outcome",
+              "counts": {
+                "match": 0,
+                "expected_difference": 0,
+                "mismatch": 0,
+                "incomplete": 0,
+                "recorded_only": 0,
+                "missing": 0,
+                "late": 0,
+                "expired": 0,
+                "dropped": 0,
+                "by_code": {},
+                "no_evidence": true,
+                "codes_truncated": false
+              }
+            },
+            {
+              "operation": "capped_send",
+              "stage": "submit",
+              "counts": {
+                "match": 0,
+                "expected_difference": 0,
+                "mismatch": 0,
+                "incomplete": 0,
+                "recorded_only": 0,
+                "missing": 0,
+                "late": 0,
+                "expired": 0,
+                "dropped": 0,
+                "by_code": {},
+                "no_evidence": true,
+                "codes_truncated": false
+              }
+            },
+            {
+              "operation": "capped_send",
+              "stage": "enqueue",
+              "counts": {
+                "match": 0,
+                "expected_difference": 0,
+                "mismatch": 0,
+                "incomplete": 0,
+                "recorded_only": 0,
+                "missing": 0,
+                "late": 0,
+                "expired": 0,
+                "dropped": 0,
+                "by_code": {},
+                "no_evidence": true,
+                "codes_truncated": false
+              }
+            },
+            {
+              "operation": "capped_send",
+              "stage": "outcome",
+              "counts": {
+                "match": 0,
+                "expected_difference": 0,
+                "mismatch": 0,
+                "incomplete": 0,
+                "recorded_only": 0,
+                "missing": 0,
+                "late": 0,
+                "expired": 0,
+                "dropped": 0,
+                "by_code": {},
+                "no_evidence": true,
+                "codes_truncated": false
+              }
+            },
+            {
+              "operation": "drain",
+              "stage": "drain",
+              "counts": {
+                "match": 0,
+                "expected_difference": 0,
+                "mismatch": 0,
+                "incomplete": 0,
+                "recorded_only": 0,
+                "missing": 0,
+                "late": 0,
+                "expired": 0,
+                "dropped": 0,
+                "by_code": {},
+                "no_evidence": true,
+                "codes_truncated": false
+              }
+            },
+            {
+              "operation": "drain",
+              "stage": "handoff",
+              "counts": {
+                "match": 0,
+                "expected_difference": 0,
+                "mismatch": 0,
+                "incomplete": 0,
+                "recorded_only": 0,
+                "missing": 0,
+                "late": 0,
+                "expired": 0,
+                "dropped": 0,
+                "by_code": {},
+                "no_evidence": true,
+                "codes_truncated": false
+              }
+            },
+            {
+              "operation": "drain",
+              "stage": "outcome",
+              "counts": {
+                "match": 0,
+                "expected_difference": 0,
+                "mismatch": 0,
+                "incomplete": 0,
+                "recorded_only": 0,
+                "missing": 0,
+                "late": 0,
+                "expired": 0,
+                "dropped": 0,
+                "by_code": {},
+                "no_evidence": true,
+                "codes_truncated": false
+              }
+            },
+            {
+              "operation": "expiry",
+              "stage": "expiry",
+              "counts": {
+                "match": 0,
+                "expected_difference": 0,
+                "mismatch": 0,
+                "incomplete": 0,
+                "recorded_only": 0,
+                "missing": 0,
+                "late": 0,
+                "expired": 0,
+                "dropped": 0,
+                "by_code": {},
+                "no_evidence": true,
+                "codes_truncated": false
+              }
+            },
+            {
+              "operation": "expiry",
+              "stage": "outcome",
+              "counts": {
+                "match": 0,
+                "expected_difference": 0,
+                "mismatch": 0,
+                "incomplete": 0,
+                "recorded_only": 0,
+                "missing": 0,
+                "late": 0,
+                "expired": 0,
+                "dropped": 0,
+                "by_code": {},
+                "no_evidence": true,
+                "codes_truncated": false
+              }
+            },
+            {
+              "operation": "agent_open",
+              "stage": "outcome",
+              "counts": {
+                "match": 0,
+                "expected_difference": 0,
+                "mismatch": 0,
+                "incomplete": 0,
+                "recorded_only": 0,
+                "missing": 0,
+                "late": 0,
+                "expired": 0,
+                "dropped": 0,
+                "by_code": {},
+                "no_evidence": true,
+                "codes_truncated": false
+              }
+            },
+            {
+              "operation": "agent_turn",
+              "stage": "outcome",
+              "counts": {
+                "match": 0,
+                "expected_difference": 0,
+                "mismatch": 0,
+                "incomplete": 0,
+                "recorded_only": 0,
+                "missing": 0,
+                "late": 0,
+                "expired": 0,
+                "dropped": 0,
+                "by_code": {},
+                "no_evidence": true,
+                "codes_truncated": false
+              }
+            },
+            {
+              "operation": "agent_archive",
+              "stage": "outcome",
+              "counts": {
+                "match": 0,
+                "expected_difference": 0,
+                "mismatch": 0,
+                "incomplete": 0,
+                "recorded_only": 0,
+                "missing": 0,
+                "late": 0,
+                "expired": 0,
+                "dropped": 0,
+                "by_code": {},
+                "no_evidence": true,
+                "codes_truncated": false
+              }
+            },
+            {
+              "operation": "spawn",
+              "stage": "submit",
+              "counts": {
+                "match": 0,
+                "expected_difference": 0,
+                "mismatch": 0,
+                "incomplete": 0,
+                "recorded_only": 0,
+                "missing": 0,
+                "late": 0,
+                "expired": 0,
+                "dropped": 0,
+                "by_code": {},
+                "no_evidence": true,
+                "codes_truncated": false
+              }
+            },
+            {
+              "operation": "spawn",
+              "stage": "outcome",
+              "counts": {
+                "match": 0,
+                "expected_difference": 0,
+                "mismatch": 0,
+                "incomplete": 0,
+                "recorded_only": 0,
+                "missing": 0,
+                "late": 0,
+                "expired": 0,
+                "dropped": 0,
+                "by_code": {},
+                "no_evidence": true,
+                "codes_truncated": false
+              }
+            },
+            {
+              "operation": "spawn_approval",
+              "stage": "submit",
+              "counts": {
+                "match": 0,
+                "expected_difference": 0,
+                "mismatch": 0,
+                "incomplete": 0,
+                "recorded_only": 0,
+                "missing": 0,
+                "late": 0,
+                "expired": 0,
+                "dropped": 0,
+                "by_code": {},
+                "no_evidence": true,
+                "codes_truncated": false
+              }
+            },
+            {
+              "operation": "spawn_approval",
+              "stage": "outcome",
+              "counts": {
+                "match": 0,
+                "expected_difference": 0,
+                "mismatch": 0,
+                "incomplete": 0,
+                "recorded_only": 0,
+                "missing": 0,
+                "late": 0,
+                "expired": 0,
+                "dropped": 0,
+                "by_code": {},
+                "no_evidence": true,
+                "codes_truncated": false
+              }
+            },
+            {
+              "operation": "terminate",
+              "stage": "submit",
+              "counts": {
+                "match": 0,
+                "expected_difference": 0,
+                "mismatch": 0,
+                "incomplete": 0,
+                "recorded_only": 0,
+                "missing": 0,
+                "late": 0,
+                "expired": 0,
+                "dropped": 0,
+                "by_code": {},
+                "no_evidence": true,
+                "codes_truncated": false
+              }
+            },
+            {
+              "operation": "terminate",
+              "stage": "outcome",
+              "counts": {
+                "match": 0,
+                "expected_difference": 0,
+                "mismatch": 0,
+                "incomplete": 0,
+                "recorded_only": 0,
+                "missing": 0,
+                "late": 0,
+                "expired": 0,
+                "dropped": 0,
+                "by_code": {},
+                "no_evidence": true,
+                "codes_truncated": false
+              }
+            },
+            {
+              "operation": "model_guide",
+              "stage": "submit",
+              "counts": {
+                "match": 0,
+                "expected_difference": 0,
+                "mismatch": 0,
+                "incomplete": 0,
+                "recorded_only": 0,
+                "missing": 0,
+                "late": 0,
+                "expired": 0,
+                "dropped": 0,
+                "by_code": {},
+                "no_evidence": true,
+                "codes_truncated": false
+              }
+            },
+            {
+              "operation": "model_guide",
+              "stage": "outcome",
+              "counts": {
+                "match": 0,
+                "expected_difference": 0,
+                "mismatch": 0,
+                "incomplete": 0,
+                "recorded_only": 0,
+                "missing": 0,
+                "late": 0,
+                "expired": 0,
+                "dropped": 0,
+                "by_code": {},
+                "no_evidence": true,
+                "codes_truncated": false
+              }
+            },
+            {
+              "operation": "apply",
+              "stage": "submit",
+              "counts": {
+                "match": 0,
+                "expected_difference": 0,
+                "mismatch": 0,
+                "incomplete": 0,
+                "recorded_only": 0,
+                "missing": 0,
+                "late": 0,
+                "expired": 0,
+                "dropped": 0,
+                "by_code": {},
+                "no_evidence": true,
+                "codes_truncated": false
+              }
+            },
+            {
+              "operation": "apply",
+              "stage": "outcome",
+              "counts": {
+                "match": 0,
+                "expected_difference": 0,
+                "mismatch": 0,
+                "incomplete": 0,
+                "recorded_only": 0,
+                "missing": 0,
+                "late": 0,
+                "expired": 0,
+                "dropped": 0,
+                "by_code": {},
+                "no_evidence": true,
+                "codes_truncated": false
+              }
+            },
+            {
+              "operation": "reset",
+              "stage": "submit",
+              "counts": {
+                "match": 0,
+                "expected_difference": 0,
+                "mismatch": 0,
+                "incomplete": 0,
+                "recorded_only": 0,
+                "missing": 0,
+                "late": 0,
+                "expired": 0,
+                "dropped": 0,
+                "by_code": {},
+                "no_evidence": true,
+                "codes_truncated": false
+              }
+            },
+            {
+              "operation": "reset",
+              "stage": "outcome",
+              "counts": {
+                "match": 0,
+                "expected_difference": 0,
+                "mismatch": 0,
+                "incomplete": 0,
+                "recorded_only": 0,
+                "missing": 0,
+                "late": 0,
+                "expired": 0,
+                "dropped": 0,
+                "by_code": {},
+                "no_evidence": true,
+                "codes_truncated": false
+              }
+            },
+            {
+              "operation": "reconnect",
+              "stage": "submit",
+              "counts": {
+                "match": 0,
+                "expected_difference": 0,
+                "mismatch": 0,
+                "incomplete": 0,
+                "recorded_only": 0,
+                "missing": 0,
+                "late": 0,
+                "expired": 0,
+                "dropped": 0,
+                "by_code": {},
+                "no_evidence": true,
+                "codes_truncated": false
+              }
+            },
+            {
+              "operation": "reconnect",
+              "stage": "outcome",
+              "counts": {
+                "match": 0,
+                "expected_difference": 0,
+                "mismatch": 0,
+                "incomplete": 0,
+                "recorded_only": 0,
+                "missing": 0,
+                "late": 0,
+                "expired": 0,
+                "dropped": 0,
+                "by_code": {},
+                "no_evidence": true,
+                "codes_truncated": false
+              }
+            },
+            {
+              "operation": "restore",
+              "stage": "submit",
+              "counts": {
+                "match": 0,
+                "expected_difference": 0,
+                "mismatch": 0,
+                "incomplete": 0,
+                "recorded_only": 0,
+                "missing": 0,
+                "late": 0,
+                "expired": 0,
+                "dropped": 0,
+                "by_code": {},
+                "no_evidence": true,
+                "codes_truncated": false
+              }
+            },
+            {
+              "operation": "restore",
+              "stage": "outcome",
+              "counts": {
+                "match": 0,
+                "expected_difference": 0,
+                "mismatch": 0,
+                "incomplete": 0,
+                "recorded_only": 0,
+                "missing": 0,
+                "late": 0,
+                "expired": 0,
+                "dropped": 0,
+                "by_code": {},
+                "no_evidence": true,
+                "codes_truncated": false
+              }
+            },
+            {
+              "operation": "feed",
+              "stage": "outcome",
+              "counts": {
+                "match": 0,
+                "expected_difference": 0,
+                "mismatch": 0,
+                "incomplete": 0,
+                "recorded_only": 0,
+                "missing": 0,
+                "late": 0,
+                "expired": 0,
+                "dropped": 0,
+                "by_code": {},
+                "no_evidence": true,
+                "codes_truncated": false
+              }
+            },
+            {
+              "operation": "status",
+              "stage": "outcome",
+              "counts": {
+                "match": 0,
+                "expected_difference": 0,
+                "mismatch": 0,
+                "incomplete": 0,
+                "recorded_only": 0,
+                "missing": 0,
+                "late": 0,
+                "expired": 0,
+                "dropped": 0,
+                "by_code": {},
+                "no_evidence": true,
+                "codes_truncated": false
+              }
+            }
+          ],
           "gaps": [],
           "gaps_truncated": false
         }
@@ -275,7 +1466,584 @@
             "closed_at": 1200000,
             "close_operation_id": "close-window-3"
           },
-          "rows": [],
+          "rows": [
+            {
+              "operation": "direct_send",
+              "stage": "submit",
+              "counts": {
+                "match": 0,
+                "expected_difference": 0,
+                "mismatch": 0,
+                "incomplete": 0,
+                "recorded_only": 0,
+                "missing": 0,
+                "late": 0,
+                "expired": 0,
+                "dropped": 0,
+                "by_code": {},
+                "no_evidence": true,
+                "codes_truncated": false
+              }
+            },
+            {
+              "operation": "direct_send",
+              "stage": "handoff",
+              "counts": {
+                "match": 0,
+                "expected_difference": 0,
+                "mismatch": 0,
+                "incomplete": 0,
+                "recorded_only": 0,
+                "missing": 0,
+                "late": 0,
+                "expired": 0,
+                "dropped": 0,
+                "by_code": {},
+                "no_evidence": true,
+                "codes_truncated": false
+              }
+            },
+            {
+              "operation": "direct_send",
+              "stage": "outcome",
+              "counts": {
+                "match": 0,
+                "expected_difference": 0,
+                "mismatch": 0,
+                "incomplete": 0,
+                "recorded_only": 0,
+                "missing": 0,
+                "late": 0,
+                "expired": 0,
+                "dropped": 0,
+                "by_code": {},
+                "no_evidence": true,
+                "codes_truncated": false
+              }
+            },
+            {
+              "operation": "capped_send",
+              "stage": "submit",
+              "counts": {
+                "match": 0,
+                "expected_difference": 0,
+                "mismatch": 0,
+                "incomplete": 0,
+                "recorded_only": 0,
+                "missing": 0,
+                "late": 0,
+                "expired": 0,
+                "dropped": 0,
+                "by_code": {},
+                "no_evidence": true,
+                "codes_truncated": false
+              }
+            },
+            {
+              "operation": "capped_send",
+              "stage": "enqueue",
+              "counts": {
+                "match": 0,
+                "expected_difference": 0,
+                "mismatch": 0,
+                "incomplete": 0,
+                "recorded_only": 0,
+                "missing": 0,
+                "late": 0,
+                "expired": 0,
+                "dropped": 0,
+                "by_code": {},
+                "no_evidence": true,
+                "codes_truncated": false
+              }
+            },
+            {
+              "operation": "capped_send",
+              "stage": "outcome",
+              "counts": {
+                "match": 0,
+                "expected_difference": 0,
+                "mismatch": 0,
+                "incomplete": 0,
+                "recorded_only": 0,
+                "missing": 0,
+                "late": 0,
+                "expired": 0,
+                "dropped": 0,
+                "by_code": {},
+                "no_evidence": true,
+                "codes_truncated": false
+              }
+            },
+            {
+              "operation": "drain",
+              "stage": "drain",
+              "counts": {
+                "match": 0,
+                "expected_difference": 0,
+                "mismatch": 0,
+                "incomplete": 0,
+                "recorded_only": 0,
+                "missing": 0,
+                "late": 0,
+                "expired": 0,
+                "dropped": 0,
+                "by_code": {},
+                "no_evidence": true,
+                "codes_truncated": false
+              }
+            },
+            {
+              "operation": "drain",
+              "stage": "handoff",
+              "counts": {
+                "match": 0,
+                "expected_difference": 0,
+                "mismatch": 0,
+                "incomplete": 0,
+                "recorded_only": 0,
+                "missing": 0,
+                "late": 0,
+                "expired": 0,
+                "dropped": 0,
+                "by_code": {},
+                "no_evidence": true,
+                "codes_truncated": false
+              }
+            },
+            {
+              "operation": "drain",
+              "stage": "outcome",
+              "counts": {
+                "match": 0,
+                "expected_difference": 0,
+                "mismatch": 0,
+                "incomplete": 0,
+                "recorded_only": 0,
+                "missing": 0,
+                "late": 0,
+                "expired": 0,
+                "dropped": 0,
+                "by_code": {},
+                "no_evidence": true,
+                "codes_truncated": false
+              }
+            },
+            {
+              "operation": "expiry",
+              "stage": "expiry",
+              "counts": {
+                "match": 0,
+                "expected_difference": 0,
+                "mismatch": 0,
+                "incomplete": 0,
+                "recorded_only": 0,
+                "missing": 0,
+                "late": 0,
+                "expired": 0,
+                "dropped": 0,
+                "by_code": {},
+                "no_evidence": true,
+                "codes_truncated": false
+              }
+            },
+            {
+              "operation": "expiry",
+              "stage": "outcome",
+              "counts": {
+                "match": 0,
+                "expected_difference": 0,
+                "mismatch": 0,
+                "incomplete": 0,
+                "recorded_only": 0,
+                "missing": 0,
+                "late": 0,
+                "expired": 0,
+                "dropped": 0,
+                "by_code": {},
+                "no_evidence": true,
+                "codes_truncated": false
+              }
+            },
+            {
+              "operation": "agent_open",
+              "stage": "outcome",
+              "counts": {
+                "match": 0,
+                "expected_difference": 0,
+                "mismatch": 0,
+                "incomplete": 0,
+                "recorded_only": 0,
+                "missing": 0,
+                "late": 0,
+                "expired": 0,
+                "dropped": 0,
+                "by_code": {},
+                "no_evidence": true,
+                "codes_truncated": false
+              }
+            },
+            {
+              "operation": "agent_turn",
+              "stage": "outcome",
+              "counts": {
+                "match": 0,
+                "expected_difference": 0,
+                "mismatch": 0,
+                "incomplete": 0,
+                "recorded_only": 0,
+                "missing": 0,
+                "late": 0,
+                "expired": 0,
+                "dropped": 0,
+                "by_code": {},
+                "no_evidence": true,
+                "codes_truncated": false
+              }
+            },
+            {
+              "operation": "agent_archive",
+              "stage": "outcome",
+              "counts": {
+                "match": 0,
+                "expected_difference": 0,
+                "mismatch": 0,
+                "incomplete": 0,
+                "recorded_only": 0,
+                "missing": 0,
+                "late": 0,
+                "expired": 0,
+                "dropped": 0,
+                "by_code": {},
+                "no_evidence": true,
+                "codes_truncated": false
+              }
+            },
+            {
+              "operation": "spawn",
+              "stage": "submit",
+              "counts": {
+                "match": 0,
+                "expected_difference": 0,
+                "mismatch": 0,
+                "incomplete": 0,
+                "recorded_only": 0,
+                "missing": 0,
+                "late": 0,
+                "expired": 0,
+                "dropped": 0,
+                "by_code": {},
+                "no_evidence": true,
+                "codes_truncated": false
+              }
+            },
+            {
+              "operation": "spawn",
+              "stage": "outcome",
+              "counts": {
+                "match": 0,
+                "expected_difference": 0,
+                "mismatch": 0,
+                "incomplete": 0,
+                "recorded_only": 0,
+                "missing": 0,
+                "late": 0,
+                "expired": 0,
+                "dropped": 0,
+                "by_code": {},
+                "no_evidence": true,
+                "codes_truncated": false
+              }
+            },
+            {
+              "operation": "spawn_approval",
+              "stage": "submit",
+              "counts": {
+                "match": 0,
+                "expected_difference": 0,
+                "mismatch": 0,
+                "incomplete": 0,
+                "recorded_only": 0,
+                "missing": 0,
+                "late": 0,
+                "expired": 0,
+                "dropped": 0,
+                "by_code": {},
+                "no_evidence": true,
+                "codes_truncated": false
+              }
+            },
+            {
+              "operation": "spawn_approval",
+              "stage": "outcome",
+              "counts": {
+                "match": 0,
+                "expected_difference": 0,
+                "mismatch": 0,
+                "incomplete": 0,
+                "recorded_only": 0,
+                "missing": 0,
+                "late": 0,
+                "expired": 0,
+                "dropped": 0,
+                "by_code": {},
+                "no_evidence": true,
+                "codes_truncated": false
+              }
+            },
+            {
+              "operation": "terminate",
+              "stage": "submit",
+              "counts": {
+                "match": 0,
+                "expected_difference": 0,
+                "mismatch": 0,
+                "incomplete": 0,
+                "recorded_only": 0,
+                "missing": 0,
+                "late": 0,
+                "expired": 0,
+                "dropped": 0,
+                "by_code": {},
+                "no_evidence": true,
+                "codes_truncated": false
+              }
+            },
+            {
+              "operation": "terminate",
+              "stage": "outcome",
+              "counts": {
+                "match": 0,
+                "expected_difference": 0,
+                "mismatch": 0,
+                "incomplete": 0,
+                "recorded_only": 0,
+                "missing": 0,
+                "late": 0,
+                "expired": 0,
+                "dropped": 0,
+                "by_code": {},
+                "no_evidence": true,
+                "codes_truncated": false
+              }
+            },
+            {
+              "operation": "model_guide",
+              "stage": "submit",
+              "counts": {
+                "match": 0,
+                "expected_difference": 0,
+                "mismatch": 0,
+                "incomplete": 0,
+                "recorded_only": 0,
+                "missing": 0,
+                "late": 0,
+                "expired": 0,
+                "dropped": 0,
+                "by_code": {},
+                "no_evidence": true,
+                "codes_truncated": false
+              }
+            },
+            {
+              "operation": "model_guide",
+              "stage": "outcome",
+              "counts": {
+                "match": 0,
+                "expected_difference": 0,
+                "mismatch": 0,
+                "incomplete": 0,
+                "recorded_only": 0,
+                "missing": 0,
+                "late": 0,
+                "expired": 0,
+                "dropped": 0,
+                "by_code": {},
+                "no_evidence": true,
+                "codes_truncated": false
+              }
+            },
+            {
+              "operation": "apply",
+              "stage": "submit",
+              "counts": {
+                "match": 0,
+                "expected_difference": 0,
+                "mismatch": 0,
+                "incomplete": 0,
+                "recorded_only": 0,
+                "missing": 0,
+                "late": 0,
+                "expired": 0,
+                "dropped": 0,
+                "by_code": {},
+                "no_evidence": true,
+                "codes_truncated": false
+              }
+            },
+            {
+              "operation": "apply",
+              "stage": "outcome",
+              "counts": {
+                "match": 0,
+                "expected_difference": 0,
+                "mismatch": 0,
+                "incomplete": 0,
+                "recorded_only": 0,
+                "missing": 0,
+                "late": 0,
+                "expired": 0,
+                "dropped": 0,
+                "by_code": {},
+                "no_evidence": true,
+                "codes_truncated": false
+              }
+            },
+            {
+              "operation": "reset",
+              "stage": "submit",
+              "counts": {
+                "match": 0,
+                "expected_difference": 0,
+                "mismatch": 0,
+                "incomplete": 0,
+                "recorded_only": 0,
+                "missing": 0,
+                "late": 0,
+                "expired": 0,
+                "dropped": 0,
+                "by_code": {},
+                "no_evidence": true,
+                "codes_truncated": false
+              }
+            },
+            {
+              "operation": "reset",
+              "stage": "outcome",
+              "counts": {
+                "match": 0,
+                "expected_difference": 0,
+                "mismatch": 0,
+                "incomplete": 0,
+                "recorded_only": 0,
+                "missing": 0,
+                "late": 0,
+                "expired": 0,
+                "dropped": 0,
+                "by_code": {},
+                "no_evidence": true,
+                "codes_truncated": false
+              }
+            },
+            {
+              "operation": "reconnect",
+              "stage": "submit",
+              "counts": {
+                "match": 0,
+                "expected_difference": 0,
+                "mismatch": 0,
+                "incomplete": 0,
+                "recorded_only": 0,
+                "missing": 0,
+                "late": 0,
+                "expired": 0,
+                "dropped": 0,
+                "by_code": {},
+                "no_evidence": true,
+                "codes_truncated": false
+              }
+            },
+            {
+              "operation": "reconnect",
+              "stage": "outcome",
+              "counts": {
+                "match": 0,
+                "expected_difference": 0,
+                "mismatch": 0,
+                "incomplete": 0,
+                "recorded_only": 0,
+                "missing": 0,
+                "late": 0,
+                "expired": 0,
+                "dropped": 0,
+                "by_code": {},
+                "no_evidence": true,
+                "codes_truncated": false
+              }
+            },
+            {
+              "operation": "restore",
+              "stage": "submit",
+              "counts": {
+                "match": 0,
+                "expected_difference": 0,
+                "mismatch": 0,
+                "incomplete": 0,
+                "recorded_only": 0,
+                "missing": 0,
+                "late": 0,
+                "expired": 0,
+                "dropped": 0,
+                "by_code": {},
+                "no_evidence": true,
+                "codes_truncated": false
+              }
+            },
+            {
+              "operation": "restore",
+              "stage": "outcome",
+              "counts": {
+                "match": 0,
+                "expected_difference": 0,
+                "mismatch": 0,
+                "incomplete": 0,
+                "recorded_only": 0,
+                "missing": 0,
+                "late": 0,
+                "expired": 0,
+                "dropped": 0,
+                "by_code": {},
+                "no_evidence": true,
+                "codes_truncated": false
+              }
+            },
+            {
+              "operation": "feed",
+              "stage": "outcome",
+              "counts": {
+                "match": 0,
+                "expected_difference": 0,
+                "mismatch": 0,
+                "incomplete": 0,
+                "recorded_only": 0,
+                "missing": 0,
+                "late": 0,
+                "expired": 0,
+                "dropped": 0,
+                "by_code": {},
+                "no_evidence": true,
+                "codes_truncated": false
+              }
+            },
+            {
+              "operation": "status",
+              "stage": "outcome",
+              "counts": {
+                "match": 0,
+                "expected_difference": 0,
+                "mismatch": 0,
+                "incomplete": 0,
+                "recorded_only": 0,
+                "missing": 0,
+                "late": 0,
+                "expired": 0,
+                "dropped": 0,
+                "by_code": {},
+                "no_evidence": true,
+                "codes_truncated": false
+              }
+            }
+          ],
           "gaps": [],
           "gaps_truncated": false
         }
@@ -358,12 +2126,14 @@
         }
       }
     ],
-    "gate_evidence": {
-      "trusted_window": true,
-      "control_rollback": false,
-      "untrusted_baseline": false,
-      "discarded": false
-    },
-    "trust_boundary": "observer inputs are not tamper-proof; reports are evidence of agreement under the observer's account, not a tamper-proof record"
+    "input_notes": {
+      "gate_evidence": {
+        "trusted_window": true,
+        "control_rollback": false,
+        "untrusted_baseline": false,
+        "discarded": false
+      },
+      "trust_boundary": "observer inputs are not tamper-proof; reports are evidence of agreement under the observer's account, not a tamper-proof record"
+    }
   }
 }

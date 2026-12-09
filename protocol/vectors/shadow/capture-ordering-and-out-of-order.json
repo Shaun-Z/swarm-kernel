@@ -81,7 +81,44 @@
           "captures": [],
           "captures_truncated": false
         }
-      ]
+      ],
+      "policy": {
+        "format": 1,
+        "orchestrator_member_id": "lead",
+        "roles": [
+          {
+            "role_id": "orchestrator"
+          },
+          {
+            "role_id": "worker"
+          }
+        ],
+        "members": [
+          {
+            "member_id": "lead",
+            "role_id": "orchestrator",
+            "provider": "claude"
+          },
+          {
+            "member_id": "alice",
+            "role_id": "worker",
+            "provider": "codex"
+          },
+          {
+            "member_id": "bob",
+            "role_id": "worker",
+            "provider": "codex"
+          }
+        ],
+        "concurrency": {
+          "per_provider": {
+            "codex": 8
+          },
+          "expiry_minutes": 30
+        }
+      },
+      "policy_revision": 3,
+      "policy_committer": "op_0123456789ABCDEFGHJKMNPQRS"
     },
     "steps": [
       {
@@ -91,6 +128,22 @@
         "params": {
           "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
           "observations": [
+            {
+              "observation_id": "fact-alice",
+              "observed_at": 1050000,
+              "capture": {
+                "run_id": "run-1",
+                "ordinal": 0
+              },
+              "kind": "fact",
+              "fact": "session_bound",
+              "data": {
+                "member_id": "alice",
+                "agent_ref": "agent-alice",
+                "provider": "codex",
+                "generation": 1
+              }
+            },
             {
               "observation_id": "order-1",
               "observed_at": 1050000,
@@ -346,7 +399,7 @@
               "classification": {
                 "kind": "incomplete",
                 "missing": [
-                  "handoff"
+                  "out_of_order"
                 ]
               },
               "comparator_version": "shadow-comparator/1",
@@ -355,15 +408,17 @@
                 "run_id": "run-1",
                 "ordinal": 1
               },
-              "observer": "obs_0123456789ABCDEFGHJKMNPQRS"
+              "observer": "obs_0123456789ABCDEFGHJKMNPQRS",
+              "simulated_seq": 2
             }
-          ],
-          "next_cursor": "cursor_page_2"
+          ]
         }
       }
     ],
-    "late_predecessor_never_re_evaluated": true,
-    "within_run_ordinal_order": true,
-    "cross_run_observed_at_order": true
+    "input_notes": {
+      "late_predecessor_never_re_evaluated": true,
+      "within_run_ordinal_order": true,
+      "cross_run_observed_at_order": true
+    }
   }
 }

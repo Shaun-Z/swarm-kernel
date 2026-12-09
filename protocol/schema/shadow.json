@@ -29,6 +29,13 @@
       "maxLength": 128,
       "pattern": "^[A-Za-z0-9._:-]+$"
     },
+    "opaque_ref": {
+      "description": "Opaque plugin-side reference (for example a Project or Workspace); never a path or label.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9._:-]+$"
+    },
     "check": {
       "description": "Whether the native path ran a check, and its result.",
       "enum": [
@@ -125,6 +132,19 @@
           "required": [
             "kind",
             "missing"
+          ]
+        },
+        {
+          "type": "object",
+          "description": "A stage that only reports a native effect (SPEC §13.5): stored and counted, never paired.",
+          "properties": {
+            "kind": {
+              "const": "recorded_only"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind"
           ]
         }
       ]
@@ -430,7 +450,7 @@
         },
         "paseo_accepted": {
           "type": "boolean",
-          "description": "Present only when Paseo was called."
+          "description": "Present only when Paseo was called and its acceptance is known: absent when acceptance is unknown (for example outcome_unknown), false only for an explicit refusal."
         },
         "paseo_attempted": {
           "type": "boolean",
@@ -885,11 +905,11 @@
           "$ref": "#/$defs/unavailable"
         },
         "project_ref": {
-          "$ref": "#/$defs/delivery_ref",
+          "$ref": "#/$defs/opaque_ref",
           "description": "Opaque reference to the requested Project, never a path."
         },
         "workspace_ref": {
-          "$ref": "#/$defs/delivery_ref",
+          "$ref": "#/$defs/opaque_ref",
           "description": "Opaque reference to the requested Workspace."
         },
         "placement": {
@@ -2637,6 +2657,9 @@
                   "incomplete": {
                     "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
                   },
+                  "recorded_only": {
+                    "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+                  },
                   "missing": {
                     "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
                   },
@@ -2672,6 +2695,7 @@
                   "expected_difference",
                   "mismatch",
                   "incomplete",
+                  "recorded_only",
                   "missing",
                   "late",
                   "expired",
@@ -2783,7 +2807,8 @@
             "match",
             "expected_difference",
             "mismatch",
-            "incomplete"
+            "incomplete",
+            "recorded_only"
           ]
         },
         "cursor": {
@@ -3226,7 +3251,7 @@
           "$ref": "urn:swarm-kernel:0.1:common#/$defs/idempotency_key"
         },
         "captures": {
-          "description": "Kernel-computed from recorded rows only (cross-check against observer-declared gaps): per capture run, the observation count, lowest and highest ordinal, and the number of ordinal gaps seen. At most 16 runs, most recent first; captures_truncated when more.",
+          "description": "Kernel-computed from recorded rows only (cross-check against observer-declared gaps): per capture run, the observation count, lowest and highest ordinal, the number of missing ordinals (ordinal_gaps = max - min + 1 - distinct ordinals) and the observations that reuse an ordinal already recorded in the run (ordinal_duplicates; shown, never used to fill a gap). At most 16 runs, most recent first; captures_truncated when more.",
           "type": "array",
           "maxItems": 16,
           "items": {
@@ -3246,6 +3271,9 @@
               },
               "ordinal_gaps": {
                 "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+              },
+              "ordinal_duplicates": {
+                "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
               }
             },
             "additionalProperties": false,
@@ -3254,7 +3282,8 @@
               "count",
               "min_ordinal",
               "max_ordinal",
-              "ordinal_gaps"
+              "ordinal_gaps",
+              "ordinal_duplicates"
             ]
           }
         },
@@ -3330,11 +3359,12 @@
           "$ref": "#/$defs/native_alias"
         },
         "outbox_state": {
+          "description": "The native outbox item state as the plugin holds it (QueueItem status); not projected by the observer.",
           "enum": [
-            "delivered",
             "queued",
+            "sending",
+            "delivered",
             "expired",
-            "failed",
             "uncertain"
           ]
         },

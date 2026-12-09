@@ -80,28 +80,45 @@
           "open_operation_id": "open-window-1",
           "captures": [],
           "captures_truncated": false
-        },
-        {
-          "window_id": "win_1123456789ABCDEFGHJKMNPQRS",
-          "opened_at": 1100000,
-          "policy_revision": 3,
-          "control_revision": 2,
-          "mode_revision": 1,
-          "trust": {
-            "host": "sandboxed",
-            "operator_approved_baseline": true,
-            "members_sandboxed": true
-          },
-          "comparator_version": "shadow-comparator/1",
-          "baseline_trusted": true,
-          "control_rollback": false,
-          "observer": "obs_0123456789ABCDEFGHJKMNPQRS",
-          "state": "open",
-          "open_operation_id": "open-window-2",
-          "captures": [],
-          "captures_truncated": false
         }
-      ]
+      ],
+      "policy": {
+        "format": 1,
+        "orchestrator_member_id": "lead",
+        "roles": [
+          {
+            "role_id": "orchestrator"
+          },
+          {
+            "role_id": "worker"
+          }
+        ],
+        "members": [
+          {
+            "member_id": "lead",
+            "role_id": "orchestrator",
+            "provider": "claude"
+          },
+          {
+            "member_id": "alice",
+            "role_id": "worker",
+            "provider": "codex"
+          },
+          {
+            "member_id": "bob",
+            "role_id": "worker",
+            "provider": "codex"
+          }
+        ],
+        "concurrency": {
+          "per_provider": {
+            "codex": 8
+          },
+          "expiry_minutes": 30
+        }
+      },
+      "policy_revision": 3,
+      "policy_committer": "op_0123456789ABCDEFGHJKMNPQRS"
     },
     "steps": [
       {
@@ -201,7 +218,7 @@
         "caller": "observer",
         "method": "shadow.submit",
         "params": {
-          "window_id": "win_1123456789ABCDEFGHJKMNPQRS",
+          "window_id": "win_3123456789ABCDEFGHJKMNPQRS",
           "observations": [
             {
               "observation_id": "skew-3",
@@ -228,7 +245,7 @@
         "caller": "observer",
         "method": "shadow.submit",
         "params": {
-          "window_id": "win_1123456789ABCDEFGHJKMNPQRS",
+          "window_id": "win_3123456789ABCDEFGHJKMNPQRS",
           "observations": [
             {
               "observation_id": "skew-4",
@@ -281,7 +298,8 @@
         "name": "observed_from_accepts_capture_before_open",
         "result": {
           "window_id": "win_3123456789ABCDEFGHJKMNPQRS",
-          "opened_at": 1100000
+          "opened_at": 1100000,
+          "closed_window_id": "win_0123456789ABCDEFGHJKMNPQRS"
         }
       },
       {
@@ -312,9 +330,11 @@
         }
       }
     ],
-    "stores_both_timestamps": [
-      "observed_at",
-      "recorded_at"
-    ]
+    "input_notes": {
+      "stores_both_timestamps": [
+        "observed_at",
+        "recorded_at"
+      ]
+    }
   }
 }

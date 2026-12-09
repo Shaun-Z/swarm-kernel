@@ -81,7 +81,44 @@
           "captures": [],
           "captures_truncated": false
         }
-      ]
+      ],
+      "policy": {
+        "format": 1,
+        "orchestrator_member_id": "lead",
+        "roles": [
+          {
+            "role_id": "orchestrator"
+          },
+          {
+            "role_id": "worker"
+          }
+        ],
+        "members": [
+          {
+            "member_id": "lead",
+            "role_id": "orchestrator",
+            "provider": "claude"
+          },
+          {
+            "member_id": "alice",
+            "role_id": "worker",
+            "provider": "codex"
+          },
+          {
+            "member_id": "bob",
+            "role_id": "worker",
+            "provider": "codex"
+          }
+        ],
+        "concurrency": {
+          "per_provider": {
+            "codex": 8
+          },
+          "expiry_minutes": 30
+        }
+      },
+      "policy_revision": 3,
+      "policy_committer": "op_0123456789ABCDEFGHJKMNPQRS"
     },
     "steps": [
       {
@@ -299,6 +336,52 @@
                 "outcome": "allow"
               },
               "data": {}
+            }
+          ]
+        }
+      },
+      {
+        "name": "unknown_member_invalid_params",
+        "caller": "observer",
+        "method": "shadow.submit",
+        "params": {
+          "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
+          "observations": [
+            {
+              "observation_id": "reason-member",
+              "observed_at": 1050000,
+              "capture": {
+                "run_id": "run-1",
+                "ordinal": 1
+              },
+              "kind": "stage",
+              "attempt_id": "attempt-1",
+              "operation": "direct_send",
+              "stage": "submit",
+              "policy_revision": 3,
+              "native": {
+                "outcome": "allow"
+              },
+              "data": {
+                "from_member_id": "mallory",
+                "to_member_id": "bob",
+                "target_count": "one",
+                "thread_id": "thread-1",
+                "body_bytes": 120,
+                "summary_bytes": 5,
+                "checks": {
+                  "live_sender": "passed",
+                  "grants": "passed",
+                  "ancestry": "passed",
+                  "project": "passed",
+                  "workspace": "passed"
+                },
+                "label_routing": true,
+                "sender_binding": "matched",
+                "recipient_binding": "matched",
+                "recipient_occupancy": "idle",
+                "recipient_reserved": false
+              }
             }
           ]
         }
@@ -624,6 +707,10 @@
         }
       },
       {
+        "name": "unknown_member_invalid_params",
+        "error_code": "invalid_params"
+      },
+      {
         "name": "submit_257_observations",
         "error_code": "invalid_params"
       },
@@ -676,7 +763,9 @@
         }
       }
     ],
-    "dropped_is_final": true,
-    "submit_never_busy": true
+    "input_notes": {
+      "dropped_is_final": true,
+      "submit_never_busy": true
+    }
   }
 }
