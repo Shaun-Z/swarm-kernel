@@ -8,6 +8,17 @@ Rules for the Rust swarm communication kernel in `kernel/`. This file is a contr
 - `kernel/` is a self-contained Cargo workspace: crates in `kernel/crates/`, the protocol specification and conformance vectors in `kernel/protocol/`, design documents in `kernel/docs/`. Nothing kernel-specific goes into the root `AGENTS.md`.
 - Paseo's native messaging path stays the plugin default until the human approves a switch.
 
+## Crate layout
+
+| Crate | Role | May depend on |
+|-------|------|---------------|
+| `swarm-kernel-core` | Domain logic: identifiers, state machine, authorization, FIFO, traits for every external effect. No I/O, no async, no OS APIs | — |
+| `swarm-kernel-proto` | Wire types, framing, envelope decoding, handshake. No I/O | core |
+| `swarm-kernel-server` | Request service: executes protocol methods over the core traits. No I/O | core, proto |
+| `swarm-kernel-testkit` | Fakes, simulator, conformance-vector runner. Dev-dependency only, never used by a production crate | any of the above |
+
+Planned crates (store, transport, binary, and the single platform crate that may use `unsafe`) are added one per task with the Lead's approval. Dependencies point inward toward `core`; no crate depends on testkit outside `[dev-dependencies]`.
+
 ## Toolchain
 
 - The exact toolchain version and components are pinned in `kernel/rust-toolchain.toml`. It lists no targets, so building from source fetches only the host's standard library. Edition 2024; `rust-version` (MSRV) equals the pinned version; `Cargo.lock` is committed.
@@ -42,7 +53,7 @@ All four must pass after the final edit of any kernel change. Cross checks of cr
 ## Safety policy
 
 - Every crate forbids `unsafe` (`unsafe_code = "forbid"` in the workspace lints). The single exception is one designated platform crate for OS FFI (for example Windows pipe ACLs and peer SIDs), where each `unsafe` block carries a `// SAFETY:` justification approved by the Lead.
-- Input from IPC peers, files, environment and configuration is untrusted: validate it, bound message sizes, queue lengths and nesting, and return typed errors. Non-test code must not panic on untrusted input (no `unwrap`, `expect`, unchecked indexing or arithmetic on such paths).
+- Input from IPC peers, files, environment and configuration is untrusted: validate it, bound message sizes, queue lengths and nesting, and return typed errors. A read loop feeds a decoder bounded chunks and closes the connection before buffered bytes exceed the frame limit plus header; decoders do not cap their own buffers. Non-test code must not panic on untrusted input (no `unwrap`, `expect`, unchecked indexing or arithmetic on such paths).
 - Refuse the operation whenever identity or authorization is uncertain.
 - Never block the async executor; use explicit timeouts and cancellation. Blocking work (SQLite, file sync) runs on dedicated threads.
 - Persistent writes are atomic and crash-recoverable; files and sockets are created owner-only; secrets never appear in logs or error messages.
