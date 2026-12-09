@@ -76,6 +76,8 @@ The shadow schema is new append-only tables in the same SQLite file (schema vers
 | Shadow retention | 30 days | oldest kept/pruned; no delivery rows; no audit |
 | Report caps | 102 rows / 256 gaps / 256 codes | truncation flags |
 
+The priority test in this section: fill the 256-slot shadow share with queued `shadow.submit` work, then issue `window.close`; the operator close is served next, before any further queued shadow request. This is a limits/priority test, not a capacity-only check.
+
 ## 7. Version-negotiation vectors (after the schema update)
 
 - 0.1-only client vs 0.2 kernel: negotiates 0.1; observer `auth` → `unauthenticated`; each `shadow.*` method → `protocol_error` + close; the 0.1 reserved-role vector unchanged.
@@ -94,13 +96,19 @@ The shadow schema is new append-only tables in the same SQLite file (schema vers
 - Commands: `cargo fmt --all --check`, `clippy -D warnings`, `cargo test --workspace`, vectors on both stores, CI for platform levels. The 0.2 schema + handshake observer kind must be ajv-strict clean before vectors.
 - Evidence: `kernel/docs/verification/P2-2.md` with the method→test/vector table, invariant/failpoint matrix, limits boundaries, report cases, version split, defects and unverified items.
 
-## 9. Open decisions / dependencies
+## 9. Decisions and open dependencies
 
-- §13.8 stage-flow table: draft `kernel/docs/stage-flow-draft.md` (kernel-dev + integration-dev; Lead review) defines the first stage, next/`closed`, repeatable stages, `error`, `missing`, `stage_not_allowed`, `attempt_closed`; vectors wait for the normative table.
-- Schema update status: `shadow.json` now has the observer binding, no `classification` in `submit.result`, closed `trust`, `discard`, gap status, `baseline_trusted`/`control_rollback`, report observer, `state`/`discarded_at`, `native.cause` as a code, `codes_truncated`/`gaps_truncated`. Remaining schema review items: `schema/handshake.json` still has kind `operator|driver` (wire the shadow `auth.result.observer`); `shadow.report` has observer but no capture summary (the stages carry capture); the top-level `shadow.report.result` has no `required` list (an empty result validates).
-- The priority lane (`becde24`) and discard/gate rule are ruled; `native.cause` is ruled to the `code` pattern; §13.8 is drafted.
-- The human evidence rule and the host-trust boundary remain with the human/Lead.
-- 0.2 observer/client provisioning (CLI, tokens) and the plugin P2-1 are separate.
+Folded in and decided:
+- `becde24`: operator and driver requests always run before queued shadow work; the 256-slot shadow share is served only when none is waiting. Limits test: full shadow share + `window.close`, close served next. A discarded window stays listed as `discarded` and any evidence period containing one is incomplete/never gate evidence.
+- `native.cause` is the `code` pattern (`#321`); free text is rejected. `observed_at` bounds/skew, window-scoped idempotency, observer binding, closed `trust`, no classification feedback, per-principal rate/quotas and the drop reasons are decided.
+
+Pending human:
+- The evidence rule (host-trust; whether/how a window counts as gate evidence) and the P2-1 operator-approval UX are with the human/Lead.
+
+Open dependencies (the vectors wait for these):
+- **§13.8 stage flow** — now owned by integration-dev, using the separate-attempt model (capped submit / per-pass drain / expiry linked by `delivery_ref`); the current `kernel/docs/stage-flow-draft.md` must become normative. It defines `missing`, `stage_not_allowed`, `attempt_closed`.
+- **Schema** — `shadow.json` is updated for S1–S4/S6 and `450fe14`; still open: **S5** (explicit method/version registry object; the runner can map `shadow.*` to `<method>.params/result`, so this may be a runner convention), **H1** handshake observer placement (`auth.result.observer` is in `shadow.json`; kernel-dev asked whether it moves into `schema/handshake.json`), **H2** the top-level `shadow.report.result` `required` list, **H3** a report capture summary (the stages carry capture).
+- **0.2 observer/client provisioning** (CLI/tokens) and the plugin P2-1 are separate.
 
 ## 10. Out of scope
 
