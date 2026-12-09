@@ -8,30 +8,72 @@
       "properties": {
         "versions": {
           "type": "array",
-          "items": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/version" },
+          "items": {
+            "$ref": "urn:swarm-kernel:0.1:common#/$defs/version"
+          },
           "minItems": 1,
           "maxItems": 16,
           "uniqueItems": true
         },
-        "role": { "enum": ["operator", "driver", "session", "observer"] },
-        "capabilities": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/capabilities" },
-        "client_nonce": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/base64url32" }
+        "role": {
+          "enum": [
+            "operator",
+            "driver",
+            "session",
+            "observer"
+          ]
+        },
+        "capabilities": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/capabilities"
+        },
+        "client_nonce": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/base64url32"
+        }
       },
-      "required": ["versions", "role", "capabilities", "client_nonce"],
+      "required": [
+        "versions",
+        "role",
+        "capabilities",
+        "client_nonce"
+      ],
       "additionalProperties": false
     },
     "hello.result": {
       "type": "object",
       "properties": {
-        "version": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/version" },
-        "kernel_instance_id": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/kernel_instance_id" },
-        "node_id": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/node_id" },
-        "server_nonce": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/base64url32" },
-        "capabilities": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/capabilities" },
-        "max_frame": { "type": "integer", "minimum": 16384, "maximum": 1048576 },
-        "proof": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/base64url32" }
+        "version": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/version"
+        },
+        "kernel_instance_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/kernel_instance_id"
+        },
+        "node_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/node_id"
+        },
+        "server_nonce": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/base64url32"
+        },
+        "capabilities": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/capabilities"
+        },
+        "max_frame": {
+          "type": "integer",
+          "minimum": 16384,
+          "maximum": 1048576
+        },
+        "proof": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/base64url32"
+        }
       },
-      "required": ["version", "kernel_instance_id", "node_id", "server_nonce", "capabilities", "max_frame", "proof"],
+      "required": [
+        "version",
+        "kernel_instance_id",
+        "node_id",
+        "server_nonce",
+        "capabilities",
+        "max_frame",
+        "proof"
+      ],
       "additionalProperties": false
     },
     "auth.params": {
@@ -40,17 +82,27 @@
         {
           "type": "object",
           "properties": {
-            "token": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/base64url32" }
+            "token": {
+              "$ref": "urn:swarm-kernel:0.1:common#/$defs/base64url32"
+            }
           },
-          "required": ["token"],
+          "required": [
+            "token"
+          ],
           "additionalProperties": false
         },
         {
           "type": "object",
           "properties": {
-            "delegated": { "type": "string", "minLength": 1, "maxLength": 8192 }
+            "delegated": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 8192
+            }
           },
-          "required": ["delegated"],
+          "required": [
+            "delegated"
+          ],
           "additionalProperties": false
         }
       ]
@@ -59,26 +111,65 @@
       "type": "object",
       "properties": {
         "principal": {
-          "type": "object",
-          "properties": {
-            "kind": { "enum": ["operator", "driver"] },
-            "id": {
-              "type": "string",
-              "pattern": "^(op|drv)_[0-7][0-9A-HJKMNP-TV-Z]{25}$"
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {
+                "kind": {
+                  "enum": [
+                    "operator",
+                    "driver"
+                  ]
+                },
+                "id": {
+                  "type": "string",
+                  "pattern": "^(op|drv)_[0-7][0-9A-HJKMNP-TV-Z]{25}$"
+                }
+              },
+              "required": [
+                "kind",
+                "id"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "description": "0.2 only (SPEC §13.2): an observer, with the operator it was created under.",
+              "type": "object",
+              "properties": {
+                "kind": {
+                  "const": "observer"
+                },
+                "id": {
+                  "$ref": "urn:swarm-kernel:0.1:common#/$defs/observer_id"
+                },
+                "operator": {
+                  "$ref": "urn:swarm-kernel:0.1:common#/$defs/operator_id"
+                }
+              },
+              "required": [
+                "kind",
+                "id",
+                "operator"
+              ],
+              "additionalProperties": false,
+              "x-since": "0.2"
             }
-          },
-          "required": ["kind", "id"],
-          "additionalProperties": false
+          ]
         },
         "scopes": {
           "description": "Swarms this credential may act on; empty means none yet (operator before swarm.register).",
           "type": "array",
-          "items": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/swarm_id" },
+          "items": {
+            "$ref": "urn:swarm-kernel:0.1:common#/$defs/swarm_id"
+          },
           "maxItems": 256,
           "uniqueItems": true
         }
       },
-      "required": ["principal", "scopes"],
+      "required": [
+        "principal",
+        "scopes"
+      ],
       "additionalProperties": false
     }
   }

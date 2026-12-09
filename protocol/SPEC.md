@@ -559,4 +559,4 @@ Defaults, configurable per kernel home:
 
 ### 13.8 Stage flow
 
-TBD (kernel-dev with integration-dev, reviewed by the Lead): a normative table keyed by (operation, last recorded stage, `native.outcome`) giving the next expected stage or `closed`. `missing` (§13.6) and `stage_not_allowed` / `attempt_closed` (§13.4) are defined by it. Example rows: `direct_send` `submit` `allow` → `handoff`, then `outcome`; `direct_send` `submit` `deny` → `closed`; `capped_send` `submit` `allow` → `enqueue`, then `drain` or `expiry`, then `outcome`.
+The normative stage-flow table and its rules are in `stage-flow.md` beside this file. It defines, per operation: the allowed stages, the first stage, the next stage or `closed` for each (last stage, `native.outcome`), the deadline source of each implied stage, and how the kernel derives `stage_not_allowed`, `attempt_closed` and `missing`. In particular, every stage the table implies for an attempt is tracked on its own, including interior stages and stages before the first recorded row; each is `missing` after its own deadline plus the late threshold, and no later or terminal row suppresses it.

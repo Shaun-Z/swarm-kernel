@@ -1,0 +1,3441 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:swarm-kernel:0.2:shadow",
+  "title": "Swarm Kernel Protocol 0.2 — shadow comparison (SPEC §13, rulings b528640). DRAFT for Lead and verifier review (P2-2 step 1); not normative until accepted.",
+  "description": "Observation data carries identifiers, member IDs, counts, digests and lengths only: never body, summary, thread_title, prompt text, labels or credentials. Every object denies unknown members. The schema accepts any stage for any operation: whether a stage is allowed is decided by the §13.8 stage-flow table, and a disallowed one is a counted refusal (stage_not_allowed), not invalid_params. Operation to stage-data mapping: direct_send→stage.send, capped_send→stage.send, drain→stage.drain, expiry→stage.expiry, agent_open→stage.agent_event, agent_turn→stage.agent_event, agent_archive→stage.agent_event, spawn→stage.spawn, spawn_approval→stage.spawn_approval, terminate→stage.terminate, model_guide→stage.model_guide, apply→stage.apply, reset→stage.placement_change, reconnect→stage.placement_change, restore→stage.placement_change, feed→stage.projection, status→stage.projection. `x-methods` lists each method's first protocol version and the roles that may call it; SPEC §13 is normative and the registry must match it. Params and results are the `<method>.params` and `<method>.result` defs.",
+  "$defs": {
+    "window_id": {
+      "type": "string",
+      "pattern": "^win_[0-7][0-9A-HJKMNP-TV-Z]{25}$"
+    },
+    "observation_id": {
+      "$ref": "urn:swarm-kernel:0.1:common#/$defs/idempotency_key"
+    },
+    "agent_ref": {
+      "description": "Opaque native placement handle (a driver-binding field, SPEC §2). Never a path or label.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f]+$"
+    },
+    "native_alias": {
+      "description": "The plugin's scoped #N for the attempt; provenance only, never equated with origin_seq.",
+      "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+    },
+    "delivery_ref": {
+      "description": "Native (plugin outbox) delivery ID; opaque.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9._:-]+$"
+    },
+    "check": {
+      "description": "Whether the native path ran a check, and its result.",
+      "enum": [
+        "passed",
+        "failed",
+        "unchecked",
+        "unavailable",
+        "not_applicable"
+      ]
+    },
+    "capture": {
+      "type": "object",
+      "properties": {
+        "run_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/idempotency_key"
+        },
+        "ordinal": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "run_id",
+        "ordinal"
+      ]
+    },
+    "code": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_]{0,63}$"
+    },
+    "classification": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "match"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "expected_difference"
+            },
+            "code": {
+              "$ref": "#/$defs/code"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "code"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "mismatch"
+            },
+            "code": {
+              "$ref": "#/$defs/code"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "code"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "incomplete"
+            },
+            "missing": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 16,
+              "uniqueItems": true,
+              "items": {
+                "$ref": "#/$defs/code"
+              }
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "missing"
+          ]
+        }
+      ]
+    },
+    "fact.session_bound": {
+      "type": "object",
+      "properties": {
+        "member_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/member_id"
+        },
+        "agent_ref": {
+          "$ref": "#/$defs/agent_ref"
+        },
+        "provider": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/provider"
+        },
+        "generation": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "member_id",
+        "agent_ref",
+        "provider",
+        "generation"
+      ]
+    },
+    "fact.session_epoch": {
+      "type": "object",
+      "properties": {
+        "member_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/member_id"
+        },
+        "agent_ref": {
+          "$ref": "#/$defs/agent_ref"
+        },
+        "epoch": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/epoch"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "member_id",
+        "agent_ref",
+        "epoch"
+      ]
+    },
+    "fact.turn": {
+      "type": "object",
+      "properties": {
+        "member_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/member_id"
+        },
+        "agent_ref": {
+          "$ref": "#/$defs/agent_ref"
+        },
+        "event": {
+          "enum": [
+            "started",
+            "finished",
+            "failed"
+          ]
+        },
+        "event_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/idempotency_key"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "member_id",
+        "agent_ref",
+        "event"
+      ]
+    },
+    "fact.archive": {
+      "type": "object",
+      "properties": {
+        "member_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/member_id"
+        },
+        "agent_ref": {
+          "$ref": "#/$defs/agent_ref"
+        },
+        "event_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/idempotency_key"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "member_id",
+        "agent_ref"
+      ]
+    },
+    "fact.occupancy": {
+      "type": "object",
+      "properties": {
+        "member_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/member_id"
+        },
+        "agent_ref": {
+          "$ref": "#/$defs/agent_ref"
+        },
+        "state": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/occupancy_state"
+        },
+        "reserved": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "member_id",
+        "agent_ref",
+        "state",
+        "reserved"
+      ]
+    },
+    "fact.snapshot": {
+      "type": "object",
+      "properties": {
+        "placements": {
+          "type": "array",
+          "maxItems": 512,
+          "items": {
+            "type": "object",
+            "properties": {
+              "member_id": {
+                "$ref": "urn:swarm-kernel:0.1:common#/$defs/member_id"
+              },
+              "agent_ref": {
+                "$ref": "#/$defs/agent_ref"
+              },
+              "provider": {
+                "$ref": "urn:swarm-kernel:0.1:common#/$defs/provider"
+              },
+              "live": {
+                "type": "boolean"
+              },
+              "occupancy": {
+                "$ref": "urn:swarm-kernel:0.1:common#/$defs/occupancy_state"
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "member_id",
+              "agent_ref",
+              "provider",
+              "live"
+            ]
+          }
+        },
+        "provenance": {
+          "description": "Why this snapshot was captured; a window restarted after a gap begins from one labelled after_gap.",
+          "enum": [
+            "window_open",
+            "after_gap",
+            "capture_restart"
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "placements",
+        "provenance"
+      ]
+    },
+    "stage.send.submit": {
+      "type": "object",
+      "properties": {
+        "from_member_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/member_id"
+        },
+        "to_member_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/member_id"
+        },
+        "target_count": {
+          "enum": [
+            "none",
+            "one",
+            "many"
+          ]
+        },
+        "thread_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/thread_id"
+        },
+        "reply_to": {
+          "type": "object",
+          "properties": {
+            "native_alias": {
+              "$ref": "#/$defs/native_alias"
+            },
+            "visible": {
+              "$ref": "#/$defs/check"
+            },
+            "cross_thread": {
+              "type": "boolean"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "native_alias",
+            "visible",
+            "cross_thread"
+          ]
+        },
+        "body_bytes": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+        },
+        "summary_bytes": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+        },
+        "checks": {
+          "type": "object",
+          "properties": {
+            "live_sender": {
+              "$ref": "#/$defs/check"
+            },
+            "grants": {
+              "$ref": "#/$defs/check"
+            },
+            "ancestry": {
+              "$ref": "#/$defs/check"
+            },
+            "project": {
+              "$ref": "#/$defs/check"
+            },
+            "workspace": {
+              "$ref": "#/$defs/check"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "live_sender",
+            "grants",
+            "ancestry",
+            "project",
+            "workspace"
+          ]
+        },
+        "label_routing": {
+          "type": "boolean"
+        },
+        "unavailable": {
+          "$ref": "#/$defs/unavailable"
+        },
+        "sender_binding": {
+          "$ref": "#/$defs/endpoint_binding"
+        },
+        "recipient_binding": {
+          "$ref": "#/$defs/endpoint_binding"
+        },
+        "recipient_occupancy": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/occupancy_state"
+        },
+        "recipient_reserved": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false,
+      "required": []
+    },
+    "stage.send.enqueue": {
+      "type": "object",
+      "properties": {
+        "provider": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/provider"
+        },
+        "cap": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+        },
+        "queued_ahead": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+        },
+        "deadline_ms": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/timestamp_ms"
+        },
+        "native_alias": {
+          "$ref": "#/$defs/native_alias"
+        },
+        "delivery_ref": {
+          "$ref": "#/$defs/delivery_ref"
+        },
+        "unavailable": {
+          "$ref": "#/$defs/unavailable"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "provider",
+        "deadline_ms",
+        "delivery_ref"
+      ]
+    },
+    "stage.send.handoff": {
+      "type": "object",
+      "properties": {
+        "native_alias": {
+          "$ref": "#/$defs/native_alias"
+        },
+        "delivery_ref": {
+          "$ref": "#/$defs/delivery_ref"
+        },
+        "paseo_accepted": {
+          "type": "boolean",
+          "description": "Present only when Paseo was called."
+        },
+        "paseo_attempted": {
+          "type": "boolean",
+          "description": "false when the pending ledger write failed before any Paseo call"
+        },
+        "unavailable": {
+          "$ref": "#/$defs/unavailable"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "paseo_attempted"
+      ]
+    },
+    "stage.send.outcome": {
+      "type": "object",
+      "properties": {
+        "native_alias": {
+          "$ref": "#/$defs/native_alias"
+        },
+        "delivery_ref": {
+          "$ref": "#/$defs/delivery_ref"
+        },
+        "ledger_marker": {
+          "enum": [
+            "written",
+            "failed",
+            "not_applicable"
+          ]
+        },
+        "unavailable": {
+          "$ref": "#/$defs/unavailable"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "ledger_marker"
+      ]
+    },
+    "stage.drain": {
+      "type": "object",
+      "properties": {
+        "delivery_ref": {
+          "$ref": "#/$defs/delivery_ref"
+        },
+        "native_alias": {
+          "$ref": "#/$defs/native_alias"
+        },
+        "from_member_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/member_id"
+        },
+        "to_member_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/member_id"
+        },
+        "provider": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/provider"
+        },
+        "running": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+        },
+        "reserved": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+        },
+        "cap": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+        },
+        "position": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+        },
+        "claimed": {
+          "type": "boolean"
+        },
+        "block": {
+          "enum": [
+            "none",
+            "cap",
+            "recipient_busy",
+            "fifo",
+            "authorization",
+            "placement_missing",
+            "unknown"
+          ]
+        },
+        "checks": {
+          "type": "object",
+          "properties": {
+            "live_sender": {
+              "$ref": "#/$defs/check"
+            },
+            "grants": {
+              "$ref": "#/$defs/check"
+            },
+            "ancestry": {
+              "$ref": "#/$defs/check"
+            },
+            "project": {
+              "$ref": "#/$defs/check"
+            },
+            "workspace": {
+              "$ref": "#/$defs/check"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "live_sender",
+            "grants",
+            "ancestry",
+            "project",
+            "workspace"
+          ]
+        },
+        "unavailable": {
+          "$ref": "#/$defs/unavailable"
+        },
+        "sender_binding": {
+          "$ref": "#/$defs/endpoint_binding"
+        },
+        "recipient_binding": {
+          "$ref": "#/$defs/endpoint_binding"
+        },
+        "deadline_ms": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/timestamp_ms",
+          "description": "The native item's expiry; the deadline source for the next stage (§13.8)."
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "delivery_ref"
+      ]
+    },
+    "stage.expiry": {
+      "type": "object",
+      "properties": {
+        "delivery_ref": {
+          "$ref": "#/$defs/delivery_ref"
+        },
+        "native_alias": {
+          "$ref": "#/$defs/native_alias"
+        },
+        "deadline_ms": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/timestamp_ms"
+        },
+        "now_ms": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/timestamp_ms"
+        },
+        "was_handed_off": {
+          "$ref": "#/$defs/check"
+        },
+        "unavailable": {
+          "$ref": "#/$defs/unavailable"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "delivery_ref",
+        "deadline_ms",
+        "now_ms"
+      ]
+    },
+    "stage.agent_event": {
+      "type": "object",
+      "properties": {
+        "member_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/member_id"
+        },
+        "agent_ref": {
+          "$ref": "#/$defs/agent_ref"
+        },
+        "provider": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/provider"
+        },
+        "event_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/idempotency_key"
+        },
+        "wake_source": {
+          "enum": [
+            "timer",
+            "enqueue",
+            "read",
+            "open",
+            "turn",
+            "archive",
+            "none"
+          ]
+        },
+        "placement_known": {
+          "type": "boolean"
+        },
+        "unavailable": {
+          "$ref": "#/$defs/unavailable"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "agent_ref",
+        "wake_source"
+      ]
+    },
+    "stage.spawn": {
+      "type": "object",
+      "properties": {
+        "parent_member_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/member_id"
+        },
+        "live_ancestry": {
+          "type": "array",
+          "maxItems": 32,
+          "items": {
+            "$ref": "urn:swarm-kernel:0.1:common#/$defs/member_id"
+          }
+        },
+        "grants_digest": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/digest"
+        },
+        "grants_count": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+        },
+        "depth": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+        },
+        "provider": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/provider"
+        },
+        "spawned_in_window": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+        },
+        "proposal_ref": {
+          "$ref": "#/$defs/delivery_ref"
+        },
+        "new_member_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/member_id"
+        },
+        "unavailable": {
+          "$ref": "#/$defs/unavailable"
+        },
+        "requested_grants": {
+          "$ref": "#/$defs/grant_list",
+          "description": "Truncated lists are not sent; name the field in unavailable instead (the comparison is then incomplete)."
+        },
+        "delegable_grants": {
+          "$ref": "#/$defs/grant_list"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "parent_member_id"
+      ]
+    },
+    "stage.spawn_approval": {
+      "type": "object",
+      "properties": {
+        "proposal_ref": {
+          "$ref": "#/$defs/delivery_ref"
+        },
+        "proposal_digest": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/digest"
+        },
+        "parent_member_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/member_id"
+        },
+        "new_member_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/member_id"
+        },
+        "unavailable": {
+          "$ref": "#/$defs/unavailable"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "proposal_ref",
+        "proposal_digest"
+      ]
+    },
+    "stage.terminate": {
+      "type": "object",
+      "properties": {
+        "actor_member_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/member_id"
+        },
+        "target_member_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/member_id"
+        },
+        "scope": {
+          "enum": [
+            "one",
+            "remove",
+            "stop_all"
+          ]
+        },
+        "cascade": {
+          "type": "array",
+          "maxItems": 64,
+          "items": {
+            "$ref": "urn:swarm-kernel:0.1:common#/$defs/member_id"
+          }
+        },
+        "results": {
+          "type": "array",
+          "maxItems": 64,
+          "items": {
+            "type": "object",
+            "properties": {
+              "member_id": {
+                "$ref": "urn:swarm-kernel:0.1:common#/$defs/member_id"
+              },
+              "result": {
+                "enum": [
+                  "archived",
+                  "already_gone",
+                  "failed",
+                  "skipped"
+                ]
+              }
+            },
+            "required": [
+              "member_id",
+              "result"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "total": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+        },
+        "truncated": {
+          "type": "boolean",
+          "description": "True when cascade or results were cut at 64; total is the full count."
+        },
+        "unavailable": {
+          "$ref": "#/$defs/unavailable"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "scope"
+      ]
+    },
+    "stage.model_guide": {
+      "type": "object",
+      "properties": {
+        "actor_member_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/member_id"
+        },
+        "action": {
+          "enum": [
+            "read",
+            "propose",
+            "review",
+            "list"
+          ]
+        },
+        "proposal_ref": {
+          "$ref": "#/$defs/delivery_ref"
+        },
+        "baseline_digest": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/digest"
+        },
+        "count": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+        },
+        "unavailable": {
+          "$ref": "#/$defs/unavailable"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "action"
+      ]
+    },
+    "stage.apply": {
+      "type": "object",
+      "properties": {
+        "candidate_digest": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/digest"
+        },
+        "committed_revision": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+        },
+        "members": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+        },
+        "placements": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+        },
+        "candidate": {
+          "$ref": "urn:swarm-kernel:0.1:policy#/$defs/policy",
+          "description": "The candidate the plugin validated, when it fits in 16 KiB; otherwise the comparison is incomplete (candidate_missing)."
+        },
+        "validation": {
+          "$ref": "#/$defs/check"
+        },
+        "unavailable": {
+          "$ref": "#/$defs/unavailable"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "candidate_digest",
+        "validation"
+      ]
+    },
+    "stage.placement_change": {
+      "type": "object",
+      "properties": {
+        "member_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/member_id"
+        },
+        "old_agent_ref": {
+          "$ref": "#/$defs/agent_ref"
+        },
+        "new_agent_ref": {
+          "$ref": "#/$defs/agent_ref"
+        },
+        "result": {
+          "enum": [
+            "changed",
+            "unchanged",
+            "partial",
+            "refused"
+          ]
+        },
+        "unavailable": {
+          "$ref": "#/$defs/unavailable"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "member_id",
+        "result"
+      ]
+    },
+    "stage.projection": {
+      "type": "object",
+      "properties": {
+        "member_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/member_id"
+        },
+        "rows": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+        },
+        "providers": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+        },
+        "source": {
+          "enum": [
+            "available",
+            "unavailable",
+            "partial"
+          ]
+        },
+        "unavailable": {
+          "$ref": "#/$defs/unavailable"
+        },
+        "project_ref": {
+          "$ref": "#/$defs/delivery_ref",
+          "description": "Opaque reference to the requested Project, never a path."
+        },
+        "workspace_ref": {
+          "$ref": "#/$defs/delivery_ref",
+          "description": "Opaque reference to the requested Workspace."
+        },
+        "placement": {
+          "$ref": "#/$defs/endpoint_binding",
+          "description": "Whether the requested Workspace placement matched the recorded facts."
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "source"
+      ]
+    },
+    "native": {
+      "type": "object",
+      "properties": {
+        "outcome": {
+          "$ref": "#/$defs/native_outcome"
+        },
+        "cause": {
+          "$ref": "#/$defs/code"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "outcome"
+      ]
+    },
+    "fact_observation": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "observation_id": {
+              "$ref": "#/$defs/observation_id"
+            },
+            "observed_at": {
+              "$ref": "urn:swarm-kernel:0.1:common#/$defs/timestamp_ms"
+            },
+            "capture": {
+              "$ref": "#/$defs/capture"
+            },
+            "kind": {
+              "const": "fact"
+            },
+            "fact": {
+              "const": "session_bound"
+            },
+            "data": {
+              "$ref": "#/$defs/fact.session_bound"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "observation_id",
+            "observed_at",
+            "capture",
+            "kind",
+            "fact",
+            "data"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "observation_id": {
+              "$ref": "#/$defs/observation_id"
+            },
+            "observed_at": {
+              "$ref": "urn:swarm-kernel:0.1:common#/$defs/timestamp_ms"
+            },
+            "capture": {
+              "$ref": "#/$defs/capture"
+            },
+            "kind": {
+              "const": "fact"
+            },
+            "fact": {
+              "const": "session_epoch"
+            },
+            "data": {
+              "$ref": "#/$defs/fact.session_epoch"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "observation_id",
+            "observed_at",
+            "capture",
+            "kind",
+            "fact",
+            "data"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "observation_id": {
+              "$ref": "#/$defs/observation_id"
+            },
+            "observed_at": {
+              "$ref": "urn:swarm-kernel:0.1:common#/$defs/timestamp_ms"
+            },
+            "capture": {
+              "$ref": "#/$defs/capture"
+            },
+            "kind": {
+              "const": "fact"
+            },
+            "fact": {
+              "const": "turn"
+            },
+            "data": {
+              "$ref": "#/$defs/fact.turn"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "observation_id",
+            "observed_at",
+            "capture",
+            "kind",
+            "fact",
+            "data"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "observation_id": {
+              "$ref": "#/$defs/observation_id"
+            },
+            "observed_at": {
+              "$ref": "urn:swarm-kernel:0.1:common#/$defs/timestamp_ms"
+            },
+            "capture": {
+              "$ref": "#/$defs/capture"
+            },
+            "kind": {
+              "const": "fact"
+            },
+            "fact": {
+              "const": "archive"
+            },
+            "data": {
+              "$ref": "#/$defs/fact.archive"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "observation_id",
+            "observed_at",
+            "capture",
+            "kind",
+            "fact",
+            "data"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "observation_id": {
+              "$ref": "#/$defs/observation_id"
+            },
+            "observed_at": {
+              "$ref": "urn:swarm-kernel:0.1:common#/$defs/timestamp_ms"
+            },
+            "capture": {
+              "$ref": "#/$defs/capture"
+            },
+            "kind": {
+              "const": "fact"
+            },
+            "fact": {
+              "const": "occupancy"
+            },
+            "data": {
+              "$ref": "#/$defs/fact.occupancy"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "observation_id",
+            "observed_at",
+            "capture",
+            "kind",
+            "fact",
+            "data"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "observation_id": {
+              "$ref": "#/$defs/observation_id"
+            },
+            "observed_at": {
+              "$ref": "urn:swarm-kernel:0.1:common#/$defs/timestamp_ms"
+            },
+            "capture": {
+              "$ref": "#/$defs/capture"
+            },
+            "kind": {
+              "const": "fact"
+            },
+            "fact": {
+              "const": "snapshot"
+            },
+            "data": {
+              "$ref": "#/$defs/fact.snapshot"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "observation_id",
+            "observed_at",
+            "capture",
+            "kind",
+            "fact",
+            "data"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "observation_id": {
+              "$ref": "#/$defs/observation_id"
+            },
+            "observed_at": {
+              "$ref": "urn:swarm-kernel:0.1:common#/$defs/timestamp_ms"
+            },
+            "capture": {
+              "$ref": "#/$defs/capture"
+            },
+            "kind": {
+              "const": "fact"
+            },
+            "fact": {
+              "const": "definition_drift"
+            },
+            "data": {
+              "$ref": "#/$defs/fact.definition_drift"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "observation_id",
+            "observed_at",
+            "capture",
+            "kind",
+            "fact",
+            "data"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "observation_id": {
+              "$ref": "#/$defs/observation_id"
+            },
+            "observed_at": {
+              "$ref": "urn:swarm-kernel:0.1:common#/$defs/timestamp_ms"
+            },
+            "capture": {
+              "$ref": "#/$defs/capture"
+            },
+            "kind": {
+              "const": "fact"
+            },
+            "fact": {
+              "const": "placement_retired"
+            },
+            "data": {
+              "$ref": "#/$defs/fact.placement_retired"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "observation_id",
+            "observed_at",
+            "capture",
+            "kind",
+            "fact",
+            "data"
+          ]
+        }
+      ]
+    },
+    "stage_observation": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "observation_id": {
+              "$ref": "#/$defs/observation_id"
+            },
+            "observed_at": {
+              "$ref": "urn:swarm-kernel:0.1:common#/$defs/timestamp_ms"
+            },
+            "capture": {
+              "$ref": "#/$defs/capture"
+            },
+            "kind": {
+              "const": "stage"
+            },
+            "attempt_id": {
+              "$ref": "urn:swarm-kernel:0.1:common#/$defs/idempotency_key"
+            },
+            "operation": {
+              "const": "direct_send"
+            },
+            "stage": {
+              "enum": [
+                "submit",
+                "enqueue",
+                "drain",
+                "handoff",
+                "expiry",
+                "outcome"
+              ]
+            },
+            "policy_revision": {
+              "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+            },
+            "native": {
+              "$ref": "#/$defs/native"
+            },
+            "data": {
+              "type": "object",
+              "description": "Shape selected by stage: submit: stage.send.submit, enqueue: stage.send.enqueue, handoff: stage.send.handoff; any other stage: stage.send.outcome."
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "observation_id",
+            "observed_at",
+            "capture",
+            "kind",
+            "attempt_id",
+            "operation",
+            "stage",
+            "policy_revision",
+            "native",
+            "data"
+          ],
+          "allOf": [
+            {
+              "if": {
+                "properties": {
+                  "stage": {
+                    "const": "submit"
+                  }
+                }
+              },
+              "then": {
+                "properties": {
+                  "data": {
+                    "$ref": "#/$defs/stage.send.submit"
+                  }
+                }
+              }
+            },
+            {
+              "if": {
+                "properties": {
+                  "stage": {
+                    "const": "enqueue"
+                  }
+                }
+              },
+              "then": {
+                "properties": {
+                  "data": {
+                    "$ref": "#/$defs/stage.send.enqueue"
+                  }
+                }
+              }
+            },
+            {
+              "if": {
+                "properties": {
+                  "stage": {
+                    "const": "handoff"
+                  }
+                }
+              },
+              "then": {
+                "properties": {
+                  "data": {
+                    "$ref": "#/$defs/stage.send.handoff"
+                  }
+                }
+              }
+            },
+            {
+              "if": {
+                "properties": {
+                  "stage": {
+                    "enum": [
+                      "submit",
+                      "enqueue",
+                      "handoff"
+                    ]
+                  }
+                }
+              },
+              "else": {
+                "properties": {
+                  "data": {
+                    "$ref": "#/$defs/stage.send.outcome"
+                  }
+                }
+              }
+            }
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "observation_id": {
+              "$ref": "#/$defs/observation_id"
+            },
+            "observed_at": {
+              "$ref": "urn:swarm-kernel:0.1:common#/$defs/timestamp_ms"
+            },
+            "capture": {
+              "$ref": "#/$defs/capture"
+            },
+            "kind": {
+              "const": "stage"
+            },
+            "attempt_id": {
+              "$ref": "urn:swarm-kernel:0.1:common#/$defs/idempotency_key"
+            },
+            "operation": {
+              "const": "capped_send"
+            },
+            "stage": {
+              "enum": [
+                "submit",
+                "enqueue",
+                "drain",
+                "handoff",
+                "expiry",
+                "outcome"
+              ]
+            },
+            "policy_revision": {
+              "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+            },
+            "native": {
+              "$ref": "#/$defs/native"
+            },
+            "data": {
+              "type": "object",
+              "description": "Shape selected by stage: submit: stage.send.submit, enqueue: stage.send.enqueue, handoff: stage.send.handoff; any other stage: stage.send.outcome."
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "observation_id",
+            "observed_at",
+            "capture",
+            "kind",
+            "attempt_id",
+            "operation",
+            "stage",
+            "policy_revision",
+            "native",
+            "data"
+          ],
+          "allOf": [
+            {
+              "if": {
+                "properties": {
+                  "stage": {
+                    "const": "submit"
+                  }
+                }
+              },
+              "then": {
+                "properties": {
+                  "data": {
+                    "$ref": "#/$defs/stage.send.submit"
+                  }
+                }
+              }
+            },
+            {
+              "if": {
+                "properties": {
+                  "stage": {
+                    "const": "enqueue"
+                  }
+                }
+              },
+              "then": {
+                "properties": {
+                  "data": {
+                    "$ref": "#/$defs/stage.send.enqueue"
+                  }
+                }
+              }
+            },
+            {
+              "if": {
+                "properties": {
+                  "stage": {
+                    "const": "handoff"
+                  }
+                }
+              },
+              "then": {
+                "properties": {
+                  "data": {
+                    "$ref": "#/$defs/stage.send.handoff"
+                  }
+                }
+              }
+            },
+            {
+              "if": {
+                "properties": {
+                  "stage": {
+                    "enum": [
+                      "submit",
+                      "enqueue",
+                      "handoff"
+                    ]
+                  }
+                }
+              },
+              "else": {
+                "properties": {
+                  "data": {
+                    "$ref": "#/$defs/stage.send.outcome"
+                  }
+                }
+              }
+            }
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "observation_id": {
+              "$ref": "#/$defs/observation_id"
+            },
+            "observed_at": {
+              "$ref": "urn:swarm-kernel:0.1:common#/$defs/timestamp_ms"
+            },
+            "capture": {
+              "$ref": "#/$defs/capture"
+            },
+            "kind": {
+              "const": "stage"
+            },
+            "attempt_id": {
+              "$ref": "urn:swarm-kernel:0.1:common#/$defs/idempotency_key"
+            },
+            "operation": {
+              "const": "drain"
+            },
+            "stage": {
+              "enum": [
+                "submit",
+                "enqueue",
+                "drain",
+                "handoff",
+                "expiry",
+                "outcome"
+              ]
+            },
+            "policy_revision": {
+              "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+            },
+            "native": {
+              "$ref": "#/$defs/native"
+            },
+            "data": {
+              "type": "object",
+              "description": "Shape selected by stage: drain: stage.drain, handoff: stage.send.handoff; any other stage: stage.drain.outcome."
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "observation_id",
+            "observed_at",
+            "capture",
+            "kind",
+            "attempt_id",
+            "operation",
+            "stage",
+            "policy_revision",
+            "native",
+            "data"
+          ],
+          "allOf": [
+            {
+              "if": {
+                "properties": {
+                  "stage": {
+                    "const": "drain"
+                  }
+                }
+              },
+              "then": {
+                "properties": {
+                  "data": {
+                    "$ref": "#/$defs/stage.drain"
+                  }
+                }
+              }
+            },
+            {
+              "if": {
+                "properties": {
+                  "stage": {
+                    "const": "handoff"
+                  }
+                }
+              },
+              "then": {
+                "properties": {
+                  "data": {
+                    "$ref": "#/$defs/stage.send.handoff"
+                  }
+                }
+              }
+            },
+            {
+              "if": {
+                "properties": {
+                  "stage": {
+                    "enum": [
+                      "drain",
+                      "handoff"
+                    ]
+                  }
+                }
+              },
+              "else": {
+                "properties": {
+                  "data": {
+                    "$ref": "#/$defs/stage.drain.outcome"
+                  }
+                }
+              }
+            }
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "observation_id": {
+              "$ref": "#/$defs/observation_id"
+            },
+            "observed_at": {
+              "$ref": "urn:swarm-kernel:0.1:common#/$defs/timestamp_ms"
+            },
+            "capture": {
+              "$ref": "#/$defs/capture"
+            },
+            "kind": {
+              "const": "stage"
+            },
+            "attempt_id": {
+              "$ref": "urn:swarm-kernel:0.1:common#/$defs/idempotency_key"
+            },
+            "operation": {
+              "const": "expiry"
+            },
+            "stage": {
+              "enum": [
+                "submit",
+                "enqueue",
+                "drain",
+                "handoff",
+                "expiry",
+                "outcome"
+              ]
+            },
+            "policy_revision": {
+              "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+            },
+            "native": {
+              "$ref": "#/$defs/native"
+            },
+            "data": {
+              "type": "object",
+              "description": "Shape selected by stage: expiry: stage.expiry; any other stage: stage.expiry.outcome."
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "observation_id",
+            "observed_at",
+            "capture",
+            "kind",
+            "attempt_id",
+            "operation",
+            "stage",
+            "policy_revision",
+            "native",
+            "data"
+          ],
+          "allOf": [
+            {
+              "if": {
+                "properties": {
+                  "stage": {
+                    "const": "expiry"
+                  }
+                }
+              },
+              "then": {
+                "properties": {
+                  "data": {
+                    "$ref": "#/$defs/stage.expiry"
+                  }
+                }
+              }
+            },
+            {
+              "if": {
+                "properties": {
+                  "stage": {
+                    "enum": [
+                      "expiry"
+                    ]
+                  }
+                }
+              },
+              "else": {
+                "properties": {
+                  "data": {
+                    "$ref": "#/$defs/stage.expiry.outcome"
+                  }
+                }
+              }
+            }
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "observation_id": {
+              "$ref": "#/$defs/observation_id"
+            },
+            "observed_at": {
+              "$ref": "urn:swarm-kernel:0.1:common#/$defs/timestamp_ms"
+            },
+            "capture": {
+              "$ref": "#/$defs/capture"
+            },
+            "kind": {
+              "const": "stage"
+            },
+            "attempt_id": {
+              "$ref": "urn:swarm-kernel:0.1:common#/$defs/idempotency_key"
+            },
+            "operation": {
+              "const": "agent_open"
+            },
+            "stage": {
+              "enum": [
+                "submit",
+                "enqueue",
+                "drain",
+                "handoff",
+                "expiry",
+                "outcome"
+              ]
+            },
+            "policy_revision": {
+              "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+            },
+            "native": {
+              "$ref": "#/$defs/native"
+            },
+            "data": {
+              "$ref": "#/$defs/stage.agent_event"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "observation_id",
+            "observed_at",
+            "capture",
+            "kind",
+            "attempt_id",
+            "operation",
+            "stage",
+            "policy_revision",
+            "native",
+            "data"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "observation_id": {
+              "$ref": "#/$defs/observation_id"
+            },
+            "observed_at": {
+              "$ref": "urn:swarm-kernel:0.1:common#/$defs/timestamp_ms"
+            },
+            "capture": {
+              "$ref": "#/$defs/capture"
+            },
+            "kind": {
+              "const": "stage"
+            },
+            "attempt_id": {
+              "$ref": "urn:swarm-kernel:0.1:common#/$defs/idempotency_key"
+            },
+            "operation": {
+              "const": "agent_turn"
+            },
+            "stage": {
+              "enum": [
+                "submit",
+                "enqueue",
+                "drain",
+                "handoff",
+                "expiry",
+                "outcome"
+              ]
+            },
+            "policy_revision": {
+              "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+            },
+            "native": {
+              "$ref": "#/$defs/native"
+            },
+            "data": {
+              "$ref": "#/$defs/stage.agent_event"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "observation_id",
+            "observed_at",
+            "capture",
+            "kind",
+            "attempt_id",
+            "operation",
+            "stage",
+            "policy_revision",
+            "native",
+            "data"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "observation_id": {
+              "$ref": "#/$defs/observation_id"
+            },
+            "observed_at": {
+              "$ref": "urn:swarm-kernel:0.1:common#/$defs/timestamp_ms"
+            },
+            "capture": {
+              "$ref": "#/$defs/capture"
+            },
+            "kind": {
+              "const": "stage"
+            },
+            "attempt_id": {
+              "$ref": "urn:swarm-kernel:0.1:common#/$defs/idempotency_key"
+            },
+            "operation": {
+              "const": "agent_archive"
+            },
+            "stage": {
+              "enum": [
+                "submit",
+                "enqueue",
+                "drain",
+                "handoff",
+                "expiry",
+                "outcome"
+              ]
+            },
+            "policy_revision": {
+              "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+            },
+            "native": {
+              "$ref": "#/$defs/native"
+            },
+            "data": {
+              "$ref": "#/$defs/stage.agent_event"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "observation_id",
+            "observed_at",
+            "capture",
+            "kind",
+            "attempt_id",
+            "operation",
+            "stage",
+            "policy_revision",
+            "native",
+            "data"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "observation_id": {
+              "$ref": "#/$defs/observation_id"
+            },
+            "observed_at": {
+              "$ref": "urn:swarm-kernel:0.1:common#/$defs/timestamp_ms"
+            },
+            "capture": {
+              "$ref": "#/$defs/capture"
+            },
+            "kind": {
+              "const": "stage"
+            },
+            "attempt_id": {
+              "$ref": "urn:swarm-kernel:0.1:common#/$defs/idempotency_key"
+            },
+            "operation": {
+              "const": "spawn"
+            },
+            "stage": {
+              "enum": [
+                "submit",
+                "enqueue",
+                "drain",
+                "handoff",
+                "expiry",
+                "outcome"
+              ]
+            },
+            "policy_revision": {
+              "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+            },
+            "native": {
+              "$ref": "#/$defs/native"
+            },
+            "data": {
+              "$ref": "#/$defs/stage.spawn"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "observation_id",
+            "observed_at",
+            "capture",
+            "kind",
+            "attempt_id",
+            "operation",
+            "stage",
+            "policy_revision",
+            "native",
+            "data"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "observation_id": {
+              "$ref": "#/$defs/observation_id"
+            },
+            "observed_at": {
+              "$ref": "urn:swarm-kernel:0.1:common#/$defs/timestamp_ms"
+            },
+            "capture": {
+              "$ref": "#/$defs/capture"
+            },
+            "kind": {
+              "const": "stage"
+            },
+            "attempt_id": {
+              "$ref": "urn:swarm-kernel:0.1:common#/$defs/idempotency_key"
+            },
+            "operation": {
+              "const": "spawn_approval"
+            },
+            "stage": {
+              "enum": [
+                "submit",
+                "enqueue",
+                "drain",
+                "handoff",
+                "expiry",
+                "outcome"
+              ]
+            },
+            "policy_revision": {
+              "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+            },
+            "native": {
+              "$ref": "#/$defs/native"
+            },
+            "data": {
+              "$ref": "#/$defs/stage.spawn_approval"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "observation_id",
+            "observed_at",
+            "capture",
+            "kind",
+            "attempt_id",
+            "operation",
+            "stage",
+            "policy_revision",
+            "native",
+            "data"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "observation_id": {
+              "$ref": "#/$defs/observation_id"
+            },
+            "observed_at": {
+              "$ref": "urn:swarm-kernel:0.1:common#/$defs/timestamp_ms"
+            },
+            "capture": {
+              "$ref": "#/$defs/capture"
+            },
+            "kind": {
+              "const": "stage"
+            },
+            "attempt_id": {
+              "$ref": "urn:swarm-kernel:0.1:common#/$defs/idempotency_key"
+            },
+            "operation": {
+              "const": "terminate"
+            },
+            "stage": {
+              "enum": [
+                "submit",
+                "enqueue",
+                "drain",
+                "handoff",
+                "expiry",
+                "outcome"
+              ]
+            },
+            "policy_revision": {
+              "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+            },
+            "native": {
+              "$ref": "#/$defs/native"
+            },
+            "data": {
+              "$ref": "#/$defs/stage.terminate"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "observation_id",
+            "observed_at",
+            "capture",
+            "kind",
+            "attempt_id",
+            "operation",
+            "stage",
+            "policy_revision",
+            "native",
+            "data"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "observation_id": {
+              "$ref": "#/$defs/observation_id"
+            },
+            "observed_at": {
+              "$ref": "urn:swarm-kernel:0.1:common#/$defs/timestamp_ms"
+            },
+            "capture": {
+              "$ref": "#/$defs/capture"
+            },
+            "kind": {
+              "const": "stage"
+            },
+            "attempt_id": {
+              "$ref": "urn:swarm-kernel:0.1:common#/$defs/idempotency_key"
+            },
+            "operation": {
+              "const": "model_guide"
+            },
+            "stage": {
+              "enum": [
+                "submit",
+                "enqueue",
+                "drain",
+                "handoff",
+                "expiry",
+                "outcome"
+              ]
+            },
+            "policy_revision": {
+              "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+            },
+            "native": {
+              "$ref": "#/$defs/native"
+            },
+            "data": {
+              "$ref": "#/$defs/stage.model_guide"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "observation_id",
+            "observed_at",
+            "capture",
+            "kind",
+            "attempt_id",
+            "operation",
+            "stage",
+            "policy_revision",
+            "native",
+            "data"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "observation_id": {
+              "$ref": "#/$defs/observation_id"
+            },
+            "observed_at": {
+              "$ref": "urn:swarm-kernel:0.1:common#/$defs/timestamp_ms"
+            },
+            "capture": {
+              "$ref": "#/$defs/capture"
+            },
+            "kind": {
+              "const": "stage"
+            },
+            "attempt_id": {
+              "$ref": "urn:swarm-kernel:0.1:common#/$defs/idempotency_key"
+            },
+            "operation": {
+              "const": "apply"
+            },
+            "stage": {
+              "enum": [
+                "submit",
+                "enqueue",
+                "drain",
+                "handoff",
+                "expiry",
+                "outcome"
+              ]
+            },
+            "policy_revision": {
+              "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+            },
+            "native": {
+              "$ref": "#/$defs/native"
+            },
+            "data": {
+              "$ref": "#/$defs/stage.apply"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "observation_id",
+            "observed_at",
+            "capture",
+            "kind",
+            "attempt_id",
+            "operation",
+            "stage",
+            "policy_revision",
+            "native",
+            "data"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "observation_id": {
+              "$ref": "#/$defs/observation_id"
+            },
+            "observed_at": {
+              "$ref": "urn:swarm-kernel:0.1:common#/$defs/timestamp_ms"
+            },
+            "capture": {
+              "$ref": "#/$defs/capture"
+            },
+            "kind": {
+              "const": "stage"
+            },
+            "attempt_id": {
+              "$ref": "urn:swarm-kernel:0.1:common#/$defs/idempotency_key"
+            },
+            "operation": {
+              "const": "reset"
+            },
+            "stage": {
+              "enum": [
+                "submit",
+                "enqueue",
+                "drain",
+                "handoff",
+                "expiry",
+                "outcome"
+              ]
+            },
+            "policy_revision": {
+              "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+            },
+            "native": {
+              "$ref": "#/$defs/native"
+            },
+            "data": {
+              "$ref": "#/$defs/stage.placement_change"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "observation_id",
+            "observed_at",
+            "capture",
+            "kind",
+            "attempt_id",
+            "operation",
+            "stage",
+            "policy_revision",
+            "native",
+            "data"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "observation_id": {
+              "$ref": "#/$defs/observation_id"
+            },
+            "observed_at": {
+              "$ref": "urn:swarm-kernel:0.1:common#/$defs/timestamp_ms"
+            },
+            "capture": {
+              "$ref": "#/$defs/capture"
+            },
+            "kind": {
+              "const": "stage"
+            },
+            "attempt_id": {
+              "$ref": "urn:swarm-kernel:0.1:common#/$defs/idempotency_key"
+            },
+            "operation": {
+              "const": "reconnect"
+            },
+            "stage": {
+              "enum": [
+                "submit",
+                "enqueue",
+                "drain",
+                "handoff",
+                "expiry",
+                "outcome"
+              ]
+            },
+            "policy_revision": {
+              "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+            },
+            "native": {
+              "$ref": "#/$defs/native"
+            },
+            "data": {
+              "$ref": "#/$defs/stage.placement_changes"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "observation_id",
+            "observed_at",
+            "capture",
+            "kind",
+            "attempt_id",
+            "operation",
+            "stage",
+            "policy_revision",
+            "native",
+            "data"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "observation_id": {
+              "$ref": "#/$defs/observation_id"
+            },
+            "observed_at": {
+              "$ref": "urn:swarm-kernel:0.1:common#/$defs/timestamp_ms"
+            },
+            "capture": {
+              "$ref": "#/$defs/capture"
+            },
+            "kind": {
+              "const": "stage"
+            },
+            "attempt_id": {
+              "$ref": "urn:swarm-kernel:0.1:common#/$defs/idempotency_key"
+            },
+            "operation": {
+              "const": "restore"
+            },
+            "stage": {
+              "enum": [
+                "submit",
+                "enqueue",
+                "drain",
+                "handoff",
+                "expiry",
+                "outcome"
+              ]
+            },
+            "policy_revision": {
+              "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+            },
+            "native": {
+              "$ref": "#/$defs/native"
+            },
+            "data": {
+              "$ref": "#/$defs/stage.placement_changes"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "observation_id",
+            "observed_at",
+            "capture",
+            "kind",
+            "attempt_id",
+            "operation",
+            "stage",
+            "policy_revision",
+            "native",
+            "data"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "observation_id": {
+              "$ref": "#/$defs/observation_id"
+            },
+            "observed_at": {
+              "$ref": "urn:swarm-kernel:0.1:common#/$defs/timestamp_ms"
+            },
+            "capture": {
+              "$ref": "#/$defs/capture"
+            },
+            "kind": {
+              "const": "stage"
+            },
+            "attempt_id": {
+              "$ref": "urn:swarm-kernel:0.1:common#/$defs/idempotency_key"
+            },
+            "operation": {
+              "const": "feed"
+            },
+            "stage": {
+              "enum": [
+                "submit",
+                "enqueue",
+                "drain",
+                "handoff",
+                "expiry",
+                "outcome"
+              ]
+            },
+            "policy_revision": {
+              "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+            },
+            "native": {
+              "$ref": "#/$defs/native"
+            },
+            "data": {
+              "$ref": "#/$defs/stage.projection"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "observation_id",
+            "observed_at",
+            "capture",
+            "kind",
+            "attempt_id",
+            "operation",
+            "stage",
+            "policy_revision",
+            "native",
+            "data"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "observation_id": {
+              "$ref": "#/$defs/observation_id"
+            },
+            "observed_at": {
+              "$ref": "urn:swarm-kernel:0.1:common#/$defs/timestamp_ms"
+            },
+            "capture": {
+              "$ref": "#/$defs/capture"
+            },
+            "kind": {
+              "const": "stage"
+            },
+            "attempt_id": {
+              "$ref": "urn:swarm-kernel:0.1:common#/$defs/idempotency_key"
+            },
+            "operation": {
+              "const": "status"
+            },
+            "stage": {
+              "enum": [
+                "submit",
+                "enqueue",
+                "drain",
+                "handoff",
+                "expiry",
+                "outcome"
+              ]
+            },
+            "policy_revision": {
+              "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+            },
+            "native": {
+              "$ref": "#/$defs/native"
+            },
+            "data": {
+              "$ref": "#/$defs/stage.projection"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "observation_id",
+            "observed_at",
+            "capture",
+            "kind",
+            "attempt_id",
+            "operation",
+            "stage",
+            "policy_revision",
+            "native",
+            "data"
+          ]
+        }
+      ]
+    },
+    "observation": {
+      "description": "At most 16 KiB encoded (SPEC §13.4).",
+      "oneOf": [
+        {
+          "$ref": "#/$defs/fact_observation"
+        },
+        {
+          "$ref": "#/$defs/stage_observation"
+        }
+      ]
+    },
+    "shadow.window.open.params": {
+      "type": "object",
+      "properties": {
+        "swarm_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/swarm_id"
+        },
+        "observer": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/observer_id"
+        },
+        "operation_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/operation_id"
+        },
+        "policy_revision": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+        },
+        "control_revision": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+        },
+        "mode_revision": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+        },
+        "trust": {
+          "$ref": "#/$defs/trust"
+        },
+        "observed_from": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/timestamp_ms",
+          "description": "Optional; at most 600,000 ms before the open (runtime check). Observations captured from this instant are accepted."
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "swarm_id",
+        "observer",
+        "operation_id",
+        "policy_revision",
+        "control_revision",
+        "mode_revision",
+        "trust"
+      ]
+    },
+    "shadow.window.open.result": {
+      "type": "object",
+      "properties": {
+        "window_id": {
+          "$ref": "#/$defs/window_id"
+        },
+        "opened_at": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/timestamp_ms"
+        },
+        "closed_window_id": {
+          "$ref": "#/$defs/window_id"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "window_id",
+        "opened_at"
+      ]
+    },
+    "shadow.window.close.params": {
+      "type": "object",
+      "properties": {
+        "window_id": {
+          "$ref": "#/$defs/window_id"
+        },
+        "operation_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/operation_id"
+        },
+        "reason": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/reason"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "window_id",
+        "operation_id",
+        "reason"
+      ]
+    },
+    "shadow.window.close.result": {
+      "type": "object",
+      "properties": {
+        "closed_at": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/timestamp_ms"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "closed_at"
+      ]
+    },
+    "shadow.submit.params": {
+      "type": "object",
+      "properties": {
+        "window_id": {
+          "$ref": "#/$defs/window_id"
+        },
+        "observations": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 256,
+          "items": {
+            "$ref": "#/$defs/observation"
+          }
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "window_id",
+        "observations"
+      ]
+    },
+    "shadow.submit.result": {
+      "type": "object",
+      "properties": {
+        "results": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 256,
+          "items": {
+            "type": "object",
+            "properties": {
+              "observation_id": {
+                "$ref": "#/$defs/observation_id"
+              },
+              "status": {
+                "enum": [
+                  "recorded",
+                  "duplicate",
+                  "dropped",
+                  "refused"
+                ]
+              },
+              "reason": {
+                "$ref": "#/$defs/result_reason"
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "observation_id",
+              "status"
+            ]
+          }
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "results"
+      ]
+    },
+    "shadow.gap.params": {
+      "type": "object",
+      "properties": {
+        "window_id": {
+          "$ref": "#/$defs/window_id"
+        },
+        "gap_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/idempotency_key"
+        },
+        "reason": {
+          "enum": [
+            "queue_overflow",
+            "restart",
+            "unreachable",
+            "mapping_missing",
+            "baseline_missing",
+            "other"
+          ]
+        },
+        "count": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+        },
+        "from": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/timestamp_ms"
+        },
+        "to": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/timestamp_ms"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "window_id",
+        "gap_id",
+        "reason",
+        "count",
+        "from",
+        "to"
+      ]
+    },
+    "shadow.gap.result": {
+      "type": "object",
+      "properties": {
+        "status": {
+          "enum": [
+            "recorded",
+            "duplicate"
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "status"
+      ]
+    },
+    "shadow.report.params": {
+      "type": "object",
+      "properties": {
+        "swarm_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/swarm_id"
+        },
+        "window_id": {
+          "$ref": "#/$defs/window_id"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "swarm_id"
+      ]
+    },
+    "shadow.report.result": {
+      "type": "object",
+      "properties": {
+        "window": {
+          "$ref": "#/$defs/window_record"
+        },
+        "rows": {
+          "type": "array",
+          "maxItems": 102,
+          "items": {
+            "type": "object",
+            "properties": {
+              "operation": {
+                "enum": [
+                  "direct_send",
+                  "capped_send",
+                  "drain",
+                  "expiry",
+                  "agent_open",
+                  "agent_turn",
+                  "agent_archive",
+                  "spawn",
+                  "spawn_approval",
+                  "terminate",
+                  "model_guide",
+                  "apply",
+                  "reset",
+                  "reconnect",
+                  "restore",
+                  "feed",
+                  "status"
+                ]
+              },
+              "stage": {
+                "enum": [
+                  "submit",
+                  "enqueue",
+                  "drain",
+                  "handoff",
+                  "expiry",
+                  "outcome"
+                ]
+              },
+              "counts": {
+                "type": "object",
+                "properties": {
+                  "match": {
+                    "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+                  },
+                  "expected_difference": {
+                    "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+                  },
+                  "mismatch": {
+                    "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+                  },
+                  "incomplete": {
+                    "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+                  },
+                  "missing": {
+                    "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+                  },
+                  "late": {
+                    "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+                  },
+                  "expired": {
+                    "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+                  },
+                  "dropped": {
+                    "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+                  },
+                  "by_code": {
+                    "type": "object",
+                    "maxProperties": 256,
+                    "propertyNames": {
+                      "$ref": "#/$defs/code"
+                    },
+                    "additionalProperties": {
+                      "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+                    }
+                  },
+                  "no_evidence": {
+                    "type": "boolean"
+                  },
+                  "codes_truncated": {
+                    "type": "boolean"
+                  }
+                },
+                "additionalProperties": false,
+                "required": [
+                  "match",
+                  "expected_difference",
+                  "mismatch",
+                  "incomplete",
+                  "missing",
+                  "late",
+                  "expired",
+                  "dropped",
+                  "by_code",
+                  "no_evidence",
+                  "codes_truncated"
+                ]
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "operation",
+              "stage",
+              "counts"
+            ]
+          }
+        },
+        "gaps": {
+          "type": "array",
+          "maxItems": 256,
+          "items": {
+            "type": "object",
+            "properties": {
+              "source": {
+                "enum": [
+                  "observer",
+                  "kernel"
+                ]
+              },
+              "reason": {
+                "type": "string",
+                "maxLength": 64
+              },
+              "count": {
+                "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+              },
+              "from": {
+                "$ref": "urn:swarm-kernel:0.1:common#/$defs/timestamp_ms"
+              },
+              "to": {
+                "$ref": "urn:swarm-kernel:0.1:common#/$defs/timestamp_ms"
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "source",
+              "reason",
+              "count",
+              "from",
+              "to"
+            ]
+          }
+        },
+        "gaps_truncated": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "window",
+        "rows",
+        "gaps",
+        "gaps_truncated"
+      ]
+    },
+    "shadow.stages.params": {
+      "type": "object",
+      "properties": {
+        "swarm_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/swarm_id"
+        },
+        "window_id": {
+          "$ref": "#/$defs/window_id"
+        },
+        "operation": {
+          "enum": [
+            "direct_send",
+            "capped_send",
+            "drain",
+            "expiry",
+            "agent_open",
+            "agent_turn",
+            "agent_archive",
+            "spawn",
+            "spawn_approval",
+            "terminate",
+            "model_guide",
+            "apply",
+            "reset",
+            "reconnect",
+            "restore",
+            "feed",
+            "status"
+          ]
+        },
+        "stage": {
+          "enum": [
+            "submit",
+            "enqueue",
+            "drain",
+            "handoff",
+            "expiry",
+            "outcome"
+          ]
+        },
+        "classification": {
+          "enum": [
+            "match",
+            "expected_difference",
+            "mismatch",
+            "incomplete"
+          ]
+        },
+        "cursor": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/cursor"
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 200
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "swarm_id"
+      ]
+    },
+    "shadow.stages.result": {
+      "type": "object",
+      "properties": {
+        "stages": {
+          "type": "array",
+          "maxItems": 200,
+          "items": {
+            "type": "object",
+            "properties": {
+              "window_id": {
+                "$ref": "#/$defs/window_id"
+              },
+              "observation_id": {
+                "$ref": "#/$defs/observation_id"
+              },
+              "attempt_id": {
+                "$ref": "urn:swarm-kernel:0.1:common#/$defs/idempotency_key"
+              },
+              "operation": {
+                "enum": [
+                  "direct_send",
+                  "capped_send",
+                  "drain",
+                  "expiry",
+                  "agent_open",
+                  "agent_turn",
+                  "agent_archive",
+                  "spawn",
+                  "spawn_approval",
+                  "terminate",
+                  "model_guide",
+                  "apply",
+                  "reset",
+                  "reconnect",
+                  "restore",
+                  "feed",
+                  "status"
+                ]
+              },
+              "stage": {
+                "enum": [
+                  "submit",
+                  "enqueue",
+                  "drain",
+                  "handoff",
+                  "expiry",
+                  "outcome"
+                ]
+              },
+              "observed_at": {
+                "$ref": "urn:swarm-kernel:0.1:common#/$defs/timestamp_ms"
+              },
+              "recorded_at": {
+                "$ref": "urn:swarm-kernel:0.1:common#/$defs/timestamp_ms"
+              },
+              "policy_revision": {
+                "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+              },
+              "native": {
+                "$ref": "#/$defs/native"
+              },
+              "kernel": {
+                "type": "object",
+                "properties": {
+                  "outcome": {
+                    "$ref": "#/$defs/kernel_outcome"
+                  },
+                  "cause": {
+                    "$ref": "#/$defs/code"
+                  }
+                },
+                "required": [
+                  "outcome"
+                ],
+                "additionalProperties": false
+              },
+              "classification": {
+                "$ref": "#/$defs/classification"
+              },
+              "comparator_version": {
+                "type": "string",
+                "maxLength": 64
+              },
+              "fact_high_water": {
+                "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+              },
+              "simulated_seq": {
+                "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+              },
+              "native_alias": {
+                "$ref": "#/$defs/native_alias"
+              },
+              "capture": {
+                "$ref": "#/$defs/capture"
+              },
+              "observer": {
+                "$ref": "urn:swarm-kernel:0.1:common#/$defs/observer_id"
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "window_id",
+              "observation_id",
+              "attempt_id",
+              "operation",
+              "stage",
+              "observed_at",
+              "recorded_at",
+              "policy_revision",
+              "native",
+              "kernel",
+              "classification",
+              "comparator_version",
+              "fact_high_water",
+              "capture",
+              "observer"
+            ]
+          }
+        },
+        "next_cursor": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/cursor"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "stages"
+      ]
+    },
+    "result_reason": {
+      "enum": [
+        "unknown_revision",
+        "attempt_closed",
+        "stage_not_allowed",
+        "observation_conflict",
+        "too_large",
+        "window_closed",
+        "observed_at_out_of_range",
+        "rate_limit",
+        "store_full",
+        "queue_share"
+      ],
+      "description": "refused: the first seven (SPEC §13.4); dropped: rate_limit, store_full (per window or per kernel) or queue_share (§13.7)."
+    },
+    "trust": {
+      "type": "object",
+      "properties": {
+        "host": {
+          "enum": [
+            "isolated",
+            "sandboxed",
+            "mixed",
+            "unknown"
+          ]
+        },
+        "operator_approved_baseline": {
+          "type": "boolean"
+        },
+        "members_sandboxed": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "host",
+        "operator_approved_baseline",
+        "members_sandboxed"
+      ]
+    },
+    "shadow.window.discard.params": {
+      "type": "object",
+      "properties": {
+        "window_id": {
+          "$ref": "#/$defs/window_id"
+        },
+        "operation_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/operation_id"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "window_id",
+        "operation_id"
+      ]
+    },
+    "shadow.window.discard.result": {
+      "type": "object",
+      "properties": {
+        "observations": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+        },
+        "gaps": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "observations",
+        "gaps"
+      ]
+    },
+    "native_outcome": {
+      "description": "What the native (plugin) path did. Never `unavailable`.",
+      "enum": [
+        "allow",
+        "deny",
+        "queued",
+        "expired",
+        "uncertain",
+        "handed_off",
+        "error"
+      ]
+    },
+    "kernel_outcome": {
+      "description": "The kernel's independent decision; `unavailable` when the evaluator lacks inputs (the stage is then incomplete).",
+      "enum": [
+        "allow",
+        "deny",
+        "queued",
+        "expired",
+        "uncertain",
+        "handed_off",
+        "error",
+        "unavailable"
+      ]
+    },
+    "unavailable": {
+      "description": "Names of data fields the plugin could not determine; they are omitted and the comparison is incomplete with these names (SPEC §13.5).",
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 32,
+      "uniqueItems": true,
+      "items": {
+        "$ref": "#/$defs/code"
+      }
+    },
+    "endpoint_binding": {
+      "description": "Whether the endpoint's session binding matched the recorded facts.",
+      "enum": [
+        "matched",
+        "missing",
+        "foreign",
+        "mismatch",
+        "unchecked"
+      ]
+    },
+    "grant_list": {
+      "type": "array",
+      "maxItems": 32,
+      "items": {
+        "$ref": "urn:swarm-kernel:0.1:policy#/$defs/grant"
+      },
+      "description": "Normalized grant list as in policy.json."
+    },
+    "stage.placement_changes": {
+      "type": "object",
+      "properties": {
+        "changes": {
+          "type": "array",
+          "maxItems": 64,
+          "items": {
+            "$ref": "#/$defs/stage.placement_change"
+          }
+        },
+        "unavailable": {
+          "$ref": "#/$defs/unavailable"
+        },
+        "scope": {
+          "enum": [
+            "member",
+            "workspace"
+          ]
+        },
+        "total": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+        },
+        "truncated": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "scope",
+        "changes"
+      ]
+    },
+    "fact.definition_drift": {
+      "description": "A native definition change outside the instrumented operations. Describes only; never implies a policy commit.",
+      "type": "object",
+      "properties": {
+        "source": {
+          "enum": [
+            "load",
+            "git_import",
+            "promotion",
+            "migration",
+            "destroy",
+            "other"
+          ]
+        },
+        "definition_digest": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/digest"
+        },
+        "members_added": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+        },
+        "members_removed": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+        },
+        "members_changed": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+        },
+        "unavailable": {
+          "$ref": "#/$defs/unavailable"
+        },
+        "policy_revision": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+        },
+        "provenance": {
+          "enum": [
+            "observed",
+            "after_gap",
+            "capture_restart"
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "source"
+      ]
+    },
+    "fact.placement_retired": {
+      "description": "A placement ended outside the instrumented operations. Describes only; never implies an authoritative unbind.",
+      "type": "object",
+      "properties": {
+        "member_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/member_id"
+        },
+        "agent_ref": {
+          "$ref": "#/$defs/agent_ref"
+        },
+        "cause": {
+          "enum": [
+            "archived_natively",
+            "deleted",
+            "workspace_removed",
+            "destroyed",
+            "other"
+          ]
+        },
+        "policy_revision": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+        },
+        "provenance": {
+          "enum": [
+            "observed",
+            "after_gap",
+            "capture_restart"
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "member_id",
+        "agent_ref"
+      ]
+    },
+    "window_record": {
+      "type": "object",
+      "properties": {
+        "window_id": {
+          "$ref": "#/$defs/window_id"
+        },
+        "opened_at": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/timestamp_ms"
+        },
+        "closed_at": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/timestamp_ms"
+        },
+        "policy_revision": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+        },
+        "control_revision": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+        },
+        "mode_revision": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+        },
+        "trust": {
+          "$ref": "#/$defs/trust"
+        },
+        "comparator_version": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "baseline_trusted": {
+          "type": "boolean"
+        },
+        "control_rollback": {
+          "type": "boolean"
+        },
+        "observer": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/observer_id"
+        },
+        "state": {
+          "enum": [
+            "open",
+            "closed",
+            "discarded"
+          ]
+        },
+        "discarded_at": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/timestamp_ms"
+        },
+        "observed_from": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/timestamp_ms"
+        },
+        "open_operation_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/idempotency_key"
+        },
+        "close_operation_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/idempotency_key"
+        },
+        "discard_operation_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/idempotency_key"
+        },
+        "captures": {
+          "description": "Kernel-computed from recorded rows only (cross-check against observer-declared gaps): per capture run, the observation count, lowest and highest ordinal, and the number of ordinal gaps seen. At most 16 runs, most recent first; captures_truncated when more.",
+          "type": "array",
+          "maxItems": 16,
+          "items": {
+            "type": "object",
+            "properties": {
+              "run_id": {
+                "$ref": "urn:swarm-kernel:0.1:common#/$defs/idempotency_key"
+              },
+              "count": {
+                "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+              },
+              "min_ordinal": {
+                "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+              },
+              "max_ordinal": {
+                "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+              },
+              "ordinal_gaps": {
+                "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "run_id",
+              "count",
+              "min_ordinal",
+              "max_ordinal",
+              "ordinal_gaps"
+            ]
+          }
+        },
+        "captures_truncated": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "window_id",
+        "opened_at",
+        "policy_revision",
+        "control_revision",
+        "mode_revision",
+        "trust",
+        "comparator_version",
+        "baseline_trusted",
+        "control_rollback",
+        "observer",
+        "state",
+        "open_operation_id",
+        "captures",
+        "captures_truncated"
+      ]
+    },
+    "shadow.windows.params": {
+      "type": "object",
+      "properties": {
+        "swarm_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/swarm_id"
+        },
+        "cursor": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/cursor"
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 200
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "swarm_id"
+      ]
+    },
+    "shadow.windows.result": {
+      "type": "object",
+      "properties": {
+        "windows": {
+          "type": "array",
+          "maxItems": 200,
+          "description": "Newest first.",
+          "items": {
+            "$ref": "#/$defs/window_record"
+          }
+        },
+        "next_cursor": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/cursor"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "windows"
+      ]
+    },
+    "stage.drain.outcome": {
+      "type": "object",
+      "properties": {
+        "delivery_ref": {
+          "$ref": "#/$defs/delivery_ref"
+        },
+        "native_alias": {
+          "$ref": "#/$defs/native_alias"
+        },
+        "outbox_state": {
+          "enum": [
+            "delivered",
+            "queued",
+            "expired",
+            "failed",
+            "uncertain"
+          ]
+        },
+        "persisted": {
+          "enum": [
+            "written",
+            "failed",
+            "not_applicable"
+          ]
+        },
+        "unavailable": {
+          "$ref": "#/$defs/unavailable"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "delivery_ref"
+      ]
+    },
+    "stage.expiry.outcome": {
+      "type": "object",
+      "properties": {
+        "delivery_ref": {
+          "$ref": "#/$defs/delivery_ref"
+        },
+        "native_alias": {
+          "$ref": "#/$defs/native_alias"
+        },
+        "terminal_state": {
+          "enum": [
+            "expired",
+            "delivered",
+            "failed",
+            "uncertain"
+          ]
+        },
+        "persisted": {
+          "enum": [
+            "written",
+            "failed",
+            "not_applicable"
+          ]
+        },
+        "unavailable": {
+          "$ref": "#/$defs/unavailable"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "delivery_ref"
+      ]
+    }
+  },
+  "x-methods": {
+    "shadow.window.open": {
+      "since": "0.2",
+      "roles": [
+        "operator"
+      ]
+    },
+    "shadow.window.close": {
+      "since": "0.2",
+      "roles": [
+        "operator"
+      ]
+    },
+    "shadow.window.discard": {
+      "since": "0.2",
+      "roles": [
+        "operator"
+      ]
+    },
+    "shadow.submit": {
+      "since": "0.2",
+      "roles": [
+        "observer"
+      ]
+    },
+    "shadow.gap": {
+      "since": "0.2",
+      "roles": [
+        "observer"
+      ]
+    },
+    "shadow.report": {
+      "since": "0.2",
+      "roles": [
+        "operator"
+      ]
+    },
+    "shadow.stages": {
+      "since": "0.2",
+      "roles": [
+        "operator"
+      ]
+    },
+    "shadow.windows": {
+      "since": "0.2",
+      "roles": [
+        "operator"
+      ]
+    }
+  }
+}
