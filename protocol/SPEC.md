@@ -332,6 +332,8 @@ Defaults (configurable per kernel home):
 | Handshake deadline | 5,000 ms | See §5 |
 | Unauthenticated connection cap | 16 | See §5 |
 | In-flight requests per connection | 64 | A request that would exceed it gets `busy` with `retry_after_ms`; the connection stays open |
+| Authenticated connection cap | 64 | A connection that would exceed it is closed right after its `auth` succeeds, with `busy` as the `auth` error |
+| Kernel request queue | 1,024 | Requests accepted from all connections and not yet executed. A request that would exceed it gets `busy` with `retry_after_ms`; the connection stays open |
 | Ledger retention | Unlimited (no pruning) | Matches `feed.jsonl` today, which keeps every message. When set to N days, see the retention rules below |
 
 Retention rules, when a retention period is configured:
