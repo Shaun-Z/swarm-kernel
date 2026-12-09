@@ -479,40 +479,44 @@ Status: draft for phase 2 (ADR 261208-034153). Sources: the plugin-side design `
 - Version 0.2 is 0.1 plus this section. Every 0.1 rule and method applies unchanged in a 0.2 session.
 - A kernel that implements this section offers `["0.1", "0.2"]` in its discovery file and selects the highest common version (§5). In a session negotiated at 0.1, the role `observer` stays reserved (`unauthenticated`) and the methods of this section are unknown methods (§4).
 - In 0.2 the role `observer` is defined. `session` stays reserved.
+- A client that needs shadow MUST offer only versions that include it (`["0.2"]`) and treat any other outcome as "shadow unavailable". It never infers 0.2 from the discovery file alone; the negotiated, proof-bound version decides.
 
 ### 13.2 Observer principals
 
 - A new principal kind with identifier prefix `obs_`. It is created only under an operator, like a driver (§12.2): `swarm-kernel principal create --kind observer --operator <op_id>`; rotate, revoke and list work as for drivers, and revoking the operator revokes its observers.
 - It starts with its operator's scopes, and `swarm.register` by its operator adds the new swarm to it in the same transaction, as for drivers.
 - The `auth` result for an observer is `{principal: {kind: "observer", id, operator}, scopes}`. `operator` is the `op_…` it was created under. Clients verify the parent link from this result.
-- An observer may call only `shadow.submit` and `shadow.gap`. Every other method gets `forbidden`. It never admits a message, binds a session, leases, reports, reconciles, commits policy or reads messages, comparisons or reports.
+- An observer may call only `shadow.submit` and `shadow.gap`. Every other method gets `forbidden`. An observer principal may hold at most 4 authenticated connections at a time; further ones are closed after `auth` with `busy`.
+- §12.2 and §12.3 apply to observers as to drivers: `principal create --kind observer --operator <op_id>`, rotate, revoke and list; `principal list` shows `kind: "observer"` and its `operator`. It never admits a message, binds a session, leases, reports, reconciles, commits policy or reads messages, comparisons or reports.
 
 ### 13.3 Comparison windows
 
 - A comparison window is the interval in which observations for one swarm are accepted. Only an operator opens and closes it.
-- `shadow.window.open` (operator). Params: `swarm_id`, `operation_id`, `policy_revision` (the committed revision the window compares against; it must be current, else `conflict`), `control_revision` and `mode_revision` (unsigned integers recorded as given; the plugin's host control record), `trust` (an object of at most 16 members with string or boolean values, recorded as given; for example the host-trust label). Result: `window_id` (`win_` + base32), `opened_at`. At most one window per swarm is open; opening another closes the previous one in the same transaction.
+- `shadow.window.open` (operator). Params: `swarm_id`, `observer` (the `obs_…` principal allowed to submit to this window; it must be created under this operator and not revoked), `operation_id`, `policy_revision` (the committed revision the window compares against; it must be current, else `conflict`), `control_revision` and `mode_revision` (unsigned integers recorded as given; the plugin's host control record), `trust` (the closed object defined in `schema/shadow.json`: enumerated host-trust values and booleans only, no free text; recorded as given). Result: `window_id` (`win_` + base32 of 128 random bits), `opened_at`. At most one window per swarm is open; opening another closes the previous one in the same transaction.
 - `shadow.window.close` (operator). Params: `window_id`, `operation_id`, `reason` (as §3 rule 5 `reason`). Result: `closed_at`.
 - A policy commit while a window is open does not close it. Observations name the revision they were evaluated against; a revision other than the window's is classified as snapshot drift (§13.5).
-- Both are idempotent per `operation_id` (§7.1). Opening and closing a window write an audit event (swarm, operator, window, revisions); observations do not.
+- `shadow.window.discard` (operator). Params: `window_id`, `operation_id`. Deletes the stored observations and comparisons of a closed window (for example after a flood) and keeps an audit event with the counts. An open window must be closed first (`conflict`).
+- All three are idempotent per `operation_id` (§7.1). Opening, closing and discarding a window write an audit event (swarm, operator, window, revisions); observations do not.
 - The kernel derives `baseline_trusted` for a window: true only if its `policy_revision` was committed by the operator principal that opens the window and the window's `control_revision` is not lower than that of the swarm's previous window. A lower `control_revision` marks the window `control_rollback`. `trust` is recorded as given; judging the host is outside the kernel (see the human's evidence rule in ADR 261208-034153).
 
 ### 13.4 Submitting observations
 
-- `shadow.submit` (observer). Params: `window_id`, `observations` (1 to 256 items). An unknown window, or one whose swarm is outside the observer's scopes, gets `not_found`. A known window that is closed answers normally, with every item `refused` / `window_closed`, so the plugin can count what it lost.
-- Each observation: `observation_id` (as `idempotency_key`), `observed_at` (UTC ms, the plugin's clock), `capture` (`{run_id, ordinal}`: the plugin's capture-run identifier as `idempotency_key` and a per-run monotone unsigned ordinal, used for ordering and restart tails), `kind` (`fact` or `stage`), and:
+- `shadow.submit` (observer). Params: `window_id`, `observations` (1 to 256 items; the encoded request must fit `max_frame`, so the client batches by size). An unknown window, one whose swarm is outside the observer's scopes, or one bound to a different observer gets `not_found`. A known window that is closed answers normally, with every item `refused` / `window_closed`, so the plugin can count what it lost.
+- Each observation: `observation_id` (as `idempotency_key`), `observed_at` (UTC ms, the plugin's clock; it must lie between the window's `opened_at` minus the clock skew and the kernel's receive time plus the clock skew, default skew 60,000 ms, otherwise the item is `refused` / `observed_at_out_of_range`; the kernel stores both `observed_at` and its own `recorded_at`), `capture` (`{run_id, ordinal}`: the plugin's capture-run identifier as `idempotency_key` and a per-run monotone unsigned ordinal, used for ordering and restart tails), `kind` (`fact` or `stage`), and:
   - for `fact`: `fact` (`session_bound`, `session_epoch`, `turn`, `archive`, `occupancy`, `snapshot`) and `data`;
   - for `stage`: `attempt_id` (as `idempotency_key`), `operation` (one of the critical classes of the P2-1 design: `direct_send`, `capped_send`, `drain`, `expiry`, `agent_open`, `agent_turn`, `agent_archive`, `spawn`, `spawn_approval`, `terminate`, `model_guide`, `apply`, `reset`, `reconnect`, `restore`, `feed`, `status`), `stage` (`submit`, `enqueue`, `drain`, `handoff`, `expiry`, `outcome`), `policy_revision`, `native` (`{outcome, cause?}` with `outcome` one of `allow`, `deny`, `queued`, `expired`, `uncertain`, `handed_off`, `error`, and `cause` a code as `reason`), and `data`.
   - `data` is an object holding the comparator inputs for that fact or stage, defined per kind in `schema/shadow.json`. It carries identifiers, member IDs, counts, digests and lengths. It MUST NOT carry message `body`, `summary`, `thread_title` or any credential; the kernel rejects members it does not know (`invalid_params`). Encoded size of one observation: at most 16 KiB.
-- Result: `{results: [{observation_id, status, classification?}]}` in input order. `status` is one of:
-  - `recorded`: stored; for a stage, `classification` is present (§13.5);
-  - `duplicate`: the same `observation_id` with the same encoded content was already recorded for this observer and swarm; the original classification is returned. The same `observation_id` with different content is `refused` with `observation_conflict`;
+- Result: `{results: [{observation_id, status, reason?}]}` in input order. `status` is one of:
+  - `recorded`: stored. The observer is never told the classification; it is only in the operator's reports (§13.6), so an observer cannot probe the comparator;
+  - `duplicate`: the same `observation_id` with the same encoded content was already recorded in this window by this observer. The same `observation_id` with different content is `refused` with `observation_conflict`. Idempotency and `attempt_id` grouping are scoped to the window: a new window starts fresh;
   - `dropped`: a limit (§13.7) was reached; counted as a gap, nothing stored;
-  - `refused` with a `reason`, counted as a gap: `unknown_revision` (the `policy_revision` was never committed for the swarm), `attempt_closed` (a stage after the attempt's `outcome`), `stage_not_allowed` (the (operation, stage) pair is not in the §13.8 table), `observation_conflict`, `too_large` (over 16 KiB), `window_closed` (see below). Everything else, including out-of-order and late observations, is recorded.
+  - `refused` with a `reason`, counted as a gap: `unknown_revision` (the `policy_revision` was never committed for the swarm), `attempt_closed` (a stage after the attempt's `outcome`), `stage_not_allowed` (the (operation, stage) pair is not in the §13.8 table), `observation_conflict`, `too_large` (over 16 KiB), `window_closed` (see below), `observed_at_out_of_range`. Everything else, including out-of-order and late observations, is recorded.
 - A submission never waits: the kernel either records or drops each observation before answering. It never answers `busy` to `shadow.submit`; the observer treats `dropped` as final.
-- `shadow.gap` (observer). Params: `window_id`, `gap_id` (as `idempotency_key`), `reason` (`queue_overflow`, `restart`, `unreachable`, `mapping_missing`, `baseline_missing`, `other`), `count` (unsigned, may be 0 when unknown), `from` and `to` (UTC ms). Records gaps the plugin saw before submission. Result: `{}`.
+- `shadow.gap` (observer). Params: `window_id`, `gap_id` (as `idempotency_key`), `reason` (`queue_overflow`, `restart`, `unreachable`, `mapping_missing`, `baseline_missing`, `other`), `count` (unsigned, may be 0 when unknown), `from` and `to` (UTC ms). Records gaps the plugin saw before submission. The same window checks as `shadow.submit` apply, and it counts against the same rate. It is idempotent per (window, `gap_id`): a repeat with the same content returns the same result, different content gets `conflict`. Result: `{status: "recorded" | "duplicate"}`. Reports list observer-declared gaps separately from gaps the kernel counted itself.
 
 ### 13.5 Comparison
 
+- Trust boundary: the kernel's decision is computed independently of the plugin's decision logic, but every input (facts, stages, native outcomes, gaps, `observed_at`) comes from the observer. A compromised observer or plugin host can fabricate or suppress them, and no protocol check can detect that. Comparisons are evidence about agreement between two implementations under the observer's account of events, not a tamper-proof record. Reports therefore always show the window's `trust`, `baseline_trusted`, observer and capture provenance, and whether a window may count as gate evidence is decided by the human's evidence rule.
 - The kernel evaluates each stage when it records it, independently of the native decision, using the core rules (authorization, FIFO eligibility, expiry, concurrency, round-robin) against the referenced policy revision and the facts recorded for the window up to that observation. It stores both decisions, the references used and `comparator_version` (a string identifying the evaluation code), so a later comparator can re-classify without new input.
 - Simulated decisions use a separate, simulated sequence namespace: per window and (swarm, origin node), starting at 1, assigned to send stages the kernel decides `allow`. The comparator checks that the native aliases (`#N`) of a window are unique and increasing, and reports `mismatch` with `alias_reused` or `alias_not_monotone` otherwise. A shadow observation never creates a message, delivery, lease, session or idempotency row, never consumes an `origin_seq`, and never shares a transaction with delivery state.
 - `classification` is one of:
@@ -530,7 +534,7 @@ Status: draft for phase 2 (ADR 261208-034153). Sources: the plugin-side design `
   - `missing`: a stage implied by earlier stages of the same attempt that has not arrived by the attempt's native deadline plus the late threshold, or, for stages without a native deadline, by the stage horizon (default 300,000 ms) plus the late threshold.
   - `expired`: an observation whose `observed_at` was older than the stage horizon when it arrived; it is stored but not paired.
 - `shadow.stages` (operator). Params: `swarm_id`, `window_id?`, filters (`operation`, `stage`, `classification`), `cursor?`, `limit?` (as `message.list`). Result: stage records with both decisions and their references.
-- Both are bounded by §7 response-size rules. `shadow.report` lists at most 256 gaps and 256 codes per row, with `gaps_truncated` / `codes_truncated` flags; details are in `shadow.stages`.
+- Both are bounded by §7 response-size rules. The kernel maintains per-window aggregates as observations are recorded, so `shadow.report` costs no more than the number of rows and codes it returns. `shadow.report` lists at most 256 gaps and 256 codes per row, with `gaps_truncated` / `codes_truncated` flags; details are in `shadow.stages`.
 
 ### 13.7 Limits and retention
 
@@ -539,8 +543,12 @@ Defaults, configurable per kernel home:
 | Setting | Default |
 |---------|---------|
 | Observations per `shadow.submit` | 256 |
-| Stored observations per swarm | 1,000,000 |
-| Observations accepted per observer connection | 2,000 per second; beyond that `dropped` |
+| Stored observations per window | 1,000,000; beyond that `dropped` |
+| Stored shadow observations per kernel | 5,000,000; beyond that `dropped` |
+| Observations accepted per observer principal (all its connections together) | 2,000 per second; beyond that `dropped` |
+| Shadow share of the kernel request queue (§8) | 256 of the 1,024 slots; a `shadow.submit` or `shadow.gap` that would exceed it is answered at once with every item `dropped` (for `shadow.gap`: `busy`), so operator and driver requests always find room |
+| Observer connections per principal | 4 |
+| Clock skew for `observed_at` | 60,000 ms |
 | Late threshold | 60,000 ms |
 | Stage horizon | 300,000 ms |
 | Shadow retention | 30 days, bounded passes as §8; shadow rows write no audit events |
