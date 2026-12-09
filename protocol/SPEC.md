@@ -82,6 +82,7 @@ Rules:
 - `params` and `result` MUST NOT contain credentials, except in `auth` params.
 - Unknown members in `params` MUST be rejected (`invalid_params`) in 0.1, except before authentication (§5).
 - Envelope violations with a valid `id` (for example a `jsonrpc` member, both or neither of `result` and `error`) get `protocol_error`, then the connection closes.
+- A request whose `method` is not defined for the negotiated version is an envelope violation: `protocol_error`, then close. Versions are negotiated, so a conforming client never sends such a method; there is no separate "method not found" code. A defined method that the authenticated role may not call (§7) is an authorization denial: `forbidden`, and the connection stays open.
 
 ## 5. Handshake and authentication
 
@@ -203,6 +204,7 @@ These rules apply to every method:
   - a member references an unknown role;
   - `orchestrator_member_id` is not a member;
   - a `parent_member_id` is unknown, or the parent links form a cycle.
+- `parent_member_id` is present only for generated members that have a recorded parent; the kernel narrows such a member's grants along its ancestor chain (ADR 034149). A member without `parent_member_id`, including a generated member whose parent was never recorded (for example one approved through the retired proposal flow), is bounded only by its own Role grants, which the human reviewed at Apply.
 - A `team.message` scope entry that names no current member is kept, not rejected. It matches nothing until a member with that ID exists, because scopes may name members that are spawned later. The plugin does not check scopes against members either (`shared/swarm-grants.ts:21`).
 - `grants` absent and `grants: []` are different (ADR 034149 §3 rule 1).
 - `digest` is recorded as provenance and is not recomputed.
