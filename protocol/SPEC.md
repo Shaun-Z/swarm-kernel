@@ -393,3 +393,44 @@ The discovery file is node-local operational data, not part of the wire protocol
   - `pid` is informational only (diagnostics and stale-file hints). Liveness and identity come from connecting and verifying the hello proof, never from the PID, because PIDs are reused.
 - A missing file, a refused connection or a missing endpoint is "kernel unavailable" (ADR 034152 §3). A proof that does not verify means the file is stale or foreign: the client sends nothing further (§5).
 - Clients MUST NOT log `discovery_secret`.
+
+## 12. Local administration and the `swarm-kernel` binary
+
+This section is node-local and not part of the wire protocol. It defines how principals and tokens come to exist, and the command-line contract that tests and the plugin rely on. Authority for every command here is OS access to the kernel home: whoever can write the kernel home is the kernel's owner (ADR 034149, ruling R1).
+
+### 12.1 Kernel home and files
+
+- The kernel home is chosen by `--home <absolute path>`, else `SWARM_KERNEL_HOME`, else the per-user data directory (`$XDG_DATA_HOME/swarm-kernel` or `~/.local/share/swarm-kernel` on Linux; `~/Library/Application Support/swarm-kernel` on macOS). The kernel creates it 0700 when absent and refuses to use one that fails the §11 checks.
+- Contents: `ledger.sqlite3` (plus SQLite's `-wal` and `-shm` files), `lock`, `discovery.json`, `config.json` (optional), `logs/`, and `run/` when the socket falls back to it. Every file and directory is owner-only.
+- `config.json` is I-JSON with `"format": 1`. Unknown members or an unknown format make the kernel refuse to start. It holds only the configurable defaults named in §7.1 and §8. Configuration lives in the kernel home, not in a shared per-user directory, so that two kernel homes never share settings.
+- One instance per kernel home: `serve` holds an exclusive lock on `lock` for its lifetime. A stale socket or discovery file is removed only by a process that holds the lock.
+- The socket is a Unix domain socket named `swarm-kernel-<8 hex chars of SHA-256(kernel home path)>.sock`, in `$XDG_RUNTIME_DIR` on Linux when set, in `$TMPDIR` on macOS, else in `<kernel home>/run/` (0700). The directory must be owned by the user and not writable by group or other. The socket is 0600. If the path would exceed 103 bytes, the kernel refuses to start with a message naming the limit.
+- The kernel accepts a connection only when the peer's user ID equals the owner of the kernel home. The peer PID is recorded for audit only.
+- `node_id` and `kernel_instance_id`: `node_id` is generated once and persisted in the store; `kernel_instance_id` and `discovery_secret` are generated at every start.
+
+### 12.2 Principals and tokens
+
+- A principal is a persisted record: `principal_id` (`op_…` or `drv_…`), kind, scopes, credential epoch and the SHA-256 hash of its current token. Tokens are 32 random bytes, shown once at creation and never stored or logged in clear.
+- Principals are created, rotated and revoked only through the commands in §12.3. No wire method manages principals in 0.1.
+- A driver principal is created under exactly one operator principal. When that operator registers a swarm (§7.1), the swarm is added to the scopes of the operator and of every driver created under it, in the same transaction. This is how the plugin's driver connection gains access to a swarm its operator connection has just registered.
+- Rotation issues a new token and raises the credential epoch; the old token stops working at once. Revocation invalidates the token and empties the scopes.
+- The kernel re-validates the principal's credential epoch on every request. A request on a connection whose principal was rotated or revoked gets `unauthenticated`, and the connection closes.
+
+### 12.3 Commands
+
+All commands accept `--home`. Output is one JSON object on stdout; diagnostics go to stderr; the exit status is 0 on success and non-zero otherwise. No command prints a token except those that create one.
+
+| Command | Effect |
+|---------|--------|
+| `swarm-kernel serve` | Runs the kernel in the foreground until SIGINT or SIGTERM, then shuts down cleanly (stops accepting, finishes in-flight requests up to a deadline, removes the discovery file and socket). Exits non-zero if another instance holds the lock |
+| `swarm-kernel principal create --kind operator` | Creates an operator. Prints `{"principal_id", "token"}` |
+| `swarm-kernel principal create --kind driver --operator <op_id>` | Creates a driver under that operator, with the operator's current scopes. Prints `{"principal_id", "token"}` |
+| `swarm-kernel principal rotate --id <principal_id>` | Prints `{"principal_id", "token"}` |
+| `swarm-kernel principal revoke --id <principal_id>` | Prints `{"principal_id", "revoked": true}`. Revoking an operator also revokes its drivers |
+| `swarm-kernel principal list` | Prints `{"principals": [{"principal_id", "kind", "operator"?, "scopes", "revoked"}]}`; never tokens or hashes |
+| `swarm-kernel status` | Prints `{"running": <bool>, "versions", "kernel_instance_id"?, "pid"?}` from the lock and discovery file; it connects to nothing and prints no secret |
+| `swarm-kernel version` | Prints `{"version", "protocol_versions"}` |
+
+- `--token-file <path>` on the token-creating commands writes the token to a new owner-only file (create-new, 0600) instead of stdout, and prints `{"principal_id", "token_file"}`.
+- The `principal` commands work whether or not `serve` is running: they write through the store's own transactions.
+- Windows: `serve` exits with an "unsupported platform" error until the platform crate provides named pipes and ACL checks. The other commands work.
