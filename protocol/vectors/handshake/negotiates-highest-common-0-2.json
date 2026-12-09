@@ -1,0 +1,119 @@
+{
+  "id": "handshake-negotiates-highest-common-0-2",
+  "spec_section": "5, 13.1",
+  "applies_to": "both",
+  "description": "SPEC \u00a713.1 \u2014 a kernel offering ['0.1','0.2'] and a client offering both select 0.2 (the highest common version). The proof binds the selected version, and the 0.2 session still authenticates a 0.1 driver principal. [ATK-013]",
+  "input": {
+    "context": {
+      "discovery_file": {
+        "versions": [
+          "0.1",
+          "0.2"
+        ],
+        "kernel_instance_id": "inst_0123456789ABCDEFGHJKMNPQRS",
+        "discovery_secret": "VVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVU"
+      },
+      "kernel_supported_versions": [
+        "0.1",
+        "0.2"
+      ],
+      "server_nonce": "IiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiI",
+      "node_id": "node_0123456789ABCDEFGHJKMNPQRS",
+      "max_frame": 1048576,
+      "valid_tokens": [
+        {
+          "token": "MzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzM",
+          "principal": {
+            "kind": "driver",
+            "id": "drv_0123456789ABCDEFGHJKMNPQRS"
+          },
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ]
+        }
+      ]
+    },
+    "steps": [
+      {
+        "direction": "client_to_kernel",
+        "frame": {
+          "id": 1,
+          "method": "hello",
+          "params": {
+            "versions": [
+              "0.1",
+              "0.2"
+            ],
+            "role": "driver",
+            "capabilities": [
+              "occupancy",
+              "ack",
+              "consumed",
+              "withdraw",
+              "idempotent_deliver",
+              "future_unknown"
+            ],
+            "client_nonce": "ERERERERERERERERERERERERERERERERERERERERERE"
+          }
+        }
+      },
+      {
+        "direction": "kernel_to_client",
+        "frame": {
+          "id": 1,
+          "result": {
+            "version": "0.2",
+            "kernel_instance_id": "inst_0123456789ABCDEFGHJKMNPQRS",
+            "node_id": "node_0123456789ABCDEFGHJKMNPQRS",
+            "server_nonce": "IiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiI",
+            "capabilities": [
+              "ack",
+              "idempotent_deliver",
+              "occupancy"
+            ],
+            "max_frame": 1048576,
+            "proof": "iqL03uVqxqSenB6dsKO8_mh6mBhEWE7QeBLe0sKkBsY"
+          }
+        }
+      },
+      {
+        "direction": "client_to_kernel",
+        "frame": {
+          "id": 2,
+          "method": "auth",
+          "params": {
+            "token": "MzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzM"
+          }
+        }
+      },
+      {
+        "direction": "kernel_to_client",
+        "frame": {
+          "id": 2,
+          "result": {
+            "principal": {
+              "kind": "driver",
+              "id": "drv_0123456789ABCDEFGHJKMNPQRS"
+            },
+            "scopes": [
+              "swarm_0123456789ABCDEFGHJKMNPQRS"
+            ]
+          }
+        }
+      }
+    ]
+  },
+  "expected": {
+    "authenticated": true,
+    "close_connection": false,
+    "transcript_hex": "0000001a737761726d2d6b65726e656c2f68656c6c6f2d70726f6f662f3100000020111111111111111111111111111111111111111111111111111111111111111100000020222222222222222222222222222222222222222222222222222222222222222200000003302e320000001f696e73745f3031323334353637383941424344454647484a4b4d4e505152530000001f6e6f64655f3031323334353637383941424344454647484a4b4d4e50515253000000066472697665720000000200000003302e3100000003302e3200000006000000096f63637570616e63790000000361636b00000008636f6e73756d6564000000087769746864726177000000126964656d706f74656e745f64656c697665720000000e6675747572655f756e6b6e6f776e000000030000000361636b000000126964656d706f74656e745f64656c69766572000000096f63637570616e637900100000",
+    "proof": "iqL03uVqxqSenB6dsKO8_mh6mBhEWE7QeBLe0sKkBsY",
+    "principal": {
+      "kind": "driver",
+      "id": "drv_0123456789ABCDEFGHJKMNPQRS"
+    },
+    "scopes": [
+      "swarm_0123456789ABCDEFGHJKMNPQRS"
+    ]
+  }
+}

@@ -1,0 +1,777 @@
+{
+  "id": "shadow-stage-flow-table-and-interior-missing",
+  "spec_section": "13.7, 13.8",
+  "applies_to": "kernel",
+  "description": "SPEC \u00a713.8 stage-flow table \u2014 each operation accepts only its listed stages and native outcomes; stages outside the table are stage_not_allowed; an unlisted native outcome is recorded and closes; every implied stage, including interior and pre-first, is tracked with its own deadline and is missing after deadline plus the late threshold, never suppressed by a later or terminal row.",
+  "input": {
+    "fixture": {
+      "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+      "now_utc_ms": 2000000,
+      "principals": {
+        "operator": {
+          "kind": "operator",
+          "id": "op_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ]
+        },
+        "other_operator": {
+          "kind": "operator",
+          "id": "op_1123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ]
+        },
+        "observer": {
+          "kind": "observer",
+          "id": "obs_0123456789ABCDEFGHJKMNPQRS",
+          "operator": "op_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ]
+        },
+        "observer2": {
+          "kind": "observer",
+          "id": "obs_1123456789ABCDEFGHJKMNPQRS",
+          "operator": "op_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ]
+        },
+        "driver": {
+          "kind": "driver",
+          "id": "drv_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ]
+        },
+        "foreign_observer": {
+          "kind": "observer",
+          "id": "obs_3123456789ABCDEFGHJKMNPQRS",
+          "operator": "op_1123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ]
+        },
+        "unscoped_observer": {
+          "kind": "observer",
+          "id": "obs_4123456789ABCDEFGHJKMNPQRS",
+          "operator": "op_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": []
+        }
+      },
+      "windows": [
+        {
+          "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
+          "opened_at": 1000000,
+          "policy_revision": 3,
+          "control_revision": 2,
+          "mode_revision": 1,
+          "trust": {
+            "host": "sandboxed",
+            "operator_approved_baseline": true,
+            "members_sandboxed": true
+          },
+          "comparator_version": "shadow-comparator/1",
+          "baseline_trusted": true,
+          "control_rollback": false,
+          "observer": "obs_0123456789ABCDEFGHJKMNPQRS",
+          "state": "open",
+          "open_operation_id": "open-window-1",
+          "captures": [],
+          "captures_truncated": false
+        }
+      ]
+    },
+    "cases": [
+      {
+        "name": "direct_send_submit_allow",
+        "observation": {
+          "observation_id": "flow-1",
+          "observed_at": 1050000,
+          "capture": {
+            "run_id": "run-1",
+            "ordinal": 1
+          },
+          "kind": "stage",
+          "attempt_id": "attempt-flow-1",
+          "operation": "direct_send",
+          "stage": "submit",
+          "policy_revision": 3,
+          "native": {
+            "outcome": "allow"
+          },
+          "data": {}
+        },
+        "expected": {
+          "status": "recorded"
+        }
+      },
+      {
+        "name": "direct_send_enqueue_not_allowed",
+        "observation": {
+          "observation_id": "flow-2",
+          "observed_at": 1050000,
+          "capture": {
+            "run_id": "run-1",
+            "ordinal": 1
+          },
+          "kind": "stage",
+          "attempt_id": "attempt-flow-2",
+          "operation": "direct_send",
+          "stage": "enqueue",
+          "policy_revision": 3,
+          "native": {
+            "outcome": "queued"
+          },
+          "data": {
+            "provider": "codex",
+            "deadline_ms": 1500000,
+            "delivery_ref": "delivery-9"
+          }
+        },
+        "expected": {
+          "status": "refused",
+          "reason": "stage_not_allowed"
+        }
+      },
+      {
+        "name": "direct_send_handoff_uncertain",
+        "observation": {
+          "observation_id": "flow-3",
+          "observed_at": 1050000,
+          "capture": {
+            "run_id": "run-1",
+            "ordinal": 1
+          },
+          "kind": "stage",
+          "attempt_id": "attempt-flow-3",
+          "operation": "direct_send",
+          "stage": "handoff",
+          "policy_revision": 3,
+          "native": {
+            "outcome": "uncertain"
+          },
+          "data": {
+            "paseo_attempted": false
+          }
+        },
+        "expected": {
+          "status": "recorded"
+        }
+      },
+      {
+        "name": "capped_send_enqueue_queued",
+        "observation": {
+          "observation_id": "flow-4",
+          "observed_at": 1050000,
+          "capture": {
+            "run_id": "run-1",
+            "ordinal": 1
+          },
+          "kind": "stage",
+          "attempt_id": "attempt-flow-4",
+          "operation": "capped_send",
+          "stage": "enqueue",
+          "policy_revision": 3,
+          "native": {
+            "outcome": "queued"
+          },
+          "data": {
+            "provider": "codex",
+            "deadline_ms": 1500000,
+            "delivery_ref": "delivery-2"
+          }
+        },
+        "expected": {
+          "status": "recorded"
+        }
+      },
+      {
+        "name": "capped_send_handoff_not_allowed",
+        "observation": {
+          "observation_id": "flow-5",
+          "observed_at": 1050000,
+          "capture": {
+            "run_id": "run-1",
+            "ordinal": 1
+          },
+          "kind": "stage",
+          "attempt_id": "attempt-flow-5",
+          "operation": "capped_send",
+          "stage": "handoff",
+          "policy_revision": 3,
+          "native": {
+            "outcome": "handed_off"
+          },
+          "data": {
+            "paseo_attempted": true
+          }
+        },
+        "expected": {
+          "status": "refused",
+          "reason": "stage_not_allowed"
+        }
+      },
+      {
+        "name": "drain_drain_allow",
+        "observation": {
+          "observation_id": "observation-5",
+          "observed_at": 1050000,
+          "capture": {
+            "run_id": "run-1",
+            "ordinal": 1
+          },
+          "kind": "stage",
+          "attempt_id": "attempt-3",
+          "operation": "drain",
+          "stage": "drain",
+          "policy_revision": 3,
+          "native": {
+            "outcome": "allow"
+          },
+          "data": {
+            "delivery_ref": "delivery-2",
+            "provider": "codex",
+            "running": 1,
+            "reserved": 0,
+            "cap": 3,
+            "position": 1,
+            "claimed": true,
+            "block": "none",
+            "checks": {
+              "live_sender": "passed",
+              "grants": "passed",
+              "ancestry": "passed",
+              "project": "passed",
+              "workspace": "passed"
+            },
+            "sender_binding": "matched",
+            "recipient_binding": "matched",
+            "deadline_ms": 1500000
+          }
+        },
+        "expected": {
+          "status": "recorded"
+        }
+      },
+      {
+        "name": "drain_submit_not_allowed",
+        "observation": {
+          "observation_id": "flow-6",
+          "observed_at": 1050000,
+          "capture": {
+            "run_id": "run-1",
+            "ordinal": 1
+          },
+          "kind": "stage",
+          "attempt_id": "attempt-flow-6",
+          "operation": "drain",
+          "stage": "submit",
+          "policy_revision": 3,
+          "native": {
+            "outcome": "allow"
+          },
+          "data": {
+            "delivery_ref": "delivery-2"
+          }
+        },
+        "expected": {
+          "status": "refused",
+          "reason": "stage_not_allowed"
+        }
+      },
+      {
+        "name": "expiry_expiry_expired",
+        "observation": {
+          "observation_id": "observation-7",
+          "observed_at": 1050000,
+          "capture": {
+            "run_id": "run-1",
+            "ordinal": 1
+          },
+          "kind": "stage",
+          "attempt_id": "attempt-4",
+          "operation": "expiry",
+          "stage": "expiry",
+          "policy_revision": 3,
+          "native": {
+            "outcome": "expired"
+          },
+          "data": {
+            "delivery_ref": "delivery-3",
+            "deadline_ms": 1500000,
+            "now_ms": 1600000,
+            "was_handed_off": "passed"
+          }
+        },
+        "expected": {
+          "status": "recorded"
+        }
+      },
+      {
+        "name": "agent_open_outcome_only",
+        "observation": {
+          "observation_id": "flow-7",
+          "observed_at": 1050000,
+          "capture": {
+            "run_id": "run-1",
+            "ordinal": 1
+          },
+          "kind": "stage",
+          "attempt_id": "attempt-flow-7",
+          "operation": "agent_open",
+          "stage": "outcome",
+          "policy_revision": 3,
+          "native": {
+            "outcome": "handed_off"
+          },
+          "data": {
+            "agent_ref": "agent-1",
+            "wake_source": "open"
+          }
+        },
+        "expected": {
+          "status": "recorded"
+        }
+      },
+      {
+        "name": "feed_outcome_only",
+        "observation": {
+          "observation_id": "flow-8",
+          "observed_at": 1050000,
+          "capture": {
+            "run_id": "run-1",
+            "ordinal": 1
+          },
+          "kind": "stage",
+          "attempt_id": "attempt-flow-8",
+          "operation": "feed",
+          "stage": "outcome",
+          "policy_revision": 3,
+          "native": {
+            "outcome": "allow"
+          },
+          "data": {
+            "source": "available"
+          }
+        },
+        "expected": {
+          "status": "recorded",
+          "classification": "incomplete",
+          "missing": [
+            "evaluator_unavailable"
+          ]
+        }
+      },
+      {
+        "name": "spawn_submit_queued_manual_pending",
+        "observation": {
+          "observation_id": "flow-9",
+          "observed_at": 1050000,
+          "capture": {
+            "run_id": "run-1",
+            "ordinal": 1
+          },
+          "kind": "stage",
+          "attempt_id": "attempt-flow-9",
+          "operation": "spawn",
+          "stage": "submit",
+          "policy_revision": 3,
+          "native": {
+            "outcome": "queued"
+          },
+          "data": {
+            "parent_member_id": "lead"
+          }
+        },
+        "expected": {
+          "status": "recorded"
+        }
+      },
+      {
+        "name": "spawn_enqueue_not_allowed",
+        "observation": {
+          "observation_id": "flow-10",
+          "observed_at": 1050000,
+          "capture": {
+            "run_id": "run-1",
+            "ordinal": 1
+          },
+          "kind": "stage",
+          "attempt_id": "attempt-flow-10",
+          "operation": "spawn",
+          "stage": "enqueue",
+          "policy_revision": 3,
+          "native": {
+            "outcome": "queued"
+          },
+          "data": {
+            "parent_member_id": "lead"
+          }
+        },
+        "expected": {
+          "status": "refused",
+          "reason": "stage_not_allowed"
+        }
+      },
+      {
+        "name": "terminate_submit_deny_closes",
+        "observation": {
+          "observation_id": "flow-11",
+          "observed_at": 1050000,
+          "capture": {
+            "run_id": "run-1",
+            "ordinal": 1
+          },
+          "kind": "stage",
+          "attempt_id": "attempt-flow-11",
+          "operation": "terminate",
+          "stage": "submit",
+          "policy_revision": 3,
+          "native": {
+            "outcome": "deny"
+          },
+          "data": {
+            "scope": "one"
+          }
+        },
+        "expected": {
+          "status": "recorded"
+        }
+      },
+      {
+        "name": "apply_submit_allow",
+        "observation": {
+          "observation_id": "flow-12",
+          "observed_at": 1050000,
+          "capture": {
+            "run_id": "run-1",
+            "ordinal": 1
+          },
+          "kind": "stage",
+          "attempt_id": "attempt-flow-12",
+          "operation": "apply",
+          "stage": "submit",
+          "policy_revision": 3,
+          "native": {
+            "outcome": "allow"
+          },
+          "data": {
+            "candidate_digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+            "validation": "passed"
+          }
+        },
+        "expected": {
+          "status": "recorded"
+        }
+      },
+      {
+        "name": "unlisted_native_outcome_recorded_and_closes",
+        "observation": {
+          "observation_id": "flow-13",
+          "observed_at": 1050000,
+          "capture": {
+            "run_id": "run-1",
+            "ordinal": 1
+          },
+          "kind": "stage",
+          "attempt_id": "attempt-flow-13",
+          "operation": "capped_send",
+          "stage": "outcome",
+          "policy_revision": 3,
+          "native": {
+            "outcome": "deny"
+          },
+          "data": {
+            "ledger_marker": "written"
+          }
+        },
+        "expected": {
+          "status": "recorded",
+          "closes_attempt": true
+        }
+      },
+      {
+        "name": "missing_interior_handoff",
+        "observations": [
+          {
+            "observation_id": "flow-14",
+            "observed_at": 1050000,
+            "capture": {
+              "run_id": "run-1",
+              "ordinal": 1
+            },
+            "kind": "stage",
+            "attempt_id": "attempt-m1",
+            "operation": "direct_send",
+            "stage": "submit",
+            "policy_revision": 3,
+            "native": {
+              "outcome": "allow"
+            },
+            "data": {}
+          },
+          {
+            "observation_id": "flow-15",
+            "observed_at": 1050000,
+            "capture": {
+              "run_id": "run-1",
+              "ordinal": 3
+            },
+            "kind": "stage",
+            "attempt_id": "attempt-m1",
+            "operation": "direct_send",
+            "stage": "outcome",
+            "policy_revision": 3,
+            "native": {
+              "outcome": "handed_off"
+            },
+            "data": {
+              "ledger_marker": "written"
+            }
+          }
+        ],
+        "expected": {
+          "missing": [
+            "handoff"
+          ],
+          "after_ms": 1410000
+        }
+      },
+      {
+        "name": "pre_first_submit_implied",
+        "observations": [
+          {
+            "observation_id": "flow-16",
+            "observed_at": 1050000,
+            "capture": {
+              "run_id": "run-1",
+              "ordinal": 1
+            },
+            "kind": "stage",
+            "attempt_id": "attempt-m2",
+            "operation": "direct_send",
+            "stage": "outcome",
+            "policy_revision": 3,
+            "native": {
+              "outcome": "handed_off"
+            },
+            "data": {
+              "ledger_marker": "written"
+            }
+          }
+        ],
+        "expected": {
+          "classification": "incomplete",
+          "missing": [
+            "handoff"
+          ]
+        }
+      },
+      {
+        "name": "terminal_never_suppresses_interior",
+        "observations": [
+          {
+            "observation_id": "flow-17",
+            "observed_at": 1050000,
+            "capture": {
+              "run_id": "run-1",
+              "ordinal": 1
+            },
+            "kind": "stage",
+            "attempt_id": "attempt-m3",
+            "operation": "capped_send",
+            "stage": "submit",
+            "policy_revision": 3,
+            "native": {
+              "outcome": "allow"
+            },
+            "data": {}
+          },
+          {
+            "observation_id": "flow-18",
+            "observed_at": 1050000,
+            "capture": {
+              "run_id": "run-1",
+              "ordinal": 3
+            },
+            "kind": "stage",
+            "attempt_id": "attempt-m3",
+            "operation": "capped_send",
+            "stage": "outcome",
+            "policy_revision": 3,
+            "native": {
+              "outcome": "handed_off"
+            },
+            "data": {
+              "ledger_marker": "written"
+            }
+          }
+        ],
+        "expected": {
+          "missing": [
+            "enqueue"
+          ],
+          "after_ms": 1410000
+        }
+      },
+      {
+        "name": "capped_send_enqueue_deadline",
+        "observations": [
+          {
+            "observation_id": "flow-19",
+            "observed_at": 1050000,
+            "capture": {
+              "run_id": "run-1",
+              "ordinal": 1
+            },
+            "kind": "stage",
+            "attempt_id": "attempt-m4",
+            "operation": "capped_send",
+            "stage": "submit",
+            "policy_revision": 3,
+            "native": {
+              "outcome": "allow"
+            },
+            "data": {}
+          },
+          {
+            "observation_id": "flow-20",
+            "observed_at": 1050000,
+            "capture": {
+              "run_id": "run-1",
+              "ordinal": 2
+            },
+            "kind": "stage",
+            "attempt_id": "attempt-m4",
+            "operation": "capped_send",
+            "stage": "enqueue",
+            "policy_revision": 3,
+            "native": {
+              "outcome": "queued"
+            },
+            "data": {
+              "provider": "codex",
+              "cap": 3,
+              "queued_ahead": 1,
+              "deadline_ms": 1500000,
+              "native_alias": 8,
+              "delivery_ref": "delivery-2"
+            }
+          }
+        ],
+        "expected": {
+          "missing": [
+            "outcome"
+          ],
+          "after_ms": 1560000
+        }
+      },
+      {
+        "name": "drain_native_deadline",
+        "observations": [
+          {
+            "observation_id": "flow-21",
+            "observed_at": 1050000,
+            "capture": {
+              "run_id": "run-1",
+              "ordinal": 1
+            },
+            "kind": "stage",
+            "attempt_id": "attempt-m5",
+            "operation": "drain",
+            "stage": "drain",
+            "policy_revision": 3,
+            "native": {
+              "outcome": "allow"
+            },
+            "data": {
+              "delivery_ref": "delivery-2",
+              "provider": "codex",
+              "running": 1,
+              "reserved": 0,
+              "cap": 3,
+              "position": 1,
+              "claimed": true,
+              "block": "none",
+              "checks": {
+                "live_sender": "passed",
+                "grants": "passed",
+                "ancestry": "passed",
+                "project": "passed",
+                "workspace": "passed"
+              },
+              "sender_binding": "matched",
+              "recipient_binding": "matched",
+              "deadline_ms": 1500000
+            }
+          }
+        ],
+        "expected": {
+          "missing": [
+            "handoff"
+          ],
+          "after_ms": 1560000
+        }
+      },
+      {
+        "name": "late_predecessor_out_of_order",
+        "observations": [
+          {
+            "observation_id": "flow-22",
+            "observed_at": 1050000,
+            "capture": {
+              "run_id": "run-1",
+              "ordinal": 3
+            },
+            "kind": "stage",
+            "attempt_id": "attempt-m6",
+            "operation": "direct_send",
+            "stage": "outcome",
+            "policy_revision": 3,
+            "native": {
+              "outcome": "handed_off"
+            },
+            "data": {
+              "native_alias": 7,
+              "delivery_ref": "delivery-1",
+              "ledger_marker": "written"
+            }
+          },
+          {
+            "observation_id": "flow-23",
+            "observed_at": 1050000,
+            "capture": {
+              "run_id": "run-1",
+              "ordinal": 2
+            },
+            "kind": "stage",
+            "attempt_id": "attempt-m6",
+            "operation": "direct_send",
+            "stage": "handoff",
+            "policy_revision": 3,
+            "native": {
+              "outcome": "handed_off"
+            },
+            "data": {
+              "native_alias": 7,
+              "delivery_ref": "delivery-1",
+              "paseo_attempted": true,
+              "paseo_accepted": true
+            }
+          }
+        ],
+        "expected": {
+          "classification": "incomplete",
+          "missing_contains": "out_of_order"
+        }
+      }
+    ]
+  },
+  "expected": {
+    "all_cases_match": true,
+    "deadline_horizon_ms": 300000,
+    "late_threshold_ms": 60000
+  }
+}

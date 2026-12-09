@@ -1,0 +1,76 @@
+{
+  "id": "handshake-0-2-only-client-against-0-1-kernel",
+  "spec_section": "5, 13.1",
+  "applies_to": "both",
+  "description": "SPEC \u00a713.1 \u2014 a client offering only ['0.2'] against a 0.1-only kernel gets unsupported_version with data.supported ['0.1'] and closes: it reports shadow unavailable and never falls back to a 0.1 credential or method. [ATK-013, ATK-017]",
+  "input": {
+    "context": {
+      "discovery_file": {
+        "versions": [
+          "0.1"
+        ],
+        "kernel_instance_id": "inst_0123456789ABCDEFGHJKMNPQRS",
+        "discovery_secret": "VVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVU"
+      },
+      "kernel_supported_versions": [
+        "0.1"
+      ],
+      "server_nonce": "IiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiI",
+      "node_id": "node_0123456789ABCDEFGHJKMNPQRS",
+      "max_frame": 1048576,
+      "valid_tokens": [
+        {
+          "token": "MzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzM",
+          "principal": {
+            "kind": "driver",
+            "id": "drv_0123456789ABCDEFGHJKMNPQRS"
+          },
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ]
+        }
+      ]
+    },
+    "steps": [
+      {
+        "direction": "client_to_kernel",
+        "frame": {
+          "id": 1,
+          "method": "hello",
+          "params": {
+            "versions": [
+              "0.2"
+            ],
+            "role": "driver",
+            "capabilities": [
+              "occupancy",
+              "ack",
+              "consumed",
+              "withdraw",
+              "idempotent_deliver",
+              "future_unknown"
+            ],
+            "client_nonce": "ERERERERERERERERERERERERERERERERERERERERERE"
+          }
+        }
+      }
+    ]
+  },
+  "expected": {
+    "authenticated": false,
+    "close_connection": true,
+    "kernel_response": {
+      "id": 1,
+      "error": {
+        "code": "unsupported_version",
+        "message": "No common protocol version",
+        "data": {
+          "supported": [
+            "0.1"
+          ]
+        }
+      }
+    },
+    "client_frames_sent_after": []
+  }
+}

@@ -1,0 +1,285 @@
+{
+  "id": "shadow-window-close-discard-and-listing",
+  "spec_section": "13.3, 13.6",
+  "applies_to": "kernel",
+  "description": "SPEC \u00a713.3/\u00a713.6 \u2014 close is idempotent and audited; an open window cannot be discarded (conflict); discarding a closed window deletes observations and comparisons but keeps a count audit; a discarded window stays listed as discarded; shadow.windows pages newest first with revisions, trust and capture summaries. [V1-SEC-03, ATK-002]",
+  "input": {
+    "fixture": {
+      "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+      "now_utc_ms": 1100000,
+      "principals": {
+        "operator": {
+          "kind": "operator",
+          "id": "op_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ]
+        },
+        "other_operator": {
+          "kind": "operator",
+          "id": "op_1123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ]
+        },
+        "observer": {
+          "kind": "observer",
+          "id": "obs_0123456789ABCDEFGHJKMNPQRS",
+          "operator": "op_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ]
+        },
+        "observer2": {
+          "kind": "observer",
+          "id": "obs_1123456789ABCDEFGHJKMNPQRS",
+          "operator": "op_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ]
+        },
+        "driver": {
+          "kind": "driver",
+          "id": "drv_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ]
+        },
+        "foreign_observer": {
+          "kind": "observer",
+          "id": "obs_3123456789ABCDEFGHJKMNPQRS",
+          "operator": "op_1123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ]
+        },
+        "unscoped_observer": {
+          "kind": "observer",
+          "id": "obs_4123456789ABCDEFGHJKMNPQRS",
+          "operator": "op_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": []
+        }
+      },
+      "windows": [
+        {
+          "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
+          "opened_at": 1000000,
+          "policy_revision": 3,
+          "control_revision": 2,
+          "mode_revision": 1,
+          "trust": {
+            "host": "sandboxed",
+            "operator_approved_baseline": true,
+            "members_sandboxed": true
+          },
+          "comparator_version": "shadow-comparator/1",
+          "baseline_trusted": true,
+          "control_rollback": false,
+          "observer": "obs_0123456789ABCDEFGHJKMNPQRS",
+          "state": "open",
+          "open_operation_id": "open-window-1",
+          "captures": [
+            {
+              "run_id": "run-1",
+              "count": 12,
+              "min_ordinal": 1,
+              "max_ordinal": 14,
+              "ordinal_gaps": 2
+            }
+          ],
+          "captures_truncated": false
+        },
+        {
+          "window_id": "win_1123456789ABCDEFGHJKMNPQRS",
+          "opened_at": 1050000,
+          "policy_revision": 3,
+          "control_revision": 2,
+          "mode_revision": 1,
+          "trust": {
+            "host": "sandboxed",
+            "operator_approved_baseline": true,
+            "members_sandboxed": true
+          },
+          "comparator_version": "shadow-comparator/1",
+          "baseline_trusted": true,
+          "control_rollback": false,
+          "observer": "obs_0123456789ABCDEFGHJKMNPQRS",
+          "state": "open",
+          "open_operation_id": "open-window-2",
+          "captures": [],
+          "captures_truncated": false
+        }
+      ]
+    },
+    "steps": [
+      {
+        "name": "close_open_window",
+        "caller": "operator",
+        "method": "shadow.window.close",
+        "params": {
+          "window_id": "win_1123456789ABCDEFGHJKMNPQRS",
+          "operation_id": "close-window-1",
+          "reason": "evidence complete"
+        }
+      },
+      {
+        "name": "close_idempotent_repeat",
+        "caller": "operator",
+        "method": "shadow.window.close",
+        "params": {
+          "window_id": "win_1123456789ABCDEFGHJKMNPQRS",
+          "operation_id": "close-window-1",
+          "reason": "evidence complete"
+        }
+      },
+      {
+        "name": "discard_open_window_conflict",
+        "caller": "operator",
+        "method": "shadow.window.discard",
+        "params": {
+          "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
+          "operation_id": "discard-window-open"
+        }
+      },
+      {
+        "name": "discard_closed_window",
+        "caller": "operator",
+        "method": "shadow.window.discard",
+        "params": {
+          "window_id": "win_1123456789ABCDEFGHJKMNPQRS",
+          "operation_id": "discard-window-1"
+        }
+      },
+      {
+        "name": "discard_idempotent_repeat",
+        "caller": "operator",
+        "method": "shadow.window.discard",
+        "params": {
+          "window_id": "win_1123456789ABCDEFGHJKMNPQRS",
+          "operation_id": "discard-window-1"
+        }
+      },
+      {
+        "name": "list_windows_newest_first",
+        "caller": "operator",
+        "method": "shadow.windows",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "limit": 200
+        }
+      },
+      {
+        "name": "list_windows_limit_above_max",
+        "caller": "operator",
+        "method": "shadow.windows",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "limit": 201
+        },
+        "schema_invalid": true
+      }
+    ]
+  },
+  "expected": {
+    "step_expectations": [
+      {
+        "name": "close_open_window",
+        "result": {
+          "closed_at": 1200000
+        }
+      },
+      {
+        "name": "close_idempotent_repeat",
+        "result": {
+          "closed_at": 1200000
+        }
+      },
+      {
+        "name": "discard_open_window_conflict",
+        "error_code": "conflict"
+      },
+      {
+        "name": "discard_closed_window",
+        "result": {
+          "observations": 12,
+          "gaps": 2
+        }
+      },
+      {
+        "name": "discard_idempotent_repeat",
+        "result": {
+          "observations": 12,
+          "gaps": 2
+        }
+      },
+      {
+        "name": "list_windows_newest_first",
+        "result": {
+          "windows": [
+            {
+              "window_id": "win_1123456789ABCDEFGHJKMNPQRS",
+              "opened_at": 1050000,
+              "policy_revision": 3,
+              "control_revision": 2,
+              "mode_revision": 1,
+              "trust": {
+                "host": "sandboxed",
+                "operator_approved_baseline": true,
+                "members_sandboxed": true
+              },
+              "comparator_version": "shadow-comparator/1",
+              "baseline_trusted": true,
+              "control_rollback": false,
+              "observer": "obs_0123456789ABCDEFGHJKMNPQRS",
+              "state": "discarded",
+              "open_operation_id": "open-window-2",
+              "captures": [],
+              "captures_truncated": false,
+              "closed_at": 1200000,
+              "discarded_at": 1100000,
+              "close_operation_id": "close-window-1",
+              "discard_operation_id": "discard-window-1"
+            },
+            {
+              "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
+              "opened_at": 1000000,
+              "policy_revision": 3,
+              "control_revision": 2,
+              "mode_revision": 1,
+              "trust": {
+                "host": "sandboxed",
+                "operator_approved_baseline": true,
+                "members_sandboxed": true
+              },
+              "comparator_version": "shadow-comparator/1",
+              "baseline_trusted": true,
+              "control_rollback": false,
+              "observer": "obs_0123456789ABCDEFGHJKMNPQRS",
+              "state": "open",
+              "open_operation_id": "open-window-1",
+              "captures": [
+                {
+                  "run_id": "run-1",
+                  "count": 12,
+                  "min_ordinal": 1,
+                  "max_ordinal": 14,
+                  "ordinal_gaps": 2
+                }
+              ],
+              "captures_truncated": false
+            }
+          ],
+          "next_cursor": "cursor_page_2"
+        }
+      },
+      {
+        "name": "list_windows_limit_above_max",
+        "error_code": "invalid_params"
+      }
+    ],
+    "discard_audit_counts": {
+      "observations": 12,
+      "gaps": 2
+    }
+  }
+}

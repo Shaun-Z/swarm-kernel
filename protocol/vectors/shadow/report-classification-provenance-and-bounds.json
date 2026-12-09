@@ -1,0 +1,402 @@
+{
+  "id": "shadow-report-classification-provenance-and-bounds",
+  "spec_section": "13.5, 13.6, 13.7",
+  "applies_to": "kernel",
+  "description": "SPEC \u00a713.5/\u00a713.6 \u2014 reports give per (operation, stage) classification counts and codes, missing/late/expired/dropped, no_evidence when there are zero eligible pairs, window revisions, trust, baseline_trusted/control_rollback, observer, the H3 per-run capture summary, and truncation flags; feed and status are incomplete/evaluator_unavailable until their evaluators exist. 102 rows cover all possible operation/stage classes, so rows are never truncated.",
+  "input": {
+    "fixture": {
+      "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+      "now_utc_ms": 1100000,
+      "principals": {
+        "operator": {
+          "kind": "operator",
+          "id": "op_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ]
+        },
+        "other_operator": {
+          "kind": "operator",
+          "id": "op_1123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ]
+        },
+        "observer": {
+          "kind": "observer",
+          "id": "obs_0123456789ABCDEFGHJKMNPQRS",
+          "operator": "op_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ]
+        },
+        "observer2": {
+          "kind": "observer",
+          "id": "obs_1123456789ABCDEFGHJKMNPQRS",
+          "operator": "op_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ]
+        },
+        "driver": {
+          "kind": "driver",
+          "id": "drv_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ]
+        },
+        "foreign_observer": {
+          "kind": "observer",
+          "id": "obs_3123456789ABCDEFGHJKMNPQRS",
+          "operator": "op_1123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ]
+        },
+        "unscoped_observer": {
+          "kind": "observer",
+          "id": "obs_4123456789ABCDEFGHJKMNPQRS",
+          "operator": "op_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": []
+        }
+      },
+      "windows": [
+        {
+          "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
+          "opened_at": 1000000,
+          "policy_revision": 3,
+          "control_revision": 2,
+          "mode_revision": 1,
+          "trust": {
+            "host": "sandboxed",
+            "operator_approved_baseline": true,
+            "members_sandboxed": true
+          },
+          "comparator_version": "shadow-comparator/1",
+          "baseline_trusted": true,
+          "control_rollback": false,
+          "observer": "obs_0123456789ABCDEFGHJKMNPQRS",
+          "state": "closed",
+          "open_operation_id": "open-window-1",
+          "captures": [
+            {
+              "run_id": "run-1",
+              "count": 12,
+              "min_ordinal": 1,
+              "max_ordinal": 14,
+              "ordinal_gaps": 2
+            }
+          ],
+          "captures_truncated": false,
+          "closed_at": 1200000,
+          "close_operation_id": "close-window-1"
+        },
+        {
+          "window_id": "win_2123456789ABCDEFGHJKMNPQRS",
+          "opened_at": 1050000,
+          "policy_revision": 3,
+          "control_revision": 2,
+          "mode_revision": 1,
+          "trust": {
+            "host": "sandboxed",
+            "operator_approved_baseline": true,
+            "members_sandboxed": true
+          },
+          "comparator_version": "shadow-comparator/1",
+          "baseline_trusted": true,
+          "control_rollback": false,
+          "observer": "obs_0123456789ABCDEFGHJKMNPQRS",
+          "state": "closed",
+          "open_operation_id": "open-window-3",
+          "captures": [],
+          "captures_truncated": false,
+          "closed_at": 1200000,
+          "close_operation_id": "close-window-3"
+        }
+      ]
+    },
+    "steps": [
+      {
+        "name": "report_full",
+        "caller": "operator",
+        "method": "shadow.report",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "window_id": "win_0123456789ABCDEFGHJKMNPQRS"
+        }
+      },
+      {
+        "name": "report_no_evidence",
+        "caller": "operator",
+        "method": "shadow.report",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "window_id": "win_2123456789ABCDEFGHJKMNPQRS"
+        }
+      },
+      {
+        "name": "report_observer_forbidden",
+        "caller": "observer",
+        "method": "shadow.report",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "window_id": "win_0123456789ABCDEFGHJKMNPQRS"
+        }
+      },
+      {
+        "name": "stages_page_and_filters",
+        "caller": "operator",
+        "method": "shadow.stages",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
+          "operation": "direct_send",
+          "stage": "submit",
+          "classification": "mismatch",
+          "limit": 200
+        }
+      }
+    ]
+  },
+  "expected": {
+    "step_expectations": [
+      {
+        "name": "report_full",
+        "result": {
+          "window": {
+            "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
+            "opened_at": 1000000,
+            "policy_revision": 3,
+            "control_revision": 2,
+            "mode_revision": 1,
+            "trust": {
+              "host": "sandboxed",
+              "operator_approved_baseline": true,
+              "members_sandboxed": true
+            },
+            "comparator_version": "shadow-comparator/1",
+            "baseline_trusted": true,
+            "control_rollback": false,
+            "observer": "obs_0123456789ABCDEFGHJKMNPQRS",
+            "state": "closed",
+            "open_operation_id": "open-window-1",
+            "captures": [
+              {
+                "run_id": "run-1",
+                "count": 12,
+                "min_ordinal": 1,
+                "max_ordinal": 14,
+                "ordinal_gaps": 2
+              }
+            ],
+            "captures_truncated": false,
+            "closed_at": 1200000,
+            "close_operation_id": "close-window-1"
+          },
+          "rows": [
+            {
+              "operation": "direct_send",
+              "stage": "submit",
+              "counts": {
+                "match": 10,
+                "expected_difference": 2,
+                "mismatch": 1,
+                "incomplete": 1,
+                "missing": 3,
+                "late": 1,
+                "expired": 0,
+                "dropped": 2,
+                "by_code": {
+                  "round_robin_order": 2,
+                  "alias_reused": 1,
+                  "facts_missing": 1,
+                  "score_gap": 3
+                },
+                "no_evidence": false,
+                "codes_truncated": false
+              }
+            },
+            {
+              "operation": "feed",
+              "stage": "outcome",
+              "counts": {
+                "match": 0,
+                "expected_difference": 0,
+                "mismatch": 0,
+                "incomplete": 5,
+                "missing": 0,
+                "late": 0,
+                "expired": 0,
+                "dropped": 0,
+                "by_code": {
+                  "evaluator_unavailable": 5
+                },
+                "no_evidence": false,
+                "codes_truncated": false
+              }
+            },
+            {
+              "operation": "status",
+              "stage": "outcome",
+              "counts": {
+                "match": 0,
+                "expected_difference": 0,
+                "mismatch": 0,
+                "incomplete": 5,
+                "missing": 0,
+                "late": 0,
+                "expired": 0,
+                "dropped": 0,
+                "by_code": {
+                  "evaluator_unavailable": 5
+                },
+                "no_evidence": false,
+                "codes_truncated": false
+              }
+            },
+            {
+              "operation": "agent_open",
+              "stage": "outcome",
+              "counts": {
+                "match": 0,
+                "expected_difference": 0,
+                "mismatch": 0,
+                "incomplete": 0,
+                "missing": 0,
+                "late": 0,
+                "expired": 0,
+                "dropped": 0,
+                "by_code": {},
+                "no_evidence": true,
+                "codes_truncated": false
+              }
+            }
+          ],
+          "gaps": [
+            {
+              "source": "observer",
+              "reason": "queue_overflow",
+              "count": 5,
+              "from": 1000000,
+              "to": 1040000
+            },
+            {
+              "source": "kernel",
+              "reason": "rate_limit",
+              "count": 3,
+              "from": 1000000,
+              "to": 1050000
+            }
+          ],
+          "gaps_truncated": false
+        }
+      },
+      {
+        "name": "report_no_evidence",
+        "result": {
+          "window": {
+            "window_id": "win_2123456789ABCDEFGHJKMNPQRS",
+            "opened_at": 1050000,
+            "policy_revision": 3,
+            "control_revision": 2,
+            "mode_revision": 1,
+            "trust": {
+              "host": "sandboxed",
+              "operator_approved_baseline": true,
+              "members_sandboxed": true
+            },
+            "comparator_version": "shadow-comparator/1",
+            "baseline_trusted": true,
+            "control_rollback": false,
+            "observer": "obs_0123456789ABCDEFGHJKMNPQRS",
+            "state": "closed",
+            "open_operation_id": "open-window-3",
+            "captures": [],
+            "captures_truncated": false,
+            "closed_at": 1200000,
+            "close_operation_id": "close-window-3"
+          },
+          "rows": [
+            {
+              "operation": "direct_send",
+              "stage": "submit",
+              "counts": {
+                "match": 0,
+                "expected_difference": 0,
+                "mismatch": 0,
+                "incomplete": 0,
+                "missing": 0,
+                "late": 0,
+                "expired": 0,
+                "dropped": 0,
+                "by_code": {},
+                "no_evidence": true,
+                "codes_truncated": false
+              }
+            }
+          ],
+          "gaps": [],
+          "gaps_truncated": false
+        }
+      },
+      {
+        "name": "report_observer_forbidden",
+        "error_code": "forbidden"
+      },
+      {
+        "name": "stages_page_and_filters",
+        "result": {
+          "stages": [
+            {
+              "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
+              "observation_id": "observation-1",
+              "attempt_id": "attempt-1",
+              "operation": "direct_send",
+              "stage": "submit",
+              "observed_at": 1050000,
+              "recorded_at": 1100000,
+              "policy_revision": 3,
+              "native": {
+                "outcome": "allow",
+                "cause": "score_gap"
+              },
+              "kernel": {
+                "outcome": "deny",
+                "cause": "score_gap"
+              },
+              "classification": {
+                "kind": "mismatch",
+                "code": "score_gap"
+              },
+              "comparator_version": "shadow-comparator/1",
+              "fact_high_water": 2,
+              "capture": {
+                "run_id": "run-1",
+                "ordinal": 1
+              },
+              "observer": "obs_0123456789ABCDEFGHJKMNPQRS",
+              "native_alias": 7,
+              "simulated_seq": 1
+            }
+          ],
+          "next_cursor": "cursor_page_2"
+        }
+      }
+    ],
+    "report_caps": {
+      "rows": 102,
+      "gaps": 256,
+      "codes_per_row": 256
+    },
+    "max_possible_row_classes": 85,
+    "gaps_truncated_case": {
+      "gaps": 256,
+      "gaps_truncated": true
+    },
+    "codes_truncated_case": {
+      "codes": 256,
+      "codes_truncated": true
+    },
+    "observer_never_sees_classification": true
+  }
+}

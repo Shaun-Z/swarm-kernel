@@ -1,0 +1,296 @@
+{
+  "id": "shadow-gap-idempotency-and-reporting",
+  "spec_section": "13.4, 13.6",
+  "applies_to": "kernel",
+  "description": "SPEC \u00a713.4 \u2014 shadow.gap is idempotent per (window, gap_id): same content duplicate, different content conflict; count may be 0; unknown window and other observer are not_found; an exhausted shadow queue share answers busy; reports list observer-declared gaps separately from kernel-counted gaps.",
+  "input": {
+    "fixture": {
+      "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+      "now_utc_ms": 1100000,
+      "principals": {
+        "operator": {
+          "kind": "operator",
+          "id": "op_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ]
+        },
+        "other_operator": {
+          "kind": "operator",
+          "id": "op_1123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ]
+        },
+        "observer": {
+          "kind": "observer",
+          "id": "obs_0123456789ABCDEFGHJKMNPQRS",
+          "operator": "op_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ]
+        },
+        "observer2": {
+          "kind": "observer",
+          "id": "obs_1123456789ABCDEFGHJKMNPQRS",
+          "operator": "op_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ]
+        },
+        "driver": {
+          "kind": "driver",
+          "id": "drv_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ]
+        },
+        "foreign_observer": {
+          "kind": "observer",
+          "id": "obs_3123456789ABCDEFGHJKMNPQRS",
+          "operator": "op_1123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ]
+        },
+        "unscoped_observer": {
+          "kind": "observer",
+          "id": "obs_4123456789ABCDEFGHJKMNPQRS",
+          "operator": "op_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": []
+        }
+      },
+      "windows": [
+        {
+          "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
+          "opened_at": 1000000,
+          "policy_revision": 3,
+          "control_revision": 2,
+          "mode_revision": 1,
+          "trust": {
+            "host": "sandboxed",
+            "operator_approved_baseline": true,
+            "members_sandboxed": true
+          },
+          "comparator_version": "shadow-comparator/1",
+          "baseline_trusted": true,
+          "control_rollback": false,
+          "observer": "obs_0123456789ABCDEFGHJKMNPQRS",
+          "state": "open",
+          "open_operation_id": "open-window-1",
+          "captures": [
+            {
+              "run_id": "run-1",
+              "count": 5,
+              "min_ordinal": 1,
+              "max_ordinal": 8,
+              "ordinal_gaps": 2
+            }
+          ],
+          "captures_truncated": false
+        }
+      ]
+    },
+    "steps": [
+      {
+        "name": "gap_recorded",
+        "caller": "observer",
+        "method": "shadow.gap",
+        "params": {
+          "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
+          "gap_id": "gap-1",
+          "reason": "queue_overflow",
+          "count": 5,
+          "from": 1000000,
+          "to": 1040000
+        }
+      },
+      {
+        "name": "gap_duplicate_same_content",
+        "caller": "observer",
+        "method": "shadow.gap",
+        "params": {
+          "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
+          "gap_id": "gap-1",
+          "reason": "queue_overflow",
+          "count": 5,
+          "from": 1000000,
+          "to": 1040000
+        }
+      },
+      {
+        "name": "gap_conflict_different_content",
+        "caller": "observer",
+        "method": "shadow.gap",
+        "params": {
+          "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
+          "gap_id": "gap-1",
+          "reason": "queue_overflow",
+          "count": 6,
+          "from": 1000000,
+          "to": 1040000
+        }
+      },
+      {
+        "name": "gap_count_zero_allowed",
+        "caller": "observer",
+        "method": "shadow.gap",
+        "params": {
+          "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
+          "gap_id": "gap-2",
+          "reason": "restart",
+          "count": 0,
+          "from": 1040001,
+          "to": 1040001
+        }
+      },
+      {
+        "name": "gap_unknown_window",
+        "caller": "observer",
+        "method": "shadow.gap",
+        "params": {
+          "window_id": "win_6123456789ABCDEFGHJKMNPQRS",
+          "gap_id": "gap-3",
+          "reason": "other",
+          "count": 1,
+          "from": 1000000,
+          "to": 1000001
+        }
+      },
+      {
+        "name": "gap_other_observer",
+        "caller": "observer2",
+        "method": "shadow.gap",
+        "params": {
+          "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
+          "gap_id": "gap-4",
+          "reason": "other",
+          "count": 1,
+          "from": 1000000,
+          "to": 1000001
+        }
+      },
+      {
+        "name": "gap_queue_share_exhausted",
+        "caller": "observer",
+        "method": "shadow.gap",
+        "params": {
+          "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
+          "gap_id": "gap-5",
+          "reason": "other",
+          "count": 1,
+          "from": 1000000,
+          "to": 1000001
+        },
+        "synthetic": {
+          "shadow_queue_slots_in_use": 256
+        }
+      },
+      {
+        "name": "report_lists_gap_sources",
+        "caller": "operator",
+        "method": "shadow.report",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "window_id": "win_0123456789ABCDEFGHJKMNPQRS"
+        }
+      }
+    ]
+  },
+  "expected": {
+    "step_expectations": [
+      {
+        "name": "gap_recorded",
+        "result": {
+          "status": "recorded"
+        }
+      },
+      {
+        "name": "gap_duplicate_same_content",
+        "result": {
+          "status": "duplicate"
+        }
+      },
+      {
+        "name": "gap_conflict_different_content",
+        "error_code": "conflict"
+      },
+      {
+        "name": "gap_count_zero_allowed",
+        "result": {
+          "status": "recorded"
+        }
+      },
+      {
+        "name": "gap_unknown_window",
+        "error_code": "not_found"
+      },
+      {
+        "name": "gap_other_observer",
+        "error_code": "not_found"
+      },
+      {
+        "name": "gap_queue_share_exhausted",
+        "error_code": "busy"
+      },
+      {
+        "name": "report_lists_gap_sources",
+        "result": {
+          "window": {
+            "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
+            "opened_at": 1000000,
+            "policy_revision": 3,
+            "control_revision": 2,
+            "mode_revision": 1,
+            "trust": {
+              "host": "sandboxed",
+              "operator_approved_baseline": true,
+              "members_sandboxed": true
+            },
+            "comparator_version": "shadow-comparator/1",
+            "baseline_trusted": true,
+            "control_rollback": false,
+            "observer": "obs_0123456789ABCDEFGHJKMNPQRS",
+            "state": "open",
+            "open_operation_id": "open-window-1",
+            "captures": [
+              {
+                "run_id": "run-1",
+                "count": 5,
+                "min_ordinal": 1,
+                "max_ordinal": 8,
+                "ordinal_gaps": 2
+              }
+            ],
+            "captures_truncated": false
+          },
+          "rows": [],
+          "gaps": [
+            {
+              "source": "observer",
+              "reason": "queue_overflow",
+              "count": 5,
+              "from": 1000000,
+              "to": 1040000
+            },
+            {
+              "source": "observer",
+              "reason": "restart",
+              "count": 0,
+              "from": 1040001,
+              "to": 1040001
+            },
+            {
+              "source": "kernel",
+              "reason": "score_gap",
+              "count": 2,
+              "from": 1000000,
+              "to": 1050000
+            }
+          ],
+          "gaps_truncated": false
+        }
+      }
+    ]
+  }
+}

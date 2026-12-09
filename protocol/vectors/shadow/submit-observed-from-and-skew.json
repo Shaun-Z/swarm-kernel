@@ -1,0 +1,320 @@
+{
+  "id": "shadow-submit-observed-from-and-skew",
+  "spec_section": "13.3, 13.4",
+  "applies_to": "kernel",
+  "description": "SPEC \u00a713.3/\u00a713.4 \u2014 observed_from is optional and at most 600,000 ms before the open; observations captured from it are accepted so the baseline Apply can be paired; observed_at must lie within the default 60,000 ms skew of the window and receive time, otherwise refused observed_at_out_of_range; the kernel stores observed_at and recorded_at.",
+  "input": {
+    "fixture": {
+      "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+      "now_utc_ms": 1100000,
+      "principals": {
+        "operator": {
+          "kind": "operator",
+          "id": "op_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ]
+        },
+        "other_operator": {
+          "kind": "operator",
+          "id": "op_1123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ]
+        },
+        "observer": {
+          "kind": "observer",
+          "id": "obs_0123456789ABCDEFGHJKMNPQRS",
+          "operator": "op_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ]
+        },
+        "observer2": {
+          "kind": "observer",
+          "id": "obs_1123456789ABCDEFGHJKMNPQRS",
+          "operator": "op_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ]
+        },
+        "driver": {
+          "kind": "driver",
+          "id": "drv_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ]
+        },
+        "foreign_observer": {
+          "kind": "observer",
+          "id": "obs_3123456789ABCDEFGHJKMNPQRS",
+          "operator": "op_1123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ]
+        },
+        "unscoped_observer": {
+          "kind": "observer",
+          "id": "obs_4123456789ABCDEFGHJKMNPQRS",
+          "operator": "op_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": []
+        }
+      },
+      "windows": [
+        {
+          "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
+          "opened_at": 1000000,
+          "policy_revision": 3,
+          "control_revision": 2,
+          "mode_revision": 1,
+          "trust": {
+            "host": "sandboxed",
+            "operator_approved_baseline": true,
+            "members_sandboxed": true
+          },
+          "comparator_version": "shadow-comparator/1",
+          "baseline_trusted": true,
+          "control_rollback": false,
+          "observer": "obs_0123456789ABCDEFGHJKMNPQRS",
+          "state": "open",
+          "open_operation_id": "open-window-1",
+          "captures": [],
+          "captures_truncated": false
+        },
+        {
+          "window_id": "win_1123456789ABCDEFGHJKMNPQRS",
+          "opened_at": 1100000,
+          "policy_revision": 3,
+          "control_revision": 2,
+          "mode_revision": 1,
+          "trust": {
+            "host": "sandboxed",
+            "operator_approved_baseline": true,
+            "members_sandboxed": true
+          },
+          "comparator_version": "shadow-comparator/1",
+          "baseline_trusted": true,
+          "control_rollback": false,
+          "observer": "obs_0123456789ABCDEFGHJKMNPQRS",
+          "state": "open",
+          "open_operation_id": "open-window-2",
+          "captures": [],
+          "captures_truncated": false
+        }
+      ]
+    },
+    "steps": [
+      {
+        "name": "omit_observed_from_accepts_at_open_minus_skew",
+        "caller": "observer",
+        "method": "shadow.submit",
+        "params": {
+          "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
+          "observations": [
+            {
+              "observation_id": "skew-1",
+              "observed_at": 940000,
+              "capture": {
+                "run_id": "run-1",
+                "ordinal": 1
+              },
+              "kind": "stage",
+              "attempt_id": "attempt-s1",
+              "operation": "direct_send",
+              "stage": "submit",
+              "policy_revision": 3,
+              "native": {
+                "outcome": "allow"
+              },
+              "data": {}
+            }
+          ]
+        }
+      },
+      {
+        "name": "omit_observed_from_rejects_one_ms_earlier",
+        "caller": "observer",
+        "method": "shadow.submit",
+        "params": {
+          "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
+          "observations": [
+            {
+              "observation_id": "skew-2",
+              "observed_at": 939999,
+              "capture": {
+                "run_id": "run-1",
+                "ordinal": 1
+              },
+              "kind": "stage",
+              "attempt_id": "attempt-s2",
+              "operation": "direct_send",
+              "stage": "submit",
+              "policy_revision": 3,
+              "native": {
+                "outcome": "allow"
+              },
+              "data": {}
+            }
+          ]
+        }
+      },
+      {
+        "name": "observed_from_accepts_capture_before_open",
+        "caller": "observer",
+        "method": "shadow.window.open",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "observer": "obs_0123456789ABCDEFGHJKMNPQRS",
+          "operation_id": "open-window-from",
+          "policy_revision": 3,
+          "control_revision": 2,
+          "mode_revision": 1,
+          "trust": {
+            "host": "sandboxed",
+            "operator_approved_baseline": true,
+            "members_sandboxed": true
+          },
+          "observed_from": 400000
+        }
+      },
+      {
+        "name": "open_observed_from_one_ms_beyond_limit",
+        "caller": "operator",
+        "method": "shadow.window.open",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "observer": "obs_0123456789ABCDEFGHJKMNPQRS",
+          "operation_id": "open-window-bad-from",
+          "policy_revision": 3,
+          "control_revision": 2,
+          "mode_revision": 1,
+          "trust": {
+            "host": "sandboxed",
+            "operator_approved_baseline": true,
+            "members_sandboxed": true
+          },
+          "observed_from": 399999
+        }
+      },
+      {
+        "name": "observed_at_future_within_skew",
+        "caller": "observer",
+        "method": "shadow.submit",
+        "params": {
+          "window_id": "win_1123456789ABCDEFGHJKMNPQRS",
+          "observations": [
+            {
+              "observation_id": "skew-3",
+              "observed_at": 1160000,
+              "capture": {
+                "run_id": "run-1",
+                "ordinal": 1
+              },
+              "kind": "stage",
+              "attempt_id": "attempt-s3",
+              "operation": "direct_send",
+              "stage": "submit",
+              "policy_revision": 3,
+              "native": {
+                "outcome": "allow"
+              },
+              "data": {}
+            }
+          ]
+        }
+      },
+      {
+        "name": "observed_at_future_beyond_skew",
+        "caller": "observer",
+        "method": "shadow.submit",
+        "params": {
+          "window_id": "win_1123456789ABCDEFGHJKMNPQRS",
+          "observations": [
+            {
+              "observation_id": "skew-4",
+              "observed_at": 1160001,
+              "capture": {
+                "run_id": "run-1",
+                "ordinal": 1
+              },
+              "kind": "stage",
+              "attempt_id": "attempt-s4",
+              "operation": "direct_send",
+              "stage": "submit",
+              "policy_revision": 3,
+              "native": {
+                "outcome": "allow"
+              },
+              "data": {}
+            }
+          ]
+        }
+      }
+    ]
+  },
+  "expected": {
+    "step_expectations": [
+      {
+        "name": "omit_observed_from_accepts_at_open_minus_skew",
+        "result": {
+          "results": [
+            {
+              "observation_id": "skew-1",
+              "status": "recorded"
+            }
+          ]
+        }
+      },
+      {
+        "name": "omit_observed_from_rejects_one_ms_earlier",
+        "result": {
+          "results": [
+            {
+              "observation_id": "skew-2",
+              "status": "refused",
+              "reason": "observed_at_out_of_range"
+            }
+          ]
+        }
+      },
+      {
+        "name": "observed_from_accepts_capture_before_open",
+        "result": {
+          "window_id": "win_3123456789ABCDEFGHJKMNPQRS",
+          "opened_at": 1100000
+        }
+      },
+      {
+        "name": "open_observed_from_one_ms_beyond_limit",
+        "error_code": "invalid_params"
+      },
+      {
+        "name": "observed_at_future_within_skew",
+        "result": {
+          "results": [
+            {
+              "observation_id": "skew-3",
+              "status": "recorded"
+            }
+          ]
+        }
+      },
+      {
+        "name": "observed_at_future_beyond_skew",
+        "result": {
+          "results": [
+            {
+              "observation_id": "skew-4",
+              "status": "refused",
+              "reason": "observed_at_out_of_range"
+            }
+          ]
+        }
+      }
+    ],
+    "stores_both_timestamps": [
+      "observed_at",
+      "recorded_at"
+    ]
+  }
+}

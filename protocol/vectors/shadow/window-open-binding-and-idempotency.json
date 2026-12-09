@@ -1,0 +1,247 @@
+{
+  "id": "shadow-window-open-binding-and-idempotency",
+  "spec_section": "13.3",
+  "applies_to": "kernel",
+  "description": "SPEC \u00a713.3 \u2014 an operator opens a window bound to one observer under that operator, with the current policy revision; the call is idempotent per operation_id, a second open closes the previous window in the same transaction, a foreign or revoked observer is not_found, a stale policy revision is conflict, and a non-operator is forbidden. [V1-SEC-03, ATK-002]",
+  "input": {
+    "fixture": {
+      "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+      "now_utc_ms": 1100000,
+      "principals": {
+        "operator": {
+          "kind": "operator",
+          "id": "op_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ]
+        },
+        "other_operator": {
+          "kind": "operator",
+          "id": "op_1123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ]
+        },
+        "observer": {
+          "kind": "observer",
+          "id": "obs_0123456789ABCDEFGHJKMNPQRS",
+          "operator": "op_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ]
+        },
+        "observer2": {
+          "kind": "observer",
+          "id": "obs_1123456789ABCDEFGHJKMNPQRS",
+          "operator": "op_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ]
+        },
+        "driver": {
+          "kind": "driver",
+          "id": "drv_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ]
+        },
+        "foreign_observer": {
+          "kind": "observer",
+          "id": "obs_3123456789ABCDEFGHJKMNPQRS",
+          "operator": "op_1123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ]
+        },
+        "unscoped_observer": {
+          "kind": "observer",
+          "id": "obs_4123456789ABCDEFGHJKMNPQRS",
+          "operator": "op_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": []
+        }
+      }
+    },
+    "steps": [
+      {
+        "name": "open_window",
+        "caller": "operator",
+        "method": "shadow.window.open",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "observer": "obs_0123456789ABCDEFGHJKMNPQRS",
+          "operation_id": "open-window-1",
+          "policy_revision": 3,
+          "control_revision": 2,
+          "mode_revision": 1,
+          "trust": {
+            "host": "sandboxed",
+            "operator_approved_baseline": true,
+            "members_sandboxed": true
+          },
+          "observed_from": 940000
+        }
+      },
+      {
+        "name": "open_idempotent_repeat",
+        "caller": "operator",
+        "method": "shadow.window.open",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "observer": "obs_0123456789ABCDEFGHJKMNPQRS",
+          "operation_id": "open-window-1",
+          "policy_revision": 3,
+          "control_revision": 2,
+          "mode_revision": 1,
+          "trust": {
+            "host": "sandboxed",
+            "operator_approved_baseline": true,
+            "members_sandboxed": true
+          },
+          "observed_from": 940000
+        }
+      },
+      {
+        "name": "open_second_window_closes_previous",
+        "caller": "operator",
+        "method": "shadow.window.open",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "observer": "obs_1123456789ABCDEFGHJKMNPQRS",
+          "operation_id": "open-window-2",
+          "policy_revision": 3,
+          "control_revision": 2,
+          "mode_revision": 1,
+          "trust": {
+            "host": "sandboxed",
+            "operator_approved_baseline": true,
+            "members_sandboxed": true
+          },
+          "observed_from": 940000
+        }
+      },
+      {
+        "name": "open_with_foreign_observer",
+        "caller": "operator",
+        "method": "shadow.window.open",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "observer": "obs_3123456789ABCDEFGHJKMNPQRS",
+          "operation_id": "open-window-3",
+          "policy_revision": 3,
+          "control_revision": 2,
+          "mode_revision": 1,
+          "trust": {
+            "host": "sandboxed",
+            "operator_approved_baseline": true,
+            "members_sandboxed": true
+          },
+          "observed_from": 940000
+        }
+      },
+      {
+        "name": "open_with_stale_policy_revision",
+        "caller": "operator",
+        "method": "shadow.window.open",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "observer": "obs_0123456789ABCDEFGHJKMNPQRS",
+          "operation_id": "open-window-4",
+          "policy_revision": 2,
+          "control_revision": 2,
+          "mode_revision": 1,
+          "trust": {
+            "host": "sandboxed",
+            "operator_approved_baseline": true,
+            "members_sandboxed": true
+          },
+          "observed_from": 940000
+        }
+      },
+      {
+        "name": "open_by_driver_forbidden",
+        "caller": "driver",
+        "method": "shadow.window.open",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "observer": "obs_0123456789ABCDEFGHJKMNPQRS",
+          "operation_id": "open-window-1",
+          "policy_revision": 3,
+          "control_revision": 2,
+          "mode_revision": 1,
+          "trust": {
+            "host": "sandboxed",
+            "operator_approved_baseline": true,
+            "members_sandboxed": true
+          },
+          "observed_from": 940000
+        }
+      },
+      {
+        "name": "open_with_observed_from_beyond_600000",
+        "caller": "operator",
+        "method": "shadow.window.open",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "observer": "obs_0123456789ABCDEFGHJKMNPQRS",
+          "operation_id": "open-window-5",
+          "policy_revision": 3,
+          "control_revision": 2,
+          "mode_revision": 1,
+          "trust": {
+            "host": "sandboxed",
+            "operator_approved_baseline": true,
+            "members_sandboxed": true
+          },
+          "observed_from": 339999
+        }
+      }
+    ]
+  },
+  "expected": {
+    "step_expectations": [
+      {
+        "name": "open_window",
+        "result": {
+          "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
+          "opened_at": 1000000
+        }
+      },
+      {
+        "name": "open_idempotent_repeat",
+        "result": {
+          "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
+          "opened_at": 1000000
+        }
+      },
+      {
+        "name": "open_second_window_closes_previous",
+        "result": {
+          "window_id": "win_1123456789ABCDEFGHJKMNPQRS",
+          "opened_at": 1100000,
+          "closed_window_id": "win_0123456789ABCDEFGHJKMNPQRS"
+        }
+      },
+      {
+        "name": "open_with_foreign_observer",
+        "error_code": "not_found"
+      },
+      {
+        "name": "open_with_stale_policy_revision",
+        "error_code": "conflict"
+      },
+      {
+        "name": "open_by_driver_forbidden",
+        "error_code": "forbidden"
+      },
+      {
+        "name": "open_with_observed_from_beyond_600000",
+        "error_code": "invalid_params"
+      }
+    ],
+    "audit_events": [
+      "open_window",
+      "open_second_window_closes_previous"
+    ],
+    "no_observation_audit": true
+  }
+}

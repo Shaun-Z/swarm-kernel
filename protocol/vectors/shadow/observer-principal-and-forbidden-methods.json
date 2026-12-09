@@ -1,0 +1,157 @@
+{
+  "id": "shadow-observer-principal-and-forbidden-methods",
+  "spec_section": "13.1, 13.2",
+  "applies_to": "kernel",
+  "description": "SPEC \u00a713.2 \u2014 the 0.2 observer principal authenticates with kind observer and its operator link; it may call only shadow.submit and shadow.gap, every live method is forbidden, a fifth authenticated connection is busy, and the observer role stays reserved in a 0.1 session. [V1-SEC-03, ATK-002]",
+  "input": {
+    "notes": "Semantic cases for the future 0.2 shadow adapter; no adapter exists in P2-2 yet, so the Rust runner reports the whole area deferred.",
+    "fixture": {
+      "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+      "now_utc_ms": 1100000,
+      "principals": {
+        "operator": {
+          "kind": "operator",
+          "id": "op_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ]
+        },
+        "other_operator": {
+          "kind": "operator",
+          "id": "op_1123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ]
+        },
+        "observer": {
+          "kind": "observer",
+          "id": "obs_0123456789ABCDEFGHJKMNPQRS",
+          "operator": "op_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ]
+        },
+        "observer2": {
+          "kind": "observer",
+          "id": "obs_1123456789ABCDEFGHJKMNPQRS",
+          "operator": "op_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ]
+        },
+        "driver": {
+          "kind": "driver",
+          "id": "drv_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ]
+        },
+        "foreign_observer": {
+          "kind": "observer",
+          "id": "obs_3123456789ABCDEFGHJKMNPQRS",
+          "operator": "op_1123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ]
+        },
+        "unscoped_observer": {
+          "kind": "observer",
+          "id": "obs_4123456789ABCDEFGHJKMNPQRS",
+          "operator": "op_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": []
+        }
+      }
+    },
+    "cases": [
+      {
+        "name": "observer_auth_0_2",
+        "role": "observer",
+        "version": "0.2",
+        "auth_result": {
+          "principal": {
+            "kind": "observer",
+            "id": "obs_0123456789ABCDEFGHJKMNPQRS",
+            "operator": "op_0123456789ABCDEFGHJKMNPQRS"
+          },
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ]
+        },
+        "expected": {
+          "authenticated": true
+        }
+      },
+      {
+        "name": "observer_calls_shadow_window_open",
+        "role": "observer",
+        "version": "0.2",
+        "method": "shadow.window.open",
+        "expected": {
+          "error_code": "forbidden"
+        }
+      },
+      {
+        "name": "observer_calls_shadow_report",
+        "role": "observer",
+        "version": "0.2",
+        "method": "shadow.report",
+        "expected": {
+          "error_code": "forbidden"
+        }
+      },
+      {
+        "name": "observer_calls_message_send",
+        "role": "observer",
+        "version": "0.2",
+        "method": "message.send",
+        "expected": {
+          "error_code": "forbidden"
+        }
+      },
+      {
+        "name": "observer_calls_driver_report",
+        "role": "observer",
+        "version": "0.2",
+        "method": "driver.report",
+        "expected": {
+          "error_code": "forbidden"
+        }
+      },
+      {
+        "name": "fifth_observer_connection_closed_busy",
+        "role": "observer",
+        "version": "0.2",
+        "authenticated_connections": 4,
+        "expected": {
+          "error_code": "busy",
+          "close_connection": true
+        }
+      },
+      {
+        "name": "observer_role_reserved_in_0_1_session",
+        "role": "observer",
+        "version": "0.1",
+        "expected": {
+          "error_code": "unauthenticated",
+          "close_connection": true
+        }
+      },
+      {
+        "name": "observer_never_sees_classification",
+        "role": "observer",
+        "version": "0.2",
+        "method": "shadow.submit",
+        "expected": {
+          "result_fields_only": [
+            "observation_id",
+            "status",
+            "reason"
+          ]
+        }
+      }
+    ]
+  },
+  "expected": {
+    "all_cases_match": true
+  }
+}

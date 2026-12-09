@@ -1,0 +1,369 @@
+{
+  "id": "shadow-trust-baseline-and-evidence",
+  "spec_section": "13.3, 13.5, 13.6",
+  "applies_to": "kernel",
+  "description": "SPEC \u00a713.3/\u00a713.5/\u00a713.6 \u2014 baseline_trusted is true only when the window's policy revision was committed by the opening operator and its control revision is not lower than the previous window's; a lower control revision marks control_rollback; trust is recorded as given and closed; untrusted, rolled-back and discarded windows are reported separately and never count as gate evidence; observer inputs are not tamper-proof.",
+  "input": {
+    "fixture": {
+      "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+      "now_utc_ms": 1100000,
+      "principals": {
+        "operator": {
+          "kind": "operator",
+          "id": "op_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ]
+        },
+        "other_operator": {
+          "kind": "operator",
+          "id": "op_1123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ]
+        },
+        "observer": {
+          "kind": "observer",
+          "id": "obs_0123456789ABCDEFGHJKMNPQRS",
+          "operator": "op_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ]
+        },
+        "observer2": {
+          "kind": "observer",
+          "id": "obs_1123456789ABCDEFGHJKMNPQRS",
+          "operator": "op_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ]
+        },
+        "driver": {
+          "kind": "driver",
+          "id": "drv_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ]
+        },
+        "foreign_observer": {
+          "kind": "observer",
+          "id": "obs_3123456789ABCDEFGHJKMNPQRS",
+          "operator": "op_1123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ]
+        },
+        "unscoped_observer": {
+          "kind": "observer",
+          "id": "obs_4123456789ABCDEFGHJKMNPQRS",
+          "operator": "op_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": []
+        }
+      },
+      "windows": [
+        {
+          "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
+          "opened_at": 1000000,
+          "policy_revision": 3,
+          "control_revision": 3,
+          "mode_revision": 1,
+          "trust": {
+            "host": "sandboxed",
+            "operator_approved_baseline": true,
+            "members_sandboxed": true
+          },
+          "comparator_version": "shadow-comparator/1",
+          "baseline_trusted": true,
+          "control_rollback": false,
+          "observer": "obs_0123456789ABCDEFGHJKMNPQRS",
+          "state": "closed",
+          "open_operation_id": "open-window-1",
+          "captures": [],
+          "captures_truncated": false,
+          "closed_at": 1200000,
+          "close_operation_id": "close-window-1"
+        },
+        {
+          "window_id": "win_1123456789ABCDEFGHJKMNPQRS",
+          "opened_at": 1050000,
+          "policy_revision": 3,
+          "control_revision": 2,
+          "mode_revision": 1,
+          "trust": {
+            "host": "sandboxed",
+            "operator_approved_baseline": true,
+            "members_sandboxed": true
+          },
+          "comparator_version": "shadow-comparator/1",
+          "baseline_trusted": true,
+          "control_rollback": true,
+          "observer": "obs_0123456789ABCDEFGHJKMNPQRS",
+          "state": "closed",
+          "open_operation_id": "open-window-1",
+          "captures": [],
+          "captures_truncated": false,
+          "closed_at": 1200000,
+          "close_operation_id": "close-window-2"
+        },
+        {
+          "window_id": "win_2123456789ABCDEFGHJKMNPQRS",
+          "opened_at": 1060000,
+          "policy_revision": 3,
+          "control_revision": 1,
+          "mode_revision": 1,
+          "trust": {
+            "host": "sandboxed",
+            "operator_approved_baseline": true,
+            "members_sandboxed": true
+          },
+          "comparator_version": "shadow-comparator/1",
+          "baseline_trusted": false,
+          "control_rollback": true,
+          "observer": "obs_0123456789ABCDEFGHJKMNPQRS",
+          "state": "closed",
+          "open_operation_id": "open-window-1",
+          "captures": [],
+          "captures_truncated": false,
+          "closed_at": 1200000,
+          "close_operation_id": "close-window-3"
+        }
+      ]
+    },
+    "steps": [
+      {
+        "name": "report_trusted_window",
+        "caller": "operator",
+        "method": "shadow.report",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "window_id": "win_0123456789ABCDEFGHJKMNPQRS"
+        }
+      },
+      {
+        "name": "report_control_rollback",
+        "caller": "operator",
+        "method": "shadow.report",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "window_id": "win_1123456789ABCDEFGHJKMNPQRS"
+        }
+      },
+      {
+        "name": "report_untrusted_baseline",
+        "caller": "operator",
+        "method": "shadow.report",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "window_id": "win_2123456789ABCDEFGHJKMNPQRS"
+        }
+      },
+      {
+        "name": "open_with_free_text_trust",
+        "caller": "operator",
+        "method": "shadow.window.open",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "observer": "obs_0123456789ABCDEFGHJKMNPQRS",
+          "operation_id": "open-window-trust",
+          "policy_revision": 3,
+          "control_revision": 2,
+          "mode_revision": 1,
+          "trust": {
+            "host": "sandboxed",
+            "operator_approved_baseline": true,
+            "members_sandboxed": true,
+            "note": "host judged safe"
+          },
+          "observed_from": 940000
+        },
+        "schema_invalid": true
+      },
+      {
+        "name": "list_reports_all_states",
+        "caller": "operator",
+        "method": "shadow.windows",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS"
+        }
+      }
+    ]
+  },
+  "expected": {
+    "step_expectations": [
+      {
+        "name": "report_trusted_window",
+        "result": {
+          "window": {
+            "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
+            "opened_at": 1000000,
+            "policy_revision": 3,
+            "control_revision": 3,
+            "mode_revision": 1,
+            "trust": {
+              "host": "sandboxed",
+              "operator_approved_baseline": true,
+              "members_sandboxed": true
+            },
+            "comparator_version": "shadow-comparator/1",
+            "baseline_trusted": true,
+            "control_rollback": false,
+            "observer": "obs_0123456789ABCDEFGHJKMNPQRS",
+            "state": "closed",
+            "open_operation_id": "open-window-1",
+            "captures": [],
+            "captures_truncated": false,
+            "closed_at": 1200000,
+            "close_operation_id": "close-window-1"
+          },
+          "rows": [],
+          "gaps": [],
+          "gaps_truncated": false
+        }
+      },
+      {
+        "name": "report_control_rollback",
+        "result": {
+          "window": {
+            "window_id": "win_1123456789ABCDEFGHJKMNPQRS",
+            "opened_at": 1050000,
+            "policy_revision": 3,
+            "control_revision": 2,
+            "mode_revision": 1,
+            "trust": {
+              "host": "sandboxed",
+              "operator_approved_baseline": true,
+              "members_sandboxed": true
+            },
+            "comparator_version": "shadow-comparator/1",
+            "baseline_trusted": true,
+            "control_rollback": true,
+            "observer": "obs_0123456789ABCDEFGHJKMNPQRS",
+            "state": "closed",
+            "open_operation_id": "open-window-1",
+            "captures": [],
+            "captures_truncated": false,
+            "closed_at": 1200000,
+            "close_operation_id": "close-window-2"
+          },
+          "rows": [],
+          "gaps": [],
+          "gaps_truncated": false
+        }
+      },
+      {
+        "name": "report_untrusted_baseline",
+        "result": {
+          "window": {
+            "window_id": "win_2123456789ABCDEFGHJKMNPQRS",
+            "opened_at": 1060000,
+            "policy_revision": 3,
+            "control_revision": 1,
+            "mode_revision": 1,
+            "trust": {
+              "host": "sandboxed",
+              "operator_approved_baseline": true,
+              "members_sandboxed": true
+            },
+            "comparator_version": "shadow-comparator/1",
+            "baseline_trusted": false,
+            "control_rollback": true,
+            "observer": "obs_0123456789ABCDEFGHJKMNPQRS",
+            "state": "closed",
+            "open_operation_id": "open-window-1",
+            "captures": [],
+            "captures_truncated": false,
+            "closed_at": 1200000,
+            "close_operation_id": "close-window-3"
+          },
+          "rows": [],
+          "gaps": [],
+          "gaps_truncated": false
+        }
+      },
+      {
+        "name": "open_with_free_text_trust",
+        "error_code": "invalid_params"
+      },
+      {
+        "name": "list_reports_all_states",
+        "result": {
+          "windows": [
+            {
+              "window_id": "win_2123456789ABCDEFGHJKMNPQRS",
+              "opened_at": 1060000,
+              "policy_revision": 3,
+              "control_revision": 1,
+              "mode_revision": 1,
+              "trust": {
+                "host": "sandboxed",
+                "operator_approved_baseline": true,
+                "members_sandboxed": true
+              },
+              "comparator_version": "shadow-comparator/1",
+              "baseline_trusted": false,
+              "control_rollback": true,
+              "observer": "obs_0123456789ABCDEFGHJKMNPQRS",
+              "state": "closed",
+              "open_operation_id": "open-window-1",
+              "captures": [],
+              "captures_truncated": false,
+              "closed_at": 1200000,
+              "close_operation_id": "close-window-3"
+            },
+            {
+              "window_id": "win_1123456789ABCDEFGHJKMNPQRS",
+              "opened_at": 1050000,
+              "policy_revision": 3,
+              "control_revision": 2,
+              "mode_revision": 1,
+              "trust": {
+                "host": "sandboxed",
+                "operator_approved_baseline": true,
+                "members_sandboxed": true
+              },
+              "comparator_version": "shadow-comparator/1",
+              "baseline_trusted": true,
+              "control_rollback": true,
+              "observer": "obs_0123456789ABCDEFGHJKMNPQRS",
+              "state": "closed",
+              "open_operation_id": "open-window-1",
+              "captures": [],
+              "captures_truncated": false,
+              "closed_at": 1200000,
+              "close_operation_id": "close-window-2"
+            },
+            {
+              "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
+              "opened_at": 1000000,
+              "policy_revision": 3,
+              "control_revision": 3,
+              "mode_revision": 1,
+              "trust": {
+                "host": "sandboxed",
+                "operator_approved_baseline": true,
+                "members_sandboxed": true
+              },
+              "comparator_version": "shadow-comparator/1",
+              "baseline_trusted": true,
+              "control_rollback": false,
+              "observer": "obs_0123456789ABCDEFGHJKMNPQRS",
+              "state": "closed",
+              "open_operation_id": "open-window-1",
+              "captures": [],
+              "captures_truncated": false,
+              "closed_at": 1200000,
+              "close_operation_id": "close-window-1"
+            }
+          ]
+        }
+      }
+    ],
+    "gate_evidence": {
+      "trusted_window": true,
+      "control_rollback": false,
+      "untrusted_baseline": false,
+      "discarded": false
+    },
+    "trust_boundary": "observer inputs are not tamper-proof; reports are evidence of agreement under the observer's account, not a tamper-proof record"
+  }
+}

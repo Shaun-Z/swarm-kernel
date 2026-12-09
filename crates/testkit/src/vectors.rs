@@ -147,6 +147,7 @@ pub fn run_with<S: crate::backend::FixtureStore>(vector: &Vector) -> Verdict {
             },
         },
         "state-machine" => run_state_machine(vector),
+        "shadow" => return Verdict::Deferred("protocol 0.2 shadow adapter not implemented yet"),
         "driver" if single_delivery_cases(&vector.input) => run_driver_cases(vector),
         "policy" | "message" | "driver" => match crate::vectors_service::run::<S>(vector) {
             Some(r) => r,
