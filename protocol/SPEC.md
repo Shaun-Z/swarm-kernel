@@ -538,7 +538,7 @@ Status: draft for phase 2 (ADR 261208-034153). Sources: the plugin-side design `
 
 ### 13.6 Reports
 
-- `shadow.report` (operator). Params: `swarm_id`, `window_id?`. Result: per (`operation`, `stage`): counts per classification and per `code`, plus `missing`, `late`, `expired` and `dropped` counts with reasons, the window's revisions and `trust`, and the gap list. Zero eligible pairs for a class is reported as `no_evidence`, never as zero mismatches.
+- `shadow.report` (operator). Params: `swarm_id`, `window_id?`. Result: per (`operation`, `stage`): counts per classification and per `code`, plus `missing`, `late`, `expired` and `dropped` counts with reasons, the window's revisions and `trust`, and the gap list. Zero eligible pairs for a class is reported as `no_evidence`, never as zero mismatches. Every (operation, stage) pair of the §13.8 table is listed in every report, with `no_evidence` where nothing was classified, so an operation that was never observed stays visible instead of vanishing.
   - `late`: `recorded_at − observed_at` above the late threshold (default 60,000 ms).
   - `missing`: a stage implied by earlier stages of the same attempt that has not arrived by the attempt's native deadline plus the late threshold, or, for stages without a native deadline, by the stage horizon (default 300,000 ms) plus the late threshold.
   - `expired`: an observation whose `observed_at` was older than the stage horizon when it arrived; it is stored but not paired.
