@@ -1,0 +1,67 @@
+# Phase 1 closing evidence — independent kernel
+
+Final for the Lead's commit and the human's review, against ADR 261208-034153 §2 **Phase 1** (the independent kernel, not connected to Paseo). Written 2026-12-09 from the committed tree and the two consecutive all-green kernel CI runs. **Phase 1 status: closed** (see the platform table and residual gaps; G1 and G2 were CI-found and are fixed/closed).
+
+- **Final commits**: `b017142` (P1-8 kernel: transport, principals, `swarm-kernel` binary/CLI; includes `P1-8.md`, `P1-9.md` and the P1-3h vector/adapter), `cf7c67c` (P1-9 TypeScript suite), `92838b1` (G1: getrandom 0.4 `OsRandom` + `RandomSource` seam for `write_discovery`) and `3c0d1c4` (G2: test-only macOS socket-option race fix). `git diff b017142 cf7c67c` touches only `server/kernel-client/` and `tests/kernel-client/`.
+- **CI history (all found by CI, not host)**:
+  - [48267593549](https://github.com/Shaun-Z/paseo-agent-swarm/actions/runs/48267593549) on `cf7c67c`/`b017142`: Linux x86_64/aarch64, macOS aarch64 and the x86_64 macOS check passed; both Windows `test` jobs failed (G1, Windows randomness).
+  - [48268517381](https://github.com/Shaun-Z/paseo-agent-swarm/actions/runs/48268517381) on `92838b1`: both Windows `test` jobs now pass (G1 fixed); macOS aarch64 failed `rotation_and_revocation_end_live_connections` in the test helper `Client::closed()` (G2, test harness; EINVAL on Darwin after peer close).
+  - [48269337390](https://github.com/Shaun-Z/paseo-agent-swarm/actions/runs/48269337390) on `3c0d1c4` (G2 test-only fix): **attempt 1 and the re-run (attempt 2) are both all green** — fmt/clippy, the x86_64 macOS check, and all five native test jobs.
+- **Closing condition satisfied**: two consecutive all-green runs (attempts 1 and 2 of 48269337390) with all five `test` jobs green. The final platform table below uses that run.
+- **CI scope**: the lint job runs `cargo fmt --all --check` and workspace `--all-targets` clippy on Linux x86_64; the `check (x86_64-apple-darwin)` job runs all-targets check + clippy on macOS; the five `test` jobs run native `cargo test --workspace` on their host target. The TypeScript suite is not in the kernel CI.
+- **Host**: `aarch64-unknown-linux-gnu`, Rust 1.100.1. Host evidence below is a run on this tree; CI evidence is per runner.
+
+## Acceptance criteria and evidence
+
+| # | ADR 034153 Phase-1 criterion | Evidence (commit / test / vector / CI) | Level |
+|---|---|---|---|
+| 1 | Rust passes its applicable conformance vectors | `cargo test -p swarm-kernel-testkit --test vectors`: **125 total, 103 passed, 0 failed, 22 client-only deferred** on **MemoryStore** and **SQLite**; vector corpus `kernel/protocol/vectors/` (79 kernel-only + 24 both executed, 22 client-only deferred); runners `crates/testkit/tests/vectors.rs` + `vectors_service.rs`; commits `b017142`/`cf7c67c` | Verified in a run (host); CI `cargo test --workspace` green on Linux x86_64/aarch64, macOS aarch64 incl. the vector test |
+| 2 | TypeScript passes its applicable conformance vectors | `npx vitest run tests/kernel-client/vectors.test.ts`: **46 client/both vectors (47 tests) passed**, 79 kernel-only vectors skipped by the client runner; full client suite `npx vitest run tests/kernel-client` **217 passed / 4 skipped**; commit `cf7c67c` | Verified in a run (host); the TS suite is not in the kernel CI (host only) |
+| 3 | Oversized, malformed frames and version failures are rejected per SPEC | Oversized/zero: `framing-preauth-limit-exceeded`, `framing-postauth-max-plus-one`, `framing-postauth-negotiated-max-plus-one`, `framing-uint32-max-no-allocation`, `framing-length-zero`, `framing-truncated-header/payload`, plus e2e `wrong_token_and_oversized_frames_close_the_connection` and transport `hello_after_authentication_and_malformed_frames_close`. Malformed: duplicate keys, invalid UTF-8, lone surrogates, nesting 33, non-object, trailing garbage vectors. Version failure: `handshake-unsupported-version`, `handshake-unsupported-version-downgrade-0-0`, `errors-unsupported-version-missing-supported`, `handshake-max-frame-out-of-bounds-client-aborts` | Verified in runs (Rust + TS + real binary e2e) |
+| 4 | Proof-before-token handshake order is tested | `handshake-valid-proof-and-auth` (both); client vectors `handshake-bad-proof-client-aborts`, `handshake-missing-proof-client-aborts`, `handshake-stale-instance-id-client-aborts`, `handshake-version-not-in-client-list-client-aborts`, `handshake-max-frame-out-of-bounds-client-aborts`; TS `client.test.ts`; P1-9 live auth (verify proof, then `auth`) | Verified in runs (Rust + TS + live); protocol order code-reviewed in `crates/proto/src/preauth.rs` and `crates/server/src/conn.rs` |
+| 5 | Crash property (1): state never regresses | `every_crash_point_rolls_back_completely` (all 21 transactional failpoints, reopen + whole-DB snapshot + SQL invariants); SQL state invariants; `sigkill_runs_recover`; e2e `sigkill_then_restart_cleans_stale_files_keeps_state_and_applies_grace`; service restart tests | Verified in runs (host) |
+| 6 | Crash property (2): one delivery key; re-dispatch only `idempotent_deliver` with the same key, else `uncertain` | State-machine vectors (`state-machine-uncertain-*`, `state-machine-restart-grace-*`, `driver-lease-*`), `message-send-idempotency-retry-and-conflict`, P1-3g `driver-lease-recorded-capability-governs-refusal`; service `restart_grace_then_lapse_rule`; `sigkill_runs_recover`; P1-8 e2e restart grace then lapse | Verified in runs (host) |
+| 7 | Crash property (3): admitted messages not lost; sequence numbers not reused | `sequence_numbers_are_never_reused_after_a_restart`; `message-send-valid-admit-and-seq`; `every_crash_point_rolls_back_completely`; `sigkill_runs_recover` (`last_seq` covers every acknowledged step, next admission last+1) | Verified in runs (host) |
+| 8 | Crash property (4): failpoints around every durable write and driver call, deterministic in-process, plus real SIGKILL | 22 `WRITE_POINTS`; 21 in the crash matrix (PRUNE excluded; `a_failed_prune_changes_nothing` covers `PRUNE_COMMIT`); P1-6 `every_store_failpoint_leaves_no_partial_state`; `sigkill_runs_recover` (3 child runs); P1-8 e2e SIGKILL/restart; transport id/cap tests. SIGKILL points are pseudo-random acknowledged-step counts, not WAL-targeted (accepted) | Verified in runs (host) |
+| 9 | Crash property (5): power-loss durability relies on SQLite `FULL`, documented, not tested | `PRAGMA synchronous=FULL` (+ macOS `fullfsync`) set at open and asserted by `opens_with_wal_full_sync_and_the_current_schema`; documented in P1-7 report/README limitations; no power-cut test | **Met as specified** (documented; no power-cut test by design; code-reviewed) |
+| 10 | `fmt`, `clippy -D warnings`, `test` all pass | Host: fmt 0, clippy 0, workspace tests binary 8, e2e 10, core 34, proto 38, server 50, store 18 + 2 ignored, testkit 14, transport 3, vectors 2; vectors 125/103/22 both stores. CI: `fmt + clippy (linux x86_64)` all-targets passed; Linux x86_64/aarch64, macOS aarch64 and Windows passed across the runs (G1 fixed by `92838b1`); the macOS G2 failure (`48268517381`) is fixed by `3c0d1c4`. Final evidence: attempts 1 and 2 of 48269337390 all green | **Verified in runs** (host + CI; two consecutive all-green runs) |
+| 11 | Platform evidence per `kernel/AGENTS.md` | Platform table below; CI run 48269337390 on `3c0d1c4`, attempts 1 and 2 (all green); G1 fixed `92838b1`, G2 fixed `3c0d1c4` | x86_64/aarch64 Linux, aarch64 macOS and x86_64/aarch64 Windows **Tested** (Windows for workspace tests with the caveat; runtime not verified); x86_64 macOS **Checked**; musl **Checked** (local lib) |
+| 12 | Phase-1 scope/compromises | Independent kernel, not connected to Paseo; **no compromise is eliminated in phase 1**; dependency on Paseo/harness/OS remains as ADR 034153 states. P1-4/5/6/7/8/9 approved and committed; P1-8/P1-9 docs and P1-3h in `b017142`/`cf7c67c`; PROJECT_STATE updated | Statement (no test); approvals recorded |
+| 13 | Definition of Done (verifier Passed, Lead approval, checks, docs/state) | P1-8 Passed (`#256`), P1-9 Passed (`#238`), earlier tasks approved; Lead committed `b017142`/`cf7c67c`; P1-8.md/P1-9.md/P1-3h committed; PROJECT_STATE updated | Met, except the Windows CI gap below |
+
+### Platform table (CI run 48269337390 on `3c0d1c4`, attempts 1 and 2, all green)
+
+| Target | Level | Evidence |
+|---|---|---|
+| `aarch64-unknown-linux-gnu` | **Tested** | Host runs + CI `test` job success (native) |
+| `x86_64-unknown-linux-gnu` | **Tested** | CI `test` job success (native) |
+| `aarch64-apple-darwin` | **Tested** | Passed after the G2 fix in both attempts of 48269337390 (native) |
+| `x86_64-apple-darwin` | **Checked** | CI `check` job: `cargo check --workspace --all-targets` + `clippy --all-targets -D warnings` success |
+| `x86_64-pc-windows-msvc` | **Tested (workspace tests)** | Passed in both attempts of 48269337390 after G1 (`92838b1`). Caveat: Unix-only tests are cfg-skipped and `serve` is unsupported until the platform crate; the Windows runtime is not verified. |
+| `aarch64-pc-windows-msvc` | **Tested (workspace tests)** | Passed in both attempts of 48269337390 after G1 (`92838b1`). Caveat: Unix-only tests are cfg-skipped and `serve` is unsupported until the platform crate; the Windows runtime is not verified. |
+| `x86_64-unknown-linux-musl` | **Checked (local lib)** | Verifier `cargo check` + `clippy --lib` 0; `--all-targets` needs a C cross compiler; no CI |
+| `aarch64-unknown-linux-musl` | **Checked (local lib)** | same |
+| `swarm-kernel` binary/store/testkit | Tested on host and on all five CI test runners (Windows workspace tests with Unix-only tests cfg-skipped and `serve` unsupported; runtime not verified); no Windows named pipes | CI run 48269337390 attempts 1/2; host P1-9 live |
+
+`Tested` follows `AGENTS.md`: format, lint and the full suite ran on that OS/architecture. Both attempts of 48269337390 are green on all five test jobs. The Windows `serve`/named-pipe runtime and the macOS/Windows live P1-9 remain unverified.
+
+## Residual gaps (honest)
+
+- **G1 — Windows randomness gap (found by CI; fixed in `92838b1`).** `crates/kernel/src/home.rs` unit test `writing_discovery_never_touches_other_files` panicked on both Windows targets because `write_discovery` generated its nonce with `OsRandom`, which was unimplemented on non-Unix; `OsRandom` is also what `principal create` needs, so this was a real Windows CLI gap, not only a test. Fixed by `OsRandom` on getrandom 0.4 (approved P1-1) and `write_discovery` taking the `RandomSource` seam; both Windows test jobs passed in 48268517381. `serve` remains cfg-unsupported on Windows.
+- **G2 — macOS test-harness race (found by CI; fixed in `3c0d1c4`; closed by the two green attempts).** In 48268517381 the macOS aarch64 e2e `rotation_and_revocation_end_live_connections` panicked in `Client::closed()` because `set_read_timeout(...).unwrap()` returned EINVAL on Darwin after the kernel had already closed the connection. The kernel behavior was correct; the harness raced it. The test-only fix removes socket options after a possible peer close (the timeout is set once at connect; `closed()` only reads) and applies the same audit to `crates/transport/tests/limits.rs`; no production change. Because the failure is timing-dependent, the Lead required two consecutive green CI runs with all five test jobs; both attempts of 48269337390 passed, so G2 is closed.
+- **Power loss** is not tested; SQLite `FULL` is the documented basis (criterion 5).
+- **Peer-uid refusal** with a different uid is code-reviewed only; the host has one uid.
+- The **1,024 kernel queue**, **one-queued/executing pre-auth request** and exact **outbound 4 MiB** boundaries are code-reviewed, not e2e; the slow-client e2e covers response close, not the byte boundary.
+- The **second-signal force-exit race** and the **`status`-vs-`serve` try-lock race** are not exercised.
+- **P1-9 live** is host-only; the TypeScript suite is not in the kernel CI. The kernel CI is Rust-only.
+- **Windows named pipes/`serve`** are unsupported by design (platform crate pending); G1/G2 are closed, but `serve` stays unsupported and the Windows runtime remains unverified.
+- **Same-UID attackers (R1)** remain out of scope; phase 1 does not eliminate any compromise and the native Paseo path is unchanged until the phase-2 shadow switch.
+- The CI `test` jobs run the workspace on native runners; Unix-only tests are cfg-skipped on Windows, so a future green Windows job would mean "workspace tests pass with the platform cfg", not "NamedPipe serve works".
+
+## Recommended closing actions
+
+1. No further code or CI action is required for Phase 1: G1 `92838b1`, G2 `3c0d1c4`, and both attempts of 48269337390 are green.
+2. Lead: commit this report (with `P1-8.md`/`P1-9.md`/the P1-3h files as planned) and present Phase 1 to the human.
+3. Windows is **Tested for the workspace tests** per the ruling, with Unix-only tests cfg-skipped and `serve` unsupported; the Windows runtime is not verified.
+
+**Phase 1 is closed**: criteria 1–8 and 10 are verified in runs, criterion 9 is met as specified (documented; no power-cut test by design), and the platform levels above come from two consecutive all-green CI runs. Windows counts as **Tested for the workspace tests** with the Unix-only cfg caveat; the Windows runtime is not verified. Residual gaps below are explicit and do not block the Phase-1 close.
