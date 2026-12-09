@@ -129,6 +129,22 @@
           "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
           "observations": [
             {
+              "observation_id": "fact-alice-seq",
+              "observed_at": 1050000,
+              "capture": {
+                "run_id": "run-1",
+                "ordinal": 0
+              },
+              "kind": "fact",
+              "fact": "session_bound",
+              "data": {
+                "member_id": "alice",
+                "agent_ref": "agent-alice",
+                "provider": "codex",
+                "generation": 1
+              }
+            },
+            {
               "observation_id": "seq-1",
               "observed_at": 1050000,
               "capture": {
@@ -240,6 +256,22 @@
         "params": {
           "window_id": "win_1123456789ABCDEFGHJKMNPQRS",
           "observations": [
+            {
+              "observation_id": "fact-alice-seq2",
+              "observed_at": 1050000,
+              "capture": {
+                "run_id": "run-1",
+                "ordinal": 0
+              },
+              "kind": "fact",
+              "fact": "session_bound",
+              "data": {
+                "member_id": "alice",
+                "agent_ref": "agent-alice",
+                "provider": "codex",
+                "generation": 1
+              }
+            },
             {
               "observation_id": "seq-3",
               "observed_at": 1050000,
@@ -395,6 +427,10 @@
         "result": {
           "results": [
             {
+              "observation_id": "fact-alice-seq",
+              "status": "recorded"
+            },
+            {
               "observation_id": "seq-1",
               "status": "recorded"
             }
@@ -424,6 +460,10 @@
         "name": "new_window_resets_simulated_seq",
         "result": {
           "results": [
+            {
+              "observation_id": "fact-alice-seq2",
+              "status": "recorded"
+            },
             {
               "observation_id": "seq-3",
               "status": "recorded"
@@ -487,7 +527,7 @@
                 "kind": "match"
               },
               "comparator_version": "shadow-comparator/1",
-              "fact_high_water": 0,
+              "fact_high_water": 1,
               "capture": {
                 "run_id": "run-1",
                 "ordinal": 1
@@ -514,7 +554,7 @@
                 "kind": "match"
               },
               "comparator_version": "shadow-comparator/1",
-              "fact_high_water": 0,
+              "fact_high_water": 1,
               "capture": {
                 "run_id": "run-1",
                 "ordinal": 2

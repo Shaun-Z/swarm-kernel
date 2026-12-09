@@ -87,7 +87,12 @@
         "orchestrator_member_id": "lead",
         "roles": [
           {
-            "role_id": "orchestrator"
+            "role_id": "orchestrator",
+            "grants": [
+              {
+                "capability": "swarm.spawn"
+              }
+            ]
           },
           {
             "role_id": "worker"
@@ -404,25 +409,44 @@
       },
       {
         "name": "spawn_submit_queued_manual_pending",
-        "observation": {
-          "observation_id": "flow-9",
-          "observed_at": 1050000,
-          "capture": {
-            "run_id": "run-1",
-            "ordinal": 1
+        "observations": [
+          {
+            "observation_id": "flow-lead",
+            "observed_at": 1050000,
+            "capture": {
+              "run_id": "run-1",
+              "ordinal": 0
+            },
+            "kind": "fact",
+            "fact": "session_bound",
+            "data": {
+              "member_id": "lead",
+              "agent_ref": "agent-lead",
+              "provider": "codex",
+              "generation": 1
+            }
           },
-          "kind": "stage",
-          "attempt_id": "attempt-flow-9",
-          "operation": "spawn",
-          "stage": "submit",
-          "policy_revision": 3,
-          "native": {
-            "outcome": "queued"
-          },
-          "data": {
-            "parent_member_id": "lead"
+          {
+            "observation_id": "flow-9",
+            "observed_at": 1050000,
+            "capture": {
+              "run_id": "run-1",
+              "ordinal": 1
+            },
+            "kind": "stage",
+            "attempt_id": "attempt-flow-9",
+            "operation": "spawn",
+            "stage": "submit",
+            "policy_revision": 3,
+            "native": {
+              "outcome": "queued"
+            },
+            "data": {
+              "parent_member_id": "lead",
+              "requested_grants": []
+            }
           }
-        },
+        ],
         "expected": {
           "status": "recorded",
           "classification": "expected_difference",

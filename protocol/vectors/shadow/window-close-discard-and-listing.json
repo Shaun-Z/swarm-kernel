@@ -303,7 +303,8 @@
               "state": "open",
               "open_operation_id": "open-window-3",
               "captures": [],
-              "captures_truncated": false
+              "captures_truncated": false,
+              "observed_from": 940000
             },
             {
               "window_id": "win_1123456789ABCDEFGHJKMNPQRS",

@@ -84,7 +84,7 @@
               "count": 5,
               "min_ordinal": 1,
               "max_ordinal": 8,
-              "ordinal_gaps": 2,
+              "ordinal_gaps": 3,
               "ordinal_duplicates": 0
             }
           ],
@@ -306,7 +306,7 @@
                 "count": 5,
                 "min_ordinal": 1,
                 "max_ordinal": 8,
-                "ordinal_gaps": 2,
+                "ordinal_gaps": 3,
                 "ordinal_duplicates": 0
               }
             ],

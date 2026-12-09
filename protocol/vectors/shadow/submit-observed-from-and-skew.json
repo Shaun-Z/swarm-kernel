@@ -177,7 +177,7 @@
       },
       {
         "name": "observed_from_accepts_capture_before_open",
-        "caller": "observer",
+        "caller": "operator",
         "method": "shadow.window.open",
         "params": {
           "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
@@ -191,7 +191,7 @@
             "operator_approved_baseline": true,
             "members_sandboxed": true
           },
-          "observed_from": 400000
+          "observed_from": 500000
         }
       },
       {
@@ -210,7 +210,7 @@
             "operator_approved_baseline": true,
             "members_sandboxed": true
           },
-          "observed_from": 399999
+          "observed_from": 499999
         }
       },
       {
