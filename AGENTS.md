@@ -15,9 +15,10 @@ Rules for the Rust swarm communication kernel in `kernel/`. This file is a contr
 | `swarm-kernel-core` | Domain logic: identifiers, state machine, authorization, FIFO, traits for every external effect. No I/O, no async, no OS APIs | — |
 | `swarm-kernel-proto` | Wire types, framing, envelope decoding, handshake. No I/O | core |
 | `swarm-kernel-server` | Request service: executes protocol methods over the core traits. No I/O | core, proto |
+| `swarm-kernel-store` | SQLite implementation of the store traits (planned, P1-7). Synchronous; never chooses its own path | core |
 | `swarm-kernel-testkit` | Fakes, simulator, conformance-vector runner. Dev-dependency only, never used by a production crate | any of the above |
 
-Planned crates (store, transport, binary, and the single platform crate that may use `unsafe`) are added one per task with the Lead's approval. Dependencies point inward toward `core`; no crate depends on testkit outside `[dev-dependencies]`.
+Planned crates (transport, binary, and the single platform crate that may use `unsafe`) are added one per task with the Lead's approval. Dependencies point inward toward `core`; no crate depends on testkit outside `[dev-dependencies]`.
 
 ## Toolchain
 
