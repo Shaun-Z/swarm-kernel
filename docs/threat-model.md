@@ -1,5 +1,23 @@
 > **Channel notice (verifier):** `team_send_message` (and `send_agent_prompt`) remain unavailable in this harness (`antigravity-cli` without "Share Paseo tools with Antigravity"); per Lead's `#25` instructions, this dated `REPORT` is placed at the top of `kernel/docs/threat-model.md` and the human has been notified in the verifier conversation.
 
+## REPORT — 2026-12-09 (P3-0b threat-model extension)
+
+- **Related Task**: `P3-0b` (Lead `#699`; [ADR 261208-201500](../../.forge/adr/261208-201500-kernel-operator-authentication.md), `9ec0c40`; human decision 2026-12-09).
+- **Owner**: `verifier`.
+- **Deliverable**: this file, new `ATK-020`–`ATK-025` and an ATK-019 passphrase-bypass note.
+- **Scope**: the phase-3 Operator authentication design — terminal passphrase, Argon2id hash in the kernel home, short-lived session bound to one approved action.
+- **Verification Status**: `Passed` (docs-only; each new entry names a mitigation or the residual accepted under `R1`; no code or tests changed).
+- **Design findings for `P3-0a`** (also sent to kernel-dev's P3-0a thread):
+  1. Fix the Argon2id parameters, salt and hash-file format in SPEC §12; the hash must never be readable over RPC/wire, and the verifier needs a deterministic hash-format test.
+  2. The session must bind the exact action tuple (operation, Swarm, policy/control/mode revisions, candidate digest, operation ID) and expiry, be single-use and consumed atomically; a mismatch/reuse/expiry must be a uniform deny without an oracle.
+  3. The phase-3 evidence gate must require `auth_method = token+passphrase` in the kernel audit for baseline and mode changes; token-only operations must be rejected or flagged, never silently counted.
+  4. Terminal input: TTY with echo off, no argv/env/stdin copy, zeroize buffers, and document the Yama `ptrace_scope` / OS-isolation residual; consider `PR_SET_DUMPABLE=0` for the CLI.
+  5. Recovery and passphrase change must be local-terminal-only (old passphrase or a fresh human bootstrap), never an RPC, and audited.
+  6. The kernel launch path must be non-agent-writable with a pinned SHA-256; a same-UID owner-writable binary can always bypass the passphrase (ATK-019 residual under `R1`).
+- **Platforms & Commands Run**: docs-only edit; `git diff --check`; no code, tests or daemon calls.
+
+---
+
 ## REPORT — 2026-12-08 (TASK P0-2b)
 
 - **Related Task**: `P0-2b` (re: `#25`, thread `p0-threat-model`)
@@ -233,6 +251,12 @@ Interfaces reserved now (under `R1`–`R4`) so `v1` does not become multi-device
 | [`ATK-017`](#atk-017-future-multi-device-network-mitm-eavesdropping--rogue-device-impersonation) | *(Future)* Network MITM, eavesdropping & rogue device impersonation | `A5, A6` | N/A today | Critical (future) | `v1 kernel` (reserved wire fields, `R1`,`R2`) + **Reserved for multi-device** | Yes |
 | [`ATK-018`](#atk-018-future-multi-device-cross-device-split-brain-project-host-abuse--credential-leakage) | *(Future)* Cross-device split-brain, Project-host abuse & credential leakage | `A6, A5` | N/A today | Critical (future) | `v1 kernel` (reserved IDs/fencing, `R2`) + **Reserved (`R1`,`R2`,`R4`)** + Host boundary | Partial |
 | [`ATK-019`](#atk-019-supply-chain-dependency--kernel-binary-distribution-compromise) | Supply-chain, dependency & kernel binary distribution compromise | `A3, A1` / upstream | **Best effort** | High | `v1 kernel` + Plugin + Release/Ops | No (audit/CI) |
+| [`ATK-020`](#atk-020-offline-brute-force-of-a-readable-passphrase-hash) | Offline brute force of a readable passphrase hash | `A1, A3` | N/A (phase 3 design) | High (weak passphrase) | `v1 kernel` (phase 3, `R1`) + OS isolation (`R1`) | Partial |
+| [`ATK-021`](#atk-021-online-passphrase-guessing) | Online passphrase guessing | `A1, A3` | N/A (phase 3 design) | High | `v1 kernel` (phase 3, `R1`) + OS isolation (`R1`) | Yes |
+| [`ATK-022`](#atk-022-terminal-input-capture-keylogging-ptrace-process-memory) | Terminal input capture (keylogging, ptrace, process memory) | `A1, A3` | N/A (phase 3 design) | High | `v1 kernel` (phase 3, `R1`) + OS isolation (`R1`) | Partial |
+| [`ATK-023`](#atk-023-operator-session-replay-or-reuse-for-another-action) | Operator session replay or reuse for another action | `A1, A3, A4` | N/A (phase 3 design) | High | `v1 kernel` (phase 3, `R1`) | Yes |
+| [`ATK-024`](#atk-024-recovery-path-abuse) | Recovery-path abuse | `A1, A3, A4` | N/A (phase 3 design) | High | `v1 kernel` (phase 3, `R1`) + OS isolation (`R1`) | Yes |
+| [`ATK-025`](#atk-025-downgrade-to-token-only-audits-counted-as-phase-3-evidence) | Downgrade to token-only audits counted as phase-3 evidence | `A1, A4` / operator error | N/A (phase 3 design) | Critical (evidence) | `v1 kernel` (phase 3, `R1`) + OS isolation (`R1`) | Yes |
 
 ---
 
@@ -620,7 +644,86 @@ Interfaces reserved now (under `R1`–`R4`) so `v1` does not become multi-device
   - **`v1 kernel` + Plugin**: Minimal, Lead-approved, `Cargo.lock`-pinned dependency graph (`kernel/AGENTS.md:60`); plugin spawns user-installed kernel binary from a non-agent-writable path (never from the shared Project checkout).
   - **Deferred (`ADR 261208-014704`)**: Prebuilt cross-platform distribution, reproducible release CI, and code signing/SHA-256 verification.
 - **Conformance Vector Testable**: **No** (enforced via dependency audit, `Cargo.lock`/`cargo audit` checks, and launcher-path checks).
+- **Phase-3 passphrase bypass**: A same-UID attacker who can write the kernel binary or its launch path can replace it with one that accepts any passphrase, logs the passphrase, or writes `token+passphrase` audits, bypassing ATK-020–ATK-025 entirely. The launch path must be non-agent-writable with a pinned SHA-256 (release hygiene and `Cargo.lock`); this remains a residual accepted under `R1` for an owner-writable binary path, closed by OS isolation.
 - **Multi-Device Impact**: Heterogeneous OS/arch deployments make signed/checksum-verified artifacts mandatory before multi-device rollout.
+
+#### `ATK-020`: Offline brute force of a readable passphrase hash
+- **Risk**: High if the passphrase is weak; otherwise Medium.
+- **Attacker Model(s)**: `A1`, `A3` (same OS UID; another OS user cannot traverse the `0700` kernel home).
+- **Affected Asset(s)**: Credentials & Capabilities (phase-3 Operator authentication).
+- **Description**: An attacker who can read the kernel home copies the Argon2id hash and salt and brute-forces it offline. A recovered passphrase yields a valid Operator session on the next terminal approval.
+- **Preconditions**: Read access to the hash file (same UID, backup copy, or a copied kernel home); a guessable passphrase; weak Argon2id parameters.
+- **Current Status in Plugin**: **N/A** today; phase-3 design only ([ADR 261208-201500](../../.forge/adr/261208-201500-kernel-operator-authentication.md) `[Code-reading]`).
+- **Kernel Property Allocation**:
+  - **`v1 kernel` (phase 3)**: Argon2id with documented memory/time/parallelism, a per-hash random salt and a versioned hash-file format fixed in SPEC §12; the hash file is `0600` in the `0700` kernel home outside the checkout; the hash is never exposed over RPC or the wire; passphrase-quality guidance at setup.
+  - **Residual accepted under `R1`**: a same-UID shell can read the hash, so Argon2id cost and passphrase entropy are the only barriers. A weak passphrase can be cracked offline; OS isolation closes this.
+- **Conformance Vector Testable**: **Partial** (hash format/parameters and the absence of an RPC read are testable; brute-force resistance is not).
+- **Multi-Device Impact**: Operator credentials stay per node; each kernel home holds its own hash, never replicated.
+
+#### `ATK-021`: Online passphrase guessing
+- **Risk**: High.
+- **Attacker Model(s)**: `A1`, `A3` (same UID can run the CLI and answer its prompt).
+- **Affected Asset(s)**: Credentials & Capabilities (phase-3 Operator authentication).
+- **Description**: Repeated attempts at the terminal prompt or a scripted CLI loop guess the passphrase; a success issues a valid Operator session.
+- **Preconditions**: A weak passphrase; no attempt limiting; an error response that distinguishes "wrong passphrase" from "wrong action binding".
+- **Current Status in Plugin**: **N/A** today; phase-3 design only.
+- **Kernel Property Allocation**:
+  - **`v1 kernel` (phase 3)**: a persisted per-kernel attempt counter with exponential backoff and lockout, constant-time verification, a uniform failure response that never reveals whether the passphrase or the action binding failed, and an audit event for each failure. The CLI reads from a TTY only and does not auto-retry.
+  - **Residual accepted under `R1`**: a same-UID attacker can drive the CLI and guess online; lockout is a denial-of-service trade-off, documented. OS isolation closes this.
+- **Conformance Vector Testable**: **Yes** (attempt counter, backoff and uniform-error tests).
+- **Multi-Device Impact**: Attempt state is per node.
+
+#### `ATK-022`: Terminal input capture (keylogging, ptrace, process memory)
+- **Risk**: High.
+- **Attacker Model(s)**: `A1`, `A3` (same-UID keylogger, ptrace, `/proc/<pid>/mem`, terminal injection, `script`-style TTY relay).
+- **Affected Asset(s)**: Credentials & Capabilities (the passphrase and the issued session).
+- **Description**: The attacker captures the passphrase as the human types it, or reads the CLI process memory, then authenticates within the session lifetime.
+- **Preconditions**: Code running as the same UID with the ability to observe the terminal, attach to the CLI, or read its memory; permissive `kernel.yama.ptrace_scope`; the CLI is dumpable.
+- **Current Status in Plugin**: **N/A** today; phase-3 design only.
+- **Kernel Property Allocation**:
+  - **`v1 kernel` (phase 3)**: read the passphrase from a TTY with echo disabled, never from argv/environment/a pipe, zeroize the buffer after hashing, never print or log it, and keep the session short-lived. Document a recommended `kernel.yama.ptrace_scope >= 2` and OS isolation; optionally mark the CLI non-dumpable (`prctl(PR_SET_DUMPABLE, 0)`) so same-UID ptrace/memory reads fail.
+  - **Residual accepted under `R1`**: a same-UID keylogger in the terminal, a ptrace-capable parent, or a replaced CLI can still capture input. OS isolation (option C) or an external authenticated human channel is required to close it.
+- **Conformance Vector Testable**: **Partial** (no-echo/no-argv/zeroize and non-dumpable behaviour can be unit-tested; the OS capture surface is not CI-testable).
+- **Multi-Device Impact**: Capture is local to the node that prompts; no passphrase crosses the wire.
+
+#### `ATK-023`: Operator session replay or reuse for another action
+- **Risk**: High.
+- **Attacker Model(s)**: `A1`, `A3` (a process that obtains the session), `A4` (a malicious or buggy plugin).
+- **Affected Asset(s)**: Credentials & Capabilities; policy/mode control.
+- **Description**: A valid Operator session is replayed, or reused with different parameters, to submit another policy, mode or baseline action than the one approved.
+- **Preconditions**: A session identifier or grant that is bearer-only, not action-bound, reused, or not consumed atomically.
+- **Current Status in Plugin**: **N/A** today; phase-3 design only.
+- **Kernel Property Allocation**:
+  - **`v1 kernel` (phase 3)**: a random 256-bit session identifier stored hashed; the session binds the action tuple (operation, Swarm, policy/control/mode revisions, candidate digest, operation ID) and a short expiry; it is single-use and consumed atomically before the action executes; a mismatch, reuse or expiry is a uniform deny; audit records the method and the bound action.
+  - **Residual accepted under `R1`**: a same-UID attacker who captures a live session can still cause the one bound action before it is consumed; replaying the same action is blocked by the operation ID/idempotency, but the first execution was already authorized. OS isolation closes capture.
+- **Conformance Vector Testable**: **Yes** (binding tuple, single use, expiry, uniform deny).
+- **Multi-Device Impact**: Sessions are per node and never portable.
+
+#### `ATK-024`: Recovery-path abuse
+- **Risk**: High.
+- **Attacker Model(s)**: `A1`, `A3` (runs the CLI), `A4` (plugin invoking recovery), operator error.
+- **Affected Asset(s)**: Credentials & Capabilities; phase-3 evidence.
+- **Description**: The attacker resets, changes or recovers the passphrase without the old one, or uses a recovery path that issues a session without the passphrase, then submits a phase-3 baseline or mode change.
+- **Preconditions**: An RPC or plugin-triggered recovery path; a recovery that does not require the old passphrase or an out-of-band human bootstrap; no audit or rate limit.
+- **Current Status in Plugin**: **N/A** today; phase-3 design only.
+- **Kernel Property Allocation**:
+  - **`v1 kernel` (phase 3)**: recovery and change are local-terminal-only, require the old passphrase or a fresh explicit human bootstrap, are rate-limited, refuse token-only recovery, and emit an audit event with the method. No Paseo/plugin RPC can reset or replace the credential.
+  - **Residual accepted under `R1`**: a same-UID attacker can run the CLI as the human and use the bootstrap/recovery it is entitled to; OS isolation closes this.
+- **Conformance Vector Testable**: **Yes** (RPC refusal, old-passphrase requirement, audit event).
+- **Multi-Device Impact**: Recovery is local to the node; no remote reset.
+
+#### `ATK-025`: Downgrade to token-only audits counted as phase-3 evidence
+- **Risk**: Critical (evidence integrity; it can make a phase-3 gate pass without the human passphrase).
+- **Attacker Model(s)**: `A1`, `A4` (malicious member or plugin bypassing the prompt), misconfiguration, or operator error.
+- **Affected Asset(s)**: Credentials & Capabilities; audit ledger and phase-3 gate evidence.
+- **Description**: A token-only Operator action (no passphrase) is accepted, recorded without a method, or counted as a phase-3 baseline/mode change; the gate then treats a token-authenticated action as passphrase-authenticated evidence.
+- **Preconditions**: The audit record lacks `auth_method`; the gate accepts any successful baseline/mode change; the plugin can self-declare the method; a fallback path exists.
+- **Current Status in Plugin**: **N/A** today; phase-3 design only.
+- **Kernel Property Allocation**:
+  - **`v1 kernel` (phase 3)**: every Operator audit event records `auth_method` (`token` or `token+passphrase`); baseline and mode changes required for phase-3 evidence are refused with a token-only session; reports and provenance expose the method; the plugin cannot declare it. Token-only remains valid only for phase-2/shadow operations.
+  - **Residual accepted under `R1`**: a same-UID attacker who replaces the kernel binary or the audit store can forge the method (ATK-019, ATK-008); the release SHA-256 and a non-agent-writable launch path are the mitigation, and OS isolation closes the rest.
+- **Conformance Vector Testable**: **Yes** (token-only phase-3 refusal, audit method, report provenance).
+- **Multi-Device Impact**: The method is part of the per-node audit and is replicated with it.
 
 ---
 
