@@ -176,7 +176,9 @@ Each method lists the principals allowed to call it. Full schemas are in `schema
 These rules apply to every method:
 
 - A request from a principal not listed for the method gets `forbidden`.
-- An operator or driver acts only on swarms in its `auth` scopes; other swarms get `not_found`.
+- An operator or driver acts only on swarms in its scopes; other swarms get `not_found`. Scopes belong to the principal and are persisted with it; the kernel evaluates them per request, so the `auth` result is a snapshot at authentication time.
+- `swarm.register` is exempt from the scope check. A natural-key hit on a swarm outside the caller's scopes gets `not_found`. A newly created swarm is added to the registering operator's scopes in the same transaction, and the change applies to the caller's current connection.
+- A driver may name a session in `from` or `viewer` only if that session was bound through the same driver principal. Any other session gets `not_found`, as if unknown (ADR 034151 §7: a driver credential never replaces the viewer's identity).
 - Methods that take `operation_id` are idempotent per (principal, method, `operation_id`). A retry with identical params returns the original result. The same `operation_id` with different params gets `conflict`.
 - A session reference (`from`, `viewer`, `session`) must name a session bound in that swarm. An unknown session gets `not_found`. A known session whose epoch is not current gets `conflict`.
 - Results are sent only after the change they report is durably committed.
@@ -229,7 +231,7 @@ The kernel checks the request in this order and admits it in one transaction:
    - A retry with the same request fingerprint returns the original result with `duplicate: true`, even if the `from` epoch has since changed.
    - A different fingerprint gets `conflict`.
    - The fingerprint is SHA-256 over the canonical form of `to`, `thread_id`, `thread_title`, `reply_to`, `summary`, `tag` and `body`. It is internal and never on the wire.
-6. Queue limits: otherwise `busy` with `retry_after_ms`.
+6. Queue limits: otherwise `busy` with `retry_after_ms`. Limits count non-terminal deliveries (`queued`, `dispatching`, `uncertain`). Defaults, configurable per kernel: 256 per sender member, 256 per recipient member, 4,096 per swarm, 16,384 per kernel; `retry_after_ms` 1,000.
 
 Admission allocates `origin_seq` and `delivery_id`, sets `expires_at` = admit time + the policy's `expiry_minutes`, and creates the delivery in `admitted`, then moves it to `queued` in the same transaction.
 
@@ -250,6 +252,9 @@ Admission allocates `origin_seq` and `delivery_id`, sets `expires_at` = admit ti
   - the head of their (sender member, recipient member) FIFO;
   - addressed to a recipient member with a current session bound through this driver;
   - within the recipient provider's concurrency cap, given the reported occupancy.
+- Concurrency follows `server/provider-queue.ts` so shadow comparisons line up. A provider absent from `per_provider` is uncapped. A provider's occupied count is the number of its current sessions that are reported `running`, `awaiting_permission` or `initializing`, or that hold a `dispatching` delivery. A delivery to a recipient whose session is already occupied needs no extra slot, because the harness queues it into that run. A delivery to an idle recipient needs the occupied count to be below the cap.
+- Fairness: within one recipient, heads of different sender FIFOs are leased round-robin across senders, so one sender cannot starve the others.
+- At lease time the kernel re-checks that the sender may still message the recipient under the current policy and liveness. A denial applies authorization loss (§8): `expired`, or `uncertain` when `outcome_unknown` is set.
 - Each returned delivery moves to `dispatching` with `lease_epoch` one higher than before, in the same transaction, before the response is sent.
 - `lease_ttl_ms` defaults to 120,000 (monotonic, in-process). A lease that lapses without a report is handled like an unknown outcome:
   - if the driver declared `idempotent_deliver`, the delivery returns to `queued` with `outcome_unknown = true` and the same `delivery_id`;
@@ -271,7 +276,7 @@ Admission allocates `origin_seq` and `delivery_id`, sets `expires_at` = admit ti
 
 **`driver.reconcile`**
 
-Sent after (re)connecting. For each delivery whose `lease_epoch` is current:
+Sent after (re)connecting. For each delivery whose `lease_epoch` is current and whose lease is open (§7.1 lease rules); entries for a closed lease are ignored, like entries for an older epoch:
 
 | Evidence | From `dispatching` | From `uncertain` |
 |----------|--------------------|------------------|
