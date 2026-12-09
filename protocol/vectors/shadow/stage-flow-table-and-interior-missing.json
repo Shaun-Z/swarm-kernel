@@ -369,7 +369,8 @@
           }
         },
         "expected": {
-          "status": "recorded"
+          "status": "recorded",
+          "classification": "recorded_only"
         }
       },
       {
@@ -423,7 +424,9 @@
           }
         },
         "expected": {
-          "status": "recorded"
+          "status": "recorded",
+          "classification": "expected_difference",
+          "code": "manual_approval_pending"
         }
       },
       {
