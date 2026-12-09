@@ -192,7 +192,10 @@ mod tests {
     impl Client {
         fn raw(home: &Home) -> UnixStream {
             let s = UnixStream::connect(home.socket()).unwrap();
-            s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            // On Darwin, setsockopt can fail with EINVAL once the peer has closed the
+            // socket (the kernel may close at once, e.g. at a connection cap). Reads
+            // then return end-of-file immediately, so the timeout is not needed.
+            let _ = s.set_read_timeout(Some(Duration::from_secs(10)));
             s
         }
 
@@ -260,10 +263,10 @@ mod tests {
             }
         }
 
+        /// Whether the kernel closed the connection. The read timeout was set when the
+        /// client connected; no socket option is touched here, because on Darwin that
+        /// fails with EINVAL after the peer has closed.
         fn closed(&mut self) -> bool {
-            self.stream
-                .set_read_timeout(Some(Duration::from_secs(10)))
-                .unwrap();
             let mut b = [0u8; 1];
             matches!(self.stream.read(&mut b), Ok(0) | Err(_))
         }

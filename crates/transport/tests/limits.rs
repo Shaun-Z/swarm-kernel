@@ -140,7 +140,10 @@ mod tests {
     impl Client {
         fn connect(k: &Kernel) -> Self {
             let s = UnixStream::connect(&k.path).unwrap();
-            s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            // On Darwin, setsockopt can fail with EINVAL once the peer has closed the
+            // socket (the kernel may close at once, e.g. at a connection cap). Reads
+            // then return end-of-file immediately, so the timeout is not needed.
+            let _ = s.set_read_timeout(Some(Duration::from_secs(10)));
             let mut c = Self(s);
             c.send(
                 json!({"id": 0, "method": "hello", "params": {"versions": ["0.1"],
