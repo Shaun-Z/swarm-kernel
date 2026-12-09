@@ -136,15 +136,17 @@ pub fn run(vector: &Vector) -> Verdict {
         "handshake" => run_handshake(vector),
         "errors" => match run_errors(vector) {
             Some(r) => r,
-            None => {
-                return Verdict::Deferred("needs the service layer (connection state or store)");
-            }
+            None => match crate::vectors_service::run(vector) {
+                Some(r) => r,
+                None => return Verdict::Deferred("no service-layer adapter for this vector id"),
+            },
         },
         "state-machine" => run_state_machine(vector),
         "driver" if single_delivery_cases(&vector.input) => run_driver_cases(vector),
-        "policy" | "message" | "driver" => {
-            return Verdict::Deferred("needs the service layer (store and dispatch)");
-        }
+        "policy" | "message" | "driver" => match crate::vectors_service::run(vector) {
+            Some(r) => r,
+            None => return Verdict::Deferred("no service-layer adapter for this vector id"),
+        },
         _ => Err(format!("unknown area `{}`", vector.area)),
     };
     let divergent = KNOWN_DIVERGENT
@@ -216,16 +218,16 @@ pub fn run_all(dir: &Path) -> Result<Summary, String> {
 // ---------------------------------------------------------------------------------
 // Helpers
 
-type R = Result<(), String>;
+pub(crate) type R = Result<(), String>;
 
 /// An `expected` object whose keys must all be consulted.
-struct Expect<'a> {
+pub(crate) struct Expect<'a> {
     map: &'a Map<String, Value>,
     used: RefCell<BTreeSet<&'a str>>,
 }
 
 impl<'a> Expect<'a> {
-    fn new(value: &'a Value) -> Result<Self, String> {
+    pub(crate) fn new(value: &'a Value) -> Result<Self, String> {
         let map = value.as_object().ok_or("expected is not an object")?;
         Ok(Self {
             map,
@@ -233,28 +235,28 @@ impl<'a> Expect<'a> {
         })
     }
 
-    fn get(&self, key: &str) -> Option<&'a Value> {
+    pub(crate) fn get(&self, key: &str) -> Option<&'a Value> {
         let (k, v) = self.map.get_key_value(key)?;
         self.used.borrow_mut().insert(k.as_str());
         Some(v)
     }
 
     /// Marks keys that are client-side or informational at this layer.
-    fn ignore(&self, keys: &[&str]) {
+    pub(crate) fn ignore(&self, keys: &[&str]) {
         for key in keys {
             let _ = self.get(key);
         }
     }
 
-    fn bool(&self, key: &str) -> Option<bool> {
+    pub(crate) fn bool(&self, key: &str) -> Option<bool> {
         self.get(key).and_then(Value::as_bool)
     }
 
-    fn str(&self, key: &str) -> Option<&'a str> {
+    pub(crate) fn str(&self, key: &str) -> Option<&'a str> {
         self.get(key).and_then(Value::as_str)
     }
 
-    fn finish(&self) -> R {
+    pub(crate) fn finish(&self) -> R {
         let used = self.used.borrow();
         let unknown: Vec<&String> = self
             .map
@@ -269,7 +271,7 @@ impl<'a> Expect<'a> {
     }
 }
 
-fn check<T: PartialEq + fmt::Debug>(what: &str, got: T, want: T) -> R {
+pub(crate) fn check<T: PartialEq + fmt::Debug>(what: &str, got: T, want: T) -> R {
     if got == want {
         Ok(())
     } else {

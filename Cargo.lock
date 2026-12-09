@@ -197,12 +197,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "swarm-kernel-server"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sha2",
+ "swarm-kernel-core",
+ "swarm-kernel-proto",
+ "swarm-kernel-testkit",
+]
+
+[[package]]
 name = "swarm-kernel-testkit"
 version = "0.1.0"
 dependencies = [
  "serde_json",
  "swarm-kernel-core",
  "swarm-kernel-proto",
+ "swarm-kernel-server",
 ]
 
 [[package]]

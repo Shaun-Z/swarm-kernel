@@ -1,0 +1,615 @@
+//! The request service: one synchronous entry point per request ([`Service::handle`])
+//! and one for timers ([`Service::tick`]).
+//!
+//! Durable state lives only in the store; every state change is one store call that
+//! also writes its audit event and, for methods with `operation_id`, the operation
+//! record. Volatile state here (lease timers, the restart grace set, occupancy, the
+//! policy cache, event pacing) is rebuilt or safely reset on restart; the lease service
+//! order for fairness is persisted by the store.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+use serde::Serialize;
+use serde_json::{Map, Value};
+use sha2::{Digest, Sha256};
+use swarm_kernel_core::authz::Liveness;
+use swarm_kernel_core::deadline::{EffectiveWall, passed};
+use swarm_kernel_core::delivery::{
+    DeliveryEvent, DeliveryState, DeliveryStatus, DriverTraits, transition,
+};
+use swarm_kernel_core::error::KernelError;
+use swarm_kernel_core::ids::{
+    DeliveryId, DriverId, Epoch, MemberId, OperationId, SessionId, SwarmId,
+};
+use swarm_kernel_core::policy::Policy;
+use swarm_kernel_core::traits::{
+    AuditEvent, Clock, ControlStore, DeliveryRecord, FaultInjector, LedgerStore, MessageStore,
+    MonoMs, OperationKey, OperationRecord, OutboxStore, PrincipalRef, RandomSource, SessionRecord,
+    TransitionWrite, WallMs,
+};
+use swarm_kernel_proto::envelope::{Method, Params};
+use swarm_kernel_proto::wire::{OccupancyState, PolicyWire, SessionRef};
+
+use crate::caller::Caller;
+use crate::config::Config;
+use crate::content::{StoredContent, state_params};
+use crate::event::{Event, Reply};
+
+/// Every store trait the service needs.
+pub trait Store: LedgerStore + MessageStore + OutboxStore + ControlStore {}
+impl<T: LedgerStore + MessageStore + OutboxStore + ControlStore> Store for T {}
+
+/// Failpoint checked after a state change committed and before its result is
+/// returned: a fault there loses the response, never the change (SPEC §7.1, results
+/// only after commit; retries are idempotent).
+pub const AFTER_COMMIT: &str = "service.after_commit";
+
+/// The digest under which an operation's params are recorded (SPEC §7.1 operation
+/// idempotency), for the methods that take `operation_id`; `None` for the others.
+pub fn operation_digest(params: &Params) -> Option<[u8; 32]> {
+    fn digest<T: Serialize>(p: &T) -> Option<[u8; 32]> {
+        serde_json::to_vec(p)
+            .ok()
+            .map(|b| Sha256::digest(&b).into())
+    }
+    match params {
+        Params::SwarmRegister(p) => digest(p),
+        Params::PolicyCommit(p) => digest(&**p),
+        Params::SessionBind(p) => digest(p),
+        Params::DeliveryResolve(p) => digest(p),
+        _ => None,
+    }
+}
+
+/// Occupancy a driver reported for a current session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Occupancy {
+    pub epoch: Epoch,
+    pub state: OccupancyState,
+}
+
+impl Occupancy {
+    pub fn busy(self) -> bool {
+        !matches!(self.state, OccupancyState::Idle)
+    }
+}
+
+/// The request service.
+pub struct Service<S: Store> {
+    pub(crate) store: S,
+    pub(crate) clock: Arc<dyn Clock>,
+    pub(crate) random: Arc<dyn RandomSource>,
+    pub(crate) faults: Arc<dyn FaultInjector>,
+    pub(crate) config: Config,
+    wall: EffectiveWall,
+    /// Lease timers: delivery → (lease epoch, monotonic deadline).
+    pub(crate) leases: BTreeMap<DeliveryId, (u64, MonoMs)>,
+    /// Deliveries `dispatching` at start, and when their grace period ends.
+    grace: Option<(MonoMs, BTreeMap<DeliveryId, u64>)>,
+    pub(crate) occupancy: BTreeMap<SessionId, Occupancy>,
+    policies: BTreeMap<SwarmId, (u64, Arc<Policy>)>,
+    /// `delivery.available` pacing per driver: last sent, and whether one is pending.
+    available: BTreeMap<DriverId, (Option<MonoMs>, bool)>,
+}
+
+impl<S: Store> std::fmt::Debug for Service<S> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Service")
+            .field("config", &self.config)
+            .field("leases", &self.leases.len())
+            .finish_non_exhaustive()
+    }
+}
+
+pub(crate) fn audit(kind: &'static str, detail: String) -> AuditEvent {
+    AuditEvent { kind, detail }
+}
+
+pub(crate) fn not_found() -> KernelError {
+    KernelError::NotFound
+}
+
+pub(crate) fn invalid(reason: &str) -> KernelError {
+    KernelError::InvalidParams(reason.to_owned())
+}
+
+pub(crate) fn to_object<T: Serialize>(value: &T) -> Result<Map<String, Value>, KernelError> {
+    match serde_json::to_value(value) {
+        Ok(Value::Object(map)) => Ok(map),
+        _ => Err(KernelError::Internal),
+    }
+}
+
+/// Sessions with a current epoch, for [`swarm_kernel_core::authz::authorize`].
+pub(crate) struct Live(pub BTreeSet<MemberId>);
+
+impl Liveness for Live {
+    fn is_live(&self, member: &MemberId) -> bool {
+        self.0.contains(member)
+    }
+}
+
+impl<S: Store> Service<S> {
+    /// Starts the service over `store`. Deliveries still `dispatching` from before the
+    /// start get the restart grace period (SPEC §8); their lease timers are gone.
+    pub fn new(
+        store: S,
+        clock: Arc<dyn Clock>,
+        random: Arc<dyn RandomSource>,
+        faults: Arc<dyn FaultInjector>,
+        config: Config,
+    ) -> Result<Self, KernelError> {
+        let wall = EffectiveWall::start(clock.wall(), clock.monotonic());
+        let mut service = Self {
+            store,
+            clock,
+            random,
+            faults,
+            config,
+            wall,
+            leases: BTreeMap::new(),
+            grace: None,
+            occupancy: BTreeMap::new(),
+            policies: BTreeMap::new(),
+            available: BTreeMap::new(),
+        };
+        let mut pending = BTreeMap::new();
+        for swarm in service.store.swarms()? {
+            for d in service
+                .store
+                .deliveries_in(&swarm.swarm_id, &[DeliveryState::Dispatching])?
+            {
+                pending.insert(d.delivery_id, d.lease_epoch);
+            }
+        }
+        let end = MonoMs(
+            service
+                .clock
+                .monotonic()
+                .0
+                .saturating_add(config.restart_grace_ms),
+        );
+        service.grace = Some((end, pending));
+        Ok(service)
+    }
+
+    /// Treats every delivery that was `dispatching` at start as a live lease issued by
+    /// this process at `issued_at`, instead of giving it the restart grace period: its
+    /// lease TTL runs from `issued_at`. For a store handed over in-process without a
+    /// restart (tests, fixtures); a real start keeps the grace period (SPEC §8).
+    pub fn adopt_leases(&mut self, issued_at: MonoMs) {
+        if let Some((_, pending)) = self.grace.take() {
+            let deadline = MonoMs(issued_at.0.saturating_add(self.config.lease_ttl_ms));
+            for (id, epoch) in pending {
+                self.leases.insert(id, (epoch, deadline));
+            }
+        }
+    }
+
+    pub fn store(&self) -> &S {
+        &self.store
+    }
+
+    /// Stops the service and returns its store (restart tests).
+    pub fn into_store(self) -> S {
+        self.store
+    }
+
+    /// Mutable access for fixtures in tests; production code never needs it.
+    pub fn store_mut(&mut self) -> &mut S {
+        &mut self.store
+    }
+
+    pub fn config(&self) -> &Config {
+        &self.config
+    }
+
+    /// The effective wall clock: never earlier than a previous reading (ADR 034151 §4).
+    pub(crate) fn now(&mut self) -> WallMs {
+        let (now, _jump) = self.wall.observe(self.clock.wall(), self.clock.monotonic());
+        now
+    }
+
+    pub(crate) fn mono(&self) -> MonoMs {
+        self.clock.monotonic()
+    }
+
+    // ------------------------------------------------------------ dispatch
+
+    /// Executes one authenticated request. The role check is the connection's job
+    /// ([`crate::conn::Connection`]); it is repeated here so the service never runs a
+    /// method for a role that may not call it.
+    pub fn handle(&mut self, caller: &Caller, method: Method, params: Params) -> Reply {
+        if !method.allowed(caller.role()) {
+            return Reply::error(KernelError::Forbidden);
+        }
+        let out = match params {
+            Params::SwarmRegister(p) => self.swarm_register(caller, p),
+            Params::PolicyCommit(p) => self.policy_commit(caller, *p),
+            Params::PolicyGet(p) => self.policy_get(caller, p),
+            Params::SessionBind(p) => self.session_bind(caller, p),
+            Params::MessageSend(p) => self.message_send(caller, *p),
+            Params::MessageGet(p) => self.message_get(caller, p),
+            Params::MessageList(p) => self.message_list(caller, p),
+            Params::DriverLease(p) => self.driver_lease(caller, p),
+            Params::DriverReport(p) => self.driver_report(caller, p),
+            Params::DriverReconcile(p) => self.driver_reconcile(caller, p),
+            Params::DriverOccupancy(p) => self.driver_occupancy(caller, p),
+            Params::DeliveryResolve(p) => self.delivery_resolve(caller, p),
+        };
+        let mut reply = match out {
+            Ok((result, events)) => Reply {
+                result: Ok(result),
+                events,
+            },
+            Err(e) => Reply::error(e),
+        };
+        reply.events.extend(self.flush_available());
+        reply
+    }
+
+    // ------------------------------------------------------------ scopes
+
+    /// `not_found` unless `swarm` is in the caller's scopes (SPEC §7.1) and registered.
+    pub(crate) fn in_scope(&self, caller: &Caller, swarm: &SwarmId) -> Result<(), KernelError> {
+        let granted = caller.scopes.contains(swarm)
+            || self.store.granted_swarms(caller.principal)?.contains(swarm);
+        if granted && self.store.swarm(swarm)?.is_some() {
+            Ok(())
+        } else {
+            Err(not_found())
+        }
+    }
+
+    /// Every registered swarm the caller may act on.
+    pub(crate) fn scoped_swarms(&self, caller: &Caller) -> Result<Vec<SwarmId>, KernelError> {
+        let granted: BTreeSet<SwarmId> = self
+            .store
+            .granted_swarms(caller.principal)?
+            .into_iter()
+            .chain(caller.scopes.iter().copied())
+            .collect();
+        Ok(self
+            .store
+            .swarms()?
+            .into_iter()
+            .map(|s| s.swarm_id)
+            .filter(|s| granted.contains(s))
+            .collect())
+    }
+
+    // ------------------------------------------------------------ operations
+
+    pub(crate) fn op_key(
+        caller: &Caller,
+        method: Method,
+        operation_id: &OperationId,
+    ) -> OperationKey {
+        OperationKey {
+            principal: caller.principal,
+            method: method.as_str(),
+            operation_id: operation_id.clone(),
+        }
+    }
+
+    pub(crate) fn params_digest<T: Serialize>(params: &T) -> Result<[u8; 32], KernelError> {
+        let bytes = serde_json::to_vec(params).map_err(|_| KernelError::Internal)?;
+        Ok(Sha256::digest(&bytes).into())
+    }
+
+    /// The original result for an identical retry, `conflict` for the same
+    /// `operation_id` with other params, `None` for a new operation.
+    pub(crate) fn replay(
+        &self,
+        key: &OperationKey,
+        digest: &[u8; 32],
+    ) -> Result<Option<Map<String, Value>>, KernelError> {
+        match self.store.operation(key)? {
+            None => Ok(None),
+            Some(op) if op.params_digest == *digest => {
+                match serde_json::from_slice::<Value>(&op.result) {
+                    Ok(Value::Object(map)) => Ok(Some(map)),
+                    _ => Err(KernelError::CorruptStore),
+                }
+            }
+            Some(_) => Err(KernelError::Conflict(
+                "operation_id was used with different params",
+            )),
+        }
+    }
+
+    pub(crate) fn operation(
+        key: OperationKey,
+        digest: [u8; 32],
+        result: &Map<String, Value>,
+    ) -> Result<OperationRecord, KernelError> {
+        Ok(OperationRecord {
+            key,
+            params_digest: digest,
+            result: serde_json::to_vec(result).map_err(|_| KernelError::Internal)?,
+        })
+    }
+
+    /// The after-commit failpoint: the change is durable, the response is lost.
+    pub(crate) fn committed(&self) -> Result<(), KernelError> {
+        self.faults
+            .check(AFTER_COMMIT)
+            .map_err(|_| KernelError::Internal)
+    }
+
+    // ------------------------------------------------------------ policy and sessions
+
+    /// The current policy of `swarm`, parsed once per revision.
+    pub(crate) fn policy(&mut self, swarm: &SwarmId) -> Result<Option<Arc<Policy>>, KernelError> {
+        let Some(record) = self.store.policy(swarm)? else {
+            return Ok(None);
+        };
+        if let Some((revision, policy)) = self.policies.get(swarm)
+            && *revision == record.revision
+        {
+            return Ok(Some(policy.clone()));
+        }
+        let wire: PolicyWire =
+            serde_json::from_slice(&record.policy).map_err(|_| KernelError::CorruptStore)?;
+        let policy = Arc::new(wire.to_core().map_err(|_| KernelError::CorruptStore)?);
+        self.policies
+            .insert(*swarm, (record.revision, policy.clone()));
+        Ok(Some(policy))
+    }
+
+    pub(crate) fn live(&self, swarm: &SwarmId) -> Result<Live, KernelError> {
+        Ok(Live(
+            self.store
+                .current_sessions(swarm)?
+                .into_iter()
+                .map(|s| s.member)
+                .collect(),
+        ))
+    }
+
+    /// Resolves a session reference attested by a driver (SPEC §7.1): unknown, in
+    /// another swarm, or bound by another driver → `not_found`; known but not current
+    /// → `conflict`.
+    pub(crate) fn attested_session(
+        &self,
+        caller: &Caller,
+        swarm: &SwarmId,
+        reference: &SessionRef,
+    ) -> Result<SessionRecord, KernelError> {
+        let session = self
+            .store
+            .session(&reference.session_id.0)?
+            .filter(|s| s.swarm == *swarm && Some(s.driver) == caller.driver_id())
+            .ok_or_else(not_found)?;
+        let current = self.store.current_session(swarm, &session.member)?;
+        let is_current = current.is_some_and(|c| c.session_id == session.session_id);
+        if !is_current || session.epoch.get() != reference.epoch.get() {
+            return Err(KernelError::Conflict("the session epoch is not current"));
+        }
+        Ok(session)
+    }
+
+    // ------------------------------------------------------------ transitions
+
+    /// A compare-and-set write for `event` on `record`, or `None` if the event leaves
+    /// the status unchanged. A refused transition is an internal error: the service
+    /// only attempts transitions it has checked.
+    pub(crate) fn plan(
+        record: &DeliveryRecord,
+        event: DeliveryEvent,
+        driver: DriverTraits,
+        audit_event: AuditEvent,
+    ) -> Result<Option<TransitionWrite>, KernelError> {
+        let t = transition(record.status, event, driver).map_err(|_| KernelError::Internal)?;
+        if t.next == record.status {
+            return Ok(None);
+        }
+        Ok(Some(TransitionWrite {
+            delivery_id: record.delivery_id,
+            expected: record.status,
+            expected_lease: record.lease_epoch,
+            next: t.next,
+            lease: None,
+            audit: audit_event,
+        }))
+    }
+
+    /// `message.state` for a delivery whose stored record is now `delivery`, sent to
+    /// the swarm's operators and the driver that attested the sender.
+    pub(crate) fn state_event(&self, delivery: &DeliveryRecord) -> Result<Event, KernelError> {
+        let message = self
+            .store
+            .message(&delivery.message_id)?
+            .ok_or(KernelError::CorruptStore)?;
+        let content = StoredContent::decode(&message.content)?;
+        Ok(Event::MessageState {
+            swarm: delivery.message_id.swarm,
+            driver: content.attested_by.0,
+            params: state_params(delivery.message_id, delivery)?,
+        })
+    }
+
+    /// Events for writes that just committed: `message.state` for each, and a pending
+    /// `delivery.available` when a delivery became `queued`.
+    pub(crate) fn committed_events(
+        &mut self,
+        writes: &[TransitionWrite],
+    ) -> Result<Vec<Event>, KernelError> {
+        let mut events = Vec::with_capacity(writes.len());
+        for w in writes {
+            let record = self
+                .store
+                .delivery(&w.delivery_id)?
+                .ok_or(KernelError::CorruptStore)?;
+            if record.status.state != DeliveryState::Dispatching {
+                self.leases.remove(&w.delivery_id);
+            }
+            if record.status.state == DeliveryState::Queued {
+                self.mark_available(&record)?;
+            }
+            events.push(self.state_event(&record)?);
+        }
+        Ok(events)
+    }
+
+    // ------------------------------------------------------------ delivery.available
+
+    /// Marks `delivery.available` pending for the driver of the recipient's session.
+    pub(crate) fn mark_available(&mut self, delivery: &DeliveryRecord) -> Result<(), KernelError> {
+        let swarm = delivery.message_id.swarm;
+        if let Some(session) = self.store.current_session(&swarm, &delivery.recipient)? {
+            self.available
+                .entry(session.driver)
+                .or_insert((None, false))
+                .1 = true;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn mark_available_for(&mut self, driver: DriverId) {
+        self.available.entry(driver).or_insert((None, false)).1 = true;
+    }
+
+    /// Pending `delivery.available` events whose driver was not sent one in the last
+    /// `available_interval_ms` (at most one per driver per interval, SPEC §7.1).
+    fn flush_available(&mut self) -> Vec<Event> {
+        let now = self.mono();
+        let interval = self.config.available_interval_ms;
+        let mut events = Vec::new();
+        for (driver, (last, pending)) in &mut self.available {
+            let due = last.is_none_or(|l| now.0 >= l.0.saturating_add(interval));
+            if *pending && due {
+                *pending = false;
+                *last = Some(now);
+                events.push(Event::DeliveryAvailable { driver: *driver });
+            }
+        }
+        events
+    }
+
+    // ------------------------------------------------------------ timers
+
+    /// Runs due timers: lease lapses, the end of the restart grace period, message
+    /// deadlines, and paced `delivery.available` events. Call it periodically; it
+    /// never sleeps. Errors leave the affected delivery for the next tick.
+    pub fn tick(&mut self) -> Result<Vec<Event>, KernelError> {
+        let now = self.now();
+        let mono = self.mono();
+        // Timers stay registered until their change commits, so a failed read or
+        // write is retried on the next tick instead of being lost.
+        enum Timer {
+            Lease,
+            Grace,
+        }
+        let mut due: Vec<(Timer, DeliveryId, u64, DeliveryEvent)> = self
+            .leases
+            .iter()
+            .filter(|(_, (_, deadline))| mono >= *deadline)
+            .map(|(id, (epoch, _))| (Timer::Lease, *id, *epoch, DeliveryEvent::LeaseLapsed))
+            .collect();
+        if let Some((end, pending)) = &self.grace
+            && mono >= *end
+        {
+            due.extend(
+                pending
+                    .iter()
+                    .map(|(id, epoch)| (Timer::Grace, *id, *epoch, DeliveryEvent::GraceExpired)),
+            );
+        }
+        let mut events = Vec::new();
+        let mut lapsed = BTreeSet::new();
+        for (timer, id, epoch, event) in due {
+            let done = match self.lapse(&id, epoch, event) {
+                // The lease already ended another way: the timer is spent.
+                Ok(None) => true,
+                Ok(Some(w)) => {
+                    let ok = self.store.apply(std::slice::from_ref(&w), None).is_ok();
+                    if ok {
+                        lapsed.insert(id);
+                        events.extend(self.committed_events(std::slice::from_ref(&w))?);
+                    }
+                    ok
+                }
+                Err(_) => false,
+            };
+            if done {
+                match timer {
+                    Timer::Lease => {
+                        self.leases.remove(&id);
+                    }
+                    Timer::Grace => {
+                        if let Some((_, pending)) = &mut self.grace {
+                            pending.remove(&id);
+                        }
+                    }
+                }
+            }
+        }
+        if self.grace.as_ref().is_some_and(|(_, p)| p.is_empty()) {
+            self.grace = None;
+        }
+
+        for swarm in self.store.swarms()? {
+            let open = [DeliveryState::Queued, DeliveryState::Dispatching];
+            for d in self.store.deliveries_in(&swarm.swarm_id, &open)? {
+                if !passed(now, d.expires_at) || lapsed.contains(&d.delivery_id) {
+                    continue;
+                }
+                let holder = d
+                    .lease_holder
+                    .map_or(DriverTraits::default(), |h| DriverTraits {
+                        idempotent_deliver: h.idempotent_deliver,
+                    });
+                let note = audit("delivery.deadline", d.delivery_id.to_string());
+                if let Some(w) = Self::plan(&d, DeliveryEvent::Deadline, holder, note)? {
+                    // Deadlines are re-derived from the store each tick, so a failed
+                    // write is simply tried again.
+                    if self.store.apply(std::slice::from_ref(&w), None).is_ok() {
+                        events.extend(self.committed_events(std::slice::from_ref(&w))?);
+                    }
+                }
+            }
+        }
+        events.extend(self.flush_available());
+        Ok(events)
+    }
+
+    /// The lapse rule for a lease that ended without a report, if the delivery is
+    /// still `dispatching` under that lease.
+    fn lapse(
+        &self,
+        id: &DeliveryId,
+        epoch: u64,
+        event: DeliveryEvent,
+    ) -> Result<Option<TransitionWrite>, KernelError> {
+        let Some(d) = self.store.delivery(id)? else {
+            return Ok(None);
+        };
+        if d.status.state != DeliveryState::Dispatching || d.lease_epoch != epoch {
+            return Ok(None);
+        }
+        let driver = DriverTraits {
+            idempotent_deliver: d.lease_holder.is_some_and(|h| h.idempotent_deliver),
+        };
+        Self::plan(
+            &d,
+            event,
+            driver,
+            audit("delivery.lapsed", d.delivery_id.to_string()),
+        )
+    }
+
+    /// Statuses of deliveries for tests and diagnostics.
+    pub fn delivery_status(&self, id: &DeliveryId) -> Result<Option<DeliveryStatus>, KernelError> {
+        Ok(self.store.delivery(id)?.map(|d| d.status))
+    }
+
+    /// `PrincipalRef` of the caller, for audit details.
+    pub(crate) fn who(caller: &Caller) -> String {
+        match caller.principal {
+            PrincipalRef::Operator(id) => id.to_string(),
+            PrincipalRef::Driver(id) => id.to_string(),
+        }
+    }
+}

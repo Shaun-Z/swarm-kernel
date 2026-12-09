@@ -1,0 +1,239 @@
+//! `message.send`, `message.get`, `message.list` (SPEC §7.1, ADR 034151 §7).
+
+use swarm_kernel_core::authz::{Action, authorize};
+use swarm_kernel_core::error::KernelError;
+use swarm_kernel_core::fingerprint::{SendFields, send_fingerprint};
+use swarm_kernel_core::ids::{DeliveryId, MemberId, SwarmId};
+use swarm_kernel_core::traits::{Admission, AdmitOutcome, StoredMessage, WallMs};
+use swarm_kernel_proto::text::Str;
+use swarm_kernel_proto::wire::{
+    AdmittedState, MessageGetParams, MessageGetResult, MessageIdWire, MessageListParams,
+    MessageListResult, MessageSendParams, MessageSendResult, SessionRef,
+};
+
+use super::Outcome;
+use crate::caller::Caller;
+use crate::content::{StoredContent, record};
+use crate::cursor;
+use crate::service::{Service, Store, invalid, not_found, to_object};
+
+/// Who reads: an operator sees every message of its swarms; a member sees what it
+/// sent or received (ADR 034151 §7).
+enum Viewer {
+    Operator,
+    Member(MemberId),
+}
+
+impl Viewer {
+    fn sees(&self, m: &StoredMessage) -> bool {
+        match self {
+            Viewer::Operator => true,
+            Viewer::Member(member) => {
+                m.delivery.sender == *member || m.delivery.recipient == *member
+            }
+        }
+    }
+}
+
+const MS_PER_MINUTE: u64 = 60_000;
+
+impl<S: Store> Service<S> {
+    pub(crate) fn message_send(&mut self, caller: &Caller, p: MessageSendParams) -> Outcome {
+        let swarm = p.swarm_id.0;
+        self.in_scope(caller, &swarm)?;
+        let driver = caller.driver_id().ok_or(KernelError::Forbidden)?;
+        // 1. The `from` session is current; its member is the sender.
+        let sender = self.attested_session(caller, &swarm, &p.from)?.member;
+        // 2. `to` is a member and not the sender.
+        let policy = self.policy(&swarm)?.ok_or_else(not_found)?;
+        let to = p.to.0.clone();
+        if policy.member(&to).is_none() {
+            return Err(not_found());
+        }
+        if to == sender {
+            return Err(invalid("a member cannot message itself"));
+        }
+        // 3. The policy allows sender → to.
+        let live = self.live(&swarm)?;
+        if !authorize(&policy, &live, &sender, Action::MessageSend { to: &to }).is_allowed() {
+            return Err(KernelError::Forbidden);
+        }
+        // 4. `reply_to` exists and is visible to the sender; any failure is not_found.
+        let reply_to = match p.reply_to {
+            None => None,
+            Some(wire) => {
+                let id = wire.to_core().ok_or_else(not_found)?;
+                let cited = self
+                    .store
+                    .message(&id)?
+                    .filter(|m| id.swarm == swarm && Viewer::Member(sender.clone()).sees(m))
+                    .ok_or_else(not_found)?;
+                Some(cited.delivery.message_id)
+            }
+        };
+        // 5–6. Idempotency and queue caps are checked by the store in the admission
+        // transaction, which also allocates origin_seq.
+        let fingerprint = send_fingerprint(&SendFields {
+            to: &to,
+            thread_id: &p.thread_id.0,
+            thread_title: p.thread_title.as_ref().map(|t| t.as_str()),
+            reply_to: reply_to.as_ref(),
+            summary: p.summary.as_str(),
+            tag: p.tag.map(|t| t.as_str()),
+            body: p.body.as_str(),
+        });
+        let now = self.now();
+        let expires_at = u64::from(policy.concurrency().expiry_minutes)
+            .checked_mul(MS_PER_MINUTE)
+            .and_then(|ms| now.0.checked_add(ms))
+            .ok_or(KernelError::Internal)?;
+        let content = StoredContent {
+            thread_id: p.thread_id.clone(),
+            thread_title: p.thread_title.clone(),
+            reply_to: p.reply_to,
+            summary: p.summary.clone(),
+            tag: p.tag,
+            body: p.body.clone(),
+            attested_by: Str(driver),
+        };
+        let delivery_id =
+            DeliveryId::generate(self.random.as_ref()).map_err(|_| KernelError::Internal)?;
+        let admission = Admission {
+            swarm,
+            origin_node: self.config.node_id,
+            sender,
+            recipient: to,
+            idempotency_key: p.idempotency_key.0.clone(),
+            fingerprint,
+            delivery_id,
+            admitted_at: now,
+            expires_at: WallMs(expires_at),
+            content: content.encode()?,
+            limits: self.config.queue,
+            remember_since: WallMs(now.0.saturating_sub(self.config.idempotency_window_ms)),
+        };
+        let (message_id, delivery_id, duplicate) = match self.store.admit(admission)? {
+            AdmitOutcome::Admitted {
+                message_id,
+                delivery_id,
+            } => (message_id, delivery_id, false),
+            AdmitOutcome::Duplicate {
+                message_id,
+                delivery_id,
+            } => (message_id, delivery_id, true),
+            AdmitOutcome::FingerprintConflict => {
+                return Err(KernelError::Conflict(
+                    "idempotency_key was used for a different message",
+                ));
+            }
+            AdmitOutcome::QueueFull => {
+                return Err(KernelError::Busy {
+                    retry_after_ms: self.config.busy_retry_after_ms,
+                });
+            }
+        };
+        self.committed()?;
+        let mut events = Vec::new();
+        if !duplicate {
+            let record = self
+                .store
+                .delivery(&delivery_id)?
+                .ok_or(KernelError::CorruptStore)?;
+            self.mark_available(&record)?;
+            events.push(self.state_event(&record)?);
+        }
+        let result = to_object(&MessageSendResult {
+            message_id: MessageIdWire::from_core(message_id).ok_or(KernelError::Internal)?,
+            delivery_id: Str(delivery_id),
+            state: AdmittedState::Admitted,
+            duplicate,
+        })?;
+        Ok((result, events))
+    }
+
+    /// The viewer of a read request (SPEC §7.1 read rules): operators must not send
+    /// `viewer`; drivers must, naming a current session they bound in `swarm`.
+    fn viewer(
+        &self,
+        caller: &Caller,
+        swarm: &SwarmId,
+        viewer: Option<&SessionRef>,
+    ) -> Result<Viewer, KernelError> {
+        match (caller.driver_id(), viewer) {
+            (None, None) => Ok(Viewer::Operator),
+            (None, Some(_)) => Err(invalid("operators must not send viewer")),
+            (Some(_), None) => Err(invalid("drivers must send viewer")),
+            (Some(_), Some(v)) => Ok(Viewer::Member(
+                self.attested_session(caller, swarm, v)?.member,
+            )),
+        }
+    }
+
+    pub(crate) fn message_get(&mut self, caller: &Caller, p: MessageGetParams) -> Outcome {
+        let id = p.message_id.to_core().ok_or_else(not_found)?;
+        // Shape errors first, so they do not depend on what exists.
+        match (caller.driver_id(), &p.viewer) {
+            (None, Some(_)) => return Err(invalid("operators must not send viewer")),
+            (Some(_), None) => return Err(invalid("drivers must send viewer")),
+            _ => {}
+        }
+        self.in_scope(caller, &id.swarm)?;
+        let viewer = self.viewer(caller, &id.swarm, p.viewer.as_ref())?;
+        let stored = self
+            .store
+            .message(&id)?
+            .filter(|m| viewer.sees(m))
+            .ok_or_else(not_found)?;
+        let (message, _) = record(&stored)?;
+        Ok((to_object(&MessageGetResult { message })?, Vec::new()))
+    }
+
+    pub(crate) fn message_list(&mut self, caller: &Caller, p: MessageListParams) -> Outcome {
+        if !p.limit_valid() {
+            return Err(invalid("limit must be 1-200"));
+        }
+        match (caller.driver_id(), &p.viewer) {
+            (None, Some(_)) => return Err(invalid("operators must not send viewer")),
+            (Some(_), None) => return Err(invalid("drivers must send viewer")),
+            _ => {}
+        }
+        let swarm = p.swarm_id.0;
+        let tag = cursor::tag(&p)?;
+        let after = p
+            .cursor
+            .as_ref()
+            .map(|c| cursor::decode(c, swarm, tag))
+            .transpose()?;
+        self.in_scope(caller, &swarm)?;
+        let viewer = self.viewer(caller, &swarm, p.viewer.as_ref())?;
+        let limit = usize::from(p.limit.unwrap_or(MessageListParams::DEFAULT_LIMIT));
+        let mut page = Vec::new();
+        let mut more = false;
+        for m in self.store.messages_after(&swarm, after.as_ref())? {
+            if !viewer.sees(&m) {
+                continue;
+            }
+            let (message, content) = record(&m)?;
+            if p.thread_id
+                .as_ref()
+                .is_some_and(|t| t.0 != content.thread_id.0)
+            {
+                continue;
+            }
+            if page.len() == limit {
+                more = true;
+                break;
+            }
+            page.push((m.delivery.message_id, message));
+        }
+        let next_cursor = match (more, page.last()) {
+            (true, Some((last, _))) => Some(cursor::encode(tag, last)?),
+            _ => None,
+        };
+        let result = MessageListResult {
+            messages: page.into_iter().map(|(_, m)| m).collect(),
+            next_cursor,
+        };
+        Ok((to_object(&result)?, Vec::new()))
+    }
+}

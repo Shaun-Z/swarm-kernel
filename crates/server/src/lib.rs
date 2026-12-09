@@ -1,0 +1,21 @@
+//! Request service of the swarm communication kernel (protocol 0.1). It executes every
+//! method over the core traits — stores, clock, randomness, failpoints — and returns a
+//! response plus the events to route. No I/O, no async, no sleeping: timers advance
+//! only through [`service::Service::tick`].
+//!
+//! [`conn::Connection`] is the per-connection state machine in front of the service:
+//! handshake, envelope rules, role checks and request ids in flight.
+
+pub mod caller;
+pub mod config;
+pub mod conn;
+mod content;
+mod cursor;
+pub mod event;
+mod methods;
+pub mod service;
+
+pub use caller::Caller;
+pub use config::Config;
+pub use event::{Event, Reply};
+pub use service::{Service, Store};

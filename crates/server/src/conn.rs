@@ -1,0 +1,198 @@
+//! One connection's protocol state, in front of the service (SPEC §3–§5). Sans-io: the
+//! transport feeds frame payloads in and writes what comes out.
+//!
+//! A request is accepted into the in-flight set ([`Step::Execute`]), executed by the
+//! service, and answered with [`Connection::complete`]. Keeping execution outside lets
+//! an async transport run several requests while this state machine still enforces
+//! unique ids among requests in flight (SPEC §4).
+
+use std::collections::BTreeSet;
+
+use swarm_kernel_core::error::KernelError;
+use swarm_kernel_core::traits::RandomSource;
+use swarm_kernel_proto::envelope::{self, Envelope, Method, Params};
+use swarm_kernel_proto::preauth::{PreAuth, PreAuthStep, TokenVerifier};
+
+use crate::caller::Caller;
+use crate::event::Reply;
+
+/// What the transport must do after a payload.
+#[derive(Debug, PartialEq)]
+pub enum Step {
+    /// Write `reply` if present; close the connection afterwards if `close`.
+    Respond { reply: Option<Vec<u8>>, close: bool },
+    /// Authentication completed: write `reply`, then raise the frame limit.
+    Authenticated { reply: Vec<u8>, max_frame: u32 },
+    /// Execute the request with the service, then call [`Connection::complete`].
+    Execute {
+        id: u64,
+        method: Method,
+        params: Params,
+    },
+}
+
+#[derive(Debug)]
+enum Phase {
+    Handshake(PreAuth),
+    Ready(Caller),
+    Closed,
+}
+
+#[derive(Debug)]
+pub struct Connection {
+    phase: Phase,
+    in_flight: BTreeSet<u64>,
+    max_in_flight: usize,
+    retry_after_ms: u64,
+}
+
+/// SPEC §8 default: requests in flight per connection.
+pub const MAX_IN_FLIGHT: usize = 64;
+/// `retry_after_ms` for a request refused because too many are in flight.
+pub const IN_FLIGHT_RETRY_AFTER_MS: u64 = 1_000;
+
+fn respond(reply: Option<Vec<u8>>, close: bool) -> Step {
+    Step::Respond { reply, close }
+}
+
+impl Connection {
+    pub fn new(handshake: PreAuth) -> Self {
+        Self {
+            phase: Phase::Handshake(handshake),
+            in_flight: BTreeSet::new(),
+            max_in_flight: MAX_IN_FLIGHT,
+            retry_after_ms: IN_FLIGHT_RETRY_AFTER_MS,
+        }
+    }
+
+    /// A connection that is already authenticated as `caller` (tests and in-process use).
+    pub fn authenticated(caller: Caller) -> Self {
+        Self {
+            phase: Phase::Ready(caller),
+            in_flight: BTreeSet::new(),
+            max_in_flight: MAX_IN_FLIGHT,
+            retry_after_ms: IN_FLIGHT_RETRY_AFTER_MS,
+        }
+    }
+
+    /// Overrides the in-flight cap and its `retry_after_ms` (configured per kernel).
+    pub fn with_in_flight_limit(mut self, max: usize, retry_after_ms: u64) -> Self {
+        self.max_in_flight = max;
+        self.retry_after_ms = retry_after_ms;
+        self
+    }
+
+    pub fn caller(&self) -> Option<&Caller> {
+        match &self.phase {
+            Phase::Ready(caller) => Some(caller),
+            _ => None,
+        }
+    }
+
+    pub fn is_closed(&self) -> bool {
+        matches!(self.phase, Phase::Closed)
+    }
+
+    fn close_with(&mut self, id: Option<u64>, error: &KernelError) -> Step {
+        self.phase = Phase::Closed;
+        let reply = id.and_then(|id| envelope::encode_error(id, error).ok());
+        respond(reply, true)
+    }
+
+    /// Handles one frame payload.
+    pub fn on_payload(
+        &mut self,
+        payload: &[u8],
+        random: &dyn RandomSource,
+        tokens: &dyn TokenVerifier,
+    ) -> Step {
+        match &mut self.phase {
+            Phase::Closed => respond(None, true),
+            Phase::Handshake(pre) => match pre.on_payload(payload, random, tokens) {
+                PreAuthStep::Continue { reply } => respond(Some(reply), false),
+                PreAuthStep::Close { reply } => {
+                    self.phase = Phase::Closed;
+                    respond(reply, true)
+                }
+                PreAuthStep::Authenticated { reply, session } => {
+                    match Caller::from_authenticated(&session) {
+                        Some(caller) => {
+                            self.phase = Phase::Ready(caller);
+                            Step::Authenticated {
+                                reply,
+                                max_frame: session.max_frame,
+                            }
+                        }
+                        // Identity is uncertain: refuse by closing.
+                        None => self.close_with(None, &KernelError::Unauthenticated),
+                    }
+                }
+            },
+            Phase::Ready(caller) => {
+                let role = caller.role();
+                match envelope::decode(payload) {
+                    // No valid id: close without a response (SPEC §3 rule 6).
+                    Err(e) => self.close_with(e.id, &e.error),
+                    Ok(Envelope::Event { .. }) => {
+                        self.close_with(None, &KernelError::Protocol("unexpected event"))
+                    }
+                    Ok(Envelope::Response { id, .. } | Envelope::Error { id, .. }) => self
+                        .close_with(
+                            Some(id),
+                            &KernelError::Protocol("clients send only requests"),
+                        ),
+                    Ok(Envelope::Request { id, method, params }) => {
+                        if self.in_flight.contains(&id) {
+                            return self.close_with(
+                                Some(id),
+                                &KernelError::Protocol("request id is already in flight"),
+                            );
+                        }
+                        if matches!(method, Method::Hello | Method::Auth) {
+                            return self.close_with(
+                                Some(id),
+                                &KernelError::Protocol("handshake method after authentication"),
+                            );
+                        }
+                        // Too many requests in flight: busy, stay open (SPEC §8).
+                        if self.in_flight.len() >= self.max_in_flight {
+                            let busy = KernelError::Busy {
+                                retry_after_ms: self.retry_after_ms,
+                            };
+                            return respond(envelope::encode_error(id, &busy).ok(), false);
+                        }
+                        // A defined method the role may not call: forbidden, stay open.
+                        if !method.allowed(role) {
+                            let reply = envelope::encode_error(id, &KernelError::Forbidden).ok();
+                            return respond(reply, false);
+                        }
+                        match envelope::parse_params(method, params) {
+                            Ok(params) => {
+                                self.in_flight.insert(id);
+                                Step::Execute { id, method, params }
+                            }
+                            Err(KernelError::Protocol(reason)) => {
+                                self.close_with(Some(id), &KernelError::Protocol(reason))
+                            }
+                            Err(error) => respond(envelope::encode_error(id, &error).ok(), false),
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Encodes the response to request `id` and removes it from the in-flight set.
+    pub fn complete(&mut self, id: u64, reply: &Reply) -> Result<Vec<u8>, KernelError> {
+        self.in_flight.remove(&id);
+        match &reply.result {
+            Ok(result) => envelope::encode_response(id, result),
+            Err(error) => envelope::encode_error(id, error),
+        }
+    }
+
+    /// Request ids currently in flight.
+    pub fn in_flight(&self) -> impl Iterator<Item = &u64> {
+        self.in_flight.iter()
+    }
+}

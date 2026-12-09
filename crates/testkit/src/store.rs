@@ -1,51 +1,85 @@
-//! In-memory `LedgerStore` + `OutboxStore` with failpoints, for tests that need the
-//! store contract without SQLite. It follows the same rules the SQLite store must:
-//! admission is atomic, idempotent per (swarm, sender, key), and transitions are
-//! compare-and-set with an audit event in the same step.
+//! In-memory implementation of every store trait, with failpoints, for tests that need
+//! the store contract without SQLite. It follows the rules the SQLite store must:
+//! every write is one all-or-nothing transaction (here: a copy of the tables that
+//! replaces the original only on success), admission is idempotent per (swarm, sender,
+//! key), and delivery changes are compare-and-set with their audit event.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use swarm_kernel_core::delivery::{DeliveryState, DeliveryStatus, lease_open_after};
 use swarm_kernel_core::fingerprint::Fingerprint;
 use swarm_kernel_core::ids::{
-    DeliveryId, IdempotencyKey, LeaseEpoch, MemberId, MessageId, NodeId, Seq, SwarmId,
+    DeliveryId, IdempotencyKey, MemberId, MessageId, NodeId, ProjectId, Seq, SessionId, SwarmId,
+    TeamId,
 };
 use swarm_kernel_core::traits::{
-    Admission, AdmitOutcome, AuditEvent, DeliveryRecord, FaultInjector, LedgerStore, NoFaults,
-    OutboxStore, StoreError,
+    Admission, AdmitOutcome, AuditEvent, ControlStore, DeliveryRecord, FaultInjector, LedgerStore,
+    MessageStore, NoFaults, OperationKey, OperationRecord, OutboxStore, PolicyRecord, PrincipalRef,
+    QueueLimits, SessionRecord, StoreError, StoredMessage, SwarmRecord, TransitionWrite, WallMs,
 };
 
-/// Failpoint names checked by [`MemoryStore`].
+/// Failpoint names checked by [`MemoryStore`], one per write method. Each is checked
+/// before the write, so an injected fault leaves no trace.
 pub mod points {
     pub const ADMIT: &str = "store.admit";
-    pub const TRANSITION: &str = "store.transition";
+    pub const APPLY: &str = "store.apply";
     pub const AUDIT: &str = "store.audit";
+    pub const REGISTER_SWARM: &str = "store.register_swarm";
+    pub const COMMIT_POLICY: &str = "store.commit_policy";
+    pub const BIND_SESSION: &str = "store.bind_session";
+    pub const ALL: [&str; 6] = [
+        ADMIT,
+        APPLY,
+        AUDIT,
+        REGISTER_SWARM,
+        COMMIT_POLICY,
+        BIND_SESSION,
+    ];
 }
 
-#[derive(Debug)]
-struct Message {
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Idem {
+    admitted_at: WallMs,
     fingerprint: Fingerprint,
     message_id: MessageId,
     delivery_id: DeliveryId,
 }
 
-/// The in-memory store.
-pub struct MemoryStore {
-    faults: Arc<dyn FaultInjector>,
+/// Everything the store holds. Compared whole by tests that check a failed call left
+/// no partial state.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Tables {
     seqs: BTreeMap<(SwarmId, NodeId), Seq>,
-    idempotency: BTreeMap<(SwarmId, MemberId, IdempotencyKey), Message>,
+    idempotency: BTreeMap<(SwarmId, MemberId, IdempotencyKey), Idem>,
     deliveries: BTreeMap<DeliveryId, DeliveryRecord>,
     /// Delivery ids in admission order (`deliveries_in` returns this order).
     admitted: Vec<DeliveryId>,
-    contents: BTreeMap<DeliveryId, Vec<u8>>,
-    audit: Vec<(DeliveryId, AuditEvent)>,
+    messages: BTreeMap<MessageId, (DeliveryId, WallMs, Vec<u8>)>,
+    audit: Vec<(Option<DeliveryId>, AuditEvent)>,
+    operations: BTreeMap<OperationKey, OperationRecord>,
+    swarms: BTreeMap<SwarmId, SwarmRecord>,
+    grants: BTreeSet<(PrincipalRef, SwarmId)>,
+    policies: BTreeMap<SwarmId, PolicyRecord>,
+    sessions: BTreeMap<SessionId, SessionRecord>,
+    current: BTreeMap<(SwarmId, MemberId), SessionId>,
+    /// Lease service order per (swarm, recipient, sender), from `lease_counter`.
+    lanes: BTreeMap<(SwarmId, MemberId, MemberId), u64>,
+    lease_counter: u64,
+    admission_counter: u64,
+}
+
+/// The in-memory store.
+pub struct MemoryStore {
+    faults: Arc<dyn FaultInjector>,
+    corrupt: bool,
+    t: Tables,
 }
 
 impl std::fmt::Debug for MemoryStore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("MemoryStore")
-            .field("deliveries", &self.deliveries.len())
+            .field("deliveries", &self.t.deliveries.len())
             .finish_non_exhaustive()
     }
 }
@@ -60,91 +94,273 @@ impl MemoryStore {
     pub fn new(faults: Arc<dyn FaultInjector>) -> Self {
         Self {
             faults,
-            seqs: BTreeMap::new(),
-            idempotency: BTreeMap::new(),
-            deliveries: BTreeMap::new(),
-            admitted: Vec::new(),
-            contents: BTreeMap::new(),
-            audit: Vec::new(),
+            corrupt: false,
+            t: Tables::default(),
         }
     }
 
-    /// Audit events in commit order.
-    pub fn audit(&self) -> &[(DeliveryId, AuditEvent)] {
-        &self.audit
+    /// A copy of every table, to compare before and after a failed call.
+    pub fn snapshot(&self) -> Tables {
+        self.t.clone()
     }
 
-    pub fn content(&self, id: &DeliveryId) -> Option<&[u8]> {
-        self.contents.get(id).map(Vec::as_slice)
+    /// Simulates a tampered or truncated database: every call fails with
+    /// [`StoreError::Corrupt`] and nothing changes.
+    pub fn set_corrupt(&mut self, corrupt: bool) {
+        self.corrupt = corrupt;
     }
+
+    /// Audit events in commit order (`None`: not tied to a delivery).
+    pub fn audit(&self) -> &[(Option<DeliveryId>, AuditEvent)] {
+        &self.t.audit
+    }
+
+    fn read(&self) -> Result<&Tables, StoreError> {
+        if self.corrupt {
+            Err(StoreError::Corrupt)
+        } else {
+            Ok(&self.t)
+        }
+    }
+
+    /// Runs `f` on a copy of the tables and keeps the copy only if `f` succeeds.
+    fn write<T>(
+        &mut self,
+        point: &'static str,
+        f: impl FnOnce(&mut Tables) -> Result<T, StoreError>,
+    ) -> Result<T, StoreError> {
+        if self.corrupt {
+            return Err(StoreError::Corrupt);
+        }
+        self.faults.check(point)?;
+        let mut next = self.t.clone();
+        let out = f(&mut next)?;
+        self.t = next;
+        Ok(out)
+    }
+
+    // ------------------------------------------------------------ fixtures
+
+    /// Inserts a delivery and its message as a fixture, bypassing admission. Advances
+    /// the (swarm, node) sequence to at least the message's `origin_seq`.
+    pub fn seed_message(
+        &mut self,
+        mut delivery: DeliveryRecord,
+        admitted_at: WallMs,
+        content: Vec<u8>,
+    ) {
+        let id = delivery.message_id;
+        let seq = self
+            .t
+            .seqs
+            .entry((id.swarm, id.origin_node))
+            .or_insert(id.origin_seq);
+        if *seq < id.origin_seq {
+            *seq = id.origin_seq;
+        }
+        self.t
+            .messages
+            .insert(id, (delivery.delivery_id, admitted_at, content));
+        self.t.admission_counter = self.t.admission_counter.saturating_add(1);
+        delivery.admission_order = self.t.admission_counter;
+        self.t.admitted.push(delivery.delivery_id);
+        self.t.deliveries.insert(delivery.delivery_id, delivery);
+    }
+
+    /// Replaces a delivery record as a fixture (state, lease, holder).
+    pub fn seed_delivery(&mut self, delivery: DeliveryRecord) {
+        self.t.deliveries.insert(delivery.delivery_id, delivery);
+    }
+
+    /// Inserts a session as a fixture; it becomes current if its epoch is the highest.
+    pub fn seed_session(&mut self, session: SessionRecord) {
+        let key = (session.swarm, session.member.clone());
+        let newer = match self
+            .t
+            .current
+            .get(&key)
+            .and_then(|id| self.t.sessions.get(id))
+        {
+            Some(cur) => cur.epoch <= session.epoch,
+            None => true,
+        };
+        if newer {
+            self.t.current.insert(key, session.session_id);
+        }
+        self.t.sessions.insert(session.session_id, session);
+    }
+
+    pub fn seed_swarm(&mut self, swarm: SwarmRecord) {
+        self.t.swarms.insert(swarm.swarm_id, swarm);
+    }
+
+    pub fn seed_policy(&mut self, policy: PolicyRecord) {
+        self.t.policies.insert(policy.swarm, policy);
+    }
+
+    /// Removes every session of `member` (an unbound member, as a fixture).
+    pub fn remove_member_sessions(&mut self, swarm: &SwarmId, member: &MemberId) {
+        self.t.current.remove(&(*swarm, member.clone()));
+        self.t
+            .sessions
+            .retain(|_, s| !(s.swarm == *swarm && s.member == *member));
+    }
+
+    pub fn seed_operation(&mut self, operation: OperationRecord) {
+        self.t.operations.insert(operation.key.clone(), operation);
+    }
+}
+
+fn record_operation(t: &mut Tables, op: OperationRecord) -> Result<(), StoreError> {
+    if t.operations.contains_key(&op.key) {
+        return Err(StoreError::Conflict);
+    }
+    t.operations.insert(op.key.clone(), op);
+    Ok(())
 }
 
 impl LedgerStore for MemoryStore {
     fn admit(&mut self, a: Admission) -> Result<AdmitOutcome, StoreError> {
-        // Check the failpoint before any mutation: an injected fault leaves no trace.
-        self.faults.check(points::ADMIT)?;
-        let key = (a.swarm, a.sender.clone(), a.idempotency_key.clone());
-        if let Some(existing) = self.idempotency.get(&key) {
-            return Ok(if existing.fingerprint == a.fingerprint {
-                AdmitOutcome::Duplicate {
-                    message_id: existing.message_id,
-                    delivery_id: existing.delivery_id,
-                }
-            } else {
-                AdmitOutcome::FingerprintConflict
-            });
-        }
-        if self.deliveries.contains_key(&a.delivery_id) {
-            return Err(StoreError::Conflict);
-        }
-        let seq = match self.seqs.get(&(a.swarm, a.origin_node)) {
-            None => Seq::FIRST,
-            Some(last) => last.next().ok_or(StoreError::Exhausted)?,
-        };
-        let message_id = MessageId {
-            swarm: a.swarm,
-            origin_node: a.origin_node,
-            origin_seq: seq,
-        };
-        self.seqs.insert((a.swarm, a.origin_node), seq);
-        self.idempotency.insert(
-            key,
-            Message {
-                fingerprint: a.fingerprint,
+        self.write(points::ADMIT, |t| {
+            let key = (a.swarm, a.sender.clone(), a.idempotency_key.clone());
+            if let Some(existing) = t
+                .idempotency
+                .get(&key)
+                .filter(|e| e.admitted_at >= a.remember_since)
+            {
+                return Ok(if existing.fingerprint == a.fingerprint {
+                    AdmitOutcome::Duplicate {
+                        message_id: existing.message_id,
+                        delivery_id: existing.delivery_id,
+                    }
+                } else {
+                    AdmitOutcome::FingerprintConflict
+                });
+            }
+            if t.deliveries.contains_key(&a.delivery_id) {
+                return Err(StoreError::Conflict);
+            }
+            let occupying: Vec<&DeliveryRecord> = t
+                .deliveries
+                .values()
+                .filter(|d| QueueLimits::OCCUPYING.contains(&d.status.state))
+                .collect();
+            let count =
+                |f: &dyn Fn(&DeliveryRecord) -> bool| occupying.iter().filter(|d| f(d)).count();
+            let in_swarm = |d: &DeliveryRecord| d.message_id.swarm == a.swarm;
+            let full = |n: usize, cap: u32| u32::try_from(n).map_or(true, |n| n >= cap);
+            if full(occupying.len(), a.limits.per_kernel)
+                || full(count(&in_swarm), a.limits.per_swarm)
+                || full(
+                    count(&|d| in_swarm(d) && d.sender == a.sender),
+                    a.limits.per_sender,
+                )
+                || full(
+                    count(&|d| in_swarm(d) && d.recipient == a.recipient),
+                    a.limits.per_recipient,
+                )
+            {
+                return Ok(AdmitOutcome::QueueFull);
+            }
+            let seq = match t.seqs.get(&(a.swarm, a.origin_node)) {
+                None => Seq::FIRST,
+                Some(last) => last.next().ok_or(StoreError::Exhausted)?,
+            };
+            let message_id = MessageId {
+                swarm: a.swarm,
+                origin_node: a.origin_node,
+                origin_seq: seq,
+            };
+            t.seqs.insert((a.swarm, a.origin_node), seq);
+            t.idempotency.insert(
+                key,
+                Idem {
+                    admitted_at: a.admitted_at,
+                    fingerprint: a.fingerprint,
+                    message_id,
+                    delivery_id: a.delivery_id,
+                },
+            );
+            // `admitted` → `queued` in the same step (SPEC §7.1 admission).
+            t.deliveries.insert(
+                a.delivery_id,
+                DeliveryRecord {
+                    delivery_id: a.delivery_id,
+                    message_id,
+                    sender: a.sender,
+                    recipient: a.recipient,
+                    status: DeliveryStatus::new(DeliveryState::Queued, false),
+                    lease_epoch: 0,
+                    lease_open: false,
+                    lease_holder: None,
+                    admission_order: t
+                        .admission_counter
+                        .checked_add(1)
+                        .ok_or(StoreError::Exhausted)?,
+                    expires_at: a.expires_at,
+                },
+            );
+            t.admission_counter = t.admission_counter.saturating_add(1);
+            t.admitted.push(a.delivery_id);
+            t.messages
+                .insert(message_id, (a.delivery_id, a.admitted_at, a.content));
+            t.audit.push((
+                Some(a.delivery_id),
+                AuditEvent {
+                    kind: "message.admitted",
+                    detail: String::new(),
+                },
+            ));
+            Ok(AdmitOutcome::Admitted {
                 message_id,
                 delivery_id: a.delivery_id,
-            },
-        );
-        // `admitted` → `queued` in the same step (SPEC §7.1 admission).
-        self.deliveries.insert(
-            a.delivery_id,
-            DeliveryRecord {
-                delivery_id: a.delivery_id,
-                message_id,
-                sender: a.sender,
-                recipient: a.recipient,
-                status: DeliveryStatus::new(DeliveryState::Queued, false),
-                lease_epoch: 0,
-                lease_open: false,
-                expires_at: a.expires_at,
-            },
-        );
-        self.admitted.push(a.delivery_id);
-        self.contents.insert(a.delivery_id, a.content);
-        Ok(AdmitOutcome::Admitted {
-            message_id,
-            delivery_id: a.delivery_id,
+            })
         })
     }
 
     fn last_seq(&self, swarm: &SwarmId, node: &NodeId) -> Result<Option<Seq>, StoreError> {
-        Ok(self.seqs.get(&(*swarm, *node)).copied())
+        Ok(self.read()?.seqs.get(&(*swarm, *node)).copied())
+    }
+}
+
+impl MessageStore for MemoryStore {
+    fn message(&self, id: &MessageId) -> Result<Option<StoredMessage>, StoreError> {
+        let t = self.read()?;
+        let Some((dlv, admitted_at, content)) = t.messages.get(id) else {
+            return Ok(None);
+        };
+        let delivery = t.deliveries.get(dlv).ok_or(StoreError::Corrupt)?;
+        Ok(Some(StoredMessage {
+            delivery: delivery.clone(),
+            admitted_at: *admitted_at,
+            content: content.clone(),
+        }))
+    }
+
+    fn messages_after(
+        &self,
+        swarm: &SwarmId,
+        after: Option<&MessageId>,
+    ) -> Result<Vec<StoredMessage>, StoreError> {
+        let t = self.read()?;
+        t.messages
+            .iter()
+            .filter(|(id, _)| id.swarm == *swarm && after.is_none_or(|a| *id > a))
+            .map(|(_, (dlv, admitted_at, content))| {
+                let delivery = t.deliveries.get(dlv).ok_or(StoreError::Corrupt)?;
+                Ok(StoredMessage {
+                    delivery: delivery.clone(),
+                    admitted_at: *admitted_at,
+                    content: content.clone(),
+                })
+            })
+            .collect()
     }
 }
 
 impl OutboxStore for MemoryStore {
     fn delivery(&self, id: &DeliveryId) -> Result<Option<DeliveryRecord>, StoreError> {
-        Ok(self.deliveries.get(id).cloned())
+        Ok(self.read()?.deliveries.get(id).cloned())
     }
 
     fn deliveries_in(
@@ -152,45 +368,232 @@ impl OutboxStore for MemoryStore {
         swarm: &SwarmId,
         states: &[DeliveryState],
     ) -> Result<Vec<DeliveryRecord>, StoreError> {
-        Ok(self
-            .admitted
+        let t = self.read()?;
+        Ok(t.admitted
             .iter()
-            .filter_map(|id| self.deliveries.get(id))
+            .filter_map(|id| t.deliveries.get(id))
             .filter(|d| d.message_id.swarm == *swarm && states.contains(&d.status.state))
             .cloned()
             .collect())
     }
 
-    fn transition(
+    fn apply(
         &mut self,
-        id: &DeliveryId,
-        expected: DeliveryStatus,
-        expected_lease: u64,
-        next: DeliveryStatus,
-        next_lease: Option<LeaseEpoch>,
-        audit: AuditEvent,
+        writes: &[TransitionWrite],
+        operation: Option<OperationRecord>,
     ) -> Result<(), StoreError> {
-        self.faults.check(points::TRANSITION)?;
-        let record = self.deliveries.get_mut(id).ok_or(StoreError::Conflict)?;
-        if record.status != expected || record.lease_epoch != expected_lease {
-            return Err(StoreError::Conflict);
-        }
-        record.lease_open = lease_open_after(record.lease_open, expected.state, next.state);
-        record.status = next;
-        if let Some(lease) = next_lease {
-            record.lease_epoch = lease.get();
-        }
-        self.audit.push((*id, audit));
-        Ok(())
+        self.write(points::APPLY, |t| {
+            for w in writes {
+                let record = t
+                    .deliveries
+                    .get_mut(&w.delivery_id)
+                    .ok_or(StoreError::Conflict)?;
+                if record.status != w.expected || record.lease_epoch != w.expected_lease {
+                    return Err(StoreError::Conflict);
+                }
+                record.lease_open =
+                    lease_open_after(record.lease_open, w.expected.state, w.next.state);
+                record.status = w.next;
+                if let Some((epoch, holder)) = w.lease {
+                    record.lease_epoch = epoch.get();
+                    record.lease_holder = Some(holder);
+                    let lane = (
+                        record.message_id.swarm,
+                        record.recipient.clone(),
+                        record.sender.clone(),
+                    );
+                    t.lease_counter = t
+                        .lease_counter
+                        .checked_add(1)
+                        .ok_or(StoreError::Exhausted)?;
+                    t.lanes.insert(lane, t.lease_counter);
+                }
+                t.audit.push((Some(w.delivery_id), w.audit.clone()));
+            }
+            if let Some(op) = operation {
+                record_operation(t, op)?;
+            }
+            Ok(())
+        })
+    }
+
+    fn lane_order(
+        &self,
+        swarm: &SwarmId,
+        recipient: &MemberId,
+    ) -> Result<BTreeMap<MemberId, u64>, StoreError> {
+        Ok(self
+            .read()?
+            .lanes
+            .iter()
+            .filter(|((s, r, _), _)| s == swarm && r == recipient)
+            .map(|((_, _, sender), order)| (sender.clone(), *order))
+            .collect())
     }
 
     fn write_audit(&mut self, id: &DeliveryId, audit: AuditEvent) -> Result<(), StoreError> {
-        self.faults.check(points::AUDIT)?;
-        if !self.deliveries.contains_key(id) {
-            return Err(StoreError::Conflict);
-        }
-        self.audit.push((*id, audit));
-        Ok(())
+        self.write(points::AUDIT, |t| {
+            if !t.deliveries.contains_key(id) {
+                return Err(StoreError::Conflict);
+            }
+            t.audit.push((Some(*id), audit));
+            Ok(())
+        })
+    }
+}
+
+impl ControlStore for MemoryStore {
+    fn operation(&self, key: &OperationKey) -> Result<Option<OperationRecord>, StoreError> {
+        Ok(self.read()?.operations.get(key).cloned())
+    }
+
+    fn swarm(&self, id: &SwarmId) -> Result<Option<SwarmRecord>, StoreError> {
+        Ok(self.read()?.swarms.get(id).cloned())
+    }
+
+    fn swarms(&self) -> Result<Vec<SwarmRecord>, StoreError> {
+        Ok(self.read()?.swarms.values().cloned().collect())
+    }
+
+    fn swarm_by_key(
+        &self,
+        locator: &str,
+        team: &TeamId,
+    ) -> Result<Option<SwarmRecord>, StoreError> {
+        Ok(self
+            .read()?
+            .swarms
+            .values()
+            .find(|s| s.locator == locator && s.team_id == *team)
+            .cloned())
+    }
+
+    fn project_by_locator(&self, locator: &str) -> Result<Option<ProjectId>, StoreError> {
+        Ok(self
+            .read()?
+            .swarms
+            .values()
+            .find(|s| s.locator == locator)
+            .map(|s| s.project_id))
+    }
+
+    fn register_swarm(
+        &mut self,
+        swarm: SwarmRecord,
+        scope_to: PrincipalRef,
+        operation: OperationRecord,
+    ) -> Result<(), StoreError> {
+        self.write(points::REGISTER_SWARM, |t| {
+            let taken = t.swarms.contains_key(&swarm.swarm_id)
+                || t.swarms
+                    .values()
+                    .any(|s| s.locator == swarm.locator && s.team_id == swarm.team_id);
+            if taken {
+                return Err(StoreError::Conflict);
+            }
+            t.grants.insert((scope_to, swarm.swarm_id));
+            t.audit.push((
+                None,
+                AuditEvent {
+                    kind: "swarm.registered",
+                    detail: swarm.swarm_id.to_string(),
+                },
+            ));
+            t.swarms.insert(swarm.swarm_id, swarm);
+            record_operation(t, operation)
+        })
+    }
+
+    fn granted_swarms(&self, principal: PrincipalRef) -> Result<Vec<SwarmId>, StoreError> {
+        Ok(self
+            .read()?
+            .grants
+            .iter()
+            .filter(|(p, _)| *p == principal)
+            .map(|(_, s)| *s)
+            .collect())
+    }
+
+    fn policy(&self, swarm: &SwarmId) -> Result<Option<PolicyRecord>, StoreError> {
+        Ok(self.read()?.policies.get(swarm).cloned())
+    }
+
+    fn commit_policy(
+        &mut self,
+        policy: PolicyRecord,
+        operation: OperationRecord,
+    ) -> Result<(), StoreError> {
+        self.write(points::COMMIT_POLICY, |t| {
+            let current = t.policies.get(&policy.swarm).map_or(0, |p| p.revision);
+            if current.checked_add(1) != Some(policy.revision) {
+                return Err(StoreError::Conflict);
+            }
+            t.audit.push((
+                None,
+                AuditEvent {
+                    kind: "policy.committed",
+                    detail: format!("{} revision {}", policy.swarm, policy.revision),
+                },
+            ));
+            t.policies.insert(policy.swarm, policy);
+            record_operation(t, operation)
+        })
+    }
+
+    fn session(&self, id: &SessionId) -> Result<Option<SessionRecord>, StoreError> {
+        Ok(self.read()?.sessions.get(id).cloned())
+    }
+
+    fn current_session(
+        &self,
+        swarm: &SwarmId,
+        member: &MemberId,
+    ) -> Result<Option<SessionRecord>, StoreError> {
+        let t = self.read()?;
+        Ok(t.current
+            .get(&(*swarm, member.clone()))
+            .and_then(|id| t.sessions.get(id))
+            .cloned())
+    }
+
+    fn current_sessions(&self, swarm: &SwarmId) -> Result<Vec<SessionRecord>, StoreError> {
+        let t = self.read()?;
+        Ok(t.current
+            .iter()
+            .filter(|((s, _), _)| s == swarm)
+            .filter_map(|(_, id)| t.sessions.get(id))
+            .cloned()
+            .collect())
+    }
+
+    fn bind_session(
+        &mut self,
+        session: SessionRecord,
+        operation: OperationRecord,
+    ) -> Result<(), StoreError> {
+        self.write(points::BIND_SESSION, |t| {
+            let key = (session.swarm, session.member.clone());
+            let current = t
+                .current
+                .get(&key)
+                .and_then(|id| t.sessions.get(id))
+                .map_or(0, |s| s.epoch.get());
+            if current.checked_add(1) != Some(session.epoch.get())
+                || t.sessions.contains_key(&session.session_id)
+            {
+                return Err(StoreError::Conflict);
+            }
+            t.audit.push((
+                None,
+                AuditEvent {
+                    kind: "session.bound",
+                    detail: format!("{} epoch {}", session.member, session.epoch.get()),
+                },
+            ));
+            t.current.insert(key, session.session_id);
+            t.sessions.insert(session.session_id, session);
+            record_operation(t, operation)
+        })
     }
 }
 
@@ -199,7 +602,8 @@ mod tests {
     use super::*;
     use crate::fakes::Failpoints;
     use swarm_kernel_core::fingerprint::{SendFields, send_fingerprint};
-    use swarm_kernel_core::traits::WallMs;
+    use swarm_kernel_core::ids::{DriverId, LeaseEpoch};
+    use swarm_kernel_core::traits::DriverRef;
 
     fn admission(key: &str, body: &str, dlv: u128) -> Admission {
         let to: MemberId = "bob".parse().unwrap();
@@ -224,6 +628,43 @@ mod tests {
             admitted_at: WallMs(0),
             expires_at: WallMs(1_800_000),
             content: body.as_bytes().to_vec(),
+            limits: QueueLimits {
+                per_sender: 100,
+                per_recipient: 100,
+                per_swarm: 100,
+                per_kernel: 100,
+            },
+            remember_since: WallMs(0),
+        }
+    }
+
+    fn holder() -> DriverRef {
+        DriverRef {
+            driver: DriverId::from_u128(7),
+            idempotent_deliver: false,
+        }
+    }
+
+    fn audit(kind: &'static str) -> AuditEvent {
+        AuditEvent {
+            kind,
+            detail: String::new(),
+        }
+    }
+
+    fn write(
+        id: DeliveryId,
+        from: (DeliveryState, u64),
+        to: DeliveryState,
+        lease: Option<LeaseEpoch>,
+    ) -> TransitionWrite {
+        TransitionWrite {
+            delivery_id: id,
+            expected: DeliveryStatus::new(from.0, from.0 != DeliveryState::Queued),
+            expected_lease: from.1,
+            next: DeliveryStatus::new(to, true),
+            lease: lease.map(|e| (e, holder())),
+            audit: audit("t"),
         }
     }
 
@@ -254,41 +695,78 @@ mod tests {
                 .unwrap(),
             Some(second.origin_seq)
         );
+        let stored = s.message(&message_id).unwrap().unwrap();
+        assert_eq!(stored.content, b"hi");
+        let after = s
+            .messages_after(&SwarmId::from_u128(1), Some(&message_id))
+            .unwrap();
+        assert_eq!(after.len(), 1);
     }
 
     #[test]
-    fn transitions_compare_and_set_with_audit() {
+    fn apply_is_compare_and_set_and_all_or_nothing() {
         let mut s = MemoryStore::default();
-        s.admit(admission("k", "hi", 1)).unwrap();
-        let id = DeliveryId::from_u128(1);
-        let queued = DeliveryStatus::new(DeliveryState::Queued, false);
-        let dispatching = DeliveryStatus::new(DeliveryState::Dispatching, false);
-        let audit = AuditEvent {
-            kind: "lease",
-            detail: String::new(),
-        };
-        s.transition(
-            &id,
-            queued,
-            0,
-            dispatching,
-            Some(LeaseEpoch::FIRST),
-            audit.clone(),
-        )
-        .unwrap();
-        assert_eq!(
-            s.transition(
-                &id,
-                queued,
-                0,
-                dispatching,
-                Some(LeaseEpoch::FIRST),
-                audit.clone()
+        s.admit(admission("a", "hi", 1)).unwrap();
+        s.admit(admission("b", "hi", 2)).unwrap();
+        let (one, two) = (DeliveryId::from_u128(1), DeliveryId::from_u128(2));
+        let lease = Some(LeaseEpoch::FIRST);
+        let before = s.snapshot();
+        // The second write's expectation is wrong: nothing may change.
+        let bad = [
+            write(
+                one,
+                (DeliveryState::Queued, 0),
+                DeliveryState::Dispatching,
+                lease,
             ),
-            Err(StoreError::Conflict)
-        );
-        assert_eq!(s.delivery(&id).unwrap().unwrap().lease_epoch, 1);
-        assert_eq!(s.audit().len(), 1);
+            write(
+                two,
+                (DeliveryState::Dispatching, 0),
+                DeliveryState::Queued,
+                None,
+            ),
+        ];
+        assert_eq!(s.apply(&bad, None), Err(StoreError::Conflict));
+        assert_eq!(s.snapshot(), before);
+        let good = [
+            write(
+                one,
+                (DeliveryState::Queued, 0),
+                DeliveryState::Dispatching,
+                lease,
+            ),
+            write(
+                two,
+                (DeliveryState::Queued, 0),
+                DeliveryState::Dispatching,
+                lease,
+            ),
+        ];
+        s.apply(&good, None).unwrap();
+        let rec = s.delivery(&one).unwrap().unwrap();
+        assert_eq!((rec.lease_epoch, rec.lease_open), (1, true));
+        assert_eq!(rec.lease_holder, Some(holder()));
+        assert_eq!(s.apply(&good, None), Err(StoreError::Conflict));
+    }
+
+    #[test]
+    fn queue_caps_refuse_without_using_a_sequence_number() {
+        let mut s = MemoryStore::default();
+        let capped = |key: &str, dlv: u128| {
+            let mut a = admission(key, "hi", dlv);
+            a.limits.per_recipient = 2;
+            a
+        };
+        s.admit(capped("a", 1)).unwrap();
+        s.admit(capped("b", 2)).unwrap();
+        let before = s.snapshot();
+        assert_eq!(s.admit(capped("c", 3)).unwrap(), AdmitOutcome::QueueFull);
+        assert_eq!(s.snapshot(), before);
+        // An identical retry is still answered as a duplicate when the queue is full.
+        assert!(matches!(
+            s.admit(capped("a", 9)).unwrap(),
+            AdmitOutcome::Duplicate { .. }
+        ));
     }
 
     #[test]
@@ -312,20 +790,16 @@ mod tests {
         let mut s = MemoryStore::default();
         s.admit(admission("k", "hi", 1)).unwrap();
         let id = DeliveryId::from_u128(1);
-        let st = |state| DeliveryStatus::new(state, true);
-        let audit = AuditEvent {
-            kind: "t",
-            detail: String::new(),
-        };
         assert!(!s.delivery(&id).unwrap().unwrap().lease_open);
-        let queued = DeliveryStatus::new(DeliveryState::Queued, false);
-        s.transition(
-            &id,
-            queued,
-            0,
-            st(DeliveryState::Dispatching),
-            Some(LeaseEpoch::FIRST),
-            audit.clone(),
+        let lease = Some(LeaseEpoch::FIRST);
+        s.apply(
+            &[write(
+                id,
+                (DeliveryState::Queued, 0),
+                DeliveryState::Dispatching,
+                lease,
+            )],
+            None,
         )
         .unwrap();
         assert!(s.delivery(&id).unwrap().unwrap().lease_open);
@@ -335,22 +809,24 @@ mod tests {
             (DeliveryState::Queued, DeliveryState::Uncertain, false),
         ];
         for (from, to, open) in steps {
-            s.transition(&id, st(from), 1, st(to), None, audit.clone())
-                .unwrap();
+            let mut w = write(id, (from, 1), to, None);
+            w.expected = DeliveryStatus::new(from, true);
+            s.apply(&[w], None).unwrap();
             assert_eq!(s.delivery(&id).unwrap().unwrap().lease_open, open);
         }
         let before = s.delivery(&id).unwrap();
-        s.write_audit(&id, audit.clone()).unwrap();
+        let audits = s.audit().len();
+        s.write_audit(&id, audit("conflict")).unwrap();
         assert_eq!(s.delivery(&id).unwrap(), before);
-        assert_eq!(s.audit().len(), 5);
+        assert_eq!(s.audit().len(), audits.saturating_add(1));
         assert_eq!(
-            s.write_audit(&DeliveryId::from_u128(9), audit),
+            s.write_audit(&DeliveryId::from_u128(9), audit("x")),
             Err(StoreError::Conflict)
         );
     }
 
     #[test]
-    fn injected_faults_leave_no_trace() {
+    fn injected_faults_and_corruption_leave_no_trace() {
         let faults = Arc::new(Failpoints::new());
         let mut s = MemoryStore::new(faults.clone());
         faults.arm(points::ADMIT, 1);
@@ -358,11 +834,14 @@ mod tests {
             s.admit(admission("k", "hi", 1)),
             Err(StoreError::Injected(_))
         ));
+        assert_eq!(s.snapshot(), Tables::default());
+        s.set_corrupt(true);
+        assert_eq!(s.admit(admission("k", "hi", 1)), Err(StoreError::Corrupt));
         assert_eq!(
-            s.last_seq(&SwarmId::from_u128(1), &NodeId::from_u128(2))
-                .unwrap(),
-            None
+            s.delivery(&DeliveryId::from_u128(1)),
+            Err(StoreError::Corrupt)
         );
+        s.set_corrupt(false);
         assert!(matches!(
             s.admit(admission("k", "hi", 1)).unwrap(),
             AdmitOutcome::Admitted { .. }

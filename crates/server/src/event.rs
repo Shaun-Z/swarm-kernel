@@ -1,0 +1,37 @@
+//! What the service hands back: a response and the events to route.
+
+use serde_json::{Map, Value};
+use swarm_kernel_core::error::KernelError;
+use swarm_kernel_core::ids::{DriverId, SwarmId};
+use swarm_kernel_proto::wire::MessageStateParams;
+
+/// An event for connections (SPEC §9). The router decides the connections:
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Event {
+    /// To every connection of `driver`: `driver.lease` has work.
+    DeliveryAvailable { driver: DriverId },
+    /// To operator connections scoped to `swarm`, and to `driver`, the driver that
+    /// attested the sender.
+    MessageState {
+        swarm: SwarmId,
+        driver: DriverId,
+        params: MessageStateParams,
+    },
+}
+
+/// The outcome of one request: the `result` object or the error, plus events that
+/// were committed with it. Events are routed only after the response is written.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Reply {
+    pub result: Result<Map<String, Value>, KernelError>,
+    pub events: Vec<Event>,
+}
+
+impl Reply {
+    pub fn error(error: KernelError) -> Self {
+        Self {
+            result: Err(error),
+            events: Vec::new(),
+        }
+    }
+}

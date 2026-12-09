@@ -5,6 +5,8 @@
 //! Never a dependency of the kernel binary.
 
 pub mod fakes;
+pub mod harness;
 pub mod sim;
 pub mod store;
 pub mod vectors;
+mod vectors_service;

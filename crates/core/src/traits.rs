@@ -4,7 +4,8 @@
 use crate::delivery::{DeliveryState, DeliveryStatus};
 use crate::fingerprint::Fingerprint;
 use crate::ids::{
-    DeliveryId, Epoch, IdempotencyKey, LeaseEpoch, MemberId, MessageId, NodeId, Seq, SwarmId,
+    DeliveryId, DriverId, Epoch, IdempotencyKey, LeaseEpoch, MemberId, MessageId, NodeId,
+    OperationId, OperatorId, ProjectId, Seq, SessionId, SwarmId, TeamId,
 };
 
 /// Milliseconds since the Unix epoch, UTC. Only for persisted deadlines and display.
@@ -87,6 +88,31 @@ pub struct Admission {
     pub expires_at: WallMs,
     /// Opaque, already-validated message content as the store should keep it.
     pub content: Vec<u8>,
+    /// Queue caps checked in the admission transaction, after the idempotency lookup.
+    pub limits: QueueLimits,
+    /// Idempotency keys admitted before this time are outside the window (SPEC §8)
+    /// and no longer match.
+    pub remember_since: WallMs,
+}
+
+/// Caps on non-terminal deliveries (`queued`, `dispatching`, `uncertain`) (SPEC §7.1
+/// `message.send` rule 6, ATK-010). Admission beyond any cap is refused with `busy`.
+/// Sender and recipient caps count within the message's swarm.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QueueLimits {
+    pub per_sender: u32,
+    pub per_recipient: u32,
+    pub per_swarm: u32,
+    pub per_kernel: u32,
+}
+
+impl QueueLimits {
+    /// States that occupy queue capacity.
+    pub const OCCUPYING: [DeliveryState; 3] = [
+        DeliveryState::Queued,
+        DeliveryState::Dispatching,
+        DeliveryState::Uncertain,
+    ];
 }
 
 /// Result of [`LedgerStore::admit`].
@@ -104,6 +130,8 @@ pub enum AdmitOutcome {
     },
     /// The idempotency key was seen with a different fingerprint.
     FingerprintConflict,
+    /// A queue cap is reached; nothing was written and no `origin_seq` was used.
+    QueueFull,
 }
 
 /// A persisted delivery as the outbox sees it.
@@ -119,6 +147,13 @@ pub struct DeliveryRecord {
     /// The current lease is open (SPEC §7.1). Stored, never inferred: stores maintain
     /// it on every transition with [`crate::delivery::lease_open_after`].
     pub lease_open: bool,
+    /// The driver that holds or last held the lease; `None` until the first lease.
+    pub lease_holder: Option<DriverRef>,
+    /// Local admission order: the position of this admission among every admission
+    /// this kernel committed, across swarms (SPEC §7.1 `driver.lease`). Assigned and
+    /// persisted by the store at admission; equals `origin_seq` order within one
+    /// (swarm, origin node).
+    pub admission_order: u64,
     pub expires_at: WallMs,
 }
 
@@ -131,12 +166,28 @@ pub struct AuditEvent {
 
 /// The append-only ledger of admitted messages (ADR 034151 §5).
 pub trait LedgerStore {
-    /// Admits a message atomically: idempotency lookup, `origin_seq` allocation, the
-    /// message row, its delivery (`queued`) and the audit event.
+    /// Admits a message in one transaction, in this order: idempotency lookup (keys
+    /// admitted before `remember_since` no longer match), queue caps (refusal writes
+    /// nothing), then `origin_seq` allocation, the next local `admission_order`, the
+    /// message row, its delivery (`queued`) and the audit event. On any error nothing
+    /// is written and no `origin_seq` is used.
     fn admit(&mut self, admission: Admission) -> Result<AdmitOutcome, StoreError>;
 
     /// The highest allocated `origin_seq` for (swarm, node), if any.
     fn last_seq(&self, swarm: &SwarmId, node: &NodeId) -> Result<Option<Seq>, StoreError>;
+}
+
+/// One compare-and-set delivery change inside [`OutboxStore::apply`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TransitionWrite {
+    pub delivery_id: DeliveryId,
+    /// The stored status and lease epoch must still equal these.
+    pub expected: DeliveryStatus,
+    pub expected_lease: u64,
+    pub next: DeliveryStatus,
+    /// A new lease: the epoch (current + 1) and the driver that holds it.
+    pub lease: Option<(LeaseEpoch, DriverRef)>,
+    pub audit: AuditEvent,
 }
 
 /// The delivery table derived from the ledger (transactional outbox).
@@ -150,27 +201,165 @@ pub trait OutboxStore {
         states: &[DeliveryState],
     ) -> Result<Vec<DeliveryRecord>, StoreError>;
 
-    /// Compare-and-set: applies `next` only if the stored status and lease epoch still
-    /// equal `expected` / `expected_lease`. Writes `audit` in the same transaction.
-    fn transition(
+    /// Applies every write in one transaction, all or nothing: each is a compare-and-set
+    /// on status and lease epoch (any mismatch fails the whole call with
+    /// [`StoreError::Conflict`]), maintains `lease_open` with
+    /// [`crate::delivery::lease_open_after`], and writes its audit event. `operation`, if
+    /// given, is recorded in the same transaction.
+    fn apply(
         &mut self,
-        id: &DeliveryId,
-        expected: DeliveryStatus,
-        expected_lease: u64,
-        next: DeliveryStatus,
-        next_lease: Option<LeaseEpoch>,
-        audit: AuditEvent,
+        writes: &[TransitionWrite],
+        operation: Option<OperationRecord>,
     ) -> Result<(), StoreError>;
+
+    /// The lease service order of one recipient lane: for each sender, the position
+    /// of its most recent lease to `recipient` (higher is more recent). Stores record
+    /// it in the transaction of every write that issues a lease (SPEC §7.1 fairness).
+    fn lane_order(
+        &self,
+        swarm: &SwarmId,
+        recipient: &MemberId,
+    ) -> Result<std::collections::BTreeMap<MemberId, u64>, StoreError>;
 
     /// Writes an audit event for `id` that changes no state, such as a `driver.report`
     /// refused with `conflict` on a terminal delivery (SPEC §7.1).
     fn write_audit(&mut self, id: &DeliveryId, audit: AuditEvent) -> Result<(), StoreError>;
 }
 
-/// A bound session as seen by stores and authorization.
+/// The driver principal that holds or last held a lease, with the `idempotent_deliver`
+/// capability it declared when it took the lease (it decides the lapse rule).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DriverRef {
+    pub driver: DriverId,
+    pub idempotent_deliver: bool,
+}
+
+/// A message as stored: its delivery plus the opaque content given at admission.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoredMessage {
+    pub delivery: DeliveryRecord,
+    pub admitted_at: WallMs,
+    pub content: Vec<u8>,
+}
+
+/// Reads of the ledger (committed data only). Separate from [`LedgerStore`] so read
+/// paths need no `&mut`.
+pub trait MessageStore {
+    fn message(&self, id: &MessageId) -> Result<Option<StoredMessage>, StoreError>;
+
+    /// Messages of a swarm ordered by (`origin_node`, `origin_seq`), starting after
+    /// `after` (exclusive) when given.
+    fn messages_after(
+        &self,
+        swarm: &SwarmId,
+        after: Option<&MessageId>,
+    ) -> Result<Vec<StoredMessage>, StoreError>;
+}
+
+/// Who performed an idempotent operation: the authenticated principal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum PrincipalRef {
+    Operator(OperatorId),
+    Driver(DriverId),
+}
+
+/// Key of an idempotent operation (SPEC §7.1): (principal, method, `operation_id`).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct OperationKey {
+    pub principal: PrincipalRef,
+    pub method: &'static str,
+    pub operation_id: OperationId,
+}
+
+/// A committed operation: the digest of its params and its encoded result, returned
+/// again for an identical retry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OperationRecord {
+    pub key: OperationKey,
+    pub params_digest: [u8; 32],
+    pub result: Vec<u8>,
+}
+
+/// A registered swarm (SPEC §7.1 `swarm.register`). `locator` is opaque.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SwarmRecord {
+    pub swarm_id: SwarmId,
+    pub project_id: ProjectId,
+    pub locator: String,
+    pub team_id: TeamId,
+}
+
+/// A committed policy snapshot. `policy` is its canonical JSON (JCS).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PolicyRecord {
+    pub swarm: SwarmId,
+    pub revision: u64,
+    pub digest: String,
+    pub policy_digest: String,
+    pub policy: Vec<u8>,
+    pub committed_at: WallMs,
+}
+
+/// A bound member session. Sessions of earlier epochs stay readable so a stale
+/// reference gets `conflict` rather than `not_found` (SPEC §7.1).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SessionRecord {
+    pub session_id: SessionId,
     pub swarm: SwarmId,
     pub member: MemberId,
     pub epoch: Epoch,
+    /// The driver principal that bound the session.
+    pub driver: DriverId,
+    /// The driver binding as canonical JSON (native IDs live only here, SPEC §2).
+    pub binding: Vec<u8>,
+}
+
+/// Swarms, policies, sessions, scopes and operation records. Every write is one
+/// all-or-nothing transaction that also writes its audit event and its operation
+/// record; a failed write leaves no trace. Reads see only committed writes.
+pub trait ControlStore {
+    fn operation(&self, key: &OperationKey) -> Result<Option<OperationRecord>, StoreError>;
+
+    fn swarm(&self, id: &SwarmId) -> Result<Option<SwarmRecord>, StoreError>;
+    fn swarms(&self) -> Result<Vec<SwarmRecord>, StoreError>;
+    /// The swarm with natural key (`locator`, `team_id`) on this node.
+    fn swarm_by_key(&self, locator: &str, team: &TeamId)
+    -> Result<Option<SwarmRecord>, StoreError>;
+    /// The Project already registered for `locator` on this node.
+    fn project_by_locator(&self, locator: &str) -> Result<Option<ProjectId>, StoreError>;
+    /// Creates the swarm and grants it to `scope_to` (the registering principal).
+    /// [`StoreError::Conflict`] if the natural key or the swarm ID exists.
+    fn register_swarm(
+        &mut self,
+        swarm: SwarmRecord,
+        scope_to: PrincipalRef,
+        operation: OperationRecord,
+    ) -> Result<(), StoreError>;
+    /// Swarms granted to `principal` by registration (on top of its `auth` scopes).
+    fn granted_swarms(&self, principal: PrincipalRef) -> Result<Vec<SwarmId>, StoreError>;
+
+    fn policy(&self, swarm: &SwarmId) -> Result<Option<PolicyRecord>, StoreError>;
+    /// Compare-and-set: `policy.revision` must be the current revision + 1 (1 if none).
+    fn commit_policy(
+        &mut self,
+        policy: PolicyRecord,
+        operation: OperationRecord,
+    ) -> Result<(), StoreError>;
+
+    fn session(&self, id: &SessionId) -> Result<Option<SessionRecord>, StoreError>;
+    /// The current (highest-epoch) session of `member` in `swarm`.
+    fn current_session(
+        &self,
+        swarm: &SwarmId,
+        member: &MemberId,
+    ) -> Result<Option<SessionRecord>, StoreError>;
+    /// Current sessions of every member of `swarm`.
+    fn current_sessions(&self, swarm: &SwarmId) -> Result<Vec<SessionRecord>, StoreError>;
+    /// Compare-and-set: `session.epoch` must be the member's current epoch + 1 (1 if
+    /// none); the earlier session stays readable but is no longer current.
+    fn bind_session(
+        &mut self,
+        session: SessionRecord,
+        operation: OperationRecord,
+    ) -> Result<(), StoreError>;
 }

@@ -1,0 +1,592 @@
+//! A service over [`MemoryStore`] with a manual clock, seeded randomness and
+//! failpoints, built from a vector `fixture` (the convention in
+//! `kernel/protocol/vectors/REPORT.md`, P1-3e). Requests go through the real
+//! [`Connection`], so envelope rules, role checks and params parsing are exercised.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use serde_json::{Map, Value, json};
+use swarm_kernel_core::delivery::{DeliveryState, DeliveryStatus};
+use swarm_kernel_core::ids::{
+    DeliveryId, DriverId, Epoch, MessageId, NodeId, OperatorId, ProjectId, Seq, SessionId, SwarmId,
+};
+use swarm_kernel_core::traits::{
+    DeliveryRecord, DriverRef, OperationKey, OperationRecord, PolicyRecord, PrincipalRef,
+    SessionRecord, SwarmRecord, WallMs,
+};
+use swarm_kernel_proto::envelope::{self, Envelope, ErrorWire, Method};
+use swarm_kernel_proto::handshake::AuthResult;
+use swarm_kernel_proto::preauth::TokenVerifier;
+use swarm_kernel_proto::wire::PolicyWire;
+use swarm_kernel_server::conn::{Connection, Step};
+use swarm_kernel_server::service::operation_digest;
+use swarm_kernel_server::{Caller, Config, Event, Service};
+
+use crate::fakes::{Failpoints, ManualClock, SeededRandom};
+use crate::store::MemoryStore;
+
+pub const SWARM: &str = "swarm_0123456789ABCDEFGHJKMNPQRS";
+pub const NODE: &str = "node_0123456789ABCDEFGHJKMNPQRS";
+
+/// A decoded response.
+#[derive(Clone, Debug)]
+pub struct Response {
+    /// The response frame payload as written (empty if none was written).
+    pub raw: Vec<u8>,
+    pub result: Result<Map<String, Value>, ErrorWire>,
+    pub events: Vec<Event>,
+    pub closed: bool,
+}
+
+impl Response {
+    pub fn code(&self) -> Option<&'static str> {
+        self.result.as_ref().err().map(|e| e.code.0.as_str())
+    }
+
+    pub fn ok(&self) -> Option<&Map<String, Value>> {
+        self.result.as_ref().ok()
+    }
+}
+
+/// Token verification is not part of the service layer.
+#[derive(Debug)]
+pub struct NoTokens;
+
+impl TokenVerifier for NoTokens {
+    fn verify(&self, _token: &[u8; 32]) -> Option<AuthResult> {
+        None
+    }
+}
+
+fn field<'a>(v: &'a Value, key: &str) -> Result<&'a Value, String> {
+    v.get(key)
+        .ok_or_else(|| format!("fixture: missing `{key}`"))
+}
+
+fn text<'a>(v: &'a Value, key: &str) -> Result<&'a str, String> {
+    field(v, key)?
+        .as_str()
+        .ok_or_else(|| format!("fixture: `{key}` is not a string"))
+}
+
+fn uint(v: &Value, key: &str) -> Result<u64, String> {
+    field(v, key)?
+        .as_u64()
+        .ok_or_else(|| format!("fixture: `{key}` is not an integer"))
+}
+
+fn list<'a>(v: &'a Value, key: &str) -> &'a [Value] {
+    v.get(key)
+        .and_then(Value::as_array)
+        .map_or(&[], Vec::as_slice)
+}
+
+pub fn parse<T: std::str::FromStr>(t: &str) -> Result<T, String> {
+    t.parse().map_err(|_| format!("bad identifier `{t}`"))
+}
+
+fn message_id(v: &Value) -> Result<MessageId, String> {
+    Ok(MessageId {
+        swarm: parse(text(v, "swarm_id")?)?,
+        origin_node: parse(text(v, "origin_node")?)?,
+        origin_seq: Seq::new(uint(v, "origin_seq")?).map_err(|_| "origin_seq")?,
+    })
+}
+
+/// `fixture` with `over`'s top-level keys replacing its own (REPORT.md convention).
+pub fn merge(fixture: &Value, over: Option<&Value>) -> Value {
+    let mut out = fixture.clone();
+    if let (Some(o), Some(over)) = (out.as_object_mut(), over.and_then(Value::as_object)) {
+        for (k, v) in over {
+            o.insert(k.clone(), v.clone());
+        }
+    }
+    out
+}
+
+pub struct Harness {
+    pub service: Service<MemoryStore>,
+    pub clock: Arc<ManualClock>,
+    pub faults: Arc<Failpoints>,
+    pub swarm: SwarmId,
+    pub node: NodeId,
+    pub principals: BTreeMap<String, Caller>,
+    next_id: u64,
+}
+
+impl std::fmt::Debug for Harness {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Harness").finish_non_exhaustive()
+    }
+}
+
+fn principal(label: &str, p: &Value) -> Result<Caller, String> {
+    let scopes: Vec<SwarmId> = list(p, "scopes")
+        .iter()
+        .map(|s| {
+            s.as_str()
+                .ok_or("scope")
+                .map_err(str::to_owned)
+                .and_then(parse)
+        })
+        .collect::<Result<_, _>>()?;
+    let idempotent = list(p, "capabilities")
+        .iter()
+        .any(|c| c.as_str() == Some("idempotent_deliver"));
+    match text(p, "kind")? {
+        "operator" => Ok(Caller::operator(
+            parse::<OperatorId>(text(p, "id")?)?,
+            scopes,
+        )),
+        "driver" => Ok(Caller::driver(
+            parse::<DriverId>(text(p, "id")?)?,
+            scopes,
+            idempotent,
+        )),
+        other => Err(format!("principal {label}: unknown kind `{other}`")),
+    }
+}
+
+impl Harness {
+    /// Builds the service from `fixture`. `dispatching` deliveries are live leases
+    /// issued at `clock.monotonic_ms` (TTL applies); with `restarted: true` they get
+    /// the restart grace period instead (SPEC §8). Occupancy is reported through
+    /// `driver.occupancy` by the driver that bound each session.
+    pub fn from_fixture(fixture: &Value) -> Result<Self, String> {
+        Self::from_fixture_with(fixture, |_| {})
+    }
+
+    pub fn from_fixture_with(
+        fixture: &Value,
+        adjust: impl FnOnce(&mut Config),
+    ) -> Result<Self, String> {
+        let swarm: SwarmId = parse(SWARM)?;
+        let node: NodeId = parse(NODE)?;
+        let clock_fx = fixture.get("clock").cloned().unwrap_or(json!({}));
+        let now = clock_fx
+            .get("now_utc_ms")
+            .and_then(Value::as_u64)
+            .unwrap_or(1_700_000_000_000);
+        let clock = Arc::new(ManualClock::new(WallMs(now)));
+        clock.advance_monotonic(
+            clock_fx
+                .get("monotonic_ms")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+        );
+
+        let mut principals = BTreeMap::new();
+        if let Some(map) = fixture.get("principals").and_then(Value::as_object) {
+            for (label, p) in map {
+                principals.insert(label.clone(), principal(label, p)?);
+            }
+        }
+
+        let faults = Arc::new(Failpoints::new());
+        let mut store = MemoryStore::new(faults.clone());
+        // Swarms: the fixture swarm and every swarm a principal is scoped to.
+        let mut swarms: Vec<SwarmId> = vec![swarm];
+        for c in principals.values() {
+            swarms.extend(c.scopes.iter().copied());
+        }
+        swarms.sort();
+        swarms.dedup();
+        for (i, s) in swarms.iter().enumerate() {
+            store.seed_swarm(SwarmRecord {
+                swarm_id: *s,
+                project_id: ProjectId::from_u128(u128::try_from(i).unwrap_or(0).saturating_add(1)),
+                locator: format!("fixture-locator-{i}"),
+                team_id: parse("fixture-team")?,
+            });
+        }
+
+        let mut config = Config::new(node);
+        if let Some(c) = fixture.get("config") {
+            let cap = |k: &str, d: u32| -> u32 {
+                c.get(k)
+                    .and_then(Value::as_u64)
+                    .and_then(|v| u32::try_from(v).ok())
+                    .unwrap_or(d)
+            };
+            config.queue.per_sender = cap("per_sender", config.queue.per_sender);
+            config.queue.per_recipient = cap("per_recipient", config.queue.per_recipient);
+            config.queue.per_swarm = cap("per_swarm", config.queue.per_swarm);
+            config.queue.per_kernel = cap("per_kernel", config.queue.per_kernel);
+            let ms = |k: &str, d: u64| c.get(k).and_then(Value::as_u64).unwrap_or(d);
+            config.busy_retry_after_ms = ms("retry_after_ms", config.busy_retry_after_ms);
+            config.lease_ttl_ms = ms("lease_ttl_ms", config.lease_ttl_ms);
+            config.restart_grace_ms = ms("restart_grace_ms", config.restart_grace_ms);
+            if let Some(days) = c.get("window_days").and_then(Value::as_u64) {
+                config.idempotency_window_ms = days.saturating_mul(86_400_000);
+            }
+        }
+        adjust(&mut config);
+
+        if let Some(policy) = fixture.get("policy").filter(|p| !p.is_null()) {
+            let revision = fixture
+                .get("policy_revision")
+                .and_then(Value::as_u64)
+                .unwrap_or(1);
+            let wire: PolicyWire = serde_json::from_value(policy.clone())
+                .map_err(|e| format!("fixture policy: {e}"))?;
+            wire.to_core().map_err(|e| format!("fixture policy: {e}"))?;
+            let digest = wire.digest().map_err(|e| e.to_string())?;
+            let canonical =
+                serde_json::to_vec(&serde_json::to_value(&wire).map_err(|e| e.to_string())?)
+                    .map_err(|e| e.to_string())?;
+            store.seed_policy(PolicyRecord {
+                swarm,
+                revision,
+                digest: digest.as_str().to_owned(),
+                policy_digest: digest.as_str().to_owned(),
+                policy: canonical,
+                committed_at: WallMs(now),
+            });
+        }
+
+        for op in list(fixture, "operations") {
+            let method = Method::parse(text(op, "method")?).ok_or("fixture operation method")?;
+            let by = principals
+                .values()
+                .find(|c| method.allowed(c.role()))
+                .ok_or("fixture operation: no principal may call the method")?;
+            let params = field(op, "params")?
+                .as_object()
+                .cloned()
+                .ok_or("fixture operation params")?;
+            let typed = envelope::parse_params(method, params).map_err(|e| e.to_string())?;
+            let digest = operation_digest(&typed).ok_or("method takes no operation_id")?;
+            store.seed_operation(OperationRecord {
+                key: OperationKey {
+                    principal: by.principal,
+                    method: method.as_str(),
+                    operation_id: parse(text(op, "operation_id")?)?,
+                },
+                params_digest: digest,
+                result: serde_json::to_vec(field(op, "result")?).map_err(|e| e.to_string())?,
+            });
+        }
+
+        let mut session_driver: BTreeMap<String, DriverId> = BTreeMap::new();
+        for s in list(fixture, "sessions") {
+            let driver: DriverId = parse(text(s, "driver_id")?)?;
+            let member = text(s, "member_id")?;
+            session_driver.insert(member.to_owned(), driver);
+            store.seed_session(SessionRecord {
+                session_id: parse(text(s, "session_id")?)?,
+                swarm,
+                member: parse(member)?,
+                epoch: Epoch::new(uint(s, "epoch")?).map_err(|_| "epoch")?,
+                driver,
+                binding: br#"{"kind":"paseo","agent_id":"fixture-agent"}"#.to_vec(),
+            });
+        }
+
+        let deliveries: BTreeMap<MessageId, &Value> = list(fixture, "deliveries")
+            .iter()
+            .map(|d| Ok((message_id(field(d, "message_id")?)?, d)))
+            .collect::<Result<_, String>>()?;
+        let any_driver = principals.values().find_map(Caller::driver_id);
+        // Local admission order is the `deliveries` array order (REPORT.md); messages
+        // without a fixture delivery follow, in their own order.
+        let delivery_rank: BTreeMap<MessageId, usize> = list(fixture, "deliveries")
+            .iter()
+            .enumerate()
+            .map(|(i, d)| Ok((message_id(field(d, "message_id")?)?, i)))
+            .collect::<Result<_, String>>()?;
+        let mut messages: Vec<(usize, &Value)> = Vec::new();
+        for m in list(fixture, "messages") {
+            let id = message_id(field(m, "message_id")?)?;
+            messages.push((delivery_rank.get(&id).copied().unwrap_or(usize::MAX), m));
+        }
+        messages.sort_by_key(|(rank, _)| *rank); // stable: ties keep message order
+        for (_, m) in messages {
+            let id = message_id(field(m, "message_id")?)?;
+            let from = text(m, "from_member_id")?;
+            let attested_by = session_driver
+                .get(from)
+                .copied()
+                .or(any_driver)
+                .ok_or("fixture: no driver to attest messages")?;
+            let mut content = json!({
+                "thread_id": field(m, "thread_id")?,
+                "summary": field(m, "summary")?,
+                "body": field(m, "body")?,
+                "attested_by": attested_by.to_string(),
+            });
+            if let Some(obj) = content.as_object_mut() {
+                for k in ["thread_title", "reply_to", "tag"] {
+                    if let Some(v) = m.get(k).filter(|v| !v.is_null()) {
+                        obj.insert(k.into(), v.clone());
+                    }
+                }
+            }
+            let admitted_at = WallMs(uint(m, "admitted_at_utc_ms")?);
+            // A message without a fixture delivery is delivered (terminal, so it
+            // occupies no queue capacity).
+            let record = match deliveries.get(&id) {
+                Some(d) => {
+                    let holder = match d.get("lease_holder").and_then(Value::as_str) {
+                        Some(label) => {
+                            let c = principals
+                                .get(label)
+                                .ok_or(format!("fixture: unknown lease_holder {label}"))?;
+                            Some(DriverRef {
+                                driver: c.driver_id().ok_or("lease_holder is not a driver")?,
+                                idempotent_deliver: c.idempotent_deliver,
+                            })
+                        }
+                        None => None,
+                    };
+                    let state = DeliveryState::parse(text(d, "state")?).ok_or("fixture state")?;
+                    DeliveryRecord {
+                        delivery_id: parse(text(d, "delivery_id")?)?,
+                        message_id: id,
+                        sender: parse(from)?,
+                        recipient: parse(text(m, "to_member_id")?)?,
+                        status: DeliveryStatus::new(
+                            state,
+                            d.get("outcome_unknown")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false),
+                        ),
+                        lease_epoch: d.get("lease_epoch").and_then(Value::as_u64).unwrap_or(0),
+                        lease_open: d
+                            .get("lease_open")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false),
+                        lease_holder: holder,
+                        admission_order: 0, // assigned by seed_message
+                        expires_at: WallMs(uint(d, "expires_at_utc_ms")?),
+                    }
+                }
+                None => DeliveryRecord {
+                    delivery_id: DeliveryId::from_u128(
+                        u128::from(id.origin_seq.get()).saturating_add(0xD_0000),
+                    ),
+                    message_id: id,
+                    sender: parse(from)?,
+                    recipient: parse(text(m, "to_member_id")?)?,
+                    status: DeliveryStatus::new(DeliveryState::HandedOff, false),
+                    lease_epoch: 1,
+                    lease_open: true,
+                    lease_holder: any_driver.map(|driver| DriverRef {
+                        driver,
+                        idempotent_deliver: false,
+                    }),
+                    admission_order: 0, // assigned by seed_message
+                    expires_at: WallMs(admitted_at.0.saturating_add(1_800_000)),
+                },
+            };
+            let bytes = serde_json::to_vec(&content).map_err(|e| e.to_string())?;
+            store.seed_message(record, admitted_at, bytes);
+        }
+        if deliveries.len() > list(fixture, "messages").len() {
+            return Err("fixture: a delivery has no message".into());
+        }
+
+        let service = Service::new(
+            store,
+            clock.clone(),
+            Arc::new(SeededRandom::new(0x5EED)),
+            faults.clone(),
+            config,
+        )
+        .map_err(|e| format!("service start: {e}"))?;
+        let mut service = service;
+        // Fixture `dispatching` deliveries are live leases issued at the fixture clock;
+        // only `restarted: true` models a restart with its grace period (REPORT.md).
+        if fixture.get("restarted").and_then(Value::as_bool) != Some(true) {
+            let issued = clock_fx
+                .get("monotonic_ms")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            service.adopt_leases(swarm_kernel_core::traits::MonoMs(issued));
+        }
+        let mut h = Self {
+            service,
+            clock,
+            faults,
+            swarm,
+            node,
+            principals,
+            next_id: 1,
+        };
+        // Occupancy, reported by the driver that bound each session.
+        for o in list(fixture, "occupancy") {
+            let id: SessionId = parse(text(o, "session_id")?)?;
+            let s = swarm_kernel_core::traits::ControlStore::session(h.service.store(), &id)
+                .map_err(|e| e.to_string())?
+                .ok_or("fixture occupancy: unknown session")?;
+            let caller = h
+                .principals
+                .values()
+                .find(|c| c.driver_id() == Some(s.driver))
+                .cloned()
+                .ok_or("fixture occupancy: no driver")?;
+            let params = json!({"sessions": [{"session": {"session_id": id.to_string(),
+                "epoch": s.epoch.get()}, "state": field(o, "state")?}]});
+            let r = h.call(&caller, "driver.occupancy", &params);
+            r.ok().ok_or("fixture occupancy was refused")?;
+        }
+        Ok(h)
+    }
+
+    /// The principal labelled `label`.
+    pub fn caller(&self, label: &str) -> Result<Caller, String> {
+        self.principals
+            .get(label)
+            .cloned()
+            .ok_or_else(|| format!("unknown principal `{label}`"))
+    }
+
+    /// The first principal whose kind is `role` (`operator` or `driver`).
+    pub fn by_role(&self, role: &str) -> Result<Caller, String> {
+        let want = match role {
+            "operator" => swarm_kernel_proto::handshake::ClientRole::Operator,
+            "driver" => swarm_kernel_proto::handshake::ClientRole::Driver,
+            other => return Err(format!("unknown role `{other}`")),
+        };
+        // Prefer conventional labels so `driver_a`/`driver_A` win over others.
+        let mut found: Vec<(&String, &Caller)> = self
+            .principals
+            .iter()
+            .filter(|(_, c)| c.role() == want)
+            .collect();
+        found.sort_by_key(|(l, _)| l.to_lowercase());
+        found
+            .first()
+            .map(|(_, c)| (*c).clone())
+            .ok_or_else(|| format!("no {role} principal"))
+    }
+
+    /// The driver that bound `member`'s current session.
+    pub fn driver_of(&self, member: &str) -> Result<Caller, String> {
+        let s = swarm_kernel_core::traits::ControlStore::current_session(
+            self.service.store(),
+            &self.swarm,
+            &parse(member)?,
+        )
+        .map_err(|e| e.to_string())?
+        .ok_or(format!("{member} has no session"))?;
+        self.principals
+            .values()
+            .find(|c| c.driver_id() == Some(s.driver))
+            .cloned()
+            .ok_or_else(|| format!("no principal bound {member}"))
+    }
+
+    /// The session reference JSON of `member`'s current session.
+    pub fn session_of(&self, member: &str) -> Result<Value, String> {
+        let s = swarm_kernel_core::traits::ControlStore::current_session(
+            self.service.store(),
+            &self.swarm,
+            &parse(member)?,
+        )
+        .map_err(|e| e.to_string())?
+        .ok_or(format!("{member} has no session"))?;
+        Ok(json!({"session_id": s.session_id.to_string(), "epoch": s.epoch.get()}))
+    }
+
+    /// Removes `member`'s sessions from the store (an unbound member).
+    pub fn unbind(&mut self, member: &str) -> Result<(), String> {
+        self.service
+            .store_mut()
+            .remove_member_sessions(&self.swarm, &parse(member)?);
+        Ok(())
+    }
+
+    // ------------------------------------------------------------ requests
+
+    /// Sends `method` with `params` as `caller` through a [`Connection`].
+    pub fn call(&mut self, caller: &Caller, method: &str, params: &Value) -> Response {
+        let id = self.next_id;
+        self.next_id = self.next_id.saturating_add(1);
+        let payload = json!({"id": id, "method": method, "params": params}).to_string();
+        self.send(caller, payload.as_bytes())
+    }
+
+    /// Sends a raw payload as `caller` on a fresh authenticated connection.
+    pub fn send(&mut self, caller: &Caller, payload: &[u8]) -> Response {
+        let mut conn = Connection::authenticated(caller.clone());
+        match conn.on_payload(payload, &SeededRandom::new(1), &NoTokens) {
+            Step::Execute { id, method, params } => {
+                let reply = self.service.handle(caller, method, params);
+                let raw = conn.complete(id, &reply).unwrap_or_default();
+                decode_response(raw, reply.events, false)
+            }
+            Step::Respond { reply, close } => {
+                decode_response(reply.unwrap_or_default(), Vec::new(), close)
+            }
+            Step::Authenticated { reply, .. } => decode_response(reply, Vec::new(), false),
+        }
+    }
+
+    pub fn tick(&mut self) -> Result<Vec<Event>, String> {
+        self.service.tick().map_err(|e| e.to_string())
+    }
+
+    pub fn status(&self, id: &DeliveryId) -> Option<DeliveryStatus> {
+        self.service.delivery_status(id).ok().flatten()
+    }
+
+    pub fn record(&self, id: &DeliveryId) -> Option<DeliveryRecord> {
+        swarm_kernel_core::traits::OutboxStore::delivery(self.service.store(), id)
+            .ok()
+            .flatten()
+    }
+
+    /// Restarts the service over the same store and clock: volatile state is lost and
+    /// `dispatching` deliveries get the grace period.
+    pub fn restart(self) -> Result<Self, String> {
+        let Self {
+            service,
+            clock,
+            faults,
+            swarm,
+            node,
+            principals,
+            next_id,
+        } = self;
+        let config = *service.config();
+        let store = service.into_store();
+        let service = Service::new(
+            store,
+            clock.clone(),
+            Arc::new(SeededRandom::new(0x5EEE)),
+            faults.clone(),
+            config,
+        )
+        .map_err(|e| format!("service restart: {e}"))?;
+        Ok(Self {
+            service,
+            clock,
+            faults,
+            swarm,
+            node,
+            principals,
+            next_id,
+        })
+    }
+
+    pub fn principal_ref(&self, label: &str) -> Result<PrincipalRef, String> {
+        Ok(self.caller(label)?.principal)
+    }
+}
+
+fn decode_response(raw: Vec<u8>, events: Vec<Event>, closed: bool) -> Response {
+    let result = match envelope::decode(&raw) {
+        Ok(Envelope::Response { result, .. }) => Ok(result),
+        Ok(Envelope::Error { error, .. }) => Err(error),
+        _ => Err(ErrorWire::from_error(
+            &swarm_kernel_core::KernelError::Protocol("no response was written"),
+        )),
+    };
+    Response {
+        raw,
+        result,
+        events,
+        closed,
+    }
+}

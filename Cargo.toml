@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/core", "crates/proto", "crates/testkit"]
+members = ["crates/core", "crates/proto", "crates/server", "crates/testkit"]
 
 [workspace.package]
 version = "0.1.0"
@@ -19,6 +19,7 @@ hmac = { version = "0.13", default-features = false }
 base64 = { version = "0.23", default-features = false, features = ["alloc"] }
 swarm-kernel-core = { path = "crates/core" }
 swarm-kernel-proto = { path = "crates/proto" }
+swarm-kernel-server = { path = "crates/server" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
