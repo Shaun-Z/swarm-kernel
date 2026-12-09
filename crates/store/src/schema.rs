@@ -5,10 +5,10 @@
 
 /// The schema version this build writes. A database with a higher version was
 /// written by a newer kernel and is refused (no downgrade).
-pub const VERSION: u32 = 4;
+pub const VERSION: u32 = 5;
 
 /// Migration `n` (index `n - 1`) moves the schema from version `n - 1` to `n`.
-pub const MIGRATIONS: [&str; 4] = [V1, V2, V3, V4];
+pub const MIGRATIONS: [&str; 5] = [V1, V2, V3, V4, V5];
 
 const V1: &str = r"
 CREATE TABLE counters (
@@ -344,4 +344,19 @@ CREATE TABLE shadow_scope_changes (
 CREATE INDEX shadow_scope_changes_by_window ON shadow_scope_changes (window_id);
 CREATE INDEX shadow_attempt_stages ON shadow_observations (window_id, attempt_id)
     WHERE kind = 'stage';
+";
+
+/// v5 (P2-14): the window's generated-lineage overlay (SPEC §13.5): spawns,
+/// allowed members, allowed terminates and removals, with their capture points.
+/// `data` is the server's encoding; the first row per key wins.
+const V5: &str = r"
+CREATE TABLE shadow_lineage (
+    window_id TEXT NOT NULL REFERENCES shadow_windows (window_id),
+    key TEXT NOT NULL,
+    run_id TEXT NOT NULL,
+    ordinal INTEGER NOT NULL,
+    observed_at INTEGER NOT NULL,
+    data BLOB NOT NULL,
+    PRIMARY KEY (window_id, key)
+) STRICT;
 ";

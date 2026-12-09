@@ -1895,6 +1895,7 @@ impl SqliteStore {
             "shadow_captures",
             "shadow_proposals",
             "shadow_scope_changes",
+            "shadow_lineage",
             "shadow_gaps",
         ])?);
         Ok(out)

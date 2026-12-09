@@ -248,4 +248,15 @@ impl Policy {
     pub fn concurrency(&self) -> &Concurrency {
         &self.concurrency
     }
+
+    /// The snapshot's parts, roles and members in ID order: the input for a derived
+    /// snapshot (the shadow lineage overlay), which [`Policy::new`] validates again.
+    pub fn to_parts(&self) -> PolicyParts {
+        PolicyParts {
+            orchestrator: self.orchestrator.clone(),
+            roles: self.roles.values().cloned().collect(),
+            members: self.members.values().cloned().collect(),
+            concurrency: self.concurrency.clone(),
+        }
+    }
 }

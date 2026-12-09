@@ -15,9 +15,11 @@ use swarm_kernel_proto::shadow::{
 };
 use swarm_kernel_proto::wire::{PolicyWire, grant_to_core};
 
+use crate::shadow::lineage::Overlay;
+
 /// Identifies the evaluation code; stored with every comparison so a later
 /// comparator can re-classify without new input (SPEC §13.5).
-pub const COMPARATOR_VERSION: &str = "kernel-0.2.0/1";
+pub const COMPARATOR_VERSION: &str = "kernel-0.2.0/2";
 
 /// What the comparator knows about a member from facts before the stage.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -69,6 +71,15 @@ pub trait Facts {
     /// Every member a placement fact (`session_bound` or a snapshot) before
     /// `before` names, in or out of the policy; `None` if it cannot be listed.
     fn placed_members(&self, before: &CapturePoint) -> Option<Vec<String>>;
+    /// The window's generated-lineage overlay (SPEC §13.5); `None` without one.
+    fn lineage(&self) -> Option<&Overlay> {
+        None
+    }
+    /// The capture point and provider of the latest `session_bound` fact for
+    /// `member` before `before`.
+    fn bound(&self, _member: &str, _before: &CapturePoint) -> Option<(CapturePoint, String)> {
+        None
+    }
 }
 
 /// The kernel's decision for a stage.
@@ -503,6 +514,40 @@ fn provider_counts(
     }
 }
 
+/// The members a stage names as actor, sender, recipient, parent, target or
+/// subject (SPEC §13.5 generated lineage).
+fn endpoints(data: &StageData) -> Vec<&MemberId> {
+    let named: Vec<Option<&MemberId>> = match data {
+        StageData::SendSubmit(d) => vec![member(&d.from_member_id), member(&d.to_member_id)],
+        StageData::Drain(d) => vec![member(&d.from_member_id), member(&d.to_member_id)],
+        StageData::Spawn(d) => vec![Some(&d.parent_member_id.0)],
+        StageData::SpawnApproval(d) => vec![member(&d.parent_member_id)],
+        StageData::Terminate(d) => vec![member(&d.actor_member_id), member(&d.target_member_id)],
+        StageData::ModelGuide(d) => vec![member(&d.actor_member_id)],
+        StageData::PlacementChange(d) => vec![Some(&d.member_id.0)],
+        StageData::PlacementChanges(d) => d.changes.iter().map(|c| Some(&c.member_id.0)).collect(),
+        StageData::Projection(d) => vec![member(&d.member_id)],
+        _ => Vec::new(),
+    };
+    named.into_iter().flatten().collect()
+}
+
+/// An endpoint outside policy ∪ overlay with a live `session_bound` placement, or,
+/// when the overlay may miss a removal, any generated endpoint: the lineage is
+/// unknown and the stage is never paired (SPEC §13.5).
+fn lineage_unknown(
+    policy: &Policy,
+    facts: &dyn Facts,
+    at: &CapturePoint,
+    data: &StageData,
+    overlay_incomplete: bool,
+) -> bool {
+    endpoints(data).into_iter().any(|m| match policy.member(m) {
+        Some(known) => overlay_incomplete && known.is_generated(),
+        None => facts.member(m.as_str(), at).live == Some(true),
+    })
+}
+
 fn decide(
     policy: &Policy,
     facts: &dyn Facts,
@@ -607,6 +652,17 @@ fn recorded_only(stage: &StageObservation) -> bool {
     }
 }
 
+/// `incomplete` / `lineage_unknown` (SPEC §13.5): never a deny or a mismatch.
+fn lineage_gap() -> Evaluation {
+    Evaluation {
+        kernel: Decision {
+            outcome: KernelOutcome::Unavailable,
+            cause: None,
+        },
+        classification: Classification::incomplete([code("lineage_unknown")]),
+    }
+}
+
 /// Evaluates `stage`. `drift` is true when the stage names a revision other than
 /// the window's; the decision is then not computed.
 pub fn evaluate(
@@ -633,6 +689,24 @@ pub fn evaluate(
             },
             classification: Classification::incomplete([code("snapshot_drift")]),
         };
+    }
+    // The policy together with the window's lineage overlay at this stage.
+    let effective;
+    let (policy, overlay_incomplete) = match facts.lineage() {
+        Some(overlay) => {
+            let bound = |m: &str, before: &CapturePoint| facts.bound(m, before);
+            match overlay.effective(policy, at, &bound) {
+                Some(p) => {
+                    effective = p;
+                    (&effective, overlay.incomplete())
+                }
+                None => return lineage_gap(),
+            }
+        }
+        None => (policy, false),
+    };
+    if lineage_unknown(policy, facts, at, &stage.data, overlay_incomplete) {
+        return lineage_gap();
     }
     let draft = decide(policy, facts, at, stage);
     let kernel = Decision {
@@ -712,6 +786,97 @@ mod tests {
 
     fn kernel(outcome: KernelOutcome) -> Draft {
         Draft::decided(outcome, None)
+    }
+
+    /// Every member is bound and live; the overlay is the given one.
+    struct LiveFacts(Overlay);
+
+    impl Facts for LiveFacts {
+        fn member(&self, _: &str, _: &CapturePoint) -> MemberFacts {
+            MemberFacts {
+                live: Some(true),
+                agent_ref: Some("agent".into()),
+                occupancy_agent_ref: None,
+                in_run: None,
+            }
+        }
+        fn proposal_pending(&self, _: &str, _: &CapturePoint) -> bool {
+            false
+        }
+        fn committed_digest(&self, _: u64) -> Option<String> {
+            None
+        }
+        fn window_scope(&self) -> Option<WindowScope> {
+            None
+        }
+        fn scope_changed(&self, _: &CapturePoint) -> bool {
+            false
+        }
+        fn placed_members(&self, _: &CapturePoint) -> Option<Vec<String>> {
+            None
+        }
+        fn lineage(&self) -> Option<&Overlay> {
+            Some(&self.0)
+        }
+    }
+
+    #[test]
+    fn an_incomplete_overlay_makes_every_generated_endpoint_lineage_unknown() {
+        let policy: Policy = serde_json::from_value::<PolicyWire>(json!({
+            "format": 1, "orchestrator_member_id": "lead",
+            "roles": [{"role_id": "r"}],
+            "members": [
+                {"member_id": "lead", "role_id": "r", "provider": "codex"},
+                {"member_id": "bob", "role_id": "r", "provider": "codex"},
+                {"member_id": "g0", "role_id": "r", "provider": "codex", "parent_member_id": "lead"}],
+            "concurrency": {"per_provider": {}, "expiry_minutes": 30}}))
+        .unwrap()
+        .to_core()
+        .unwrap();
+        let corrupt = vec![swarm_kernel_core::shadow::LineageRow {
+            key: "member:x".into(),
+            at: CapturePoint {
+                run_id: "run-1".into(),
+                ordinal: 0,
+                observed_at: swarm_kernel_core::traits::WallMs(0),
+            },
+            data: b"{}".to_vec(),
+        }];
+        let at = CapturePoint {
+            run_id: "run-1".into(),
+            ordinal: 5,
+            observed_at: swarm_kernel_core::traits::WallMs(1_000),
+        };
+        let send = |from: &str, to: &str| {
+            stage(
+                "direct_send",
+                "submit",
+                "allow",
+                json!({"from_member_id": from, "to_member_id": to, "target_count": "one",
+                    "thread_id": "t", "body_bytes": 1, "summary_bytes": 1}),
+            )
+        };
+        let unknown = Classification::incomplete([code("lineage_unknown")]);
+        let facts = LiveFacts(Overlay::from_rows(corrupt));
+        assert_eq!(
+            evaluate(&policy, &facts, &at, &send("g0", "bob"), false).classification,
+            unknown
+        );
+        assert_eq!(
+            evaluate(&policy, &facts, &at, &send("bob", "g0"), false).classification,
+            unknown
+        );
+        // Configured endpoints are evaluated as usual.
+        assert_eq!(
+            evaluate(&policy, &facts, &at, &send("bob", "lead"), false).classification,
+            Classification::Match
+        );
+        // A complete overlay leaves the baseline generated member authorized.
+        let facts = LiveFacts(Overlay::default());
+        assert_eq!(
+            evaluate(&policy, &facts, &at, &send("g0", "bob"), false).classification,
+            Classification::Match
+        );
     }
 
     #[test]

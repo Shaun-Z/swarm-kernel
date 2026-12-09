@@ -1096,6 +1096,338 @@ macro_rules! shadow_tests {
         assert_eq!(gaps, vec![("queue_share".into(), 7)]);
     }
 
+    // Generated lineage (SPEC §13.5, 817f8c4; P2-14).
+
+    /// The Orchestrator may spawn; `g0` is a baseline generated member under it.
+    fn lineage_policy() -> Value {
+        json!({"format": 1, "orchestrator_member_id": "lead",
+            "roles": [
+                {"role_id": "orchestrator", "grants": [
+                    {"capability": "swarm.spawn"}, {"capability": "team.message", "scope": "*"}]},
+                {"role_id": "worker"},
+                {"role_id": "gen-g0", "grants": [
+                    {"capability": "swarm.spawn"}, {"capability": "team.message", "scope": "*"}]}],
+            "members": [
+                {"member_id": "lead", "role_id": "orchestrator", "provider": "claude"},
+                {"member_id": "alice", "role_id": "worker", "provider": "codex"},
+                {"member_id": "bob", "role_id": "worker", "provider": "codex"},
+                {"member_id": "g0", "role_id": "gen-g0", "provider": "codex", "parent_member_id": "lead"}],
+            "concurrency": {"per_provider": {"codex": 8}, "expiry_minutes": 30}})
+    }
+
+    fn lineage_commit(h: &mut Harness<S>) {
+        let params = json!({"swarm_id": SWARM, "expected_revision": 1,
+            "digest": format!("sha256:{}", "a".repeat(64)), "policy": lineage_policy(),
+            "operation_id": "c1"});
+        let o = who(h, "operator");
+        h.call(&o, "policy.commit", &params).ok().unwrap();
+    }
+
+    fn lineage_window(h: &mut Harness<S>) -> String {
+        lineage_commit(h);
+        open(h, "w1", 2)
+    }
+
+    fn send(id: &str, ordinal: u64, from: &str, to: &str, outcome: &str) -> Value {
+        stage(id, ordinal, &format!("a-{id}"), "direct_send", "submit", outcome,
+            json!({"from_member_id": from, "to_member_id": to, "target_count": "one",
+                "thread_id": "thread-1", "body_bytes": 10, "summary_bytes": 5}))
+    }
+
+    fn spawned(id: &str, ordinal: u64, outcome: &str, parent: &str, child: &str, grants: Value) -> Value {
+        stage(id, ordinal, &format!("a-{id}"), "spawn", "submit", outcome,
+            json!({"parent_member_id": parent, "new_member_id": child, "provider": "codex",
+                "depth": 1, "requested_grants": grants, "proposal_ref": format!("p-{id}")}))
+    }
+
+    /// A terminate stage; `attempt` groups its submit and outcome.
+    fn terminated(id: &str, ordinal: u64, attempt: &str, stage_name: &str, target: &str, scope: &str) -> Value {
+        stage(id, ordinal, attempt, "terminate", stage_name, "allow",
+            json!({"actor_member_id": "lead", "target_member_id": target, "scope": scope}))
+    }
+
+    fn archived(id: &str, ordinal: u64, member: &str) -> Value {
+        json!({"observation_id": id, "observed_at": NOW - 3_000,
+            "capture": {"run_id": "run-1", "ordinal": ordinal}, "kind": "fact",
+            "fact": "archive", "data": {"member_id": member, "agent_ref": format!("agent-{member}")}})
+    }
+
+    fn all_grants() -> Value {
+        json!([{"capability": "swarm.spawn"}, {"capability": "team.message", "scope": "*"}])
+    }
+
+    fn recorded(r: &Response) {
+        let s = statuses(r);
+        assert!(s.iter().all(|(s, _)| s == "recorded"), "{s:?}");
+    }
+
+    fn lineage_unknown() -> Value {
+        json!({"kind": "incomplete", "missing": ["lineage_unknown"]})
+    }
+
+    #[test]
+    fn an_allowed_spawn_and_approval_extend_the_window_lineage_across_a_restart() {
+        let mut h = harness();
+        let w = lineage_window(&mut h);
+        recorded(&submit(&mut h, "observer", &w, vec![
+            bound("b-lead", 1, "lead"),
+            spawned("sp-1", 2, "allow", "lead", "m1", all_grants()),
+            bound("b-m1", 3, "m1"),
+            send("s-1", 4, "m1", "bob", "allow"),
+        ]));
+        assert_eq!(classification(&mut h, &w, "sp-1").0, json!({"kind": "match"}));
+        assert_eq!(classification(&mut h, &w, "s-1").0, json!({"kind": "match"}));
+        // The overlay is in the store: a restarted kernel still knows m1.
+        let mut h = h.restart().unwrap();
+        let digest = format!("sha256:{}", "0".repeat(64));
+        recorded(&submit(&mut h, "observer", &w, vec![
+            spawned("sp-2", 5, "queued", "m1", "m2",
+                json!([{"capability": "team.message", "scope": "*"}])),
+            stage("ap-2", 6, "a-ap-2", "spawn_approval", "submit", "allow",
+                json!({"proposal_ref": "p-sp-2", "proposal_digest": digest,
+                    "parent_member_id": "m1", "new_member_id": "m2"})),
+            bound("b-m2", 7, "m2"),
+            send("s-2", 8, "m2", "lead", "allow"),
+        ]));
+        assert_eq!(
+            classification(&mut h, &w, "sp-2").0,
+            json!({"kind": "expected_difference", "code": "manual_approval_pending"})
+        );
+        assert_eq!(classification(&mut h, &w, "ap-2").0, json!({"kind": "match"}));
+        let (c, k) = classification(&mut h, &w, "s-2");
+        assert_eq!(c, json!({"kind": "match"}), "{k}");
+        // Cascade: terminating m1 removes m2 as well, whatever the native list says.
+        recorded(&submit(&mut h, "observer", &w, vec![
+            terminated("t-1", 9, "a-t-1", "submit", "m1", "one"),
+            terminated("t-2", 10, "a-t-1", "outcome", "m1", "one"),
+            send("s-3", 11, "m2", "bob", "allow"),
+            archived("x-m2", 12, "m2"),
+            send("s-4", 13, "m2", "bob", "deny"),
+        ]));
+        assert_eq!(classification(&mut h, &w, "t-1").0, json!({"kind": "match"}));
+        // Removed but still bound: the lineage is unknown, never a deny.
+        assert_eq!(classification(&mut h, &w, "s-3").0, lineage_unknown());
+        // Removed and archived: an unknown member, denied by both.
+        let (c, k) = classification(&mut h, &w, "s-4");
+        assert_eq!(c, json!({"kind": "match"}), "{k}");
+        assert_eq!(k["outcome"], json!("deny"));
+    }
+
+    #[test]
+    fn a_live_member_outside_policy_and_overlay_is_lineage_unknown() {
+        let mut h = harness();
+        let w = lineage_window(&mut h);
+        recorded(&submit(&mut h, "observer", &w, vec![
+            bound("b-zed", 1, "zed"),
+            send("s-1", 2, "zed", "bob", "allow"),
+            send("s-2", 3, "bob", "zed", "allow"),
+            send("s-3", 4, "alice", "ghost", "deny"),
+            terminated("t-1", 5, "a-t-1", "submit", "zed", "one"),
+        ]));
+        for id in ["s-1", "s-2", "t-1"] {
+            assert_eq!(classification(&mut h, &w, id).0, lineage_unknown(), "{id}");
+        }
+        // Not live: evaluated as before.
+        assert_eq!(classification(&mut h, &w, "s-3").0, json!({"kind": "match"}));
+    }
+
+    #[test]
+    fn a_baseline_generated_member_messages_spawns_and_stops_with_stop_all() {
+        let mut h = harness();
+        let w = lineage_window(&mut h);
+        recorded(&submit(&mut h, "observer", &w, vec![
+            bound("b-lead", 1, "lead"),
+            bound("b-g0", 2, "g0"),
+            send("s-1", 3, "g0", "alice", "allow"),
+            spawned("sp-1", 4, "allow", "g0", "g1",
+                json!([{"capability": "team.message", "scope": "*"}])),
+            bound("b-g1", 5, "g1"),
+            send("s-2", 6, "g1", "alice", "allow"),
+            terminated("t-1", 7, "a-t-1", "submit", "g0", "stop_all"),
+            terminated("t-2", 8, "a-t-1", "outcome", "g0", "stop_all"),
+            send("s-3", 9, "g0", "alice", "allow"),
+            bound("b-alice", 10, "alice"),
+            send("s-4", 11, "alice", "lead", "allow"),
+        ]));
+        for id in ["s-1", "sp-1", "s-2", "s-4"] {
+            assert_eq!(classification(&mut h, &w, id).0, json!({"kind": "match"}), "{id}");
+        }
+        // Stop All removed the baseline member too; it is still bound.
+        assert_eq!(classification(&mut h, &w, "s-3").0, lineage_unknown());
+    }
+
+    #[test]
+    fn overlay_grants_are_the_requested_grants_narrowed_along_the_chain() {
+        let mut h = harness();
+        let w = lineage_window(&mut h);
+        recorded(&submit(&mut h, "observer", &w, vec![
+            bound("b-lead", 1, "lead"),
+            // m1 may message alice only and may not spawn.
+            spawned("sp-1", 2, "allow", "lead", "m1",
+                json!([{"capability": "team.message", "scope": ["alice"]}])),
+            bound("b-m1", 3, "m1"),
+            send("s-1", 4, "m1", "alice", "allow"),
+            send("s-2", 5, "m1", "bob", "deny"),
+            spawned("sp-2", 6, "deny", "m1", "m2", json!([])),
+            // A request beyond the parent's grants is denied and never joins.
+            spawned("sp-3", 7, "allow", "lead", "m3", json!([{"capability": "files.write"}])),
+            bound("b-m3", 8, "m3"),
+            send("s-3", 9, "m3", "alice", "allow"),
+        ]));
+        for id in ["s-1", "s-2", "sp-2"] {
+            assert_eq!(classification(&mut h, &w, id).0, json!({"kind": "match"}), "{id}");
+        }
+        assert_eq!(
+            classification(&mut h, &w, "sp-3").0,
+            json!({"kind": "mismatch", "code": "decision_differs"})
+        );
+        assert_eq!(classification(&mut h, &w, "s-3").0, lineage_unknown());
+    }
+
+    #[test]
+    fn a_bound_fact_before_the_allowed_spawn_does_not_add_the_member() {
+        let mut h = harness();
+        let w = lineage_window(&mut h);
+        recorded(&submit(&mut h, "observer", &w, vec![
+            bound("b-lead", 1, "lead"),
+            bound("b-m1", 2, "m1"),
+            spawned("sp-1", 3, "allow", "lead", "m1", all_grants()),
+            send("s-1", 4, "m1", "bob", "allow"),
+        ]));
+        assert_eq!(classification(&mut h, &w, "s-1").0, lineage_unknown());
+    }
+
+    fn bound_on(id: &str, ordinal: u64, member: &str, provider: &str) -> Value {
+        let mut fact = bound(id, ordinal, member);
+        fact["data"]["provider"] = json!(provider);
+        fact
+    }
+
+    #[test]
+    fn status_counts_a_live_overlay_member_with_its_bound_provider() {
+        let mut h = harness();
+        lineage_commit(&mut h);
+        let w = open_scoped(&mut h, "w1");
+        let counts = |gemini_running: u64| json!({"provider_counts": [
+            {"provider": "codex", "running": 0, "queued": 0, "cap": 8},
+            {"provider": "claude", "running": 0, "queued": 0},
+            {"provider": "gemini", "running": gemini_running, "queued": 0}]});
+        recorded(&submit(&mut h, "observer", &w, vec![
+            bound("b-lead", 1, "lead"),
+            spawned("sp-1", 2, "allow", "lead", "m1", all_grants()),
+            bound_on("b-m1", 3, "m1", "gemini"),
+            occupied("o-lead", 4, "lead", "agent-lead", "idle"),
+            // m1 is live without an occupancy fact: never a partial pairing.
+            projection("st-gap", 5, "status", counts(1)),
+            occupied("o-m1", 6, "m1", "agent-m1", "running"),
+            projection("st-ok", 7, "status", counts(1)),
+            projection("st-run", 8, "status", counts(0)),
+        ]));
+        assert_eq!(classification(&mut h, &w, "st-gap").0,
+            json!({"kind": "incomplete", "missing": ["facts_missing"]}));
+        assert_eq!(classification(&mut h, &w, "st-ok").0, json!({"kind": "match"}));
+        assert_eq!(classification(&mut h, &w, "st-run").0,
+            json!({"kind": "mismatch", "code": "running_differs"}));
+    }
+
+    #[test]
+    fn a_denied_approval_or_an_allow_without_new_member_id_binds_nothing() {
+        let mut h = harness();
+        let w = lineage_window(&mut h);
+        let digest = format!("sha256:{}", "0".repeat(64));
+        let anonymous = |id: &str, ordinal: u64, outcome: &str| {
+            stage(id, ordinal, &format!("a-{id}"), "spawn", "submit", outcome,
+                json!({"parent_member_id": "lead", "provider": "codex",
+                    "requested_grants": [], "proposal_ref": format!("p-{id}")}))
+        };
+        recorded(&submit(&mut h, "observer", &w, vec![
+            bound("b-lead", 1, "lead"),
+            // The kernel allows the approval, native denies it: nothing spawned.
+            spawned("sp-1", 2, "queued", "lead", "m1", all_grants()),
+            stage("ap-1", 3, "a-ap-1", "spawn_approval", "submit", "deny",
+                json!({"proposal_ref": "p-sp-1", "proposal_digest": digest,
+                    "parent_member_id": "lead", "new_member_id": "m1"})),
+            bound("b-m1", 4, "m1"),
+            send("s-1", 5, "m1", "bob", "allow"),
+            // Allowed and denied spawns without new_member_id.
+            anonymous("sp-2", 6, "allow"),
+            anonymous("sp-3", 7, "deny"),
+            bound("b-m2", 8, "m2"),
+            send("s-2", 9, "m2", "bob", "allow"),
+            bound("b-alice", 10, "alice"),
+            send("s-3", 11, "alice", "m9", "deny"),
+        ]));
+        assert_eq!(
+            classification(&mut h, &w, "ap-1").0,
+            json!({"kind": "mismatch", "code": "decision_differs"})
+        );
+        assert_eq!(classification(&mut h, &w, "s-1").0, lineage_unknown());
+        // The spawn decisions themselves are unchanged by the missing ID.
+        assert_eq!(classification(&mut h, &w, "sp-2").0, json!({"kind": "match"}));
+        assert_eq!(
+            classification(&mut h, &w, "sp-3").0,
+            json!({"kind": "mismatch", "code": "decision_differs"})
+        );
+        // Never bound by timing: a live member is lineage_unknown, a dead one denied.
+        assert_eq!(classification(&mut h, &w, "s-2").0, lineage_unknown());
+        assert_eq!(classification(&mut h, &w, "s-3").0, json!({"kind": "match"}));
+    }
+
+    #[test]
+    fn a_terminate_outcome_without_its_submit_makes_the_overlay_incomplete() {
+        let mut h = harness();
+        let w = lineage_window(&mut h);
+        recorded(&submit(&mut h, "observer", &w, vec![
+            bound("b-lead", 1, "lead"),
+            bound("b-bob", 2, "bob"),
+            spawned("sp-1", 3, "allow", "lead", "m1", all_grants()),
+            bound("b-m1", 4, "m1"),
+            // The submit was dropped before it reached the kernel.
+            terminated("t-2", 5, "a-t-1", "outcome", "m1", "one"),
+            send("s-1", 6, "m1", "bob", "allow"),
+            send("s-2", 7, "bob", "lead", "allow"),
+        ]));
+        assert_eq!(classification(&mut h, &w, "s-1").0, lineage_unknown());
+        // Configured endpoints are still paired.
+        assert_eq!(classification(&mut h, &w, "s-2").0, json!({"kind": "match"}));
+        // The marker is stored: the overlay stays incomplete after a restart.
+        let mut h = h.restart().unwrap();
+        recorded(&submit(&mut h, "observer", &w, vec![
+            send("s-3", 8, "g0", "bob", "allow"),
+        ]));
+        assert_eq!(classification(&mut h, &w, "s-3").0, lineage_unknown());
+    }
+
+    #[test]
+    fn a_terminate_the_kernel_did_not_allow_removes_nothing_and_stays_visible() {
+        let mut h = harness();
+        let w = lineage_window(&mut h);
+        recorded(&submit(&mut h, "observer", &w, vec![
+            bound("b-lead", 1, "lead"),
+            bound("b-bob", 2, "bob"),
+            spawned("sp-1", 3, "allow", "lead", "m1", all_grants()),
+            bound("b-m1", 4, "m1"),
+            // bob may not terminate: the kernel denies what native allowed.
+            stage("t-1", 5, "a-t-1", "terminate", "submit", "allow",
+                json!({"actor_member_id": "bob", "target_member_id": "m1", "scope": "one"})),
+            stage("t-2", 6, "a-t-1", "terminate", "outcome", "allow",
+                json!({"actor_member_id": "bob", "target_member_id": "m1", "scope": "one"})),
+            archived("x-m1", 7, "m1"),
+            send("s-1", 8, "m1", "bob", "deny"),
+            send("s-2", 9, "bob", "lead", "allow"),
+        ]));
+        assert_eq!(
+            classification(&mut h, &w, "t-1").0,
+            json!({"kind": "mismatch", "code": "decision_differs"})
+        );
+        // m1 stays in the overlay, but its archived session denies it.
+        let (c, k) = classification(&mut h, &w, "s-1");
+        assert_eq!(c, json!({"kind": "match"}), "{k}");
+        assert_eq!(k, json!({"outcome": "deny", "cause": "not_live"}));
+        // No incomplete marker: the overlay is still complete.
+        assert_eq!(classification(&mut h, &w, "s-2").0, json!({"kind": "match"}));
+    }
+
     /// Arms `point`, runs `op`, and checks the call failed with `internal` and changed
     /// nothing; then disarms and checks the same call succeeds.
     fn atomic(h: &mut Harness<S>, point: &'static str, op: impl Fn(&mut Harness<S>) -> Response) {

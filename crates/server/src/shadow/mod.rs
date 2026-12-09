@@ -3,3 +3,4 @@
 
 pub mod compare;
 pub mod flow;
+pub mod lineage;

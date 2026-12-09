@@ -1,0 +1,2419 @@
+{
+  "id": "shadow-generated-lineage-overlay",
+  "spec_section": "13.5",
+  "applies_to": "kernel",
+  "description": "SPEC 817f8c4 generated lineage: an allowed spawn/approval plus a later session_bound joins the window overlay; an allow without new_member_id adds nothing and is never timing-bound (lineage_unknown); a live endpoint outside policy and overlay is lineage_unknown; an allowed terminate removes the target and its generated descendants (baseline included), ignoring the native cascade list and its truncation; an unknown cascade entry has no effect; status provider set and running include a live overlay member.",
+  "input": {
+    "requires": "p2-14",
+    "fixture": {
+      "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+      "now_utc_ms": 1100000,
+      "principals": {
+        "operator": {
+          "kind": "operator",
+          "id": "op_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ]
+        },
+        "observer": {
+          "kind": "observer",
+          "id": "obs_0123456789ABCDEFGHJKMNPQRS",
+          "operator": "op_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ]
+        }
+      },
+      "windows": [
+        {
+          "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
+          "opened_at": 1000000,
+          "policy_revision": 3,
+          "control_revision": 2,
+          "mode_revision": 1,
+          "trust": {
+            "host": "sandboxed",
+            "operator_approved_baseline": true,
+            "members_sandboxed": true
+          },
+          "comparator_version": "shadow-comparator/1",
+          "baseline_trusted": true,
+          "control_rollback": false,
+          "observer": "obs_0123456789ABCDEFGHJKMNPQRS",
+          "state": "open",
+          "open_operation_id": "open-lineage",
+          "captures": [],
+          "captures_truncated": false,
+          "scope": {
+            "project_ref": "proj-ref",
+            "workspace_ref": "ws-ref"
+          }
+        }
+      ],
+      "policy": {
+        "format": 1,
+        "orchestrator_member_id": "lead",
+        "roles": [
+          {
+            "role_id": "orchestrator",
+            "grants": [
+              {
+                "capability": "swarm.spawn"
+              },
+              {
+                "capability": "team.message",
+                "scope": "*"
+              }
+            ]
+          },
+          {
+            "role_id": "worker"
+          },
+          {
+            "role_id": "gen-g0",
+            "grants": [
+              {
+                "capability": "swarm.spawn"
+              },
+              {
+                "capability": "team.message",
+                "scope": "*"
+              }
+            ]
+          }
+        ],
+        "members": [
+          {
+            "member_id": "lead",
+            "role_id": "orchestrator",
+            "provider": "claude"
+          },
+          {
+            "member_id": "alice",
+            "role_id": "worker",
+            "provider": "codex"
+          },
+          {
+            "member_id": "bob",
+            "role_id": "worker",
+            "provider": "codex"
+          },
+          {
+            "member_id": "g0",
+            "role_id": "gen-g0",
+            "provider": "codex",
+            "parent_member_id": "lead"
+          },
+          {
+            "member_id": "g01",
+            "role_id": "gen-g0",
+            "provider": "codex",
+            "parent_member_id": "lead"
+          },
+          {
+            "member_id": "g02",
+            "role_id": "gen-g0",
+            "provider": "codex",
+            "parent_member_id": "g01"
+          },
+          {
+            "member_id": "g03",
+            "role_id": "gen-g0",
+            "provider": "codex",
+            "parent_member_id": "g02"
+          },
+          {
+            "member_id": "g04",
+            "role_id": "gen-g0",
+            "provider": "codex",
+            "parent_member_id": "g03"
+          },
+          {
+            "member_id": "g05",
+            "role_id": "gen-g0",
+            "provider": "codex",
+            "parent_member_id": "g04"
+          },
+          {
+            "member_id": "g06",
+            "role_id": "gen-g0",
+            "provider": "codex",
+            "parent_member_id": "g05"
+          },
+          {
+            "member_id": "g07",
+            "role_id": "gen-g0",
+            "provider": "codex",
+            "parent_member_id": "g06"
+          },
+          {
+            "member_id": "g08",
+            "role_id": "gen-g0",
+            "provider": "codex",
+            "parent_member_id": "g07"
+          },
+          {
+            "member_id": "g09",
+            "role_id": "gen-g0",
+            "provider": "codex",
+            "parent_member_id": "g08"
+          },
+          {
+            "member_id": "g10",
+            "role_id": "gen-g0",
+            "provider": "codex",
+            "parent_member_id": "g09"
+          },
+          {
+            "member_id": "g11",
+            "role_id": "gen-g0",
+            "provider": "codex",
+            "parent_member_id": "g10"
+          },
+          {
+            "member_id": "g12",
+            "role_id": "gen-g0",
+            "provider": "codex",
+            "parent_member_id": "g11"
+          },
+          {
+            "member_id": "g13",
+            "role_id": "gen-g0",
+            "provider": "codex",
+            "parent_member_id": "g12"
+          },
+          {
+            "member_id": "g14",
+            "role_id": "gen-g0",
+            "provider": "codex",
+            "parent_member_id": "g13"
+          },
+          {
+            "member_id": "g15",
+            "role_id": "gen-g0",
+            "provider": "codex",
+            "parent_member_id": "g14"
+          },
+          {
+            "member_id": "g16",
+            "role_id": "gen-g0",
+            "provider": "codex",
+            "parent_member_id": "g15"
+          },
+          {
+            "member_id": "g17",
+            "role_id": "gen-g0",
+            "provider": "codex",
+            "parent_member_id": "g16"
+          },
+          {
+            "member_id": "g18",
+            "role_id": "gen-g0",
+            "provider": "codex",
+            "parent_member_id": "g17"
+          },
+          {
+            "member_id": "g19",
+            "role_id": "gen-g0",
+            "provider": "codex",
+            "parent_member_id": "g18"
+          },
+          {
+            "member_id": "g20",
+            "role_id": "gen-g0",
+            "provider": "codex",
+            "parent_member_id": "g19"
+          },
+          {
+            "member_id": "g21",
+            "role_id": "gen-g0",
+            "provider": "codex",
+            "parent_member_id": "g20"
+          },
+          {
+            "member_id": "g22",
+            "role_id": "gen-g0",
+            "provider": "codex",
+            "parent_member_id": "g21"
+          },
+          {
+            "member_id": "g23",
+            "role_id": "gen-g0",
+            "provider": "codex",
+            "parent_member_id": "g22"
+          },
+          {
+            "member_id": "g24",
+            "role_id": "gen-g0",
+            "provider": "codex",
+            "parent_member_id": "g23"
+          },
+          {
+            "member_id": "g25",
+            "role_id": "gen-g0",
+            "provider": "codex",
+            "parent_member_id": "g24"
+          },
+          {
+            "member_id": "g26",
+            "role_id": "gen-g0",
+            "provider": "codex",
+            "parent_member_id": "g25"
+          },
+          {
+            "member_id": "g27",
+            "role_id": "gen-g0",
+            "provider": "codex",
+            "parent_member_id": "g26"
+          },
+          {
+            "member_id": "g28",
+            "role_id": "gen-g0",
+            "provider": "codex",
+            "parent_member_id": "g27"
+          },
+          {
+            "member_id": "g29",
+            "role_id": "gen-g0",
+            "provider": "codex",
+            "parent_member_id": "g28"
+          },
+          {
+            "member_id": "g30",
+            "role_id": "gen-g0",
+            "provider": "codex",
+            "parent_member_id": "g29"
+          },
+          {
+            "member_id": "g31",
+            "role_id": "gen-g0",
+            "provider": "codex",
+            "parent_member_id": "g30"
+          },
+          {
+            "member_id": "g32",
+            "role_id": "gen-g0",
+            "provider": "codex",
+            "parent_member_id": "g31"
+          },
+          {
+            "member_id": "g33",
+            "role_id": "gen-g0",
+            "provider": "codex",
+            "parent_member_id": "g32"
+          },
+          {
+            "member_id": "g34",
+            "role_id": "gen-g0",
+            "provider": "codex",
+            "parent_member_id": "g33"
+          },
+          {
+            "member_id": "g35",
+            "role_id": "gen-g0",
+            "provider": "codex",
+            "parent_member_id": "g34"
+          },
+          {
+            "member_id": "g36",
+            "role_id": "gen-g0",
+            "provider": "codex",
+            "parent_member_id": "g35"
+          },
+          {
+            "member_id": "g37",
+            "role_id": "gen-g0",
+            "provider": "codex",
+            "parent_member_id": "g36"
+          },
+          {
+            "member_id": "g38",
+            "role_id": "gen-g0",
+            "provider": "codex",
+            "parent_member_id": "g37"
+          },
+          {
+            "member_id": "g39",
+            "role_id": "gen-g0",
+            "provider": "codex",
+            "parent_member_id": "g38"
+          },
+          {
+            "member_id": "g40",
+            "role_id": "gen-g0",
+            "provider": "codex",
+            "parent_member_id": "g39"
+          },
+          {
+            "member_id": "g41",
+            "role_id": "gen-g0",
+            "provider": "codex",
+            "parent_member_id": "g40"
+          },
+          {
+            "member_id": "g42",
+            "role_id": "gen-g0",
+            "provider": "codex",
+            "parent_member_id": "g41"
+          },
+          {
+            "member_id": "g43",
+            "role_id": "gen-g0",
+            "provider": "codex",
+            "parent_member_id": "g42"
+          },
+          {
+            "member_id": "g44",
+            "role_id": "gen-g0",
+            "provider": "codex",
+            "parent_member_id": "g43"
+          },
+          {
+            "member_id": "g45",
+            "role_id": "gen-g0",
+            "provider": "codex",
+            "parent_member_id": "g44"
+          },
+          {
+            "member_id": "g46",
+            "role_id": "gen-g0",
+            "provider": "codex",
+            "parent_member_id": "g45"
+          },
+          {
+            "member_id": "g47",
+            "role_id": "gen-g0",
+            "provider": "codex",
+            "parent_member_id": "g46"
+          },
+          {
+            "member_id": "g48",
+            "role_id": "gen-g0",
+            "provider": "codex",
+            "parent_member_id": "g47"
+          },
+          {
+            "member_id": "g49",
+            "role_id": "gen-g0",
+            "provider": "codex",
+            "parent_member_id": "g48"
+          },
+          {
+            "member_id": "g50",
+            "role_id": "gen-g0",
+            "provider": "codex",
+            "parent_member_id": "g49"
+          },
+          {
+            "member_id": "g51",
+            "role_id": "gen-g0",
+            "provider": "codex",
+            "parent_member_id": "g50"
+          },
+          {
+            "member_id": "g52",
+            "role_id": "gen-g0",
+            "provider": "codex",
+            "parent_member_id": "g51"
+          },
+          {
+            "member_id": "g53",
+            "role_id": "gen-g0",
+            "provider": "codex",
+            "parent_member_id": "g52"
+          },
+          {
+            "member_id": "g54",
+            "role_id": "gen-g0",
+            "provider": "codex",
+            "parent_member_id": "g53"
+          },
+          {
+            "member_id": "g55",
+            "role_id": "gen-g0",
+            "provider": "codex",
+            "parent_member_id": "g54"
+          },
+          {
+            "member_id": "g56",
+            "role_id": "gen-g0",
+            "provider": "codex",
+            "parent_member_id": "g55"
+          },
+          {
+            "member_id": "g57",
+            "role_id": "gen-g0",
+            "provider": "codex",
+            "parent_member_id": "g56"
+          },
+          {
+            "member_id": "g58",
+            "role_id": "gen-g0",
+            "provider": "codex",
+            "parent_member_id": "g57"
+          },
+          {
+            "member_id": "g59",
+            "role_id": "gen-g0",
+            "provider": "codex",
+            "parent_member_id": "g58"
+          },
+          {
+            "member_id": "g60",
+            "role_id": "gen-g0",
+            "provider": "codex",
+            "parent_member_id": "g59"
+          },
+          {
+            "member_id": "g61",
+            "role_id": "gen-g0",
+            "provider": "codex",
+            "parent_member_id": "g60"
+          },
+          {
+            "member_id": "g62",
+            "role_id": "gen-g0",
+            "provider": "codex",
+            "parent_member_id": "g61"
+          },
+          {
+            "member_id": "g63",
+            "role_id": "gen-g0",
+            "provider": "codex",
+            "parent_member_id": "g62"
+          },
+          {
+            "member_id": "g64",
+            "role_id": "gen-g0",
+            "provider": "codex",
+            "parent_member_id": "g63"
+          },
+          {
+            "member_id": "g65",
+            "role_id": "gen-g0",
+            "provider": "codex",
+            "parent_member_id": "g64"
+          }
+        ],
+        "concurrency": {
+          "per_provider": {
+            "codex": 8
+          },
+          "expiry_minutes": 30
+        }
+      },
+      "policy_revision": 3,
+      "policy_committer": "op_0123456789ABCDEFGHJKMNPQRS"
+    },
+    "steps": [
+      {
+        "name": "lineage_spawn_pending",
+        "caller": "observer",
+        "method": "shadow.submit",
+        "params": {
+          "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
+          "observations": [
+            {
+              "observation_id": "b-lead",
+              "observed_at": 1050000,
+              "capture": {
+                "run_id": "run-1",
+                "ordinal": 1
+              },
+              "kind": "fact",
+              "fact": "session_bound",
+              "data": {
+                "member_id": "lead",
+                "agent_ref": "agent-lead",
+                "provider": "codex",
+                "generation": 1
+              }
+            },
+            {
+              "observation_id": "sp1",
+              "observed_at": 1050000,
+              "capture": {
+                "run_id": "run-1",
+                "ordinal": 2
+              },
+              "kind": "stage",
+              "attempt_id": "a-sp1",
+              "operation": "spawn",
+              "stage": "submit",
+              "policy_revision": 3,
+              "native": {
+                "outcome": "queued"
+              },
+              "data": {
+                "parent_member_id": "lead",
+                "provider": "codex",
+                "requested_grants": [
+                  {
+                    "capability": "swarm.spawn"
+                  },
+                  {
+                    "capability": "team.message",
+                    "scope": "*"
+                  }
+                ],
+                "proposal_ref": "p-sp1",
+                "new_member_id": "m1"
+              }
+            }
+          ]
+        }
+      },
+      {
+        "name": "lineage_approval",
+        "caller": "observer",
+        "method": "shadow.submit",
+        "params": {
+          "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
+          "observations": [
+            {
+              "observation_id": "ap1",
+              "observed_at": 1050000,
+              "capture": {
+                "run_id": "run-1",
+                "ordinal": 3
+              },
+              "kind": "stage",
+              "attempt_id": "a-ap1",
+              "operation": "spawn_approval",
+              "stage": "submit",
+              "policy_revision": 3,
+              "native": {
+                "outcome": "allow"
+              },
+              "data": {
+                "proposal_ref": "p-sp1",
+                "proposal_digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+                "parent_member_id": "lead",
+                "new_member_id": "m1"
+              }
+            }
+          ]
+        }
+      },
+      {
+        "name": "lineage_bound_m1",
+        "caller": "observer",
+        "method": "shadow.submit",
+        "params": {
+          "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
+          "observations": [
+            {
+              "observation_id": "b-m1",
+              "observed_at": 1050000,
+              "capture": {
+                "run_id": "run-1",
+                "ordinal": 4
+              },
+              "kind": "fact",
+              "fact": "session_bound",
+              "data": {
+                "member_id": "m1",
+                "agent_ref": "agent-m1",
+                "provider": "codex",
+                "generation": 1
+              }
+            }
+          ]
+        }
+      },
+      {
+        "name": "lineage_send_m1",
+        "caller": "observer",
+        "method": "shadow.submit",
+        "params": {
+          "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
+          "observations": [
+            {
+              "observation_id": "s1",
+              "observed_at": 1050000,
+              "capture": {
+                "run_id": "run-1",
+                "ordinal": 5
+              },
+              "kind": "stage",
+              "attempt_id": "a-s1",
+              "operation": "direct_send",
+              "stage": "submit",
+              "policy_revision": 3,
+              "native": {
+                "outcome": "allow"
+              },
+              "data": {
+                "from_member_id": "m1",
+                "to_member_id": "bob",
+                "target_count": "one",
+                "thread_id": "thread-1",
+                "body_bytes": 10,
+                "summary_bytes": 5
+              }
+            }
+          ]
+        }
+      },
+      {
+        "name": "lineage_spawn_no_id",
+        "caller": "observer",
+        "method": "shadow.submit",
+        "params": {
+          "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
+          "observations": [
+            {
+              "observation_id": "sp2",
+              "observed_at": 1050000,
+              "capture": {
+                "run_id": "run-1",
+                "ordinal": 6
+              },
+              "kind": "stage",
+              "attempt_id": "a-sp2",
+              "operation": "spawn",
+              "stage": "submit",
+              "policy_revision": 3,
+              "native": {
+                "outcome": "allow"
+              },
+              "data": {
+                "parent_member_id": "lead",
+                "provider": "codex",
+                "requested_grants": [
+                  {
+                    "capability": "swarm.spawn"
+                  },
+                  {
+                    "capability": "team.message",
+                    "scope": "*"
+                  }
+                ],
+                "proposal_ref": "p-sp2"
+              }
+            }
+          ]
+        }
+      },
+      {
+        "name": "lineage_bound_m2",
+        "caller": "observer",
+        "method": "shadow.submit",
+        "params": {
+          "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
+          "observations": [
+            {
+              "observation_id": "b-m2",
+              "observed_at": 1050000,
+              "capture": {
+                "run_id": "run-1",
+                "ordinal": 7
+              },
+              "kind": "fact",
+              "fact": "session_bound",
+              "data": {
+                "member_id": "m2",
+                "agent_ref": "agent-m2",
+                "provider": "codex",
+                "generation": 1
+              }
+            }
+          ]
+        }
+      },
+      {
+        "name": "lineage_send_m2",
+        "caller": "observer",
+        "method": "shadow.submit",
+        "params": {
+          "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
+          "observations": [
+            {
+              "observation_id": "s2",
+              "observed_at": 1050000,
+              "capture": {
+                "run_id": "run-1",
+                "ordinal": 8
+              },
+              "kind": "stage",
+              "attempt_id": "a-s2",
+              "operation": "direct_send",
+              "stage": "submit",
+              "policy_revision": 3,
+              "native": {
+                "outcome": "allow"
+              },
+              "data": {
+                "from_member_id": "m2",
+                "to_member_id": "bob",
+                "target_count": "one",
+                "thread_id": "thread-1",
+                "body_bytes": 10,
+                "summary_bytes": 5
+              }
+            }
+          ]
+        }
+      },
+      {
+        "name": "lineage_bound_zed",
+        "caller": "observer",
+        "method": "shadow.submit",
+        "params": {
+          "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
+          "observations": [
+            {
+              "observation_id": "b-zed",
+              "observed_at": 1050000,
+              "capture": {
+                "run_id": "run-1",
+                "ordinal": 9
+              },
+              "kind": "fact",
+              "fact": "session_bound",
+              "data": {
+                "member_id": "zed",
+                "agent_ref": "agent-zed",
+                "provider": "codex",
+                "generation": 1
+              }
+            }
+          ]
+        }
+      },
+      {
+        "name": "lineage_send_zed",
+        "caller": "observer",
+        "method": "shadow.submit",
+        "params": {
+          "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
+          "observations": [
+            {
+              "observation_id": "s3",
+              "observed_at": 1050000,
+              "capture": {
+                "run_id": "run-1",
+                "ordinal": 10
+              },
+              "kind": "stage",
+              "attempt_id": "a-s3",
+              "operation": "direct_send",
+              "stage": "submit",
+              "policy_revision": 3,
+              "native": {
+                "outcome": "allow"
+              },
+              "data": {
+                "from_member_id": "zed",
+                "to_member_id": "bob",
+                "target_count": "one",
+                "thread_id": "thread-1",
+                "body_bytes": 10,
+                "summary_bytes": 5
+              }
+            }
+          ]
+        }
+      },
+      {
+        "name": "lineage_baseline_send",
+        "caller": "observer",
+        "method": "shadow.submit",
+        "params": {
+          "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
+          "observations": [
+            {
+              "observation_id": "b-g0",
+              "observed_at": 1050000,
+              "capture": {
+                "run_id": "run-1",
+                "ordinal": 11
+              },
+              "kind": "fact",
+              "fact": "session_bound",
+              "data": {
+                "member_id": "g0",
+                "agent_ref": "agent-g0",
+                "provider": "codex",
+                "generation": 1
+              }
+            },
+            {
+              "observation_id": "s4",
+              "observed_at": 1050000,
+              "capture": {
+                "run_id": "run-1",
+                "ordinal": 12
+              },
+              "kind": "stage",
+              "attempt_id": "a-s4",
+              "operation": "direct_send",
+              "stage": "submit",
+              "policy_revision": 3,
+              "native": {
+                "outcome": "allow"
+              },
+              "data": {
+                "from_member_id": "g0",
+                "to_member_id": "alice",
+                "target_count": "one",
+                "thread_id": "thread-1",
+                "body_bytes": 10,
+                "summary_bytes": 5
+              }
+            }
+          ]
+        }
+      },
+      {
+        "name": "lineage_terminate_g0",
+        "caller": "observer",
+        "method": "shadow.submit",
+        "params": {
+          "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
+          "observations": [
+            {
+              "observation_id": "t1",
+              "observed_at": 1050000,
+              "capture": {
+                "run_id": "run-1",
+                "ordinal": 13
+              },
+              "kind": "stage",
+              "attempt_id": "a-t1",
+              "operation": "terminate",
+              "stage": "submit",
+              "policy_revision": 3,
+              "native": {
+                "outcome": "allow"
+              },
+              "data": {
+                "actor_member_id": "lead",
+                "target_member_id": "g0",
+                "scope": "one"
+              }
+            }
+          ]
+        }
+      },
+      {
+        "name": "lineage_terminate_g0_outcome",
+        "caller": "observer",
+        "method": "shadow.submit",
+        "params": {
+          "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
+          "observations": [
+            {
+              "observation_id": "t2",
+              "observed_at": 1050000,
+              "capture": {
+                "run_id": "run-1",
+                "ordinal": 14
+              },
+              "kind": "stage",
+              "attempt_id": "a-t1",
+              "operation": "terminate",
+              "stage": "outcome",
+              "policy_revision": 3,
+              "native": {
+                "outcome": "allow"
+              },
+              "data": {
+                "actor_member_id": "lead",
+                "target_member_id": "g0",
+                "scope": "one"
+              }
+            }
+          ]
+        }
+      },
+      {
+        "name": "lineage_send_g0_removed",
+        "caller": "observer",
+        "method": "shadow.submit",
+        "params": {
+          "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
+          "observations": [
+            {
+              "observation_id": "s5",
+              "observed_at": 1050000,
+              "capture": {
+                "run_id": "run-1",
+                "ordinal": 15
+              },
+              "kind": "stage",
+              "attempt_id": "a-s5",
+              "operation": "direct_send",
+              "stage": "submit",
+              "policy_revision": 3,
+              "native": {
+                "outcome": "allow"
+              },
+              "data": {
+                "from_member_id": "g0",
+                "to_member_id": "alice",
+                "target_count": "one",
+                "thread_id": "thread-1",
+                "body_bytes": 10,
+                "summary_bytes": 5
+              }
+            }
+          ]
+        }
+      },
+      {
+        "name": "lineage_terminate_cascade",
+        "caller": "observer",
+        "method": "shadow.submit",
+        "params": {
+          "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
+          "observations": [
+            {
+              "observation_id": "t3",
+              "observed_at": 1050000,
+              "capture": {
+                "run_id": "run-1",
+                "ordinal": 16
+              },
+              "kind": "stage",
+              "attempt_id": "a-t3",
+              "operation": "terminate",
+              "stage": "submit",
+              "policy_revision": 3,
+              "native": {
+                "outcome": "allow"
+              },
+              "data": {
+                "actor_member_id": "lead",
+                "target_member_id": "m1",
+                "scope": "one",
+                "cascade": [
+                  "ghost"
+                ],
+                "truncated": true,
+                "total": 1
+              }
+            }
+          ]
+        }
+      },
+      {
+        "name": "lineage_terminate_cascade_outcome",
+        "caller": "observer",
+        "method": "shadow.submit",
+        "params": {
+          "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
+          "observations": [
+            {
+              "observation_id": "t4",
+              "observed_at": 1050000,
+              "capture": {
+                "run_id": "run-1",
+                "ordinal": 17
+              },
+              "kind": "stage",
+              "attempt_id": "a-t3",
+              "operation": "terminate",
+              "stage": "outcome",
+              "policy_revision": 3,
+              "native": {
+                "outcome": "allow"
+              },
+              "data": {
+                "actor_member_id": "lead",
+                "target_member_id": "m1",
+                "scope": "one"
+              }
+            }
+          ]
+        }
+      },
+      {
+        "name": "lineage_send_m1_removed",
+        "caller": "observer",
+        "method": "shadow.submit",
+        "params": {
+          "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
+          "observations": [
+            {
+              "observation_id": "s6",
+              "observed_at": 1050000,
+              "capture": {
+                "run_id": "run-1",
+                "ordinal": 18
+              },
+              "kind": "stage",
+              "attempt_id": "a-s6",
+              "operation": "direct_send",
+              "stage": "submit",
+              "policy_revision": 3,
+              "native": {
+                "outcome": "allow"
+              },
+              "data": {
+                "from_member_id": "m1",
+                "to_member_id": "bob",
+                "target_count": "one",
+                "thread_id": "thread-1",
+                "body_bytes": 10,
+                "summary_bytes": 5
+              }
+            }
+          ]
+        }
+      },
+      {
+        "name": "lineage_bound_g65",
+        "caller": "observer",
+        "method": "shadow.submit",
+        "params": {
+          "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
+          "observations": [
+            {
+              "observation_id": "b-g65",
+              "observed_at": 1050000,
+              "capture": {
+                "run_id": "run-1",
+                "ordinal": 19
+              },
+              "kind": "fact",
+              "fact": "session_bound",
+              "data": {
+                "member_id": "g65",
+                "agent_ref": "agent-g65",
+                "provider": "codex",
+                "generation": 1
+              }
+            }
+          ]
+        }
+      },
+      {
+        "name": "lineage_terminate_truncated",
+        "caller": "observer",
+        "method": "shadow.submit",
+        "params": {
+          "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
+          "observations": [
+            {
+              "observation_id": "t5",
+              "observed_at": 1050000,
+              "capture": {
+                "run_id": "run-1",
+                "ordinal": 20
+              },
+              "kind": "stage",
+              "attempt_id": "a-t5",
+              "operation": "terminate",
+              "stage": "submit",
+              "policy_revision": 3,
+              "native": {
+                "outcome": "allow"
+              },
+              "data": {
+                "actor_member_id": "lead",
+                "target_member_id": "g01",
+                "scope": "one",
+                "cascade": [
+                  "g65"
+                ],
+                "truncated": true,
+                "total": 1
+              }
+            }
+          ]
+        }
+      },
+      {
+        "name": "lineage_terminate_truncated_outcome",
+        "caller": "observer",
+        "method": "shadow.submit",
+        "params": {
+          "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
+          "observations": [
+            {
+              "observation_id": "t6",
+              "observed_at": 1050000,
+              "capture": {
+                "run_id": "run-1",
+                "ordinal": 21
+              },
+              "kind": "stage",
+              "attempt_id": "a-t5",
+              "operation": "terminate",
+              "stage": "outcome",
+              "policy_revision": 3,
+              "native": {
+                "outcome": "allow"
+              },
+              "data": {
+                "actor_member_id": "lead",
+                "target_member_id": "g01",
+                "scope": "one"
+              }
+            }
+          ]
+        }
+      },
+      {
+        "name": "lineage_send_g65_removed",
+        "caller": "observer",
+        "method": "shadow.submit",
+        "params": {
+          "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
+          "observations": [
+            {
+              "observation_id": "s7",
+              "observed_at": 1050000,
+              "capture": {
+                "run_id": "run-1",
+                "ordinal": 22
+              },
+              "kind": "stage",
+              "attempt_id": "a-s7",
+              "operation": "direct_send",
+              "stage": "submit",
+              "policy_revision": 3,
+              "native": {
+                "outcome": "allow"
+              },
+              "data": {
+                "from_member_id": "g65",
+                "to_member_id": "alice",
+                "target_count": "one",
+                "thread_id": "thread-1",
+                "body_bytes": 10,
+                "summary_bytes": 5
+              }
+            }
+          ]
+        }
+      },
+      {
+        "name": "lineage_spawn_m7",
+        "caller": "observer",
+        "method": "shadow.submit",
+        "params": {
+          "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
+          "observations": [
+            {
+              "observation_id": "sp7",
+              "observed_at": 1050000,
+              "capture": {
+                "run_id": "run-1",
+                "ordinal": 23
+              },
+              "kind": "stage",
+              "attempt_id": "a-sp7",
+              "operation": "spawn",
+              "stage": "submit",
+              "policy_revision": 3,
+              "native": {
+                "outcome": "allow"
+              },
+              "data": {
+                "parent_member_id": "lead",
+                "provider": "codex",
+                "requested_grants": [
+                  {
+                    "capability": "swarm.spawn"
+                  },
+                  {
+                    "capability": "team.message",
+                    "scope": "*"
+                  }
+                ],
+                "proposal_ref": "p-sp7",
+                "new_member_id": "m7"
+              }
+            }
+          ]
+        }
+      },
+      {
+        "name": "lineage_bound_m7",
+        "caller": "observer",
+        "method": "shadow.submit",
+        "params": {
+          "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
+          "observations": [
+            {
+              "observation_id": "b-m7",
+              "observed_at": 1050000,
+              "capture": {
+                "run_id": "run-1",
+                "ordinal": 24
+              },
+              "kind": "fact",
+              "fact": "session_bound",
+              "data": {
+                "member_id": "m7",
+                "agent_ref": "agent-m7",
+                "provider": "codex",
+                "generation": 1
+              }
+            },
+            {
+              "observation_id": "b-alice",
+              "observed_at": 1050000,
+              "capture": {
+                "run_id": "run-1",
+                "ordinal": 25
+              },
+              "kind": "fact",
+              "fact": "session_bound",
+              "data": {
+                "member_id": "alice",
+                "agent_ref": "agent-alice",
+                "provider": "codex",
+                "generation": 1
+              }
+            }
+          ]
+        }
+      },
+      {
+        "name": "lineage_denied_terminate",
+        "caller": "observer",
+        "method": "shadow.submit",
+        "params": {
+          "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
+          "observations": [
+            {
+              "observation_id": "t7",
+              "observed_at": 1050000,
+              "capture": {
+                "run_id": "run-1",
+                "ordinal": 26
+              },
+              "kind": "stage",
+              "attempt_id": "a-t7",
+              "operation": "terminate",
+              "stage": "submit",
+              "policy_revision": 3,
+              "native": {
+                "outcome": "allow"
+              },
+              "data": {
+                "actor_member_id": "alice",
+                "target_member_id": "m7",
+                "scope": "one"
+              }
+            }
+          ]
+        }
+      },
+      {
+        "name": "lineage_denied_terminate_outcome",
+        "caller": "observer",
+        "method": "shadow.submit",
+        "params": {
+          "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
+          "observations": [
+            {
+              "observation_id": "t8",
+              "observed_at": 1050000,
+              "capture": {
+                "run_id": "run-1",
+                "ordinal": 27
+              },
+              "kind": "stage",
+              "attempt_id": "a-t7",
+              "operation": "terminate",
+              "stage": "outcome",
+              "policy_revision": 3,
+              "native": {
+                "outcome": "allow"
+              },
+              "data": {
+                "actor_member_id": "alice",
+                "target_member_id": "m7",
+                "scope": "one"
+              }
+            }
+          ]
+        }
+      },
+      {
+        "name": "lineage_archive_m7",
+        "caller": "observer",
+        "method": "shadow.submit",
+        "params": {
+          "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
+          "observations": [
+            {
+              "observation_id": "x-m7",
+              "observed_at": 1050000,
+              "capture": {
+                "run_id": "run-1",
+                "ordinal": 28
+              },
+              "kind": "fact",
+              "fact": "archive",
+              "data": {
+                "member_id": "m7",
+                "agent_ref": "agent-m7"
+              }
+            }
+          ]
+        }
+      },
+      {
+        "name": "lineage_send_m7_archived",
+        "caller": "observer",
+        "method": "shadow.submit",
+        "params": {
+          "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
+          "observations": [
+            {
+              "observation_id": "s8",
+              "observed_at": 1050000,
+              "capture": {
+                "run_id": "run-1",
+                "ordinal": 29
+              },
+              "kind": "stage",
+              "attempt_id": "a-s8",
+              "operation": "direct_send",
+              "stage": "submit",
+              "policy_revision": 3,
+              "native": {
+                "outcome": "deny"
+              },
+              "data": {
+                "from_member_id": "m7",
+                "to_member_id": "bob",
+                "target_count": "one",
+                "thread_id": "thread-1",
+                "body_bytes": 10,
+                "summary_bytes": 5
+              }
+            }
+          ]
+        }
+      },
+      {
+        "name": "lineage_spawn_m6",
+        "caller": "observer",
+        "method": "shadow.submit",
+        "params": {
+          "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
+          "observations": [
+            {
+              "observation_id": "sp6",
+              "observed_at": 1050000,
+              "capture": {
+                "run_id": "run-1",
+                "ordinal": 30
+              },
+              "kind": "stage",
+              "attempt_id": "a-sp6",
+              "operation": "spawn",
+              "stage": "submit",
+              "policy_revision": 3,
+              "native": {
+                "outcome": "allow"
+              },
+              "data": {
+                "parent_member_id": "lead",
+                "provider": "codex",
+                "requested_grants": [
+                  {
+                    "capability": "swarm.spawn"
+                  },
+                  {
+                    "capability": "team.message",
+                    "scope": "*"
+                  }
+                ],
+                "proposal_ref": "p-sp6",
+                "new_member_id": "m6"
+              }
+            }
+          ]
+        }
+      },
+      {
+        "name": "lineage_bound_m6",
+        "caller": "observer",
+        "method": "shadow.submit",
+        "params": {
+          "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
+          "observations": [
+            {
+              "observation_id": "b-m6",
+              "observed_at": 1050000,
+              "capture": {
+                "run_id": "run-1",
+                "ordinal": 31
+              },
+              "kind": "fact",
+              "fact": "session_bound",
+              "data": {
+                "member_id": "m6",
+                "agent_ref": "agent-m6",
+                "provider": "codex",
+                "generation": 1
+              }
+            }
+          ]
+        }
+      },
+      {
+        "name": "lineage_terminate_outcome_only",
+        "caller": "observer",
+        "method": "shadow.submit",
+        "params": {
+          "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
+          "observations": [
+            {
+              "observation_id": "t9",
+              "observed_at": 1050000,
+              "capture": {
+                "run_id": "run-1",
+                "ordinal": 32
+              },
+              "kind": "stage",
+              "attempt_id": "a-t9",
+              "operation": "terminate",
+              "stage": "outcome",
+              "policy_revision": 3,
+              "native": {
+                "outcome": "allow"
+              },
+              "data": {
+                "actor_member_id": "lead",
+                "target_member_id": "m6",
+                "scope": "one"
+              }
+            }
+          ]
+        }
+      },
+      {
+        "name": "lineage_send_m6_incomplete",
+        "caller": "observer",
+        "method": "shadow.submit",
+        "params": {
+          "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
+          "observations": [
+            {
+              "observation_id": "s9",
+              "observed_at": 1050000,
+              "capture": {
+                "run_id": "run-1",
+                "ordinal": 33
+              },
+              "kind": "stage",
+              "attempt_id": "a-s9",
+              "operation": "direct_send",
+              "stage": "submit",
+              "policy_revision": 3,
+              "native": {
+                "outcome": "allow"
+              },
+              "data": {
+                "from_member_id": "m6",
+                "to_member_id": "bob",
+                "target_count": "one",
+                "thread_id": "thread-1",
+                "body_bytes": 10,
+                "summary_bytes": 5
+              }
+            }
+          ]
+        }
+      },
+      {
+        "name": "lineage_send_alice_paired",
+        "caller": "observer",
+        "method": "shadow.submit",
+        "params": {
+          "window_id": "win_0123456789ABCDEFGHJKMNPQRS",
+          "observations": [
+            {
+              "observation_id": "s10",
+              "observed_at": 1050000,
+              "capture": {
+                "run_id": "run-1",
+                "ordinal": 34
+              },
+              "kind": "stage",
+              "attempt_id": "a-s10",
+              "operation": "direct_send",
+              "stage": "submit",
+              "policy_revision": 3,
+              "native": {
+                "outcome": "allow"
+              },
+              "data": {
+                "from_member_id": "lead",
+                "to_member_id": "bob",
+                "target_count": "one",
+                "thread_id": "thread-1",
+                "body_bytes": 10,
+                "summary_bytes": 5
+              }
+            }
+          ]
+        }
+      },
+      {
+        "name": "open_lineage_status",
+        "caller": "operator",
+        "method": "shadow.window.open",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "observer": "obs_0123456789ABCDEFGHJKMNPQRS",
+          "operation_id": "open-lineage-status",
+          "policy_revision": 3,
+          "control_revision": 2,
+          "mode_revision": 1,
+          "trust": {
+            "host": "sandboxed",
+            "operator_approved_baseline": true,
+            "members_sandboxed": true
+          },
+          "observed_from": 940000,
+          "scope": {
+            "project_ref": "proj-ref",
+            "workspace_ref": "ws-ref"
+          }
+        },
+        "at_utc_ms": 1100000
+      },
+      {
+        "name": "lineage_spawn_m4",
+        "caller": "observer",
+        "method": "shadow.submit",
+        "params": {
+          "window_id": "win_1123456789ABCDEFGHJKMNPQRS",
+          "observations": [
+            {
+              "observation_id": "b-m4-lead",
+              "observed_at": 1055000,
+              "capture": {
+                "run_id": "run-1",
+                "ordinal": 30
+              },
+              "kind": "fact",
+              "fact": "session_bound",
+              "data": {
+                "member_id": "lead",
+                "agent_ref": "agent-lead",
+                "provider": "codex",
+                "generation": 1
+              }
+            },
+            {
+              "observation_id": "o-m4-lead",
+              "observed_at": 1055000,
+              "capture": {
+                "run_id": "run-1",
+                "ordinal": 31
+              },
+              "kind": "fact",
+              "fact": "occupancy",
+              "data": {
+                "member_id": "lead",
+                "agent_ref": "agent-lead",
+                "state": "idle",
+                "reserved": false
+              }
+            },
+            {
+              "observation_id": "sp4",
+              "observed_at": 1055000,
+              "capture": {
+                "run_id": "run-1",
+                "ordinal": 32
+              },
+              "kind": "stage",
+              "attempt_id": "a-sp4",
+              "operation": "spawn",
+              "stage": "submit",
+              "policy_revision": 3,
+              "native": {
+                "outcome": "allow"
+              },
+              "data": {
+                "parent_member_id": "lead",
+                "provider": "codex",
+                "requested_grants": [
+                  {
+                    "capability": "swarm.spawn"
+                  },
+                  {
+                    "capability": "team.message",
+                    "scope": "*"
+                  }
+                ],
+                "proposal_ref": "p-sp4",
+                "new_member_id": "m4"
+              }
+            }
+          ]
+        }
+      },
+      {
+        "name": "lineage_bound_m4",
+        "caller": "observer",
+        "method": "shadow.submit",
+        "params": {
+          "window_id": "win_1123456789ABCDEFGHJKMNPQRS",
+          "observations": [
+            {
+              "observation_id": "b-m4",
+              "observed_at": 1055000,
+              "capture": {
+                "run_id": "run-1",
+                "ordinal": 33
+              },
+              "kind": "fact",
+              "fact": "session_bound",
+              "data": {
+                "member_id": "m4",
+                "agent_ref": "agent-m4",
+                "provider": "gemini",
+                "generation": 1
+              }
+            },
+            {
+              "observation_id": "o-m4",
+              "observed_at": 1055000,
+              "capture": {
+                "run_id": "run-1",
+                "ordinal": 34
+              },
+              "kind": "fact",
+              "fact": "occupancy",
+              "data": {
+                "member_id": "m4",
+                "agent_ref": "agent-m4",
+                "state": "running",
+                "reserved": false
+              }
+            }
+          ]
+        }
+      },
+      {
+        "name": "lineage_status_overlay",
+        "caller": "observer",
+        "method": "shadow.submit",
+        "params": {
+          "window_id": "win_1123456789ABCDEFGHJKMNPQRS",
+          "observations": [
+            {
+              "observation_id": "st1",
+              "observed_at": 1055000,
+              "capture": {
+                "run_id": "run-1",
+                "ordinal": 35
+              },
+              "kind": "stage",
+              "attempt_id": "status-1",
+              "operation": "status",
+              "stage": "outcome",
+              "policy_revision": 3,
+              "native": {
+                "outcome": "allow"
+              },
+              "data": {
+                "source": "available",
+                "project_ref": "proj-ref",
+                "workspace_ref": "ws-ref",
+                "provider_counts": [
+                  {
+                    "provider": "claude",
+                    "running": 0,
+                    "queued": 0
+                  },
+                  {
+                    "provider": "codex",
+                    "running": 0,
+                    "queued": 0,
+                    "cap": 8
+                  },
+                  {
+                    "provider": "gemini",
+                    "running": 1,
+                    "queued": 0
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      },
+      {
+        "name": "lineage_spawn_m5",
+        "caller": "observer",
+        "method": "shadow.submit",
+        "params": {
+          "window_id": "win_1123456789ABCDEFGHJKMNPQRS",
+          "observations": [
+            {
+              "observation_id": "sp5",
+              "observed_at": 1055000,
+              "capture": {
+                "run_id": "run-1",
+                "ordinal": 36
+              },
+              "kind": "stage",
+              "attempt_id": "a-sp5",
+              "operation": "spawn",
+              "stage": "submit",
+              "policy_revision": 3,
+              "native": {
+                "outcome": "allow"
+              },
+              "data": {
+                "parent_member_id": "lead",
+                "provider": "codex",
+                "requested_grants": [
+                  {
+                    "capability": "swarm.spawn"
+                  },
+                  {
+                    "capability": "team.message",
+                    "scope": "*"
+                  }
+                ],
+                "proposal_ref": "p-sp5",
+                "new_member_id": "m5"
+              }
+            }
+          ]
+        }
+      },
+      {
+        "name": "lineage_bound_m5",
+        "caller": "observer",
+        "method": "shadow.submit",
+        "params": {
+          "window_id": "win_1123456789ABCDEFGHJKMNPQRS",
+          "observations": [
+            {
+              "observation_id": "b-m5",
+              "observed_at": 1055000,
+              "capture": {
+                "run_id": "run-1",
+                "ordinal": 37
+              },
+              "kind": "fact",
+              "fact": "session_bound",
+              "data": {
+                "member_id": "m5",
+                "agent_ref": "agent-m5",
+                "provider": "gemini",
+                "generation": 1
+              }
+            }
+          ]
+        }
+      },
+      {
+        "name": "lineage_status_missing_occupancy",
+        "caller": "observer",
+        "method": "shadow.submit",
+        "params": {
+          "window_id": "win_1123456789ABCDEFGHJKMNPQRS",
+          "observations": [
+            {
+              "observation_id": "st2",
+              "observed_at": 1055000,
+              "capture": {
+                "run_id": "run-1",
+                "ordinal": 38
+              },
+              "kind": "stage",
+              "attempt_id": "status-2",
+              "operation": "status",
+              "stage": "outcome",
+              "policy_revision": 3,
+              "native": {
+                "outcome": "allow"
+              },
+              "data": {
+                "source": "available",
+                "project_ref": "proj-ref",
+                "workspace_ref": "ws-ref",
+                "provider_counts": [
+                  {
+                    "provider": "claude",
+                    "running": 0,
+                    "queued": 0
+                  },
+                  {
+                    "provider": "codex",
+                    "running": 0,
+                    "queued": 0,
+                    "cap": 8
+                  },
+                  {
+                    "provider": "gemini",
+                    "running": 1,
+                    "queued": 0
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      }
+    ]
+  },
+  "expected": {
+    "step_expectations": [
+      {
+        "name": "lineage_spawn_pending",
+        "result": {
+          "results": [
+            {
+              "observation_id": "b-lead",
+              "status": "recorded"
+            },
+            {
+              "observation_id": "sp1",
+              "status": "recorded"
+            }
+          ]
+        },
+        "stage_classification_any": [
+          "expected_difference"
+        ]
+      },
+      {
+        "name": "lineage_approval",
+        "result": {
+          "results": [
+            {
+              "observation_id": "ap1",
+              "status": "recorded"
+            }
+          ]
+        },
+        "stage_classification_any": [
+          "match"
+        ]
+      },
+      {
+        "name": "lineage_bound_m1",
+        "result": {
+          "results": [
+            {
+              "observation_id": "b-m1",
+              "status": "recorded"
+            }
+          ]
+        }
+      },
+      {
+        "name": "lineage_send_m1",
+        "result": {
+          "results": [
+            {
+              "observation_id": "s1",
+              "status": "recorded"
+            }
+          ]
+        },
+        "stage_classification_any": [
+          "match"
+        ]
+      },
+      {
+        "name": "lineage_spawn_no_id",
+        "result": {
+          "results": [
+            {
+              "observation_id": "sp2",
+              "status": "recorded"
+            }
+          ]
+        },
+        "stage_classification_any": [
+          "match"
+        ]
+      },
+      {
+        "name": "lineage_bound_m2",
+        "result": {
+          "results": [
+            {
+              "observation_id": "b-m2",
+              "status": "recorded"
+            }
+          ]
+        }
+      },
+      {
+        "name": "lineage_send_m2",
+        "result": {
+          "results": [
+            {
+              "observation_id": "s2",
+              "status": "recorded"
+            }
+          ]
+        },
+        "stage_classification_any": [
+          "incomplete"
+        ],
+        "stage_missing_contains": [
+          "lineage_unknown"
+        ]
+      },
+      {
+        "name": "lineage_bound_zed",
+        "result": {
+          "results": [
+            {
+              "observation_id": "b-zed",
+              "status": "recorded"
+            }
+          ]
+        }
+      },
+      {
+        "name": "lineage_send_zed",
+        "result": {
+          "results": [
+            {
+              "observation_id": "s3",
+              "status": "recorded"
+            }
+          ]
+        },
+        "stage_classification_any": [
+          "incomplete"
+        ],
+        "stage_missing_contains": [
+          "lineage_unknown"
+        ]
+      },
+      {
+        "name": "lineage_baseline_send",
+        "result": {
+          "results": [
+            {
+              "observation_id": "b-g0",
+              "status": "recorded"
+            },
+            {
+              "observation_id": "s4",
+              "status": "recorded"
+            }
+          ]
+        },
+        "stage_classification_any": [
+          "match"
+        ]
+      },
+      {
+        "name": "lineage_terminate_g0",
+        "result": {
+          "results": [
+            {
+              "observation_id": "t1",
+              "status": "recorded"
+            }
+          ]
+        },
+        "stage_classification_any": [
+          "match"
+        ]
+      },
+      {
+        "name": "lineage_terminate_g0_outcome",
+        "result": {
+          "results": [
+            {
+              "observation_id": "t2",
+              "status": "recorded"
+            }
+          ]
+        },
+        "stage_classification_any": [
+          "recorded_only"
+        ]
+      },
+      {
+        "name": "lineage_send_g0_removed",
+        "result": {
+          "results": [
+            {
+              "observation_id": "s5",
+              "status": "recorded"
+            }
+          ]
+        },
+        "stage_classification_any": [
+          "incomplete"
+        ],
+        "stage_missing_contains": [
+          "lineage_unknown"
+        ]
+      },
+      {
+        "name": "lineage_terminate_cascade",
+        "result": {
+          "results": [
+            {
+              "observation_id": "t3",
+              "status": "recorded"
+            }
+          ]
+        },
+        "stage_classification_any": [
+          "match"
+        ]
+      },
+      {
+        "name": "lineage_terminate_cascade_outcome",
+        "result": {
+          "results": [
+            {
+              "observation_id": "t4",
+              "status": "recorded"
+            }
+          ]
+        },
+        "stage_classification_any": [
+          "recorded_only"
+        ]
+      },
+      {
+        "name": "lineage_send_m1_removed",
+        "result": {
+          "results": [
+            {
+              "observation_id": "s6",
+              "status": "recorded"
+            }
+          ]
+        },
+        "stage_classification_any": [
+          "incomplete"
+        ],
+        "stage_missing_contains": [
+          "lineage_unknown"
+        ]
+      },
+      {
+        "name": "lineage_bound_g65",
+        "result": {
+          "results": [
+            {
+              "observation_id": "b-g65",
+              "status": "recorded"
+            }
+          ]
+        }
+      },
+      {
+        "name": "lineage_terminate_truncated",
+        "result": {
+          "results": [
+            {
+              "observation_id": "t5",
+              "status": "recorded"
+            }
+          ]
+        },
+        "stage_classification_any": [
+          "match"
+        ]
+      },
+      {
+        "name": "lineage_terminate_truncated_outcome",
+        "result": {
+          "results": [
+            {
+              "observation_id": "t6",
+              "status": "recorded"
+            }
+          ]
+        },
+        "stage_classification_any": [
+          "recorded_only"
+        ]
+      },
+      {
+        "name": "lineage_send_g65_removed",
+        "result": {
+          "results": [
+            {
+              "observation_id": "s7",
+              "status": "recorded"
+            }
+          ]
+        },
+        "stage_classification_any": [
+          "incomplete"
+        ],
+        "stage_missing_contains": [
+          "lineage_unknown"
+        ]
+      },
+      {
+        "name": "lineage_spawn_m7",
+        "result": {
+          "results": [
+            {
+              "observation_id": "sp7",
+              "status": "recorded"
+            }
+          ]
+        },
+        "stage_classification_any": [
+          "match"
+        ]
+      },
+      {
+        "name": "lineage_bound_m7",
+        "result": {
+          "results": [
+            {
+              "observation_id": "b-m7",
+              "status": "recorded"
+            },
+            {
+              "observation_id": "b-alice",
+              "status": "recorded"
+            }
+          ]
+        }
+      },
+      {
+        "name": "lineage_denied_terminate",
+        "result": {
+          "results": [
+            {
+              "observation_id": "t7",
+              "status": "recorded"
+            }
+          ]
+        },
+        "stage_classification_any": [
+          "mismatch"
+        ]
+      },
+      {
+        "name": "lineage_denied_terminate_outcome",
+        "result": {
+          "results": [
+            {
+              "observation_id": "t8",
+              "status": "recorded"
+            }
+          ]
+        },
+        "stage_classification_any": [
+          "recorded_only"
+        ]
+      },
+      {
+        "name": "lineage_archive_m7",
+        "result": {
+          "results": [
+            {
+              "observation_id": "x-m7",
+              "status": "recorded"
+            }
+          ]
+        }
+      },
+      {
+        "name": "lineage_send_m7_archived",
+        "result": {
+          "results": [
+            {
+              "observation_id": "s8",
+              "status": "recorded"
+            }
+          ]
+        },
+        "stage_classification_any": [
+          "match"
+        ]
+      },
+      {
+        "name": "lineage_spawn_m6",
+        "result": {
+          "results": [
+            {
+              "observation_id": "sp6",
+              "status": "recorded"
+            }
+          ]
+        },
+        "stage_classification_any": [
+          "match"
+        ]
+      },
+      {
+        "name": "lineage_bound_m6",
+        "result": {
+          "results": [
+            {
+              "observation_id": "b-m6",
+              "status": "recorded"
+            }
+          ]
+        }
+      },
+      {
+        "name": "lineage_terminate_outcome_only",
+        "result": {
+          "results": [
+            {
+              "observation_id": "t9",
+              "status": "recorded"
+            }
+          ]
+        },
+        "stage_classification_any": [
+          "incomplete"
+        ],
+        "stage_missing_contains": [
+          "submit"
+        ]
+      },
+      {
+        "name": "lineage_send_m6_incomplete",
+        "result": {
+          "results": [
+            {
+              "observation_id": "s9",
+              "status": "recorded"
+            }
+          ]
+        },
+        "stage_classification_any": [
+          "incomplete"
+        ],
+        "stage_missing_contains": [
+          "lineage_unknown"
+        ]
+      },
+      {
+        "name": "lineage_send_alice_paired",
+        "result": {
+          "results": [
+            {
+              "observation_id": "s10",
+              "status": "recorded"
+            }
+          ]
+        },
+        "stage_classification_any": [
+          "match"
+        ]
+      },
+      {
+        "name": "open_lineage_status",
+        "result": {
+          "window_id": "win_1123456789ABCDEFGHJKMNPQRS",
+          "opened_at": 1100000,
+          "closed_window_id": "win_0123456789ABCDEFGHJKMNPQRS"
+        }
+      },
+      {
+        "name": "lineage_spawn_m4",
+        "result": {
+          "results": [
+            {
+              "observation_id": "b-m4-lead",
+              "status": "recorded"
+            },
+            {
+              "observation_id": "o-m4-lead",
+              "status": "recorded"
+            },
+            {
+              "observation_id": "sp4",
+              "status": "recorded"
+            }
+          ]
+        },
+        "stage_classification_any": [
+          "match"
+        ]
+      },
+      {
+        "name": "lineage_bound_m4",
+        "result": {
+          "results": [
+            {
+              "observation_id": "b-m4",
+              "status": "recorded"
+            },
+            {
+              "observation_id": "o-m4",
+              "status": "recorded"
+            }
+          ]
+        }
+      },
+      {
+        "name": "lineage_status_overlay",
+        "result": {
+          "results": [
+            {
+              "observation_id": "st1",
+              "status": "recorded"
+            }
+          ]
+        },
+        "stage_classification_any": [
+          "match"
+        ]
+      },
+      {
+        "name": "lineage_spawn_m5",
+        "result": {
+          "results": [
+            {
+              "observation_id": "sp5",
+              "status": "recorded"
+            }
+          ]
+        },
+        "stage_classification_any": [
+          "match"
+        ]
+      },
+      {
+        "name": "lineage_bound_m5",
+        "result": {
+          "results": [
+            {
+              "observation_id": "b-m5",
+              "status": "recorded"
+            }
+          ]
+        }
+      },
+      {
+        "name": "lineage_status_missing_occupancy",
+        "result": {
+          "results": [
+            {
+              "observation_id": "st2",
+              "status": "recorded"
+            }
+          ]
+        },
+        "stage_classification_any": [
+          "incomplete"
+        ],
+        "stage_missing_contains": [
+          "facts_missing"
+        ]
+      }
+    ]
+  }
+}

@@ -6,8 +6,8 @@ use std::collections::BTreeMap;
 use super::{MemoryStore, Tables, points, record_operation, row};
 use swarm_kernel_core::ids::{SwarmId, WindowId};
 use swarm_kernel_core::shadow::{
-    AggregateKey, AliasRow, AttemptRow, CapturePoint, CaptureRow, FactRow, GapRow, ObservationBody,
-    ShadowBatch, ShadowStore, StageFilter, StageRow, WindowRecord, WindowState,
+    AggregateKey, AliasRow, AttemptRow, CapturePoint, CaptureRow, FactRow, GapRow, LineageRow,
+    ObservationBody, ShadowBatch, ShadowStore, StageFilter, StageRow, WindowRecord, WindowState,
 };
 use swarm_kernel_core::traits::{AuditEvent, OperationRecord, PrincipalRef, StoreError, WallMs};
 
@@ -36,6 +36,8 @@ pub struct ShadowTables {
     captures: BTreeMap<(WindowId, String), CaptureRow>,
     proposals: BTreeMap<(WindowId, String), CapturePoint>,
     scope_changes: Vec<(WindowId, CapturePoint)>,
+    /// Lineage overlay rows in write order; the first row per (window, key) wins.
+    lineage: Vec<(WindowId, LineageRow)>,
     /// (window, gap key) → (digest for observer gaps, row).
     gaps: BTreeMap<(WindowId, String), StoredGap>,
     pub(super) committers: BTreeMap<SwarmId, PrincipalRef>,
@@ -62,6 +64,7 @@ fn delete_rows(s: &mut ShadowTables, w: &WindowId) -> (u64, u64) {
     s.captures.retain(|(win, _), _| win != w);
     s.proposals.retain(|(win, _), _| win != w);
     s.scope_changes.retain(|(win, _)| win != w);
+    s.lineage.retain(|(win, _)| win != w);
     (
         u64::try_from(observations).unwrap_or(u64::MAX),
         u64::try_from(gaps).unwrap_or(u64::MAX),
@@ -299,6 +302,22 @@ impl ShadowStore for MemoryStore {
         Ok(members.into_iter().take(limit).collect())
     }
 
+    fn shadow_lineage(
+        &self,
+        window: &WindowId,
+        limit: usize,
+    ) -> Result<Vec<LineageRow>, StoreError> {
+        Ok(self
+            .read()?
+            .shadow
+            .lineage
+            .iter()
+            .filter(|(w, _)| w == window)
+            .take(limit)
+            .map(|(_, row)| row.clone())
+            .collect())
+    }
+
     fn shadow_proposal(
         &self,
         window: &WindowId,
@@ -496,6 +515,15 @@ impl ShadowStore for MemoryStore {
                 s.proposals
                     .entry((*window, p.clone()))
                     .or_insert_with(|| at.clone());
+            }
+            for row in &batch.lineage {
+                if !s
+                    .lineage
+                    .iter()
+                    .any(|(w, r)| w == window && r.key == row.key)
+                {
+                    s.lineage.push((*window, row.clone()));
+                }
             }
             Ok(())
         })

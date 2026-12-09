@@ -4,8 +4,9 @@
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use swarm_kernel_core::ids::{SwarmId, WindowId};
 use swarm_kernel_core::shadow::{
-    AggregateKey, AliasRow, AttemptRow, CapturePoint, CaptureRow, FactRow, GapRow, ObservationBody,
-    ShadowBatch, ShadowStore, StageFilter, StageRow, WindowRecord, WindowScope, WindowState,
+    AggregateKey, AliasRow, AttemptRow, CapturePoint, CaptureRow, FactRow, GapRow, LineageRow,
+    ObservationBody, ShadowBatch, ShadowStore, StageFilter, StageRow, WindowRecord, WindowScope,
+    WindowState,
 };
 use swarm_kernel_core::traits::{AuditEvent, OperationRecord, PrincipalRef, StoreError, WallMs};
 
@@ -146,6 +147,7 @@ fn delete_rows(tx: &Transaction<'_>, window: &str) -> Result<(u64, u64), StoreEr
         "shadow_captures",
         "shadow_proposals",
         "shadow_scope_changes",
+        "shadow_lineage",
     ] {
         tx.execute(
             &format!("DELETE FROM {table} WHERE window_id = ?1"),
@@ -325,6 +327,22 @@ fn write_batch(tx: &Transaction<'_>, window: &str, batch: &ShadowBatch) -> Resul
                 at.run_id,
                 int(at.ordinal)?,
                 int(at.observed_at.0)?
+            ],
+        )
+        .map_err(|e| sql_err(&e))?;
+    }
+    for row in &batch.lineage {
+        tx.execute(
+            "INSERT OR IGNORE INTO shadow_lineage
+               (window_id, key, run_id, ordinal, observed_at, data)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                window,
+                row.key,
+                row.at.run_id,
+                int(row.at.ordinal)?,
+                int(row.at.observed_at.0)?,
+                row.data
             ],
         )
         .map_err(|e| sql_err(&e))?;
@@ -698,6 +716,51 @@ impl ShadowStore for SqliteStore {
                 )
                 .map_err(|e| sql_err(&e))?;
             rows.map(|r| r.map_err(|e| sql_err(&e))).collect()
+        })
+    }
+
+    fn shadow_lineage(
+        &self,
+        window: &WindowId,
+        limit: usize,
+    ) -> Result<Vec<LineageRow>, StoreError> {
+        self.read(|c| {
+            let mut stmt = c
+                .prepare(
+                    "SELECT key, run_id, ordinal, observed_at, data FROM shadow_lineage
+                     WHERE window_id = ?1 ORDER BY rowid LIMIT ?2",
+                )
+                .map_err(|e| sql_err(&e))?;
+            let rows = stmt
+                .query_map(
+                    params![
+                        window.to_string(),
+                        i64::try_from(limit).map_err(|_| StoreError::Exhausted)?
+                    ],
+                    |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, i64>(2)?,
+                            r.get::<_, i64>(3)?,
+                            r.get::<_, Vec<u8>>(4)?,
+                        ))
+                    },
+                )
+                .map_err(|e| sql_err(&e))?;
+            rows.map(|r| {
+                let (key, run_id, ordinal, observed_at, data) = r.map_err(|e| sql_err(&e))?;
+                Ok(LineageRow {
+                    key,
+                    at: CapturePoint {
+                        run_id,
+                        ordinal: uint(ordinal)?,
+                        observed_at: WallMs(uint(observed_at)?),
+                    },
+                    data,
+                })
+            })
+            .collect()
         })
     }
 

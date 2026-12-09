@@ -98,6 +98,16 @@ pub struct FactRow {
     pub data: Vec<u8>,
 }
 
+/// A row of a window's generated-lineage overlay (SPEC §13.5): a spawn the
+/// kernel saw, a member it allowed, a terminate it allowed or a removal. The store
+/// keeps `data` opaque; the first row written under a `key` wins.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LineageRow {
+    pub key: String,
+    pub at: CapturePoint,
+    pub data: Vec<u8>,
+}
+
 /// A stored stage with its comparison.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StageRow {
@@ -213,6 +223,9 @@ pub struct ShadowBatch {
     /// Capture points of recorded `reconnect`/`restore` stages with Workspace
     /// scope (SPEC §13.5 `scope_changed`).
     pub scope_changes: Vec<CapturePoint>,
+    /// Generated-lineage overlay rows (SPEC §13.5); a row whose key the window
+    /// already has is ignored.
+    pub lineage: Vec<LineageRow>,
 }
 
 /// Shadow comparison storage (SPEC §13). Every write is one transaction of its own.
@@ -316,6 +329,12 @@ pub trait ShadowStore {
         before: &CapturePoint,
         limit: usize,
     ) -> Result<Vec<String>, StoreError>;
+    /// The window's lineage overlay rows in write order, at most `limit`.
+    fn shadow_lineage(
+        &self,
+        window: &WindowId,
+        limit: usize,
+    ) -> Result<Vec<LineageRow>, StoreError>;
     /// The digest and status of an observer gap.
     fn observer_gap(&self, window: &WindowId, gap_id: &str)
     -> Result<Option<[u8; 32]>, StoreError>;

@@ -130,13 +130,7 @@ fn codes_of(c: &Classification) -> Vec<String> {
     }
 }
 
-fn precedes(a: &CapturePoint, b: &CapturePoint) -> bool {
-    if a.run_id == b.run_id {
-        a.ordinal < b.ordinal
-    } else {
-        a.observed_at < b.observed_at
-    }
-}
+use crate::shadow::lineage::{self, Overlay, precedes};
 
 fn point(head: &swarm_kernel_proto::shadow::ObservationHead) -> CapturePoint {
     CapturePoint {
@@ -221,6 +215,8 @@ struct View<'a, S: Store> {
     scope_changes: Vec<CapturePoint>,
     scope: Option<WindowScope>,
     current: Option<(u64, String)>,
+    /// The window's lineage overlay: stored rows, then this submission's.
+    lineage: Overlay,
 }
 
 impl<S: Store> View<'_, S> {
@@ -366,6 +362,17 @@ impl<S: Store> Facts for View<'_, S> {
             return None;
         }
         Some(members.into_iter().collect())
+    }
+
+    fn lineage(&self) -> Option<&Overlay> {
+        Some(&self.lineage)
+    }
+
+    fn bound(&self, member: &str, before: &CapturePoint) -> Option<(CapturePoint, String)> {
+        let f = self.latest("session_bound", Some(member), before)?;
+        let d = serde_json::from_slice::<swarm_kernel_proto::shadow::FactSessionBoundData>(&f.data)
+            .ok()?;
+        Some((f.at, d.provider.0.as_str().to_owned()))
     }
 
     fn scope_changed(&self, before: &CapturePoint) -> bool {
@@ -716,6 +723,10 @@ impl<S: Store> Service<S> {
             scope_changes: Vec::new(),
             scope: window.scope.clone(),
             current: current.map(|c| (c.revision, c.policy_digest)),
+            lineage: Overlay::from_rows(
+                self.store
+                    .shadow_lineage(&window.window_id, lineage::LIMIT)?,
+            ),
         };
         let mut batch = ShadowBatch::default();
         let mut tally = Tally::default();
@@ -929,6 +940,26 @@ impl<S: Store> Service<S> {
                                 .entry(r.as_str().to_owned())
                                 .or_insert_with(|| at.clone());
                             batch.proposals.push((r.as_str().to_owned(), at.clone()));
+                        }
+                        // The generated-lineage overlay (SPEC §13.5): spawns, allowed
+                        // members and terminates, and removals, at this capture point.
+                        let submit_recorded = attempt
+                            .recorded
+                            .iter()
+                            .any(|r| r.stage == StageName::Submit);
+                        for (key, entry) in lineage::entries(
+                            stage,
+                            eval.kernel.outcome,
+                            &view.lineage,
+                            submit_recorded,
+                        ) {
+                            if let Some(row) = view
+                                .lineage
+                                .push(key, at.clone(), entry)
+                                .map_err(|_| KernelError::Internal)?
+                            {
+                                batch.lineage.push(row);
+                            }
                         }
                         // A Workspace-scope reconnect or restore ends the window's
                         // scope baseline for later feed/status stages (SPEC §13.5).
