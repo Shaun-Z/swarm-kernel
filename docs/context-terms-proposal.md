@@ -1,6 +1,6 @@
 # Proposed domain terms for `.forge/CONTEXT.md`
 
-Status: proposal by the Kernel Lead, 2026-12-08. Not yet in `.forge/CONTEXT.md`; the human decides whether to add these terms and in which language (the file is written in Korean today). Existing terms (Project, Workspace, Role, Orchestrator, Role session, Swarm definition, Swarm member) are not redefined.
+Status: accepted by the human on 2026-12-09 and added to `.forge/CONTEXT.md` in Korean (section "통신 커널"). This English text is the source the Korean entries were written from; `.forge/CONTEXT.md` is authoritative. Existing terms (Project, Workspace, Role, Orchestrator, Role session, Swarm definition, Swarm member) are not redefined.
 
 The definitions follow ADRs 261208-034149 to 261208-034153 and `kernel/protocol/SPEC.md`.
 
