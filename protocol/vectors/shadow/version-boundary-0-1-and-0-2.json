@@ -123,6 +123,7 @@
     "cases": [
       {
         "name": "shadow_window_open_unknown_in_0_1",
+        "requires": "connection",
         "version": "0.1",
         "caller": "operator",
         "method": "shadow.window.open",
@@ -133,6 +134,7 @@
       },
       {
         "name": "shadow_submit_unknown_in_0_1",
+        "requires": "connection",
         "version": "0.1",
         "caller": "observer",
         "method": "shadow.submit",
@@ -143,6 +145,7 @@
       },
       {
         "name": "shadow_windows_unknown_in_0_1",
+        "requires": "connection",
         "version": "0.1",
         "caller": "operator",
         "method": "shadow.windows",
@@ -153,6 +156,7 @@
       },
       {
         "name": "operator_window_open_allowed_in_0_2",
+        "requires": "connection",
         "version": "0.2",
         "caller": "operator",
         "method": "shadow.window.open",
@@ -162,6 +166,7 @@
       },
       {
         "name": "observer_message_send_forbidden_in_0_2",
+        "requires": "connection",
         "version": "0.2",
         "caller": "observer",
         "method": "message.send",
@@ -172,6 +177,7 @@
       },
       {
         "name": "message_send_unchanged_in_0_2",
+        "requires": "connection",
         "version": "0.2",
         "caller": "driver",
         "method": "message.send",

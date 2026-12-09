@@ -67,9 +67,16 @@ identity. A later step that needs the previous page uses `use_cursor_from: "<ste
 must match its own expectation. `all_error_code` applies to every case without a local one.
 A verified `auth_result` and the observer's `operator` link are schema-checked separately.
 
+A case may carry `requires`: `service` (authenticated service call), `connection`
+(envelope/version handling), `preauth` (hello/auth state machine) or `transport` (the
+connection/queue layer). The adapter must execute every required layer; if it cannot, the
+whole vector is deferred, not passed. `shadow_queue_slots_in_use` is transport-level; a
+service-only adapter must defer that step/vector and point to the transport limits test.
+Do not silently skip a case.
+
 A case with `observation`/`observations` submits the listed observation(s) in one call.
 Its `expected` may carry `status` (one item), `statuses` (one per item), `reason`,
-`classification`/`missing`/`missing_contains` (checked in `shadow.stages`),
+`classification`/`code`/`missing`/`missing_contains` (checked in `shadow.stages`),
 `after_ms` (advance the wall clock to that UTC ms and tick the service before checking
 `missing`), and `closes_attempt`. A case with `method` but no observation is a
 connection-level case.

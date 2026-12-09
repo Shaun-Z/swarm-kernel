@@ -104,6 +104,7 @@
         "name": "observer_auth_0_2",
         "role": "observer",
         "version": "0.2",
+        "requires": "preauth",
         "auth_result": {
           "principal": {
             "kind": "observer",
@@ -122,6 +123,7 @@
         "name": "observer_calls_shadow_window_open",
         "role": "observer",
         "version": "0.2",
+        "requires": "service",
         "method": "shadow.window.open",
         "expected": {
           "error_code": "forbidden"
@@ -131,6 +133,7 @@
         "name": "observer_calls_shadow_report",
         "role": "observer",
         "version": "0.2",
+        "requires": "service",
         "method": "shadow.report",
         "expected": {
           "error_code": "forbidden"
@@ -140,6 +143,7 @@
         "name": "observer_calls_message_send",
         "role": "observer",
         "version": "0.2",
+        "requires": "service",
         "method": "message.send",
         "expected": {
           "error_code": "forbidden"
@@ -149,6 +153,7 @@
         "name": "observer_calls_driver_report",
         "role": "observer",
         "version": "0.2",
+        "requires": "service",
         "method": "driver.report",
         "expected": {
           "error_code": "forbidden"
@@ -158,6 +163,7 @@
         "name": "fifth_observer_connection_closed_busy",
         "role": "observer",
         "version": "0.2",
+        "requires": "transport",
         "authenticated_connections": 4,
         "expected": {
           "error_code": "busy",
@@ -168,6 +174,7 @@
         "name": "observer_role_reserved_in_0_1_session",
         "role": "observer",
         "version": "0.1",
+        "requires": "preauth",
         "expected": {
           "error_code": "unauthenticated",
           "close_connection": true
@@ -177,6 +184,7 @@
         "name": "observer_never_sees_classification",
         "role": "observer",
         "version": "0.2",
+        "requires": "service",
         "method": "shadow.submit",
         "expected": {
           "result_fields_only": [
