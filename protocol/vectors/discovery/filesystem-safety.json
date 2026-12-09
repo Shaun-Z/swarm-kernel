@@ -34,7 +34,7 @@
         }
       },
       {
-        "name": "other_writable_0701_home_refused",
+        "name": "other_executable_0701_home_refused",
         "setup_operations": [
           { "op": "chmod_dir", "path": "<kernel_home>", "mode_octal": "0701" }
         ],
