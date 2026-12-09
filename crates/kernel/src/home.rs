@@ -312,8 +312,11 @@ pub fn clear_stale_socket(path: &Path) -> Result<(), String> {
 /// (a unique name with a random nonce, created exclusively, so no existing file is
 /// ever touched), synced, then renamed over the target (SPEC §11). Only the temporary
 /// file this call created is removed on failure.
-pub fn write_discovery(home: &Path, contents: &[u8]) -> Result<(), String> {
-    use swarm_kernel_core::traits::RandomSource;
+pub fn write_discovery(
+    home: &Path,
+    contents: &[u8],
+    random: &dyn swarm_kernel_core::traits::RandomSource,
+) -> Result<(), String> {
     let mut opts = OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
@@ -324,7 +327,7 @@ pub fn write_discovery(home: &Path, contents: &[u8]) -> Result<(), String> {
     let mut created = None;
     for _ in 0..16 {
         let mut nonce = [0u8; 8];
-        super::os::OsRandom
+        random
             .fill(&mut nonce)
             .map_err(|_| "the randomness source failed")?;
         let hex: String = nonce.iter().map(|b| format!("{b:02x}")).collect();
@@ -408,8 +411,22 @@ mod tests {
         dir
     }
 
+    /// Draws 0, 1, 2, … as big-endian nonces: the first collides with a planted file.
+    struct Counter(std::sync::atomic::AtomicU64);
+
+    impl swarm_kernel_core::traits::RandomSource for Counter {
+        fn fill(&self, buf: &mut [u8]) -> Result<(), swarm_kernel_core::traits::RandomError> {
+            let n = self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            for (b, v) in buf.iter_mut().zip(n.to_be_bytes()) {
+                *b = v;
+            }
+            Ok(())
+        }
+    }
+
     #[test]
     fn writing_discovery_never_touches_other_files() {
+        let random = Counter(std::sync::atomic::AtomicU64::new(0));
         let home = temp("disc");
         let pid = std::process::id();
         let theirs = [
@@ -419,8 +436,8 @@ mod tests {
         for t in &theirs {
             std::fs::write(t, b"user data").unwrap();
         }
-        write_discovery(&home, b"{}").unwrap();
-        write_discovery(&home, b"{\"x\":1}").unwrap();
+        write_discovery(&home, b"{}", &random).unwrap();
+        write_discovery(&home, b"{\"x\":1}", &random).unwrap();
         for t in &theirs {
             assert_eq!(std::fs::read(t).unwrap(), b"user data");
         }

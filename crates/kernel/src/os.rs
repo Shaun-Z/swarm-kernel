@@ -4,23 +4,14 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use swarm_kernel_core::traits::{Clock, MonoMs, RandomError, RandomSource, WallMs};
 
-/// Randomness from the operating system. On Unix this reads `/dev/urandom`; other
-/// platforms have no source until the platform crate exists, and every draw fails
-/// (callers refuse the operation).
+/// Randomness from the operating system (getrandom: `getrandom(2)`/`/dev/urandom`
+/// on Unix, `ProcessPrng` on Windows). A failure refuses the operation.
 #[derive(Debug, Default)]
 pub struct OsRandom;
 
 impl RandomSource for OsRandom {
-    #[cfg(unix)]
     fn fill(&self, buf: &mut [u8]) -> Result<(), RandomError> {
-        use std::io::Read;
-        let mut f = std::fs::File::open("/dev/urandom").map_err(|_| RandomError)?;
-        f.read_exact(buf).map_err(|_| RandomError)
-    }
-
-    #[cfg(not(unix))]
-    fn fill(&self, _buf: &mut [u8]) -> Result<(), RandomError> {
-        Err(RandomError)
+        getrandom::fill(buf).map_err(|_| RandomError)
     }
 }
 

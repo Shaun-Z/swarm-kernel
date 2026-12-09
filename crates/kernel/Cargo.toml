@@ -19,6 +19,7 @@ swarm-kernel-store.workspace = true
 swarm-kernel-transport.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+getrandom.workspace = true
 tokio = { workspace = true, features = ["rt", "net", "sync", "time", "signal", "macros"] }
 
 [lints]

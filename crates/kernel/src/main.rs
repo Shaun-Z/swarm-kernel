@@ -291,7 +291,7 @@ fn serve(home: &Path) -> Result<(), String> {
             "pid": std::process::id(),
             "discovery_secret": swarm_kernel_proto::b64::encode(&secret),
         });
-        home::write_discovery(home, discovery.to_string().as_bytes())?;
+        home::write_discovery(home, discovery.to_string().as_bytes(), &rng)?;
         created.discovery = true;
         log.info(&format!(
             "serving: instance {instance}, node {node}, socket {}",

@@ -25,6 +25,8 @@ swarm-kernel-store = { path = "crates/store" }
 rusqlite = { version = "0.43", default-features = false, features = ["bundled"] }
 # P1-1 approval: the 1.53 line; crates enable only the features they use.
 tokio = { version = "~1.53", default-features = false }
+# P1-1 approval: OS randomness on every platform, without unsafe in our code.
+getrandom = { version = "0.4", default-features = false }
 swarm-kernel-transport = { path = "crates/transport" }
 
 [workspace.lints.rust]
