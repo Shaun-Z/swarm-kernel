@@ -326,7 +326,7 @@ SPEC §8 `7a6a191`: default unlimited; configured pruning only for messages whos
 
 ### Restart-grace convention (Lead #126)
 
-A `dispatching` delivery in a fixture is a **live lease issued by the current process at `fixture.clock.monotonic_ms`**: its lease TTL runs from that instant and the restart grace does **not** apply. A vector that models a restart must say so with `fixture.restarted: true` (default absent/false); only then does the grace rule apply. No current service fixture sets it: `driver-lease-ttl-expiry-lapse-rule` starts the lease at monotonic 0 and ticks 120,000 ms (no grace), and the grace path is covered by `state-machine-restart-grace-without-idempotent-deliver` through its explicit restart op.
+A `dispatching` delivery in a fixture is a **live lease issued by the current process at `fixture.clock.monotonic_ms`**: its lease TTL runs from that instant and the restart grace does **not** apply. A vector that models a restart must say so with `fixture.restarted: true` (default absent/false); only then does the grace rule apply. Only `driver-reconcile-missing-queue-row-is-unknown` sets it, on the case whose op is `grace_period_60000ms_elapsed`; every other service fixture is a live lease: `driver-lease-ttl-expiry-lapse-rule` starts at monotonic 0 and ticks 120,000 ms (no grace), and the pure grace path is covered by `state-machine-restart-grace-without-idempotent-deliver` through its explicit restart op.
 
 ### Verification evidence
 

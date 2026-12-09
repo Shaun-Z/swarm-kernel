@@ -75,7 +75,8 @@
               "lease_holder": "driver_a",
               "expires_at_utc_ms": 1700001800000
             }
-          ]
+          ],
+          "restarted": true
         }
       },
       {
