@@ -182,6 +182,7 @@ These rules apply to every method:
 - Methods that take `operation_id` are idempotent per (principal, method, `operation_id`). A retry with identical params returns the original result. The same `operation_id` with different params gets `conflict`.
 - A session reference (`from`, `viewer`, `session`) must name a session bound in that swarm. An unknown session gets `not_found`. A known session whose epoch is not current gets `conflict`.
 - Results are sent only after the change they report is durably committed.
+- A response never exceeds the negotiated `max_frame`. `message.list` and `driver.lease` return fewer items than asked when the encoded result would not fit, but at least one, and `message.list` then carries `next_cursor`. So that every admitted message can be returned, `message.send` rejects with `invalid_params` a message whose encoding as the single item of a `driver.lease` result would exceed `max_frame`.
 
 | Method | Schema family | Rules |
 |--------|---------------|-------|
@@ -333,7 +334,9 @@ Defaults (configurable per kernel home):
 | Unauthenticated connection cap | 16 | See §5 |
 | In-flight requests per connection | 64 | A request that would exceed it gets `busy` with `retry_after_ms`; the connection stays open |
 | Authenticated connection cap | 64 | A connection that would exceed it is closed right after its `auth` succeeds, with `busy` as the `auth` error |
-| Kernel request queue | 1,024 | Requests accepted from all connections and not yet executed. A request that would exceed it gets `busy` with `retry_after_ms`; the connection stays open |
+| Kernel request queue | 1,024 | Requests accepted from all connections and not yet executed. A request that would exceed it gets `busy` with `retry_after_ms`; the connection stays open. An unauthenticated connection may have one request queued or executing at a time; a second one closes it |
+| Outbound queue per connection | 4 MiB of encoded frames | An event that would exceed it is dropped (events are best-effort, §9). A response that would exceed it closes the connection: the client is not reading. Never less than 2 × `max_frame` |
+| Drain deadline at shutdown | 5,000 ms | See §12.1 |
 | Ledger retention | Unlimited (no pruning) | Matches `feed.jsonl` today, which keeps every message. When set to N days, see the retention rules below |
 
 Retention rules, when a retention period is configured:
@@ -400,23 +403,53 @@ The discovery file is node-local operational data, not part of the wire protocol
 
 This section is node-local and not part of the wire protocol. It defines how principals and tokens come to exist, and the command-line contract that tests and the plugin rely on. Authority for every command here is OS access to the kernel home: whoever can write the kernel home is the kernel's owner (ADR 034149, ruling R1).
 
+"Without following a symlink" below means: the final path component is never a symlink that the kernel follows. An implementation may use `O_NOFOLLOW`, or check the path with `lstat`, open it, and verify that the opened descriptor and the path refer to the same device and inode. Either way a symlink is refused.
+
 ### 12.1 Kernel home and files
 
-- The kernel home is chosen by `--home <absolute path>`, else `SWARM_KERNEL_HOME`, else the per-user data directory (`$XDG_DATA_HOME/swarm-kernel` or `~/.local/share/swarm-kernel` on Linux; `~/Library/Application Support/swarm-kernel` on macOS). The kernel creates it 0700 when absent and refuses to use one that fails the §11 checks.
+- The kernel home is chosen by `--home`, else `SWARM_KERNEL_HOME`, else the per-user data directory (`$XDG_DATA_HOME/swarm-kernel` or `~/.local/share/swarm-kernel` on Linux; `~/Library/Application Support/swarm-kernel` on macOS). An empty `SWARM_KERNEL_HOME` counts as unset. The value must be an absolute path: a relative or empty value, or one starting with `~`, is an error (no tilde expansion). `serve` and the token-creating commands create the home 0700 when absent; every command refuses a home that fails the §11 checks.
 - Contents: `ledger.sqlite3` (plus SQLite's `-wal` and `-shm` files), `lock`, `discovery.json`, `config.json` (optional), `logs/`, and `run/` when the socket falls back to it. Every file and directory is owner-only.
 - `config.json` is I-JSON with `"format": 1`. Unknown members or an unknown format make the kernel refuse to start. It holds only the configurable defaults named in §7.1 and §8. Configuration lives in the kernel home, not in a shared per-user directory, so that two kernel homes never share settings.
-- One instance per kernel home: `serve` holds an exclusive lock on `lock` for its lifetime. A stale socket or discovery file is removed only by a process that holds the lock.
-- The socket is a Unix domain socket named `swarm-kernel-<8 hex chars of SHA-256(kernel home path)>.sock`, in `$XDG_RUNTIME_DIR` on Linux when set, in `$TMPDIR` on macOS, else in `<kernel home>/run/` (0700). The directory must be owned by the user and not writable by group or other. The socket is 0600. If the path would exceed 103 bytes, the kernel refuses to start with a message naming the limit.
-- The kernel accepts a connection only when the peer's user ID equals the owner of the kernel home. The peer PID is recorded for audit only.
-- `node_id` and `kernel_instance_id`: `node_id` is generated once and persisted in the store; `kernel_instance_id` and `discovery_secret` are generated at every start.
+- `node_id` is generated once and persisted in the store. `kernel_instance_id` and `discovery_secret` are generated at every start.
+
+**Instance lock**
+
+- `serve` opens `lock` without following a symlink, as a regular owner-only file (created 0600 when absent), and holds an exclusive lock on it for its lifetime. After acquiring the lock it verifies that the path still names the file it locked (same device and inode); otherwise it exits. The lock file is never unlinked.
+- Exactly one process holds the lock per kernel home. A second `serve` exits non-zero without touching any file.
+- Only a process that holds the lock may remove a stale socket or discovery file, migrate the schema, or write `discovery.json`.
+
+**Socket**
+
+- The socket is a Unix domain socket named `swarm-kernel-<16 hex chars of SHA-256(kernel home path)>.sock`. Its directory is `$XDG_RUNTIME_DIR` on Linux when that variable is set, `$TMPDIR` on macOS when set, else `<kernel home>/run/` (created 0700).
+- The chosen directory must be an absolute path to a real directory (not a symlink), owned by the user and not writable by group or other. If a set variable names a directory that fails these checks, the kernel refuses to start; it does not fall back silently.
+- The full socket path must be at most 103 bytes (the portable limit: `sun_path` is 104 bytes including the terminator on macOS). Otherwise the kernel refuses to start with a message naming the limit.
+- Before binding, a path that already exists is handled while holding the lock: if something accepts a connection on it, it is a live listener of another home (a name collision) or a foreign process, and the kernel refuses to start without removing it; if nothing accepts, it is stale and is removed. The kernel never removes a socket it cannot prove stale.
+- The socket is 0600. The kernel accepts a connection only when the peer's user ID equals the owner of the kernel home. The peer PID is recorded for audit only.
+
+**Start-up and shutdown order**
+
+- Start: check the home, take the lock, open and migrate the store, clean stale files, bind and listen, then write `discovery.json` atomically (§11). A failure after the lock is acquired removes only files this process created.
+- Shutdown on SIGINT or SIGTERM: remove `discovery.json` first, stop accepting, let requests already accepted finish for up to the drain deadline (§8), answer requests still queued at the deadline with `internal`, close connections, remove the socket if it is still the one this process created, close the store, release the lock last. Exit status 0 if everything drained, non-zero otherwise. A second signal exits immediately with a non-zero status; the next start treats the leftovers as stale.
+
+**Logs**
+
+- Logs go to stderr and to `logs/kernel.log`, rotated by size (default 8 MiB per file, 4 files kept), owner-only.
+- Logs never contain tokens, token hashes, the discovery secret, `auth` params, or any message `body`, `summary` or `thread_title`. They contain identifiers, method names, error codes, lengths and timings.
 
 ### 12.2 Principals and tokens
 
-- A principal is a persisted record: `principal_id` (`op_…` or `drv_…`), kind, scopes, credential epoch and the SHA-256 hash of its current token. Tokens are 32 random bytes, shown once at creation and never stored or logged in clear.
+- A principal is a persisted record: `principal_id` (`op_…` or `drv_…`), kind, the operator it was created under (drivers only), scopes, credential epoch, a revoked flag and the SHA-256 hash of its current token. Tokens are 32 random bytes, shown once at creation and never stored or logged in clear.
 - Principals are created, rotated and revoked only through the commands in §12.3. No wire method manages principals in 0.1.
-- A driver principal is created under exactly one operator principal. When that operator registers a swarm (§7.1), the swarm is added to the scopes of the operator and of every driver created under it, in the same transaction. This is how the plugin's driver connection gains access to a swarm its operator connection has just registered.
-- Rotation issues a new token and raises the credential epoch; the old token stops working at once. Revocation invalidates the token and empties the scopes.
-- The kernel re-validates the principal's credential epoch on every request. A request on a connection whose principal was rotated or revoked gets `unauthenticated`, and the connection closes.
+- A driver principal is created under exactly one operator principal, which must not be revoked, and starts with that operator's current scopes. When an operator registers a swarm (§7.1), the swarm is added to the scopes of the operator and of every non-revoked driver created under it, in the same transaction.
+- Rotation keeps the kind, the operator link and the scopes, and replaces the token hash and raises the credential epoch in one transaction. The old token stops working at once. A revoked principal cannot be rotated.
+- Revocation invalidates the token, raises the credential epoch and empties the scopes, in one transaction. Revoking an operator revokes every driver created under it in the same transaction. Revocation is idempotent: revoking a revoked principal succeeds and changes nothing. An unknown `principal_id` is an error.
+- Every create, rotate and revoke writes an audit event in the same transaction: the `principal_id`, kind, action and time, never the token or its hash.
+- The kernel re-validates the principal's credential epoch on every request. A request already executing may finish; every later request on a connection whose principal was rotated or revoked gets `unauthenticated`, and the connection closes.
+
+**Token delivery**
+
+- With `--token-file <path>`: the command creates the file exclusively (it fails if the path exists, including as a symlink), owner-only, writes the token and syncs it, and only then commits the principal or the new epoch. If the commit fails, it removes the file. If the file cannot be created or written, nothing is committed. A crash between the two leaves at most a file holding a token that was never valid. The command prints `{"principal_id", "token_file"}` with the absolute path.
+- Without `--token-file`: the command commits, then prints the token on stdout. If writing stdout fails, `principal create` revokes the principal it just created and exits non-zero. `principal rotate` exits non-zero; the old token is already invalid, and the recovery is to rotate again. A token is never printed on an error path. Automation should use `--token-file`.
 
 ### 12.3 Commands
 
@@ -424,15 +457,15 @@ The form is `swarm-kernel [--home <absolute path>] <command> [<subcommand>] [opt
 
 | Command | Effect |
 |---------|--------|
-| `swarm-kernel serve` | Runs the kernel in the foreground until SIGINT or SIGTERM, then shuts down cleanly (stops accepting, finishes in-flight requests up to a deadline, removes the discovery file and socket). Exits non-zero if another instance holds the lock |
+| `swarm-kernel serve` | Runs the kernel in the foreground until SIGINT or SIGTERM, then shuts down as in §12.1. Exits non-zero if another instance holds the lock |
 | `swarm-kernel principal create --kind operator` | Creates an operator. Prints `{"principal_id", "token"}` |
 | `swarm-kernel principal create --kind driver --operator <op_id>` | Creates a driver under that operator, with the operator's current scopes. Prints `{"principal_id", "token"}` |
 | `swarm-kernel principal rotate --id <principal_id>` | Prints `{"principal_id", "token"}` |
-| `swarm-kernel principal revoke --id <principal_id>` | Prints `{"principal_id", "revoked": true}`. Revoking an operator also revokes its drivers |
-| `swarm-kernel principal list` | Prints `{"principals": [{"principal_id", "kind", "operator"?, "scopes", "revoked"}]}`; never tokens or hashes |
-| `swarm-kernel status` | Prints `{"running": <bool>, "versions", "kernel_instance_id"?, "pid"?}` from the lock and discovery file; it connects to nothing and prints no secret |
+| `swarm-kernel principal revoke --id <principal_id>` | Prints `{"principal_id", "revoked": true}` |
+| `swarm-kernel principal list` | Prints `{"principals": [{"principal_id", "kind", "operator"?, "scopes", "revoked"}]}` in creation order; never tokens or hashes |
+| `swarm-kernel status` | Prints `{"running": <bool>, "versions", "kernel_instance_id"?, "pid"?}`; see below |
 | `swarm-kernel version` | Prints `{"version", "protocol_versions"}` |
 
-- `--token-file <path>` on the token-creating commands writes the token to a new owner-only file (create-new, 0600) instead of stdout, and prints `{"principal_id", "token_file"}`.
-- The `principal` commands work whether or not `serve` is running: they write through the store's own transactions.
+- The `principal` commands work whether or not `serve` is running: they write through the store's own transactions. They never migrate the schema while another process holds the lock. If the store has an older schema, the command takes the lock, migrates and proceeds; if `serve` holds the lock, the command fails and says the kernel must be stopped to upgrade.
+- `status` creates nothing. `running` is true exactly when another process holds the instance lock, tested with a non-blocking lock attempt on an existing `lock` file; an absent home or lock file means `running: false`. `versions` comes from the binary. `kernel_instance_id` and `pid` are printed only when `running` is true and `discovery.json` passes the §11 checks. An invalid home exits non-zero. `status` connects to nothing and never prints the secret.
 - Windows: `serve` exits with an "unsupported platform" error until the platform crate provides named pipes and ACL checks. The other commands work.
