@@ -4,89 +4,6 @@
   "applies_to": "kernel",
   "description": "ADR 034149 §3 rule 4 & ancestor intersection: spawned child with explicit team.message can contact direct parent and orchestrator while ancestor chain is active; empty grants denies parent/orchestrator, widening past parent is denied, and revoking ancestor session revokes exception. [V1-SEC-05, ATK-004]",
   "input": {
-    "policy": {
-      "format": 1,
-      "orchestrator_member_id": "lead",
-      "roles": [
-        {
-          "role_id": "orchestrator"
-        },
-        {
-          "role_id": "parent-role",
-          "grants": [
-            {
-              "capability": "swarm.spawn"
-            },
-            {
-              "capability": "team.message",
-              "scope": [
-                "peer-a"
-              ]
-            }
-          ]
-        },
-        {
-          "role_id": "child-role",
-          "grants": [
-            {
-              "capability": "team.message",
-              "scope": [
-                "peer-a"
-              ]
-            }
-          ]
-        },
-        {
-          "role_id": "child-empty",
-          "grants": []
-        },
-        {
-          "role_id": "peer-role",
-          "grants": []
-        }
-      ],
-      "members": [
-        {
-          "member_id": "lead",
-          "role_id": "orchestrator",
-          "provider": "claude"
-        },
-        {
-          "member_id": "parent",
-          "role_id": "parent-role",
-          "provider": "codex"
-        },
-        {
-          "member_id": "peer-a",
-          "role_id": "peer-role",
-          "provider": "codex"
-        },
-        {
-          "member_id": "peer-b",
-          "role_id": "peer-role",
-          "provider": "codex"
-        },
-        {
-          "member_id": "child",
-          "role_id": "child-role",
-          "provider": "codex",
-          "parent_member_id": "parent"
-        },
-        {
-          "member_id": "child-no-msg",
-          "role_id": "child-empty",
-          "provider": "codex",
-          "parent_member_id": "parent"
-        }
-      ],
-      "concurrency": {
-        "per_provider": {
-          "claude": 1,
-          "codex": 4
-        },
-        "expiry_minutes": 30
-      }
-    },
     "cases": [
       {
         "name": "child_to_scoped_peer_a",
@@ -133,7 +50,158 @@
         "expected_allowed": false,
         "expected_error": "forbidden"
       }
-    ]
+    ],
+    "fixture": {
+      "policy": {
+        "format": 1,
+        "orchestrator_member_id": "lead",
+        "roles": [
+          {
+            "role_id": "orchestrator"
+          },
+          {
+            "role_id": "parent-role",
+            "grants": [
+              {
+                "capability": "swarm.spawn"
+              },
+              {
+                "capability": "team.message",
+                "scope": [
+                  "peer-a"
+                ]
+              }
+            ]
+          },
+          {
+            "role_id": "child-role",
+            "grants": [
+              {
+                "capability": "team.message",
+                "scope": [
+                  "peer-a"
+                ]
+              }
+            ]
+          },
+          {
+            "role_id": "child-empty",
+            "grants": []
+          },
+          {
+            "role_id": "peer-role",
+            "grants": []
+          }
+        ],
+        "members": [
+          {
+            "member_id": "lead",
+            "role_id": "orchestrator",
+            "provider": "claude"
+          },
+          {
+            "member_id": "parent",
+            "role_id": "parent-role",
+            "provider": "codex"
+          },
+          {
+            "member_id": "peer-a",
+            "role_id": "peer-role",
+            "provider": "codex"
+          },
+          {
+            "member_id": "peer-b",
+            "role_id": "peer-role",
+            "provider": "codex"
+          },
+          {
+            "member_id": "child",
+            "role_id": "child-role",
+            "provider": "codex",
+            "parent_member_id": "parent"
+          },
+          {
+            "member_id": "child-no-msg",
+            "role_id": "child-empty",
+            "provider": "codex",
+            "parent_member_id": "parent"
+          }
+        ],
+        "concurrency": {
+          "per_provider": {
+            "claude": 1,
+            "codex": 4
+          },
+          "expiry_minutes": 30
+        }
+      },
+      "policy_revision": 1,
+      "principals": {
+        "operator": {
+          "kind": "operator",
+          "id": "op_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ]
+        },
+        "driver_a": {
+          "kind": "driver",
+          "id": "drv_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ],
+          "capabilities": [
+            "ack",
+            "idempotent_deliver"
+          ]
+        }
+      },
+      "sessions": [
+        {
+          "member_id": "lead",
+          "session_id": "sess_0123456789ABCDEFGHJKMNPQRS",
+          "epoch": 1,
+          "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS"
+        },
+        {
+          "member_id": "parent",
+          "session_id": "sess_3123456789ABCDEFGHJKMNPQRS",
+          "epoch": 1,
+          "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS"
+        },
+        {
+          "member_id": "peer-a",
+          "session_id": "sess_4123456789ABCDEFGHJKMNPQRS",
+          "epoch": 1,
+          "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS"
+        },
+        {
+          "member_id": "peer-b",
+          "session_id": "sess_5123456789ABCDEFGHJKMNPQRS",
+          "epoch": 1,
+          "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS"
+        },
+        {
+          "member_id": "child",
+          "session_id": "sess_6123456789ABCDEFGHJKMNPQRS",
+          "epoch": 1,
+          "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS"
+        },
+        {
+          "member_id": "child-no-msg",
+          "session_id": "sess_7123456789ABCDEFGHJKMNPQRS",
+          "epoch": 1,
+          "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS"
+        }
+      ],
+      "messages": [],
+      "deliveries": [],
+      "occupancy": [],
+      "clock": {
+        "now_utc_ms": 1700000000000,
+        "monotonic_ms": 0
+      }
+    }
   },
   "expected": {
     "all_cases_match": true

@@ -1,0 +1,88 @@
+{
+  "id": "policy-swarm-register-scope-and-foreign-natural-key",
+  "spec_section": "7.1",
+  "applies_to": "kernel",
+  "description": "db5c607 §7 — swarm.register is exempt from the scope check, but a natural-key hit on a swarm outside the caller's scopes is not_found. A newly created swarm is added to the registering operator's scopes in the same transaction, so the same operator's re-register of the same natural key gets created:false while a foreign operator gets not_found. [V1-SEC-16, ATK-012]",
+  "input": {
+    "fixture": {
+      "policy": null,
+      "principals": {
+        "operator_owner": {
+          "kind": "operator",
+          "id": "op_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ]
+        },
+        "operator_foreign": {
+          "kind": "operator",
+          "id": "op_1123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_1123456789ABCDEFGHJKMNPQRS"
+          ]
+        }
+      },
+      "sessions": [],
+      "messages": [],
+      "deliveries": [],
+      "occupancy": [],
+      "clock": {
+        "now_utc_ms": 1700000000000,
+        "monotonic_ms": 0
+      }
+    },
+    "caller": "operator_owner",
+    "steps": [
+      {
+        "name": "register_new",
+        "caller": "operator_owner",
+        "method": "swarm.register",
+        "params": {
+          "locator": "opaque-project-A",
+          "team_id": "core-swarm",
+          "operation_id": "reg-1"
+        }
+      },
+      {
+        "name": "owner_reregister_same_key",
+        "caller": "operator_owner",
+        "method": "swarm.register",
+        "params": {
+          "locator": "opaque-project-A",
+          "team_id": "core-swarm",
+          "operation_id": "reg-2"
+        }
+      },
+      {
+        "name": "foreign_operator_same_key",
+        "caller": "operator_foreign",
+        "method": "swarm.register",
+        "params": {
+          "locator": "opaque-project-A",
+          "team_id": "core-swarm",
+          "operation_id": "reg-3"
+        }
+      }
+    ]
+  },
+  "expected": {
+    "step_expectations": [
+      {
+        "name": "register_new",
+        "created": true,
+        "project_id_matches": "^proj_[0-7][0-9A-HJKMNP-TV-Z]{25}$",
+        "swarm_id_matches": "^swarm_[0-7][0-9A-HJKMNP-TV-Z]{25}$"
+      },
+      {
+        "name": "owner_reregister_same_key",
+        "created": false,
+        "same_project_id_as": "register_new",
+        "same_swarm_id_as": "register_new"
+      },
+      {
+        "name": "foreign_operator_same_key",
+        "error_code": "not_found"
+      }
+    ]
+  }
+}

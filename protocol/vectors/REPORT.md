@@ -248,3 +248,56 @@ Every file in `kernel/protocol/vectors/<area>/*.json` follows `SPEC.md §10` wit
   - Mutation checks (both reverted): weakening the client's `endpoint.path` control regex to NUL-only fails `discovery-endpoint-control-characters`; deleting the kernel-home `lstat`/owner/mode check fails `discovery-filesystem-safety`.
   - Protected file check: no changes to `kernel/protocol/SPEC.md` or `kernel/protocol/schema/` (only vectors, the test runner and this report).
 - **Residual gaps**: the kernel-home owner-UID check is exercised for the discovery file (existing `file-permissions-and-ownership` vector) but not separately for the home directory (same `ownerOnly` predicate; mocking `lstat` would need a runner hook); FIFO/socket special files are represented by a directory, avoiding a blocking open; Windows named-pipe ACLs remain part of the platform-crate task.
+
+---
+
+## REPORT — 2026-12-08 (TASK P1-3e, explicit service fixtures + db5c607 vectors)
+
+- **Related Task**: `P1-3e` (Lead `#97`/`#111`/`#115`; rulings `db5c607`, `11a5f6d`, `31510c8`; kernel-dev `#95`).
+- **Owner**: `verifier`.
+- **Status**: **Passed** (files uncommitted for Lead review).
+- **Corpus**: **118** vectors = **59 executed** (framing 22, handshake 12, state-machine 17, driver 5, errors 3) + **37 service-layer** (policy 11, message 9, driver 13, errors 4) + **22 client-only** (discovery 11, handshake-abort 5, errors 6). `applies_to` audited: the 22 client-only are `client`; the 37 service are `kernel`/`both`; no value was wrong. The old "42 deferred" figure counted 11 client-only handshake/errors vectors as service-layer.
+
+### Fixture convention (Lead `#111`/`#115`)
+
+Every service vector carries one `input.fixture`; `cases[i].fixture` is a **shallow top-level-key override** (present key replaces, absent inherits).
+
+- `policy`: `PolicyWire` snapshot or `null`; `policy_revision`: committed revision (0 with `null`).
+- `operations[]` where operation-id idempotency needs the prior record: `{operation_id, method, params, result}`.
+- `principals`: label → `{kind, id, scopes, capabilities?}`; steps reference `caller` (or inherit `input.caller`).
+- `sessions[]`: `{member_id, session_id, epoch, driver_id}`.
+- `messages[]`: `{message_id, from_member_id, to_member_id, thread_id, thread_title?, reply_to?, summary, tag?, body, admitted_at_utc_ms, idempotency_key?}`.
+- `deliveries[]`: `{delivery_id, message_id, state, outcome_unknown, lease_epoch, lease_open, lease_holder, expires_at_utc_ms}` (plus `durable_nonretryable_refusal_record` where the vector needs it).
+- `occupancy[]`: `{session_id, state}`.
+- `clock`: `{now_utc_ms, monotonic_ms}`.
+- `config`: `{per_sender, per_recipient, per_swarm, per_kernel, retry_after_ms, lease_ttl_ms?, restart_grace_ms?, window_days?}`; cap values are the SPEC §7.1 rule 6 limits.
+- Step params may use `{"from": {"use_session_from": "<bind-step>"}}` to reference the session id returned by an earlier `session.bind` (used by the idempotency retry).
+
+### Retrofit (31 service vectors) and key renames
+
+- `policy/` (10): committed policy, revision, operation record, principals, and sessions moved into `fixture`; `input.policy` → `fixture.policy` (delegation, grants); `auth_scopes` → `principals.*.scopes`; `current_revision`/`initial_commit_operation_id`/`initial_policy_digest` → `fixture.policy_revision` + `fixture.operations`; register `caller` object → label.
+- `message/` (8): `messages`/`committed_messages` moved to `fixture.messages`; `current_alice_session` → `fixture.sessions`; `queue_cap`/`queued_count_before` → `fixture.config` + `fixture.deliveries`; explicit `session.bind` step and `use_session_from` for the epoch-2 retry.
+- `driver/` (9): `initial_deliveries`/`current_sessions`/`queued_messages` → `fixture.deliveries`/`fixture.sessions`/`fixture.messages`; `per_provider_codex_cap` → `fixture.policy.concurrency.per_provider.codex`; `driver_capabilities` → `principals.*.capabilities`; per-case `state`/`initial_state`/`lease_owner` → per-case `fixture.deliveries`.
+- `errors/` (4): service state added (`policy`, `principals`, `sessions`, `messages`); connection-level vectors get a minimal explicit fixture.
+- **SPEC correction**: `driver-lease-concurrency-cap-and-occupancy` assumed an occupied recipient consumes a cap slot. db5c607 says the opposite, so the step is now `lease_succeeds_while_occupied` (`lease_count: 1`); blocking an idle recipient is covered by the new provider-cap vector.
+
+### New db5c607 vectors (6)
+
+- `policy-swarm-register-scope-and-foreign-natural-key` — register scope grant + `not_found` on a foreign natural key.
+- `message-cross-driver-attestation-not-found` — cross-driver `from`/`viewer` → `not_found`, owning driver allowed.
+- `driver-lease-provider-cap-and-occupancy` — uncapped provider, occupied recipient needs no slot, idle recipient blocked at cap; per-case `fixture` overrides.
+- `driver-lease-round-robin-across-senders` — SPEC `31510c8` rule cited: least-recently-leased sender wins, never-leased = least recent, ties to the lowest `(origin_node, origin_seq)`. Case 1: a1 → c1 before a2; case 2: both never leased, carol's lower seq wins the tie.
+- `driver-lease-authorization-loss-outcome-unknown` — policy revocation at lease time: `expired` without `outcome_unknown`, `uncertain` with it.
+- `driver-reconcile-ignores-closed-lease` — closed-lease entries ignored; open dispatching lease resolved.
+
+### Verification evidence
+
+- All 118 files parse; IDs unique.
+- `npx tsc --noEmit` → 0.
+- `npx vitest run tests/kernel-client` → **209/209**; the schema test validates every fixture policy (and the per-case override policies) against `policy.json`, and the idempotency step uses a placeholder for the `use_session_from` session.
+- `kernel/protocol/SPEC.md` and `schema/` untouched.
+- Rust vector runner: all new/changed service vectors are deferred by area (they need `crates/server`); a `--locked` run is currently blocked by kernel-dev's P1-6 workspace lock update, so it will run at the P1-6 handoff. Expected counts then: 96 executed, 22 client-only deferred, 118 total.
+
+### Retention (later tranche)
+
+SPEC §8 `7a6a191`: default unlimited; configured pruning only for messages whose delivery has been terminal for N days; idempotency rows kept ≥7 days; sequence counters never pruned; pruned message → `not_found` from `message.get`/`reply_to`; one audit event per pass with counts/seq ranges, no content. Checklist invariant 12 is in `kernel/docs/verification/P1-7-checklist.md`; vectors are planned after the P1-7 store.

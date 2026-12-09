@@ -1,0 +1,245 @@
+{
+  "id": "driver-lease-authorization-loss-outcome-unknown",
+  "spec_section": "7.1, 8",
+  "applies_to": "kernel",
+  "description": "db5c607 §7.1 — at lease time the kernel re-checks that the sender may still message the recipient. A denial applies authorization loss: expired when outcome_unknown is false, uncertain when it is true. A policy commit revokes alice's team.message grant before the lease call. [ATK-005, V1-SEC-10]",
+  "input": {
+    "fixture": {
+      "policy": {
+        "format": 1,
+        "orchestrator_member_id": "lead",
+        "roles": [
+          {
+            "role_id": "orchestrator"
+          },
+          {
+            "role_id": "worker",
+            "grants": [
+              {
+                "capability": "team.message",
+                "scope": "*"
+              }
+            ]
+          }
+        ],
+        "members": [
+          {
+            "member_id": "lead",
+            "role_id": "orchestrator",
+            "provider": "claude"
+          },
+          {
+            "member_id": "alice",
+            "role_id": "worker",
+            "provider": "codex"
+          },
+          {
+            "member_id": "carol",
+            "role_id": "worker",
+            "provider": "codex"
+          },
+          {
+            "member_id": "bob",
+            "role_id": "worker",
+            "provider": "codex"
+          }
+        ],
+        "concurrency": {
+          "per_provider": {
+            "claude": 1,
+            "codex": 3
+          },
+          "expiry_minutes": 30
+        }
+      },
+      "policy_revision": 1,
+      "principals": {
+        "driver_a": {
+          "kind": "driver",
+          "id": "drv_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ],
+          "capabilities": [
+            "ack",
+            "idempotent_deliver"
+          ]
+        },
+        "operator": {
+          "kind": "operator",
+          "id": "op_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ]
+        }
+      },
+      "sessions": [
+        {
+          "member_id": "alice",
+          "session_id": "sess_0123456789ABCDEFGHJKMNPQRS",
+          "epoch": 1,
+          "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS"
+        },
+        {
+          "member_id": "carol",
+          "session_id": "sess_2123456789ABCDEFGHJKMNPQRS",
+          "epoch": 1,
+          "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS"
+        },
+        {
+          "member_id": "bob",
+          "session_id": "sess_1123456789ABCDEFGHJKMNPQRS",
+          "epoch": 1,
+          "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS"
+        }
+      ],
+      "messages": [
+        {
+          "message_id": {
+            "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+            "origin_node": "node_0123456789ABCDEFGHJKMNPQRS",
+            "origin_seq": 1
+          },
+          "from_member_id": "alice",
+          "to_member_id": "bob",
+          "thread_id": "t1",
+          "summary": "s",
+          "body": "b",
+          "admitted_at_utc_ms": 1700000000000
+        },
+        {
+          "message_id": {
+            "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+            "origin_node": "node_0123456789ABCDEFGHJKMNPQRS",
+            "origin_seq": 2
+          },
+          "from_member_id": "carol",
+          "to_member_id": "bob",
+          "thread_id": "t1",
+          "summary": "s",
+          "body": "b",
+          "admitted_at_utc_ms": 1700000000000
+        }
+      ],
+      "deliveries": [
+        {
+          "delivery_id": "dlv_0123456789ABCDEFGHJKMNPQRS",
+          "message_id": {
+            "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+            "origin_node": "node_0123456789ABCDEFGHJKMNPQRS",
+            "origin_seq": 1
+          },
+          "state": "queued",
+          "outcome_unknown": false,
+          "lease_epoch": 0,
+          "lease_open": false,
+          "lease_holder": null,
+          "expires_at_utc_ms": 1700001800000
+        },
+        {
+          "delivery_id": "dlv_1123456789ABCDEFGHJKMNPQRS",
+          "message_id": {
+            "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+            "origin_node": "node_0123456789ABCDEFGHJKMNPQRS",
+            "origin_seq": 2
+          },
+          "state": "queued",
+          "outcome_unknown": true,
+          "lease_epoch": 0,
+          "lease_open": false,
+          "lease_holder": null,
+          "expires_at_utc_ms": 1700001800000
+        }
+      ],
+      "occupancy": [],
+      "clock": {
+        "now_utc_ms": 1700000000000,
+        "monotonic_ms": 0
+      }
+    },
+    "steps": [
+      {
+        "name": "revoke_alice_message",
+        "caller": "operator",
+        "method": "policy.commit",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "expected_revision": 1,
+          "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "policy": {
+            "format": 1,
+            "orchestrator_member_id": "lead",
+            "roles": [
+              {
+                "role_id": "orchestrator"
+              },
+              {
+                "role_id": "worker",
+                "grants": []
+              }
+            ],
+            "members": [
+              {
+                "member_id": "lead",
+                "role_id": "orchestrator",
+                "provider": "claude"
+              },
+              {
+                "member_id": "alice",
+                "role_id": "worker",
+                "provider": "codex"
+              },
+              {
+                "member_id": "carol",
+                "role_id": "worker",
+                "provider": "codex"
+              },
+              {
+                "member_id": "bob",
+                "role_id": "worker",
+                "provider": "codex"
+              }
+            ],
+            "concurrency": {
+              "per_provider": {
+                "claude": 1,
+                "codex": 3
+              },
+              "expiry_minutes": 30
+            }
+          },
+          "operation_id": "revoke-1"
+        }
+      },
+      {
+        "name": "lease_after_revocation",
+        "caller": "driver_a",
+        "method": "driver.lease",
+        "params": {
+          "max": 2
+        }
+      }
+    ]
+  },
+  "expected": {
+    "step_expectations": [
+      {
+        "name": "revoke_alice_message",
+        "revision": 2
+      },
+      {
+        "name": "lease_after_revocation",
+        "leases": []
+      }
+    ],
+    "delivery_states": {
+      "dlv_0123456789ABCDEFGHJKMNPQRS": {
+        "state": "expired"
+      },
+      "dlv_1123456789ABCDEFGHJKMNPQRS": {
+        "state": "uncertain",
+        "outcome_unknown": true
+      }
+    }
+  }
+}

@@ -4,43 +4,6 @@
   "applies_to": "kernel",
   "description": "ADR 034149 §3 rule 1 & schema/policy.json:88 — absent 'grants' allows messaging all peers, while 'grants: []' grants nothing (message.send -> forbidden). [V1-SEC-04, V1-SEC-05, ATK-004, ATK-005]",
   "input": {
-    "policy": {
-      "format": 1,
-      "orchestrator_member_id": "lead",
-      "roles": [
-        {
-          "role_id": "default-role"
-        },
-        {
-          "role_id": "empty-role",
-          "grants": []
-        }
-      ],
-      "members": [
-        {
-          "member_id": "lead",
-          "role_id": "default-role",
-          "provider": "claude"
-        },
-        {
-          "member_id": "alice",
-          "role_id": "default-role",
-          "provider": "codex"
-        },
-        {
-          "member_id": "bob",
-          "role_id": "empty-role",
-          "provider": "codex"
-        }
-      ],
-      "concurrency": {
-        "per_provider": {
-          "claude": 1,
-          "codex": 1
-        },
-        "expiry_minutes": 30
-      }
-    },
     "cases": [
       {
         "name": "omitted_grants_alice_to_bob",
@@ -62,7 +25,94 @@
         "expected_allowed": false,
         "expected_error": "forbidden"
       }
-    ]
+    ],
+    "fixture": {
+      "policy": {
+        "format": 1,
+        "orchestrator_member_id": "lead",
+        "roles": [
+          {
+            "role_id": "default-role"
+          },
+          {
+            "role_id": "empty-role",
+            "grants": []
+          }
+        ],
+        "members": [
+          {
+            "member_id": "lead",
+            "role_id": "default-role",
+            "provider": "claude"
+          },
+          {
+            "member_id": "alice",
+            "role_id": "default-role",
+            "provider": "codex"
+          },
+          {
+            "member_id": "bob",
+            "role_id": "empty-role",
+            "provider": "codex"
+          }
+        ],
+        "concurrency": {
+          "per_provider": {
+            "claude": 1,
+            "codex": 1
+          },
+          "expiry_minutes": 30
+        }
+      },
+      "policy_revision": 1,
+      "principals": {
+        "operator": {
+          "kind": "operator",
+          "id": "op_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ]
+        },
+        "driver_a": {
+          "kind": "driver",
+          "id": "drv_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ],
+          "capabilities": [
+            "ack",
+            "idempotent_deliver"
+          ]
+        }
+      },
+      "sessions": [
+        {
+          "member_id": "lead",
+          "session_id": "sess_0123456789ABCDEFGHJKMNPQRS",
+          "epoch": 1,
+          "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS"
+        },
+        {
+          "member_id": "alice",
+          "session_id": "sess_1123456789ABCDEFGHJKMNPQRS",
+          "epoch": 1,
+          "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS"
+        },
+        {
+          "member_id": "bob",
+          "session_id": "sess_2123456789ABCDEFGHJKMNPQRS",
+          "epoch": 1,
+          "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS"
+        }
+      ],
+      "messages": [],
+      "deliveries": [],
+      "occupancy": [],
+      "clock": {
+        "now_utc_ms": 1700000000000,
+        "monotonic_ms": 0
+      }
+    }
   },
   "expected": {
     "all_cases_match": true

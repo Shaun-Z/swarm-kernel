@@ -23,7 +23,28 @@
     "case_sensitive_distinct_member_ids": [
       "Lead_1",
       "lead_1"
-    ]
+    ],
+    "fixture": {
+      "policy": null,
+      "policy_revision": 0,
+      "principals": {
+        "operator": {
+          "kind": "operator",
+          "id": "op_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ]
+        }
+      },
+      "sessions": [],
+      "messages": [],
+      "deliveries": [],
+      "occupancy": [],
+      "clock": {
+        "now_utc_ms": 1700000000000,
+        "monotonic_ms": 0
+      }
+    }
   },
   "expected": {
     "all_invalid_rejected": true,

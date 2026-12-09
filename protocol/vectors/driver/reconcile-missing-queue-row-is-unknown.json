@@ -4,9 +4,6 @@
   "applies_to": "both",
   "description": "SPEC §7.1:268-279 & #49 — schema/driver.json allows handed_off|refused|not_attempted|unknown ('absent' rejected with invalid_params); missing native queue row after handoff MUST be reported as 'unknown' and move non-idempotent dispatching -> uncertain after grace (never queued); durable pre-handoff 'not_attempted' moves dispatching -> queued leaving outcome_unknown unchanged (true stays true, covering only the current lease). [V1-SEC-10, V1-SEC-11, ATK-006, ATK-016]",
   "input": {
-    "driver_capabilities": [
-      "ack"
-    ],
     "cases": [
       {
         "name": "legacy_absent_evidence_rejected_by_schema",
@@ -61,6 +58,24 @@
           "final_state": "uncertain",
           "outcome_unknown": true,
           "must_not_become_queued": true
+        },
+        "fixture": {
+          "deliveries": [
+            {
+              "delivery_id": "dlv_0123456789ABCDEFGHJKMNPQRS",
+              "message_id": {
+                "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+                "origin_node": "node_0123456789ABCDEFGHJKMNPQRS",
+                "origin_seq": 1
+              },
+              "state": "dispatching",
+              "outcome_unknown": false,
+              "lease_epoch": 1,
+              "lease_open": true,
+              "lease_holder": "driver_a",
+              "expires_at_utc_ms": 1700001800000
+            }
+          ]
         }
       },
       {
@@ -92,9 +107,136 @@
         "expected": {
           "final_state": "queued",
           "outcome_unknown": true
+        },
+        "fixture": {
+          "deliveries": [
+            {
+              "delivery_id": "dlv_1123456789ABCDEFGHJKMNPQRS",
+              "message_id": {
+                "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+                "origin_node": "node_0123456789ABCDEFGHJKMNPQRS",
+                "origin_seq": 1
+              },
+              "state": "dispatching",
+              "outcome_unknown": true,
+              "lease_epoch": 2,
+              "lease_open": true,
+              "lease_holder": "driver_a",
+              "expires_at_utc_ms": 1700001800000
+            }
+          ]
         }
       }
-    ]
+    ],
+    "fixture": {
+      "policy": {
+        "format": 1,
+        "orchestrator_member_id": "lead",
+        "roles": [
+          {
+            "role_id": "orchestrator"
+          },
+          {
+            "role_id": "worker",
+            "grants": [
+              {
+                "capability": "team.message",
+                "scope": "*"
+              }
+            ]
+          }
+        ],
+        "members": [
+          {
+            "member_id": "lead",
+            "role_id": "orchestrator",
+            "provider": "claude"
+          },
+          {
+            "member_id": "alice",
+            "role_id": "worker",
+            "provider": "codex"
+          },
+          {
+            "member_id": "bob",
+            "role_id": "worker",
+            "provider": "codex"
+          },
+          {
+            "member_id": "charlie",
+            "role_id": "worker",
+            "provider": "codex"
+          },
+          {
+            "member_id": "dave",
+            "role_id": "worker",
+            "provider": "codex"
+          }
+        ],
+        "concurrency": {
+          "per_provider": {
+            "claude": 1,
+            "codex": 4
+          },
+          "expiry_minutes": 30
+        }
+      },
+      "policy_revision": 1,
+      "principals": {
+        "operator": {
+          "kind": "operator",
+          "id": "op_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ]
+        },
+        "driver_a": {
+          "kind": "driver",
+          "id": "drv_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ],
+          "capabilities": [
+            "ack"
+          ]
+        }
+      },
+      "sessions": [
+        {
+          "member_id": "alice",
+          "session_id": "sess_0123456789ABCDEFGHJKMNPQRS",
+          "epoch": 2,
+          "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS"
+        },
+        {
+          "member_id": "bob",
+          "session_id": "sess_2123456789ABCDEFGHJKMNPQRS",
+          "epoch": 1,
+          "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS"
+        }
+      ],
+      "messages": [
+        {
+          "message_id": {
+            "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+            "origin_node": "node_0123456789ABCDEFGHJKMNPQRS",
+            "origin_seq": 1
+          },
+          "from_member_id": "alice",
+          "to_member_id": "bob",
+          "thread_id": "t1",
+          "summary": "s",
+          "body": "b",
+          "admitted_at_utc_ms": 1700000000000
+        }
+      ],
+      "deliveries": [],
+      "occupancy": [],
+      "clock": {
+        "now_utc_ms": 1700000000000,
+        "monotonic_ms": 0
+      }
+    }
   },
   "expected": {
     "all_cases_match": true

@@ -27,6 +27,7 @@ SQLite ledger + transactional outbox in the kernel home, `rusqlite` (bundled), W
 9. No partial file/socket state: the kernel home is a real owner-only 0700 directory (not a symlink), `discovery.json` is written atomically after listening (0600, format 1), a stale socket/discovery file is removed only after the lock is confirmed released, and a non-conforming home refuses to start (SPEC §11; binary task, but the store must not initialize outside it).
 10. Corruption is explicit: a failed integrity check returns `corrupt_store`; a newer `user_version` refuses to open (no downgrade); the process never "repairs" by discarding committed rows silently.
 11. No secret or message content in logs/errors from the store; paths/IDs/lengths only.
+12. **Retention (SPEC §8, `7a6a191`).** Default is unlimited (no pruning, matching `feed.jsonl`). When an N-day period is configured: only messages whose delivery has been terminal for more than N days are pruned, together with their delivery row; a message with a non-terminal delivery is never pruned; idempotency rows are kept for at least the 7-day window measured from admission; sequence counters are never pruned, so no `origin_seq` is reused; a pruned message gets `not_found` from `message.get` and `reply_to`, indistinguishable from a message that never existed; each pass writes exactly one audit event with counts and seq ranges, never content.
 
 ## Crash points to exercise
 
@@ -57,7 +58,7 @@ Each run: restart the same kernel home, assert invariants 1–11, then perform a
 
 ## Evidence to produce
 
-`kernel/docs/verification/P1-7.md`: SQLite version/features, pragma settings observed (`journal_mode`, `synchronous`, `fullfsync` if macOS), schema `user_version`, the failpoint matrix with pass counts, the SIGKILL matrix (point × repetitions), the invariant assertions, corruption/migration tests, and any platform caveat (only `aarch64-unknown-linux-gnu` is Tested here; macOS/Windows remain Unverified unless CI runs them).
+`kernel/docs/verification/P1-7.md`: SQLite version/features, pragma settings observed (`journal_mode`, `synchronous`, `fullfsync` if macOS), schema `user_version`, the failpoint matrix with pass counts, the SIGKILL matrix (point × repetitions), the invariant assertions, retention tests (prune only terminal, keep idempotency/non-terminal/seq, not_found indistinguishability, one audit per pass), corruption/migration tests, and any platform caveat (only `aarch64-unknown-linux-gnu` is Tested here; macOS/Windows remain Unverified unless CI runs them).
 
 ## Known limits to record, not test
 

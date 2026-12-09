@@ -4,9 +4,6 @@
   "applies_to": "kernel",
   "description": "SPEC §7.1:174 — operator or driver acting on a swarm_id outside its auth scopes MUST receive indistinguishable not_found. [V1-SEC-03, V1-SEC-14, ATK-002, ATK-015]",
   "input": {
-    "auth_scopes": [
-      "swarm_0123456789ABCDEFGHJKMNPQRS"
-    ],
     "calls": [
       {
         "role": "operator",
@@ -28,7 +25,39 @@
           "operation_id": "oos-1"
         }
       }
-    ]
+    ],
+    "fixture": {
+      "policy": null,
+      "policy_revision": 0,
+      "principals": {
+        "operator": {
+          "kind": "operator",
+          "id": "op_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ]
+        },
+        "driver_a": {
+          "kind": "driver",
+          "id": "drv_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ],
+          "capabilities": [
+            "ack",
+            "idempotent_deliver"
+          ]
+        }
+      },
+      "sessions": [],
+      "messages": [],
+      "deliveries": [],
+      "occupancy": [],
+      "clock": {
+        "now_utc_ms": 1700000000000,
+        "monotonic_ms": 0
+      }
+    }
   },
   "expected": {
     "all_error_code": "not_found"

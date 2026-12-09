@@ -4,43 +4,14 @@
   "applies_to": "kernel",
   "description": "SPEC §7.1:244 & ADR 034151 §2 — FIFO is scoped per (sender_member, recipient_member): m2 (alice->bob, thread-2) blocks behind dispatching m1 (alice->bob, thread-1), while (charlie->bob, thread-1) and (alice->dave, thread-1) lease freely; m2 unblocks once m1 enters uncertain or handed_off. [V1-SEC-08, ATK-007]",
   "input": {
-    "queued_messages": [
-      {
-        "id": "m1",
-        "delivery_id": "dlv_0123456789ABCDEFGHJKMNPQRS",
-        "from": "alice",
-        "to": "bob",
-        "thread_id": "thread-1"
-      },
-      {
-        "id": "m2",
-        "delivery_id": "dlv_1123456789ABCDEFGHJKMNPQRS",
-        "from": "alice",
-        "to": "bob",
-        "thread_id": "thread-2"
-      },
-      {
-        "id": "m3",
-        "delivery_id": "dlv_2123456789ABCDEFGHJKMNPQRS",
-        "from": "charlie",
-        "to": "bob",
-        "thread_id": "thread-1"
-      },
-      {
-        "id": "m4",
-        "delivery_id": "dlv_3123456789ABCDEFGHJKMNPQRS",
-        "from": "alice",
-        "to": "dave",
-        "thread_id": "thread-1"
-      }
-    ],
     "steps": [
       {
         "name": "first_lease_allows_only_pair_heads",
         "method": "driver.lease",
         "params": {
           "max": 16
-        }
+        },
+        "caller": "driver_a"
       },
       {
         "name": "m1_moves_to_uncertain",
@@ -51,16 +22,246 @@
           "outcome": {
             "kind": "uncertain"
           }
-        }
+        },
+        "caller": "driver_a"
       },
       {
         "name": "second_lease_releases_m2",
         "method": "driver.lease",
         "params": {
           "max": 16
-        }
+        },
+        "caller": "driver_a"
       }
-    ]
+    ],
+    "fixture": {
+      "policy": {
+        "format": 1,
+        "orchestrator_member_id": "lead",
+        "roles": [
+          {
+            "role_id": "orchestrator"
+          },
+          {
+            "role_id": "worker",
+            "grants": [
+              {
+                "capability": "team.message",
+                "scope": "*"
+              }
+            ]
+          }
+        ],
+        "members": [
+          {
+            "member_id": "lead",
+            "role_id": "orchestrator",
+            "provider": "claude"
+          },
+          {
+            "member_id": "alice",
+            "role_id": "worker",
+            "provider": "codex"
+          },
+          {
+            "member_id": "bob",
+            "role_id": "worker",
+            "provider": "codex"
+          },
+          {
+            "member_id": "charlie",
+            "role_id": "worker",
+            "provider": "codex"
+          },
+          {
+            "member_id": "dave",
+            "role_id": "worker",
+            "provider": "codex"
+          }
+        ],
+        "concurrency": {
+          "per_provider": {
+            "claude": 1,
+            "codex": 4
+          },
+          "expiry_minutes": 30
+        }
+      },
+      "policy_revision": 1,
+      "principals": {
+        "operator": {
+          "kind": "operator",
+          "id": "op_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ]
+        },
+        "driver_a": {
+          "kind": "driver",
+          "id": "drv_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ],
+          "capabilities": [
+            "ack",
+            "idempotent_deliver"
+          ]
+        },
+        "driver_b": {
+          "kind": "driver",
+          "id": "drv_1123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ],
+          "capabilities": [
+            "ack"
+          ]
+        }
+      },
+      "sessions": [
+        {
+          "member_id": "alice",
+          "session_id": "sess_0123456789ABCDEFGHJKMNPQRS",
+          "epoch": 1,
+          "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS"
+        },
+        {
+          "member_id": "bob",
+          "session_id": "sess_2123456789ABCDEFGHJKMNPQRS",
+          "epoch": 1,
+          "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS"
+        },
+        {
+          "member_id": "charlie",
+          "session_id": "sess_3123456789ABCDEFGHJKMNPQRS",
+          "epoch": 1,
+          "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS"
+        },
+        {
+          "member_id": "dave",
+          "session_id": "sess_4123456789ABCDEFGHJKMNPQRS",
+          "epoch": 1,
+          "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS"
+        }
+      ],
+      "messages": [
+        {
+          "message_id": {
+            "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+            "origin_node": "node_0123456789ABCDEFGHJKMNPQRS",
+            "origin_seq": 1
+          },
+          "from_member_id": "alice",
+          "to_member_id": "bob",
+          "thread_id": "thread-1",
+          "summary": "s",
+          "body": "b",
+          "admitted_at_utc_ms": 1700000000000
+        },
+        {
+          "message_id": {
+            "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+            "origin_node": "node_0123456789ABCDEFGHJKMNPQRS",
+            "origin_seq": 2
+          },
+          "from_member_id": "alice",
+          "to_member_id": "bob",
+          "thread_id": "thread-2",
+          "summary": "s",
+          "body": "b",
+          "admitted_at_utc_ms": 1700000000000
+        },
+        {
+          "message_id": {
+            "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+            "origin_node": "node_0123456789ABCDEFGHJKMNPQRS",
+            "origin_seq": 3
+          },
+          "from_member_id": "charlie",
+          "to_member_id": "bob",
+          "thread_id": "thread-1",
+          "summary": "s",
+          "body": "b",
+          "admitted_at_utc_ms": 1700000000000
+        },
+        {
+          "message_id": {
+            "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+            "origin_node": "node_0123456789ABCDEFGHJKMNPQRS",
+            "origin_seq": 4
+          },
+          "from_member_id": "alice",
+          "to_member_id": "dave",
+          "thread_id": "thread-1",
+          "summary": "s",
+          "body": "b",
+          "admitted_at_utc_ms": 1700000000000
+        }
+      ],
+      "deliveries": [
+        {
+          "delivery_id": "dlv_0123456789ABCDEFGHJKMNPQRS",
+          "message_id": {
+            "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+            "origin_node": "node_0123456789ABCDEFGHJKMNPQRS",
+            "origin_seq": 1
+          },
+          "state": "queued",
+          "outcome_unknown": false,
+          "lease_epoch": 0,
+          "lease_open": false,
+          "lease_holder": null,
+          "expires_at_utc_ms": 1700001800000
+        },
+        {
+          "delivery_id": "dlv_1123456789ABCDEFGHJKMNPQRS",
+          "message_id": {
+            "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+            "origin_node": "node_0123456789ABCDEFGHJKMNPQRS",
+            "origin_seq": 2
+          },
+          "state": "queued",
+          "outcome_unknown": false,
+          "lease_epoch": 0,
+          "lease_open": false,
+          "lease_holder": null,
+          "expires_at_utc_ms": 1700001800000
+        },
+        {
+          "delivery_id": "dlv_2123456789ABCDEFGHJKMNPQRS",
+          "message_id": {
+            "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+            "origin_node": "node_0123456789ABCDEFGHJKMNPQRS",
+            "origin_seq": 3
+          },
+          "state": "queued",
+          "outcome_unknown": false,
+          "lease_epoch": 0,
+          "lease_open": false,
+          "lease_holder": null,
+          "expires_at_utc_ms": 1700001800000
+        },
+        {
+          "delivery_id": "dlv_3123456789ABCDEFGHJKMNPQRS",
+          "message_id": {
+            "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+            "origin_node": "node_0123456789ABCDEFGHJKMNPQRS",
+            "origin_seq": 4
+          },
+          "state": "queued",
+          "outcome_unknown": false,
+          "lease_epoch": 0,
+          "lease_open": false,
+          "lease_holder": null,
+          "expires_at_utc_ms": 1700001800000
+        }
+      ],
+      "occupancy": [],
+      "clock": {
+        "now_utc_ms": 1700000000000,
+        "monotonic_ms": 0
+      }
+    }
   },
   "expected": {
     "first_lease_delivery_ids_set": [
