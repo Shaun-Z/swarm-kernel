@@ -448,7 +448,7 @@ This section is node-local and not part of the wire protocol. It defines how pri
 
 **Token delivery**
 
-- With `--token-file <path>`: the command creates the file exclusively (it fails if the path exists, including as a symlink), owner-only, writes the token and syncs it, and only then commits the principal or the new epoch. If the commit fails, it removes the file. If the file cannot be created or written, nothing is committed. A crash between the two leaves at most a file holding a token that was never valid. The command prints `{"principal_id", "token_file"}` with the absolute path.
+- With `--token-file <path>`: the command creates the file exclusively (it fails if the path exists, including as a symlink), owner-only, writes the token and syncs it, and only then commits the principal or the new epoch. If the commit fails, it removes the file. If the file cannot be created or written, nothing is committed. A crash between the two leaves at most a file holding a token that was never valid. The command prints `{"principal_id", "token_file"}` with the absolute path: the argument as given when it is absolute, otherwise joined to the current directory. Symlinks in parent directories are not resolved, so the printed path is textually the one the caller chose.
 - Without `--token-file`: the command commits, then prints the token on stdout. If writing stdout fails, `principal create` revokes the principal it just created and exits non-zero. `principal rotate` exits non-zero; the old token is already invalid, and the recovery is to rotate again. A token is never printed on an error path. Automation should use `--token-file`.
 
 ### 12.3 Commands
