@@ -197,6 +197,12 @@
           "session_id": "sess_3123456789ABCDEFGHJKMNPQRS",
           "epoch": 1,
           "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS"
+        },
+        {
+          "member_id": "lead",
+          "session_id": "sess_5123456789ABCDEFGHJKMNPQRS",
+          "epoch": 1,
+          "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS"
         }
       ],
       "messages": [

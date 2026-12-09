@@ -103,8 +103,7 @@
             "swarm_0123456789ABCDEFGHJKMNPQRS"
           ],
           "capabilities": [
-            "ack",
-            "idempotent_deliver"
+            "ack"
           ]
         },
         "driver_b": {

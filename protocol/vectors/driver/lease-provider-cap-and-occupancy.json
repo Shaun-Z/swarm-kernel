@@ -2,7 +2,7 @@
   "id": "driver-lease-provider-cap-and-occupancy",
   "spec_section": "7.1",
   "applies_to": "kernel",
-  "description": "db5c607 §7.1 — concurrency follows provider-queue.ts: a provider absent from per_provider is uncapped; an occupied recipient session needs no extra slot; an idle recipient needs occupied < cap. Cases override only the fixture occupancy. [ATK-010]",
+  "description": "SPEC e2f9a6e §7.1 — concurrency follows provider-queue.ts: a provider absent from per_provider is uncapped; an occupied recipient session needs no extra slot; an idle recipient needs occupied < cap. Cases override only the fixture keys they need; cross-recipient order is covered by `driver-lease-cross-recipient-oldest-admission`. [ATK-010]",
   "input": {
     "fixture": {
       "policy": {
@@ -184,7 +184,37 @@
       {
         "name": "uncapped_claude_leases_two",
         "fixture": {
-          "occupancy": []
+          "occupancy": [],
+          "deliveries": [
+            {
+              "delivery_id": "dlv_0123456789ABCDEFGHJKMNPQRS",
+              "message_id": {
+                "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+                "origin_node": "node_0123456789ABCDEFGHJKMNPQRS",
+                "origin_seq": 1
+              },
+              "state": "queued",
+              "outcome_unknown": false,
+              "lease_epoch": 0,
+              "lease_open": false,
+              "lease_holder": null,
+              "expires_at_utc_ms": 1700001800000
+            },
+            {
+              "delivery_id": "dlv_1123456789ABCDEFGHJKMNPQRS",
+              "message_id": {
+                "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+                "origin_node": "node_0123456789ABCDEFGHJKMNPQRS",
+                "origin_seq": 2
+              },
+              "state": "queued",
+              "outcome_unknown": false,
+              "lease_epoch": 0,
+              "lease_open": false,
+              "lease_holder": null,
+              "expires_at_utc_ms": 1700001800000
+            }
+          ]
         },
         "steps": [
           {
@@ -214,8 +244,24 @@
         "fixture": {
           "occupancy": [
             {
-              "session_id": "sess_2123456789ABCDEFGHJKMNPQRS",
+              "session_id": "sess_4123456789ABCDEFGHJKMNPQRS",
               "state": "running"
+            }
+          ],
+          "deliveries": [
+            {
+              "delivery_id": "dlv_2123456789ABCDEFGHJKMNPQRS",
+              "message_id": {
+                "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+                "origin_node": "node_0123456789ABCDEFGHJKMNPQRS",
+                "origin_seq": 3
+              },
+              "state": "queued",
+              "outcome_unknown": false,
+              "lease_epoch": 0,
+              "lease_open": false,
+              "lease_holder": null,
+              "expires_at_utc_ms": 1700001800000
             }
           ]
         },
@@ -246,12 +292,28 @@
         "fixture": {
           "occupancy": [
             {
-              "session_id": "sess_2123456789ABCDEFGHJKMNPQRS",
+              "session_id": "sess_4123456789ABCDEFGHJKMNPQRS",
               "state": "idle"
             },
             {
               "session_id": "sess_3123456789ABCDEFGHJKMNPQRS",
               "state": "running"
+            }
+          ],
+          "deliveries": [
+            {
+              "delivery_id": "dlv_2123456789ABCDEFGHJKMNPQRS",
+              "message_id": {
+                "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+                "origin_node": "node_0123456789ABCDEFGHJKMNPQRS",
+                "origin_seq": 3
+              },
+              "state": "queued",
+              "outcome_unknown": false,
+              "lease_epoch": 0,
+              "lease_open": false,
+              "lease_holder": null,
+              "expires_at_utc_ms": 1700001800000
             }
           ]
         },

@@ -7,12 +7,12 @@ Derived from `kernel/protocol/SPEC.md` (through `11a5f6d`, i.e. rulings `f43bd34
 - One authenticated peer `{role, principal, scopes}` + one decoded request → responses and per-connection events; synchronous, generic over `LedgerStore` + `OutboxStore` + `Clock` + `RandomSource` + `FaultInjector`; no tokio, sockets, SQLite or files.
 - Every SPEC §7 method: `swarm.register`, `policy.commit`/`policy.get`, `session.bind`, `message.send`, `message.get`/`message.list`, `driver.lease`/`driver.report`/`driver.reconcile`/`driver.occupancy`, `delivery.resolve`.
 - Timers only through an explicit `tick()` driven by the injected clock; nothing sleeps.
-- Runner target per Lead `#95` (correcting the earlier 42 figure): **96 executed** (59 existing + 37 service-layer, after the 6 new db5c607 vectors in P1-3e), **0 failed**, **22 client-only deferred** (11 discovery, including the two P1-3d vectors; 5 handshake client-abort; 6 errors client-only), **0 `KNOWN_DIVERGENT`** without a Lead QUESTION.
+- Runner target per Lead `#95` (correcting the earlier 42 figure): **100 executed** (59 existing + 41 service-layer, after the 6 db5c607 vectors in P1-3e and 4 lease-selection vectors in P1-3f), **0 failed**, **22 client-only deferred** (11 discovery, including the two P1-3d vectors; 5 handshake client-abort; 6 errors client-only), **0 `KNOWN_DIVERGENT`** without a Lead QUESTION.
 - A vector believed to contradict SPEC goes to the Lead before any `KNOWN_DIVERGENT` entry; a vector is never edited to match code.
 
 ## 2. Vector execution (black-box, from SPEC)
 
-The 37 service-layer vectors are: policy (11), message (9), driver (13) and errors (4: `corrupt-store-and-internal-no-leak`, `duplicate-inflight-request-id`, `forbidden-no-existence-leak`, `not-found-indistinguishable`). The runner must consume every `expected` key or fail; no vector may pass vacuously.
+The 41 service-layer vectors are: policy (11), message (9), driver (17) and errors (4: `corrupt-store-and-internal-no-leak`, `duplicate-inflight-request-id`, `forbidden-no-existence-leak`, `not-found-indistinguishable`). The runner must consume every `expected` key or fail; no vector may pass vacuously.
 
 Grouped checks I will require:
 

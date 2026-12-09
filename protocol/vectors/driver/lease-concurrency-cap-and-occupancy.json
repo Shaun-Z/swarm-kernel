@@ -2,7 +2,7 @@
   "id": "driver-lease-concurrency-cap-and-occupancy",
   "spec_section": "7.1",
   "applies_to": "kernel",
-  "description": "SPEC db5c607 §7.1 & schema/driver.json — per_provider concurrency follows provider-queue.ts: a delivery to an already-occupied recipient session needs no extra slot (lease succeeds), a delivery to an idle recipient needs occupied < cap, driver.occupancy ignores stale/unknown sessions and returns {}, max is 1..64, and non-driver callers are forbidden. [V1-SEC-13, ATK-010]",
+  "description": "SPEC e2f9a6e §7.1 & schema/driver.json — a session holding a dispatching delivery is occupied whatever the driver reports: an idle report does not free the slot; after m1 is handed off, bob can report idle and dave leases. Also covers the per_provider cap, stale/unknown occupancy ignored, max 1..64, and non-driver callers forbidden. [V1-SEC-13, ATK-010]",
   "input": {
     "steps": [
       {
@@ -57,8 +57,8 @@
         "caller": "driver_a"
       },
       {
-        "name": "occupancy_idle",
-        "caller_role": "driver",
+        "name": "occupancy_idle_while_dispatching",
+        "caller": "driver_a",
         "method": "driver.occupancy",
         "params": {
           "sessions": [
@@ -70,17 +70,51 @@
               "state": "idle"
             }
           ]
-        },
-        "caller": "driver_a"
+        }
       },
       {
-        "name": "lease_succeeds_after_idle",
-        "caller_role": "driver",
+        "name": "lease_blocked_while_idle_dispatching",
+        "caller": "driver_a",
         "method": "driver.lease",
         "params": {
           "max": 1
-        },
-        "caller": "driver_a"
+        }
+      },
+      {
+        "name": "report_m1_handed_off",
+        "caller": "driver_a",
+        "method": "driver.report",
+        "params": {
+          "delivery_id": "dlv_0123456789ABCDEFGHJKMNPQRS",
+          "lease_epoch": 1,
+          "outcome": {
+            "kind": "handed_off"
+          }
+        }
+      },
+      {
+        "name": "occupancy_idle",
+        "caller": "driver_a",
+        "method": "driver.occupancy",
+        "params": {
+          "sessions": [
+            {
+              "session": {
+                "session_id": "sess_2123456789ABCDEFGHJKMNPQRS",
+                "epoch": 1
+              },
+              "state": "idle"
+            }
+          ]
+        }
+      },
+      {
+        "name": "lease_succeeds_after_idle",
+        "caller": "driver_a",
+        "method": "driver.lease",
+        "params": {
+          "max": 1
+        }
       }
     ],
     "fixture": {
@@ -278,18 +312,25 @@
         ]
       },
       {
+        "name": "occupancy_idle_while_dispatching",
+        "result": {}
+      },
+      {
+        "name": "lease_blocked_while_idle_dispatching",
+        "leases": []
+      },
+      {
+        "name": "report_m1_handed_off",
+        "state": "handed_off"
+      },
+      {
         "name": "occupancy_idle",
         "result": {}
       },
       {
         "name": "lease_succeeds_after_idle",
-        "lease_count": 1,
-        "expected_fields": [
-          "delivery_id",
-          "lease_epoch",
-          "lease_ttl_ms",
-          "message",
-          "recipient"
+        "leases": [
+          "dlv_1123456789ABCDEFGHJKMNPQRS"
         ]
       }
     ]

@@ -1,0 +1,273 @@
+{
+  "id": "driver-lease-member-level-recheck-after-rebind",
+  "spec_section": "7.1, 8",
+  "applies_to": "kernel",
+  "description": "SPEC e2f9a6e §7.1 — the lease-time re-check is at member level. Alice's session is rebound to a new epoch after admission, yet her queued delivery is still leased; after a policy commit removes alice from the members, the next queued delivery loses authorization and becomes expired (outcome_unknown false). [ATK-005, V1-SEC-10]",
+  "input": {
+    "fixture": {
+      "policy": {
+        "format": 1,
+        "orchestrator_member_id": "lead",
+        "roles": [
+          {
+            "role_id": "orchestrator"
+          },
+          {
+            "role_id": "worker",
+            "grants": [
+              {
+                "capability": "team.message",
+                "scope": "*"
+              }
+            ]
+          }
+        ],
+        "members": [
+          {
+            "member_id": "lead",
+            "role_id": "orchestrator",
+            "provider": "claude"
+          },
+          {
+            "member_id": "alice",
+            "role_id": "worker",
+            "provider": "codex"
+          },
+          {
+            "member_id": "bob",
+            "role_id": "worker",
+            "provider": "codex"
+          }
+        ],
+        "concurrency": {
+          "per_provider": {
+            "claude": 1,
+            "codex": 2
+          },
+          "expiry_minutes": 30
+        }
+      },
+      "policy_revision": 1,
+      "principals": {
+        "operator": {
+          "kind": "operator",
+          "id": "op_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ]
+        },
+        "driver_a": {
+          "kind": "driver",
+          "id": "drv_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ],
+          "capabilities": [
+            "ack",
+            "idempotent_deliver"
+          ]
+        }
+      },
+      "sessions": [
+        {
+          "member_id": "alice",
+          "session_id": "sess_0123456789ABCDEFGHJKMNPQRS",
+          "epoch": 1,
+          "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS"
+        },
+        {
+          "member_id": "bob",
+          "session_id": "sess_2123456789ABCDEFGHJKMNPQRS",
+          "epoch": 1,
+          "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS"
+        }
+      ],
+      "messages": [
+        {
+          "message_id": {
+            "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+            "origin_node": "node_0123456789ABCDEFGHJKMNPQRS",
+            "origin_seq": 1
+          },
+          "from_member_id": "alice",
+          "to_member_id": "bob",
+          "thread_id": "t1",
+          "summary": "s",
+          "body": "b",
+          "admitted_at_utc_ms": 1700000000000
+        },
+        {
+          "message_id": {
+            "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+            "origin_node": "node_0123456789ABCDEFGHJKMNPQRS",
+            "origin_seq": 2
+          },
+          "from_member_id": "alice",
+          "to_member_id": "bob",
+          "thread_id": "t1",
+          "summary": "s",
+          "body": "b",
+          "admitted_at_utc_ms": 1700000000000
+        }
+      ],
+      "deliveries": [
+        {
+          "delivery_id": "dlv_0123456789ABCDEFGHJKMNPQRS",
+          "message_id": {
+            "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+            "origin_node": "node_0123456789ABCDEFGHJKMNPQRS",
+            "origin_seq": 1
+          },
+          "state": "queued",
+          "outcome_unknown": false,
+          "lease_epoch": 0,
+          "lease_open": false,
+          "lease_holder": null,
+          "expires_at_utc_ms": 1700001800000
+        },
+        {
+          "delivery_id": "dlv_1123456789ABCDEFGHJKMNPQRS",
+          "message_id": {
+            "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+            "origin_node": "node_0123456789ABCDEFGHJKMNPQRS",
+            "origin_seq": 2
+          },
+          "state": "queued",
+          "outcome_unknown": false,
+          "lease_epoch": 0,
+          "lease_open": false,
+          "lease_holder": null,
+          "expires_at_utc_ms": 1700001800000
+        }
+      ],
+      "occupancy": [],
+      "clock": {
+        "now_utc_ms": 1700000000000,
+        "monotonic_ms": 0
+      }
+    },
+    "steps": [
+      {
+        "name": "rebind_alice_epoch2",
+        "caller": "driver_a",
+        "method": "session.bind",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "member_id": "alice",
+          "binding": {
+            "kind": "paseo",
+            "agent_id": "ag-alice-2"
+          },
+          "operation_id": "bind-rebind"
+        }
+      },
+      {
+        "name": "lease_after_rebind",
+        "caller": "driver_a",
+        "method": "driver.lease",
+        "params": {
+          "max": 1
+        }
+      },
+      {
+        "name": "report_dlv0_handed_off",
+        "caller": "driver_a",
+        "method": "driver.report",
+        "params": {
+          "delivery_id": "dlv_0123456789ABCDEFGHJKMNPQRS",
+          "lease_epoch": 1,
+          "outcome": {
+            "kind": "handed_off"
+          }
+        }
+      },
+      {
+        "name": "revoke_alice_membership",
+        "caller": "operator",
+        "method": "policy.commit",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "expected_revision": 1,
+          "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "policy": {
+            "format": 1,
+            "orchestrator_member_id": "lead",
+            "roles": [
+              {
+                "role_id": "orchestrator"
+              },
+              {
+                "role_id": "worker",
+                "grants": [
+                  {
+                    "capability": "team.message",
+                    "scope": "*"
+                  }
+                ]
+              }
+            ],
+            "members": [
+              {
+                "member_id": "lead",
+                "role_id": "orchestrator",
+                "provider": "claude"
+              },
+              {
+                "member_id": "bob",
+                "role_id": "worker",
+                "provider": "codex"
+              }
+            ],
+            "concurrency": {
+              "per_provider": {
+                "claude": 1,
+                "codex": 2
+              },
+              "expiry_minutes": 30
+            }
+          },
+          "operation_id": "revoke-alice"
+        }
+      },
+      {
+        "name": "lease_after_removal",
+        "caller": "driver_a",
+        "method": "driver.lease",
+        "params": {
+          "max": 1
+        }
+      }
+    ]
+  },
+  "expected": {
+    "step_expectations": [
+      {
+        "name": "rebind_alice_epoch2",
+        "epoch": 2
+      },
+      {
+        "name": "lease_after_rebind",
+        "leases": [
+          "dlv_0123456789ABCDEFGHJKMNPQRS"
+        ]
+      },
+      {
+        "name": "report_dlv0_handed_off",
+        "state": "handed_off"
+      },
+      {
+        "name": "revoke_alice_membership",
+        "revision": 2
+      },
+      {
+        "name": "lease_after_removal",
+        "leases": []
+      }
+    ],
+    "delivery_states": {
+      "dlv_1123456789ABCDEFGHJKMNPQRS": {
+        "state": "expired"
+      }
+    }
+  }
+}

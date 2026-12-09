@@ -279,7 +279,7 @@ Every service vector carries one `input.fixture`; `cases[i].fixture` is a **shal
 - `message/` (8): `messages`/`committed_messages` moved to `fixture.messages`; `current_alice_session` → `fixture.sessions`; `queue_cap`/`queued_count_before` → `fixture.config` + `fixture.deliveries`; explicit `session.bind` step and `use_session_from` for the epoch-2 retry.
 - `driver/` (9): `initial_deliveries`/`current_sessions`/`queued_messages` → `fixture.deliveries`/`fixture.sessions`/`fixture.messages`; `per_provider_codex_cap` → `fixture.policy.concurrency.per_provider.codex`; `driver_capabilities` → `principals.*.capabilities`; per-case `state`/`initial_state`/`lease_owner` → per-case `fixture.deliveries`.
 - `errors/` (4): service state added (`policy`, `principals`, `sessions`, `messages`); connection-level vectors get a minimal explicit fixture.
-- **SPEC correction**: `driver-lease-concurrency-cap-and-occupancy` assumed an occupied recipient consumes a cap slot. db5c607 says the opposite, so the step is now `lease_succeeds_while_occupied` (`lease_count: 1`); blocking an idle recipient is covered by the new provider-cap vector.
+- **SPEC correction**: `driver-lease-concurrency-cap-and-occupancy` assumed an occupied recipient consumes a cap slot. db5c607 says the opposite, so the step is now `lease_succeeds_while_occupied` (`lease_count: 1`); the vector then reports m1 `handed_off` before reporting bob idle, because a session that holds a dispatching delivery stays occupied (db5c607); blocking an idle recipient is covered by the new provider-cap vector.
 
 ### New db5c607 vectors (6)
 
@@ -301,3 +301,35 @@ Every service vector carries one `input.fixture`; `cases[i].fixture` is a **shal
 ### Retention (later tranche)
 
 SPEC §8 `7a6a191`: default unlimited; configured pruning only for messages whose delivery has been terminal for N days; idempotency rows kept ≥7 days; sequence counters never pruned; pruned message → `not_found` from `message.get`/`reply_to`; one audit event per pass with counts/seq ranges, no content. Checklist invariant 12 is in `kernel/docs/verification/P1-7-checklist.md`; vectors are planned after the P1-7 store.
+
+---
+
+## REPORT — 2026-12-08 (TASK P1-3f, lease-selection rulings e2f9a6e)
+
+- **Related Task**: `P1-3f` (Lead `#125`; SPEC §7.1 driver.lease at `e2f9a6e`).
+- **Owner**: `verifier`.
+- **Status**: **Passed** (files uncommitted for review).
+- **Corpus**: **122** vectors = **59 executed** + **41 service-layer** (policy 11, message 9, driver 17, errors 4) + **22 client-only**. P1-6 target becomes **100 executed / 41 service / 22 client-only / 122 total**.
+
+### Ruling-driven vector changes
+
+1. **`driver-lease-concurrency-cap-and-occupancy`** — a session holding a `dispatching` delivery is occupied whatever the driver reports. New step order: lease m1 while bob is occupied → report bob `idle` while m1 is still dispatching → `lease_blocked_while_idle_dispatching` (`leases: []`) → report m1 `handed_off` → bob `idle` → dave leases m2. The vector asserts the idle report alone does not free the slot.
+2. **`driver-lease-provider-cap-and-occupancy` / `occupied_codex_needs_no_slot`** — kept lane-isolated (dave-only) as the robust test of "occupied recipient needs no slot". Cross-recipient selection gets its own vector (below). Fixture convention, now explicit: local admission order is the `deliveries` array order, which within one swarm and origin equals `origin_seq` order.
+3. **`driver-lease-round-robin-across-senders`** — description now cites the `e2f9a6e` tie-break: earliest head in local admission order (lowest `(origin_node, origin_seq)`); the data and tie-break case are unchanged.
+
+### New vectors (3)
+
+- **`driver-lease-handed-off-sets-occupancy-running`** — a `handed_off` report sets the recipient session's occupancy to `running` until the driver's next occupancy report; a second idle codex recipient stays blocked at cap 1 until then.
+- **`driver-lease-cap-blocked-recipient-skipped`** — a cap-blocked recipient is skipped and does not block another recipient: bob (codex, cap filled by carol) is skipped; dave (claude, uncapped) is leased even though bob's head has the lower seq.
+- **`driver-lease-member-level-recheck-after-rebind`** — the lease-time re-check is at member level: alice's session is rebound to epoch 2 after admission and her queued delivery still leases; after a policy commit removes alice from the members, the next delivery loses authorization and becomes `expired` (flag false).
+- **`driver-lease-cross-recipient-oldest-admission`** — cross-recipient selection: each recipient contributes its round-robin candidate and the earliest in local admission order is selected, one at a time until `max`. Dave (seq 1) is older than Bob (seq 2), so `max: 1` returns dave, then bob after dave is handed off.
+
+### Restart-grace convention (Lead #126)
+
+A `dispatching` delivery in a fixture is a **live lease issued by the current process at `fixture.clock.monotonic_ms`**: its lease TTL runs from that instant and the restart grace does **not** apply. A vector that models a restart must say so with `fixture.restarted: true` (default absent/false); only then does the grace rule apply. No current service fixture sets it: `driver-lease-ttl-expiry-lapse-rule` starts the lease at monotonic 0 and ticks 120,000 ms (no grace), and the grace path is covered by `state-machine-restart-grace-without-idempotent-deliver` through its explicit restart op.
+
+### Verification evidence
+
+- 122 JSON files parse; IDs unique.
+- `npx tsc --noEmit` 0; `npx vitest run tests/kernel-client` **212/212** (the schema test validates the new fixtures).
+- No `SPEC.md`/`schema/` changes. Rust runner remains service-layer deferred; `--locked` run waits on kernel-dev's P1-6 lock update.
