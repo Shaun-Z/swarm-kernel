@@ -325,6 +325,15 @@ Defaults (configurable per kernel home):
 | Lease TTL | 120,000 ms | See §7.1 `driver.lease` |
 | Handshake deadline | 5,000 ms | See §5 |
 | Unauthenticated connection cap | 16 | See §5 |
+| Ledger retention | Unlimited (no pruning) | Matches `feed.jsonl` today, which keeps every message. When set to N days, see the retention rules below |
+
+Retention rules, when a retention period is configured:
+
+- Only messages whose delivery reached a terminal state more than N days ago are pruned, together with their delivery row. A message with a non-terminal delivery is never pruned.
+- Idempotency rows are kept for at least the idempotency window, measured from admission, whatever the retention period.
+- Sequence counters are never pruned: a pruned `origin_seq` is never reused.
+- A pruned message is indistinguishable from one that never existed or is not visible: `message.get` and a `reply_to` naming it get `not_found`.
+- Each pruning pass writes one audit event with the count and the `origin_seq` range per (swarm, origin node), never message content. Audit events about pruned messages are pruned with them; other audit events are kept.
 
 ## 9. Events
 
