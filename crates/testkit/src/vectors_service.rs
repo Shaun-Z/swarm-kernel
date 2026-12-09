@@ -11,59 +11,61 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde_json::{Map, Value, json};
 use swarm_kernel_core::delivery::DeliveryState;
 use swarm_kernel_core::ids::{DeliveryId, SwarmId};
-use swarm_kernel_core::traits::LedgerStore;
 use swarm_kernel_server::conn::{Connection, Step};
 use swarm_kernel_server::{Caller, Event};
 
+use crate::backend::FixtureStore;
 use crate::fakes::SeededRandom;
 use crate::harness::{Harness, NoTokens, Response, merge, parse};
 use crate::store::points;
 use crate::vectors::{Expect, R, Vector, check};
 
 /// Runs the adapter for `v`, or `None` if there is none (reported as deferred).
-pub(crate) fn run(v: &Vector) -> Option<R> {
+pub(crate) fn run<S: FixtureStore>(v: &Vector) -> Option<R> {
     let f: fn(&Vector) -> R = match v.id.as_str() {
-        "policy-swarm-register-idempotent-and-opaque-locator" => steps_vector,
-        "policy-policy-out-of-scope-swarm-not-found" => out_of_scope,
-        "policy-identifier-validation-and-no-trim" => identifier_validation,
-        "policy-session-bind-epoch-increment-and-revocation" => steps_vector,
-        "policy-policy-commit-valid-and-jcs-digest" => steps_vector,
-        "policy-policy-commit-revision-conflict-and-op-idempotency" => steps_vector,
-        "policy-policy-commit-unknown-scope-member-kept" => steps_vector,
-        "policy-policy-commit-validation-errors" => policy_validation_errors,
-        "policy-policy-delegation-ancestor-chain-and-parent-exception" => delegation,
-        "policy-policy-grants-omitted-vs-empty" => grants_omitted_vs_empty,
-        "message-send-valid-admit-and-seq" => send_valid,
-        "message-send-stale-or-unknown-session-and-self-send" => send_session_checks,
-        "message-send-queue-backpressure-busy" => send_busy,
-        "message-send-idempotency-retry-and-conflict" => steps_vector,
-        "message-send-reply-to-causal-and-cross-thread" => send_reply_to,
-        "message-read-acl-member-operator-driver" => read_acl,
-        "message-list-ordering-filter-and-pagination" => steps_vector,
-        "message-send-field-utf8-byte-and-control-limits" => send_field_limits,
-        "policy-swarm-register-scope-and-foreign-natural-key" => steps_vector,
-        "message-cross-driver-attestation-not-found" => cross_driver,
-        "driver-lease-provider-cap-and-occupancy" => case_steps,
-        "driver-lease-round-robin-across-senders" => case_steps,
-        "driver-lease-authorization-loss-outcome-unknown" => steps_vector,
-        "driver-reconcile-ignores-closed-lease" => steps_vector,
-        "driver-lease-cap-blocked-recipient-skipped" => steps_vector,
-        "driver-lease-cross-recipient-oldest-admission" => steps_vector,
-        "driver-lease-handed-off-sets-occupancy-running" => steps_vector,
-        "driver-lease-member-level-recheck-after-rebind" => steps_vector,
-        "driver-delivery-resolve-operator-guards" => resolve_guards,
-        "driver-events-envelope-and-scoping" => events_scoping,
-        "driver-lease-concurrency-cap-and-occupancy" => steps_vector,
-        "driver-lease-fifo-per-pair-and-no-thread-barrier" => lease_fifo,
-        "driver-lease-ttl-expiry-lapse-rule" => lease_ttl,
-        "driver-reconcile-evidence-and-stale-sessions" => reconcile_evidence,
-        "driver-reconcile-refused-from-dispatching-and-uncertain" => reconcile_refused,
-        "driver-reconcile-missing-queue-row-is-unknown" => reconcile_missing_row,
-        "driver-report-wrong-driver-and-outcome-validation" => report_validation,
-        "errors-corrupt-store-and-internal-no-leak" => corrupt_and_internal,
-        "errors-duplicate-inflight-request-id" => duplicate_inflight,
-        "errors-forbidden-no-existence-leak" => forbidden_no_leak,
-        "errors-not-found-indistinguishable" => not_found_indistinguishable,
+        "policy-swarm-register-idempotent-and-opaque-locator" => steps_vector::<S>,
+        "policy-policy-out-of-scope-swarm-not-found" => out_of_scope::<S>,
+        "policy-identifier-validation-and-no-trim" => identifier_validation::<S>,
+        "policy-session-bind-epoch-increment-and-revocation" => steps_vector::<S>,
+        "policy-policy-commit-valid-and-jcs-digest" => steps_vector::<S>,
+        "policy-policy-commit-revision-conflict-and-op-idempotency" => steps_vector::<S>,
+        "policy-policy-commit-unknown-scope-member-kept" => steps_vector::<S>,
+        "policy-policy-commit-validation-errors" => policy_validation_errors::<S>,
+        "policy-policy-delegation-ancestor-chain-and-parent-exception" => delegation::<S>,
+        "policy-policy-grants-omitted-vs-empty" => grants_omitted_vs_empty::<S>,
+        "message-send-valid-admit-and-seq" => send_valid::<S>,
+        "message-send-stale-or-unknown-session-and-self-send" => send_session_checks::<S>,
+        "message-send-queue-backpressure-busy" => send_busy::<S>,
+        "message-send-idempotency-retry-and-conflict" => steps_vector::<S>,
+        "message-send-reply-to-causal-and-cross-thread" => send_reply_to::<S>,
+        "message-read-acl-member-operator-driver" => read_acl::<S>,
+        "message-list-ordering-filter-and-pagination" => steps_vector::<S>,
+        "message-send-field-utf8-byte-and-control-limits" => send_field_limits::<S>,
+        "policy-swarm-register-scope-and-foreign-natural-key" => steps_vector::<S>,
+        "message-cross-driver-attestation-not-found" => cross_driver::<S>,
+        "driver-lease-provider-cap-and-occupancy" => case_steps::<S>,
+        "driver-lease-round-robin-across-senders" => case_steps::<S>,
+        "driver-lease-authorization-loss-outcome-unknown" => steps_vector::<S>,
+        "driver-reconcile-ignores-closed-lease" => steps_vector::<S>,
+        "driver-lease-cap-blocked-recipient-skipped" => steps_vector::<S>,
+        "driver-lease-cross-recipient-oldest-admission" => steps_vector::<S>,
+        "driver-lease-handed-off-sets-occupancy-running" => steps_vector::<S>,
+        "driver-lease-member-level-recheck-after-rebind" => steps_vector::<S>,
+        "driver-lease-recorded-capability-governs-refusal" => steps_vector::<S>,
+        "driver-delivery-resolve-operator-guards" => resolve_guards::<S>,
+        "driver-events-envelope-and-scoping" => events_scoping::<S>,
+        "driver-lease-concurrency-cap-and-occupancy" => steps_vector::<S>,
+        "driver-lease-fifo-per-pair-and-no-thread-barrier" => lease_fifo::<S>,
+        "driver-lease-ttl-expiry-lapse-rule" => lease_ttl::<S>,
+        "driver-reconcile-evidence-and-stale-sessions" => reconcile_evidence::<S>,
+        "driver-reconcile-refused-from-dispatching-and-uncertain" => reconcile_refused::<S>,
+        "driver-reconcile-missing-queue-row-is-unknown" => reconcile_missing_row::<S>,
+        "driver-report-wrong-driver-and-outcome-validation" => report_validation::<S>,
+        "errors-corrupt-store-and-internal-no-leak" => corrupt_and_internal::<S>,
+        "errors-duplicate-inflight-request-id" => duplicate_inflight::<S>,
+        "errors-inflight-cap-busy" => inflight_cap::<S>,
+        "errors-forbidden-no-existence-leak" => forbidden_no_leak::<S>,
+        "errors-not-found-indistinguishable" => not_found_indistinguishable::<S>,
         _ => return None,
     };
     Some(f(v))
@@ -96,8 +98,8 @@ fn fixture(v: &Vector) -> Result<&Value, String> {
 }
 
 /// The harness for case `case` (its `fixture` overrides the vector's).
-fn harness_for(v: &Vector, case: Option<&Value>) -> Result<Harness, String> {
-    Harness::from_fixture(&merge(fixture(v)?, case.and_then(|c| c.get("fixture"))))
+fn harness_for<S: FixtureStore>(v: &Vector, case: Option<&Value>) -> Result<Harness<S>, String> {
+    Harness::<S>::from_fixture(&merge(fixture(v)?, case.and_then(|c| c.get("fixture"))))
 }
 
 fn want_code(r: &Response, want: &str) -> R {
@@ -109,7 +111,7 @@ fn ok<'a>(r: &'a Response, what: &str) -> Result<&'a Map<String, Value>, String>
         .ok_or_else(|| format!("{what}: refused with {:?}", r.code()))
 }
 
-fn last_seq(h: &Harness) -> Option<u64> {
+fn last_seq<S: FixtureStore>(h: &Harness<S>) -> Option<u64> {
     h.service
         .store()
         .last_seq(&h.swarm, &h.node)
@@ -135,7 +137,12 @@ fn no_data(r: &Response) -> R {
 }
 
 /// A valid `message.send` from `from`'s current session.
-fn send_params(h: &Harness, from: &str, to: &str, key: &str) -> Result<Value, String> {
+fn send_params<S: FixtureStore>(
+    h: &Harness<S>,
+    from: &str,
+    to: &str,
+    key: &str,
+) -> Result<Value, String> {
     Ok(json!({
         "swarm_id": h.swarm.to_string(),
         "from": h.session_of(from)?,
@@ -148,14 +155,23 @@ fn send_params(h: &Harness, from: &str, to: &str, key: &str) -> Result<Value, St
 }
 
 /// Sends `from` → `to` through the driver that bound `from`.
-fn member_send(h: &mut Harness, from: &str, to: &str, key: &str) -> Result<Response, String> {
+fn member_send<S: FixtureStore>(
+    h: &mut Harness<S>,
+    from: &str,
+    to: &str,
+    key: &str,
+) -> Result<Response, String> {
     let params = send_params(h, from, to, key)?;
     let driver = h.driver_of(from)?;
     Ok(h.call(&driver, "message.send", &params))
 }
 
 /// The caller of a step: `caller` label, else `caller_role`/`role`, else `default`.
-fn caller_of(h: &Harness, step: &Value, default: Option<&str>) -> Result<Caller, String> {
+fn caller_of<S: FixtureStore>(
+    h: &Harness<S>,
+    step: &Value,
+    default: Option<&str>,
+) -> Result<Caller, String> {
     if let Some(label) = step.get("caller").and_then(Value::as_str)
         && h.principals.contains_key(label)
     {
@@ -174,7 +190,7 @@ fn caller_of(h: &Harness, step: &Value, default: Option<&str>) -> Result<Caller,
     }
 }
 
-fn check_states(h: &Harness, want: &Value) -> R {
+fn check_states<S: FixtureStore>(h: &Harness<S>, want: &Value) -> R {
     let want = want.as_object().ok_or("delivery_states")?;
     for (id, w) in want {
         let rec = h
@@ -224,8 +240,8 @@ struct Ctx<'a> {
 /// Runs one step. Forms: `{method, params}`; a member send `{caller: <member>, to}`;
 /// an idempotency send `{from_member, overrides}` on `base_params`. Params may use
 /// `use_cursor_from` and `from.use_session_from` to reference earlier results.
-fn run_step(
-    h: &mut Harness,
+fn run_step<S: FixtureStore>(
+    h: &mut Harness<S>,
     step: &Value,
     index: usize,
     ctx: Ctx<'_>,
@@ -428,7 +444,12 @@ fn check_step(
 }
 
 /// Runs `steps`, checks `step_expectations` and, if present, `delivery_states`.
-fn run_steps(h: &mut Harness, steps: &[Value], exp: &Expect<'_>, ctx: Ctx<'_>) -> R {
+fn run_steps<S: FixtureStore>(
+    h: &mut Harness<S>,
+    steps: &[Value],
+    exp: &Expect<'_>,
+    ctx: Ctx<'_>,
+) -> R {
     let mut want: BTreeMap<&str, &Value> = BTreeMap::new();
     for e in exp
         .get("step_expectations")
@@ -448,7 +469,7 @@ fn run_steps(h: &mut Harness, steps: &[Value], exp: &Expect<'_>, ctx: Ctx<'_>) -
     let mut results: BTreeMap<String, Map<String, Value>> = BTreeMap::new();
     for (i, step) in steps.iter().enumerate() {
         let name = text(step, "name")?;
-        let r = run_step(h, step, i, ctx, &results)?;
+        let r = run_step::<S>(h, step, i, ctx, &results)?;
         if let Some(w) = want.get(name) {
             check_step(name, w, &r, &results).map_err(|m| format!("{name}: {m}"))?;
         }
@@ -462,9 +483,9 @@ fn run_steps(h: &mut Harness, steps: &[Value], exp: &Expect<'_>, ctx: Ctx<'_>) -
     Ok(())
 }
 
-fn steps_vector(v: &Vector) -> R {
+fn steps_vector<S: FixtureStore>(v: &Vector) -> R {
     let exp = Expect::new(&v.expected)?;
-    let mut h = harness_for(v, None)?;
+    let mut h = harness_for::<S>(v, None)?;
     let ctx = Ctx {
         base_params: v.input.get("base_params"),
         caller: v.input.get("caller").and_then(Value::as_str),
@@ -474,11 +495,11 @@ fn steps_vector(v: &Vector) -> R {
 }
 
 /// `cases[]`, each with its own `fixture` override, `steps` and `expected`.
-fn case_steps(v: &Vector) -> R {
+fn case_steps<S: FixtureStore>(v: &Vector) -> R {
     let exp = Expect::new(&v.expected)?;
     for case in array(&v.input, "cases")? {
         let name = text(case, "name")?;
-        let mut h = harness_for(v, Some(case))?;
+        let mut h = harness_for::<S>(v, Some(case))?;
         let ce = Expect::new(field(case, "expected")?)?;
         run_steps(&mut h, array(case, "steps")?, &ce, Ctx::default())
             .and_then(|()| ce.finish())
@@ -501,15 +522,20 @@ fn policy_with(members: &[Value]) -> Value {
         "concurrency": {"per_provider": {"codex": 1}, "expiry_minutes": 30}})
 }
 
-fn commit_params(h: &Harness, revision: u64, policy: &Value, op: &str) -> Value {
+fn commit_params<S: FixtureStore>(
+    h: &Harness<S>,
+    revision: u64,
+    policy: &Value,
+    op: &str,
+) -> Value {
     json!({"swarm_id": h.swarm.to_string(), "expected_revision": revision,
         "digest": format!("sha256:{}", "a".repeat(64)), "policy": policy, "operation_id": op})
 }
 
-fn out_of_scope(v: &Vector) -> R {
+fn out_of_scope<S: FixtureStore>(v: &Vector) -> R {
     let exp = Expect::new(&v.expected)?;
     let want = exp.str("all_error_code").ok_or("all_error_code")?;
-    let mut h = harness_for(v, None)?;
+    let mut h = harness_for::<S>(v, None)?;
     for call in array(&v.input, "calls")? {
         let caller = caller_of(&h, call, None)?;
         let r = h.call(&caller, text(call, "method")?, field(call, "params")?);
@@ -518,10 +544,10 @@ fn out_of_scope(v: &Vector) -> R {
     exp.finish()
 }
 
-fn identifier_validation(v: &Vector) -> R {
+fn identifier_validation<S: FixtureStore>(v: &Vector) -> R {
     let exp = Expect::new(&v.expected)?;
     let code = exp.str("error_code").ok_or("error_code")?;
-    let mut h = harness_for(v, None)?;
+    let mut h = harness_for::<S>(v, None)?;
     let operator = h.by_role("operator")?;
     let mut all_rejected = true;
     // Member ids reach the kernel in a policy; swarm ids in any swarm-scoped call.
@@ -569,10 +595,10 @@ fn identifier_validation(v: &Vector) -> R {
     exp.finish()
 }
 
-fn policy_validation_errors(v: &Vector) -> R {
+fn policy_validation_errors<S: FixtureStore>(v: &Vector) -> R {
     let exp = Expect::new(&v.expected)?;
     let want = exp.str("all_error_code").ok_or("all_error_code")?;
-    let mut h = harness_for(v, None)?;
+    let mut h = harness_for::<S>(v, None)?;
     let operator = h.by_role("operator")?;
     let get = json!({"swarm_id": h.swarm.to_string()});
     let before = h.call(&operator, "policy.get", &get).raw;
@@ -603,11 +629,11 @@ fn policy_validation_errors(v: &Vector) -> R {
 
 /// Cases `{from, to, expected_allowed, expected_error?, ancestor_active?}`; an
 /// inactive ancestor is the `from` member's parent, unbound for the case.
-fn send_cases(v: &Vector) -> R {
+fn send_cases<S: FixtureStore>(v: &Vector) -> R {
     let exp = Expect::new(&v.expected)?;
     for (i, case) in array(&v.input, "cases")?.iter().enumerate() {
         let name = text(case, "name")?;
-        let mut h = harness_for(v, Some(case))?;
+        let mut h = harness_for::<S>(v, Some(case))?;
         let from = text(case, "from")?;
         if case.get("ancestor_active").and_then(Value::as_bool) == Some(false) {
             let policy = field(fixture(v)?, "policy")?;
@@ -633,19 +659,19 @@ fn send_cases(v: &Vector) -> R {
     exp.finish()
 }
 
-fn delegation(v: &Vector) -> R {
-    send_cases(v)
+fn delegation<S: FixtureStore>(v: &Vector) -> R {
+    send_cases::<S>(v)
 }
 
-fn grants_omitted_vs_empty(v: &Vector) -> R {
-    send_cases(v)
+fn grants_omitted_vs_empty<S: FixtureStore>(v: &Vector) -> R {
+    send_cases::<S>(v)
 }
 
 // ---------------------------------------------------------------- message
 
-fn send_valid(v: &Vector) -> R {
+fn send_valid<S: FixtureStore>(v: &Vector) -> R {
     let exp = Expect::new(&v.expected)?;
-    let mut h = harness_for(v, None)?;
+    let mut h = harness_for::<S>(v, None)?;
     check(
         "node_id",
         h.node.to_string().as_str(),
@@ -685,9 +711,9 @@ fn send_valid(v: &Vector) -> R {
     exp.finish()
 }
 
-fn send_session_checks(v: &Vector) -> R {
+fn send_session_checks<S: FixtureStore>(v: &Vector) -> R {
     let exp = Expect::new(&v.expected)?;
-    let mut h = harness_for(v, None)?;
+    let mut h = harness_for::<S>(v, None)?;
     let before = last_seq(&h);
     for (i, case) in array(&v.input, "cases")?.iter().enumerate() {
         let name = text(case, "name")?;
@@ -710,9 +736,9 @@ fn send_session_checks(v: &Vector) -> R {
     exp.finish()
 }
 
-fn send_busy(v: &Vector) -> R {
+fn send_busy<S: FixtureStore>(v: &Vector) -> R {
     let exp = Expect::new(&v.expected)?;
-    let mut h = harness_for(v, None)?;
+    let mut h = harness_for::<S>(v, None)?;
     let req = field(&v.input, "request")?;
     let before = last_seq(&h);
     let caller = h.by_role("driver")?;
@@ -736,9 +762,9 @@ fn send_busy(v: &Vector) -> R {
     exp.finish()
 }
 
-fn send_reply_to(v: &Vector) -> R {
+fn send_reply_to<S: FixtureStore>(v: &Vector) -> R {
     let exp = Expect::new(&v.expected)?;
-    let mut h = harness_for(v, None)?;
+    let mut h = harness_for::<S>(v, None)?;
     let before = last_seq(&h).unwrap_or(0);
     let mut refusals = Vec::new();
     let mut accepted = 0u64;
@@ -784,9 +810,9 @@ fn send_reply_to(v: &Vector) -> R {
 }
 
 /// Cases `{caller|role, method, params | viewer_member+target_message, expected_*}`.
-fn read_cases(v: &Vector) -> R {
+fn read_cases<S: FixtureStore>(v: &Vector) -> R {
     let exp = Expect::new(&v.expected)?;
-    let mut h = harness_for(v, None)?;
+    let mut h = harness_for::<S>(v, None)?;
     for case in array(&v.input, "cases")? {
         let name = text(case, "name")?;
         let caller = caller_of(&h, case, None)?;
@@ -814,19 +840,19 @@ fn read_cases(v: &Vector) -> R {
     exp.finish()
 }
 
-fn read_acl(v: &Vector) -> R {
-    read_cases(v)
+fn read_acl<S: FixtureStore>(v: &Vector) -> R {
+    read_cases::<S>(v)
 }
 
-fn cross_driver(v: &Vector) -> R {
-    read_cases(v)
+fn cross_driver<S: FixtureStore>(v: &Vector) -> R {
+    read_cases::<S>(v)
 }
 
-fn send_field_limits(v: &Vector) -> R {
+fn send_field_limits<S: FixtureStore>(v: &Vector) -> R {
     let exp = Expect::new(&v.expected)?;
-    let mut h = harness_for(v, None)?;
+    let mut h = harness_for::<S>(v, None)?;
     let mut key = 0u32;
-    let mut send = |h: &mut Harness, case: &Value| -> Result<Response, String> {
+    let mut send = |h: &mut Harness<S>, case: &Value| -> Result<Response, String> {
         key = key.saturating_add(1);
         let value = match case.get("value").and_then(Value::as_str) {
             Some(v) => v.to_owned(),
@@ -871,11 +897,11 @@ fn send_field_limits(v: &Vector) -> R {
 
 // ---------------------------------------------------------------- driver
 
-fn resolve_guards(v: &Vector) -> R {
+fn resolve_guards<S: FixtureStore>(v: &Vector) -> R {
     let exp = Expect::new(&v.expected)?;
     for case in array(&v.input, "cases")? {
         let name = text(case, "name")?;
-        let mut h = harness_for(v, Some(case))?;
+        let mut h = harness_for::<S>(v, Some(case))?;
         let params = field(case, "params")?;
         let id: DeliveryId = parse(text(params, "delivery_id")?)?;
         let before = h.status(&id);
@@ -888,7 +914,7 @@ fn resolve_guards(v: &Vector) -> R {
     exp.finish()
 }
 
-fn events_scoping(v: &Vector) -> R {
+fn events_scoping<S: FixtureStore>(v: &Vector) -> R {
     use swarm_kernel_proto::wire::{DeliveryAvailableParams, MessageStateParams};
     let exp = Expect::new(&v.expected)?;
     let mut valid = true;
@@ -909,7 +935,7 @@ fn events_scoping(v: &Vector) -> R {
     )?;
 
     // A client-to-kernel event closes the connection without a response.
-    let mut h = harness_for(v, None)?;
+    let mut h = harness_for::<S>(v, None)?;
     let driver = h.by_role("driver")?;
     let payload = field(&v.input, "invalid_client_to_kernel_event")?.to_string();
     let mut conn = Connection::authenticated(driver);
@@ -952,14 +978,14 @@ fn events_scoping(v: &Vector) -> R {
     exp.finish()
 }
 
-fn lease_fifo(v: &Vector) -> R {
+fn lease_fifo<S: FixtureStore>(v: &Vector) -> R {
     let exp = Expect::new(&v.expected)?;
-    let mut h = harness_for(v, None)?;
+    let mut h = harness_for::<S>(v, None)?;
     let steps = array(&v.input, "steps")?;
     let mut results = BTreeMap::new();
     let mut out = Vec::new();
     for (i, step) in steps.iter().enumerate() {
-        let r = run_step(&mut h, step, i, Ctx::default(), &results)?;
+        let r = run_step::<S>(&mut h, step, i, Ctx::default(), &results)?;
         if let Some(map) = r.ok() {
             results.insert(text(step, "name")?.to_owned(), map.clone());
         }
@@ -1004,11 +1030,11 @@ fn lease_fifo(v: &Vector) -> R {
     exp.finish()
 }
 
-fn lease_ttl(v: &Vector) -> R {
+fn lease_ttl<S: FixtureStore>(v: &Vector) -> R {
     let exp = Expect::new(&v.expected)?;
     for case in array(&v.input, "cases")? {
         let name = text(case, "name")?;
-        let mut h = harness_for(v, Some(case))?;
+        let mut h = harness_for::<S>(v, Some(case))?;
         let want = Expect::new(field(case, "expected")?)?;
         let id: DeliveryId = parse(want.str("delivery_id").ok_or("delivery_id")?)?;
         let elapsed = case
@@ -1034,17 +1060,17 @@ fn lease_ttl(v: &Vector) -> R {
     exp.finish()
 }
 
-fn reconcile_request(v: &Vector) -> Result<(Harness, Response), String> {
-    let mut h = harness_for(v, None)?;
+fn reconcile_request<S: FixtureStore>(v: &Vector) -> Result<(Harness<S>, Response), String> {
+    let mut h = harness_for::<S>(v, None)?;
     let req = field(&v.input, "request")?;
     let caller = h.by_role("driver")?;
     let r = h.call(&caller, text(req, "method")?, field(req, "params")?);
     Ok((h, r))
 }
 
-fn reconcile_evidence(v: &Vector) -> R {
+fn reconcile_evidence<S: FixtureStore>(v: &Vector) -> R {
     let exp = Expect::new(&v.expected)?;
-    let (h, r) = reconcile_request(v)?;
+    let (h, r) = reconcile_request::<S>(v)?;
     let got = ok(&r, "reconcile")?;
     check_states(&h, exp.get("delivery_states").ok_or("delivery_states")?)?;
     check(
@@ -1055,9 +1081,9 @@ fn reconcile_evidence(v: &Vector) -> R {
     exp.finish()
 }
 
-fn reconcile_refused(v: &Vector) -> R {
+fn reconcile_refused<S: FixtureStore>(v: &Vector) -> R {
     let exp = Expect::new(&v.expected)?;
-    let (h, r) = reconcile_request(v)?;
+    let (h, r) = reconcile_request::<S>(v)?;
     let got = ok(&r, "reconcile")?;
     check(
         "result",
@@ -1068,11 +1094,11 @@ fn reconcile_refused(v: &Vector) -> R {
     exp.finish()
 }
 
-fn reconcile_missing_row(v: &Vector) -> R {
+fn reconcile_missing_row<S: FixtureStore>(v: &Vector) -> R {
     let exp = Expect::new(&v.expected)?;
     for case in array(&v.input, "cases")? {
         let name = text(case, "name")?;
-        let mut h = harness_for(v, Some(case))?;
+        let mut h = harness_for::<S>(v, Some(case))?;
         let ce = Expect::new(field(case, "expected")?)?;
         // Driver-side facts (what it observed and must report) and the legacy
         // `initial_state` restated by the fixture.
@@ -1137,10 +1163,10 @@ fn reconcile_missing_row(v: &Vector) -> R {
     exp.finish()
 }
 
-fn report_validation(v: &Vector) -> R {
+fn report_validation<S: FixtureStore>(v: &Vector) -> R {
     let exp = Expect::new(&v.expected)?;
     let run_one = |case: &Value| -> Result<Response, String> {
-        let mut h = harness_for(v, Some(case))?;
+        let mut h = harness_for::<S>(v, Some(case))?;
         let caller = caller_of(&h, case, None)?;
         Ok(h.call(&caller, text(case, "method")?, field(case, "params")?))
     };
@@ -1159,7 +1185,7 @@ fn report_validation(v: &Vector) -> R {
 
 // ---------------------------------------------------------------- errors
 
-fn corrupt_and_internal(v: &Vector) -> R {
+fn corrupt_and_internal<S: FixtureStore>(v: &Vector) -> R {
     let exp = Expect::new(&v.expected)?;
     let results = exp
         .get("scenario_results")
@@ -1170,7 +1196,7 @@ fn corrupt_and_internal(v: &Vector) -> R {
     for (scenario, want) in scenarios.iter().zip(results) {
         let e = Expect::new(want)?;
         e.ignore(&["name"]);
-        let mut h = harness_for(v, None)?;
+        let mut h = harness_for::<S>(v, None)?;
         let operator = h.by_role("operator")?;
         let seq = last_seq(&h);
         // The write carries a secret-looking path and body text, so a leak would show.
@@ -1181,12 +1207,12 @@ fn corrupt_and_internal(v: &Vector) -> R {
             p.insert("operation_id".into(), json!("SECRET_BODY"));
         }
         match text(scenario, "fault")? {
-            "corrupt_sqlite_store" => h.service.store_mut().set_corrupt(true),
+            "corrupt_sqlite_store" => h.set_corrupt(true),
             "injected_internal_panic_or_io_error" => h.faults.arm(points::COMMIT_POLICY, 1),
             other => return Err(format!("unknown fault `{other}`")),
         }
         let r = h.call(&operator, "policy.commit", &params);
-        h.service.store_mut().set_corrupt(false);
+        h.set_corrupt(false);
         want_code(&r, e.str("error_code").ok_or("error_code")?)?;
         if e.bool("operation_refused") == Some(true) {
             let get = h.call(
@@ -1225,10 +1251,10 @@ fn corrupt_and_internal(v: &Vector) -> R {
     exp.finish()
 }
 
-fn duplicate_inflight(v: &Vector) -> R {
+fn duplicate_inflight<S: FixtureStore>(v: &Vector) -> R {
     let exp = Expect::new(&v.expected)?;
     check("phase", text(&v.input, "phase")?, "authenticated")?;
-    let h = harness_for(v, None)?;
+    let h = harness_for::<S>(v, None)?;
     let mut conn = Connection::authenticated(h.by_role(text(&v.input, "role")?)?);
     let next = field(&v.input, "next_request")?;
     for id in array(&v.input, "inflight_request_ids")? {
@@ -1270,9 +1296,65 @@ fn duplicate_inflight(v: &Vector) -> R {
     exp.finish()
 }
 
-fn forbidden_no_leak(v: &Vector) -> R {
+fn inflight_cap<S: FixtureStore>(v: &Vector) -> R {
     let exp = Expect::new(&v.expected)?;
-    let mut h = harness_for(v, None)?;
+    check("phase", text(&v.input, "phase")?, "authenticated")?;
+    let h = harness_for::<S>(v, None)?;
+    let mut conn = Connection::authenticated(h.by_role(text(&v.input, "role")?)?);
+    let next = field(&v.input, "next_request")?;
+    for id in array(&v.input, "inflight_request_ids")? {
+        let mut first = next.clone();
+        if let Some(o) = first.as_object_mut() {
+            o.insert("id".into(), id.clone());
+        }
+        let step = conn.on_payload(
+            first.to_string().as_bytes(),
+            &SeededRandom::new(1),
+            &NoTokens,
+        );
+        check("in flight", matches!(step, Step::Execute { .. }), true)?;
+    }
+    let step = conn.on_payload(
+        next.to_string().as_bytes(),
+        &SeededRandom::new(1),
+        &NoTokens,
+    );
+    let (reply, close) = match step {
+        Step::Respond { reply, close } => (reply, close),
+        _ => (None, false),
+    };
+    check("accept", Some(false), exp.bool("accept"))?;
+    let value = reply
+        .as_deref()
+        .and_then(|r| serde_json::from_slice::<Value>(r).ok());
+    check(
+        "error_code",
+        value
+            .as_ref()
+            .and_then(|r| r.pointer("/error/code").and_then(Value::as_str)),
+        exp.str("error_code"),
+    )?;
+    check(
+        "close_connection",
+        Some(close),
+        exp.bool("close_connection"),
+    )?;
+    if let Some(want) = exp.get("retry_after_ms").and_then(Value::as_u64) {
+        check(
+            "retry_after_ms",
+            value.as_ref().and_then(|r| {
+                r.pointer("/error/data/retry_after_ms")
+                    .and_then(Value::as_u64)
+            }),
+            Some(want),
+        )?;
+    }
+    exp.finish()
+}
+
+fn forbidden_no_leak<S: FixtureStore>(v: &Vector) -> R {
+    let exp = Expect::new(&v.expected)?;
+    let mut h = harness_for::<S>(v, None)?;
     let member = text(field(&v.input, "caller")?, "member_id")?;
     let mut bodies = Vec::new();
     for probe in array(&v.input, "probe_pair")? {
@@ -1304,9 +1386,9 @@ fn forbidden_no_leak(v: &Vector) -> R {
     exp.finish()
 }
 
-fn not_found_indistinguishable(v: &Vector) -> R {
+fn not_found_indistinguishable<S: FixtureStore>(v: &Vector) -> R {
     let exp = Expect::new(&v.expected)?;
-    let mut h = harness_for(v, None)?;
+    let mut h = harness_for::<S>(v, None)?;
     let member = text(field(&v.input, "caller")?, "member_id")?;
     let _ = field(&v.input, "existing_private_exchange")?; // restated by the fixture
     let driver = h.driver_of(member)?;

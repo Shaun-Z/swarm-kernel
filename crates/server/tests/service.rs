@@ -2,8 +2,9 @@
 //! failpoint (P1-6 AC6), loss of a response after commit, timers, restart and
 //! connection rules. Uses the testkit harness over the in-memory store.
 
-#[cfg(test)]
-mod tests {
+/// The same tests on each store backend.
+macro_rules! service_tests {
+    ($store:ty) => {
     use serde_json::{Value, json};
     use swarm_kernel_core::delivery::DeliveryState;
     use swarm_kernel_core::ids::DeliveryId;
@@ -11,6 +12,7 @@ mod tests {
     use swarm_kernel_server::conn::{Connection, Step};
     use swarm_kernel_server::service::AFTER_COMMIT;
     use swarm_kernel_testkit::fakes::SeededRandom;
+    use swarm_kernel_testkit::backend::FixtureStore;
     use swarm_kernel_testkit::harness::{Harness, NoTokens, SWARM};
     use swarm_kernel_testkit::store::points;
 
@@ -70,12 +72,12 @@ mod tests {
         })
     }
 
-    fn harness() -> Harness {
-        Harness::from_fixture(&fixture(false)).unwrap()
+    fn harness() -> Harness<S> {
+        Harness::<S>::from_fixture(&fixture(false)).unwrap()
     }
 
     fn send(
-        h: &mut Harness,
+        h: &mut Harness<S>,
         from: &str,
         to: &str,
         key: &str,
@@ -86,7 +88,7 @@ mod tests {
         h.call(&d, "message.send", &params)
     }
 
-    fn commit(h: &mut Harness, revision: u64, op: &str) -> swarm_kernel_testkit::harness::Response {
+    fn commit(h: &mut Harness<S>, revision: u64, op: &str) -> swarm_kernel_testkit::harness::Response {
         let params = json!({"swarm_id": SWARM, "expected_revision": revision,
             "digest": format!("sha256:{}", "a".repeat(64)), "policy": policy(), "operation_id": op});
         let o = h.caller("operator").unwrap();
@@ -101,15 +103,15 @@ mod tests {
     /// nothing; then disarms and checks the same call succeeds.
     fn atomic(
         point: &'static str,
-        op: impl Fn(&mut Harness) -> swarm_kernel_testkit::harness::Response,
+        op: impl Fn(&mut Harness<S>) -> swarm_kernel_testkit::harness::Response,
     ) {
         let mut h = harness();
-        let before = h.service.store().snapshot();
+        let before = h.service.store().snapshot_text();
         h.faults.arm(point, 1);
         let r = op(&mut h);
         assert_eq!(r.code(), Some("internal"), "{point}");
         assert_eq!(
-            h.service.store().snapshot(),
+            h.service.store().snapshot_text(),
             before,
             "{point} left partial state"
         );
@@ -151,18 +153,18 @@ mod tests {
         let mut h = harness();
         let d = h.caller("driver").unwrap();
         let report = json!({"delivery_id": D3, "lease_epoch": 1, "outcome": {"kind": "refused", "retryable": false}});
-        let before = h.service.store().snapshot();
+        let before = h.service.store().snapshot_text();
         h.faults.arm(points::AUDIT, 1);
         assert_eq!(
             h.call(&d, "driver.report", &report).code(),
             Some("internal")
         );
-        assert_eq!(h.service.store().snapshot(), before);
+        assert_eq!(h.service.store().snapshot_text(), before);
         assert_eq!(
             h.call(&d, "driver.report", &report).code(),
             Some("conflict")
         );
-        assert_eq!(h.service.store().audit().len(), 1);
+        assert_eq!(h.service.store().audit_len(), 1);
     }
 
     #[test]
@@ -189,7 +191,7 @@ mod tests {
     fn deadlines_expire_queued_work_and_respect_outcome_unknown() {
         let mut fx = fixture(false);
         fx["deliveries"][1] = dlv(D2, 2, "queued", 1, true);
-        let mut h = Harness::from_fixture(&fx).unwrap();
+        let mut h = Harness::<S>::from_fixture(&fx).unwrap();
         h.clock.advance(1_800_000 - 1);
         h.tick().unwrap();
         assert_eq!(h.status(&id(D1)).unwrap().state, DeliveryState::Queued);
@@ -214,6 +216,85 @@ mod tests {
         h.clock.advance_monotonic(1_800_000);
         h.tick().unwrap();
         assert_eq!(h.status(&id(D1)).unwrap().state, DeliveryState::Expired);
+    }
+
+    /// Retention (SPEC §8, 20fa43a) on every backend: only messages terminal for the
+    /// period AND admitted before the idempotency window are pruned, in bounded passes;
+    /// audit events and sequence numbers survive.
+    #[test]
+    fn retention_is_window_gated_bounded_and_keeps_audit() {
+        let day = 86_400_000;
+        let mut h = Harness::<S>::from_fixture_with(&fixture(false), |c| {
+            c.retention_ms = Some(day);
+            c.retention_batch = 1;
+        })
+        .unwrap();
+        let o = h.caller("operator").unwrap();
+        let get = |h: &mut Harness<S>, seq: u64| {
+            let m = json!({"swarm_id": SWARM, "origin_node": NODE, "origin_seq": seq});
+            h.call(&o, "message.get", &json!({"message_id": m})).code()
+        };
+        let pruned_events = |h: &Harness<S>| {
+            h.service
+                .store()
+                .audit_view()
+                .into_iter()
+                .filter(|(.., k)| k == "retention.pruned")
+                .count()
+        };
+        let audits = h.service.store().audit_len();
+        // Message 4 is admitted on day 0; every queued delivery is leased and handed
+        // off, so messages 1-4 are terminal from day 0 (D3 already is).
+        let first = send(&mut h, "alice", "carol", "k");
+        let dl = first.ok().unwrap()["delivery_id"].clone();
+        let d = h.caller("driver").unwrap();
+        let leased = h.call(&d, "driver.lease", &json!({"max": 16}));
+        for l in leased.ok().unwrap()["leases"].as_array().unwrap() {
+            h.call(&d, "driver.report", &json!({"delivery_id": l["delivery_id"],
+                "lease_epoch": l["lease_epoch"], "outcome": {"kind": "handed_off"}}))
+                .ok()
+                .unwrap();
+        }
+        // Day 3: retention (1 day) is shorter than the 7-day window. All four have
+        // been terminal longer than the period but are inside the window, so nothing
+        // is pruned and a duplicate retry still resolves.
+        h.clock.advance(3 * day);
+        h.tick().unwrap();
+        for seq in 1..=4 {
+            assert_eq!(get(&mut h, seq), None, "seq {seq} at day 3");
+        }
+        assert_eq!(send(&mut h, "alice", "carol", "k").ok().unwrap()["duplicate"], json!(true));
+        // A pass that removed nothing wrote no audit event (b7513bd).
+        assert_eq!(pruned_events(&h), 0);
+        // Day 8: past the window. One message per pass (batch 1), oldest terminal
+        // first; a full batch makes the next tick run another pass at once.
+        h.clock.advance(5 * day);
+        h.tick().unwrap();
+        // All four became terminal at day 0; ties go by local admission order.
+        assert_eq!(get(&mut h, 1), Some("not_found"));
+        assert_eq!(get(&mut h, 2), None);
+        assert_eq!(pruned_events(&h), 1);
+        for _ in 0..3 {
+            h.tick().unwrap();
+        }
+        for seq in 1..=4 {
+            assert_eq!(get(&mut h, seq), Some("not_found"), "seq {seq} at day 8");
+        }
+        assert_eq!(pruned_events(&h), 4);
+        // Audit events, including those about pruned messages, remain; each carries
+        // the transaction's time and its swarm.
+        let view = h.service.store().audit_view();
+        assert!(view.len() > audits);
+        let dl = dl.as_str().unwrap();
+        assert!(view.iter().any(|(at, swarm, d, k)| d.as_deref() == Some(dl)
+            && k == "message.admitted"
+            && swarm.as_deref() == Some(SWARM)
+            && *at == NOW));
+        // The idempotency row went with its message; the key admits anew, and the
+        // sequence number is not reused.
+        let next = send(&mut h, "alice", "carol", "k");
+        assert_eq!(next.ok().unwrap()["duplicate"], json!(false));
+        assert_eq!(next.ok().unwrap()["message_id"]["origin_seq"], json!(5));
     }
 
     #[test]
@@ -321,7 +402,7 @@ mod tests {
         let d = h.caller("driver").unwrap();
         let params = json!({"swarm_id": SWARM, "from": h.session_of("alice").unwrap(), "to": "bob",
             "thread_id": "t", "summary": "s", "body": "b", "idempotency_key": "k"});
-        h.service.store_mut().set_corrupt(true);
+        h.set_corrupt(true);
         assert_eq!(
             h.call(&d, "driver.lease", &json!({})).code(),
             Some("corrupt_store")
@@ -330,7 +411,7 @@ mod tests {
             h.call(&d, "message.send", &params).code(),
             Some("corrupt_store")
         );
-        h.service.store_mut().set_corrupt(false);
+        h.set_corrupt(false);
         assert_eq!(h.status(&id(D1)).unwrap().state, DeliveryState::Queued);
     }
 
@@ -355,7 +436,7 @@ mod tests {
         fx["policy"]["concurrency"]["per_provider"]["codex"] = json!(1);
         // D1 alice→bob and D2 alice→carol: different recipients, one codex slot.
         fx["messages"][1] = msg(2, "alice", "carol");
-        let mut h = Harness::from_fixture(&fx).unwrap();
+        let mut h = Harness::<S>::from_fixture(&fx).unwrap();
         let d = h.caller("driver").unwrap();
         let first = h.call(&d, "driver.lease", &json!({"max": 16}));
         assert_eq!(first.ok().unwrap()["leases"].as_array().unwrap().len(), 1);
@@ -436,7 +517,7 @@ mod tests {
         // The first lapse write fails; the second delivery still lapses.
         h.faults.arm(points::APPLY, 1);
         h.tick().unwrap();
-        let states = |h: &Harness| {
+        let states = |h: &Harness<S>| {
             (
                 h.status(&id(D1)).unwrap().state,
                 h.status(&id(D2)).unwrap().state,
@@ -496,7 +577,7 @@ mod tests {
         let mut fx = fixture(false);
         fx["policy"]["concurrency"]["per_provider"]["codex"] = json!(1);
         fx["messages"][1] = msg(2, "alice", "carol");
-        let mut h = Harness::from_fixture(&fx).unwrap();
+        let mut h = Harness::<S>::from_fixture(&fx).unwrap();
         let d = h.caller("driver").unwrap();
         h.call(&d, "driver.lease", &json!({"max": 1})).ok().unwrap(); // D1 to bob
         // The reconcile reports alice (codex) running, but its write fails: nothing may
@@ -515,4 +596,42 @@ mod tests {
         let next = h.call(&d, "driver.lease", &json!({"max": 1}));
         assert_eq!(next.ok().unwrap()["leases"][0]["delivery_id"], json!(D2));
     }
+
+    #[test]
+    fn the_capability_recorded_with_a_lease_governs_its_transitions() {
+        // Leased by a driver without idempotent_deliver...
+        let mut h = harness();
+        let d = h.caller("driver").unwrap();
+        h.call(&d, "driver.lease", &json!({"max": 1})).ok().unwrap();
+        h.clock.advance_monotonic(120_000);
+        h.tick().unwrap(); // lapse: uncertain, outcome_unknown
+        let resolve = json!({"swarm_id": SWARM, "delivery_id": D1, "action": "requeue",
+            "accept_duplicate": true, "operation_id": "rq"});
+        let op = h.caller("operator").unwrap();
+        h.call(&op, "delivery.resolve", &resolve).ok().unwrap();
+        h.call(&d, "driver.lease", &json!({"max": 16}))
+            .ok()
+            .unwrap(); // D1 epoch 2, non-idempotent
+        // ...which reconnects declaring it: a retryable refusal must not clear the flag.
+        let mut again = d.clone();
+        again.idempotent_deliver = true;
+        let refuse = json!({"delivery_id": D1, "lease_epoch": 2,
+            "outcome": {"kind": "refused", "retryable": true}});
+        h.call(&again, "driver.report", &refuse).ok().unwrap();
+        let s = h.status(&id(D1)).unwrap();
+        assert_eq!((s.state, s.outcome_unknown), (DeliveryState::Queued, true));
+    }
+    };
+}
+
+#[cfg(test)]
+mod memory {
+    type S = swarm_kernel_testkit::store::MemoryStore;
+    service_tests!(S);
+}
+
+#[cfg(test)]
+mod sqlite {
+    type S = swarm_kernel_store::SqliteStore;
+    service_tests!(S);
 }

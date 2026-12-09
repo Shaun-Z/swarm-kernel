@@ -1,0 +1,88 @@
+//! Conversions between rows and core types. Anything that does not decode is an
+//! integrity failure (`Corrupt`); SQLite errors map to typed store errors without
+//! exposing SQL, paths or content.
+
+use rusqlite::ErrorCode;
+use swarm_kernel_core::delivery::{DeliveryState, DeliveryStatus};
+use swarm_kernel_core::ids::{DriverId, MessageId, Seq};
+use swarm_kernel_core::traits::{DeliveryRecord, DriverRef, PrincipalRef, StoreError, WallMs};
+
+pub fn corrupt() -> StoreError {
+    StoreError::Corrupt
+}
+
+/// Maps a SQLite error. Corruption is explicit; constraint violations are a lost
+/// compare-and-set; anything else is reported as unavailable.
+pub fn sql_err(e: &rusqlite::Error) -> StoreError {
+    match e {
+        rusqlite::Error::SqliteFailure(f, _) => match f.code {
+            ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase => StoreError::Corrupt,
+            ErrorCode::ConstraintViolation => StoreError::Conflict,
+            _ => StoreError::Unavailable,
+        },
+        rusqlite::Error::FromSqlConversionFailure(..)
+        | rusqlite::Error::IntegralValueOutOfRange(..)
+        | rusqlite::Error::InvalidColumnType(..) => StoreError::Corrupt,
+        _ => StoreError::Unavailable,
+    }
+}
+
+pub fn parse<T: std::str::FromStr>(text: &str) -> Result<T, StoreError> {
+    text.parse().map_err(|_| StoreError::Corrupt)
+}
+
+/// A stored integer as `u64`; negative values are corruption.
+pub fn uint(v: i64) -> Result<u64, StoreError> {
+    u64::try_from(v).map_err(|_| StoreError::Corrupt)
+}
+
+/// A `u64` for SQLite; values above `i64::MAX` cannot be stored.
+pub fn int(v: u64) -> Result<i64, StoreError> {
+    i64::try_from(v).map_err(|_| StoreError::Exhausted)
+}
+
+/// The stable text form of a principal (its prefixed ID).
+pub fn principal(p: &PrincipalRef) -> String {
+    match p {
+        PrincipalRef::Operator(id) => id.to_string(),
+        PrincipalRef::Driver(id) => id.to_string(),
+    }
+}
+
+pub struct Row;
+
+impl Row {
+    /// A `deliveries` row in `DELIVERY_COLUMNS` order.
+    pub fn delivery(r: &rusqlite::Row<'_>) -> Result<DeliveryRecord, StoreError> {
+        let g = |e: rusqlite::Error| super::codec::sql_err(&e);
+        let text = |i: usize| r.get::<_, String>(i).map_err(g);
+        let num = |i: usize| r.get::<_, i64>(i).map_err(g).and_then(uint);
+        let flag = |i: usize| r.get::<_, bool>(i).map_err(g);
+        let state = DeliveryState::parse(&text(6)?).ok_or(StoreError::Corrupt)?;
+        let holder: Option<String> = r.get(10).map_err(g)?;
+        let holder = holder
+            .map(|h| -> Result<DriverRef, StoreError> {
+                Ok(DriverRef {
+                    driver: parse::<DriverId>(&h)?,
+                    idempotent_deliver: flag(11)?,
+                })
+            })
+            .transpose()?;
+        Ok(DeliveryRecord {
+            delivery_id: parse(&text(0)?)?,
+            message_id: MessageId {
+                swarm: parse(&text(1)?)?,
+                origin_node: parse(&text(2)?)?,
+                origin_seq: Seq::new(num(3)?).map_err(|_| StoreError::Corrupt)?,
+            },
+            sender: parse(&text(4)?)?,
+            recipient: parse(&text(5)?)?,
+            status: DeliveryStatus::new(state, flag(7)?),
+            lease_epoch: num(8)?,
+            lease_open: flag(9)?,
+            lease_holder: holder,
+            expires_at: WallMs(num(12)?),
+            admission_order: num(13)?,
+        })
+    }
+}

@@ -23,8 +23,18 @@ use swarm_kernel_server::conn::{Connection, Step};
 use swarm_kernel_server::service::operation_digest;
 use swarm_kernel_server::{Caller, Config, Event, Service};
 
+use crate::backend::FixtureStore;
 use crate::fakes::{Failpoints, ManualClock, SeededRandom};
 use crate::store::MemoryStore;
+
+/// A different randomness seed per service instance, so a service restarted over the
+/// same store (or a second process) never draws identifiers already used.
+fn next_seed() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEED: AtomicU64 = AtomicU64::new(0x5EED);
+    let pid = u64::from(std::process::id());
+    SEED.fetch_add(1, Ordering::Relaxed) ^ (pid << 32)
+}
 
 pub const SWARM: &str = "swarm_0123456789ABCDEFGHJKMNPQRS";
 pub const NODE: &str = "node_0123456789ABCDEFGHJKMNPQRS";
@@ -105,17 +115,18 @@ pub fn merge(fixture: &Value, over: Option<&Value>) -> Value {
     out
 }
 
-pub struct Harness {
-    pub service: Service<MemoryStore>,
+pub struct Harness<S: FixtureStore = MemoryStore> {
+    pub service: Service<S>,
     pub clock: Arc<ManualClock>,
     pub faults: Arc<Failpoints>,
     pub swarm: SwarmId,
     pub node: NodeId,
     pub principals: BTreeMap<String, Caller>,
     next_id: u64,
+    _dir: Option<crate::backend::DirGuard>,
 }
 
-impl std::fmt::Debug for Harness {
+impl<S: FixtureStore> std::fmt::Debug for Harness<S> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Harness").finish_non_exhaustive()
     }
@@ -148,7 +159,7 @@ fn principal(label: &str, p: &Value) -> Result<Caller, String> {
     }
 }
 
-impl Harness {
+impl<S: FixtureStore> Harness<S> {
     /// Builds the service from `fixture`. `dispatching` deliveries are live leases
     /// issued at `clock.monotonic_ms` (TTL applies); with `restarted: true` they get
     /// the restart grace period instead (SPEC §8). Occupancy is reported through
@@ -160,6 +171,21 @@ impl Harness {
     pub fn from_fixture_with(
         fixture: &Value,
         adjust: impl FnOnce(&mut Config),
+    ) -> Result<Self, String> {
+        let faults = Arc::new(Failpoints::new());
+        let store = S::create(faults.clone())?;
+        let dir = store.temp_dir().map(crate::backend::DirGuard);
+        Self::from_fixture_in(fixture, adjust, store, faults, dir)
+    }
+
+    /// Builds the service from `fixture` on an already opened `store` whose fault
+    /// injector is `faults`; `dir` is removed when the harness is dropped.
+    pub fn from_fixture_in(
+        fixture: &Value,
+        adjust: impl FnOnce(&mut Config),
+        mut store: S,
+        faults: Arc<Failpoints>,
+        dir: Option<crate::backend::DirGuard>,
     ) -> Result<Self, String> {
         let swarm: SwarmId = parse(SWARM)?;
         let node: NodeId = parse(NODE)?;
@@ -183,8 +209,6 @@ impl Harness {
             }
         }
 
-        let faults = Arc::new(Failpoints::new());
-        let mut store = MemoryStore::new(faults.clone());
         // Swarms: the fixture swarm and every swarm a principal is scoped to.
         let mut swarms: Vec<SwarmId> = vec![swarm];
         for c in principals.values() {
@@ -198,7 +222,7 @@ impl Harness {
                 project_id: ProjectId::from_u128(u128::try_from(i).unwrap_or(0).saturating_add(1)),
                 locator: format!("fixture-locator-{i}"),
                 team_id: parse("fixture-team")?,
-            });
+            })?;
         }
 
         let mut config = Config::new(node);
@@ -242,7 +266,7 @@ impl Harness {
                 policy_digest: digest.as_str().to_owned(),
                 policy: canonical,
                 committed_at: WallMs(now),
-            });
+            })?;
         }
 
         for op in list(fixture, "operations") {
@@ -265,7 +289,8 @@ impl Harness {
                 },
                 params_digest: digest,
                 result: serde_json::to_vec(field(op, "result")?).map_err(|e| e.to_string())?,
-            });
+                at: WallMs(now),
+            })?;
         }
 
         let mut session_driver: BTreeMap<String, DriverId> = BTreeMap::new();
@@ -280,7 +305,7 @@ impl Harness {
                 epoch: Epoch::new(uint(s, "epoch")?).map_err(|_| "epoch")?,
                 driver,
                 binding: br#"{"kind":"paseo","agent_id":"fixture-agent"}"#.to_vec(),
-            });
+            })?;
         }
 
         let deliveries: BTreeMap<MessageId, &Value> = list(fixture, "deliveries")
@@ -380,7 +405,7 @@ impl Harness {
                 },
             };
             let bytes = serde_json::to_vec(&content).map_err(|e| e.to_string())?;
-            store.seed_message(record, admitted_at, bytes);
+            store.seed_message(record, admitted_at, bytes)?;
         }
         if deliveries.len() > list(fixture, "messages").len() {
             return Err("fixture: a delivery has no message".into());
@@ -389,7 +414,7 @@ impl Harness {
         let service = Service::new(
             store,
             clock.clone(),
-            Arc::new(SeededRandom::new(0x5EED)),
+            Arc::new(SeededRandom::new(next_seed())),
             faults.clone(),
             config,
         )
@@ -412,6 +437,7 @@ impl Harness {
             node,
             principals,
             next_id: 1,
+            _dir: dir,
         };
         // Occupancy, reported by the driver that bound each session.
         for o in list(fixture, "occupancy") {
@@ -489,12 +515,18 @@ impl Harness {
         Ok(json!({"session_id": s.session_id.to_string(), "epoch": s.epoch.get()}))
     }
 
+    /// Simulates (or ends) an integrity failure of the store.
+    pub fn set_corrupt(&mut self, on: bool) {
+        let faults = self.faults.clone();
+        self.service.store_mut().set_corrupt(&faults, on);
+    }
+
     /// Removes `member`'s sessions from the store (an unbound member).
     pub fn unbind(&mut self, member: &str) -> Result<(), String> {
+        let (swarm, member) = (self.swarm, parse(member)?);
         self.service
             .store_mut()
-            .remove_member_sessions(&self.swarm, &parse(member)?);
-        Ok(())
+            .remove_member_sessions(&swarm, &member)
     }
 
     // ------------------------------------------------------------ requests
@@ -548,13 +580,14 @@ impl Harness {
             node,
             principals,
             next_id,
+            _dir,
         } = self;
         let config = *service.config();
-        let store = service.into_store();
+        let store = service.into_store().reopen(faults.clone())?;
         let service = Service::new(
             store,
             clock.clone(),
-            Arc::new(SeededRandom::new(0x5EEE)),
+            Arc::new(SeededRandom::new(next_seed())),
             faults.clone(),
             config,
         )
@@ -567,6 +600,7 @@ impl Harness {
             node,
             principals,
             next_id,
+            _dir,
         })
     }
 

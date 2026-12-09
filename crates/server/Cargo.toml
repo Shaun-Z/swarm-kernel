@@ -16,6 +16,7 @@ sha2.workspace = true
 
 [dev-dependencies]
 swarm-kernel-testkit = { path = "../testkit" }
+swarm-kernel-store = { path = "../store" }
 
 [lints]
 workspace = true

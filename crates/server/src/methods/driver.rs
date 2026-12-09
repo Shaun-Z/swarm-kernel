@@ -34,6 +34,15 @@ fn traits(caller: &Caller) -> DriverTraits {
     }
 }
 
+/// The capability recorded with the delivery's lease. It governs every later
+/// transition of that lease, whatever the driver declares after reconnecting
+/// (SPEC §7.1, 4523b0d).
+fn leased_traits(d: &DeliveryRecord) -> DriverTraits {
+    DriverTraits {
+        idempotent_deliver: d.lease_holder.is_some_and(|h| h.idempotent_deliver),
+    }
+}
+
 fn session_ref(s: &SessionRecord) -> Result<SessionRef, KernelError> {
     Ok(SessionRef {
         session_id: Str(s.session_id),
@@ -183,6 +192,7 @@ impl<S: Store> Service<S> {
                 expected_lease: g.record.lease_epoch,
                 next,
                 lease: Some((epoch, holder)),
+                at: self.wall_now(),
                 audit: audit(
                     "delivery.leased",
                     format!("{} epoch {}", Self::who(caller), epoch.get()),
@@ -297,7 +307,7 @@ impl<S: Store> Service<S> {
                     idempotent_deliver: d.lease_holder.is_some_and(|h| h.idempotent_deliver),
                 };
                 let note = audit("delivery.authorization_lost", d.delivery_id.to_string());
-                match Self::plan(d, DeliveryEvent::AuthorizationLost, holder, note)? {
+                match self.plan(d, DeliveryEvent::AuthorizationLost, holder, note)? {
                     Some(w) => {
                         d.status = w.next;
                         lost.push(w);
@@ -401,7 +411,7 @@ impl<S: Store> Service<S> {
                     "driver.report",
                     format!("{} epoch {}", Self::who(caller), d.lease_epoch),
                 );
-                let Some(w) = Self::plan(&d, event, traits(caller), note)? else {
+                let Some(w) = self.plan(&d, event, leased_traits(&d), note)? else {
                     return Ok((state(d.status)?, Vec::new()));
                 };
                 self.store.apply(std::slice::from_ref(&w), None)?;
@@ -420,6 +430,7 @@ impl<S: Store> Service<S> {
                         "driver.report.conflict",
                         format!("{} epoch {}", Self::who(caller), d.lease_epoch),
                     ),
+                    self.wall_now(),
                 )?;
                 Err(KernelError::Conflict(
                     "the delivery is already in another final state",
@@ -536,7 +547,7 @@ impl<S: Store> Service<S> {
                 "driver.reconcile",
                 format!("{} epoch {}", Self::who(caller), d.lease_epoch),
             );
-            if let Some(w) = Self::plan(&d, e.evidence.event(), traits(caller), note)? {
+            if let Some(w) = self.plan(&d, e.evidence.event(), leased_traits(&d), note)? {
                 let mut next = d.clone();
                 next.lease_open = swarm_kernel_core::delivery::lease_open_after(
                     d.lease_open,
@@ -639,6 +650,7 @@ impl<S: Store> Service<S> {
             expected_lease: d.lease_epoch,
             next: next.next,
             lease: None,
+            at: self.wall_now(),
             audit: audit(
                 "delivery.resolved",
                 format!("{} {:?}", Self::who(caller), p.action),
@@ -647,7 +659,7 @@ impl<S: Store> Service<S> {
         let result = to_object(&StateResult {
             state: StateWire::from(w.next.state),
         })?;
-        let op = Self::operation(key, digest, &result)?;
+        let op = self.operation(key, digest, &result)?;
         self.store.apply(std::slice::from_ref(&w), Some(op))?;
         self.committed()?;
         let events = self.committed_events(std::slice::from_ref(&w))?;

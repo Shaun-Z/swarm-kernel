@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/core", "crates/proto", "crates/server", "crates/testkit"]
+members = ["crates/core", "crates/proto", "crates/server", "crates/store", "crates/testkit"]
 
 [workspace.package]
 version = "0.1.0"
@@ -20,6 +20,9 @@ base64 = { version = "0.23", default-features = false, features = ["alloc"] }
 swarm-kernel-core = { path = "crates/core" }
 swarm-kernel-proto = { path = "crates/proto" }
 swarm-kernel-server = { path = "crates/server" }
+swarm-kernel-store = { path = "crates/store" }
+# P1-1 approval (ADR 261208-014704): SQLite compiled from source, no system library.
+rusqlite = { version = "0.43", default-features = false, features = ["bundled"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

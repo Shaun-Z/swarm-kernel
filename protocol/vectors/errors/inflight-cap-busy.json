@@ -1,0 +1,41 @@
+{
+  "id": "errors-inflight-cap-busy",
+  "spec_section": "8",
+  "applies_to": "kernel",
+  "description": "SPEC §8 (94024d0) — a connection allows at most 64 requests in flight. The request that would exceed the cap gets busy with retry_after_ms (1,000 default) and the connection stays open; its id is not added to the in-flight set. [V1-SEC-13, ATK-009]",
+  "input": {
+    "phase": "authenticated",
+    "role": "operator",
+    "inflight_request_ids": [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
+      17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32,
+      33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48,
+      49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64],
+    "next_request": {
+      "id": 65,
+      "method": "policy.get",
+      "params": { "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS" }
+    },
+    "fixture": {
+      "policy": null,
+      "policy_revision": 0,
+      "principals": {
+        "operator": {
+          "kind": "operator",
+          "id": "op_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": ["swarm_0123456789ABCDEFGHJKMNPQRS"]
+        }
+      },
+      "sessions": [],
+      "messages": [],
+      "deliveries": [],
+      "occupancy": [],
+      "clock": { "now_utc_ms": 1700000000000, "monotonic_ms": 0 }
+    }
+  },
+  "expected": {
+    "accept": false,
+    "error_code": "busy",
+    "close_connection": false,
+    "retry_after_ms": 1000
+  }
+}

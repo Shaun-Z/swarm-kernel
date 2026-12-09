@@ -4,6 +4,7 @@
 //!
 //! Never a dependency of the kernel binary.
 
+pub mod backend;
 pub mod fakes;
 pub mod harness;
 pub mod sim;

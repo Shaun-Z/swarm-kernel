@@ -27,7 +27,13 @@ SQLite ledger + transactional outbox in the kernel home, `rusqlite` (bundled), W
 9. No partial file/socket state: the kernel home is a real owner-only 0700 directory (not a symlink), `discovery.json` is written atomically after listening (0600, format 1), a stale socket/discovery file is removed only after the lock is confirmed released, and a non-conforming home refuses to start (SPEC §11; binary task, but the store must not initialize outside it).
 10. Corruption is explicit: a failed integrity check returns `corrupt_store`; a newer `user_version` refuses to open (no downgrade); the process never "repairs" by discarding committed rows silently.
 11. No secret or message content in logs/errors from the store; paths/IDs/lengths only.
-12. **Retention (SPEC §8, `7a6a191`).** Default is unlimited (no pruning, matching `feed.jsonl`). When an N-day period is configured: only messages whose delivery has been terminal for more than N days are pruned, together with their delivery row; a message with a non-terminal delivery is never pruned; idempotency rows are kept for at least the 7-day window measured from admission; sequence counters are never pruned, so no `origin_seq` is reused; a pruned message gets `not_found` from `message.get` and `reply_to`, indistinguishable from a message that never existed; each pass writes exactly one audit event with counts and seq ranges, never content.
+12. **Retention (SPEC §8, `b7513bd`, `20fa43a`; supersedes `7a6a191`).** Default is unlimited (no pruning, matching `feed.jsonl`). When an N-day period is configured:
+    - A message is pruned, together with its delivery row and its idempotency row, only when **both** hold: its delivery has been terminal for more than N days, and it was admitted longer ago than the idempotency window. The effective retention is therefore never shorter than the idempotency window, and a duplicate retry never returns the IDs of a pruned message. A message with a non-terminal delivery is never pruned.
+    - Sequence counters and local admission order are never pruned: a pruned `origin_seq` is never reused.
+    - A pruned message gets `not_found` from `message.get` and from a `reply_to` naming it, indistinguishable from a message that never existed.
+    - The audit log is append-only: retention never deletes or rewrites audit events, including those about pruned messages. Audit events hold identifiers, states, principals and times, never message content. A pruning pass that removes at least one message adds exactly one audit event with the count and the `origin_seq` range per (swarm, origin node); a pass that removes nothing writes no audit event.
+    - A pruning pass is bounded (default at most 1,000 messages per pass), so it cannot stall timers; the remainder is pruned by later passes.
+13. **Audit provenance (B1, `#193`/`#195`).** Every audit row carries `at`, the kernel Clock's UTC ms at the write; an event about a swarm also carries its `swarm_id`. Ordering is by row id, so a wall-clock rollback cannot reorder committed rows. Test-only seeders, `snapshot` and `audit_rows` live behind a cargo feature enabled only by dev-dependencies and testkit; a normal store build exposes no seeder (B2).
 
 ## Crash points to exercise
 
@@ -54,11 +60,11 @@ Each run: restart the same kernel home, assert invariants 1–11, then perform a
 
 - Deterministic mode: injected `Clock` (`ManualClock`), `SeededRandom`, `Failpoints`; assert after each armed point that the transaction left either all or none of its effects (use the in-memory `MemoryStore` as the model where it matches the SQLite semantics, and a real SQLite file for durability). No sleeps for synchronization: drive the service with explicit `tick()`/calls.
 - SIGKILL mode: a tiny harness process (or the future binary) with a pipe-based ready/kill handshake, N repetitions per point; each repetition uses a fresh kernel home; assert the invariants from a fresh reader connection. Document N, the platform and the failpoint names.
-- Crash tests must not weaken existing tests; the 101 service-layer vectors and the existing 59 must still pass.
+- Crash tests must not weaken existing tests; the 124 vectors (102 executed, 22 client-only deferred) must still pass on both stores.
 
 ## Evidence to produce
 
-`kernel/docs/verification/P1-7.md`: SQLite version/features, pragma settings observed (`journal_mode`, `synchronous`, `fullfsync` if macOS), schema `user_version`, the failpoint matrix with pass counts, the SIGKILL matrix (point × repetitions), the invariant assertions, retention tests (prune only terminal, keep idempotency/non-terminal/seq, not_found indistinguishability, one audit per pass), corruption/migration tests, and any platform caveat (only `aarch64-unknown-linux-gnu` is Tested here; macOS/Windows remain Unverified unless CI runs them).
+`kernel/docs/verification/P1-7.md`: SQLite version/features, pragma settings observed (`journal_mode`, `synchronous`, `fullfsync` if macOS), schema `user_version`, the failpoint matrix with pass counts, the SIGKILL matrix (point × repetitions), the invariant assertions, retention tests (prune only outside the idempotency window, audit and non-terminal kept, seq/admission order never pruned, bounded pass, not_found indistinguishability, one audit per non-empty pass per swarm/origin and none for an empty pass), corruption/migration tests, and any platform caveat (only `aarch64-unknown-linux-gnu` is Tested here; macOS/Windows remain Unverified unless CI runs them).
 
 ## Known limits to record, not test
 

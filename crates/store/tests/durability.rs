@@ -1,0 +1,903 @@
+//! Durability of the SQLite store (P1-7, verification checklist P1-7-checklist.md):
+//! opening rules, the crash-point matrix with a reopen after every injected failure,
+//! loss of a response after commit, retention, and real SIGKILL runs.
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::path::Path;
+    use std::sync::Arc;
+
+    use rusqlite::Connection;
+    use serde_json::{Value, json};
+    use swarm_kernel_core::traits::{FaultInjector, LedgerStore, NoFaults, WallMs};
+    use swarm_kernel_server::service::AFTER_COMMIT;
+    use swarm_kernel_store::{DB_FILE, OpenError, SCHEMA_VERSION, SqliteStore, points};
+    use swarm_kernel_testkit::backend::{DirGuard, FixtureStore, make_private_dir, temp_store_dir};
+    use swarm_kernel_testkit::fakes::Failpoints;
+    use swarm_kernel_testkit::harness::{Harness, Response, SWARM};
+
+    type H = Harness<SqliteStore>;
+
+    const DRV: &str = "drv_0123456789ABCDEFGHJKMNPQRS";
+    const NODE: &str = "node_0123456789ABCDEFGHJKMNPQRS";
+    const NOW: u64 = 1_700_000_000_000;
+    const D1: &str = "dlv_0123456789ABCDEFGHJKMNPQRS";
+    const D2: &str = "dlv_1123456789ABCDEFGHJKMNPQRS";
+    const D3: &str = "dlv_2123456789ABCDEFGHJKMNPQRS";
+
+    fn policy() -> Value {
+        json!({"format": 1, "orchestrator_member_id": "lead",
+            "roles": [{"role_id": "orchestrator"}, {"role_id": "worker"}],
+            "members": [
+                {"member_id": "lead", "role_id": "orchestrator", "provider": "claude"},
+                {"member_id": "alice", "role_id": "worker", "provider": "codex"},
+                {"member_id": "bob", "role_id": "worker", "provider": "codex"},
+                {"member_id": "carol", "role_id": "worker", "provider": "codex"}],
+            "concurrency": {"per_provider": {"codex": 8}, "expiry_minutes": 30}})
+    }
+
+    fn msg(seq: u64, from: &str, to: &str) -> Value {
+        json!({"message_id": {"swarm_id": SWARM, "origin_node": NODE, "origin_seq": seq},
+            "from_member_id": from, "to_member_id": to, "thread_id": "t", "summary": "s",
+            "body": "b", "admitted_at_utc_ms": NOW})
+    }
+
+    fn dlv(id: &str, seq: u64, state: &str, epoch: u64) -> Value {
+        json!({"delivery_id": id, "message_id": {"swarm_id": SWARM, "origin_node": NODE, "origin_seq": seq},
+            "state": state, "outcome_unknown": false, "lease_epoch": epoch,
+            "lease_open": epoch > 0 && state != "queued",
+            "lease_holder": if epoch > 0 { json!("driver") } else { Value::Null },
+            "expires_at_utc_ms": NOW + 1_800_000})
+    }
+
+    fn fixture() -> Value {
+        json!({
+            "policy": policy(), "policy_revision": 1,
+            "principals": {
+                "operator": {"kind": "operator", "id": "op_0123456789ABCDEFGHJKMNPQRS", "scopes": [SWARM]},
+                "driver": {"kind": "driver", "id": DRV, "scopes": [SWARM], "capabilities": ["ack"]}},
+            "sessions": [
+                {"member_id": "alice", "session_id": "sess_0123456789ABCDEFGHJKMNPQRS", "epoch": 1, "driver_id": DRV},
+                {"member_id": "bob", "session_id": "sess_1123456789ABCDEFGHJKMNPQRS", "epoch": 1, "driver_id": DRV},
+                {"member_id": "carol", "session_id": "sess_2123456789ABCDEFGHJKMNPQRS", "epoch": 1, "driver_id": DRV}],
+            "messages": [msg(1, "alice", "bob"), msg(2, "carol", "bob"), msg(3, "alice", "carol")],
+            "deliveries": [dlv(D1, 1, "queued", 0), dlv(D2, 2, "queued", 0), dlv(D3, 3, "handed_off", 1)],
+            "clock": {"now_utc_ms": NOW, "monotonic_ms": 0}
+        })
+    }
+
+    fn harness() -> H {
+        H::from_fixture(&fixture()).unwrap()
+    }
+
+    fn send(h: &mut H, from: &str, to: &str, key: &str) -> Response {
+        let params = json!({"swarm_id": SWARM, "from": h.session_of(from).unwrap(), "to": to,
+            "thread_id": "t", "summary": "s", "body": "b", "idempotency_key": key});
+        let d = h.caller("driver").unwrap();
+        h.call(&d, "message.send", &params)
+    }
+
+    // ------------------------------------------------------------ invariants
+
+    /// Delivery state per id: (state, lease_epoch, outcome_unknown, lease_open).
+    type States = BTreeMap<String, (String, i64, bool, bool)>;
+
+    fn states(db: &Path) -> States {
+        let c = Connection::open(db).unwrap();
+        let mut stmt = c
+            .prepare("SELECT delivery_id, state, lease_epoch, outcome_unknown, lease_open FROM deliveries")
+            .unwrap();
+        stmt.query_map([], |r| {
+            Ok((r.get(0)?, (r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
+        })
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+    }
+
+    /// Checklist invariants 1–3, 5–8 and 10 from a fresh reader connection; `before`
+    /// is the state observed before the crash (state never regresses).
+    fn check_invariants(db: &Path, before: Option<&States>) {
+        let c = Connection::open(db).unwrap();
+        let ok: String = c
+            .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ok, "ok", "integrity");
+        let scalar = |sql: &str| -> i64 { c.query_row(sql, [], |r| r.get(0)).unwrap() };
+        // 3: messages and deliveries are 1:1.
+        assert_eq!(
+            scalar("SELECT COUNT(*) FROM messages"),
+            scalar("SELECT COUNT(*) FROM deliveries")
+        );
+        assert_eq!(
+            scalar(
+                "SELECT COUNT(*) FROM messages m JOIN deliveries d ON m.delivery_id = d.delivery_id
+                    AND m.swarm = d.swarm AND m.node = d.node AND m.seq = d.seq"
+            ),
+            scalar("SELECT COUNT(*) FROM messages")
+        );
+        // 5: the sequence counter covers every committed origin_seq.
+        assert_eq!(
+            scalar(
+                "SELECT COUNT(*) FROM messages m LEFT JOIN seqs s ON m.swarm = s.swarm
+                    AND m.node = s.node WHERE s.last IS NULL OR s.last < m.seq"
+            ),
+            0
+        );
+        // 2: queued never holds an open lease; no lease means no holder.
+        assert_eq!(
+            scalar("SELECT COUNT(*) FROM deliveries WHERE state = 'queued' AND lease_open = 1"),
+            0
+        );
+        assert_eq!(
+            scalar(
+                "SELECT COUNT(*) FROM deliveries WHERE lease_epoch = 0 AND (lease_open = 1 OR holder IS NOT NULL)"
+            ),
+            0
+        );
+        // 8: expired never carries outcome_unknown.
+        assert_eq!(
+            scalar(
+                "SELECT COUNT(*) FROM deliveries WHERE state = 'expired' AND outcome_unknown = 1"
+            ),
+            0
+        );
+        // 6: idempotency rows point at committed sequence numbers.
+        assert_eq!(
+            scalar(
+                "SELECT COUNT(*) FROM idempotency i LEFT JOIN seqs s ON i.swarm = s.swarm
+                    AND i.node = s.node WHERE s.last IS NULL OR s.last < i.seq"
+            ),
+            0
+        );
+        // 7: every admission has its audit event (fixture rows were seeded without one).
+        assert_eq!(
+            scalar(
+                "SELECT COUNT(*) FROM idempotency i WHERE NOT EXISTS (SELECT 1 FROM audit a
+                    WHERE a.delivery_id = i.delivery_id AND a.kind = 'message.admitted')"
+            ),
+            0
+        );
+        // 1, 2: nothing regressed relative to `before`.
+        if let Some(before) = before {
+            let after = states(db);
+            for (dlv, (state, epoch, unknown, _)) in before {
+                let (s, e, u, _) = after.get(dlv).unwrap_or_else(|| panic!("{dlv} lost"));
+                assert!(e >= epoch, "{dlv}: lease_epoch went back");
+                if ["handed_off", "failed", "expired"].contains(&state.as_str()) {
+                    assert_eq!(s, state, "{dlv}: terminal state changed");
+                }
+                if *unknown && s != "queued" && s != "dispatching" {
+                    assert!(
+                        *u || ["handed_off", "failed"].contains(&s.as_str()),
+                        "{dlv}: flag cleared"
+                    );
+                }
+            }
+        }
+    }
+
+    fn db(h: &H) -> std::path::PathBuf {
+        h.service.store().path().to_path_buf()
+    }
+
+    // ------------------------------------------------------------ opening
+
+    #[test]
+    fn opens_with_wal_full_sync_and_the_current_schema() {
+        let h = harness();
+        let pragmas: BTreeMap<String, String> =
+            h.service.store().pragmas().unwrap().into_iter().collect();
+        assert_eq!(pragmas["journal_mode"], "Text(\"wal\")");
+        assert_eq!(pragmas["synchronous"], "Integer(2)"); // FULL
+        assert_eq!(pragmas["foreign_keys"], "Integer(1)");
+        assert_eq!(
+            pragmas["user_version"],
+            format!("Integer({SCHEMA_VERSION})")
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(db(&h)).unwrap().permissions().mode();
+            assert_eq!(mode & 0o077, 0, "database file is owner-only");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wal_and_shm_files_are_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let mut h = harness();
+        send(&mut h, "alice", "carol", "wal").ok().unwrap();
+        let base = db(&h);
+        for suffix in ["", "-wal", "-shm"] {
+            let path = std::path::PathBuf::from(format!("{}{suffix}", base.display()));
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o077, 0, "{suffix}: mode {mode:o}");
+        }
+    }
+
+    /// Start-up cost of `quick_check` at the per-kernel queue cap (16,384 open
+    /// deliveries). Ignored by default; run with `--ignored --nocapture`.
+    #[test]
+    #[ignore = "timing measurement"]
+    fn quick_check_time_at_the_queue_cap() {
+        use swarm_kernel_core::delivery::{DeliveryState, DeliveryStatus};
+        use swarm_kernel_core::ids::{DeliveryId, MessageId, Seq};
+        use swarm_kernel_core::traits::DeliveryRecord;
+        let faults = Arc::new(Failpoints::new());
+        let mut store = SqliteStore::create(faults).unwrap();
+        let _guard = store.temp_dir().map(DirGuard);
+        let body = vec![b'x'; 2_000];
+        for i in 1..=16_384u64 {
+            let m = MessageId {
+                swarm: SWARM.parse().unwrap(),
+                origin_node: NODE.parse().unwrap(),
+                origin_seq: Seq::new(i).unwrap(),
+            };
+            let d = DeliveryRecord {
+                delivery_id: DeliveryId::from_u128(u128::from(i)),
+                message_id: m,
+                sender: "alice".parse().unwrap(),
+                recipient: "bob".parse().unwrap(),
+                status: DeliveryStatus::new(DeliveryState::Queued, false),
+                lease_epoch: 0,
+                lease_open: false,
+                lease_holder: None,
+                admission_order: 0,
+                expires_at: WallMs(NOW),
+            };
+            store.seed_message(d, WallMs(NOW), body.clone()).unwrap();
+        }
+        let dir = store.dir().unwrap().to_path_buf();
+        drop(store);
+        let size = std::fs::metadata(dir.join(DB_FILE)).unwrap().len();
+        let start = std::time::Instant::now();
+        let store = SqliteStore::open(&dir, Arc::new(NoFaults)).unwrap();
+        println!(
+            "open with quick_check: {:?} for 16384 deliveries, {size} bytes",
+            start.elapsed()
+        );
+        drop(store);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuses_unsafe_database_files() {
+        use std::os::unix::fs::PermissionsExt;
+        let faults = || Arc::new(NoFaults) as Arc<dyn FaultInjector>;
+        let dir = temp_store_dir().unwrap();
+        let _guard = DirGuard(dir.clone());
+        drop(SqliteStore::open(&dir, faults()).unwrap());
+        let db = dir.join(DB_FILE);
+        std::fs::set_permissions(&db, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(matches!(
+            SqliteStore::open(&dir, faults()),
+            Err(OpenError::UnsafeFile(_))
+        ));
+        std::fs::set_permissions(&db, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(SqliteStore::open(&dir, faults()).is_ok());
+        // A symlinked database file is refused, even to an owner-only target.
+        let other = temp_store_dir().unwrap();
+        let _other_guard = DirGuard(other.clone());
+        std::fs::rename(&db, other.join(DB_FILE)).unwrap();
+        std::os::unix::fs::symlink(other.join(DB_FILE), &db).unwrap();
+        assert!(matches!(
+            SqliteStore::open(&dir, faults()),
+            Err(OpenError::UnsafeFile(_))
+        ));
+        // So is a directory in its place, and a group-readable -wal.
+        std::fs::remove_file(&db).unwrap();
+        std::fs::create_dir(&db).unwrap();
+        assert!(matches!(
+            SqliteStore::open(&dir, faults()),
+            Err(OpenError::UnsafeFile(_))
+        ));
+        std::fs::remove_dir(&db).unwrap();
+        std::fs::write(dir.join(format!("{DB_FILE}-wal")), b"").unwrap();
+        std::fs::set_permissions(
+            dir.join(format!("{DB_FILE}-wal")),
+            std::fs::Permissions::from_mode(0o640),
+        )
+        .unwrap();
+        assert!(matches!(
+            SqliteStore::open(&dir, faults()),
+            Err(OpenError::UnsafeFile(_))
+        ));
+    }
+
+    #[test]
+    fn opening_never_touches_unrelated_files() {
+        let dir = temp_store_dir().unwrap();
+        let _guard = DirGuard(dir.clone());
+        // Names an older build used for its probe, and an arbitrary user file.
+        std::fs::write(dir.join(".owner-probe"), b"user data").unwrap();
+        std::fs::create_dir(dir.join(".swarm-kernel-owner-probe-0-0")).unwrap();
+        let before: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        drop(SqliteStore::open(&dir, Arc::new(NoFaults)).unwrap());
+        assert_eq!(
+            std::fs::read(dir.join(".owner-probe")).unwrap(),
+            b"user data"
+        );
+        assert!(dir.join(".swarm-kernel-owner-probe-0-0").is_dir());
+        let after: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        for name in before {
+            assert!(after.contains(&name), "{name:?} removed");
+        }
+        assert!(
+            after.iter().all(|n| !n
+                .to_string_lossy()
+                .starts_with(".swarm-kernel-owner-probe-")
+                || n == ".swarm-kernel-owner-probe-0-0"),
+            "probe left behind: {after:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuses_unsafe_directories() {
+        use std::os::unix::fs::PermissionsExt;
+        let faults = || Arc::new(NoFaults) as Arc<dyn FaultInjector>;
+        let dir = temp_store_dir().unwrap();
+        let _guard = DirGuard(dir.clone());
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o750)).unwrap();
+        assert!(matches!(
+            SqliteStore::open(&dir, faults()),
+            Err(OpenError::UnsafeDirectory(_))
+        ));
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let link = dir.with_extension("link");
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink(&dir, &link).unwrap();
+        assert!(matches!(
+            SqliteStore::open(&link, faults()),
+            Err(OpenError::UnsafeDirectory(_))
+        ));
+        std::fs::remove_file(&link).unwrap();
+        assert!(matches!(
+            SqliteStore::open(&dir.join("missing"), faults()),
+            Err(OpenError::UnsafeDirectory(_))
+        ));
+        assert!(SqliteStore::open(&dir, faults()).is_ok());
+    }
+
+    #[test]
+    fn refuses_a_newer_schema_and_reports_corruption() {
+        let faults = || Arc::new(NoFaults) as Arc<dyn FaultInjector>;
+        let dir = temp_store_dir().unwrap();
+        let _guard = DirGuard(dir.clone());
+        drop(SqliteStore::open(&dir, faults()).unwrap());
+        let c = Connection::open(dir.join(DB_FILE)).unwrap();
+        c.execute_batch(&format!("PRAGMA user_version={}", SCHEMA_VERSION + 1))
+            .unwrap();
+        drop(c);
+        assert_eq!(
+            SqliteStore::open(&dir, faults()).err(),
+            Some(OpenError::NewerVersion(SCHEMA_VERSION + 1))
+        );
+
+        let bad = temp_store_dir().unwrap();
+        let _bad_guard = DirGuard(bad.clone());
+        std::fs::write(bad.join(DB_FILE), vec![0x5Au8; 8192]).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let owner_only = std::fs::Permissions::from_mode(0o600);
+            std::fs::set_permissions(bad.join(DB_FILE), owner_only).unwrap();
+        }
+        assert_eq!(
+            SqliteStore::open(&bad, faults()).err(),
+            Some(OpenError::Corrupt)
+        );
+    }
+
+    #[test]
+    fn a_damaged_page_is_corrupt_store_not_silence() {
+        let mut h = harness();
+        for i in 0..40 {
+            send(&mut h, "alice", "carol", &format!("k{i}"))
+                .ok()
+                .unwrap();
+        }
+        h.service.store().checkpoint().unwrap();
+        let path = db(&h);
+        let dir = path.parent().unwrap().to_path_buf();
+        let len = std::fs::metadata(&path).unwrap().len();
+        drop(h.service);
+        // Overwrite the middle of the file: data pages, not the header.
+        let mut bytes = std::fs::read(&path).unwrap();
+        let start = usize::try_from(len / 2).unwrap();
+        for b in &mut bytes[start..start + 4096] {
+            *b = 0xA5;
+        }
+        std::fs::write(&path, bytes).unwrap();
+        let reopened = SqliteStore::open(&dir, Arc::new(NoFaults));
+        assert_eq!(reopened.err(), Some(OpenError::Corrupt));
+    }
+
+    // ------------------------------------------------------------ crash matrix
+
+    /// The operation that reaches each failpoint.
+    fn op_for(point: &str) -> fn(&mut H) -> Response {
+        fn admit(h: &mut H) -> Response {
+            send(h, "alice", "carol", "crash")
+        }
+        fn lease(h: &mut H) -> Response {
+            let d = h.caller("driver").unwrap();
+            h.call(&d, "driver.lease", &json!({"max": 16}))
+        }
+        fn audit(h: &mut H) -> Response {
+            let d = h.caller("driver").unwrap();
+            h.call(
+                &d,
+                "driver.report",
+                &json!({"delivery_id": D3, "lease_epoch": 1,
+                "outcome": {"kind": "refused", "retryable": false}}),
+            )
+        }
+        fn register(h: &mut H) -> Response {
+            let o = h.caller("operator").unwrap();
+            h.call(
+                &o,
+                "swarm.register",
+                &json!({"locator": "loc", "team_id": "t", "operation_id": "r1"}),
+            )
+        }
+        fn commit(h: &mut H) -> Response {
+            let o = h.caller("operator").unwrap();
+            h.call(&o, "policy.commit", &json!({"swarm_id": SWARM, "expected_revision": 1,
+                "digest": format!("sha256:{}", "a".repeat(64)), "policy": policy(), "operation_id": "p1"}))
+        }
+        fn bind(h: &mut H) -> Response {
+            let d = h.caller("driver").unwrap();
+            h.call(
+                &d,
+                "session.bind",
+                &json!({"swarm_id": SWARM, "member_id": "lead",
+                "binding": {"kind": "paseo", "agent_id": "a"}, "operation_id": "b1"}),
+            )
+        }
+        match point {
+            p if p.starts_with("store.admit") => admit,
+            p if p.starts_with("store.apply") => lease,
+            p if p.starts_with("store.audit") => audit,
+            p if p.starts_with("store.register_swarm") => register,
+            p if p.starts_with("store.commit_policy") => commit,
+            p if p.starts_with("store.bind_session") => bind,
+            _ => panic!("no operation for {point}"),
+        }
+    }
+
+    /// For every failpoint inside a write transaction: the call fails, a reopen (the
+    /// recovery path) finds exactly the state from before, the invariants hold, and
+    /// retrying the operation succeeds.
+    #[test]
+    fn every_crash_point_rolls_back_completely() {
+        let mut tested = 0;
+        for point in points::WRITE_POINTS {
+            if point.starts_with("store.prune") {
+                continue; // covered by the retention test
+            }
+            let op = op_for(point);
+            let h = harness();
+            let before_rows = h.service.store().snapshot_text();
+            let before = states(&db(&h));
+            h.faults.arm(point, 1);
+            let mut h = h;
+            let r = op(&mut h);
+            // The terminal-conflict audit answers `internal` too: the audit is part of
+            // the refusal and must not be lost silently.
+            assert_eq!(r.code(), Some("internal"), "{point}");
+            assert_eq!(h.faults.hits(point), 1, "{point} was not reached");
+            let mut h = h.restart().unwrap();
+            assert_eq!(
+                h.service.store().snapshot_text(),
+                before_rows,
+                "{point}: partial state"
+            );
+            check_invariants(&db(&h), Some(&before));
+            let again = op(&mut h);
+            let expected_ok = !point.starts_with("store.audit");
+            assert_eq!(
+                again.ok().is_some(),
+                expected_ok,
+                "{point}: retry gave {:?}",
+                again.code()
+            );
+            check_invariants(&db(&h), Some(&before));
+            tested += 1;
+        }
+        assert_eq!(tested, points::WRITE_POINTS.len() - 1);
+    }
+
+    /// A crash after COMMIT and before the response: after reopening the change is
+    /// there, and the retry is answered as the protocol says (duplicate / original
+    /// result / lease timers still run).
+    #[test]
+    fn a_crash_after_commit_keeps_the_change_and_retries_are_idempotent() {
+        let mut h = harness();
+        h.faults.arm(AFTER_COMMIT, 1);
+        assert_eq!(send(&mut h, "alice", "carol", "k").code(), Some("internal"));
+        let mut h = h.restart().unwrap();
+        let retry = send(&mut h, "alice", "carol", "k");
+        assert_eq!(retry.ok().unwrap()["duplicate"], json!(true));
+        assert_eq!(retry.ok().unwrap()["message_id"]["origin_seq"], json!(4));
+
+        h.faults.arm(AFTER_COMMIT, 1);
+        assert_eq!(
+            op_for("store.commit_policy")(&mut h).code(),
+            Some("internal")
+        );
+        let mut h = h.restart().unwrap();
+        let again = op_for("store.commit_policy")(&mut h);
+        assert_eq!(again.ok().unwrap()["revision"], json!(2));
+
+        // A lease committed before a crash: after the restart grace it lapses.
+        h.faults.arm(AFTER_COMMIT, 1);
+        assert_eq!(op_for("store.apply")(&mut h).code(), Some("internal"));
+        let before = states(&db(&h));
+        let mut h = h.restart().unwrap();
+        h.clock.advance_monotonic(60_000);
+        h.tick().unwrap();
+        let after = states(&db(&h));
+        for (dlv, (state, ..)) in &before {
+            if state == "dispatching" {
+                assert_eq!(after[dlv].0, "uncertain", "{dlv}");
+                assert!(after[dlv].2, "{dlv}: outcome_unknown");
+            }
+        }
+        check_invariants(&db(&h), Some(&before));
+    }
+
+    #[test]
+    fn sequence_numbers_are_never_reused_after_a_restart() {
+        let mut h = harness();
+        send(&mut h, "alice", "carol", "a").ok().unwrap();
+        h.faults.arm(points::ADMIT_AFTER_SEQ, 1);
+        assert_eq!(send(&mut h, "alice", "carol", "b").code(), Some("internal"));
+        let mut h = h.restart().unwrap();
+        let r = send(&mut h, "alice", "carol", "b");
+        assert_eq!(r.ok().unwrap()["message_id"]["origin_seq"], json!(5));
+    }
+
+    // ------------------------------------------------------------ retention
+
+    #[test]
+    fn retention_prunes_only_old_terminal_messages() {
+        let day = 86_400_000;
+        let mut fx = fixture();
+        fx["config"] = json!({"window_days": 7});
+        let faults = Arc::new(Failpoints::new());
+        let store = SqliteStore::create(faults.clone()).unwrap();
+        let dir = store.temp_dir().map(DirGuard);
+        let mut h =
+            H::from_fixture_in(&fx, |c| c.retention_ms = Some(10 * day), store, faults, dir)
+                .unwrap();
+        // A delivered message with an idempotency row, admitted now.
+        let kept_key = send(&mut h, "alice", "carol", "keep-key");
+        let sent = kept_key.ok().unwrap()["message_id"].clone();
+        let d = h.caller("driver").unwrap();
+        h.call(&d, "driver.lease", &json!({"max": 16}))
+            .ok()
+            .unwrap();
+        let sent_dlv = kept_key.ok().unwrap()["delivery_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        h.call(
+            &d,
+            "driver.report",
+            &json!({"delivery_id": sent_dlv, "lease_epoch": 1,
+            "outcome": {"kind": "handed_off"}}),
+        )
+        .ok()
+        .unwrap();
+        // 11 days later the terminal ones are older than 10 days: D3 (fixture, terminal
+        // at admission) and the delivered message.
+        h.clock.advance(11 * day);
+        h.tick().unwrap();
+        let o = h.caller("operator").unwrap();
+        let get =
+            |h: &mut H, m: &Value| h.call(&o, "message.get", &json!({"message_id": m})).code();
+        assert_eq!(get(&mut h, &sent), Some("not_found"));
+        let d3 = json!({"swarm_id": SWARM, "origin_node": NODE, "origin_seq": 3});
+        assert_eq!(get(&mut h, &d3), Some("not_found"));
+        // D1 and D2 expired at their deadline during this tick, so they have been
+        // terminal for less than the period and stay; the sequence counter stays too.
+        let st = states(&db(&h));
+        assert!(st.contains_key(D1) && st.contains_key(D2));
+        let last = h
+            .service
+            .store()
+            .last_seq(&SWARM.parse().unwrap(), &NODE.parse().unwrap())
+            .unwrap();
+        assert_eq!(last.map(|s| s.get()), Some(4));
+        // Idempotency rows older than the 7-day window are gone with the pass, so the
+        // key admits a new message with a fresh sequence number.
+        let again = send(&mut h, "alice", "carol", "keep-key");
+        assert_eq!(again.ok().unwrap()["message_id"]["origin_seq"], json!(5));
+        // Exactly one audit event per pass, with counts and ranges only.
+        let passes: Vec<_> = h
+            .service
+            .store()
+            .audit_rows()
+            .unwrap()
+            .into_iter()
+            .filter(|(.., k)| k == "retention.pruned")
+            .collect();
+        assert_eq!(passes.len(), 1);
+        // Audit events about pruned messages are kept (append-only).
+        let audits = h.service.store().audit_rows().unwrap();
+        assert!(
+            audits
+                .iter()
+                .any(|(at, swarm, d, k)| d.as_deref() == Some(sent_dlv.as_str())
+                    && k == "message.admitted"
+                    && swarm.as_deref() == Some(SWARM)
+                    && *at == NOW)
+        );
+        check_invariants(&db(&h), None);
+    }
+
+    /// A retention period shorter than the idempotency window: a terminal message is
+    /// kept until the window has passed too, so a duplicate retry never points at a
+    /// pruned message.
+    #[test]
+    fn retention_waits_for_the_idempotency_window() {
+        let day = 86_400_000;
+        let faults = Arc::new(Failpoints::new());
+        let store = SqliteStore::create(faults.clone()).unwrap();
+        let dir = store.temp_dir().map(DirGuard);
+        let mut h = H::from_fixture_in(
+            &fixture(),
+            |c| c.retention_ms = Some(day),
+            store,
+            faults,
+            dir,
+        )
+        .unwrap();
+        let first = send(&mut h, "alice", "carol", "k");
+        let m = first.ok().unwrap()["message_id"].clone();
+        let dl = first.ok().unwrap()["delivery_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let d = h.caller("driver").unwrap();
+        h.call(&d, "driver.lease", &json!({"max": 16}))
+            .ok()
+            .unwrap();
+        h.call(
+            &d,
+            "driver.report",
+            &json!({"delivery_id": dl, "lease_epoch": 1,
+            "outcome": {"kind": "handed_off"}}),
+        )
+        .ok()
+        .unwrap();
+        h.clock.advance(3 * day);
+        h.tick().unwrap();
+        let o = h.caller("operator").unwrap();
+        assert!(
+            h.call(&o, "message.get", &json!({"message_id": m}))
+                .ok()
+                .is_some()
+        );
+        let retry = send(&mut h, "alice", "carol", "k");
+        assert_eq!(retry.ok().unwrap()["duplicate"], json!(true));
+        h.clock.advance(5 * day); // past the 7-day window
+        h.clock.advance_monotonic(3_600_000);
+        h.tick().unwrap();
+        assert_eq!(
+            h.call(&o, "message.get", &json!({"message_id": m})).code(),
+            Some("not_found")
+        );
+        check_invariants(&db(&h), None);
+    }
+
+    #[test]
+    fn retention_passes_are_bounded_and_continue() {
+        let day = 86_400_000;
+        let faults = Arc::new(Failpoints::new());
+        let store = SqliteStore::create(faults.clone()).unwrap();
+        let dir = store.temp_dir().map(DirGuard);
+        let mut h = H::from_fixture_in(
+            &fixture(),
+            |c| {
+                c.retention_ms = Some(day);
+                c.retention_batch = 2;
+            },
+            store,
+            faults,
+            dir,
+        )
+        .unwrap();
+        // D3 plus D1/D2 once they expire: three terminal messages.
+        h.clock.advance(day);
+        h.tick().unwrap(); // D1/D2 expire now
+        h.clock.advance(8 * day);
+        h.tick().unwrap(); // first pass: 2 of 3
+        assert_eq!(states(&db(&h)).len(), 1);
+        h.tick().unwrap(); // the remainder, without waiting for the interval
+        assert_eq!(states(&db(&h)).len(), 0);
+        let c = Connection::open(db(&h)).unwrap();
+        let details: Vec<String> = c
+            .prepare("SELECT detail FROM audit WHERE kind = 'retention.pruned' ORDER BY id")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        // Only passes that removed something write an event (SPEC §8, b7513bd); the
+        // first tick's pass found nothing yet.
+        assert_eq!(details.len(), 2, "{details:?}");
+        assert!(details[0].starts_with("2 messages") && details[1].starts_with("1 messages"));
+    }
+
+    #[test]
+    fn the_audit_log_refuses_updates_and_deletes() {
+        let h = harness();
+        let c = Connection::open(db(&h)).unwrap();
+        c.execute(
+            "INSERT INTO audit (at, swarm, delivery_id, kind, detail) VALUES (1, NULL, NULL, 'x', '')",
+            [],
+        )
+        .unwrap();
+        assert!(c.execute("UPDATE audit SET kind = 'y'", []).is_err());
+        assert!(c.execute("DELETE FROM audit", []).is_err());
+    }
+
+    #[test]
+    fn retention_is_off_by_default() {
+        let mut h = harness();
+        h.clock.advance(400 * 86_400_000);
+        h.tick().unwrap();
+        assert!(states(&db(&h)).contains_key(D3));
+        assert!(
+            h.service
+                .store()
+                .audit_rows()
+                .unwrap()
+                .iter()
+                .all(|(.., k)| k != "retention.pruned")
+        );
+    }
+
+    #[test]
+    fn a_failed_prune_changes_nothing() {
+        let store = SqliteStore::create(Arc::new(Failpoints::new())).unwrap();
+        let _guard = store.temp_dir().map(DirGuard);
+        let before = store.snapshot().unwrap();
+        let faults = Arc::new(Failpoints::new());
+        let dir = store.dir().unwrap().to_path_buf();
+        drop(store);
+        let mut store = SqliteStore::open(&dir, faults.clone()).unwrap();
+        faults.arm(points::PRUNE_COMMIT, 1);
+        assert!(
+            store
+                .prune(
+                    WallMs(u64::MAX / 2),
+                    WallMs(u64::MAX / 2),
+                    1_000,
+                    WallMs(NOW)
+                )
+                .is_err()
+        );
+        assert_eq!(store.snapshot().unwrap(), before);
+    }
+
+    // ------------------------------------------------------------ SIGKILL
+
+    /// Child mode of the SIGKILL test: run admissions, leases and reports against the
+    /// store in `SWARM_KERNEL_CRASH_DIR` until killed. Ignored unless run by the parent.
+    #[test]
+    #[ignore = "run only as the child of sigkill_runs_recover"]
+    fn sigkill_child() {
+        let Ok(dir) = std::env::var("SWARM_KERNEL_CRASH_DIR") else {
+            return;
+        };
+        let faults = Arc::new(Failpoints::new());
+        let store =
+            SqliteStore::open(Path::new(&dir), faults.clone() as Arc<dyn FaultInjector>).unwrap();
+        let mut h = H::from_fixture_in(&fixture(), |_| {}, store, faults, None).unwrap();
+        let d = h.caller("driver").unwrap();
+        use std::io::Write;
+        let mut out = std::io::stdout();
+        for i in 0..100_000u64 {
+            send(&mut h, "alice", "carol", &format!("k{i}"));
+            if i % 3 == 0 {
+                let leases = h.call(&d, "driver.lease", &json!({"max": 4}));
+                if let Some(ls) = leases.ok().and_then(|r| r["leases"].as_array().cloned()) {
+                    for l in ls {
+                        h.call(
+                            &d,
+                            "driver.report",
+                            &json!({"delivery_id": l["delivery_id"],
+                            "lease_epoch": l["lease_epoch"], "outcome": {"kind": "handed_off"}}),
+                        );
+                    }
+                }
+            }
+            writeln!(out, "step {i}").unwrap();
+            out.flush().unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sigkill_runs_recover() {
+        use std::io::{BufRead, BufReader};
+        use std::process::{Command, Stdio};
+        let runs: u64 = std::env::var("SWARM_KERNEL_SIGKILL_RUNS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(3);
+        let exe = std::env::current_exe().unwrap();
+        for run in 0..runs {
+            let dir = temp_store_dir().unwrap();
+            let _guard = DirGuard(dir.clone());
+            make_private_dir(&dir).unwrap();
+            let mut child = Command::new(&exe)
+                .args([
+                    "--exact",
+                    "tests::sigkill_child",
+                    "--ignored",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .env("SWARM_KERNEL_CRASH_DIR", &dir)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            // Kill after a pseudo-random number of completed steps (5..=44).
+            let target = 5 + (run.wrapping_mul(2_654_435_761) % 40);
+            let stdout = child.stdout.take().unwrap();
+            let mut lines = BufReader::new(stdout).lines();
+            let mut seen = 0;
+            while seen < target {
+                match lines.next() {
+                    Some(Ok(l)) if l.starts_with("step ") => seen += 1,
+                    Some(_) => {}
+                    None => break,
+                }
+            }
+            child.kill().unwrap(); // SIGKILL on Unix
+            child.wait().unwrap();
+            let db = dir.join(DB_FILE);
+            check_invariants(&db, None);
+            // The store reopens, and admission continues without reusing a seq.
+            let faults = Arc::new(Failpoints::new());
+            let store = SqliteStore::open(&dir, faults.clone() as Arc<dyn FaultInjector>).unwrap();
+            let last = store
+                .last_seq(&SWARM.parse().unwrap(), &NODE.parse().unwrap())
+                .unwrap()
+                .unwrap()
+                .get();
+            assert!(
+                last >= 3 + seen,
+                "run {run}: {seen} steps but last seq {last}"
+            );
+            let mut h = H::from_fixture_in(
+                &json!({"principals": fixture()["principals"], "clock": fixture()["clock"]}),
+                |_| {},
+                store,
+                faults,
+                None,
+            )
+            .unwrap();
+            let r = send(&mut h, "alice", "carol", "after-crash");
+            let ok = r
+                .ok()
+                .unwrap_or_else(|| panic!("run {run}: refused {:?}", r.code()));
+            assert_eq!(ok["message_id"]["origin_seq"], json!(last + 1), "run {run}");
+            check_invariants(&db, None);
+        }
+    }
+}

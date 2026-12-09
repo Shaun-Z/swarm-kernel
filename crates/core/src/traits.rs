@@ -157,7 +157,9 @@ pub struct DeliveryRecord {
     pub expires_at: WallMs,
 }
 
-/// An audit line written in the same transaction as a state change.
+/// An audit line written in the same transaction as a state change. Stores persist it
+/// with the transaction's wall time (`at`, UTC ms from the kernel clock, never the
+/// database's), the swarm it concerns and, if any, the delivery (SPEC §8).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AuditEvent {
     pub kind: &'static str,
@@ -175,6 +177,31 @@ pub trait LedgerStore {
 
     /// The highest allocated `origin_seq` for (swarm, node), if any.
     fn last_seq(&self, swarm: &SwarmId, node: &NodeId) -> Result<Option<Seq>, StoreError>;
+
+    /// One bounded retention pass (SPEC §8, 20fa43a), in one transaction. Deletes at
+    /// most `max` messages, oldest terminal first, each together with its delivery
+    /// row and its idempotency row, and only when both hold: its delivery became
+    /// terminal before `terminal_before`, and it was admitted before
+    /// `admitted_before` (callers pass a time at least the idempotency window ago).
+    /// Never touches non-terminal deliveries, sequence counters, local admission
+    /// order or audit events. Adds one audit event with the count and the
+    /// `origin_seq` ranges, never content, at wall time `at` — only when it removed at
+    /// least one message (SPEC §8, b7513bd).
+    fn prune(
+        &mut self,
+        terminal_before: WallMs,
+        admitted_before: WallMs,
+        max: u64,
+        at: WallMs,
+    ) -> Result<PruneReport, StoreError>;
+}
+
+/// What a retention pass removed.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PruneReport {
+    pub messages: u64,
+    /// Removed `origin_seq` range (lowest, highest) per (swarm, origin node).
+    pub ranges: Vec<(SwarmId, NodeId, Seq, Seq)>,
 }
 
 /// One compare-and-set delivery change inside [`OutboxStore::apply`].
@@ -188,6 +215,9 @@ pub struct TransitionWrite {
     /// A new lease: the epoch (current + 1) and the driver that holds it.
     pub lease: Option<(LeaseEpoch, DriverRef)>,
     pub audit: AuditEvent,
+    /// Effective wall time of the change; stores record it as the time a delivery
+    /// became terminal (retention, SPEC §8).
+    pub at: WallMs,
 }
 
 /// The delivery table derived from the ledger (transactional outbox).
@@ -200,6 +230,10 @@ pub trait OutboxStore {
         swarm: &SwarmId,
         states: &[DeliveryState],
     ) -> Result<Vec<DeliveryRecord>, StoreError>;
+
+    /// `queued` and `dispatching` deliveries of every swarm whose `expires_at` is at
+    /// or before `now`, in local admission order (stores index `expires_at`).
+    fn deliveries_due(&self, now: WallMs) -> Result<Vec<DeliveryRecord>, StoreError>;
 
     /// Applies every write in one transaction, all or nothing: each is a compare-and-set
     /// on status and lease epoch (any mismatch fails the whole call with
@@ -221,9 +255,14 @@ pub trait OutboxStore {
         recipient: &MemberId,
     ) -> Result<std::collections::BTreeMap<MemberId, u64>, StoreError>;
 
-    /// Writes an audit event for `id` that changes no state, such as a `driver.report`
-    /// refused with `conflict` on a terminal delivery (SPEC §7.1).
-    fn write_audit(&mut self, id: &DeliveryId, audit: AuditEvent) -> Result<(), StoreError>;
+    /// Writes an audit event for `id`, at wall time `at`, that changes no state, such
+    /// as a `driver.report` refused with `conflict` on a terminal delivery (SPEC §7.1).
+    fn write_audit(
+        &mut self,
+        id: &DeliveryId,
+        audit: AuditEvent,
+        at: WallMs,
+    ) -> Result<(), StoreError>;
 }
 
 /// The driver principal that holds or last held a lease, with the `idempotent_deliver`
@@ -278,6 +317,8 @@ pub struct OperationRecord {
     pub key: OperationKey,
     pub params_digest: [u8; 32],
     pub result: Vec<u8>,
+    /// Wall time of the operation; also the time of the audit event written with it.
+    pub at: WallMs,
 }
 
 /// A registered swarm (SPEC §7.1 `swarm.register`). `locator` is opaque.

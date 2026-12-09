@@ -11,6 +11,7 @@ publish.workspace = true
 swarm-kernel-core.workspace = true
 swarm-kernel-proto.workspace = true
 swarm-kernel-server.workspace = true
+swarm-kernel-store = { workspace = true, features = ["test-fixtures"] }
 serde_json.workspace = true
 
 [lints]

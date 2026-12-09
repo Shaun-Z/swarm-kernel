@@ -126,8 +126,13 @@ fn collect(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
     Ok(())
 }
 
-/// Runs one vector.
+/// Runs one vector; service-layer vectors run on [`MemoryStore`](crate::store::MemoryStore).
 pub fn run(vector: &Vector) -> Verdict {
+    run_with::<crate::store::MemoryStore>(vector)
+}
+
+/// Runs one vector; service-layer vectors run on the store backend `S`.
+pub fn run_with<S: crate::backend::FixtureStore>(vector: &Vector) -> Verdict {
     if !matches!(vector.applies_to.as_str(), "kernel" | "both") {
         return Verdict::Deferred("applies to the client only");
     }
@@ -136,14 +141,14 @@ pub fn run(vector: &Vector) -> Verdict {
         "handshake" => run_handshake(vector),
         "errors" => match run_errors(vector) {
             Some(r) => r,
-            None => match crate::vectors_service::run(vector) {
+            None => match crate::vectors_service::run::<S>(vector) {
                 Some(r) => r,
                 None => return Verdict::Deferred("no service-layer adapter for this vector id"),
             },
         },
         "state-machine" => run_state_machine(vector),
         "driver" if single_delivery_cases(&vector.input) => run_driver_cases(vector),
-        "policy" | "message" | "driver" => match crate::vectors_service::run(vector) {
+        "policy" | "message" | "driver" => match crate::vectors_service::run::<S>(vector) {
             Some(r) => r,
             None => return Verdict::Deferred("no service-layer adapter for this vector id"),
         },
@@ -207,11 +212,19 @@ impl fmt::Display for Summary {
     }
 }
 
-/// Loads and runs every vector below `dir`.
+/// Loads and runs every vector below `dir` (service layer on `MemoryStore`).
 pub fn run_all(dir: &Path) -> Result<Summary, String> {
+    run_all_with::<crate::store::MemoryStore>(dir)
+}
+
+/// Loads and runs every vector below `dir`, the service layer on backend `S`.
+pub fn run_all_with<S: crate::backend::FixtureStore>(dir: &Path) -> Result<Summary, String> {
     let vectors = load_all(dir)?;
     Ok(Summary {
-        results: vectors.iter().map(|v| (v.id.clone(), run(v))).collect(),
+        results: vectors
+            .iter()
+            .map(|v| (v.id.clone(), run_with::<S>(v)))
+            .collect(),
     })
 }
 

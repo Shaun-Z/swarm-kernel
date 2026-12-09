@@ -36,7 +36,7 @@ impl<S: Store> Service<S> {
                 created: false,
             })?;
             // Record the operation so a reuse with other params is a conflict.
-            let op = Self::operation(key, digest, &result)?;
+            let op = self.operation(key, digest, &result)?;
             self.store.apply(&[], Some(op))?;
             self.committed()?;
             return Ok((result, Vec::new()));
@@ -57,7 +57,7 @@ impl<S: Store> Service<S> {
             locator: locator.to_owned(),
             team_id: team,
         };
-        let op = Self::operation(key, digest, &result)?;
+        let op = self.operation(key, digest, &result)?;
         self.store.register_swarm(record, caller.principal, op)?;
         self.committed()?;
         Ok((result, Vec::new()))
@@ -96,7 +96,7 @@ impl<S: Store> Service<S> {
             policy: canonical,
             committed_at: self.now(),
         };
-        let op = Self::operation(key, digest, &result)?;
+        let op = self.operation(key, digest, &result)?;
         self.store.commit_policy(record, op)?;
         self.committed()?;
         Ok((result, Vec::new()))
@@ -161,7 +161,7 @@ impl<S: Store> Service<S> {
             driver,
             binding: serde_json::to_vec(&p.binding).map_err(|_| KernelError::Internal)?,
         };
-        let op = Self::operation(key, digest, &result)?;
+        let op = self.operation(key, digest, &result)?;
         self.store.bind_session(record, op)?;
         self.committed()?;
         // The member's queued work is now leasable through this driver.

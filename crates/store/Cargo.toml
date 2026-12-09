@@ -1,0 +1,25 @@
+[package]
+name = "swarm-kernel-store"
+description = "Durable SQLite store of the swarm communication kernel: the ledger, the transactional outbox and control state behind the core store traits."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+swarm-kernel-core.workspace = true
+rusqlite.workspace = true
+
+[features]
+# Fixture seeders and table dumps for tests. Enabled only by swarm-kernel-testkit;
+# never by a production crate.
+test-fixtures = []
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+swarm-kernel-testkit = { path = "../testkit" }
+swarm-kernel-server = { path = "../server" }
+serde_json.workspace = true

@@ -1,0 +1,1525 @@
+//! The durable SQLite store of the swarm communication kernel (ADR 034151 §5): the
+//! append-only ledger, the transactional outbox and the control state, behind the
+//! store traits of `swarm_kernel_core::traits`.
+//!
+//! - One database file in a directory the caller passes; the crate never picks a
+//!   path. On Unix the directory must be a real, owner-only directory.
+//! - WAL, `synchronous=FULL`, `fullfsync` on macOS, foreign keys on.
+//! - Every trait method is one `BEGIN IMMEDIATE` transaction: either all of its rows
+//!   (state, audit event, operation record, lane order) commit, or none do.
+//! - Schema versions move forward only (`user_version`); a newer database is refused.
+//! - Integrity failures are reported as [`StoreError::Corrupt`], never repaired by
+//!   discarding rows. Errors carry no message content, tokens or paths.
+//!
+//! Calls are blocking; the threading model belongs to the transport (P1-8).
+
+mod codec;
+mod schema;
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use swarm_kernel_core::delivery::{DeliveryState, DeliveryStatus, lease_open_after};
+use swarm_kernel_core::ids::{
+    DeliveryId, MemberId, MessageId, NodeId, ProjectId, Seq, SessionId, SwarmId, TeamId,
+};
+use swarm_kernel_core::traits::{
+    Admission, AdmitOutcome, AuditEvent, ControlStore, DeliveryRecord, FaultInjector, LedgerStore,
+    MessageStore, OperationKey, OperationRecord, OutboxStore, PolicyRecord, PrincipalRef,
+    PruneReport, SessionRecord, StoreError, StoredMessage, SwarmRecord, TransitionWrite, WallMs,
+};
+
+use codec::{Row, corrupt, int, parse, principal, sql_err, uint};
+
+pub use schema::VERSION as SCHEMA_VERSION;
+
+/// An audit row as tests see it: `(at, swarm, delivery_id, kind)`.
+pub type AuditView = (u64, Option<String>, Option<String>, String);
+
+/// The database file name inside the directory passed to [`SqliteStore::open`].
+pub const DB_FILE: &str = "ledger.sqlite3";
+
+/// Failpoints: `<method>` before the transaction begins, the inner points while it
+/// is open (a fault there rolls the whole transaction back), and `<method>.commit`
+/// right before `COMMIT`.
+pub mod points {
+    pub const ADMIT: &str = "store.admit";
+    pub const ADMIT_AFTER_SEQ: &str = "store.admit.after_seq";
+    pub const ADMIT_AFTER_MESSAGE: &str = "store.admit.after_message";
+    pub const ADMIT_AFTER_DELIVERY: &str = "store.admit.after_delivery";
+    pub const ADMIT_AFTER_AUDIT: &str = "store.admit.after_audit";
+    pub const ADMIT_COMMIT: &str = "store.admit.commit";
+    pub const APPLY: &str = "store.apply";
+    pub const APPLY_AFTER_CAS: &str = "store.apply.after_cas";
+    pub const APPLY_AFTER_AUDIT: &str = "store.apply.after_audit";
+    pub const APPLY_COMMIT: &str = "store.apply.commit";
+    pub const AUDIT: &str = "store.audit";
+    pub const AUDIT_COMMIT: &str = "store.audit.commit";
+    pub const REGISTER_SWARM: &str = "store.register_swarm";
+    pub const REGISTER_AFTER_SWARM: &str = "store.register_swarm.after_swarm";
+    pub const REGISTER_COMMIT: &str = "store.register_swarm.commit";
+    pub const COMMIT_POLICY: &str = "store.commit_policy";
+    pub const POLICY_AFTER_CAS: &str = "store.commit_policy.after_cas";
+    pub const POLICY_COMMIT: &str = "store.commit_policy.commit";
+    pub const BIND_SESSION: &str = "store.bind_session";
+    pub const BIND_AFTER_EPOCH: &str = "store.bind_session.after_epoch";
+    pub const BIND_COMMIT: &str = "store.bind_session.commit";
+    pub const PRUNE: &str = "store.prune";
+    pub const PRUNE_COMMIT: &str = "store.prune.commit";
+    /// Simulated integrity failure: when it fires, the call fails with `Corrupt`.
+    pub const INTEGRITY: &str = "store.integrity";
+
+    /// Every point inside a write transaction, for crash matrices.
+    pub const WRITE_POINTS: [&str; 22] = [
+        ADMIT,
+        ADMIT_AFTER_SEQ,
+        ADMIT_AFTER_MESSAGE,
+        ADMIT_AFTER_DELIVERY,
+        ADMIT_AFTER_AUDIT,
+        ADMIT_COMMIT,
+        APPLY,
+        APPLY_AFTER_CAS,
+        APPLY_AFTER_AUDIT,
+        APPLY_COMMIT,
+        AUDIT,
+        AUDIT_COMMIT,
+        REGISTER_SWARM,
+        REGISTER_AFTER_SWARM,
+        REGISTER_COMMIT,
+        COMMIT_POLICY,
+        POLICY_AFTER_CAS,
+        POLICY_COMMIT,
+        BIND_SESSION,
+        BIND_AFTER_EPOCH,
+        BIND_COMMIT,
+        PRUNE,
+    ];
+}
+
+/// Why the store could not be opened.
+#[derive(Debug, PartialEq, Eq)]
+pub enum OpenError {
+    /// The directory is missing, not a directory, a symlink, or not owner-only.
+    UnsafeDirectory(&'static str),
+    /// An existing database file (or its `-wal`/`-shm`) is a symlink, not a regular
+    /// file, or grants group or other access.
+    UnsafeFile(&'static str),
+    /// The database was written by a newer kernel (`user_version` above ours).
+    NewerVersion(u32),
+    /// The integrity check failed, or the file is not a database.
+    Corrupt,
+    /// SQLite or the file system refused; no details are exposed.
+    Unavailable,
+}
+
+impl std::fmt::Display for OpenError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            OpenError::UnsafeDirectory(why) => write!(f, "unsafe store directory: {why}"),
+            OpenError::UnsafeFile(why) => write!(f, "unsafe database file: {why}"),
+            OpenError::NewerVersion(v) => write!(f, "database schema version {v} is newer"),
+            OpenError::Corrupt => f.write_str("the database failed an integrity check"),
+            OpenError::Unavailable => f.write_str("the database could not be opened"),
+        }
+    }
+}
+
+impl std::error::Error for OpenError {}
+
+impl From<StoreError> for OpenError {
+    fn from(e: StoreError) -> Self {
+        match e {
+            StoreError::Corrupt => OpenError::Corrupt,
+            _ => OpenError::Unavailable,
+        }
+    }
+}
+
+/// The SQLite store.
+pub struct SqliteStore {
+    conn: Connection,
+    faults: Arc<dyn FaultInjector>,
+    path: PathBuf,
+}
+
+impl std::fmt::Debug for SqliteStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SqliteStore").finish_non_exhaustive()
+    }
+}
+
+#[cfg(unix)]
+fn check_directory(dir: &Path) -> Result<(), OpenError> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+    let meta = std::fs::symlink_metadata(dir).map_err(|_| OpenError::UnsafeDirectory("missing"))?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(OpenError::UnsafeDirectory("not a real directory"));
+    }
+    if meta.permissions().mode() & 0o077 != 0 {
+        return Err(OpenError::UnsafeDirectory("group or other access"));
+    }
+    // The owner must be this process's user: a file we create carries our uid. The
+    // probe name is unique and created with `create_new`, so an existing file is
+    // never touched; only the file created here is removed.
+    static PROBE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let mut created = None;
+    for _ in 0..16 {
+        let n = PROBE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let probe = dir.join(format!(
+            ".swarm-kernel-owner-probe-{}-{n}",
+            std::process::id()
+        ));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&probe)
+        {
+            Ok(file) => {
+                created = Some((probe, file));
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return Err(OpenError::UnsafeDirectory("not writable")),
+        }
+    }
+    let (probe, file) = created.ok_or(OpenError::UnsafeDirectory("not writable"))?;
+    let ours = file.metadata().map(|m| m.uid());
+    drop(file);
+    let _ = std::fs::remove_file(&probe);
+    if ours.map_err(|_| OpenError::Unavailable)? != meta.uid() {
+        return Err(OpenError::UnsafeDirectory("owned by another user"));
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn check_directory(dir: &Path) -> Result<(), OpenError> {
+    // Windows ACL checks belong to the platform crate (P1-8); require a directory.
+    let meta = std::fs::symlink_metadata(dir).map_err(|_| OpenError::UnsafeDirectory("missing"))?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(OpenError::UnsafeDirectory("not a real directory"));
+    }
+    Ok(())
+}
+
+/// Refuses an existing database file, or its `-wal`/`-shm`, that is a symlink, not a
+/// regular file, or (on Unix) grants group or other access. Missing files are fine.
+fn check_files(db: &Path) -> Result<(), OpenError> {
+    for suffix in ["", "-wal", "-shm"] {
+        let path = PathBuf::from(format!("{}{suffix}", db.display()));
+        let meta = match std::fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return Err(OpenError::Unavailable),
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(OpenError::UnsafeFile("not a regular file"));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if meta.permissions().mode() & 0o077 != 0 {
+                return Err(OpenError::UnsafeFile("group or other access"));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn create_owner_only(path: &Path) -> Result<(), OpenError> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(path)
+        .map(drop)
+        .map_err(|_| OpenError::Unavailable)
+}
+
+#[cfg(not(unix))]
+fn create_owner_only(_path: &Path) -> Result<(), OpenError> {
+    Ok(())
+}
+
+impl SqliteStore {
+    /// Opens or creates the database in `dir`, migrating it forward.
+    pub fn open(dir: &Path, faults: Arc<dyn FaultInjector>) -> Result<Self, OpenError> {
+        check_directory(dir)?;
+        let path = dir.join(DB_FILE);
+        check_files(&path)?;
+        create_owner_only(&path)?;
+        let conn = Connection::open(&path).map_err(|e| OpenError::from(sql_err(&e)))?;
+        let mut store = Self { conn, faults, path };
+        store.configure()?;
+        store.migrate()?;
+        store.integrity()?;
+        Ok(store)
+    }
+
+    /// The database file.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// The directory the store was opened in.
+    pub fn dir(&self) -> Option<&Path> {
+        self.path.parent()
+    }
+
+    /// The fault injector, for reopening the same store.
+    pub fn faults(&self) -> Arc<dyn FaultInjector> {
+        self.faults.clone()
+    }
+
+    fn configure(&self) -> Result<(), OpenError> {
+        let c = &self.conn;
+        let mode: String = c
+            .query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0))
+            .map_err(|e| OpenError::from(sql_err(&e)))?;
+        if !mode.eq_ignore_ascii_case("wal") {
+            return Err(OpenError::Unavailable);
+        }
+        let pragmas = [
+            "PRAGMA synchronous=FULL",
+            "PRAGMA foreign_keys=ON",
+            "PRAGMA busy_timeout=5000",
+            #[cfg(target_os = "macos")]
+            "PRAGMA fullfsync=ON",
+            #[cfg(target_os = "macos")]
+            "PRAGMA checkpoint_fullfsync=ON",
+        ];
+        for p in pragmas {
+            c.execute_batch(p)
+                .map_err(|e| OpenError::from(sql_err(&e)))?;
+        }
+        Ok(())
+    }
+
+    fn migrate(&mut self) -> Result<(), OpenError> {
+        let version: u32 = self
+            .conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .map_err(|e| OpenError::from(sql_err(&e)))?;
+        if version > schema::VERSION {
+            return Err(OpenError::NewerVersion(version));
+        }
+        let pending = schema::MIGRATIONS
+            .iter()
+            .enumerate()
+            .skip(usize::try_from(version).map_err(|_| OpenError::Unavailable)?);
+        for (i, sql) in pending {
+            let next = u32::try_from(i)
+                .ok()
+                .and_then(|i| i.checked_add(1))
+                .ok_or(OpenError::Unavailable)?;
+            let tx = self
+                .conn
+                .transaction_with_behavior(TransactionBehavior::Exclusive)
+                .map_err(|e| OpenError::from(sql_err(&e)))?;
+            tx.execute_batch(sql)
+                .map_err(|e| OpenError::from(sql_err(&e)))?;
+            tx.execute_batch(&format!("PRAGMA user_version={next}"))
+                .map_err(|e| OpenError::from(sql_err(&e)))?;
+            tx.commit().map_err(|e| OpenError::from(sql_err(&e)))?;
+        }
+        Ok(())
+    }
+
+    /// `PRAGMA quick_check`: anything but `ok` is corruption.
+    fn integrity(&self) -> Result<(), OpenError> {
+        let result: String = self
+            .conn
+            .query_row("PRAGMA quick_check", [], |r| r.get(0))
+            .map_err(|e| OpenError::from(sql_err(&e)))?;
+        if result == "ok" {
+            Ok(())
+        } else {
+            Err(OpenError::Corrupt)
+        }
+    }
+
+    /// Settings as observed from SQLite, for verification evidence.
+    pub fn pragmas(&self) -> Result<Vec<(String, String)>, StoreError> {
+        let mut out = Vec::new();
+        for name in [
+            "journal_mode",
+            "synchronous",
+            "foreign_keys",
+            "user_version",
+        ] {
+            let v: String = self
+                .conn
+                .query_row(&format!("PRAGMA {name}"), [], |r| {
+                    r.get::<_, rusqlite::types::Value>(0)
+                        .map(|v| format!("{v:?}"))
+                })
+                .map_err(|e| sql_err(&e))?;
+            out.push((name.to_owned(), v));
+        }
+        Ok(out)
+    }
+
+    /// A checkpoint of the WAL into the database file (maintenance).
+    pub fn checkpoint(&self) -> Result<(), StoreError> {
+        self.conn
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")
+            .map_err(|e| sql_err(&e))
+    }
+
+    fn check_integrity_point(&self) -> Result<(), StoreError> {
+        self.faults
+            .check(points::INTEGRITY)
+            .map_err(|_| StoreError::Corrupt)
+    }
+
+    fn read<T>(
+        &self,
+        f: impl FnOnce(&Connection) -> Result<T, StoreError>,
+    ) -> Result<T, StoreError> {
+        self.check_integrity_point()?;
+        f(&self.conn)
+    }
+
+    /// Runs `f` in one `BEGIN IMMEDIATE` transaction. `point` fires before it begins
+    /// and `commit` right before `COMMIT`; any error rolls everything back.
+    fn write<T>(
+        &mut self,
+        point: &'static str,
+        commit: &'static str,
+        f: impl FnOnce(&Transaction<'_>, &dyn FaultInjector) -> Result<T, StoreError>,
+    ) -> Result<T, StoreError> {
+        self.check_integrity_point()?;
+        self.faults.check(point)?;
+        let faults = self.faults.clone();
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| sql_err(&e))?;
+        let out = f(&tx, faults.as_ref())?;
+        faults.check(commit)?;
+        tx.commit().map_err(|e| sql_err(&e))?;
+        Ok(out)
+    }
+}
+
+// ---------------------------------------------------------------- helpers
+
+fn counter_next(tx: &Transaction<'_>, name: &str) -> Result<u64, StoreError> {
+    let current: Option<i64> = tx
+        .query_row("SELECT value FROM counters WHERE name = ?1", [name], |r| {
+            r.get(0)
+        })
+        .optional()
+        .map_err(|e| sql_err(&e))?;
+    let next = uint(current.unwrap_or(0))?
+        .checked_add(1)
+        .ok_or(StoreError::Exhausted)?;
+    tx.execute(
+        "INSERT INTO counters (name, value) VALUES (?1, ?2)
+         ON CONFLICT (name) DO UPDATE SET value = excluded.value",
+        params![name, int(next)?],
+    )
+    .map_err(|e| sql_err(&e))?;
+    Ok(next)
+}
+
+/// Context of an audit row: the transaction's wall time (kernel clock), its swarm and
+/// its delivery.
+struct AuditCtx<'a> {
+    at: WallMs,
+    swarm: Option<&'a SwarmId>,
+    delivery: Option<&'a DeliveryId>,
+}
+
+fn push_audit(
+    tx: &Transaction<'_>,
+    ctx: AuditCtx<'_>,
+    audit: &AuditEvent,
+) -> Result<(), StoreError> {
+    tx.execute(
+        "INSERT INTO audit (at, swarm, delivery_id, kind, detail) VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![
+            int(ctx.at.0)?,
+            ctx.swarm.map(ToString::to_string),
+            ctx.delivery.map(ToString::to_string),
+            audit.kind,
+            audit.detail
+        ],
+    )
+    .map_err(|e| sql_err(&e))
+    .map(drop)
+}
+
+fn record_operation(tx: &Transaction<'_>, op: &OperationRecord) -> Result<(), StoreError> {
+    let inserted = tx
+        .execute(
+            "INSERT INTO operations (principal, method, operation_id, params_digest, result, at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT DO NOTHING",
+            params![
+                principal(&op.key.principal),
+                op.key.method,
+                op.key.operation_id.as_str(),
+                &op.params_digest[..],
+                op.result,
+                int(op.at.0)?
+            ],
+        )
+        .map_err(|e| sql_err(&e))?;
+    if inserted == 1 {
+        Ok(())
+    } else {
+        Err(StoreError::Conflict)
+    }
+}
+
+const DELIVERY_COLUMNS: &str = "delivery_id, swarm, node, seq, sender, recipient, state,
+    outcome_unknown, lease_epoch, lease_open, holder, holder_idempotent, expires_at,
+    admission_order";
+
+fn query_deliveries(
+    c: &Connection,
+    sql_tail: &str,
+    args: &[&dyn rusqlite::ToSql],
+) -> Result<Vec<DeliveryRecord>, StoreError> {
+    let sql = format!("SELECT {DELIVERY_COLUMNS} FROM deliveries {sql_tail}");
+    let mut stmt = c.prepare(&sql).map_err(|e| sql_err(&e))?;
+    let rows = stmt
+        .query_map(args, |r| Ok(Row::delivery(r)))
+        .map_err(|e| sql_err(&e))?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row.map_err(|e| sql_err(&e))??);
+    }
+    Ok(out)
+}
+
+fn delivery_by_id(c: &Connection, id: &DeliveryId) -> Result<Option<DeliveryRecord>, StoreError> {
+    Ok(
+        query_deliveries(c, "WHERE delivery_id = ?1", &[&id.to_string()])?
+            .into_iter()
+            .next(),
+    )
+}
+
+fn stored_message(c: &Connection, d: DeliveryRecord) -> Result<StoredMessage, StoreError> {
+    let m = d.message_id;
+    let (admitted_at, content): (i64, Vec<u8>) = c
+        .query_row(
+            "SELECT admitted_at, content FROM messages WHERE swarm = ?1 AND node = ?2 AND seq = ?3",
+            params![
+                m.swarm.to_string(),
+                m.origin_node.to_string(),
+                int(m.origin_seq.get())?
+            ],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .map_err(|e| sql_err(&e))?;
+    Ok(StoredMessage {
+        delivery: d,
+        admitted_at: WallMs(uint(admitted_at)?),
+        content,
+    })
+}
+
+fn insert_delivery(
+    tx: &Transaction<'_>,
+    d: &DeliveryRecord,
+    terminal_at: Option<WallMs>,
+) -> Result<(), StoreError> {
+    let m = d.message_id;
+    tx.execute(
+        &format!(
+            "INSERT INTO deliveries ({DELIVERY_COLUMNS}, terminal_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)"
+        ),
+        params![
+            d.delivery_id.to_string(),
+            m.swarm.to_string(),
+            m.origin_node.to_string(),
+            int(m.origin_seq.get())?,
+            d.sender.as_str(),
+            d.recipient.as_str(),
+            d.status.state.as_str(),
+            d.status.outcome_unknown,
+            int(d.lease_epoch)?,
+            d.lease_open,
+            d.lease_holder.map(|h| h.driver.to_string()),
+            d.lease_holder.is_some_and(|h| h.idempotent_deliver),
+            int(d.expires_at.0)?,
+            int(d.admission_order)?,
+            terminal_at.map(|t| int(t.0)).transpose()?,
+        ],
+    )
+    .map_err(|e| sql_err(&e))
+    .map(drop)
+}
+
+// ---------------------------------------------------------------- ledger
+
+impl LedgerStore for SqliteStore {
+    fn admit(&mut self, a: Admission) -> Result<AdmitOutcome, StoreError> {
+        self.write(points::ADMIT, points::ADMIT_COMMIT, |tx, faults| {
+            let key = (a.swarm.to_string(), a.sender.as_str().to_owned(), a.idempotency_key.as_str().to_owned());
+            let existing: Option<(Vec<u8>, String, i64, String, i64)> = tx
+                .query_row(
+                    "SELECT fingerprint, node, seq, delivery_id, admitted_at FROM idempotency
+                     WHERE swarm = ?1 AND sender = ?2 AND key = ?3",
+                    params![key.0, key.1, key.2],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                )
+                .optional()
+                .map_err(|e| sql_err(&e))?;
+            if let Some((fp, node, seq, dlv, at)) = existing
+                && WallMs(uint(at)?) >= a.remember_since
+            {
+                if fp != a.fingerprint.0 {
+                    return Ok(AdmitOutcome::FingerprintConflict);
+                }
+                return Ok(AdmitOutcome::Duplicate {
+                    message_id: MessageId {
+                        swarm: a.swarm,
+                        origin_node: parse(&node)?,
+                        origin_seq: Seq::new(uint(seq)?).map_err(|_| StoreError::Corrupt)?,
+                    },
+                    delivery_id: parse(&dlv)?,
+                });
+            }
+            if !within_limits(tx, &a)? {
+                return Ok(AdmitOutcome::QueueFull);
+            }
+            let swarm = a.swarm.to_string();
+            let node = a.origin_node.to_string();
+            let last: Option<i64> = tx
+                .query_row(
+                    "SELECT last FROM seqs WHERE swarm = ?1 AND node = ?2",
+                    params![swarm, node],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| sql_err(&e))?;
+            let seq = match last {
+                None => Seq::FIRST,
+                Some(l) => Seq::new(uint(l)?)
+                    .map_err(|_| StoreError::Corrupt)?
+                    .next()
+                    .ok_or(StoreError::Exhausted)?,
+            };
+            tx.execute(
+                "INSERT INTO seqs (swarm, node, last) VALUES (?1, ?2, ?3)
+                 ON CONFLICT (swarm, node) DO UPDATE SET last = excluded.last",
+                params![swarm, node, int(seq.get())?],
+            )
+            .map_err(|e| sql_err(&e))?;
+            faults.check(points::ADMIT_AFTER_SEQ)?;
+            let message_id = MessageId {
+                swarm: a.swarm,
+                origin_node: a.origin_node,
+                origin_seq: seq,
+            };
+            tx.execute(
+                "INSERT INTO messages (swarm, node, seq, delivery_id, admitted_at, content)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    swarm,
+                    node,
+                    int(seq.get())?,
+                    a.delivery_id.to_string(),
+                    int(a.admitted_at.0)?,
+                    a.content
+                ],
+            )
+            .map_err(|e| sql_err(&e))?;
+            faults.check(points::ADMIT_AFTER_MESSAGE)?;
+            let order = counter_next(tx, "admission_order")?;
+            // `admitted` → `queued` in the same transaction (SPEC §7.1 admission).
+            let record = DeliveryRecord {
+                delivery_id: a.delivery_id,
+                message_id,
+                sender: a.sender.clone(),
+                recipient: a.recipient.clone(),
+                status: DeliveryStatus::new(DeliveryState::Queued, false),
+                lease_epoch: 0,
+                lease_open: false,
+                lease_holder: None,
+                admission_order: order,
+                expires_at: a.expires_at,
+            };
+            insert_delivery(tx, &record, None)?;
+            faults.check(points::ADMIT_AFTER_DELIVERY)?;
+            tx.execute(
+                "INSERT INTO idempotency (swarm, sender, key, fingerprint, node, seq, delivery_id, admitted_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                 ON CONFLICT (swarm, sender, key) DO UPDATE SET fingerprint = excluded.fingerprint,
+                   node = excluded.node, seq = excluded.seq, delivery_id = excluded.delivery_id,
+                   admitted_at = excluded.admitted_at",
+                params![
+                    key.0,
+                    key.1,
+                    key.2,
+                    &a.fingerprint.0[..],
+                    node,
+                    int(seq.get())?,
+                    a.delivery_id.to_string(),
+                    int(a.admitted_at.0)?
+                ],
+            )
+            .map_err(|e| sql_err(&e))?;
+            push_audit(
+                tx,
+                AuditCtx {
+                    at: a.admitted_at,
+                    swarm: Some(&a.swarm),
+                    delivery: Some(&a.delivery_id),
+                },
+                &AuditEvent {
+                    kind: "message.admitted",
+                    detail: String::new(),
+                },
+            )?;
+            faults.check(points::ADMIT_AFTER_AUDIT)?;
+            Ok(AdmitOutcome::Admitted {
+                message_id,
+                delivery_id: a.delivery_id,
+            })
+        })
+    }
+
+    fn last_seq(&self, swarm: &SwarmId, node: &NodeId) -> Result<Option<Seq>, StoreError> {
+        self.read(|c| {
+            let last: Option<i64> = c
+                .query_row(
+                    "SELECT last FROM seqs WHERE swarm = ?1 AND node = ?2",
+                    params![swarm.to_string(), node.to_string()],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| sql_err(&e))?;
+            last.map(|l| Seq::new(uint(l)?).map_err(|_| StoreError::Corrupt))
+                .transpose()
+        })
+    }
+
+    fn prune(
+        &mut self,
+        terminal_before: WallMs,
+        admitted_before: WallMs,
+        max: u64,
+        at: WallMs,
+    ) -> Result<PruneReport, StoreError> {
+        self.write(points::PRUNE, points::PRUNE_COMMIT, |tx, _| {
+            let doomed: Vec<(String, String, String, i64)> = {
+                let mut stmt = tx
+                    .prepare(
+                        "SELECT d.delivery_id, d.swarm, d.node, d.seq FROM deliveries d
+                         JOIN messages m ON m.swarm = d.swarm AND m.node = d.node AND m.seq = d.seq
+                         WHERE d.terminal_at IS NOT NULL AND d.terminal_at < ?1
+                           AND m.admitted_at < ?2
+                         ORDER BY d.terminal_at, d.admission_order
+                         LIMIT ?3",
+                    )
+                    .map_err(|e| sql_err(&e))?;
+                let rows = stmt
+                    .query_map(
+                        params![int(terminal_before.0)?, int(admitted_before.0)?, int(max)?],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                    )
+                    .map_err(|e| sql_err(&e))?;
+                rows.collect::<Result<_, _>>().map_err(|e| sql_err(&e))?
+            };
+            let mut ranges: BTreeMap<(SwarmId, NodeId), (Seq, Seq)> = BTreeMap::new();
+            for (dlv, swarm, node, seq) in &doomed {
+                tx.execute("DELETE FROM deliveries WHERE delivery_id = ?1", [dlv])
+                    .map_err(|e| sql_err(&e))?;
+                tx.execute(
+                    "DELETE FROM messages WHERE swarm = ?1 AND node = ?2 AND seq = ?3",
+                    params![swarm, node, seq],
+                )
+                .map_err(|e| sql_err(&e))?;
+                tx.execute("DELETE FROM idempotency WHERE delivery_id = ?1", [dlv])
+                    .map_err(|e| sql_err(&e))?;
+                let seq = Seq::new(uint(*seq)?).map_err(|_| StoreError::Corrupt)?;
+                let r = ranges
+                    .entry((parse(swarm)?, parse(node)?))
+                    .or_insert((seq, seq));
+                r.0 = r.0.min(seq);
+                r.1 = r.1.max(seq);
+            }
+            let report = PruneReport {
+                messages: u64::try_from(doomed.len()).map_err(|_| StoreError::Exhausted)?,
+                ranges: ranges
+                    .into_iter()
+                    .map(|((s, n), (lo, hi))| (s, n, lo, hi))
+                    .collect(),
+            };
+            // A pass that removed nothing writes no event (SPEC §8, b7513bd).
+            if report.messages > 0 {
+                push_audit(
+                    tx,
+                    AuditCtx {
+                        at,
+                        swarm: None,
+                        delivery: None,
+                    },
+                    &AuditEvent {
+                        kind: "retention.pruned",
+                        detail: prune_detail(&report),
+                    },
+                )?;
+            }
+            Ok(report)
+        })
+    }
+}
+
+/// The audit detail of a retention pass: counts and ranges, never content.
+pub fn prune_detail(report: &PruneReport) -> String {
+    let ranges: Vec<String> = report
+        .ranges
+        .iter()
+        .map(|(s, n, lo, hi)| format!("{s}/{n}:{}-{}", lo.get(), hi.get()))
+        .collect();
+    format!("{} messages; {}", report.messages, ranges.join(", "))
+}
+
+fn within_limits(tx: &Transaction<'_>, a: &Admission) -> Result<bool, StoreError> {
+    let count = |sql: &str, args: &[&dyn rusqlite::ToSql]| -> Result<u64, StoreError> {
+        let n: i64 = tx
+            .query_row(sql, args, |r| r.get(0))
+            .map_err(|e| sql_err(&e))?;
+        uint(n)
+    };
+    let open = "state IN ('queued', 'dispatching', 'uncertain')";
+    let swarm = a.swarm.to_string();
+    let checks = [
+        (
+            count(
+                &format!("SELECT COUNT(*) FROM deliveries WHERE {open}"),
+                &[],
+            )?,
+            a.limits.per_kernel,
+        ),
+        (
+            count(
+                &format!("SELECT COUNT(*) FROM deliveries WHERE {open} AND swarm = ?1"),
+                &[&swarm],
+            )?,
+            a.limits.per_swarm,
+        ),
+        (
+            count(
+                &format!(
+                    "SELECT COUNT(*) FROM deliveries WHERE {open} AND swarm = ?1 AND sender = ?2"
+                ),
+                &[&swarm, &a.sender.as_str()],
+            )?,
+            a.limits.per_sender,
+        ),
+        (
+            count(
+                &format!(
+                    "SELECT COUNT(*) FROM deliveries WHERE {open} AND swarm = ?1 AND recipient = ?2"
+                ),
+                &[&swarm, &a.recipient.as_str()],
+            )?,
+            a.limits.per_recipient,
+        ),
+    ];
+    Ok(checks.iter().all(|(n, cap)| *n < u64::from(*cap)))
+}
+
+impl MessageStore for SqliteStore {
+    fn message(&self, id: &MessageId) -> Result<Option<StoredMessage>, StoreError> {
+        self.read(|c| {
+            let d = query_deliveries(
+                c,
+                "WHERE swarm = ?1 AND node = ?2 AND seq = ?3",
+                &[
+                    &id.swarm.to_string(),
+                    &id.origin_node.to_string(),
+                    &int(id.origin_seq.get())?,
+                ],
+            )?
+            .into_iter()
+            .next();
+            d.map(|d| stored_message(c, d)).transpose()
+        })
+    }
+
+    fn messages_after(
+        &self,
+        swarm: &SwarmId,
+        after: Option<&MessageId>,
+    ) -> Result<Vec<StoredMessage>, StoreError> {
+        self.read(|c| {
+            let (node, seq) = match after {
+                Some(a) => (a.origin_node.to_string(), int(a.origin_seq.get())?),
+                None => (String::new(), 0),
+            };
+            let ds = query_deliveries(
+                c,
+                "WHERE swarm = ?1 AND (node > ?2 OR (node = ?2 AND seq > ?3)) ORDER BY node, seq",
+                &[&swarm.to_string(), &node, &seq],
+            )?;
+            ds.into_iter().map(|d| stored_message(c, d)).collect()
+        })
+    }
+}
+
+// ---------------------------------------------------------------- outbox
+
+impl OutboxStore for SqliteStore {
+    fn delivery(&self, id: &DeliveryId) -> Result<Option<DeliveryRecord>, StoreError> {
+        self.read(|c| delivery_by_id(c, id))
+    }
+
+    fn deliveries_in(
+        &self,
+        swarm: &SwarmId,
+        states: &[DeliveryState],
+    ) -> Result<Vec<DeliveryRecord>, StoreError> {
+        self.read(|c| {
+            let all = query_deliveries(
+                c,
+                "WHERE swarm = ?1 ORDER BY admission_order",
+                &[&swarm.to_string()],
+            )?;
+            Ok(all
+                .into_iter()
+                .filter(|d| states.contains(&d.status.state))
+                .collect())
+        })
+    }
+
+    fn deliveries_due(&self, now: WallMs) -> Result<Vec<DeliveryRecord>, StoreError> {
+        self.read(|c| {
+            query_deliveries(
+                c,
+                "WHERE state IN ('queued', 'dispatching') AND expires_at <= ?1
+                 ORDER BY admission_order",
+                &[&int(now.0)?],
+            )
+        })
+    }
+
+    fn lane_order(
+        &self,
+        swarm: &SwarmId,
+        recipient: &MemberId,
+    ) -> Result<BTreeMap<MemberId, u64>, StoreError> {
+        self.read(|c| {
+            let mut stmt = c
+                .prepare("SELECT sender, position FROM lanes WHERE swarm = ?1 AND recipient = ?2")
+                .map_err(|e| sql_err(&e))?;
+            let rows = stmt
+                .query_map(params![swarm.to_string(), recipient.as_str()], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+                })
+                .map_err(|e| sql_err(&e))?;
+            let mut out = BTreeMap::new();
+            for row in rows {
+                let (sender, pos) = row.map_err(|e| sql_err(&e))?;
+                out.insert(parse(&sender)?, uint(pos)?);
+            }
+            Ok(out)
+        })
+    }
+
+    fn apply(
+        &mut self,
+        writes: &[TransitionWrite],
+        operation: Option<OperationRecord>,
+    ) -> Result<(), StoreError> {
+        self.write(points::APPLY, points::APPLY_COMMIT, |tx, faults| {
+            for w in writes {
+                let record = delivery_by_id(tx, &w.delivery_id)?.ok_or(StoreError::Conflict)?;
+                if record.status != w.expected || record.lease_epoch != w.expected_lease {
+                    return Err(StoreError::Conflict);
+                }
+                let lease_open = lease_open_after(record.lease_open, w.expected.state, w.next.state);
+                let (epoch, holder) = match w.lease {
+                    Some((epoch, holder)) => (epoch.get(), Some(holder)),
+                    None => (record.lease_epoch, record.lease_holder),
+                };
+                let terminal_at = w.next.state.is_terminal().then_some(w.at);
+                tx.execute(
+                    "UPDATE deliveries SET state = ?2, outcome_unknown = ?3, lease_epoch = ?4,
+                       lease_open = ?5, holder = ?6, holder_idempotent = ?7,
+                       terminal_at = COALESCE(?8, terminal_at)
+                     WHERE delivery_id = ?1",
+                    params![
+                        w.delivery_id.to_string(),
+                        w.next.state.as_str(),
+                        w.next.outcome_unknown,
+                        int(epoch)?,
+                        lease_open,
+                        holder.map(|h| h.driver.to_string()),
+                        holder.is_some_and(|h| h.idempotent_deliver),
+                        terminal_at.map(|t| int(t.0)).transpose()?,
+                    ],
+                )
+                .map_err(|e| sql_err(&e))?;
+                if w.lease.is_some() {
+                    let position = counter_next(tx, "lease_order")?;
+                    let m = record.message_id;
+                    tx.execute(
+                        "INSERT INTO lanes (swarm, recipient, sender, position) VALUES (?1, ?2, ?3, ?4)
+                         ON CONFLICT (swarm, recipient, sender) DO UPDATE SET position = excluded.position",
+                        params![m.swarm.to_string(), record.recipient.as_str(), record.sender.as_str(), int(position)?],
+                    )
+                    .map_err(|e| sql_err(&e))?;
+                }
+                faults.check(points::APPLY_AFTER_CAS)?;
+                let ctx = AuditCtx {
+                    at: w.at,
+                    swarm: Some(&record.message_id.swarm),
+                    delivery: Some(&w.delivery_id),
+                };
+                push_audit(tx, ctx, &w.audit)?;
+                faults.check(points::APPLY_AFTER_AUDIT)?;
+            }
+            if let Some(op) = &operation {
+                record_operation(tx, op)?;
+            }
+            Ok(())
+        })
+    }
+
+    fn write_audit(
+        &mut self,
+        id: &DeliveryId,
+        audit: AuditEvent,
+        at: WallMs,
+    ) -> Result<(), StoreError> {
+        self.write(points::AUDIT, points::AUDIT_COMMIT, |tx, _| {
+            let d = delivery_by_id(tx, id)?.ok_or(StoreError::Conflict)?;
+            let ctx = AuditCtx {
+                at,
+                swarm: Some(&d.message_id.swarm),
+                delivery: Some(id),
+            };
+            push_audit(tx, ctx, &audit)
+        })
+    }
+}
+
+// ---------------------------------------------------------------- control
+
+fn swarm_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<(String, String, String, String)> {
+    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+}
+
+fn swarm_record(row: (String, String, String, String)) -> Result<SwarmRecord, StoreError> {
+    Ok(SwarmRecord {
+        swarm_id: parse(&row.0)?,
+        project_id: parse::<ProjectId>(&row.1)?,
+        locator: row.2,
+        team_id: parse::<TeamId>(&row.3)?,
+    })
+}
+
+const SESSION_COLUMNS: &str = "session_id, swarm_id, member, epoch, driver, binding";
+
+fn session_record(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<SessionRecord, StoreError>> {
+    let (id, swarm, member, epoch, driver, binding): (
+        String,
+        String,
+        String,
+        i64,
+        String,
+        Vec<u8>,
+    ) = (
+        r.get(0)?,
+        r.get(1)?,
+        r.get(2)?,
+        r.get(3)?,
+        r.get(4)?,
+        r.get(5)?,
+    );
+    Ok((|| {
+        Ok(SessionRecord {
+            session_id: parse::<SessionId>(&id)?,
+            swarm: parse(&swarm)?,
+            member: parse(&member)?,
+            epoch: swarm_kernel_core::ids::Epoch::new(uint(epoch)?).map_err(|_| corrupt())?,
+            driver: parse(&driver)?,
+            binding,
+        })
+    })())
+}
+
+fn current_session_of(
+    c: &Connection,
+    swarm: &SwarmId,
+    member: &MemberId,
+) -> Result<Option<SessionRecord>, StoreError> {
+    c.query_row(
+        &format!(
+            "SELECT {SESSION_COLUMNS} FROM sessions WHERE swarm_id = ?1 AND member = ?2
+             ORDER BY epoch DESC LIMIT 1"
+        ),
+        params![swarm.to_string(), member.as_str()],
+        session_record,
+    )
+    .optional()
+    .map_err(|e| sql_err(&e))?
+    .transpose()
+}
+
+impl ControlStore for SqliteStore {
+    fn operation(&self, key: &OperationKey) -> Result<Option<OperationRecord>, StoreError> {
+        self.read(|c| {
+            let row: Option<(Vec<u8>, Vec<u8>, i64)> = c
+                .query_row(
+                    "SELECT params_digest, result, at FROM operations
+                     WHERE principal = ?1 AND method = ?2 AND operation_id = ?3",
+                    params![
+                        principal(&key.principal),
+                        key.method,
+                        key.operation_id.as_str()
+                    ],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()
+                .map_err(|e| sql_err(&e))?;
+            row.map(|(digest, result, at)| {
+                Ok(OperationRecord {
+                    key: key.clone(),
+                    params_digest: <[u8; 32]>::try_from(digest.as_slice())
+                        .map_err(|_| corrupt())?,
+                    result,
+                    at: WallMs(uint(at)?),
+                })
+            })
+            .transpose()
+        })
+    }
+
+    fn swarm(&self, id: &SwarmId) -> Result<Option<SwarmRecord>, StoreError> {
+        self.read(|c| {
+            c.query_row(
+                "SELECT swarm_id, project_id, locator, team_id FROM swarms WHERE swarm_id = ?1",
+                [id.to_string()],
+                swarm_row,
+            )
+            .optional()
+            .map_err(|e| sql_err(&e))?
+            .map(swarm_record)
+            .transpose()
+        })
+    }
+
+    fn swarms(&self) -> Result<Vec<SwarmRecord>, StoreError> {
+        self.read(|c| {
+            let mut stmt = c
+                .prepare(
+                    "SELECT swarm_id, project_id, locator, team_id FROM swarms ORDER BY swarm_id",
+                )
+                .map_err(|e| sql_err(&e))?;
+            let rows = stmt.query_map([], swarm_row).map_err(|e| sql_err(&e))?;
+            rows.map(|r| swarm_record(r.map_err(|e| sql_err(&e))?))
+                .collect()
+        })
+    }
+
+    fn swarm_by_key(
+        &self,
+        locator: &str,
+        team: &TeamId,
+    ) -> Result<Option<SwarmRecord>, StoreError> {
+        self.read(|c| {
+            c.query_row(
+                "SELECT swarm_id, project_id, locator, team_id FROM swarms
+                 WHERE locator = ?1 AND team_id = ?2",
+                params![locator, team.as_str()],
+                swarm_row,
+            )
+            .optional()
+            .map_err(|e| sql_err(&e))?
+            .map(swarm_record)
+            .transpose()
+        })
+    }
+
+    fn project_by_locator(&self, locator: &str) -> Result<Option<ProjectId>, StoreError> {
+        self.read(|c| {
+            let p: Option<String> = c
+                .query_row(
+                    "SELECT project_id FROM swarms WHERE locator = ?1 LIMIT 1",
+                    [locator],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| sql_err(&e))?;
+            p.map(|p| parse(&p)).transpose()
+        })
+    }
+
+    fn register_swarm(
+        &mut self,
+        swarm: SwarmRecord,
+        scope_to: PrincipalRef,
+        operation: OperationRecord,
+    ) -> Result<(), StoreError> {
+        self.write(points::REGISTER_SWARM, points::REGISTER_COMMIT, |tx, faults| {
+            let inserted = tx
+                .execute(
+                    "INSERT INTO swarms (swarm_id, project_id, locator, team_id) VALUES (?1, ?2, ?3, ?4)
+                     ON CONFLICT DO NOTHING",
+                    params![
+                        swarm.swarm_id.to_string(),
+                        swarm.project_id.to_string(),
+                        swarm.locator,
+                        swarm.team_id.as_str()
+                    ],
+                )
+                .map_err(|e| sql_err(&e))?;
+            if inserted != 1 {
+                return Err(StoreError::Conflict);
+            }
+            faults.check(points::REGISTER_AFTER_SWARM)?;
+            tx.execute(
+                "INSERT INTO grants (principal, swarm_id) VALUES (?1, ?2)",
+                params![principal(&scope_to), swarm.swarm_id.to_string()],
+            )
+            .map_err(|e| sql_err(&e))?;
+            push_audit(
+                tx,
+                AuditCtx {
+                    at: operation.at,
+                    swarm: Some(&swarm.swarm_id),
+                    delivery: None,
+                },
+                &AuditEvent {
+                    kind: "swarm.registered",
+                    detail: swarm.swarm_id.to_string(),
+                },
+            )?;
+            record_operation(tx, &operation)
+        })
+    }
+
+    fn granted_swarms(&self, who: PrincipalRef) -> Result<Vec<SwarmId>, StoreError> {
+        self.read(|c| {
+            let mut stmt = c
+                .prepare("SELECT swarm_id FROM grants WHERE principal = ?1")
+                .map_err(|e| sql_err(&e))?;
+            let rows = stmt
+                .query_map([principal(&who)], |r| r.get::<_, String>(0))
+                .map_err(|e| sql_err(&e))?;
+            rows.map(|r| parse(&r.map_err(|e| sql_err(&e))?)).collect()
+        })
+    }
+
+    fn policy(&self, swarm: &SwarmId) -> Result<Option<PolicyRecord>, StoreError> {
+        self.read(|c| {
+            let row: Option<(i64, String, String, Vec<u8>, i64)> = c
+                .query_row(
+                    "SELECT revision, digest, policy_digest, policy, committed_at FROM policies
+                     WHERE swarm_id = ?1",
+                    [swarm.to_string()],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                )
+                .optional()
+                .map_err(|e| sql_err(&e))?;
+            row.map(|(revision, digest, policy_digest, policy, at)| {
+                Ok(PolicyRecord {
+                    swarm: *swarm,
+                    revision: uint(revision)?,
+                    digest,
+                    policy_digest,
+                    policy,
+                    committed_at: WallMs(uint(at)?),
+                })
+            })
+            .transpose()
+        })
+    }
+
+    fn commit_policy(
+        &mut self,
+        policy: PolicyRecord,
+        operation: OperationRecord,
+    ) -> Result<(), StoreError> {
+        self.write(points::COMMIT_POLICY, points::POLICY_COMMIT, |tx, faults| {
+            let current: Option<i64> = tx
+                .query_row(
+                    "SELECT revision FROM policies WHERE swarm_id = ?1",
+                    [policy.swarm.to_string()],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| sql_err(&e))?;
+            let current = current.map(uint).transpose()?.unwrap_or(0);
+            if current.checked_add(1) != Some(policy.revision) {
+                return Err(StoreError::Conflict);
+            }
+            faults.check(points::POLICY_AFTER_CAS)?;
+            tx.execute(
+                "INSERT INTO policies (swarm_id, revision, digest, policy_digest, policy, committed_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT (swarm_id) DO UPDATE SET revision = excluded.revision,
+                   digest = excluded.digest, policy_digest = excluded.policy_digest,
+                   policy = excluded.policy, committed_at = excluded.committed_at",
+                params![
+                    policy.swarm.to_string(),
+                    int(policy.revision)?,
+                    policy.digest,
+                    policy.policy_digest,
+                    policy.policy,
+                    int(policy.committed_at.0)?
+                ],
+            )
+            .map_err(|e| sql_err(&e))?;
+            push_audit(
+                tx,
+                AuditCtx {
+                    at: operation.at,
+                    swarm: Some(&policy.swarm),
+                    delivery: None,
+                },
+                &AuditEvent {
+                    kind: "policy.committed",
+                    detail: format!("{} revision {}", policy.swarm, policy.revision),
+                },
+            )?;
+            record_operation(tx, &operation)
+        })
+    }
+
+    fn session(&self, id: &SessionId) -> Result<Option<SessionRecord>, StoreError> {
+        self.read(|c| {
+            c.query_row(
+                &format!("SELECT {SESSION_COLUMNS} FROM sessions WHERE session_id = ?1"),
+                [id.to_string()],
+                session_record,
+            )
+            .optional()
+            .map_err(|e| sql_err(&e))?
+            .transpose()
+        })
+    }
+
+    fn current_session(
+        &self,
+        swarm: &SwarmId,
+        member: &MemberId,
+    ) -> Result<Option<SessionRecord>, StoreError> {
+        self.read(|c| current_session_of(c, swarm, member))
+    }
+
+    fn current_sessions(&self, swarm: &SwarmId) -> Result<Vec<SessionRecord>, StoreError> {
+        self.read(|c| {
+            let mut stmt = c
+                .prepare(&format!(
+                    "SELECT {SESSION_COLUMNS} FROM sessions s WHERE swarm_id = ?1 AND epoch =
+                       (SELECT MAX(epoch) FROM sessions t WHERE t.swarm_id = s.swarm_id AND t.member = s.member)
+                     ORDER BY member"
+                ))
+                .map_err(|e| sql_err(&e))?;
+            let rows = stmt
+                .query_map([swarm.to_string()], session_record)
+                .map_err(|e| sql_err(&e))?;
+            rows.map(|r| r.map_err(|e| sql_err(&e))?).collect()
+        })
+    }
+
+    fn bind_session(
+        &mut self,
+        session: SessionRecord,
+        operation: OperationRecord,
+    ) -> Result<(), StoreError> {
+        self.write(points::BIND_SESSION, points::BIND_COMMIT, |tx, faults| {
+            let current = current_session_of(tx, &session.swarm, &session.member)?
+                .map_or(0, |s| s.epoch.get());
+            if current.checked_add(1) != Some(session.epoch.get()) {
+                return Err(StoreError::Conflict);
+            }
+            // The new epoch is the revocation: the previous session stays readable
+            // but is no longer current.
+            let inserted = tx
+                .execute(
+                    "INSERT INTO sessions (session_id, swarm_id, member, epoch, driver, binding)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT DO NOTHING",
+                    params![
+                        session.session_id.to_string(),
+                        session.swarm.to_string(),
+                        session.member.as_str(),
+                        int(session.epoch.get())?,
+                        session.driver.to_string(),
+                        session.binding
+                    ],
+                )
+                .map_err(|e| sql_err(&e))?;
+            if inserted != 1 {
+                return Err(StoreError::Conflict);
+            }
+            faults.check(points::BIND_AFTER_EPOCH)?;
+            push_audit(
+                tx,
+                AuditCtx {
+                    at: operation.at,
+                    swarm: Some(&session.swarm),
+                    delivery: None,
+                },
+                &AuditEvent {
+                    kind: "session.bound",
+                    detail: format!("{} epoch {}", session.member, session.epoch.get()),
+                },
+            )?;
+            record_operation(tx, &operation)
+        })
+    }
+}
+
+// ---------------------------------------------------------------- fixtures
+
+/// Fixture seeding and inspection for tests; each seeder is its own transaction and
+/// bypasses the protocol checks. Compiled only with the `test-fixtures` feature, which
+/// only the test support crate enables: production builds carry no unchecked mutators.
+#[cfg(feature = "test-fixtures")]
+impl SqliteStore {
+    pub fn seed_swarm(&mut self, s: &SwarmRecord) -> Result<(), StoreError> {
+        self.conn
+            .execute(
+                "INSERT OR REPLACE INTO swarms (swarm_id, project_id, locator, team_id) VALUES (?1, ?2, ?3, ?4)",
+                params![s.swarm_id.to_string(), s.project_id.to_string(), s.locator, s.team_id.as_str()],
+            )
+            .map_err(|e| sql_err(&e))
+            .map(drop)
+    }
+
+    pub fn seed_policy(&mut self, p: &PolicyRecord) -> Result<(), StoreError> {
+        self.conn
+            .execute(
+                "INSERT OR REPLACE INTO policies (swarm_id, revision, digest, policy_digest, policy, committed_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![p.swarm.to_string(), int(p.revision)?, p.digest, p.policy_digest, p.policy, int(p.committed_at.0)?],
+            )
+            .map_err(|e| sql_err(&e))
+            .map(drop)
+    }
+
+    pub fn seed_session(&mut self, s: &SessionRecord) -> Result<(), StoreError> {
+        self.conn
+            .execute(
+                "INSERT OR REPLACE INTO sessions (session_id, swarm_id, member, epoch, driver, binding)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![s.session_id.to_string(), s.swarm.to_string(), s.member.as_str(), int(s.epoch.get())?, s.driver.to_string(), s.binding],
+            )
+            .map_err(|e| sql_err(&e))
+            .map(drop)
+    }
+
+    pub fn remove_member_sessions(
+        &mut self,
+        swarm: &SwarmId,
+        member: &MemberId,
+    ) -> Result<(), StoreError> {
+        self.conn
+            .execute(
+                "DELETE FROM sessions WHERE swarm_id = ?1 AND member = ?2",
+                params![swarm.to_string(), member.as_str()],
+            )
+            .map_err(|e| sql_err(&e))
+            .map(drop)
+    }
+
+    pub fn seed_operation(&mut self, op: &OperationRecord) -> Result<(), StoreError> {
+        let tx = self.conn.transaction().map_err(|e| sql_err(&e))?;
+        record_operation(&tx, op)?;
+        tx.commit().map_err(|e| sql_err(&e))
+    }
+
+    /// Inserts a message and its delivery; assigns the next local admission order and
+    /// advances the sequence counter to at least the message's `origin_seq`.
+    pub fn seed_message(
+        &mut self,
+        mut d: DeliveryRecord,
+        admitted_at: WallMs,
+        content: Vec<u8>,
+    ) -> Result<(), StoreError> {
+        let tx = self.conn.transaction().map_err(|e| sql_err(&e))?;
+        let m = d.message_id;
+        tx.execute(
+            "INSERT INTO seqs (swarm, node, last) VALUES (?1, ?2, ?3)
+             ON CONFLICT (swarm, node) DO UPDATE SET last = MAX(last, excluded.last)",
+            params![
+                m.swarm.to_string(),
+                m.origin_node.to_string(),
+                int(m.origin_seq.get())?
+            ],
+        )
+        .map_err(|e| sql_err(&e))?;
+        tx.execute(
+            "INSERT INTO messages (swarm, node, seq, delivery_id, admitted_at, content) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![m.swarm.to_string(), m.origin_node.to_string(), int(m.origin_seq.get())?, d.delivery_id.to_string(), int(admitted_at.0)?, content],
+        )
+        .map_err(|e| sql_err(&e))?;
+        d.admission_order = counter_next(&tx, "admission_order")?;
+        let terminal = d.status.state.is_terminal().then_some(admitted_at);
+        insert_delivery(&tx, &d, terminal)?;
+        tx.commit().map_err(|e| sql_err(&e))
+    }
+
+    /// Every row of every table, in a fixed order, for before/after comparisons.
+    pub fn snapshot(&self) -> Result<String, StoreError> {
+        let tables = [
+            "counters",
+            "seqs",
+            "messages",
+            "deliveries",
+            "idempotency",
+            "audit",
+            "operations",
+            "swarms",
+            "grants",
+            "policies",
+            "sessions",
+            "lanes",
+        ];
+        let mut out = String::new();
+        for t in tables {
+            let mut stmt = self
+                .conn
+                .prepare(&format!("SELECT * FROM {t} ORDER BY 1, 2"))
+                .map_err(|e| sql_err(&e))?;
+            let n = stmt.column_count();
+            let mut rows = stmt.query([]).map_err(|e| sql_err(&e))?;
+            out.push_str(t);
+            out.push('\n');
+            while let Some(row) = rows.next().map_err(|e| sql_err(&e))? {
+                for i in 0..n {
+                    let v: rusqlite::types::Value = row.get(i).map_err(|e| sql_err(&e))?;
+                    out.push_str(&format!("{v:?}|"));
+                }
+                out.push('\n');
+            }
+        }
+        Ok(out)
+    }
+
+    /// Audit rows `(at, swarm, delivery_id, kind)` in commit order.
+    pub fn audit_rows(&self) -> Result<Vec<AuditView>, StoreError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT at, swarm, delivery_id, kind FROM audit ORDER BY id")
+            .map_err(|e| sql_err(&e))?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })
+            .map_err(|e| sql_err(&e))?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (at, swarm, delivery, kind) = row.map_err(|e| sql_err(&e))?;
+            out.push((uint(at)?, swarm, delivery, kind));
+        }
+        Ok(out)
+    }
+}

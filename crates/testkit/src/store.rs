@@ -16,7 +16,8 @@ use swarm_kernel_core::ids::{
 use swarm_kernel_core::traits::{
     Admission, AdmitOutcome, AuditEvent, ControlStore, DeliveryRecord, FaultInjector, LedgerStore,
     MessageStore, NoFaults, OperationKey, OperationRecord, OutboxStore, PolicyRecord, PrincipalRef,
-    QueueLimits, SessionRecord, StoreError, StoredMessage, SwarmRecord, TransitionWrite, WallMs,
+    PruneReport, QueueLimits, SessionRecord, StoreError, StoredMessage, SwarmRecord,
+    TransitionWrite, WallMs,
 };
 
 /// Failpoint names checked by [`MemoryStore`], one per write method. Each is checked
@@ -28,13 +29,15 @@ pub mod points {
     pub const REGISTER_SWARM: &str = "store.register_swarm";
     pub const COMMIT_POLICY: &str = "store.commit_policy";
     pub const BIND_SESSION: &str = "store.bind_session";
-    pub const ALL: [&str; 6] = [
+    pub const PRUNE: &str = "store.prune";
+    pub const ALL: [&str; 7] = [
         ADMIT,
         APPLY,
         AUDIT,
         REGISTER_SWARM,
         COMMIT_POLICY,
         BIND_SESSION,
+        PRUNE,
     ];
 }
 
@@ -44,6 +47,30 @@ struct Idem {
     fingerprint: Fingerprint,
     message_id: MessageId,
     delivery_id: DeliveryId,
+}
+
+/// An audit event as stored: the transaction's time, its swarm and delivery.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AuditRow {
+    pub at: WallMs,
+    pub swarm: Option<SwarmId>,
+    pub delivery: Option<DeliveryId>,
+    pub event: AuditEvent,
+}
+
+fn row(
+    at: WallMs,
+    swarm: Option<SwarmId>,
+    delivery: Option<DeliveryId>,
+    kind: &'static str,
+    detail: String,
+) -> AuditRow {
+    AuditRow {
+        at,
+        swarm,
+        delivery,
+        event: AuditEvent { kind, detail },
+    }
 }
 
 /// Everything the store holds. Compared whole by tests that check a failed call left
@@ -56,7 +83,7 @@ pub struct Tables {
     /// Delivery ids in admission order (`deliveries_in` returns this order).
     admitted: Vec<DeliveryId>,
     messages: BTreeMap<MessageId, (DeliveryId, WallMs, Vec<u8>)>,
-    audit: Vec<(Option<DeliveryId>, AuditEvent)>,
+    audit: Vec<AuditRow>,
     operations: BTreeMap<OperationKey, OperationRecord>,
     swarms: BTreeMap<SwarmId, SwarmRecord>,
     grants: BTreeSet<(PrincipalRef, SwarmId)>,
@@ -67,6 +94,8 @@ pub struct Tables {
     lanes: BTreeMap<(SwarmId, MemberId, MemberId), u64>,
     lease_counter: u64,
     admission_counter: u64,
+    /// When each terminal delivery became terminal (retention).
+    terminal_at: BTreeMap<DeliveryId, WallMs>,
 }
 
 /// The in-memory store.
@@ -111,7 +140,7 @@ impl MemoryStore {
     }
 
     /// Audit events in commit order (`None`: not tied to a delivery).
-    pub fn audit(&self) -> &[(Option<DeliveryId>, AuditEvent)] {
+    pub fn audit(&self) -> &[AuditRow] {
         &self.t.audit
     }
 
@@ -163,6 +192,9 @@ impl MemoryStore {
             .insert(id, (delivery.delivery_id, admitted_at, content));
         self.t.admission_counter = self.t.admission_counter.saturating_add(1);
         delivery.admission_order = self.t.admission_counter;
+        if delivery.status.state.is_terminal() {
+            self.t.terminal_at.insert(delivery.delivery_id, admitted_at);
+        }
         self.t.admitted.push(delivery.delivery_id);
         self.t.deliveries.insert(delivery.delivery_id, delivery);
     }
@@ -209,6 +241,16 @@ impl MemoryStore {
     pub fn seed_operation(&mut self, operation: OperationRecord) {
         self.t.operations.insert(operation.key.clone(), operation);
     }
+}
+
+/// The audit detail of a retention pass: counts and ranges, never content.
+pub fn prune_detail(report: &PruneReport) -> String {
+    let ranges: Vec<String> = report
+        .ranges
+        .iter()
+        .map(|(s, n, lo, hi)| format!("{s}/{n}:{}-{}", lo.get(), hi.get()))
+        .collect();
+    format!("{} messages; {}", report.messages, ranges.join(", "))
 }
 
 fn record_operation(t: &mut Tables, op: OperationRecord) -> Result<(), StoreError> {
@@ -304,12 +346,12 @@ impl LedgerStore for MemoryStore {
             t.admitted.push(a.delivery_id);
             t.messages
                 .insert(message_id, (a.delivery_id, a.admitted_at, a.content));
-            t.audit.push((
+            t.audit.push(row(
+                a.admitted_at,
+                Some(a.swarm),
                 Some(a.delivery_id),
-                AuditEvent {
-                    kind: "message.admitted",
-                    detail: String::new(),
-                },
+                "message.admitted",
+                String::new(),
             ));
             Ok(AdmitOutcome::Admitted {
                 message_id,
@@ -320,6 +362,68 @@ impl LedgerStore for MemoryStore {
 
     fn last_seq(&self, swarm: &SwarmId, node: &NodeId) -> Result<Option<Seq>, StoreError> {
         Ok(self.read()?.seqs.get(&(*swarm, *node)).copied())
+    }
+
+    fn prune(
+        &mut self,
+        terminal_before: WallMs,
+        admitted_before: WallMs,
+        max: u64,
+        at: WallMs,
+    ) -> Result<PruneReport, StoreError> {
+        self.write(points::PRUNE, |t| {
+            let mut candidates: Vec<(WallMs, u64, DeliveryId)> = t
+                .terminal_at
+                .iter()
+                .filter(|(_, at)| **at < terminal_before)
+                .filter_map(|(id, at)| {
+                    let d = t.deliveries.get(id)?;
+                    let (_, admitted, _) = t.messages.get(&d.message_id)?;
+                    (*admitted < admitted_before).then_some((*at, d.admission_order, *id))
+                })
+                .collect();
+            candidates.sort();
+            let limit = usize::try_from(max).unwrap_or(usize::MAX);
+            let doomed: BTreeSet<DeliveryId> = candidates
+                .into_iter()
+                .take(limit)
+                .map(|(_, _, id)| id)
+                .collect();
+            let mut ranges: BTreeMap<(SwarmId, NodeId), (Seq, Seq)> = BTreeMap::new();
+            for id in &doomed {
+                if let Some(d) = t.deliveries.remove(id) {
+                    let m = d.message_id;
+                    t.messages.remove(&m);
+                    let r = ranges
+                        .entry((m.swarm, m.origin_node))
+                        .or_insert((m.origin_seq, m.origin_seq));
+                    r.0 = r.0.min(m.origin_seq);
+                    r.1 = r.1.max(m.origin_seq);
+                }
+                t.terminal_at.remove(id);
+            }
+            t.admitted.retain(|id| !doomed.contains(id));
+            t.idempotency
+                .retain(|_, e| !doomed.contains(&e.delivery_id));
+            let report = PruneReport {
+                messages: u64::try_from(doomed.len()).unwrap_or(u64::MAX),
+                ranges: ranges
+                    .into_iter()
+                    .map(|((s, n), (lo, hi))| (s, n, lo, hi))
+                    .collect(),
+            };
+            // A pass that removed nothing writes no event (SPEC §8, b7513bd).
+            if report.messages > 0 {
+                t.audit.push(row(
+                    at,
+                    None,
+                    None,
+                    "retention.pruned",
+                    prune_detail(&report),
+                ));
+            }
+            Ok(report)
+        })
     }
 }
 
@@ -377,6 +481,21 @@ impl OutboxStore for MemoryStore {
             .collect())
     }
 
+    fn deliveries_due(&self, now: WallMs) -> Result<Vec<DeliveryRecord>, StoreError> {
+        let t = self.read()?;
+        Ok(t.admitted
+            .iter()
+            .filter_map(|id| t.deliveries.get(id))
+            .filter(|d| {
+                matches!(
+                    d.status.state,
+                    DeliveryState::Queued | DeliveryState::Dispatching
+                ) && d.expires_at <= now
+            })
+            .cloned()
+            .collect())
+    }
+
     fn apply(
         &mut self,
         writes: &[TransitionWrite],
@@ -393,6 +512,9 @@ impl OutboxStore for MemoryStore {
                 }
                 record.lease_open =
                     lease_open_after(record.lease_open, w.expected.state, w.next.state);
+                if w.next.state.is_terminal() {
+                    t.terminal_at.insert(w.delivery_id, w.at);
+                }
                 record.status = w.next;
                 if let Some((epoch, holder)) = w.lease {
                     record.lease_epoch = epoch.get();
@@ -408,7 +530,12 @@ impl OutboxStore for MemoryStore {
                         .ok_or(StoreError::Exhausted)?;
                     t.lanes.insert(lane, t.lease_counter);
                 }
-                t.audit.push((Some(w.delivery_id), w.audit.clone()));
+                t.audit.push(AuditRow {
+                    at: w.at,
+                    swarm: Some(record.message_id.swarm),
+                    delivery: Some(w.delivery_id),
+                    event: w.audit.clone(),
+                });
             }
             if let Some(op) = operation {
                 record_operation(t, op)?;
@@ -431,12 +558,25 @@ impl OutboxStore for MemoryStore {
             .collect())
     }
 
-    fn write_audit(&mut self, id: &DeliveryId, audit: AuditEvent) -> Result<(), StoreError> {
+    fn write_audit(
+        &mut self,
+        id: &DeliveryId,
+        audit: AuditEvent,
+        at: WallMs,
+    ) -> Result<(), StoreError> {
         self.write(points::AUDIT, |t| {
-            if !t.deliveries.contains_key(id) {
-                return Err(StoreError::Conflict);
-            }
-            t.audit.push((Some(*id), audit));
+            let swarm = t
+                .deliveries
+                .get(id)
+                .ok_or(StoreError::Conflict)?
+                .message_id
+                .swarm;
+            t.audit.push(AuditRow {
+                at,
+                swarm: Some(swarm),
+                delivery: Some(*id),
+                event: audit,
+            });
             Ok(())
         })
     }
@@ -492,12 +632,12 @@ impl ControlStore for MemoryStore {
                 return Err(StoreError::Conflict);
             }
             t.grants.insert((scope_to, swarm.swarm_id));
-            t.audit.push((
+            t.audit.push(row(
+                operation.at,
+                Some(swarm.swarm_id),
                 None,
-                AuditEvent {
-                    kind: "swarm.registered",
-                    detail: swarm.swarm_id.to_string(),
-                },
+                "swarm.registered",
+                swarm.swarm_id.to_string(),
             ));
             t.swarms.insert(swarm.swarm_id, swarm);
             record_operation(t, operation)
@@ -528,12 +668,12 @@ impl ControlStore for MemoryStore {
             if current.checked_add(1) != Some(policy.revision) {
                 return Err(StoreError::Conflict);
             }
-            t.audit.push((
+            t.audit.push(row(
+                operation.at,
+                Some(policy.swarm),
                 None,
-                AuditEvent {
-                    kind: "policy.committed",
-                    detail: format!("{} revision {}", policy.swarm, policy.revision),
-                },
+                "policy.committed",
+                format!("{} revision {}", policy.swarm, policy.revision),
             ));
             t.policies.insert(policy.swarm, policy);
             record_operation(t, operation)
@@ -583,12 +723,12 @@ impl ControlStore for MemoryStore {
             {
                 return Err(StoreError::Conflict);
             }
-            t.audit.push((
+            t.audit.push(row(
+                operation.at,
+                Some(session.swarm),
                 None,
-                AuditEvent {
-                    kind: "session.bound",
-                    detail: format!("{} epoch {}", session.member, session.epoch.get()),
-                },
+                "session.bound",
+                format!("{} epoch {}", session.member, session.epoch.get()),
             ));
             t.current.insert(key, session.session_id);
             t.sessions.insert(session.session_id, session);
@@ -665,6 +805,7 @@ mod tests {
             next: DeliveryStatus::new(to, true),
             lease: lease.map(|e| (e, holder())),
             audit: audit("t"),
+            at: WallMs(0),
         }
     }
 
@@ -816,11 +957,11 @@ mod tests {
         }
         let before = s.delivery(&id).unwrap();
         let audits = s.audit().len();
-        s.write_audit(&id, audit("conflict")).unwrap();
+        s.write_audit(&id, audit("conflict"), WallMs(5)).unwrap();
         assert_eq!(s.delivery(&id).unwrap(), before);
         assert_eq!(s.audit().len(), audits.saturating_add(1));
         assert_eq!(
-            s.write_audit(&DeliveryId::from_u128(9), audit("x")),
+            s.write_audit(&DeliveryId::from_u128(9), audit("x"), WallMs(5)),
             Err(StoreError::Conflict)
         );
     }

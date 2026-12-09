@@ -20,6 +20,12 @@ pub struct Config {
     /// How long an idempotency key is remembered, from admission (SPEC §8: 7 days,
     /// at least the longest `expiry_minutes`).
     pub idempotency_window_ms: u64,
+    /// Ledger retention (SPEC §8): `None` keeps every message (the default).
+    pub retention_ms: Option<u64>,
+    /// Minimum spacing of retention passes.
+    pub retention_interval_ms: u64,
+    /// Most messages one retention pass prunes (SPEC §8: bounded passes).
+    pub retention_batch: u64,
 }
 
 impl Config {
@@ -41,6 +47,9 @@ impl Config {
             busy_retry_after_ms: 1_000,
             available_interval_ms: 100,
             idempotency_window_ms: 7 * 24 * 60 * 60 * 1_000,
+            retention_ms: None,
+            retention_interval_ms: 60 * 60 * 1_000,
+            retention_batch: 1_000,
         }
     }
 }

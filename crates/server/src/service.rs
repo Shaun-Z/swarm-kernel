@@ -36,6 +36,13 @@ use crate::config::Config;
 use crate::content::{StoredContent, state_params};
 use crate::event::{Event, Reply};
 
+/// The capability recorded with a delivery's lease (SPEC §7.1, 4523b0d).
+pub(crate) fn holder_traits(d: &DeliveryRecord) -> DriverTraits {
+    DriverTraits {
+        idempotent_deliver: d.lease_holder.is_some_and(|h| h.idempotent_deliver),
+    }
+}
+
 /// Every store trait the service needs.
 pub trait Store: LedgerStore + MessageStore + OutboxStore + ControlStore {}
 impl<T: LedgerStore + MessageStore + OutboxStore + ControlStore> Store for T {}
@@ -91,6 +98,8 @@ pub struct Service<S: Store> {
     policies: BTreeMap<SwarmId, (u64, Arc<Policy>)>,
     /// `delivery.available` pacing per driver: last sent, and whether one is pending.
     available: BTreeMap<DriverId, (Option<MonoMs>, bool)>,
+    /// When the last retention pass committed.
+    last_prune: Option<MonoMs>,
 }
 
 impl<S: Store> std::fmt::Debug for Service<S> {
@@ -153,6 +162,7 @@ impl<S: Store> Service<S> {
             occupancy: BTreeMap::new(),
             policies: BTreeMap::new(),
             available: BTreeMap::new(),
+            last_prune: None,
         };
         let mut pending = BTreeMap::new();
         for swarm in service.store.swarms()? {
@@ -211,6 +221,11 @@ impl<S: Store> Service<S> {
         now
     }
 
+    /// The effective wall time last observed (by this request or tick).
+    pub(crate) fn wall_now(&self) -> WallMs {
+        self.wall.now()
+    }
+
     pub(crate) fn mono(&self) -> MonoMs {
         self.clock.monotonic()
     }
@@ -224,6 +239,8 @@ impl<S: Store> Service<S> {
         if !method.allowed(caller.role()) {
             return Reply::error(KernelError::Forbidden);
         }
+        // Observe the clock once, so every write of this request carries its time.
+        self.now();
         let out = match params {
             Params::SwarmRegister(p) => self.swarm_register(caller, p),
             Params::PolicyCommit(p) => self.policy_commit(caller, *p),
@@ -320,6 +337,7 @@ impl<S: Store> Service<S> {
     }
 
     pub(crate) fn operation(
+        &self,
         key: OperationKey,
         digest: [u8; 32],
         result: &Map<String, Value>,
@@ -328,6 +346,7 @@ impl<S: Store> Service<S> {
             key,
             params_digest: digest,
             result: serde_json::to_vec(result).map_err(|_| KernelError::Internal)?,
+            at: self.wall_now(),
         })
     }
 
@@ -396,6 +415,7 @@ impl<S: Store> Service<S> {
     /// the status unchanged. A refused transition is an internal error: the service
     /// only attempts transitions it has checked.
     pub(crate) fn plan(
+        &self,
         record: &DeliveryRecord,
         event: DeliveryEvent,
         driver: DriverTraits,
@@ -412,6 +432,7 @@ impl<S: Store> Service<S> {
             next: t.next,
             lease: None,
             audit: audit_event,
+            at: self.wall.now(),
         }))
     }
 
@@ -550,29 +571,45 @@ impl<S: Store> Service<S> {
             self.grace = None;
         }
 
-        for swarm in self.store.swarms()? {
-            let open = [DeliveryState::Queued, DeliveryState::Dispatching];
-            for d in self.store.deliveries_in(&swarm.swarm_id, &open)? {
-                if !passed(now, d.expires_at) || lapsed.contains(&d.delivery_id) {
-                    continue;
-                }
-                let holder = d
-                    .lease_holder
-                    .map_or(DriverTraits::default(), |h| DriverTraits {
-                        idempotent_deliver: h.idempotent_deliver,
-                    });
-                let note = audit("delivery.deadline", d.delivery_id.to_string());
-                if let Some(w) = Self::plan(&d, DeliveryEvent::Deadline, holder, note)? {
-                    // Deadlines are re-derived from the store each tick, so a failed
-                    // write is simply tried again.
-                    if self.store.apply(std::slice::from_ref(&w), None).is_ok() {
-                        events.extend(self.committed_events(std::slice::from_ref(&w))?);
-                    }
+        for d in self.store.deliveries_due(now)? {
+            if !passed(now, d.expires_at) || lapsed.contains(&d.delivery_id) {
+                continue;
+            }
+            let note = audit("delivery.deadline", d.delivery_id.to_string());
+            if let Some(w) = self.plan(&d, DeliveryEvent::Deadline, holder_traits(&d), note)? {
+                // Deadlines are re-derived from the store each tick, so a failed
+                // write is simply tried again.
+                if self.store.apply(std::slice::from_ref(&w), None).is_ok() {
+                    events.extend(self.committed_events(std::slice::from_ref(&w))?);
                 }
             }
         }
+        self.retention(now, mono);
         events.extend(self.flush_available());
         Ok(events)
+    }
+
+    /// A retention pass when a period is configured and the last pass is at least
+    /// `retention_interval_ms` old (SPEC §8). A failed pass is retried next tick.
+    fn retention(&mut self, now: WallMs, mono: MonoMs) {
+        let Some(period) = self.config.retention_ms else {
+            return;
+        };
+        let due = self
+            .last_prune
+            .is_none_or(|last| mono.0 >= last.0.saturating_add(self.config.retention_interval_ms));
+        if !due {
+            return;
+        }
+        let terminal_before = WallMs(now.0.saturating_sub(period));
+        let admitted_before = WallMs(now.0.saturating_sub(self.config.idempotency_window_ms));
+        let max = self.config.retention_batch;
+        match self.store.prune(terminal_before, admitted_before, max, now) {
+            // A full batch leaves more to prune: the next tick runs another pass.
+            Ok(report) if report.messages >= max => self.last_prune = None,
+            Ok(_) => self.last_prune = Some(mono),
+            Err(_) => {}
+        }
     }
 
     /// The lapse rule for a lease that ended without a report, if the delivery is
@@ -592,7 +629,7 @@ impl<S: Store> Service<S> {
         let driver = DriverTraits {
             idempotent_deliver: d.lease_holder.is_some_and(|h| h.idempotent_deliver),
         };
-        Self::plan(
+        self.plan(
             &d,
             event,
             driver,

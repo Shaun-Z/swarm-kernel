@@ -333,3 +333,30 @@ A `dispatching` delivery in a fixture is a **live lease issued by the current pr
 - 122 JSON files parse; IDs unique.
 - `npx tsc --noEmit` 0; `npx vitest run tests/kernel-client` **212/212** (the schema test validates the new fixtures).
 - No `SPEC.md`/`schema/` changes. Rust runner remains service-layer deferred; `--locked` run waits on kernel-dev's P1-6 lock update.
+
+---
+
+## REPORT — 2026-12-08 (TASK P1-3g, lease-capability + in-flight-cap vectors)
+
+- **Related Task**: `P1-3g` (Lead `#160`; SPEC `4523b0d` §7.1 and `94024d0` §8).
+- **Owner**: `verifier`.
+- **Status**: **Passed** on the P1-6 rev-3 tree plus the uncommitted `4523b0d` fix; files uncommitted for review.
+- **Corpus**: **124** = **102 executed** + **22 client-only deferred**; service-layer 43 (policy 11, message 9, driver 18, errors 5).
+
+### Vectors
+
+1. **`errors-inflight-cap-busy`** (SPEC §8 `94024d0`) — a connection allows 64 requests in flight; the 65th distinct request gets `busy` with `retry_after_ms` 1,000 and the connection stays open; its id is not added. Runs through a real `Connection` (64 distinct in-flight ids, then the 65th).
+2. **`driver-lease-recorded-capability-governs-refusal`** (SPEC `4523b0d`) — the lease is taken without `idempotent_deliver` (fixture holder), the driver reconnects declaring it, and reports `refused{retryable:true}`. The recorded capability governs: the delivery returns to `queued` with `outcome_unknown` still true. Using the reporting connection's capability would clear the flag.
+   - **Test-first dependency**: this vector fails on the committed `402e3c2` (`driver_report` used `traits(caller)`); it passes on the working tree with kernel-dev's uncommitted `leased_traits(&d)` fix (`driver.rs`). The vector and that fix must be committed together, or the vector held until the fix lands.
+   - It is a step vector (`steps` + `step_expectations` + `delivery_states`); the generic adapter handles it.
+
+### Runner (test-only)
+
+`crates/testkit/src/vectors_service.rs` gains two match arms and the `inflight_cap` adapter (+58 lines): it sends every `inflight_request_ids` entry through `Connection::authenticated`, sends `next_request` as the 65th, and checks `busy`, `retry_after_ms` 1,000 and `close_connection=false`. The lease-capability vector uses the existing `steps_vector`.
+
+### Verification evidence (on the clean P1-6 rev-3 tree with the `4523b0d` fix)
+
+- Vector runner: **124 total, 102 passed, 0 failed, 22 deferred** (both new vectors pass; the lease vector passes with `leased_traits`).
+- `npx tsc --noEmit` 0; `npx vitest run tests/kernel-client` **215/215** (schema validates both vectors).
+- `cargo fmt` clean for `crates/testkit` after formatting the adapter; clippy clean for the testkit crate.
+- The current working tree is mid-P1-7 (`crates/store`, `core/traits.rs`, `server` edits; the workspace does not currently build), so the full gate run is deferred to the P1-7 handoff; the P1-3g files are independent of that work.
