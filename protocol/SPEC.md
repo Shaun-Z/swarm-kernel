@@ -236,7 +236,7 @@ The kernel checks the request in this order and admits it in one transaction:
    - The fingerprint is SHA-256 over the canonical form of `to`, `thread_id`, `thread_title`, `reply_to`, `summary`, `tag` and `body`. It is internal and never on the wire.
 6. Queue limits: otherwise `busy` with `retry_after_ms`. Limits count non-terminal deliveries (`queued`, `dispatching`, `uncertain`). Defaults, configurable per kernel: 256 per sender member, 256 per recipient member, 4,096 per swarm, 16,384 per kernel; `retry_after_ms` 1,000.
 
-Admission allocates `origin_seq` and `delivery_id`, sets `expires_at` = admit time + the policy's `expiry_minutes`, and creates the delivery in `admitted`, then moves it to `queued` in the same transaction.
+Admission allocates `origin_seq` and `delivery_id`, sets `expires_at_ms` = admit time + the policy's `expiry_minutes`, and creates the delivery in `admitted`, then moves it to `queued` in the same transaction.
 
 **`message.get`, `message.list`**
 
@@ -913,9 +913,9 @@ The switch moves one Swarm between `native` and `kernel` authority. Every switch
 Checks: no open transition (`conflict` / `transition_in_progress`), every expected revision equal (`conflict` / `revision_mismatch`), direction valid (`conflict` / `already_in_mode`). Effects, in one transaction:
 
 - `to: kernel`: phase `fencing_in`. The kernel changes nothing else; a `native` Swarm has no attachment.
-- `to: native`: phase `draining_out`. Admission closes (§14.2 gate), pending proposals become `superseded`, the manifest is frozen, and the attached Driver keeps leasing and settling manifest items until they are settled or `drain_deadline` passes (ADR §10 Q4-A).
+- `to: native`: phase `draining_out`. Admission closes (§14.2 gate), pending proposals become `superseded`, the manifest is frozen, and the attached Driver keeps leasing and settling manifest items until they are settled or `drain_deadline_ms` passes (ADR §10 Q4-A).
 
-Result: `{transition_id, phase, drain_deadline, manifest_digest, manifest_count, driver_epoch}`, `transition_id` = `trn_` + base32 of 128 random bits.
+Result: `{transition_id, phase, drain_deadline_ms, manifest_digest, manifest_count, driver_epoch}`, `transition_id` = `trn_` + base32 of 128 random bits.
 
 **`swarm.mode.settle`** (operator; the principal that began the transition; not gated; `fencing_in` only). Params: `transition_id`, `operation_id`, `items` (1–256): `{item_ref, kind, disposition}` with `item_ref` an opaque reference, `kind` (`message`, `spawn_proposal`, `spawn_reservation`, `archive_batch`, `session_reservation`, `other`) and `disposition` (`delivered`, `abandoned`, `left_native`, `uncertain`, `superseded`, `cleaned`). Records the host's settlement of old-path items (ADR §6.3; human decision Q4-A: deliver before cutover, abandon visibly what cannot be delivered by the deadline; only provably unattempted work may be retired, in-flight outcomes stay `uncertain`). Idempotent per (transition, `item_ref`): the same content is a duplicate, other content `conflict` / `operation_conflict`. At most 16,384 items per transition (`busy` beyond). Result: `{recorded, duplicates, total}`. Nothing recorded here is ever replayed by the kernel.
 
@@ -929,7 +929,7 @@ Result: `{transition_id, phase, drain_deadline, manifest_digest, manifest_count,
   - bind every `bindings` entry as a new session. An imported member with a binding is `active`; one without is `admitted` with its admission deadline counted from the commit. A binding for a member outside the new policy and the import gets `invalid_params` / `binding_unknown`;
   - close any open shadow window of the Swarm (reason `switched`);
 - `to: native`:
-  - before `drain_deadline`, `conflict` / `drain_pending` while any manifest item is `queued`, `pending` or `dispatching`;
+  - before `drain_deadline_ms`, `conflict` / `drain_pending` while any manifest item is `queued`, `pending` or `dispatching`;
   - otherwise: `queued` → `failed` / `switch_abandoned`; `dispatching` → `uncertain`; intents `pending` → `failed` / `switch_abandoned`, `dispatching` → `uncertain`; nothing is handed to the native path;
   - write the hand-back record (§14.10);
 - set `authority` and `native_mode`, raise `mode_revision`, set `placement` (`to: kernel`; `placement_revision` + 1), revoke any attachment and advance `driver_epoch` (§14.2), close the transition, and write the audit events (mode, revisions, `transition_id`, manifest digest, barrier evidence, `confirmed_differences`, settlement counts, `auth_method`).
