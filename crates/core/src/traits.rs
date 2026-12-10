@@ -108,6 +108,11 @@ pub struct QueueLimits {
 }
 
 impl QueueLimits {
+    /// The highest `per_swarm` a configuration may set: the hand-back record's
+    /// delivery cap and the `to: native` manifest bound rest on it (SPEC §14.10,
+    /// Lead ruling #1519).
+    pub const MAX_PER_SWARM: u32 = 4_096;
+
     /// States that occupy queue capacity.
     pub const OCCUPYING: [DeliveryState; 3] = [
         DeliveryState::Queued,

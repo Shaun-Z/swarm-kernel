@@ -6,6 +6,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use serde_json::{Map, Value};
+use swarm_kernel_core::traits::QueueLimits;
 use swarm_kernel_proto::frame::{MAX_FRAME, PRE_AUTH_MAX_FRAME};
 use swarm_kernel_server::Config;
 use swarm_kernel_transport::Limits;
@@ -117,6 +118,12 @@ fn parse(map: &Map<String, Value>, mut config: Config) -> Result<Settings, Strin
         config.queue.per_recipient = v;
     }
     if let Some(v) = small("per_swarm")? {
+        if v > QueueLimits::MAX_PER_SWARM {
+            return Err(format!(
+                "config.json: per_swarm must be at most {} (the hand-back delivery cap)",
+                QueueLimits::MAX_PER_SWARM
+            ));
+        }
         config.queue.per_swarm = v;
     }
     if let Some(v) = small("per_kernel")? {
@@ -223,5 +230,15 @@ mod tests {
         assert!(p(serde_json::json!({"format": 1, "per_sender": 0})).is_err());
         assert!(p(serde_json::json!({"format": 1, "idempotency_window_days": 3})).is_err());
         assert!(p(serde_json::json!({"format": 1, "max_frame": 100})).is_err());
+        // per_swarm may be lowered, never raised above the hand-back delivery cap.
+        assert!(p(serde_json::json!({"format": 1, "per_swarm": 4_097})).is_err());
+        assert_eq!(
+            p(serde_json::json!({"format": 1, "per_swarm": 4_096}))
+                .unwrap()
+                .config
+                .queue
+                .per_swarm,
+            4_096
+        );
     }
 }

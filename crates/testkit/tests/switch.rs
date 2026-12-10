@@ -497,4 +497,61 @@ mod tests {
             );
         }
     }
+
+    /// `n` open cap-exempt `cleanup` intents left `uncertain` from an earlier
+    /// kernel-primary period (a downgrade reports them and does not settle them).
+    fn exempt_intents(n: usize) -> Value {
+        Value::Array(
+            (0..n)
+                .map(|i| {
+                    json!({"intent_id": swarm_kernel_core::ids::IntentId::from_u128((0x7000_0000_u128).saturating_add(i as u128)).to_string(),
+                        "kind": "cleanup", "member_id": "gone", "generation": i.saturating_add(1),
+                        "origin": "terminate", "replay_key": format!("rk-ex-{i}"),
+                        "state": "uncertain", "lease_epoch": 1, "outcome_unknown": true,
+                        "exempt": true})
+                })
+                .collect(),
+        )
+    }
+
+    /// The import adds members, so the exempt-intent gate applies to the `to: kernel`
+    /// begin (Lead ruling #1516): `busy` at 512 open exempt intents (the grant is
+    /// consumed), admitted at 511 and committed. The commit re-checks the gate; on a
+    /// `native` Swarm no method can raise the count between begin and commit, so that
+    /// re-check is defensive.
+    #[test]
+    fn the_exempt_gate_applies_to_the_import() {
+        let items = manifest();
+        let m = manifest_of(&items);
+        let closed = begin_params("op-closed", json!(["kid"]), &m, 2);
+        let mut f = fixture();
+        f["intents"] = exempt_intents(512);
+        grant(&mut f, "operator", &closed);
+        run(
+            json!({"fixture": f, "steps": [step("b", "operator", "swarm.mode.begin", closed)]}),
+            json!({
+                "step_expectations": [{"name": "b", "error_code": "busy"}],
+                "authority": {SWARM: {"authority": "native", "mode_revision": 0}}
+            }),
+        );
+        let open = begin_params("op-b", json!(["kid"]), &m, 2);
+        let mut f = fixture();
+        f["intents"] = exempt_intents(511);
+        grant(&mut f, "operator", &open);
+        run(
+            json!({"fixture": f, "steps": [
+                step("b", "operator", "swarm.mode.begin", open),
+                settle("s", "op-s", items),
+                commit("c", "op-c", json!({"bindings": [binding("kid", DRV, "agent-kid")]}))
+            ]}),
+            json!({
+                "step_expectations": [
+                    {"name": "b", "result_has": ["transition_id"]},
+                    {"name": "c", "result_fields": {"mode_revision": 1}}
+                ],
+                "authority": {SWARM: {"authority": "kernel", "mode_revision": 1}},
+                "lineage": {"kid": {"state": "active", "generation": 1}}
+            }),
+        );
+    }
 }

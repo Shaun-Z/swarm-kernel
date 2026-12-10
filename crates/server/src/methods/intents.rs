@@ -16,7 +16,7 @@ use swarm_kernel_core::ids::{IntentId, MemberId, ReplayKey, SwarmId};
 use swarm_kernel_core::lineage::{
     INTENT_TTL_MS, Intent, IntentKind, IntentOrigin, IntentState, IntentUpsert, LaunchDigests,
     LifecycleWrite, LineageState, MAX_INTENTS_PER_SWARM, PlacementWrite, SessionPin,
-    SettlementReason,
+    SettlementReason, exempt_gate_closed,
 };
 use swarm_kernel_core::policy::Policy;
 use swarm_kernel_core::traits::{MonoMs, SessionRecord, TransitionWrite, WallMs};
@@ -974,7 +974,11 @@ impl<S: Store> Service<S> {
             .saturating_add(usize::from(p.publication.is_some()))
             .saturating_add(usize::from(p.workspace.is_some()));
         let counted = open.iter().filter(|i| !i.exempt).count();
-        if counted.saturating_add(extra) > MAX_INTENTS_PER_SWARM {
+        // The exempt-intent gate holds for a plan that issues any counted intent
+        // (Lead ruling #1516); a plan that issues none cannot grow the open set.
+        if counted.saturating_add(extra) > MAX_INTENTS_PER_SWARM
+            || (extra > 0 && exempt_gate_closed(&intents))
+        {
             return Err(self.busy());
         }
         // 5. Issue: workspace, publication, then the entries in plan order.

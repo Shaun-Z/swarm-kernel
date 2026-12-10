@@ -34,7 +34,7 @@ use swarm_kernel_proto::authority::{
 use swarm_kernel_proto::handback::{
     BeforeAfter, HandbackConsumedWire, HandbackDeliveryWire, HandbackHeaderWire,
     HandbackIntentWire, HandbackPart, HandbackRevisions, LineageRecordWire,
-    MAX_HANDBACK_DELIVERIES, MAX_HANDBACK_INTENTS, MAX_HANDBACK_LINEAGE,
+    MAX_HANDBACK_DELIVERIES, MAX_HANDBACK_INTENTS, MAX_HANDBACK_LINEAGE, MAX_OPEN_INTENTS,
     SwarmHandbackConsumeParams, SwarmHandbackConsumeResult, SwarmHandbackGetParams,
     SwarmHandbackGetResult, handback_digest, item_canonical,
 };
@@ -47,12 +47,22 @@ use crate::caller::Caller;
 use crate::cursor;
 use crate::service::{Service, Store, audit, invalid, not_found, to_object};
 
-/// The most items a `to: native` manifest may hold (SPEC §14.9, 0–16,384). The
-/// per-Swarm queue limit (4,096 deliveries) and intent cap (1,024) keep it far below.
-const MAX_NATIVE_MANIFEST: usize = 16_384;
+/// The most items a `to: native` manifest may hold: the open deliveries (at most the
+/// per-Swarm queue limit) plus the open intents (at most `MAX_OPEN_INTENTS`; the
+/// derivation is next to `MAX_HANDBACK_INTENTS`). Both hold by construction, so the
+/// begin refusal is defensive.
+const MAX_NATIVE_MANIFEST: usize = 5_887;
 
 /// The kernel version recorded in hand-back records.
 const KERNEL_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// A hand-back part above its cap: unreachable by construction (the derivation next
+/// to `MAX_HANDBACK_INTENTS`), refused explicitly with the counts, never written.
+fn over_cap(part: &str, count: usize, cap: usize) -> KernelError {
+    KernelError::InvalidParams(format!(
+        "the hand-back would hold {count} {part} entries (at most {cap}); nothing was changed"
+    ))
+}
 
 fn refused(reason: Reason) -> KernelError {
     KernelError::Refused(reason)
@@ -141,7 +151,9 @@ impl<S: Store> Service<S> {
             .ok_or(KernelError::CorruptStore)?;
         // Lineage rows above the grants cap exist only in unreleased stores; the
         // hand-back could not page them (Lead ruling #1438).
-        for m in self.store.lineage(&swarm)? {
+        let lineage = self.store.lineage(&swarm)?;
+        let live_lineage = lineage.iter().filter(|m| !m.is_terminated()).count();
+        for m in &lineage {
             if m.grants_json
                 .as_ref()
                 .is_some_and(|g| g.len() > MAX_LINEAGE_GRANTS_BYTES)
@@ -155,7 +167,26 @@ impl<S: Store> Service<S> {
         }
         // The frozen manifest: every non-terminal delivery and intent, with its state.
         let mut manifest: Vec<ManifestItem> = Vec::new();
-        for d in self.store.deliveries_in(&swarm, &OPEN_DELIVERY)? {
+        let open_deliveries = self.store.deliveries_in(&swarm, &OPEN_DELIVERY)?;
+        let open_intents = self
+            .store
+            .intents(&swarm)?
+            .into_iter()
+            .filter(|i| !i.state.is_terminal())
+            .count();
+        // Unreachable by construction (the derivation next to `MAX_HANDBACK_INTENTS`);
+        // refused explicitly, with the counts, before anything is frozen.
+        if open_deliveries.len() > MAX_HANDBACK_DELIVERIES
+            || open_intents.saturating_add(live_lineage) > MAX_OPEN_INTENTS
+        {
+            return Err(KernelError::InvalidParams(format!(
+                "the Swarm has {} open deliveries (at most {MAX_HANDBACK_DELIVERIES}) and \
+                 {open_intents} open intents with {live_lineage} live lineage members (together \
+                 at most {MAX_OPEN_INTENTS}); a hand-back cannot hold them",
+                open_deliveries.len()
+            )));
+        }
+        for d in open_deliveries {
             manifest.push(ManifestItem {
                 item_ref: d.delivery_id.to_string(),
                 kind: SettlementKind::Message,
@@ -175,7 +206,7 @@ impl<S: Store> Service<S> {
             });
         }
         if manifest.len() > MAX_NATIVE_MANIFEST {
-            return Err(KernelError::CorruptStore);
+            return Err(KernelError::Internal);
         }
         manifest.sort_by(|a, b| a.item_ref.as_bytes().cmp(b.item_ref.as_bytes()));
         let frozen_digest = manifest_digest(manifest.iter().map(|m| (m.item_ref.as_str(), m.kind)))
@@ -434,7 +465,7 @@ impl<S: Store> Service<S> {
             reported.push((next, i.state));
         }
         if reported.len() > MAX_HANDBACK_INTENTS {
-            return Err(KernelError::CorruptStore);
+            return Err(over_cap("intents", reported.len(), MAX_HANDBACK_INTENTS));
         }
         // 4. The hand-back record.
         let handback_id =
@@ -536,7 +567,11 @@ impl<S: Store> Service<S> {
             })?);
         }
         if delivery_items.len() > MAX_HANDBACK_DELIVERIES {
-            return Err(KernelError::CorruptStore);
+            return Err(over_cap(
+                "deliveries",
+                delivery_items.len(),
+                MAX_HANDBACK_DELIVERIES,
+            ));
         }
         let mut lineage_items: Vec<Vec<u8>> = Vec::new();
         let mut lineage = self.store.lineage(&swarm)?;
@@ -551,7 +586,11 @@ impl<S: Store> Service<S> {
             }
         }
         if lineage_items.len() > MAX_HANDBACK_LINEAGE {
-            return Err(KernelError::CorruptStore);
+            return Err(over_cap(
+                "lineage",
+                lineage_items.len(),
+                MAX_HANDBACK_LINEAGE,
+            ));
         }
         let begin_epoch = begin.expected_driver_epoch.get();
         let header = HandbackHeaderWire {

@@ -15,22 +15,85 @@ use swarm_kernel_core::ids::{
 use swarm_kernel_core::lineage::{
     IntentKind, IntentState, LineageState, SettlementReason, TerminationReason,
 };
+use swarm_kernel_core::traits::QueueLimits;
 
 use crate::authority::SettledCount;
 use crate::canonical::CanonicalError;
 use crate::text::{Cursor, Digest, Positive, Str, Uint53, present};
 use crate::wire::{DriverBinding, GrantWire, MessageIdWire, PolicyWire, SessionRef, StateWire};
 
-/// At most this many `intents` in one record: the §14.7 Swarm cap of 1,024
-/// non-terminal intents frozen at begin, plus 256 live lineage members times the two
-/// termination intents (archive and cleanup) each can gain during a drain, which no
-/// cap may refuse (Lead ruling #1424).
-pub const MAX_HANDBACK_INTENTS: usize = 1_536;
-/// At most this many `deliveries`: the per-Swarm queue limit.
-pub const MAX_HANDBACK_DELIVERIES: usize = 4_096;
-/// At most this many `lineage` records: 256 live members plus the generations the
-/// 1,024 frozen intents reference (termination intents reference live members).
-pub const MAX_HANDBACK_LINEAGE: usize = 1_280;
+// Hand-back caps (SPEC §14.10; Lead rulings #1510, #1516, #1519). They hold by
+// construction; the kernel checks them only defensively.
+//
+// Notation, per Swarm: C = open counted intents, X = open cap-exempt intents
+// (termination and supersession `cleanup`, termination `archive`), T = C + X,
+// L = non-terminated lineage members.
+//
+// Facts the bounds rest on (audited at every issuance site, P3-10b2):
+// - C <= MAX_INTENTS_PER_SWARM (1,024): checked at every counted issuance (spawn,
+//   approve, member.reset, placement.change, a policy.commit plan).
+// - L <= MAX_LINEAGE (256): checked at every member addition (spawn, approve, the
+//   to: kernel import).
+// - Every member addition and counted issuance requires X <= EXEMPT_INTENT_GATE - 1
+//   (511) before the operation (`exempt_gate_closed`).
+// - Exempt intents arise in exactly two ways. A `cleanup` (bind supersession or
+//   termination) settles one open dispatching create/reset/rebind and replaces it:
+//   T and L stay the same. An `archive` belongs to a generation terminated in the
+//   same write, at most one per generation: T + 1 and L - 1.
+// - Everything else settles intents or terminates members: T or L only decreases.
+//
+// Invariant: T + L <= 1,024 + 511 + 256 = 1,791. While X <= 511, T <= 1,535 and
+// L <= 256. An operation that starts there and issues counted intents or adds
+// members keeps C <= 1,024 and X <= 511 except for the conversions and archives of
+// its own terminations, which keep T + L. While X >= 512 only conversions, archives
+// and settlements happen, and none of them raises T + L.
+//
+// Online record (begin to: native, then commit). Entries are F intents frozen at
+// begin (F = T_b, all of them, terminal or not by the commit), plus every intent
+// issued during the drain: K cleanups and A archives. Admission is closed during the
+// drain, so a cleanup can only convert a frozen dispatching create/reset/rebind, once
+// (a cleanup is not bind-completing): K <= C_b <= 1,024, and the converted intent
+// appears twice (the failed original and its cleanup). Archives belong to members
+// live at begin: A <= L_b. So entries <= (T_b + L_b) + C_b <= 1,791 + 1,024 = 2,815.
+// This cap rests only on the counted cap and the gate (Lead ruling #1527).
+//
+// Reachable maximum: `driver.intents` leases nothing to a member that already has a
+// dispatching intent (lifecycle.rs, `driver_intents`, the only path into
+// `dispatching`), so each member has at most one. Then a termination converts at
+// most one intent (K <= L_b) and a bind supersession converts none (the other
+// intents on the bound session belong to the same member and cannot be
+// dispatching): entries <= T_b + 2 * L_b <= 1,791 + 256 = 2,047, reached with
+// X_b = 511, L_b = 256 members each with one dispatching reset or rebind and a
+// current session, and all of them terminated during the drain. The cap stays at
+// 2,815 so that a later break of that rule cannot refuse a downgrade at commit.
+//
+// Offline record (SPEC §12.5): only the open intents, at most T <= 1,791.
+//
+// Lineage: the non-terminated members at the commit plus every terminated generation
+// an entry references. A drain cleanup references its original's generation; a drain
+// archive references a generation live at begin, so L_c + (archive generations) <=
+// L_b. Frozen entries add at most F = T_b generations: lineage <= L_b + T_b <= 1,791,
+// online and offline.
+//
+// Size (measured by `the_worst_case_record_fits_the_documented_size`, every field
+// at its longest): a lineage record is at most 8,717 canonical bytes (8,192 of them
+// grants), an intent 944 and a delivery 461. At the caps the record is at most
+// 1,791 * 8,717 + 2,815 * 944 + 4,096 * 461 = 20,157,763 bytes (about 19.2 MiB);
+// at the reachable maximum of 2,047 intents about 18.5 MiB. The online commit holds
+// the items once (they move into the store write), besides the Swarm's stored
+// lineage rows and intents it reads to build them.
+
+/// At most this many `intents` in one record (derivation above).
+pub const MAX_HANDBACK_INTENTS: usize = 2_815;
+/// At most this many `deliveries`: the per-Swarm queue limit, which the kernel
+/// configuration may lower but not raise (`QueueLimits::MAX_PER_SWARM`).
+pub const MAX_HANDBACK_DELIVERIES: usize = QueueLimits::MAX_PER_SWARM as usize;
+/// At most this many `lineage` records (derivation above).
+pub const MAX_HANDBACK_LINEAGE: usize = 1_791;
+/// At most this many open intents plus live lineage members in a Swarm (T + L,
+/// derivation above), hence at most this many open intents in a `to: native`
+/// manifest or an offline record. Begin toward `native` checks it defensively.
+pub const MAX_OPEN_INTENTS: usize = 1_791;
 
 /// A value before and after the downgrade.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -492,5 +555,61 @@ mod tests {
         let bytes = item_canonical(&item).unwrap().len();
         // RESPONSE_OVERHEAD (512) plus `handback_digest` and the part's key.
         assert!(bytes + 1_024 <= 16_384, "{bytes}");
+    }
+
+    fn longest<T: Copy>(all: &[T], text: fn(T) -> &'static str) -> &'static str {
+        all.iter()
+            .map(|v| text(*v))
+            .max_by_key(|t| t.len())
+            .unwrap()
+    }
+
+    /// The worst-case record size at the caps, from item shapes with every field at
+    /// its longest: identifiers at their length limits, strings at their worst
+    /// escaping and grants at `MAX_LINEAGE_GRANTS_BYTES`. The bound in the constants
+    /// comment (about 21 MiB) must cover it (Lead ruling #1519).
+    #[test]
+    fn the_worst_case_record_fits_the_documented_size() {
+        use swarm_kernel_core::delivery::DeliveryState;
+        use swarm_kernel_core::lineage::MAX_LINEAGE_GRANTS_BYTES;
+        let max = 9_007_199_254_740_991_u64;
+        let member = "m".repeat(64);
+        let escaped = "\\".repeat(128);
+        let c = |v: serde_json::Value| crate::canonical::to_vec(&v).unwrap().len();
+        let lineage = c(
+            json!({"member_id": member, "generation": max, "parent_member_id": member,
+            "provider": "p".repeat(64), "grants": [], "depth": max, "state":
+            longest(LineageState::ALL, LineageState::as_str), "origin_node": NODE,
+            "admitted_at_ms": max, "activated_at_ms": max, "terminated_at_ms": max,
+            "terminated_reason": longest(TerminationReason::ALL, TerminationReason::as_str)}),
+        ) - "[]".len()
+            + MAX_LINEAGE_GRANTS_BYTES;
+        let state = |all: &[&'static str]| *all.iter().max_by_key(|t| t.len()).unwrap();
+        let intent_state = longest(IntentState::ALL, IntentState::as_str);
+        let intent = c(json!({"intent_id": "int_0123456789ABCDEFGHJKMNPQRS",
+            "kind": longest(IntentKind::ALL, IntentKind::as_str), "member_id": member,
+            "generation": max, "expected_session": {"session_id": "sess_0123456789ABCDEFGHJKMNPQRS",
+                "epoch": max},
+            "binding": {"kind": "paseo", "agent_id": escaped}, "replay_key": escaped,
+            "state": {"before": intent_state, "after": intent_state},
+            "reason": longest(SettlementReason::ALL, SettlementReason::as_str),
+            "outcome_unknown": false}));
+        let delivery_state = state(&DeliveryState::ALL.map(DeliveryState::as_str));
+        let delivery = c(json!({"delivery_id": "dlv_0123456789ABCDEFGHJKMNPQRS",
+            "message_id": {"swarm_id": SWARM, "origin_node": NODE, "origin_seq": max},
+            "from_member_id": member, "to_member_id": member,
+            "state": {"before": delivery_state, "after": delivery_state},
+            "reason": longest(SettlementReason::ALL, SettlementReason::as_str),
+            "outcome_unknown": false}));
+        let total = lineage * MAX_HANDBACK_LINEAGE
+            + intent * MAX_HANDBACK_INTENTS
+            + delivery * MAX_HANDBACK_DELIVERIES;
+        println!(
+            "worst-case item bytes: lineage {lineage}, intent {intent}, delivery {delivery}; record {total}"
+        );
+        assert!(
+            total <= 21 * 1024 * 1024,
+            "{lineage} {intent} {delivery} {total}"
+        );
     }
 }

@@ -1239,7 +1239,8 @@
               "items": {
                 "$ref": "urn:swarm-kernel:0.3:lifecycle#/$defs/lineage_record"
               },
-              "maxItems": 1280
+              "maxItems": 1791,
+              "description": "At most 1,791 in the whole record: the live lineage members at begin plus the open intents at begin, which the exempt-intent gate bounds together at 1,791 (SPEC §14.7, §14.10, Lead rulings #1516, #1519)."
             },
             "next_cursor": {
               "$ref": "urn:swarm-kernel:0.1:common#/$defs/cursor"
@@ -1262,8 +1263,8 @@
               "items": {
                 "$ref": "#/$defs/handback_intent"
               },
-              "maxItems": 1536,
-              "description": "At most 1,536 in the whole record: the 1,024 intents frozen at begin plus up to 2 termination intents (archive, cleanup) for each of at most 256 lineage members terminated during the drain (SPEC §14.10, Lead ruling #1424)."
+              "maxItems": 2815,
+              "description": "At most 2,815 in the whole record: at most 1,791 open intents at begin together with the archives issued during the drain, plus one cleanup for each of at most 1,024 frozen counted intents it replaces (SPEC §14.10, Lead rulings #1516, #1519)."
             },
             "next_cursor": {
               "$ref": "urn:swarm-kernel:0.1:common#/$defs/cursor"

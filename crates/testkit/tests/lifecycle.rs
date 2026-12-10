@@ -1097,4 +1097,153 @@ mod tests {
             ]}),
         );
     }
+
+    // ------------------------------------------------ the exempt-intent gate (P3-10b2)
+
+    /// `n` open cap-exempt `cleanup` intents of terminated generations of `gone`, left
+    /// `uncertain` by a lost Driver: the state that accumulates without the gate.
+    fn exempt_intents(n: usize) -> Vec<Value> {
+        (0..n)
+            .map(|i| {
+                json!({"intent_id": swarm_kernel_core::ids::IntentId::from_u128((0x7000_0000_u128).saturating_add(i as u128)).to_string(),
+                    "kind": "cleanup", "member_id": "gone", "generation": i.saturating_add(1),
+                    "origin": "terminate", "replay_key": format!("rk-ex-{i}"), "state": "uncertain",
+                    "lease_epoch": 1, "outcome_unknown": true, "exempt": true})
+            })
+            .collect()
+    }
+
+    fn terminate(name: &str, target: &str) -> Value {
+        json!({"name": name, "connection": "w", "caller": "driver_a", "method": "member.terminate",
+            "params": {"swarm_id": SWARM, "scope": "one", "actor": {"session_id": LEAD, "epoch": 1},
+                "target_member_id": target, "operation_id": format!("op-{name}")}})
+    }
+
+    /// At 512 open exempt intents every operation that adds a member or issues a
+    /// counted intent answers `busy` (spawn, approve, reset, placement.change), while a
+    /// bind and a termination still succeed; resolving exempt intents below 512 reopens
+    /// the gate (Lead rulings #1510, #1516).
+    #[test]
+    fn the_exempt_gate_closes_additions_and_counted_intents_at_512() {
+        let mut f = with_lineage(fixture());
+        let intents = f["intents"].as_array_mut().unwrap();
+        intents.push(
+            json!({"intent_id": I1, "kind": "create", "member_id": "alice",
+            "origin": "apply", "replay_key": "rk-alice", "state": "dispatching", "lease_epoch": 1,
+            "driver_epoch": 1, "launch_digest": d("bb"), "prompt_digest": d("cc")}),
+        );
+        intents.extend(exempt_intents(512));
+        let approve = json!({"swarm_id": SWARM, "proposal_id": PROP,
+            "proposal_digest": proposal_digest(), "operation_id": "op-approve"});
+        let placement = json!({"swarm_id": SWARM, "expected_placement_revision": 0,
+            "placement": {"project_ref": "proj-2", "workspace_ref": "ws-2"},
+            "rebind": [{"member_id": "bob", "expected_session": {"session_id": BOB, "epoch": 1},
+                "replay_key": "rk-rebind-bob"}],
+            "operation_id": "op-pc"});
+        let resolve = |op: &str, i: u128| {
+            json!({"intent_id": swarm_kernel_core::ids::IntentId::from_u128((0x7000_0000_u128).saturating_add(i)).to_string(),
+                "action": "abandon", "operation_id": op})
+        };
+        grant(&mut f, "member.approve", &approve);
+        grant(&mut f, "placement.change", &placement);
+        grant(&mut f, "intent.resolve", &resolve("op-r1", 0));
+        grant(&mut f, "intent.resolve", &resolve("op-r2", 1));
+        run(
+            json!({"fixture": f, "steps": [
+                attach(),
+                spawn("spawn_busy", LEAD, "k9"),
+                {"name": "approve", "caller": "operator", "method": "member.approve", "params": approve},
+                {"name": "bind", "connection": "w", "caller": "driver_a", "method": "session.bind",
+                    "params": {"swarm_id": SWARM, "member_id": "alice",
+                        "binding": {"kind": "paseo", "agent_id": "agent-alice"},
+                        "operation_id": "op-bind", "intent_id": I1}},
+                {"name": "reset", "caller": "operator", "method": "member.reset",
+                    "params": {"swarm_id": SWARM, "member_id": "alice", "replay_key": "rk-reset",
+                        "operation_id": "op-reset", "use_results": {"expected_session": "bind.session"}}},
+                {"name": "pc", "caller": "operator", "method": "placement.change", "params": placement},
+                terminate("t", "kid"),
+                {"name": "r1", "caller": "operator", "method": "intent.resolve", "params": resolve("op-r1", 0)},
+                spawn("still_busy", LEAD, "k8"),
+                {"name": "r2", "caller": "operator", "method": "intent.resolve", "params": resolve("op-r2", 1)},
+                spawn("spawn_ok", LEAD, "k9")
+            ]}),
+            json!({
+                "step_expectations": [
+                    {"name": "spawn_busy", "error_code": "busy"},
+                    {"name": "approve", "error_code": "busy"},
+                    {"name": "bind", "result_has": ["session"]},
+                    {"name": "reset", "error_code": "busy"},
+                    {"name": "pc", "error_code": "busy"},
+                    // 512 + kid's archive = 513 open exempt intents.
+                    {"name": "t", "result_has": ["terminated"]},
+                    {"name": "r1", "result_fields": {"state": "failed"}},
+                    // 512 open: still closed.
+                    {"name": "still_busy", "error_code": "busy"},
+                    {"name": "r2", "result_fields": {"state": "failed"}},
+                    // 511 open: the gate reopens.
+                    {"name": "spawn_ok", "result_fields": {"outcome": "admitted"}}
+                ],
+                "intents_of": {
+                    "alice": [{"kind": "create", "state": "done"}],
+                    "kid": [{"kind": "archive", "state": "pending", "origin": "terminate"}],
+                    "k9": [{"kind": "create", "state": "pending", "origin": "spawn"}]
+                },
+                "proposals_by_member": {"p1": ["superseded"]},
+                "authority": {SWARM: {"placement_revision": 0}}
+            }),
+        );
+    }
+
+    /// The accumulation the gate bounds (Lead ruling #1516): spawn, bind, terminate,
+    /// Driver lost (the archive's lease lapses to `uncertain`), repeat. Spawn is
+    /// admitted at 511 open exempt intents and `busy` at 512, while a further
+    /// termination still succeeds above it.
+    #[test]
+    fn accumulated_exempt_intents_close_spawn_but_never_termination() {
+        let mut f = with_lineage(fixture());
+        f["intents"]
+            .as_array_mut()
+            .unwrap()
+            .extend(exempt_intents(510));
+        run(
+            json!({"fixture": f, "steps": [
+                attach(),
+                // kid's archive: 511.
+                terminate("t_kid", "kid"),
+                lease("l0"),
+                // The Driver is lost: the archive's lease lapses (not idempotent).
+                {"name": "lost", "tick": true, "advance_ms": 120_000},
+                spawn("s1", LEAD, "k1"),
+                spawn("s2", LEAD, "k2"),
+                lease("l1"),
+                bind_from("b1", "k1", "s1"),
+                bind_from("b2", "k2", "s2"),
+                // k1's archive: 512.
+                terminate("t1", "k1"),
+                spawn("s3", LEAD, "k3"),
+                // Termination is never refused: 513.
+                terminate("t2", "k2")
+            ]}),
+            json!({
+                "step_expectations": [
+                    {"name": "t_kid", "result_has": ["terminated"]},
+                    {"name": "s1", "result_fields": {"outcome": "admitted"}},
+                    {"name": "s2", "result_fields": {"outcome": "admitted"}},
+                    {"name": "b1", "result_has": ["session"]},
+                    {"name": "b2", "result_has": ["session"]},
+                    {"name": "t1", "result_has": ["terminated"]},
+                    {"name": "s3", "error_code": "busy"},
+                    {"name": "t2", "result_has": ["terminated"]}
+                ],
+                "intents_of": {
+                    "kid": [{"kind": "archive", "state": "uncertain", "outcome_unknown": true}],
+                    "k1": [{"kind": "create", "state": "done"},
+                        {"kind": "archive", "state": "pending", "origin": "terminate"}],
+                    "k2": [{"kind": "create", "state": "done"},
+                        {"kind": "archive", "state": "pending", "origin": "terminate"}]
+                },
+                "lineage": {"k1": {"state": "terminated"}, "k2": {"state": "terminated"}}
+            }),
+        );
+    }
 }

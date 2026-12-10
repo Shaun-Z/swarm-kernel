@@ -22,7 +22,7 @@ use swarm_kernel_core::lineage::{
     MAX_INTENTS_PER_MEMBER, MAX_INTENTS_PER_SWARM, MAX_LINEAGE, MAX_LINEAGE_DEPTH,
     MAX_LINEAGE_GRANTS_BYTES, MAX_PENDING_PER_PARENT, MAX_PENDING_PROPOSALS, PROPOSAL_LIFETIME_MS,
     Proposal, ProposalState, SPAWN_HISTORY_MS, SessionPin, SettlementReason, SpawnHistoryRow,
-    TerminateScope, TerminationReason,
+    TerminateScope, TerminationReason, exempt_gate_closed,
 };
 use swarm_kernel_core::policy::{Grant, Policy};
 use swarm_kernel_core::traits::{PolicyRecord, SessionRecord, WallMs};
@@ -302,7 +302,10 @@ impl<S: Store> Service<S> {
         let per_member = member.map_or(0, |m| {
             open.iter().filter(|i| i.member.as_ref() == Some(m)).count()
         });
-        if open.len() >= MAX_INTENTS_PER_SWARM || per_member >= MAX_INTENTS_PER_MEMBER {
+        if open.len() >= MAX_INTENTS_PER_SWARM
+            || per_member >= MAX_INTENTS_PER_MEMBER
+            || exempt_gate_closed(intents)
+        {
             return Err(self.busy());
         }
         Ok(())

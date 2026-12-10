@@ -57,6 +57,8 @@
 //!   successful reply, in order).
 //! - `authority: {swarm_id: partial record}` read back from the store at the end.
 //! - `audit_counts: {kind: n}` and `delivery_states: {delivery_id: partial state}`.
+//! - `handback_counts: {step: {lineage?, intents?, deliveries?}}`: the stored item
+//!   counts of the hand-back record whose `handback_id` that step returned.
 
 use std::collections::BTreeMap;
 
@@ -65,8 +67,8 @@ use swarm_kernel_core::authority::{
     AuthMethod, Authority, AuthorityRecord, NativeMode, Placement, Registration, TransitionPhase,
     TransitionRecord,
 };
-use swarm_kernel_core::ids::{OperationId, SwarmId, TransitionId};
-use swarm_kernel_core::traits::WallMs;
+use swarm_kernel_core::ids::{HandbackId, OperationId, SwarmId, TransitionId};
+use swarm_kernel_core::traits::{AuthorityStore, WallMs};
 use swarm_kernel_proto::authority::{AuthorityRecordWire, RegistrationWire};
 use swarm_kernel_proto::envelope::{self, Envelope, ErrorWire, Method};
 use swarm_kernel_proto::handshake::Version;
@@ -722,5 +724,41 @@ fn run_one<S: FixtureStore>(
         }
     }
     check_final(&runner.h, &exp)?;
+    check_handback_counts(&runner.h, &exp, &results)?;
     exp.finish()
+}
+
+/// `handback_counts: {step: {lineage, intents, deliveries}}`: the stored item counts
+/// of the hand-back record whose `handback_id` step `step` returned (SPEC §14.10).
+fn check_handback_counts<S: FixtureStore>(
+    h: &Harness<S>,
+    e: &Expect<'_>,
+    results: &BTreeMap<String, Map<String, Value>>,
+) -> R {
+    let Some(want) = e.get("handback_counts").and_then(Value::as_object) else {
+        return Ok(());
+    };
+    for (step, w) in want {
+        let id = results
+            .get(step)
+            .and_then(|r| r.get("handback_id"))
+            .and_then(Value::as_str)
+            .ok_or(format!(
+                "handback_counts: step {step} returned no handback_id"
+            ))?;
+        let id: HandbackId = parse(id)?;
+        let meta = AuthorityStore::handback(h.service.store(), &h.swarm, &id)
+            .map_err(|e| e.to_string())?
+            .ok_or(format!("handback_counts: {id} is not stored"))?;
+        for (part, got) in [
+            ("lineage", meta.lineage),
+            ("intents", meta.intents),
+            ("deliveries", meta.deliveries),
+        ] {
+            if let Some(n) = w.get(part) {
+                check(&format!("handback {step} {part}"), Some(got), n.as_u64())?;
+            }
+        }
+    }
+    Ok(())
 }

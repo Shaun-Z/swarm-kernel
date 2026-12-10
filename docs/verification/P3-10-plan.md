@@ -1,9 +1,9 @@
-# P3-10 verification plan — switch to kernel (10a), to native (10b), offline (10c)
+# P3-10 verification plan — switch to kernel (10a), to native (10b), bounded exempt intents (10b2), offline (10c)
 
 Independent plan for P3-10 (Lead #1388; rulings #1387; SPEC §14.9, §12.5 and
 §14.11; the switch inventory; threat-model entries ATK-019–ATK-042). 10a is
-verified first; 10b and 10c follow. This is the verifier's plan, not an
-implementation.
+verified first; 10b, its bounded follow-up 10b2 (ruling #1509) and 10c follow.
+This is the verifier's plan, not an implementation.
 
 ## 0. Rulings #1387 that the plan verifies
 
@@ -231,17 +231,268 @@ implementation.
   `offline_downgrade` and settles as `downgraded`; a `fencing_in` transition
   gets `conflict`. `drain_timeout_ms` is recorded for `to: native` as well.
 
+## 2.6 P3-10b2 — bounding the cap-exempt and conversion intents
+
+A separate step between 10b and 10c (ruling #1509, widened to A′ in #1515;
+kernel-dev #1508/#1513). It changes 10b code and schema, so it is verified
+before 10c.
+
+### 2.6.1 The accumulation
+
+- A termination (`member.terminate` one/remove/`stop_all`, the `never_bound`
+  tick) converts a dispatching `create`, `reset` or `rebind` into a `cleanup`
+  and issues at most one `archive`; a bind supersession also converts one open
+  dispatching intent into a `cleanup`. Both are `exempt` from
+  `MAX_INTENTS_PER_MEMBER` and `MAX_INTENTS_PER_SWARM` on purpose: termination
+  and binding must never be refused. The `to: kernel` import issues no exempt
+  intents (its `switch_retired` retirement is lineage-only); it is a
+  member-addition path, so the gate still applies to it.
+- An exempt intent can leave `pending` for `uncertain` and then stay open until
+  `intent.resolve` or a later switch, and nothing bounds how many accumulate.
+  The 10b tests never build that state.
+- Consequence, corrected per kernel-dev #1513: 10b never writes an over-cap
+  record. In that state the online `to: native` commit is refused with
+  `internal` (its builder reports `CorruptStore`), so the Swarm cannot complete
+  the downgrade; abort, then the offline downgrade, is the way out. This is the
+  known defect recorded with the 10b commit.
+
+### 2.6.2 The ruling (A′, #1515)
+
+- While the Swarm has 512 or more open cap-exempt intents, these answer
+  `busy`: `member.spawn`, `member.approve`, `swarm.mode.begin` (`to: kernel`),
+  `swarm.mode.commit` (`to: kernel`), `member.reset`, `placement.change` and
+  `policy.commit` with a plan.
+- Never refused by this rule: `session.bind`, `member.terminate` (one/remove/
+  `stop_all`), `intent.resolve`, driver reports and the drain. A bind at the
+  threshold still succeeds and converts a dispatching `create`, `reset` or
+  `rebind` without growing the open total.
+- The gate counts exempt intents in any non-terminal state. Every member
+  addition (spawn, approve, the import) and every counted issuance requires
+  X ≤ 511 before the operation; a plan is gated only when it issues at least one
+  intent, and the import only when it imports at least one member.
+- Exempt intents arise only as conversions (a `cleanup` replaces one open
+  dispatching `create`/`reset`/`rebind`; T and L unchanged) or archives (one
+  per terminated generation; T + 1, L − 1); everything else only lowers T or
+  L. Hence the invariant T + L ≤ 1,024 + 511 + 256 = 1,791.
+- The derivation in the constants comment gives: hand-back `intents` ≤
+  (T + L) + C ≤ 2,815, where C ≤ 1,024 is the counted cap and a converted
+  frozen intent appears twice (the failed original and its cleanup); the
+  reachable maximum is 2,047 because a member holds at most one dispatching
+  intent; `lineage` ≤ 1,791; `MAX_NATIVE_MANIFEST` = 5,887 = 4,096 + 1,791.
+  The schema `maxItems` (1,791 / 2,815 / 4,096) equal the constants and a test
+  fails on drift; `MAX_NATIVE_MANIFEST` has no schema field.
+- The measured worst case, every field at its longest (lineage 8,717, intent
+  944, delivery 461 canonical bytes), is 20,157,763 bytes (about 19.2 MiB); a
+  proto test pins it.
+- The record builder and the `to: native` begin refuse an over-bound state with
+  `invalid_params`, giving the counts and writing nothing (`over_cap`); at the
+  bound they succeed. This replaces the 10b `CorruptStore` refusal.
+
+### 2.6.3 Cases
+
+- Accumulation: drive terminations until the open exempt count reaches the
+  threshold; `member.spawn` and `member.approve` are allowed below it and
+  `busy` at it; a further termination is still accepted at and above it; the
+  count is visible in the store.
+- The gated set at the threshold: `member.reset`, `placement.change`, the
+  `to: kernel` begin and commit, and `policy.commit` with a plan all answer
+  `busy`; the same calls below the threshold proceed to their normal checks.
+- Never refused: `member.terminate` succeeds at the threshold; a `session.bind`
+  that completes a dispatching `create`, `reset` or `rebind` succeeds and
+  converts the intent without increasing the open total; reports and the drain
+  continue.
+- Release: `intent.resolve` of the exempt intents lowers the count and reopens
+  the gated set; the resolved ones leave the hand-back's non-terminal set.
+- Bounds: with the store seeded to each derived maximum the hand-back is
+  written and read at each part bound; an impossible `max+1` state is refused
+  with the explicit error and writes nothing; the derivation test includes a
+  converted frozen intent that appears twice; the schema `maxItems` equal the
+  constants (a test reads the JSON schema and fails on drift).
+- Freeze: a `to: native` begin whose manifest is at the derived bound opens
+  `draining_out`; one item over is refused with the explicit error and freezes
+  nothing.
+- Concurrency: two gated calls racing just below the threshold admit exactly
+  one and answer the other `busy`; a bind racing a gated call never leaves the
+  total above the bound.
+- Import: a `to: kernel` begin and commit with a non-empty import are `busy` at
+  the threshold and proceed at 511; an empty import is unaffected, and the
+  import issues no exempt intents.
+- Config: `per_swarm` 4,096 is accepted and 4,097 is refused at load, so the
+  delivery part can never exceed its cap by configuration.
+- Termination at the threshold: the drain and the deadline settle their exempt
+  intents as before (`failed`/`uncertain` with `downgraded`/`switch_abandoned`
+  as applicable); nothing about 10b's settlement changes.
+- Regression: the 10b vectors, the 9a/9b expectations and the full workspace
+  gate stay unchanged.
+
 ## 3. 10c — offline `swarm downgrade` and `receipt show`/`consume`
-- `swarm downgrade` is Unix-only; a non-Unix host refuses with the typed
-  platform error. The offline transaction is CAS-guarded by the expected
-  revision; a wrong revision changes nothing. It settles the shared
-  AuthorizationLoss set, closes the transition and writes the hand-back.
-- `receipt show` and `consume` work on every platform; the receipt is immutable
-  and digest-pinned; consume is single-use, same-consumer retry returns the same
-  result, another consumer gets `already_consumed`, a wrong digest gets
-  `digest_differs`.
-- Crash/restart at every offline write point: the committed record or the
-  previous state, never partial.
+
+Sources: SPEC §12.5, §14.10 and §12.3/§12.4; rulings #1387 (offline
+`draining_out` abort, `fencing_in` conflict, platform split), #1424 (intent
+cap), #1438 (lineage grants cap and the streamed digest). The offline path
+shares the 10b code: the core `AuthorizationLoss` set, the hand-back builder and
+`swarm.handback.consume`. The CLI is a thin wrapper over the store.
+
+### 3.1 Preconditions, request and order
+
+- The command is CLI-only (`#1503`): a strict `DowngradeRequest` whose schema
+  definition is marked "not a wire method"; `operator approve` refuses
+  `swarm.downgrade`. No network listener is ever opened.
+- Check order: platform → home → lock (`kernel_running`) → store
+  (`corrupt_store`) → parse the request → re-run detection → CAS conflict →
+  passphrase → one transaction (re-checks operator revocation and credential
+  epoch) → the receipt → print the record. A failure at any step leaves the
+  store unchanged.
+- `swarm downgrade` is Unix-only and refuses on any other platform before
+  touching the home or store; `receipt show` and `consume` work everywhere.
+- The request file is opened without following a symlink, owner-only, at most
+  64 KiB I-JSON, `kind: "operation"`, `method: "swarm.downgrade"`; unknown
+  members are rejected. `--receipt` is required and authoritative; a `receipt`
+  member in the file that differs from it is `invalid_params` before the
+  passphrase.
+- The receipt file is created exclusively with `O_NOFOLLOW` and mode 0600. It
+  is a hint, never the authority.
+- The operator exists, is the request's operator, is not revoked, and its
+  passphrase verifies directly against the store (no socket, no token, no grant
+  row). Backoff applies to failures; the counter resets on success. The audit
+  is the same event as the online commit, with `offline: true` and
+  `auth_method: "token+passphrase"`.
+- The passphrase never appears in argv, the environment, logs or the audit
+  body.
+
+### 3.2 The transaction (CAS, settlement, hand-back, authority)
+
+- `Service::offline_downgrade` is the transaction: it shares `plan_loss`, the
+  hand-back writer and the digest with the online commit, uses reason
+  `downgraded`, writes `offline: true` with `operation_id` in the header, and
+  opens no network listener.
+- CAS: `authority` is `kernel` and `mode_revision`, `policy_revision`,
+  `lineage_revision`, `placement_revision` and `driver_epoch` equal the
+  request's expected values; otherwise `conflict` / `revision_mismatch` and
+  nothing changes, not even an audit of a partial step. A `native` Swarm is
+  `conflict` / `already_in_mode`. A `kernel` Swarm with a running `serve` is
+  refused earlier with `kernel_running`; that path is the online
+  `swarm.mode.begin`.
+- An open transition: `draining_out` is aborted (audit reason
+  `offline_downgrade`) in the same transaction, its frozen items and every
+  other non-terminal item settle as `downgraded`, and the abort is audited;
+  `fencing_in` is `conflict` and the transition stays open.
+- Settlement, no replay: deliveries `queued` → `expired` (`uncertain` when
+  `outcome_unknown`), `dispatching` → `uncertain`, `uncertain` unchanged,
+  never `queued` → `failed`; intents `pending` → `failed` / `downgraded`,
+  `dispatching` → `uncertain`, `uncertain` unchanged; pending spawn proposals
+  become `superseded`. No delivery reaches the native path.
+- Authority: `native` with the requested `native_mode` (`off` | `shadow`),
+  `mode_revision` + 1, attachment revoked and `driver_epoch` + 1; admission and
+  leasing are closed for the Swarm. Lineage is not terminated (a later switch
+  to `kernel` retires it, §14.9).
+- One hand-back record, `offline: true`, `operation_id` instead of
+  `transition_id`, `handback_id` = receipt id, same parts, digest and caps as
+  §14.10: `intents` ≤ 1,536, `deliveries` ≤ 4,096, `lineage` ≤ 1,280. The caps
+  hold by construction because `config.per_swarm` is at most 4,096 by
+  validation; the defensive refusal is reached only with an impossible store
+  state and must be tested there. An over-cap lineage row refuses before
+  anything is written, naming the member and generation. The digest is streamed
+  over the item rows, and `state.before` is the state at begin (or, for a
+  `draining_out` abort, the frozen state). Whether `uncertain` deliveries have a
+  tighter bound is being checked by kernel-dev (`#1503`).
+- The receipt file is exclusive and owner-only with exactly `{format: 1,
+  receipt_id, swarm_id, operation_id, handback_digest}`. If the write fails the
+  committed downgrade stands and `receipt show` recovers the record.
+- Idempotency: a re-run with the same `operation_id` **and** digest prints the
+  stored record, needs no passphrase, and writes a missing receipt; the same
+  `operation_id` with a different digest is `conflict` / `operation_id_reused`;
+  a new `operation_id` on the now-`native` Swarm is `conflict` /
+  `already_in_mode`.
+- Output is one I-JSON object, `handback_record`.
+
+### 3.3 `receipt show`
+
+- Prints any committed hand-back (offline or online) in §14.10 part order plus
+  its consumption state, without writing anything and without a secret; works
+  with `serve` stopped or running; on every platform. For an online record,
+  `--operation-id` is the begin operation.
+- An unknown receipt id is a typed failure and changes nothing. The command is
+  local and takes no principal, so there is no cross-Swarm read beyond the id;
+  the store's integrity check is the guard.
+- A missing, partial or stale receipt file does not matter: the store is the
+  authority.
+
+### 3.4 `receipt consume`
+
+- Applies to any committed hand-back (offline or online; an online record's
+  `--operation-id` is the begin operation). Idempotency is keyed on
+  `consumer_operation_id` across the CLI and the wire, so the two surfaces
+  cannot both spend one receipt.
+- The CLI consumer is `local:cli`, which cannot collide with a principal ID;
+  the audit records it and a replayed consume writes no second row.
+- First consume with `c` records it; the same `c` returns the same result; a
+  different `c` is `already_consumed`; a different digest is `digest_differs`;
+  an unknown id or a mismatched Swarm or operation fails non-zero and changes
+  nothing (all `conflict` / `not_found` shapes as `swarm.handback.consume`).
+- Takes the store lock, so it is safe beside a running `serve`; the digest is
+  re-verified from the stored items, and a tampered row is `corrupt_store` and
+  consumes nothing.
+- Two concurrent consumers: exactly one wins; the other gets the same result
+  (same `c`) or `already_consumed` (different `c`), never a partial mark.
+
+### 3.5 After restart
+
+- `serve` honours the committed record: the Swarm is a managed `native` Swarm,
+  every kernel-primary method is refused (0.3 `conflict` /
+  `not_kernel_primary`), including a retained Driver credential's
+  `message.send`, `session.bind`, `driver.*` and `member.*`.
+- Nothing settled by the downgrade is replayed; leases and reports of the
+  earlier `driver_epoch` are invalid.
+- `delivery.resolve` and `intent.resolve` stay available for work the downgrade
+  left `uncertain`.
+- A later switch to `kernel` is a new gated transition; lineage is not
+  re-imported automatically.
+
+### 3.6 Platform split and secret handling
+
+- `swarm downgrade` is Unix-only; on any other platform it fails with the typed
+  platform error before touching the store. `receipt show` and
+  `receipt consume` read no secret and work on every platform (ruling #1387).
+- The request file carries the passphrase material; the receipt file carries no
+  secret. Neither appears in argv, environment or logs.
+
+### 3.7 Fault matrix
+
+- Failpoints at: lock acquisition, request validation, passphrase/backoff,
+  CAS, delivery settlement, intent settlement, proposal supersede, authority
+  write, hand-back item writes, audit write and the receipt-file write.
+- After each: the fully committed downgrade or the previous state, never a
+  partial one; a re-run with the same `operation_id` prints the stored record.
+- SIGKILL after the commit but before the receipt write: `receipt show`
+  recovers. SIGKILL before the commit: no settlement, no hand-back, no receipt;
+  a re-run with the same `operation_id` completes the downgrade.
+
+### 3.8 Spec notes to land with 10c
+
+- §12.5 carries the `#1503`/`#1507` wording: the request is CLI-only (schema
+  definition marked "not a wire method") and `operator approve` refuses
+  `swarm.downgrade`; `--receipt` is required and authoritative (a differing
+  `receipt` member in the file is `invalid_params` before the passphrase); the
+  stated check order; the exclusive `O_NOFOLLOW` 0600 receipt create; the re-run
+  rule (same `operation_id` and digest prints the stored record without a
+  passphrase and writes a missing receipt; a different digest is `conflict` /
+  `operation_id_reused`); and one output object, `handback_record`.
+- §12.5 states the `draining_out` abort (`offline_downgrade`) and the
+  `fencing_in` `conflict`, and that an already-`native` Swarm is `conflict` /
+  `already_in_mode` (`#1507`, no new reason).
+- §12.5 states that the offline record's caps hold by construction
+  (`config.per_swarm` ≤ 4,096 by validation), that the defensive refusal is
+  tested on an impossible store state, and that the streamed digest is shared
+  with the online commit. Open: whether `uncertain` deliveries have a tighter
+  bound (`#1503`, kernel-dev checking).
+- §12.5/§14.10 state that offline consume applies to any hand-back (an online
+  record's `--operation-id` is the begin operation), takes the store lock beside
+  a running `serve`, uses `local:cli` as the consumer, keys idempotency on
+  `consumer_operation_id` across the CLI and the wire, and writes no second
+  audit row on replay.
+- The CLI is not frame-bound, but its parts must match `swarm.handback.get`
+  field by field.
 
 ## 4. Test cases and vectors
 
@@ -317,7 +568,8 @@ implementation.
   `invalid_params` rule is retired).
 - `switch-native-commit` — atomic authority/mode/driver/attachment/hand-back;
   downgrade does not terminate lineage; `mode_revision`/`driver_epoch` +1;
-  replay/digest/operator; `offline_downgrade` and `fencing_in` conflicts.
+  replay/digest/operator (the `offline_downgrade` / `fencing_in` conflicts
+  belong to the 10c CLI cases below).
 - `switch-drain-revisions` — a terminate during the drain then a successful
   commit; a `stop_all` during the drain then a successful commit; a policy
   change with a new digest gets `conflict`/`revision_mismatch`; the hand-back
@@ -327,8 +579,122 @@ implementation.
 
 The 10b tests use both stores; the failpoints cover begin, the draining-out
 methods, the deadline settlement, the hand-back write and consume, and the
-commit. The 10c cases are the Unix `swarm downgrade` CAS/settle and the
-cross-platform receipt show/consume above.
+commit.
+
+### 4.4 P3-10b2 cases (accumulation and bounds; to draft with the step)
+
+- `exempt-intent-accumulation` — terminations until the threshold: spawn and
+  approve allowed below it, `busy` at it, a further termination still accepted,
+  the open exempt count visible in the store. A mixed path (`stop_all`, then
+  singles) reaches the same state.
+- `exempt-intent-gates` — at the threshold, `member.reset`, `placement.change`,
+  the `to: kernel` begin and commit, and `policy.commit` with a plan all answer
+  `busy`; below it they proceed to their normal checks (and their normal
+  refusals), so the gate is the only difference.
+- `exempt-intent-never-refused` — at the threshold, `member.terminate`
+  (one/remove/`stop_all`), `intent.resolve`, `session.bind`, driver reports and
+  the drain still work; a bind that converts a dispatching `create`, `reset` or
+  `rebind` succeeds and does not grow the open total.
+- `exempt-intent-import-gate` — a `to: kernel` begin and commit with a
+  non-empty import are `busy` at the threshold and proceed at 511; an empty
+  import is unaffected; the import issues no exempt intents (its retirement is
+  lineage-only), so the count does not move.
+- `exempt-intent-release` — `intent.resolve` of exempt intents lowers the count
+  and reopens the gated set; the resolved ones leave the hand-back's
+  non-terminal set.
+- `exempt-intent-race` — two gated calls racing just below the threshold admit
+  exactly one, the other `busy`; a bind racing a gated call never leaves the
+  total above the bound.
+- `handback-bound` — the seeded caps (intents 2,815, lineage 1,791,
+  deliveries 4,096) write and read a record at the bound; an impossible
+  `max+1` state (2,816 intents) is `invalid_params`, the transition stays open
+  and abort works; the reachable maximum 2,047 is built through real
+  operations (256 spawns, leases, binds, resets, `stop_all` during the drain),
+  including a frozen intent converted and appearing twice. The new
+  `handback_counts` runner expectation (`{step: {lineage?, intents?,
+  deliveries?}}`) reads the stored item counts of the record that step returned.
+- `handback-bound-schema` — the schema `maxItems` (1,791 / 2,815 / 4,096) equal
+  the constants; a test reads `protocol/schema/authority.json` and fails on
+  drift. `MAX_NATIVE_MANIFEST` has no schema field, so the manifest bound is
+  checked by its own case.
+- `config-per-swarm-bound` — `per_swarm` 4,096 accepted, 4,097 refused at load,
+  so the delivery part cannot exceed its cap by configuration.
+- `begin-native-manifest-bound` — a `to: native` begin at the derived manifest
+  bound opens `draining_out`; one item over is refused with the explicit error
+  and freezes nothing.
+- Regression: the 10b vectors and the 9a/9b expectations unchanged; the
+  termination settlement is untouched; the online commit that would have hit
+  the old defect now never sees the state (a boundary test at the derivation).
+
+### 4.5 10c cases (CLI and store tests, not wire vectors)
+
+The offline path is a CLI over the store, so these are integration tests on a
+temporary kernel home rather than protocol vectors. The wire-level get/consume
+semantics stay covered by the 10b vectors; the CLI must produce the same
+fields.
+
+- `downgrade-request` — the strict CLI-only `DowngradeRequest` (schema marked
+  "not a wire method"); `operator approve` refuses `swarm.downgrade`;
+  `--receipt` is required; a `receipt` member in the file that differs from it
+  is `invalid_params` before the passphrase; a symlinked, oversized or
+  non-I-JSON file, unknown members and a malformed `params` fail closed.
+- `downgrade-order` — on a fresh home, the #1503 order: platform → home → lock
+  (`kernel_running`) → store → parse → re-run → CAS → passphrase → the
+  transaction → receipt → print. A failure at each step leaves the store
+  unchanged.
+- `downgrade-cas` — each of the five expected revisions off by one is
+  `conflict` / `revision_mismatch` with no change and no receipt; the
+  `authority` check; an already-`native` Swarm is `conflict` /
+  `already_in_mode`.
+- `downgrade-settle` — the full shared set on both stores: `queued` →
+  `expired`, `queued` with `outcome_unknown` → `uncertain`, `dispatching` →
+  `uncertain`, `uncertain` unchanged; intents `pending` → `failed` /
+  `downgraded`, `dispatching` → `uncertain`, `uncertain` unchanged; proposals
+  `superseded`; no delivery handed to native; audit counts and
+  `driver_epoch` + 1.
+- `downgrade-draining-out` — an online `to: native` begin left open, `serve`
+  stopped, then the CLI: the transition is aborted (audit reason
+  `offline_downgrade`), every non-terminal item settles as `downgraded`, the
+  record keeps the begin states, and the receipt is written.
+- `downgrade-fencing-in` — an open `to: kernel` begin gives `conflict` and
+  leaves the transition untouched.
+- `downgrade-handback` — `offline: true`, `operation_id` instead of
+  `transition_id`, `handback_id` equal to the receipt id, the §14.10 caps, the
+  shared streamed digest excluding consumption fields, and field-for-field
+  parity with an online downgrade of the same starting state (except those
+  three fields and the times).
+- `downgrade-size` — the defensive refusal on an impossible store state
+  (over-cap lineage/delivery/intent rows): nothing is written; the normal path
+  never refuses on size because `config.per_swarm` ≤ 4,096.
+- `downgrade-receipt-file` — exclusive create, `O_NOFOLLOW`, mode 0600; a
+  symlink target is refused; a failed write leaves the committed downgrade and
+  `receipt show` recovers; a missing, partial or stale file changes nothing.
+- `downgrade-replay` — the same `operation_id` and digest prints the stored
+  record without a passphrase and writes a missing receipt; a different digest
+  is `conflict` / `operation_id_reused`; a new operation on the now-`native`
+  Swarm is `conflict` / `already_in_mode`.
+- `downgrade-audit` — the same event as the online commit with `offline: true`
+  and `auth_method: "token+passphrase"`; no network listener is opened.
+- `receipt-show` — any committed hand-back (offline, or online with
+  `--operation-id` = the begin operation): the whole record in §14.10 order and
+  its consumption state, no writes, no secret, any platform; an unknown id
+  fails with the typed error.
+- `receipt-consume` — any committed hand-back; the consumer is `local:cli`;
+  first consume, same-consumer retry, another consumer, wrong digest, unknown
+  id, mismatched Swarm and operation; with `serve` both stopped and running;
+  exactly one audit row (no second on replay); a wire consume followed by a CLI
+  consume (and the reverse) shares the `consumer_operation_id` idempotency; a
+  tampered item row is `corrupt_store` and consumes nothing.
+- `receipt-consume-race` — two processes consuming at once: exactly one wins,
+  the other gets the same result or `already_consumed`, never a partial mark.
+- `downgrade-platform` — the non-Unix refusal for `swarm downgrade` (a
+  cfg-gated test or a checked build, recorded at the evidence level the
+  platform reaches), and `receipt show`/`consume` on the platforms that can run
+  them.
+- `downgrade-crash` — the §3.7 failpoints and a SIGKILL around the commit:
+  after restart, the committed record or the previous state, never partial; the
+  record replays; `serve` refuses every kernel-primary method for the managed
+  `native` Swarm, including a retained Driver credential.
 
 ## 5. Evidence and verdict
 
@@ -348,8 +714,31 @@ Passed only when:
   lineage termination, mode/driver +1, attachment revoked, the
   mode/placement/policy-digest check with lineage/policy advance allowed, the
   four revisions before/after, `offline_downgrade` and `fencing_in`) hold;
-- 10c's offline downgrade CAS/settle and receipt show/consume hold, with the
-  Unix/platform guards;
+- P3-10b2 (A′, #1515) bounds the cap-exempt and conversion intents: at the
+  512-open threshold `member.spawn`, `member.approve`, the `to: kernel` begin and
+  commit with a non-empty import, `member.reset`, `placement.change` and a
+  `policy.commit` plan that issues intents answer `busy`, while `session.bind`,
+  termination, `intent.resolve`, reports and the drain are never refused and a
+  bind converts without growing the total; the invariant T + L ≤ 1,791 gives
+  hand-back `intents` 2,815 (reachable 2,047, with a converted frozen intent
+  appearing twice), `lineage` 1,791 and `MAX_NATIVE_MANIFEST` 5,887; the comment,
+  the constants, the schema `maxItems` and the drift test agree; begin and commit
+  refuse over-bound states with `invalid_params` and the counts, writing nothing;
+  the measured worst case is 20,157,763 bytes; `per_swarm` ≤ 4,096; 10b/9a/9b
+  behaviour is unchanged;
+- 10c's CLI-only strict request and the `operator approve` refusal, the #1503
+  check order, the offline CAS/settlement (`Service::offline_downgrade` sharing
+  `plan_loss`, the hand-back writer and the digest) and the `draining_out` abort
+  (`offline_downgrade`) versus the `fencing_in` conflict hold; the offline
+  hand-back matches the online record (parts, caps by construction, streamed
+  digest, `offline` / `operation_id` / receipt id) and the same uncertain-state
+  rules apply; the `operation_id` + digest re-run versus
+  `operation_id_reused`; `receipt show`/`consume` cover any hand-back,
+  immutable, digest-pinned, single-use under the store lock with `local:cli`
+  and cross-surface idempotency, and safe with `serve` stopped or running; the
+  Unix-only downgrade and the cross-platform receipts hold; a crash at any
+  write point leaves the committed record or the previous state, never a
+  partial one;
 - the shared AuthorizationLoss refactor leaves the 9a/9b expectations unchanged;
 - the full Rust and plugin gates and the vectors pass on both stores, with the
   frozen hashes and logs; residuals and unverified platforms are recorded for

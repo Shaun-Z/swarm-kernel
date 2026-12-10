@@ -892,4 +892,412 @@ mod tests {
             }),
         );
     }
+
+    // ------------------------------------------------ hand-back bounds (P3-10b2)
+
+    fn iid(i: usize) -> String {
+        swarm_kernel_core::ids::IntentId::from_u128((0x6000_0000_u128).saturating_add(i as u128))
+            .to_string()
+    }
+
+    fn sid(i: usize) -> String {
+        swarm_kernel_core::ids::SessionId::from_u128((0x5000_0000_u128).saturating_add(i as u128))
+            .to_string()
+    }
+
+    /// An open cap-exempt `cleanup` of generation `generation` of `member`, left
+    /// `uncertain` by a lost Driver.
+    fn exempt(i: usize, member: &str, generation: usize) -> Value {
+        json!({"intent_id": iid(i), "kind": "cleanup", "member_id": member,
+            "generation": generation, "origin": "terminate", "replay_key": format!("rk-ex-{i}"),
+            "state": "uncertain", "lease_epoch": 1, "outcome_unknown": true, "exempt": true})
+    }
+
+    fn stop_all_grant(f: &mut Value) -> Value {
+        let stop = json!({"swarm_id": SWARM, "scope": "stop_all", "operation_id": "op-stop"});
+        f["grants"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"operator": "operator",
+            "kind": "operation", "method": "member.terminate", "swarm_id": SWARM,
+            "operation_id": "op-stop",
+            "request": {"method": "member.terminate", "params": stop.clone()}}));
+        stop
+    }
+
+    /// A store seeded at the hand-back `intents` cap (the derivation next to
+    /// `MAX_HANDBACK_INTENTS`), which needs four dispatching intents per member, a
+    /// state the leasing rule never produces: 256 live lineage members with sessions,
+    /// each with four dispatching resets/rebinds (1,024 counted), and 511 open exempt
+    /// intents, so T + L = 1,791 at begin. `stop_all` during the drain converts every
+    /// dispatching intent into a `cleanup` and archives every session: 1,535 frozen +
+    /// 1,024 + 256 = 2,815 entries. `beyond` turns one exempt intent into a
+    /// dispatching exempt `rebind` of a live member, which the termination converts
+    /// too: 2,816.
+    fn seeded_at_the_intents_cap(beyond: bool) -> (Value, Value) {
+        let b = begin_params("op-b", 1);
+        let mut f = fixture();
+        let mut lineage = Vec::new();
+        let mut intents = Vec::new();
+        for i in 0..256 {
+            let member = format!("g{i:03}");
+            lineage.push(json!({"member_id": member, "parent_member_id": "lead",
+                "provider": "codex", "depth": 1, "state": "active", "activated_epoch": 1}));
+            f["sessions"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"session_id": sid(i),
+                "member_id": member, "driver_id": DRV, "epoch": 1}));
+            for (j, kind) in ["reset", "rebind", "reset", "rebind"].iter().enumerate() {
+                let n = i.saturating_mul(4).saturating_add(j);
+                intents.push(
+                    json!({"intent_id": iid(n), "kind": kind, "member_id": member,
+                    "generation": 1, "origin": "reset", "replay_key": format!("rk-d-{n}"),
+                    "state": "dispatching", "lease_epoch": 1, "driver_epoch": 1,
+                    "expected_session": {"session_id": sid(i), "epoch": 1},
+                    "launch_digest": d("bb"), "prompt_digest": d("cc")}),
+                );
+            }
+        }
+        let exempt_count: usize = if beyond { 510 } else { 511 };
+        for k in 0..exempt_count {
+            intents.push(exempt(k.saturating_add(3_000), "gone", k.saturating_add(1)));
+        }
+        if beyond {
+            intents.push(
+                json!({"intent_id": iid(5_000), "kind": "rebind", "member_id": "g000",
+                "generation": 1, "origin": "placement", "replay_key": "rk-rebind-g000",
+                "state": "dispatching", "lease_epoch": 1, "driver_epoch": 1,
+                "expected_session": {"session_id": sid(0), "epoch": 1}, "exempt": true}),
+            );
+        }
+        f["lineage"] = json!(lineage);
+        f["intents"] = json!(intents);
+        grant(&mut f, &b);
+        (f, b)
+    }
+
+    /// At the cap the commit writes a record with exactly 2,815 intents.
+    #[test]
+    fn handback_intents_reach_their_cap() {
+        let (mut f, b) = seeded_at_the_intents_cap(false);
+        let stop = stop_all_grant(&mut f);
+        run(
+            json!({"fixture": f, "steps": [
+                attach(),
+                step("b", "operator", "swarm.mode.begin", b),
+                step("stop", "operator", "member.terminate", stop),
+                tick_past_deadline(),
+                commit("c", "op-c")
+            ]}),
+            json!({
+                "step_expectations": [
+                    {"name": "b", "result_fields": {"manifest_count": 1_536}},
+                    {"name": "stop", "result_has": ["terminated"]},
+                    // Pending at the commit: 1,024 cleanups and 256 archives.
+                    {"name": "c", "result_fields": {"mode_revision": 2, "settled": [
+                        {"kind": "delivery", "state": "expired", "reason": "switch_abandoned", "count": 1},
+                        {"kind": "intent", "state": "failed", "reason": "switch_abandoned", "count": 1_280}]}}
+                ],
+                "authority": {SWARM: {"authority": "native", "mode_revision": 2}},
+                "handback_counts": {"c": {"intents": 2_815, "lineage": 256, "deliveries": 1}}
+            }),
+        );
+    }
+
+    /// One entry beyond the cap: the commit refuses with `invalid_params` and writes
+    /// nothing; the transition stays open.
+    #[test]
+    fn handback_intents_beyond_their_cap_are_refused() {
+        let (mut f, b) = seeded_at_the_intents_cap(true);
+        let stop = stop_all_grant(&mut f);
+        run(
+            json!({"fixture": f, "steps": [
+                attach(),
+                step("b", "operator", "swarm.mode.begin", b),
+                step("stop", "operator", "member.terminate", stop),
+                tick_past_deadline(),
+                commit("c", "op-c"),
+                {"name": "abort", "caller": "operator", "method": "swarm.mode.abort",
+                    "params": {"operation_id": "op-a", "reason": "over the cap",
+                        "use_results": {"transition_id": "b.transition_id"}}}
+            ]}),
+            json!({
+                "step_expectations": [
+                    {"name": "b", "result_fields": {"manifest_count": 1_536}},
+                    {"name": "c", "error_code": "invalid_params"},
+                    // The transition stayed open.
+                    {"name": "abort", "result_fields": {"mode_revision": 1}}
+                ],
+                "authority": {SWARM: {"authority": "kernel", "mode_revision": 1}},
+                "audit_counts": {"swarm.mode.commit": 0}
+            }),
+        );
+    }
+
+    /// The reachable maximum (Lead ruling #1527), built through real operations:
+    /// 511 open exempt and 768 counted `uncertain` intents are seeded; 256 members
+    /// are spawned, leased, bound, reset (operator) and their resets leased, so every
+    /// member holds its one dispatching intent; begin freezes T + L = 1,791;
+    /// `stop_all` during the drain converts the 256 resets and archives the 256
+    /// sessions: exactly 2,047 entries.
+    #[test]
+    fn the_reachable_maximum_of_handback_intents_is_2047() {
+        let mut f = fixture();
+        f["policy"]["spawn_policy"]["max_generated_members"] = json!(256);
+        let mut intents: Vec<Value> = (0..511)
+            .map(|k: usize| exempt(k.saturating_add(3_000), "gone", k.saturating_add(1)))
+            .collect();
+        for j in 0_usize..768 {
+            intents.push(
+                json!({"intent_id": iid(j.saturating_add(1_000)), "kind": "archive",
+                "member_id": "alice", "origin": "apply", "replay_key": format!("rk-a-{j}"),
+                "state": "uncertain", "lease_epoch": 1, "outcome_unknown": true,
+                "expected_session": {"session_id": ALICE, "epoch": 1}}),
+            );
+        }
+        f["intents"] = json!(intents);
+        let mut steps = vec![attach()];
+        let mut expect = Vec::new();
+        for i in 0..256 {
+            let m = format!("g{i:03}");
+            steps.push(driver(
+                &format!("s{i}"),
+                "member.spawn",
+                json!({"swarm_id": SWARM,
+                "parent": {"session_id": LEAD, "epoch": 1}, "member_id": m,
+                "provider": "codex", "grants": [{"capability": "team.message", "scope": "*"}],
+                "request_digest": d("aa"), "launch_digest": d("bb"), "prompt_digest": d("cc"),
+                "replay_key": format!("rk-{m}"), "operation_id": format!("op-s{i}")}),
+            ));
+            expect.push(json!({"name": format!("s{i}"), "result_fields": {"outcome": "admitted"}}));
+        }
+        for l in 0..4 {
+            steps.push(driver(
+                &format!("lc{l}"),
+                "driver.intents",
+                json!({"swarm_id": SWARM, "max": 64}),
+            ));
+        }
+        for i in 0..256 {
+            let m = format!("g{i:03}");
+            steps.push(driver(
+                &format!("bind{i}"),
+                "session.bind",
+                json!({"swarm_id": SWARM,
+                "member_id": m, "binding": {"kind": "paseo", "agent_id": format!("agent-{m}")},
+                "operation_id": format!("op-bind{i}"),
+                "use_results": {"intent_id": format!("s{i}.intent_id")}}),
+            ));
+            steps.push(step(
+                &format!("reset{i}"),
+                "operator",
+                "member.reset",
+                json!({
+                "swarm_id": SWARM, "member_id": m, "replay_key": format!("rk-reset-{m}"),
+                "operation_id": format!("op-reset{i}"),
+                "use_results": {"expected_session": format!("bind{i}.session")}}),
+            ));
+            expect.push(json!({"name": format!("reset{i}"), "result_has": ["intent_id"]}));
+        }
+        for l in 0..4 {
+            steps.push(driver(
+                &format!("lr{l}"),
+                "driver.intents",
+                json!({"swarm_id": SWARM, "max": 64}),
+            ));
+        }
+        // 256 spawns and 256 binds each raise the lineage revision.
+        let b = begin_params("op-b", 512);
+        grant(&mut f, &b);
+        let stop = stop_all_grant(&mut f);
+        steps.extend([
+            step("b", "operator", "swarm.mode.begin", b),
+            step("stop", "operator", "member.terminate", stop),
+            tick_past_deadline(),
+            commit("c", "op-c"),
+        ]);
+        expect.extend([
+            json!({"name": "b", "result_fields": {"manifest_count": 1_536}}),
+            json!({"name": "stop", "result_has": ["terminated"]}),
+            json!({"name": "c", "result_fields": {"mode_revision": 2, "settled": [
+                {"kind": "delivery", "state": "expired", "reason": "switch_abandoned", "count": 1},
+                {"kind": "intent", "state": "failed", "reason": "switch_abandoned", "count": 512}]}}),
+        ]);
+        run(
+            json!({"fixture": f, "steps": steps}),
+            json!({
+                "step_expectations": expect,
+                "authority": {SWARM: {"authority": "native", "mode_revision": 2}},
+                "handback_counts": {"c": {"intents": 2_047, "lineage": 256, "deliveries": 1}}
+            }),
+        );
+    }
+
+    /// The `lineage` bound: 256 live members plus 1,535 open intents (1,024 counted,
+    /// 511 exempt), each referencing its own terminated generation, give exactly
+    /// 1,791 lineage entries. One more open intent puts T + L at 1,792, and begin
+    /// refuses with `invalid_params` and freezes nothing.
+    #[test]
+    fn handback_lineage_reaches_its_bound_and_begin_refuses_beyond() {
+        let fixture_with = |open: usize| {
+            let b = begin_params("op-b", 1);
+            let mut f = fixture();
+            let mut lineage = Vec::new();
+            let mut intents = Vec::new();
+            for i in 0..256 {
+                lineage.push(
+                    json!({"member_id": format!("l{i:03}"), "parent_member_id": "lead",
+                    "provider": "codex", "depth": 1, "state": "active", "activated_epoch": 1}),
+                );
+            }
+            for g in 1..=open {
+                lineage.push(json!({"member_id": "old", "generation": g,
+                    "parent_member_id": "lead", "provider": "codex", "depth": 1,
+                    "state": "terminated", "terminated_reason": "terminated"}));
+                intents.push(if g <= 1_024 {
+                    json!({"intent_id": iid(g), "kind": "cleanup", "member_id": "old",
+                        "generation": g, "origin": "terminate",
+                        "replay_key": format!("rk-c-{g}")})
+                } else {
+                    exempt(g, "old", g)
+                });
+            }
+            f["lineage"] = json!(lineage);
+            f["intents"] = json!(intents);
+            grant(&mut f, &b);
+            (f, b)
+        };
+        let (f, b) = fixture_with(1_535);
+        run(
+            json!({"fixture": f, "steps": [
+                attach(),
+                step("b", "operator", "swarm.mode.begin", b),
+                tick_past_deadline(),
+                commit("c", "op-c")
+            ]}),
+            json!({
+                "step_expectations": [
+                    {"name": "b", "result_fields": {"manifest_count": 1_536}},
+                    {"name": "c", "result_fields": {"mode_revision": 2}}
+                ],
+                "handback_counts": {"c": {"intents": 1_535, "lineage": 1_791, "deliveries": 1}}
+            }),
+        );
+        let (f, b) = fixture_with(1_536);
+        run(
+            json!({"fixture": f, "steps": [
+                attach(),
+                step("b", "operator", "swarm.mode.begin", b),
+                step("get", "operator", "swarm.mode.get", json!({"swarm_id": SWARM}))
+            ]}),
+            json!({
+                "step_expectations": [
+                    {"name": "b", "error_code": "invalid_params"},
+                    {"name": "get", "result_absent": ["last_transition"]}
+                ],
+                "authority": {SWARM: {"authority": "kernel", "mode_revision": 1}},
+                "audit_counts": {"swarm.mode.begin": 0}
+            }),
+        );
+    }
+
+    /// The manifest bound: 4,096 open deliveries and 1,791 open intents (no live
+    /// lineage) freeze 5,887 items; one more delivery is refused with
+    /// `invalid_params` and freezes nothing.
+    #[test]
+    fn the_native_manifest_reaches_its_bound_and_begin_refuses_beyond() {
+        let fixture_with = |deliveries: u64| {
+            let b = begin_params("op-b", 0);
+            let mut f = fixture();
+            let mut messages = Vec::new();
+            let mut list = Vec::new();
+            for seq in 1..=deliveries {
+                messages.push(message(seq, "alice", "bob"));
+                list.push(delivery(
+                    &swarm_kernel_core::ids::DeliveryId::from_u128(
+                        (0x4000_0000_u128).saturating_add(u128::from(seq)),
+                    )
+                    .to_string(),
+                    seq,
+                ));
+            }
+            f["messages"] = json!(messages);
+            f["deliveries"] = json!(list);
+            f["intents"] = json!(
+                (0..1_791)
+                    .map(|i| exempt(i, "gone", i.saturating_add(1)))
+                    .collect::<Vec<_>>()
+            );
+            grant(&mut f, &b);
+            (f, b)
+        };
+        let (f, b) = fixture_with(4_096);
+        run(
+            json!({"fixture": f, "steps": [attach(), step("b", "operator", "swarm.mode.begin", b)]}),
+            json!({"step_expectations": [{"name": "b", "result_fields": {"manifest_count": 5_887}}]}),
+        );
+        let (f, b) = fixture_with(4_097);
+        run(
+            json!({"fixture": f, "steps": [
+                attach(),
+                step("b", "operator", "swarm.mode.begin", b),
+                step("get", "operator", "swarm.mode.get", json!({"swarm_id": SWARM}))
+            ]}),
+            json!({
+                "step_expectations": [
+                    {"name": "b", "error_code": "invalid_params"},
+                    {"name": "get", "result_absent": ["last_transition"]}
+                ],
+                "authority": {SWARM: {"authority": "kernel", "mode_revision": 1}}
+            }),
+        );
+    }
+
+    /// The schema's `maxItems` for the hand-back parts equal the kernel's caps, so
+    /// the two cannot drift (verifier plan `handback-bound-schema`).
+    #[test]
+    fn handback_schema_caps_match_the_constants() {
+        use swarm_kernel_proto::handback::{
+            MAX_HANDBACK_DELIVERIES, MAX_HANDBACK_INTENTS, MAX_HANDBACK_LINEAGE,
+        };
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../protocol/schema/authority.json"
+        );
+        let schema: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        let mut found = std::collections::BTreeMap::new();
+        fn walk(v: &Value, found: &mut std::collections::BTreeMap<String, u64>) {
+            match v {
+                Value::Object(map) => {
+                    if let Some(props) = map.get("properties").and_then(Value::as_object) {
+                        for part in ["lineage", "intents", "deliveries"] {
+                            if let (Some(p), Some(_)) =
+                                (props.get(part), props.get("handback_digest"))
+                            {
+                                let max = p["maxItems"].as_u64().unwrap();
+                                assert!(found.insert(part.to_owned(), max).is_none(), "{part}");
+                            }
+                        }
+                    }
+                    map.values().for_each(|v| walk(v, found));
+                }
+                Value::Array(list) => list.iter().for_each(|v| walk(v, found)),
+                _ => {}
+            }
+        }
+        walk(&schema, &mut found);
+        assert_eq!(
+            found.get("lineage").copied(),
+            Some(MAX_HANDBACK_LINEAGE as u64)
+        );
+        assert_eq!(
+            found.get("intents").copied(),
+            Some(MAX_HANDBACK_INTENTS as u64)
+        );
+        assert_eq!(
+            found.get("deliveries").copied(),
+            Some(MAX_HANDBACK_DELIVERIES as u64)
+        );
+    }
 }

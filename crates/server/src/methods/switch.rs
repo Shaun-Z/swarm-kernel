@@ -22,7 +22,7 @@ use swarm_kernel_core::lineage::{
     LifecycleWrite, LineageMember, LineageState, PlacementWrite, TerminationReason,
 };
 use swarm_kernel_core::lineage::{
-    MAX_EFFECTIVE, MAX_LINEAGE, MAX_LINEAGE_DEPTH, MAX_LINEAGE_GRANTS_BYTES,
+    MAX_EFFECTIVE, MAX_LINEAGE, MAX_LINEAGE_DEPTH, MAX_LINEAGE_GRANTS_BYTES, exempt_gate_closed,
 };
 use swarm_kernel_core::traits::{PolicyRecord, PrincipalRef, SessionRecord, WallMs};
 use swarm_kernel_proto::authority::{
@@ -187,6 +187,10 @@ impl<S: Store> Service<S> {
         if import.len() > MAX_LINEAGE
             || resulting.members.len().saturating_add(import.len()) > MAX_EFFECTIVE
         {
+            return Err(self.busy());
+        }
+        // Imports add members: the exempt-intent gate applies (Lead ruling #1516).
+        if !import.is_empty() && exempt_gate_closed(&self.store.intents(&swarm)?) {
             return Err(self.busy());
         }
         let resulting_digest = resulting.digest().map_err(|_| KernelError::Internal)?;
@@ -520,6 +524,11 @@ impl<S: Store> Service<S> {
             self.check_switch_driver(&detail.principal, &b.driver_id.0)?;
         }
         let depths = import_depths(&policy).ok_or(KernelError::CorruptStore)?;
+        // Imports add members: the exempt-intent gate is checked again at commit
+        // (Lead ruling #1516; intents may have changed since begin).
+        if !imported.is_empty() && exempt_gate_closed(&self.store.intents(&swarm)?) {
+            return Err(self.busy());
+        }
         // The transaction.
         let now = self.now();
         let by = Self::who(caller);
