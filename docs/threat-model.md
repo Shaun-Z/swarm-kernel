@@ -895,8 +895,9 @@ Interfaces reserved now (under `R1`–`R4`) so `v1` does not become multi-device
 - **Attacker Model(s)**: `A1`, `A4`.
 - **Affected Asset(s)**: Delivery ledger, authorization/cap decisions.
 - **Description**: The Driver reports `handed_off` without delivering, or reports false
-  occupancy (idle/running/awaiting) to skew cap and liveness decisions; a report for a
-  different session/epoch is accepted.
+  occupancy (idle/running/awaiting) to skew cap/concurrency decisions; a report for a
+  different session/epoch is accepted. Occupancy cannot make a member valid: member
+  state comes from the kernel's policy, lineage and the Driver's `session.bind`.
 - **Preconditions**: Driver reports trusted as evidence; no session/epoch binding; no
   reconciliation with native evidence; no `consumed`.
 - **Impact**: Lost messages marked as delivered; cap bypass or starvation; wrong
@@ -904,7 +905,8 @@ Interfaces reserved now (under `R1`–`R4`) so `v1` does not become multi-device
 - **Proposed Mitigation / Residual**: `handed_off` means the Driver accepted delivery,
   not that the model read it; `consumed` is recorded only when the capability is
   declared. Occupancy/lease reports are bound to the session epoch and `agent_ref`
-  and carry their source. Reconcile against native queue evidence where available.
+  and carry their source; `driver.occupancy` is a concurrency signal only, never
+  member state. Reconcile against native queue evidence where available.
   The audit records the Driver report separately from independent evidence. Residual:
   a compromised Driver cannot be proven wrong without the harness; phase-3 evidence
   relies on the Driver and must say so.
@@ -1180,32 +1182,37 @@ Interfaces reserved now (under `R1`–`R4`) so `v1` does not become multi-device
   policy revision/digest, gated switch, partial-failure rollback, rollback test.
 
 #### `ATK-042`: Authoritative drain/expiry inputs and Observer facts
-- **Risk**: High (cap/queue/expiry bypass, or a liveness/lineage change).
+- **Risk**: High (cap/queue/expiry bypass, or a member-state/lineage change).
 - **Attacker Model(s)**: `A1`, `A4`.
-- **Affected Asset(s)**: Delivery concurrency, expiry, liveness, lineage.
+- **Affected Asset(s)**: Delivery concurrency, expiry, member state, lineage.
 - **Description**: In `kernel_primary`, drain and expiry must decide from kernel
   delivery state and the kernel clock. A malicious or buggy plugin reports a larger
   `cap`, a zero `position`, a later `now_ms` or false `running`, or an Observer submits
   `session_bound`/`occupancy` facts, to make a blocked send allowed, reorder the
-  queue, prevent an expiry, or change liveness/lineage.
+  queue, prevent an expiry, or change member state or lineage.
 - **Preconditions**: The authoritative path reads the shadow comparator's stage data
   or Observer facts; a shared code path with shadow; plugin-reported cap/position/now
   accepted as authority.
 - **Impact**: Cap and queue-order bypass, expiry bypass, unauthorized delivery,
-  member liveness or lineage changed by an unprivileged observer.
+  member state or lineage changed by an unprivileged observer.
 - **Proposed Mitigation / Residual**: Kernel-primary drain uses the kernel's own
   leases, occupied slots and queue order; expiry uses the kernel clock. The shadow
   stage fields `cap`, `running`, `position` and `now_ms` are never read for authority,
-  and an Observer cannot call member methods or change liveness/lineage. The
-  authenticated Driver's `driver.occupancy` remains the **only** accepted
-  liveness/bypass signal (§5; forgery is ATK-030), so a contrary stage or Observer
-  report cannot change a decision. Residual: a compromised Driver can lie on the
-  accepted occupancy channel (`R1`/ATK-030); OS isolation.
-- **Human Decision**: None; the §5 Driver-occupancy trust is an accepted residual.
+  and an Observer cannot call member methods or change member state/lineage. The
+  authenticated Driver's `driver.occupancy` is the only accepted **concurrency/bypass**
+  signal. Member state — whether a recipient or target is valid — comes only from the
+  kernel's policy, its lineage and the Driver's `session.bind`; a recipient without a
+  current session is still queued. A contrary stage or Observer report cannot change a
+  decision. Residual: a compromised Driver can lie on the accepted concurrency channel
+  (`R1`/ATK-030); member state still requires `session.bind`; OS isolation.
+- **Human Decision**: None; the §5 Driver concurrency/occupancy trust is an accepted
+  residual.
 - **Phase-3 Closing Evidence**: Contrived shadow stage data (`cap` larger,
   `running` true, `position` 0, `now_ms` later) and Observer facts leave the
   authoritative decision unchanged; a valid `driver.occupancy` changes only the
-  documented bypass; an authority test asserts no shadow table/comparator read.
+  documented concurrency bypass; a `session.bind` changes member state; a recipient
+  without a current session is still queued; an authority test asserts no shadow
+  table/comparator read.
 
 ---
 
