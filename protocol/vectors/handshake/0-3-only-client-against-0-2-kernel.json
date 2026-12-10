@@ -1,0 +1,46 @@
+{
+  "id": "handshake-0-3-only-client-against-0-2-kernel",
+  "spec_section": "5, 14.1",
+  "applies_to": "kernel",
+  "description": "SPEC §14.1 — a client that needs kernel-primary offers only [\"0.3\"]; against a 0.2 kernel it gets unsupported_version with data.supported and closes, and must treat kernel-primary as unavailable rather than falling back. [ATK-013, ATK-036]",
+  "input": {
+    "context": {
+      "discovery_file": {
+        "versions": ["0.1", "0.2"],
+        "kernel_instance_id": "inst_0123456789ABCDEFGHJKMNPQRS",
+        "discovery_secret": "VVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVU"
+      },
+      "kernel_supported_versions": ["0.1", "0.2"],
+      "server_nonce": "IiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiI",
+      "node_id": "node_0123456789ABCDEFGHJKMNPQRS",
+      "max_frame": 1048576,
+      "valid_tokens": [
+        {
+          "token": "MzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzM",
+          "principal": {"kind": "operator", "id": "op_0123456789ABCDEFGHJKMNPQRS"},
+          "scopes": ["swarm_0123456789ABCDEFGHJKMNPQRS"]
+        }
+      ]
+    },
+    "steps": [
+      {
+        "direction": "client_to_kernel",
+        "frame": {
+          "id": 1,
+          "method": "hello",
+          "params": {
+            "versions": ["0.3"],
+            "role": "operator",
+            "capabilities": [],
+            "client_nonce": "ERERERERERERERERERERERERERERERERERERERERERE"
+          }
+        }
+      }
+    ]
+  },
+  "expected": {
+    "authenticated": false,
+    "error_code": "unsupported_version",
+    "close_connection": true
+  }
+}

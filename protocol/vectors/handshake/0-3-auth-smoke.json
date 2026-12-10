@@ -1,0 +1,35 @@
+{
+  "id": "handshake-0-3-auth-smoke",
+  "spec_section": "5, 14.1",
+  "applies_to": "kernel",
+  "description": "SPEC §14.1 — a 0.3 kernel offers 0.1/0.2/0.3 and a 0.3 operator negotiates 0.3 and authenticates; the testkit version selector must accept 0.3 before the full 0.3 server lands. Pending the P3-7 runner extension for proof/version assertions.",
+  "input": {
+    "context": {
+      "kernel_supported_versions": ["0.1", "0.2", "0.3"],
+      "version": "0.3",
+      "role": "operator",
+      "node_id": "node_0123456789ABCDEFGHJKMNPQRS",
+      "max_frame": 1048576,
+      "valid_tokens": [
+        {
+          "token": "MzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzM",
+          "principal": {"kind": "operator", "id": "op_0123456789ABCDEFGHJKMNPQRS"},
+          "scopes": ["swarm_0123456789ABCDEFGHJKMNPQRS"]
+        }
+      ]
+    },
+    "cases": [
+      {
+        "name": "operator_auth_0_3",
+        "role": "operator",
+        "auth_frame": {
+          "id": 2,
+          "method": "auth",
+          "params": {"token": "MzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzM"}
+        },
+        "expected": {"authenticated": true}
+      }
+    ]
+  },
+  "expected": {"all_cases_match": true}
+}
