@@ -222,7 +222,9 @@ pub fn gate_kind(method: &str) -> Option<GateKind> {
         | "delivery.resolve"
         | "shadow.window.open"
         | "shadow.window.close"
-        | "shadow.window.discard" => Some(GateKind::Operation),
+        | "shadow.window.discard"
+        | "member.approve"
+        | "member.terminate" => Some(GateKind::Operation),
         m if READ_METHODS.contains(&m) => Some(GateKind::Read),
         _ => None,
     }
@@ -240,7 +242,12 @@ pub fn needs_grant(
         return false;
     }
     let switched = authority.is_some_and(|a| a.is_kernel() || a.is_managed_native());
-    let always = matches!(method, "policy.commit" | "delivery.resolve");
+    // `member.terminate` reaches the gate only as an operator call (`remove`,
+    // `stop_all`); scope `one` is a driver call.
+    let always = matches!(
+        method,
+        "policy.commit" | "delivery.resolve" | "member.approve" | "member.terminate"
+    );
     match authority {
         // Every operator, with or without a passphrase.
         Some(a) if a.is_kernel() => always,

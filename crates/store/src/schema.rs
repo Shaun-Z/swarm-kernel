@@ -5,10 +5,10 @@
 
 /// The schema version this build writes. A database with a higher version was
 /// written by a newer kernel and is refused (no downgrade).
-pub const VERSION: u32 = 7;
+pub const VERSION: u32 = 8;
 
 /// Migration `n` (index `n - 1`) moves the schema from version `n - 1` to `n`.
-pub const MIGRATIONS: [&str; 7] = [V1, V2, V3, V4, V5, V6, V7];
+pub const MIGRATIONS: [&str; 8] = [V1, V2, V3, V4, V5, V6, V7, V8];
 
 const V1: &str = r"
 CREATE TABLE counters (
@@ -455,4 +455,103 @@ CREATE INDEX operator_grants_open ON operator_grants (principal_id, kind)
 
 ALTER TABLE operations ADD COLUMN auth_method TEXT;
 ALTER TABLE operations ADD COLUMN grant_id TEXT;
+";
+
+/// Kernel-owned member lifecycle (SPEC §14.4–§14.7): lineage generations, spawn
+/// proposals, the automatic spawn history, lifecycle intents and approved launches.
+/// `lineage_revision` stays on `swarm_authority` (this node's revision).
+const V8: &str = r"
+CREATE TABLE lineage (
+    swarm_id TEXT NOT NULL,
+    member_id TEXT NOT NULL,
+    generation INTEGER NOT NULL,
+    parent_member_id TEXT NOT NULL,
+    provider TEXT NOT NULL,
+    grants BLOB NOT NULL,
+    depth INTEGER NOT NULL,
+    state TEXT NOT NULL,
+    origin_node TEXT NOT NULL,
+    admitted_at INTEGER NOT NULL,
+    activated_at INTEGER,
+    activated_epoch INTEGER,
+    terminated_at INTEGER,
+    terminated_reason TEXT,
+    terminated_by TEXT,
+    PRIMARY KEY (swarm_id, member_id, generation)
+) STRICT;
+
+CREATE TABLE proposals (
+    proposal_id TEXT PRIMARY KEY,
+    swarm_id TEXT NOT NULL,
+    parent_member_id TEXT NOT NULL,
+    member_id TEXT NOT NULL,
+    provider TEXT NOT NULL,
+    grants BLOB NOT NULL,
+    depth INTEGER NOT NULL,
+    request_digest BLOB NOT NULL,
+    launch_digest BLOB NOT NULL,
+    prompt_digest BLOB NOT NULL,
+    replay_key TEXT NOT NULL,
+    reasons TEXT NOT NULL,
+    proposal_digest BLOB NOT NULL,
+    state TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    decided_at INTEGER,
+    decided_by TEXT,
+    decision_auth TEXT,
+    decision_grant TEXT
+) STRICT;
+
+CREATE INDEX proposals_swarm ON proposals (swarm_id, created_at);
+
+CREATE TABLE spawn_history (
+    swarm_id TEXT NOT NULL,
+    member_id TEXT NOT NULL,
+    at INTEGER NOT NULL
+) STRICT;
+
+CREATE INDEX spawn_history_at ON spawn_history (swarm_id, at);
+
+CREATE TABLE intents (
+    intent_id TEXT PRIMARY KEY,
+    swarm_id TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    member_id TEXT,
+    generation INTEGER,
+    origin TEXT NOT NULL,
+    expected_session TEXT,
+    expected_epoch INTEGER,
+    binding BLOB,
+    launch_digest BLOB,
+    prompt_digest BLOB,
+    placement_project TEXT,
+    placement_workspace TEXT,
+    project_ref TEXT,
+    publication_digest BLOB,
+    depends_on TEXT NOT NULL,
+    replay_key TEXT NOT NULL,
+    state TEXT NOT NULL,
+    lease_epoch INTEGER NOT NULL,
+    outcome_unknown INTEGER NOT NULL,
+    lease_driver_epoch INTEGER,
+    lease_idempotent INTEGER,
+    issued_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    settled_at INTEGER,
+    reason TEXT,
+    exempt INTEGER NOT NULL
+) STRICT;
+
+CREATE UNIQUE INDEX intents_seq ON intents (swarm_id, seq);
+
+CREATE TABLE member_launch (
+    swarm_id TEXT NOT NULL,
+    member_id TEXT NOT NULL,
+    generation INTEGER NOT NULL,
+    launch_digest BLOB NOT NULL,
+    prompt_digest BLOB NOT NULL,
+    PRIMARY KEY (swarm_id, member_id, generation)
+) STRICT;
 ";

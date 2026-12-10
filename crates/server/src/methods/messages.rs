@@ -45,9 +45,11 @@ impl<S: Store> Service<S> {
         // 1. The `from` session is current; its member is the sender.
         let sender = self.attested_session(caller, &swarm, &p.from)?.member;
         // 2. `to` is a member and not the sender.
-        let policy = self.policy(&swarm)?.ok_or_else(not_found)?;
+        let members = self.members(&swarm)?.ok_or_else(not_found)?;
+        let policy = members.policy.clone();
         let to = p.to.0.clone();
-        if policy.member(&to).is_none() {
+        // A policy member or an `active` lineage member (SPEC §14.3).
+        if !members.reachable(&to) {
             return Err(not_found());
         }
         if to == sender {
@@ -55,7 +57,14 @@ impl<S: Store> Service<S> {
         }
         // 3. The policy allows sender → to.
         let live = self.live(&swarm)?;
-        if !authorize(&policy, &live, &sender, Action::MessageSend { to: &to }).is_allowed() {
+        if !authorize(
+            &members.effective(),
+            &live,
+            &sender,
+            Action::MessageSend { to: &to },
+        )
+        .is_allowed()
+        {
             return Err(KernelError::Forbidden);
         }
         // 4. `reply_to` exists and is visible to the sender; any failure is not_found.
@@ -208,7 +217,7 @@ impl<S: Store> Service<S> {
     /// The viewer of a read request (SPEC §7.1 read rules): operators must not send
     /// `viewer`; drivers must, naming a current session they bound in `swarm`.
     fn viewer(
-        &self,
+        &mut self,
         caller: &Caller,
         swarm: &SwarmId,
         viewer: Option<&SessionRef>,

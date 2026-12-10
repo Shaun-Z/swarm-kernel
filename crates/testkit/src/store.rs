@@ -16,6 +16,11 @@ use swarm_kernel_core::ids::{
     DeliveryId, IdempotencyKey, MemberId, MessageId, NodeId, OperatorId, ProjectId, Seq, SessionId,
     SwarmId, TeamId,
 };
+use swarm_kernel_core::ids::{IntentId, ProposalId};
+use swarm_kernel_core::lineage::{
+    Intent, LaunchDigests, LifecycleStore, LifecycleWrite, LineageMember, LineageState, Proposal,
+    ProposalState, SpawnHistoryRow,
+};
 use swarm_kernel_core::operator::{
     Attempts, Grant, GrantId, GrantKind, OperatorStore, PassphraseRecord,
 };
@@ -47,6 +52,10 @@ pub mod points {
     pub const PASSPHRASE: &str = "store.passphrase";
     pub const GRANT: &str = "store.grant";
     pub const GRANT_CONSUME: &str = "store.grant_consume";
+    pub const LIFECYCLE: &str = "store.lifecycle";
+    pub const LIFECYCLE_PRUNE: &str = "store.lifecycle_prune";
+    /// The lifecycle write points (SPEC §14.4–§14.7).
+    pub const LIFECYCLE_POINTS: [&str; 2] = [LIFECYCLE, LIFECYCLE_PRUNE];
     /// The operator write points (SPEC §12.4, store v7).
     pub const OPERATOR: [&str; 3] = [PASSPHRASE, GRANT, GRANT_CONSUME];
     /// The authority write points (SPEC §14.2, store v6).
@@ -133,6 +142,13 @@ pub struct Tables {
     passphrases: BTreeMap<OperatorId, PassphraseRecord>,
     attempts: Attempts,
     operator_grants: BTreeMap<GrantId, Grant>,
+    /// Lineage generations, proposals, spawn history, intents and approved launches
+    /// (SPEC §14.4–§14.7).
+    lineage: BTreeMap<(SwarmId, MemberId, u64), LineageMember>,
+    proposals: BTreeMap<ProposalId, Proposal>,
+    spawn_history: Vec<SpawnHistoryRow>,
+    intents: BTreeMap<IntentId, Intent>,
+    launches: BTreeMap<(SwarmId, MemberId, u64), LaunchDigests>,
 }
 
 /// The authority record of a registered Swarm; corrupt when it is missing, made
@@ -612,41 +628,7 @@ impl OutboxStore for MemoryStore {
         operation: Option<OperationRecord>,
     ) -> Result<(), StoreError> {
         self.write(points::APPLY, |t| {
-            for w in writes {
-                let record = t
-                    .deliveries
-                    .get_mut(&w.delivery_id)
-                    .ok_or(StoreError::Conflict)?;
-                if record.status != w.expected || record.lease_epoch != w.expected_lease {
-                    return Err(StoreError::Conflict);
-                }
-                record.lease_open =
-                    lease_open_after(record.lease_open, w.expected.state, w.next.state);
-                if w.next.state.is_terminal() {
-                    t.terminal_at.insert(w.delivery_id, w.at);
-                }
-                record.status = w.next;
-                if let Some((epoch, holder)) = w.lease {
-                    record.lease_epoch = epoch.get();
-                    record.lease_holder = Some(holder);
-                    let lane = (
-                        record.message_id.swarm,
-                        record.recipient.clone(),
-                        record.sender.clone(),
-                    );
-                    t.lease_counter = t
-                        .lease_counter
-                        .checked_add(1)
-                        .ok_or(StoreError::Exhausted)?;
-                    t.lanes.insert(lane, t.lease_counter);
-                }
-                t.audit.push(AuditRow {
-                    at: w.at,
-                    swarm: Some(record.message_id.swarm),
-                    delivery: Some(w.delivery_id),
-                    event: w.audit.clone(),
-                });
-            }
+            apply_transitions(t, writes)?;
             if let Some(op) = operation {
                 record_operation(t, op)?;
             }
@@ -847,21 +829,7 @@ impl ControlStore for MemoryStore {
         operation: OperationRecord,
     ) -> Result<(), StoreError> {
         self.write(points::COMMIT_POLICY, |t| {
-            let current = t.policies.get(&policy.swarm).map_or(0, |p| p.revision);
-            if current.checked_add(1) != Some(policy.revision) {
-                return Err(StoreError::Conflict);
-            }
-            t.audit.push(row(
-                operation.at,
-                Some(policy.swarm),
-                None,
-                "policy.committed",
-                format!("{} revision {}", policy.swarm, policy.revision),
-            ));
-            t.shadow
-                .committers
-                .insert(policy.swarm, operation.key.principal);
-            t.policies.insert(policy.swarm, policy);
+            commit_policy_in(t, policy, operation.at, operation.key.principal)?;
             record_operation(t, operation)
         })
     }
@@ -898,29 +866,96 @@ impl ControlStore for MemoryStore {
         operation: OperationRecord,
     ) -> Result<(), StoreError> {
         self.write(points::BIND_SESSION, |t| {
-            let key = (session.swarm, session.member.clone());
-            let current = t
-                .current
-                .get(&key)
-                .and_then(|id| t.sessions.get(id))
-                .map_or(0, |s| s.epoch.get());
-            if current.checked_add(1) != Some(session.epoch.get())
-                || t.sessions.contains_key(&session.session_id)
-            {
-                return Err(StoreError::Conflict);
-            }
-            t.audit.push(row(
-                operation.at,
-                Some(session.swarm),
-                None,
-                "session.bound",
-                format!("{} epoch {}", session.member, session.epoch.get()),
-            ));
-            t.current.insert(key, session.session_id);
-            t.sessions.insert(session.session_id, session);
+            bind_in(t, session, operation.at)?;
             record_operation(t, operation)
         })
     }
+}
+
+/// The compare-and-set delivery transitions of `apply`, on the write's copy (also
+/// used by lifecycle settlements).
+fn apply_transitions(t: &mut Tables, writes: &[TransitionWrite]) -> Result<(), StoreError> {
+    for w in writes {
+        let record = t
+            .deliveries
+            .get_mut(&w.delivery_id)
+            .ok_or(StoreError::Conflict)?;
+        if record.status != w.expected || record.lease_epoch != w.expected_lease {
+            return Err(StoreError::Conflict);
+        }
+        record.lease_open = lease_open_after(record.lease_open, w.expected.state, w.next.state);
+        if w.next.state.is_terminal() {
+            t.terminal_at.insert(w.delivery_id, w.at);
+        }
+        record.status = w.next;
+        if let Some((epoch, holder)) = w.lease {
+            record.lease_epoch = epoch.get();
+            record.lease_holder = Some(holder);
+            let lane = (
+                record.message_id.swarm,
+                record.recipient.clone(),
+                record.sender.clone(),
+            );
+            t.lease_counter = t
+                .lease_counter
+                .checked_add(1)
+                .ok_or(StoreError::Exhausted)?;
+            t.lanes.insert(lane, t.lease_counter);
+        }
+        t.audit.push(AuditRow {
+            at: w.at,
+            swarm: Some(record.message_id.swarm),
+            delivery: Some(w.delivery_id),
+            event: w.audit.clone(),
+        });
+    }
+    Ok(())
+}
+
+fn commit_policy_in(
+    t: &mut Tables,
+    policy: PolicyRecord,
+    at: WallMs,
+    by: PrincipalRef,
+) -> Result<(), StoreError> {
+    let current = t.policies.get(&policy.swarm).map_or(0, |p| p.revision);
+    if current.checked_add(1) != Some(policy.revision) {
+        return Err(StoreError::Conflict);
+    }
+    t.audit.push(row(
+        at,
+        Some(policy.swarm),
+        None,
+        "policy.committed",
+        format!("{} revision {}", policy.swarm, policy.revision),
+    ));
+    t.shadow.committers.insert(policy.swarm, by);
+    t.policies.insert(policy.swarm, policy);
+    Ok(())
+}
+
+fn bind_in(t: &mut Tables, session: SessionRecord, at: WallMs) -> Result<(), StoreError> {
+    let key = (session.swarm, session.member.clone());
+    let current = t
+        .current
+        .get(&key)
+        .and_then(|id| t.sessions.get(id))
+        .map_or(0, |s| s.epoch.get());
+    if current.checked_add(1) != Some(session.epoch.get())
+        || t.sessions.contains_key(&session.session_id)
+    {
+        return Err(StoreError::Conflict);
+    }
+    t.audit.push(row(
+        at,
+        Some(session.swarm),
+        None,
+        "session.bound",
+        format!("{} epoch {}", session.member, session.epoch.get()),
+    ));
+    t.current.insert(key, session.session_id);
+    t.sessions.insert(session.session_id, session);
+    Ok(())
 }
 
 impl PrincipalStore for MemoryStore {
@@ -1338,6 +1373,215 @@ fn principal_record(t: &Tables, id: PrincipalRef, p: &Principal) -> PrincipalRec
         epoch: p.epoch,
         token_hash: p.token_hash,
         revoked: p.revoked,
+    }
+}
+
+impl LifecycleStore for MemoryStore {
+    fn lineage(&self, swarm: &SwarmId) -> Result<Vec<LineageMember>, StoreError> {
+        Ok(self
+            .read()?
+            .lineage
+            .iter()
+            .filter(|((s, _, _), _)| s == swarm)
+            .map(|(_, m)| m.clone())
+            .collect())
+    }
+
+    fn proposals(&self, swarm: &SwarmId) -> Result<Vec<Proposal>, StoreError> {
+        let mut out: Vec<Proposal> = self
+            .read()?
+            .proposals
+            .values()
+            .filter(|p| &p.swarm == swarm)
+            .cloned()
+            .collect();
+        out.sort_by(|a, b| {
+            a.created_at
+                .cmp(&b.created_at)
+                .then_with(|| a.proposal_id.to_string().cmp(&b.proposal_id.to_string()))
+        });
+        Ok(out)
+    }
+
+    fn proposal(&self, id: &ProposalId) -> Result<Option<Proposal>, StoreError> {
+        Ok(self.read()?.proposals.get(id).cloned())
+    }
+
+    fn spawns_since(&self, swarm: &SwarmId, since: WallMs) -> Result<usize, StoreError> {
+        Ok(self
+            .read()?
+            .spawn_history
+            .iter()
+            .filter(|h| &h.swarm == swarm && h.at >= since)
+            .count())
+    }
+
+    fn intents(&self, swarm: &SwarmId) -> Result<Vec<Intent>, StoreError> {
+        let mut out: Vec<Intent> = self
+            .read()?
+            .intents
+            .values()
+            .filter(|i| &i.swarm == swarm)
+            .cloned()
+            .collect();
+        out.sort_by_key(|i| i.seq);
+        Ok(out)
+    }
+
+    fn intent(&self, id: &IntentId) -> Result<Option<Intent>, StoreError> {
+        Ok(self.read()?.intents.get(id).cloned())
+    }
+
+    fn approved_launch(
+        &self,
+        swarm: &SwarmId,
+        member: &MemberId,
+        generation: u64,
+    ) -> Result<Option<LaunchDigests>, StoreError> {
+        Ok(self
+            .read()?
+            .launches
+            .get(&(*swarm, member.clone(), generation))
+            .copied())
+    }
+
+    fn commit_lifecycle(&mut self, w: LifecycleWrite) -> Result<(), StoreError> {
+        self.write(points::LIFECYCLE, |t| {
+            let record = authority_of(t, &w.swarm)?.ok_or(StoreError::Conflict)?;
+            if record.lineage_revision != w.expected_lineage_revision
+                || w.lineage_revision < w.expected_lineage_revision
+            {
+                return Err(StoreError::Conflict);
+            }
+            if let Some(a) = t.authority.get_mut(&w.swarm) {
+                a.lineage_revision = w.lineage_revision;
+            }
+            for m in &w.lineage {
+                if m.swarm != w.swarm {
+                    return Err(StoreError::Conflict);
+                }
+                t.lineage
+                    .insert((m.swarm, m.member_id.clone(), m.generation), m.clone());
+            }
+            for p in &w.proposals {
+                if p.swarm != w.swarm {
+                    return Err(StoreError::Conflict);
+                }
+                t.proposals.insert(p.proposal_id, p.clone());
+            }
+            t.spawn_history.extend(w.spawn_history.iter().cloned());
+            for u in &w.intents {
+                let i = &u.intent;
+                if i.swarm != w.swarm {
+                    return Err(StoreError::Conflict);
+                }
+                let stored = t
+                    .intents
+                    .get(&i.intent_id)
+                    .map(|s| (s.state, s.lease_epoch));
+                if stored != u.expected {
+                    return Err(StoreError::Conflict);
+                }
+                if u.expected.is_none()
+                    && t.intents
+                        .values()
+                        .any(|o| o.swarm == i.swarm && o.seq == i.seq)
+                {
+                    return Err(StoreError::Conflict);
+                }
+                t.intents.insert(i.intent_id, i.clone());
+            }
+            if let Some(l) = &w.launch {
+                t.launches
+                    .insert((l.swarm, l.member_id.clone(), l.generation), l.launch);
+            }
+            apply_transitions(t, &w.deliveries)?;
+            if let Some(session) = &w.session {
+                bind_in(t, session.clone(), w.at)?;
+            }
+            if let Some(policy) = &w.policy {
+                let by = w
+                    .operation
+                    .as_ref()
+                    .map(|o| o.key.principal)
+                    .ok_or(StoreError::Conflict)?;
+                commit_policy_in(t, policy.clone(), w.at, by)?;
+            }
+            for event in &w.audit {
+                t.audit.push(AuditRow {
+                    at: w.at,
+                    swarm: Some(w.swarm),
+                    delivery: None,
+                    event: event.clone(),
+                });
+            }
+            if let Some(op) = &w.operation {
+                record_operation(t, op.clone())?;
+            }
+            Ok(())
+        })
+    }
+
+    fn prune_lifecycle(
+        &mut self,
+        before: WallMs,
+        history_before: WallMs,
+        max: usize,
+    ) -> Result<usize, StoreError> {
+        self.write(points::LIFECYCLE_PRUNE, |t| {
+            let mut removed = 0usize;
+            let lineage: Vec<_> = t
+                .lineage
+                .iter()
+                .filter(|(_, m)| {
+                    m.state == LineageState::Terminated
+                        && m.terminated_at.is_some_and(|at| at < before)
+                })
+                .map(|(k, _)| k.clone())
+                .take(max)
+                .collect();
+            for k in lineage {
+                t.lineage.remove(&k);
+                removed = removed.saturating_add(1);
+            }
+            let proposals: Vec<_> = t
+                .proposals
+                .iter()
+                .filter(|(_, p)| {
+                    p.state != ProposalState::Pending && p.decided_at.is_some_and(|at| at < before)
+                })
+                .map(|(k, _)| *k)
+                .take(max.saturating_sub(removed))
+                .collect();
+            for k in proposals {
+                t.proposals.remove(&k);
+                removed = removed.saturating_add(1);
+            }
+            let intents: Vec<_> = t
+                .intents
+                .iter()
+                .filter(|(_, i)| {
+                    i.state.is_terminal() && i.settled_at.is_some_and(|at| at < before)
+                })
+                .map(|(k, _)| *k)
+                .take(max.saturating_sub(removed))
+                .collect();
+            for k in intents {
+                t.intents.remove(&k);
+                removed = removed.saturating_add(1);
+            }
+            let mut left = max.saturating_sub(removed);
+            t.spawn_history.retain(|h| {
+                if left > 0 && h.at < history_before {
+                    left = left.saturating_sub(1);
+                    removed = removed.saturating_add(1);
+                    false
+                } else {
+                    true
+                }
+            });
+            Ok(removed)
+        })
     }
 }
 

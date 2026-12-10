@@ -1,0 +1,760 @@
+//! Kernel-owned member lifecycle (SPEC §14.3–§14.7): lineage members, `spawn_policy`
+//! routing, spawn proposals, lifecycle intents and the effective membership that
+//! authorization reads on a `kernel`-authority Swarm.
+//!
+//! Everything here is pure: the store persists these records and the service decides
+//! with them. Records carry grants as the canonical JSON of their wire form
+//! (`grants_json`), which the service parses with the policy grant schema.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+
+use crate::authority::{AuthMethod, Placement};
+use crate::authz::{Entry, Membership};
+use crate::ids::{
+    IntentId, MemberId, NodeId, OperatorId, ProposalId, ProviderId, ReplayKey, SessionId, SwarmId,
+};
+use crate::operator::GrantId;
+use crate::policy::{Grant, Policy};
+use crate::traits::WallMs;
+
+// ------------------------------------------------------------------ limits (§14.4)
+
+/// Non-terminated lineage members per Swarm.
+pub const MAX_LINEAGE: usize = 256;
+/// Policy members plus non-terminated lineage members per Swarm.
+pub const MAX_EFFECTIVE: usize = 512;
+/// Pending proposals per Swarm.
+pub const MAX_PENDING_PROPOSALS: usize = 64;
+/// Pending proposals per parent member.
+pub const MAX_PENDING_PER_PARENT: usize = 8;
+/// Proposal lifetime: 24 h.
+pub const PROPOSAL_LIFETIME_MS: u64 = 86_400_000;
+/// Admission deadline: an `admitted` member not bound within 15 min is `never_bound`.
+pub const ADMISSION_DEADLINE_MS: u64 = 900_000;
+/// Spawn history rows older than 1,440 min are pruned.
+pub const SPAWN_HISTORY_MS: u64 = 86_400_000;
+/// Terminated lineage records and decided proposals are kept 30 days.
+pub const LINEAGE_RETENTION_MS: u64 = 2_592_000_000;
+/// Grants of one lineage member.
+pub const MAX_LINEAGE_GRANTS: usize = 32;
+/// The deepest lineage member (§14.4 hard cap, approvals included; the schema
+/// maximum of `spawn_policy.max_depth`). Deeper gets `conflict` / `depth_exceeded`.
+pub const MAX_LINEAGE_DEPTH: u32 = 16;
+/// Non-terminal intents per member (termination cleanup and archive exempt, §14.7).
+pub const MAX_INTENTS_PER_MEMBER: usize = 8;
+/// Non-terminal intents per Swarm (same exemption).
+pub const MAX_INTENTS_PER_SWARM: usize = 1024;
+/// Lifetime of a `pending` intent that is not a `create`.
+pub const INTENT_TTL_MS: u64 = 900_000;
+/// Default and maximum `driver.intents` batch.
+pub const DEFAULT_INTENT_BATCH: usize = 16;
+pub const MAX_INTENT_BATCH: usize = 64;
+/// Terminated members listed by one `member.terminate` result.
+pub const MAX_TERMINATED: usize = 256;
+
+macro_rules! wire_enum {
+    ($(#[$doc:meta])* $name:ident { $($variant:ident => $text:literal),+ $(,)? }) => {
+        $(#[$doc])*
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+        pub enum $name { $($variant),+ }
+
+        impl $name {
+            pub const ALL: &'static [$name] = &[$($name::$variant),+];
+
+            pub const fn as_str(self) -> &'static str {
+                match self { $($name::$variant => $text),+ }
+            }
+
+            pub fn parse(text: &str) -> Option<Self> {
+                Self::ALL.iter().copied().find(|v| v.as_str() == text)
+            }
+        }
+
+        impl fmt::Display for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(self.as_str())
+            }
+        }
+
+        impl std::str::FromStr for $name {
+            type Err = ();
+            fn from_str(text: &str) -> Result<Self, ()> {
+                Self::parse(text).ok_or(())
+            }
+        }
+    };
+}
+
+wire_enum!(
+    /// `lineage_state` (§14.4): `admitted` → `active` → `terminated`;
+    /// `admitted` → `terminated`. `terminated` is final.
+    LineageState {
+        Admitted => "admitted",
+        Active => "active",
+        Terminated => "terminated",
+    }
+);
+
+wire_enum!(
+    /// Why a lineage member was terminated (§14.4, §14.6, §14.8).
+    TerminationReason {
+        Terminated => "terminated",
+        Removed => "removed",
+        StopAll => "stop_all",
+        AncestorTerminated => "ancestor_terminated",
+        NeverBound => "never_bound",
+        ParentRemoved => "parent_removed",
+    }
+);
+
+wire_enum!(
+    /// Why a spawn became a proposal instead of an automatic admission (§14.5).
+    SpawnReason {
+        Disabled => "disabled",
+        Count => "count",
+        Depth => "depth",
+        Provider => "provider",
+        Rate => "rate",
+    }
+);
+
+wire_enum!(
+    /// `pending` → `approved` | `rejected` | `expired` | `superseded`.
+    ProposalState {
+        Pending => "pending",
+        Approved => "approved",
+        Rejected => "rejected",
+        Expired => "expired",
+        Superseded => "superseded",
+    }
+);
+
+wire_enum!(
+    /// `intent_kind` (§14.7).
+    IntentKind {
+        Create => "create",
+        Reset => "reset",
+        Rebind => "rebind",
+        Archive => "archive",
+        Cleanup => "cleanup",
+        Publish => "publish",
+        Workspace => "workspace",
+    }
+);
+
+wire_enum!(
+    /// `intent_state` (§14.7). `done`, `failed` and `cancelled` are terminal.
+    IntentState {
+        Pending => "pending",
+        Dispatching => "dispatching",
+        Done => "done",
+        Failed => "failed",
+        Uncertain => "uncertain",
+        Cancelled => "cancelled",
+    }
+);
+
+wire_enum!(
+    /// Why an intent was issued (§14.7 `origin`).
+    IntentOrigin {
+        Spawn => "spawn",
+        Approve => "approve",
+        Apply => "apply",
+        Restore => "restore",
+        Reset => "reset",
+        Placement => "placement",
+        Terminate => "terminate",
+        Remove => "remove",
+        StopAll => "stop_all",
+        ParentRemoved => "parent_removed",
+        NeverBound => "never_bound",
+        Superseded => "superseded",
+    }
+);
+
+wire_enum!(
+    /// `settlement_reason` (§14.13): recorded when the kernel settles deliveries or
+    /// intents.
+    SettlementReason {
+        MemberTerminated => "member_terminated",
+        SwitchAbandoned => "switch_abandoned",
+        Downgraded => "downgraded",
+        Superseded => "superseded",
+        Expired => "expired",
+        NeverBound => "never_bound",
+        DependencyFailed => "dependency_failed",
+    }
+);
+
+wire_enum!(
+    /// `member.terminate` scopes (§14.6).
+    TerminateScope {
+        One => "one",
+        Remove => "remove",
+        StopAll => "stop_all",
+    }
+);
+
+impl IntentState {
+    pub const fn is_terminal(self) -> bool {
+        matches!(
+            self,
+            IntentState::Done | IntentState::Failed | IntentState::Cancelled
+        )
+    }
+}
+
+impl IntentKind {
+    /// Kinds that complete only through the `session.bind` naming them (§14.3).
+    pub const fn completes_by_bind(self) -> bool {
+        matches!(
+            self,
+            IntentKind::Create | IntentKind::Reset | IntentKind::Rebind
+        )
+    }
+}
+
+impl TerminateScope {
+    /// The reason recorded for the target itself (descendants get
+    /// `ancestor_terminated`, every member of `stop_all` gets `stop_all`).
+    pub const fn reason(self) -> TerminationReason {
+        match self {
+            TerminateScope::One => TerminationReason::Terminated,
+            TerminateScope::Remove => TerminationReason::Removed,
+            TerminateScope::StopAll => TerminationReason::StopAll,
+        }
+    }
+
+    pub const fn origin(self) -> IntentOrigin {
+        match self {
+            TerminateScope::One => IntentOrigin::Terminate,
+            TerminateScope::Remove => IntentOrigin::Remove,
+            TerminateScope::StopAll => IntentOrigin::StopAll,
+        }
+    }
+}
+
+// ------------------------------------------------------------------ records
+
+/// A session reference as an intent pins it (`expected_session`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SessionPin {
+    pub session_id: SessionId,
+    pub epoch: u64,
+}
+
+/// One lineage record: a generation of a generated member (§14.4).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LineageMember {
+    pub swarm: SwarmId,
+    pub member_id: MemberId,
+    pub generation: u64,
+    pub parent: MemberId,
+    pub provider: ProviderId,
+    /// Canonical JSON array of the wire grants (policy grant format).
+    pub grants_json: Vec<u8>,
+    pub depth: u32,
+    pub state: LineageState,
+    pub origin_node: NodeId,
+    pub admitted_at: WallMs,
+    pub activated_at: Option<WallMs>,
+    /// The session epoch whose bind activated this generation: only sessions at or
+    /// above it belong to the generation (§14.3).
+    pub activated_epoch: Option<u64>,
+    pub terminated_at: Option<WallMs>,
+    pub terminated_reason: Option<TerminationReason>,
+    /// The principal or rule that terminated it (`never_bound` and cascades name the
+    /// kernel), for the audit trail and the hand-back record.
+    pub terminated_by: Option<String>,
+}
+
+impl LineageMember {
+    pub fn is_terminated(&self) -> bool {
+        self.state == LineageState::Terminated
+    }
+
+    /// Whether `epoch` is a session of this generation.
+    pub fn owns_epoch(&self, epoch: u64) -> bool {
+        self.state == LineageState::Active && self.activated_epoch.is_some_and(|e| epoch >= e)
+    }
+}
+
+/// The digests a `create` or `reset` intent may launch with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LaunchDigests {
+    pub launch: [u8; 32],
+    pub prompt: [u8; 32],
+}
+
+/// A spawn proposal (§14.6).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Proposal {
+    pub proposal_id: ProposalId,
+    pub swarm: SwarmId,
+    pub parent: MemberId,
+    pub member_id: MemberId,
+    pub provider: ProviderId,
+    pub grants_json: Vec<u8>,
+    pub depth: u32,
+    pub request_digest: [u8; 32],
+    pub launch: LaunchDigests,
+    pub replay_key: ReplayKey,
+    pub reasons: Vec<SpawnReason>,
+    pub proposal_digest: [u8; 32],
+    pub state: ProposalState,
+    pub created_at: WallMs,
+    pub expires_at: WallMs,
+    pub decided_at: Option<WallMs>,
+    pub decided_by: Option<OperatorId>,
+    pub decision_auth: Option<AuthMethod>,
+    pub decision_grant: Option<GrantId>,
+}
+
+impl Proposal {
+    /// Whether a repeated spawn carries the same content (§14.6 rule 4).
+    pub fn same_request(
+        &self,
+        parent: &MemberId,
+        provider: &ProviderId,
+        grants_json: &[u8],
+        request_digest: &[u8; 32],
+        launch: &LaunchDigests,
+        replay_key: &ReplayKey,
+    ) -> bool {
+        &self.parent == parent
+            && &self.provider == provider
+            && self.grants_json == grants_json
+            && &self.request_digest == request_digest
+            && &self.launch == launch
+            && &self.replay_key == replay_key
+    }
+}
+
+/// What a lease records about the leasing attachment (§14.7 `driver.intents`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IntentLease {
+    pub driver_epoch: u64,
+    pub idempotent: bool,
+}
+
+/// A lifecycle intent (§14.7).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Intent {
+    pub intent_id: IntentId,
+    pub swarm: SwarmId,
+    /// Issue order within the Swarm: leases follow it.
+    pub seq: u64,
+    pub kind: IntentKind,
+    pub member: Option<MemberId>,
+    pub generation: Option<u64>,
+    pub origin: IntentOrigin,
+    pub expected_session: Option<SessionPin>,
+    /// `archive`/`cleanup`: the native handle, canonical JSON of the driver binding.
+    pub binding: Option<Vec<u8>>,
+    pub launch: Option<LaunchDigests>,
+    pub placement: Option<Placement>,
+    pub project_ref: Option<String>,
+    pub publication_digest: Option<[u8; 32]>,
+    pub depends_on: Vec<IntentId>,
+    pub replay_key: ReplayKey,
+    pub state: IntentState,
+    pub lease_epoch: u64,
+    pub outcome_unknown: bool,
+    pub lease: Option<IntentLease>,
+    pub issued_at: WallMs,
+    pub expires_at: WallMs,
+    pub settled_at: Option<WallMs>,
+    pub reason: Option<SettlementReason>,
+    /// Exempt from the intent caps (archive/cleanup issued by a termination).
+    pub exempt: bool,
+}
+
+impl Intent {
+    pub fn is_open(&self) -> bool {
+        !self.state.is_terminal()
+    }
+}
+
+// ------------------------------------------------------------------ spawn_policy
+
+/// `rate` (§14.5): automatic admissions in a sliding window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SpawnRate {
+    pub window_minutes: u32,
+    pub max_spawns: u32,
+}
+
+impl SpawnRate {
+    pub fn window_ms(&self) -> u64 {
+        u64::from(self.window_minutes).saturating_mul(60_000)
+    }
+}
+
+/// `policy.spawn_policy` (§14.5).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SpawnPolicy {
+    pub auto_approve: bool,
+    pub max_generated_members: u32,
+    pub max_depth: u32,
+    pub allowed_providers: BTreeSet<ProviderId>,
+    pub rate: Option<SpawnRate>,
+}
+
+impl Default for SpawnPolicy {
+    /// Absent `spawn_policy`: `auto_approve: false`, 6, 2, `[]`, no rate.
+    fn default() -> Self {
+        Self {
+            auto_approve: false,
+            max_generated_members: 6,
+            max_depth: 2,
+            allowed_providers: BTreeSet::new(),
+            rate: None,
+        }
+    }
+}
+
+impl SpawnPolicy {
+    /// The routing reasons of a spawn (`spawnPolicyReasons` in the plugin). Empty:
+    /// automatic admission. They never deny; an approval overrides them.
+    pub fn reasons(
+        &self,
+        provider: &ProviderId,
+        depth: u32,
+        non_terminated: usize,
+        recent_spawns: usize,
+    ) -> Vec<SpawnReason> {
+        let mut out = Vec::new();
+        if !self.auto_approve {
+            out.push(SpawnReason::Disabled);
+        }
+        if non_terminated >= usize::try_from(self.max_generated_members).unwrap_or(usize::MAX) {
+            out.push(SpawnReason::Count);
+        }
+        if depth > self.max_depth {
+            out.push(SpawnReason::Depth);
+        }
+        if !self.allowed_providers.contains(provider) {
+            out.push(SpawnReason::Provider);
+        }
+        if let Some(rate) = self.rate
+            && recent_spawns >= usize::try_from(rate.max_spawns).unwrap_or(usize::MAX)
+        {
+            out.push(SpawnReason::Rate);
+        }
+        out
+    }
+}
+
+// ------------------------------------------------------------------ membership
+
+/// One lineage member as authorization sees it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LineageEntry {
+    pub parent: MemberId,
+    pub grants: Vec<Grant>,
+    pub state: LineageState,
+    pub depth: u32,
+    pub generation: u64,
+}
+
+/// Effective membership (§14.3): the committed policy together with the
+/// non-terminated lineage members, as one snapshot. The policy never gains
+/// synthetic Roles; a lineage member's own grants are its stored grants.
+#[derive(Clone, Debug)]
+pub struct Effective<'a> {
+    policy: &'a Policy,
+    lineage: BTreeMap<MemberId, LineageEntry>,
+}
+
+impl<'a> Effective<'a> {
+    /// `lineage` holds the non-terminated generations; IDs already in the policy are
+    /// ignored (spawn never admits them, so such a row is not authoritative).
+    pub fn new(policy: &'a Policy, lineage: BTreeMap<MemberId, LineageEntry>) -> Self {
+        let lineage = lineage
+            .into_iter()
+            .filter(|(id, e)| policy.member(id).is_none() && e.state != LineageState::Terminated)
+            .collect();
+        Self { policy, lineage }
+    }
+
+    pub fn policy(&self) -> &Policy {
+        self.policy
+    }
+
+    pub fn lineage(&self, id: &MemberId) -> Option<&LineageEntry> {
+        self.lineage.get(id)
+    }
+
+    pub fn lineage_members(&self) -> impl Iterator<Item = (&MemberId, &LineageEntry)> {
+        self.lineage.iter()
+    }
+
+    pub fn is_policy_member(&self, id: &MemberId) -> bool {
+        self.policy.member(id).is_some()
+    }
+
+    /// A policy member or an `active` lineage member (§14.3 recipients and senders).
+    pub fn is_reachable(&self, id: &MemberId) -> bool {
+        self.is_policy_member(id)
+            || self
+                .lineage
+                .get(id)
+                .is_some_and(|e| e.state == LineageState::Active)
+    }
+
+    /// Depth of a member: 0 for policy members, the stored depth for lineage.
+    pub fn depth(&self, id: &MemberId) -> Option<u32> {
+        if self.is_policy_member(id) {
+            Some(0)
+        } else {
+            self.lineage.get(id).map(|e| e.depth)
+        }
+    }
+
+    /// The non-terminated lineage descendants of `root` (excluded), deepest first,
+    /// ties by member ID.
+    pub fn descendants(&self, root: &MemberId) -> Vec<MemberId> {
+        let mut found: Vec<(u32, MemberId)> = Vec::new();
+        let mut frontier = vec![root.clone()];
+        let mut seen = BTreeSet::new();
+        seen.insert(root.clone());
+        while let Some(current) = frontier.pop() {
+            for (id, e) in &self.lineage {
+                if e.parent == current && seen.insert(id.clone()) {
+                    found.push((e.depth, id.clone()));
+                    frontier.push(id.clone());
+                }
+            }
+        }
+        found.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        found.into_iter().map(|(_, id)| id).collect()
+    }
+
+    /// Every non-terminated lineage member, deepest first, ties by member ID.
+    pub fn all_lineage_deepest_first(&self) -> Vec<MemberId> {
+        let mut all: Vec<(u32, MemberId)> = self
+            .lineage
+            .iter()
+            .map(|(id, e)| (e.depth, id.clone()))
+            .collect();
+        all.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        all.into_iter().map(|(_, id)| id).collect()
+    }
+}
+
+impl Membership for Effective<'_> {
+    fn orchestrator(&self) -> &MemberId {
+        self.policy.orchestrator()
+    }
+
+    fn entry(&self, id: &MemberId) -> Option<Entry<'_>> {
+        if let Some(entry) = self.policy.entry(id) {
+            return Some(entry);
+        }
+        self.lineage.get_key_value(id).map(|(id, e)| Entry {
+            id,
+            parent: Some(&e.parent),
+            generated: true,
+            grants: Some(&e.grants),
+        })
+    }
+}
+
+// ------------------------------------------------------------------ store
+
+/// One automatic admission, for the `rate` window (§14.5).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SpawnHistoryRow {
+    pub swarm: SwarmId,
+    pub member_id: MemberId,
+    pub at: WallMs,
+}
+
+/// An intent row to write: `expected` is the stored (state, lease epoch) an update
+/// requires, `None` for a new row (which must not exist).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IntentUpsert {
+    pub intent: Intent,
+    pub expected: Option<(IntentState, u64)>,
+}
+
+/// The approved launch of a member generation (§14.8 `member.reset`): the digests of
+/// its last completed `create` or `reset`. Configured members use generation 0.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ApprovedLaunch {
+    pub swarm: SwarmId,
+    pub member_id: MemberId,
+    pub generation: u64,
+    pub launch: LaunchDigests,
+}
+
+/// One lifecycle transaction (§14.4–§14.7). Everything commits together or not at
+/// all; the stored `lineage_revision` must equal `expected_lineage_revision`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LifecycleWrite {
+    pub swarm: SwarmId,
+    pub at: WallMs,
+    pub expected_lineage_revision: u64,
+    /// The new revision: `expected + 1` when lineage state changes, else unchanged.
+    pub lineage_revision: u64,
+    /// Upserts keyed by (`member_id`, `generation`).
+    pub lineage: Vec<LineageMember>,
+    /// Upserts keyed by `proposal_id`.
+    pub proposals: Vec<Proposal>,
+    pub spawn_history: Vec<SpawnHistoryRow>,
+    pub intents: Vec<IntentUpsert>,
+    /// Delivery settlements, with the compare-and-set rules of `apply`.
+    pub deliveries: Vec<crate::traits::TransitionWrite>,
+    /// A `session.bind` completing an intent: the epoch must be the member's current
+    /// epoch + 1 (1 if none).
+    pub session: Option<crate::traits::SessionRecord>,
+    /// A policy revision (`stop_all`): must be the current revision + 1.
+    pub policy: Option<crate::traits::PolicyRecord>,
+    pub launch: Option<ApprovedLaunch>,
+    pub audit: Vec<crate::traits::AuditEvent>,
+    pub operation: Option<crate::traits::OperationRecord>,
+}
+
+impl LifecycleWrite {
+    pub fn new(swarm: SwarmId, at: WallMs, lineage_revision: u64) -> Self {
+        Self {
+            swarm,
+            at,
+            expected_lineage_revision: lineage_revision,
+            lineage_revision,
+            lineage: Vec::new(),
+            proposals: Vec::new(),
+            spawn_history: Vec::new(),
+            intents: Vec::new(),
+            deliveries: Vec::new(),
+            session: None,
+            policy: None,
+            launch: None,
+            audit: Vec::new(),
+            operation: None,
+        }
+    }
+
+    /// Raises `lineage_revision` once (idempotent within one write).
+    pub fn raise_lineage(&mut self) -> Result<u64, crate::traits::StoreError> {
+        if self.lineage_revision == self.expected_lineage_revision {
+            self.lineage_revision = self
+                .expected_lineage_revision
+                .checked_add(1)
+                .ok_or(crate::traits::StoreError::Exhausted)?;
+        }
+        Ok(self.lineage_revision)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.lineage.is_empty()
+            && self.proposals.is_empty()
+            && self.spawn_history.is_empty()
+            && self.intents.is_empty()
+            && self.deliveries.is_empty()
+            && self.session.is_none()
+            && self.policy.is_none()
+            && self.launch.is_none()
+            && self.audit.is_empty()
+            && self.operation.is_none()
+    }
+}
+
+/// Lineage, proposals, spawn history and intents (§14.4–§14.7). Reads see only
+/// committed writes; [`LifecycleStore::commit_lifecycle`] is one transaction.
+pub trait LifecycleStore {
+    /// Every lineage record of the Swarm (all generations), by member and generation.
+    fn lineage(&self, swarm: &SwarmId) -> Result<Vec<LineageMember>, crate::traits::StoreError>;
+    /// Every proposal of the Swarm.
+    fn proposals(&self, swarm: &SwarmId) -> Result<Vec<Proposal>, crate::traits::StoreError>;
+    fn proposal(&self, id: &ProposalId) -> Result<Option<Proposal>, crate::traits::StoreError>;
+    /// Automatic admissions at or after `since`.
+    fn spawns_since(
+        &self,
+        swarm: &SwarmId,
+        since: WallMs,
+    ) -> Result<usize, crate::traits::StoreError>;
+    /// Every intent of the Swarm, in issue order.
+    fn intents(&self, swarm: &SwarmId) -> Result<Vec<Intent>, crate::traits::StoreError>;
+    fn intent(&self, id: &IntentId) -> Result<Option<Intent>, crate::traits::StoreError>;
+    fn approved_launch(
+        &self,
+        swarm: &SwarmId,
+        member: &MemberId,
+        generation: u64,
+    ) -> Result<Option<LaunchDigests>, crate::traits::StoreError>;
+    fn commit_lifecycle(&mut self, write: LifecycleWrite) -> Result<(), crate::traits::StoreError>;
+    /// Removes, in one bounded pass of at most `max` rows, terminated lineage
+    /// records and decided proposals older than `before`, settled intents older
+    /// than `before`, and spawn history older than `history_before`. Returns the
+    /// number of rows removed.
+    fn prune_lifecycle(
+        &mut self,
+        before: WallMs,
+        history_before: WallMs,
+        max: usize,
+    ) -> Result<usize, crate::traits::StoreError>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn provider(s: &str) -> ProviderId {
+        s.parse().unwrap()
+    }
+
+    #[test]
+    fn absent_spawn_policy_routes_every_spawn_to_a_proposal() {
+        let p = SpawnPolicy::default();
+        assert_eq!(
+            p.reasons(&provider("claude"), 1, 0, 0),
+            vec![SpawnReason::Disabled, SpawnReason::Provider]
+        );
+    }
+
+    #[test]
+    fn reasons_follow_the_plugin_order_and_limits() {
+        let mut p = SpawnPolicy {
+            auto_approve: true,
+            max_generated_members: 2,
+            max_depth: 1,
+            allowed_providers: [provider("codex")].into_iter().collect(),
+            rate: Some(SpawnRate {
+                window_minutes: 10,
+                max_spawns: 1,
+            }),
+        };
+        assert!(p.reasons(&provider("codex"), 1, 1, 0).is_empty());
+        assert_eq!(
+            p.reasons(&provider("claude"), 2, 2, 1),
+            vec![
+                SpawnReason::Count,
+                SpawnReason::Depth,
+                SpawnReason::Provider,
+                SpawnReason::Rate
+            ]
+        );
+        p.rate = Some(SpawnRate {
+            window_minutes: 10,
+            max_spawns: 0,
+        });
+        assert_eq!(
+            p.reasons(&provider("codex"), 1, 0, 0),
+            vec![SpawnReason::Rate]
+        );
+    }
+
+    #[test]
+    fn enums_round_trip() {
+        for s in IntentOrigin::ALL {
+            assert_eq!(IntentOrigin::parse(s.as_str()), Some(*s));
+        }
+        for s in SettlementReason::ALL {
+            assert_eq!(SettlementReason::parse(s.as_str()), Some(*s));
+        }
+        assert!(IntentState::Cancelled.is_terminal() && !IntentState::Uncertain.is_terminal());
+        assert!(IntentKind::Rebind.completes_by_bind() && !IntentKind::Archive.completes_by_bind());
+    }
+}

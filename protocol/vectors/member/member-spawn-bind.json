@@ -1,0 +1,563 @@
+{
+  "id": "member-spawn-bind",
+  "spec_section": "14.3-14.4, 14.7",
+  "applies_to": "kernel",
+  "description": "SPEC \u00a714.3-\u00a714.4, \u00a714.7 \u2014 an automatic spawn is admitted, leased and bound only through its create intent; the bind records the approved launch, and a plain or unleased bind is refused. [ATK-034, ATK-037]",
+  "input": {
+    "fixture": {
+      "policy": {
+        "format": 1,
+        "orchestrator_member_id": "lead",
+        "roles": [
+          {
+            "role_id": "orchestrator",
+            "grants": [
+              {
+                "capability": "swarm.spawn"
+              },
+              {
+                "capability": "team.message",
+                "scope": "*"
+              }
+            ]
+          },
+          {
+            "role_id": "worker",
+            "grants": [
+              {
+                "capability": "team.message",
+                "scope": "*"
+              }
+            ]
+          }
+        ],
+        "members": [
+          {
+            "member_id": "lead",
+            "role_id": "orchestrator",
+            "provider": "claude"
+          },
+          {
+            "member_id": "alice",
+            "role_id": "worker",
+            "provider": "codex"
+          },
+          {
+            "member_id": "bob",
+            "role_id": "worker",
+            "provider": "codex"
+          }
+        ],
+        "concurrency": {
+          "per_provider": {
+            "claude": 1,
+            "codex": 4
+          },
+          "expiry_minutes": 30
+        },
+        "spawn_policy": {
+          "auto_approve": true,
+          "max_generated_members": 6,
+          "max_depth": 2,
+          "allowed_providers": [
+            "codex"
+          ]
+        }
+      },
+      "authority": {
+        "swarm_0123456789ABCDEFGHJKMNPQRS": {
+          "authority": "kernel",
+          "native_mode": "off",
+          "mode_revision": 1
+        }
+      },
+      "principals": {
+        "operator": {
+          "kind": "operator",
+          "id": "op_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ]
+        },
+        "driver_a": {
+          "kind": "driver",
+          "id": "drv_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ],
+          "capabilities": [
+            "ack",
+            "lifecycle"
+          ]
+        },
+        "driver_plain": {
+          "kind": "driver",
+          "id": "drv_1123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ],
+          "capabilities": [
+            "ack"
+          ]
+        }
+      },
+      "sessions": [
+        {
+          "session_id": "sess_0123456789ABCDEFGHJKMNPQRS",
+          "member_id": "alice",
+          "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS",
+          "epoch": 1
+        },
+        {
+          "session_id": "sess_1123456789ABCDEFGHJKMNPQRS",
+          "member_id": "bob",
+          "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS",
+          "epoch": 1
+        },
+        {
+          "session_id": "sess_2123456789ABCDEFGHJKMNPQRS",
+          "member_id": "lead",
+          "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS",
+          "epoch": 1
+        }
+      ],
+      "messages": [
+        {
+          "message_id": {
+            "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+            "origin_node": "node_0123456789ABCDEFGHJKMNPQRS",
+            "origin_seq": 1
+          },
+          "thread_id": "t1",
+          "summary": "s",
+          "body": "b",
+          "from_member_id": "alice",
+          "to_member_id": "bob",
+          "admitted_at_utc_ms": 1700000000000
+        }
+      ],
+      "deliveries": [
+        {
+          "delivery_id": "dlv_0123456789ABCDEFGHJKMNPQRS",
+          "message_id": {
+            "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+            "origin_node": "node_0123456789ABCDEFGHJKMNPQRS",
+            "origin_seq": 1
+          },
+          "state": "queued",
+          "outcome_unknown": false,
+          "lease_epoch": 0,
+          "lease_open": false,
+          "expires_at_utc_ms": 1700001800000
+        }
+      ]
+    },
+    "steps": [
+      {
+        "name": "attach",
+        "connection": "w",
+        "caller": "driver_a",
+        "method": "driver.attach",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "worker_generation": 1,
+          "expected_mode_revision": 1,
+          "operation_id": "op-attach"
+        }
+      },
+      {
+        "name": "s",
+        "connection": "w",
+        "caller": "driver_a",
+        "method": "member.spawn",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "parent": {
+            "session_id": "sess_2123456789ABCDEFGHJKMNPQRS",
+            "epoch": 1
+          },
+          "member_id": "kid",
+          "provider": "codex",
+          "grants": [
+            {
+              "capability": "team.message",
+              "scope": "*"
+            }
+          ],
+          "request_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "launch_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "prompt_digest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+          "replay_key": "rk-kid",
+          "operation_id": "op-s"
+        }
+      },
+      {
+        "name": "early_send",
+        "connection": "w",
+        "caller": "driver_a",
+        "method": "message.send",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "from": {
+            "session_id": "sess_0123456789ABCDEFGHJKMNPQRS",
+            "epoch": 1
+          },
+          "to": "kid",
+          "thread_id": "t",
+          "summary": "s",
+          "body": "b",
+          "idempotency_key": "k0"
+        }
+      },
+      {
+        "name": "plain_bind",
+        "connection": "w",
+        "caller": "driver_a",
+        "method": "session.bind",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "member_id": "kid",
+          "binding": {
+            "kind": "paseo",
+            "agent_id": "agent-kid"
+          },
+          "operation_id": "op-plain"
+        }
+      },
+      {
+        "name": "unleased_bind",
+        "connection": "w",
+        "caller": "driver_a",
+        "method": "session.bind",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "member_id": "kid",
+          "binding": {
+            "kind": "paseo",
+            "agent_id": "agent-kid"
+          },
+          "operation_id": "op-unleased",
+          "use_results": {
+            "intent_id": "s.intent_id"
+          }
+        }
+      },
+      {
+        "name": "no_capability",
+        "caller": "driver_plain",
+        "method": "driver.intents",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS"
+        }
+      },
+      {
+        "name": "l",
+        "connection": "w",
+        "caller": "driver_a",
+        "method": "driver.intents",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS"
+        }
+      },
+      {
+        "name": "l_again",
+        "connection": "w",
+        "caller": "driver_a",
+        "method": "driver.intents",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS"
+        }
+      },
+      {
+        "name": "b",
+        "connection": "w",
+        "caller": "driver_a",
+        "method": "session.bind",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "member_id": "kid",
+          "binding": {
+            "kind": "paseo",
+            "agent_id": "agent-kid"
+          },
+          "operation_id": "op-b",
+          "use_results": {
+            "intent_id": "s.intent_id"
+          }
+        }
+      },
+      {
+        "name": "b_again",
+        "connection": "w",
+        "caller": "driver_a",
+        "method": "session.bind",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "member_id": "kid",
+          "binding": {
+            "kind": "paseo",
+            "agent_id": "agent-kid"
+          },
+          "operation_id": "op-b_again",
+          "use_results": {
+            "intent_id": "s.intent_id"
+          }
+        }
+      },
+      {
+        "name": "get",
+        "caller": "driver_a",
+        "method": "lineage.get",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS"
+        }
+      },
+      {
+        "name": "send",
+        "connection": "w",
+        "caller": "driver_a",
+        "method": "message.send",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "from": {
+            "session_id": "sess_0123456789ABCDEFGHJKMNPQRS",
+            "epoch": 1
+          },
+          "to": "kid",
+          "thread_id": "t",
+          "summary": "s",
+          "body": "b",
+          "idempotency_key": "k1"
+        }
+      },
+      {
+        "name": "retry",
+        "connection": "w",
+        "caller": "driver_a",
+        "method": "member.spawn",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "parent": {
+            "session_id": "sess_2123456789ABCDEFGHJKMNPQRS",
+            "epoch": 1
+          },
+          "member_id": "kid",
+          "provider": "codex",
+          "grants": [
+            {
+              "capability": "team.message",
+              "scope": "*"
+            }
+          ],
+          "request_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "launch_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "prompt_digest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+          "replay_key": "rk-kid",
+          "operation_id": "op-s"
+        }
+      },
+      {
+        "name": "taken",
+        "connection": "w",
+        "caller": "driver_a",
+        "method": "member.spawn",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "parent": {
+            "session_id": "sess_2123456789ABCDEFGHJKMNPQRS",
+            "epoch": 1
+          },
+          "member_id": "kid",
+          "provider": "codex",
+          "grants": [
+            {
+              "capability": "team.message",
+              "scope": "*"
+            }
+          ],
+          "request_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "launch_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "prompt_digest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+          "replay_key": "rk-kid2",
+          "operation_id": "op-taken"
+        }
+      },
+      {
+        "name": "configured",
+        "connection": "w",
+        "caller": "driver_a",
+        "method": "member.spawn",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "parent": {
+            "session_id": "sess_2123456789ABCDEFGHJKMNPQRS",
+            "epoch": 1
+          },
+          "member_id": "bob",
+          "provider": "codex",
+          "grants": [
+            {
+              "capability": "team.message",
+              "scope": "*"
+            }
+          ],
+          "request_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "launch_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "prompt_digest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+          "replay_key": "rk-bob",
+          "operation_id": "op-configured"
+        }
+      },
+      {
+        "name": "not_granted",
+        "connection": "w",
+        "caller": "driver_a",
+        "method": "member.spawn",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "parent": {
+            "session_id": "sess_0123456789ABCDEFGHJKMNPQRS",
+            "epoch": 1
+          },
+          "member_id": "kid2",
+          "provider": "codex",
+          "grants": [
+            {
+              "capability": "team.message",
+              "scope": "*"
+            }
+          ],
+          "request_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "launch_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "prompt_digest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+          "replay_key": "rk-kid2",
+          "operation_id": "op-ng"
+        }
+      }
+    ]
+  },
+  "expected": {
+    "step_expectations": [
+      {
+        "name": "s",
+        "result_fields": {
+          "outcome": "admitted",
+          "lineage_revision": 1
+        }
+      },
+      {
+        "name": "early_send",
+        "error_code": "not_found"
+      },
+      {
+        "name": "plain_bind",
+        "error_code": "conflict",
+        "error_reason": "intent_required"
+      },
+      {
+        "name": "unleased_bind",
+        "error_code": "conflict",
+        "error_reason": "intent_stale"
+      },
+      {
+        "name": "no_capability",
+        "error_code": "forbidden"
+      },
+      {
+        "name": "l",
+        "result_has": [
+          "intents"
+        ]
+      },
+      {
+        "name": "l_again",
+        "result": {
+          "intents": []
+        }
+      },
+      {
+        "name": "b",
+        "result_has": [
+          "session"
+        ],
+        "result_absent": [
+          "revoked"
+        ]
+      },
+      {
+        "name": "b_again",
+        "error_code": "conflict",
+        "error_reason": "intent_stale"
+      },
+      {
+        "name": "get",
+        "result_fields": {
+          "policy_revision": 1,
+          "lineage_revision": 2
+        }
+      },
+      {
+        "name": "send",
+        "result_fields": {
+          "state": "admitted",
+          "duplicate": false
+        }
+      },
+      {
+        "name": "retry",
+        "same_result_as": "s"
+      },
+      {
+        "name": "taken",
+        "error_code": "conflict",
+        "error_reason": "member_exists"
+      },
+      {
+        "name": "configured",
+        "error_code": "conflict",
+        "error_reason": "member_exists"
+      },
+      {
+        "name": "not_granted",
+        "error_code": "forbidden",
+        "error_reason": "not_granted"
+      }
+    ],
+    "lineage": {
+      "kid": {
+        "state": "active",
+        "generation": 1,
+        "depth": 1,
+        "parent_member_id": "lead"
+      }
+    },
+    "approved_launch": {
+      "kid": {
+        "generation": 1,
+        "launch_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "prompt_digest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+      }
+    },
+    "intents_of": {
+      "kid": [
+        {
+          "kind": "create",
+          "state": "done",
+          "origin": "spawn",
+          "lease_epoch": 1
+        }
+      ]
+    },
+    "spawn_history": 1,
+    "authority": {
+      "swarm_0123456789ABCDEFGHJKMNPQRS": {
+        "lineage_revision": 2
+      }
+    },
+    "audit_counts": {
+      "member.spawn": 1,
+      "intent.leased": 1,
+      "intent.done": 1
+    }
+  }
+}

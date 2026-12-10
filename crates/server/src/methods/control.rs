@@ -76,9 +76,12 @@ impl<S: Store> Service<S> {
         if let Some(result) = self.replay(&key, &digest)? {
             return Ok((result, Vec::new()));
         }
-        p.policy
+        let next = p
+            .policy
             .to_core()
             .map_err(|_| invalid("the policy is not valid"))?;
+        // `kernel` Swarms: lineage rules, committed with the policy (SPEC §14.5).
+        let lifecycle = self.kernel_policy_commit(&swarm, &next, &Self::who(caller))?;
         let current = self.store.policy(&swarm)?.map_or(0, |r| r.revision);
         if p.expected_revision.get() != current {
             return Err(KernelError::Conflict("expected_revision is not current"));
@@ -102,6 +105,14 @@ impl<S: Store> Service<S> {
             committed_at: self.now(),
         };
         let op = self.operation(key, digest, &result)?;
+        if let Some((mut write, deliveries)) = lifecycle {
+            write.policy = Some(record);
+            write.operation = Some(op);
+            self.store.commit_lifecycle(write)?;
+            self.committed()?;
+            let events = self.committed_events(&deliveries)?;
+            return Ok((result, events));
+        }
         self.store.commit_policy(record, op)?;
         self.committed()?;
         Ok((result, Vec::new()))
@@ -133,6 +144,14 @@ impl<S: Store> Service<S> {
         let digest = Self::params_digest(&p)?;
         if let Some(result) = self.replay(&key, &digest)? {
             return Ok((result, Vec::new()));
+        }
+        // `kernel` Swarms bind only by completing a lifecycle intent (SPEC §14.3).
+        let authority = self.authority_of(&swarm)?;
+        if authority.is_kernel() {
+            return self.kernel_session_bind(caller, p, authority, key, digest);
+        }
+        if p.intent_id.is_some() {
+            return Err(invalid("intent_id applies only to kernel Swarms"));
         }
         let member = p.member_id.0.clone();
         let policy = self.policy(&swarm)?.ok_or_else(not_found)?;

@@ -16,6 +16,10 @@ pub struct Caller {
     pub scopes: BTreeSet<SwarmId>,
     /// The driver declared `idempotent_deliver` and the kernel accepted it.
     pub idempotent_deliver: bool,
+    /// The driver declared the accepted `lifecycle` capability (SPEC §5, §14.7).
+    pub lifecycle: bool,
+    /// The driver declared `idempotent_lifecycle`, accepted from 0.3 (SPEC §14.7).
+    pub idempotent_lifecycle: bool,
     /// The principal's credential epoch at authentication; re-validated on every
     /// request when set (SPEC §12.2). `None` only for in-process callers in tests.
     pub credential_epoch: Option<u64>,
@@ -37,6 +41,8 @@ impl Caller {
             principal: PrincipalRef::Operator(id),
             scopes: scopes.into_iter().collect(),
             idempotent_deliver: false,
+            lifecycle: false,
+            idempotent_lifecycle: false,
             credential_epoch: None,
             version: Version::V0_2,
             connection: None,
@@ -52,6 +58,8 @@ impl Caller {
             principal: PrincipalRef::Driver(id),
             scopes: scopes.into_iter().collect(),
             idempotent_deliver,
+            lifecycle: false,
+            idempotent_lifecycle: false,
             credential_epoch: None,
             version: Version::V0_2,
             connection: None,
@@ -63,6 +71,8 @@ impl Caller {
             principal: PrincipalRef::Observer(id),
             scopes: scopes.into_iter().collect(),
             idempotent_deliver: false,
+            lifecycle: false,
+            idempotent_lifecycle: false,
             credential_epoch: None,
             version: Version::V0_2,
             connection: None,
@@ -80,15 +90,15 @@ impl Caller {
                 scopes,
             )),
             (ClientRole::Driver, PrincipalKind::Driver) => {
-                let idempotent = auth
-                    .capabilities
-                    .iter()
-                    .any(|c| c.0.to_string() == "idempotent_deliver");
-                Some(Self::driver(
-                    DriverId::parse(&principal.id).ok()?,
-                    scopes,
-                    idempotent,
-                ))
+                let has = |name: &str| auth.capabilities.iter().any(|c| c.0.to_string() == name);
+                Some(
+                    Self::driver(
+                        DriverId::parse(&principal.id).ok()?,
+                        scopes,
+                        has("idempotent_deliver"),
+                    )
+                    .with_lifecycle(has("lifecycle"), has("idempotent_lifecycle")),
+                )
             }
             (ClientRole::Observer, PrincipalKind::Observer) => Some(Self::observer(
                 ObserverId::parse(&principal.id).ok()?,
@@ -102,6 +112,14 @@ impl Caller {
     /// The same caller in a session negotiated at `version`.
     pub fn at(mut self, version: Version) -> Self {
         self.version = version;
+        self
+    }
+
+    /// The same driver with the lifecycle capabilities it declared and the kernel
+    /// accepted.
+    pub fn with_lifecycle(mut self, lifecycle: bool, idempotent_lifecycle: bool) -> Self {
+        self.lifecycle = lifecycle;
+        self.idempotent_lifecycle = idempotent_lifecycle;
         self
     }
 

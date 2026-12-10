@@ -103,6 +103,11 @@ pub enum DeliveryEvent {
     Deadline,
     /// The sender lost authorization before dispatch.
     AuthorizationLost,
+    /// The sender or recipient lineage member was terminated (SPEC §14.6): a
+    /// `queued` delivery follows the authorization-loss rule (`expired`, or
+    /// `uncertain` with an unknown earlier outcome; §8 never allows `queued` →
+    /// `failed`), a `dispatching` one becomes `uncertain` whatever the driver.
+    MemberTerminated,
     /// `driver.reconcile` evidence `handed_off`.
     ReconcileHandedOff,
     /// `driver.reconcile` evidence `refused` (durable record of a definite,
@@ -120,7 +125,7 @@ pub enum DeliveryEvent {
 
 impl DeliveryEvent {
     /// Every event value, for exhaustive tests.
-    pub const ALL: [DeliveryEvent; 17] = [
+    pub const ALL: [DeliveryEvent; 18] = [
         DeliveryEvent::Enqueue,
         DeliveryEvent::Lease,
         DeliveryEvent::ReportHandedOff,
@@ -131,6 +136,7 @@ impl DeliveryEvent {
         DeliveryEvent::GraceExpired,
         DeliveryEvent::Deadline,
         DeliveryEvent::AuthorizationLost,
+        DeliveryEvent::MemberTerminated,
         DeliveryEvent::ReconcileHandedOff,
         DeliveryEvent::ReconcileRefused,
         DeliveryEvent::ReconcileNotAttempted,
@@ -210,11 +216,14 @@ pub fn transition(
         (S::Queued, E::Lease) => Ok(Transition::to(S::Dispatching, unknown)),
         // `expired` asserts "never handed off"; with an unknown earlier outcome the
         // delivery becomes `uncertain` instead (C10).
-        (S::Queued, E::Deadline | E::AuthorizationLost) => Ok(if unknown {
+        (S::Queued, E::Deadline | E::AuthorizationLost | E::MemberTerminated) => Ok(if unknown {
             Transition::to(S::Uncertain, true)
         } else {
             Transition::to(S::Expired, false)
         }),
+
+        // The kernel cannot know whether the leased attempt ran (SPEC §14.6, §8).
+        (S::Dispatching, E::MemberTerminated) => Ok(Transition::to(S::Uncertain, true)),
 
         (S::Dispatching, E::ReportHandedOff | E::ReconcileHandedOff) => {
             Ok(Transition::to(S::HandedOff, unknown))
@@ -408,6 +417,27 @@ mod tests {
                 S::Queued,
                 Some(true),
                 E::AuthorizationLost,
+                None,
+                (S::Uncertain, true),
+            ),
+            (
+                S::Queued,
+                Some(false),
+                E::MemberTerminated,
+                None,
+                (S::Expired, false),
+            ),
+            (
+                S::Queued,
+                Some(true),
+                E::MemberTerminated,
+                None,
+                (S::Uncertain, true),
+            ),
+            (
+                S::Dispatching,
+                None,
+                E::MemberTerminated,
                 None,
                 (S::Uncertain, true),
             ),

@@ -107,6 +107,16 @@ random_id!(
     TransitionId,
     "trn_"
 );
+random_id!(
+    /// A spawn proposal (SPEC §14.6), kernel-assigned.
+    ProposalId,
+    "prop_"
+);
+random_id!(
+    /// A lifecycle intent (SPEC §14.7), kernel-assigned.
+    IntentId,
+    "int_"
+);
 
 /// `^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$` — the plugin's `TEAM_ID_PATTERN` capped at 64.
 pub fn is_valid_name(text: &str) -> bool {
@@ -179,6 +189,12 @@ name_id!(
     is_valid_key
 );
 name_id!(OperationId, is_valid_key);
+name_id!(
+    /// The stable native-effect key of a lifecycle intent (SPEC §14.7): 1–128
+    /// printable ASCII characters.
+    ReplayKey,
+    is_valid_key
+);
 
 fn is_valid_provider(text: &str) -> bool {
     let bytes = text.as_bytes();

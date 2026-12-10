@@ -552,7 +552,7 @@ ADR 261209-140000 §6.7 item 2 and §10 Q2-A. When the kernel cannot answer, the
 3. In one store transaction:
    - compares and swaps: the Swarm's `authority` must be `kernel`, and `mode_revision`, `policy_revision`, `lineage_revision`, `placement_revision` and `driver_epoch` must equal the request's expected values; otherwise `conflict` and nothing changes;
    - closes admission and leasing for the Swarm, revokes the attachment and advances `driver_epoch` (§14.2); every lease and report of the earlier epoch is invalid when `serve` restarts;
-   - settles every non-terminal delivery of the Swarm: `queued` → `failed` with reason `downgraded`; `dispatching` → `uncertain`; `uncertain` stays. No delivery is handed to the native path;
+   - settles every non-terminal delivery of the Swarm by the §8 authorization-loss rule, reason `downgraded`: `queued` → `expired` (`uncertain` when `outcome_unknown`); `dispatching` → `uncertain`; `uncertain` stays. A kernel-made settlement never takes `queued` to `failed`. No delivery is handed to the native path;
    - settles every non-terminal lifecycle intent (§14.7): `pending` → `failed` `downgraded`; `dispatching` → `uncertain`; `uncertain` stays;
    - closes pending spawn proposals as `superseded`;
    - sets `authority: native` with the requested `native_mode` (`off` or `shadow`) and raises `mode_revision`;
@@ -765,6 +765,7 @@ States: `admitted` → `active` → `terminated`; `admitted` → `terminated`. `
 
 | Limit | Value | Over the limit |
 |---|---|---|
+| Lineage depth (hard, approvals included; the schema maximum of `max_depth`) | 16 | `conflict` / `depth_exceeded` |
 | Non-terminated lineage members per Swarm | 256 | `busy` |
 | Policy members + non-terminated lineage members per Swarm | 512 | `busy` |
 | Pending proposals per Swarm / per parent member | 64 / 8 | `busy` |
@@ -830,12 +831,12 @@ Per-provider acknowledgements (Codex, Pi, agy) remain a plugin step before the a
    - terminate the target and every non-terminated lineage descendant (`stop_all`: every non-terminated lineage member), with reason `terminated`, `removed` or `stop_all`, and `ancestor_terminated` for descendants; revoke their session epochs;
    - settle deliveries (below) and intents (§14.7): archive intents for current sessions, cleanup intents for `dispatching` creates;
    - supersede pending proposals whose parent is terminated;
-   - `stop_all` only: if `spawn_policy.auto_approve` is true, commit a new policy revision identical except `auto_approve: false` (the plugin's Stop All behaviour, ADR §6.4), recorded with the call's `auth_method`;
+   - `stop_all` only: if `spawn_policy.auto_approve` is true, commit a new policy revision identical except `auto_approve: false` (the plugin's Stop All behaviour, ADR §6.4), recorded with the call's `auth_method`. This kernel-made revision keeps the previous revision's plugin `digest`, which then no longer describes the content: plugins read `spawn_policy` from `policy.get` and never infer it from digest equality;
    - one audit event per terminated member, with counts of changed deliveries per state, and one for the call.
 
 Result: `{"terminated": [{member_id, generation, reason}], "intents": [intent_id], "lineage_revision", "policy_revision"}`, deepest member first; at most 256 entries, never truncated.
 
-**Deliveries of a terminated member** (sender or recipient), in the termination's transaction: `queued` → `failed`, reason `member_terminated`; `dispatching` → `uncertain` (§8; a later report follows the terminal rule, the Operator settles it with `delivery.resolve`); `uncertain` and terminal states unchanged. Queue-limit counts are released accordingly.
+**Deliveries of a terminated member** (sender or recipient), in the termination's transaction, follow the §8 authorization-loss rule with reason `member_terminated` (recorded in each delivery's audit event and the per-member summary counts): `queued` → `expired`, or `uncertain` when `outcome_unknown` is set (a kernel-made settlement never takes `queued` to `failed`); `dispatching` → `uncertain` (§8; a later report follows the terminal rule, the Operator settles it with `delivery.resolve`); `uncertain` and terminal states unchanged. Queue-limit counts are released accordingly.
 
 The plugin archives native sessions only by leasing the archive intents. An archive failure does not undo the termination: the kernel has already revoked the epochs, so a surviving native session can neither bind nor exchange kernel messages. Native `send_agent_prompt` remains a bypass (§14.12, ATK-035).
 
@@ -930,7 +931,7 @@ Result: `{transition_id, phase, drain_deadline_ms, manifest_digest, manifest_cou
   - close any open shadow window of the Swarm (reason `switched`);
 - `to: native`:
   - before `drain_deadline_ms`, `conflict` / `drain_pending` while any manifest item is `queued`, `pending` or `dispatching`;
-  - otherwise: `queued` → `failed` / `switch_abandoned`; `dispatching` → `uncertain`; intents `pending` → `failed` / `switch_abandoned`, `dispatching` → `uncertain`; nothing is handed to the native path;
+  - otherwise, deliveries by the §8 authorization-loss rule with reason `switch_abandoned`: `queued` → `expired` (`uncertain` when `outcome_unknown`), never `failed`; `dispatching` → `uncertain`; intents `pending` → `failed` / `switch_abandoned`, `dispatching` → `uncertain`; nothing is handed to the native path;
   - write the hand-back record (§14.10);
 - set `authority` and `native_mode`, raise `mode_revision`, set `placement` (`to: kernel`; `placement_revision` + 1), revoke any attachment and advance `driver_epoch` (§14.2), close the transition, and write the audit events (mode, revisions, `transition_id`, manifest digest, barrier evidence, `confirmed_differences`, settlement counts, `auth_method`).
 

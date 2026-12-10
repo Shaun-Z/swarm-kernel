@@ -136,6 +136,8 @@ pub struct PolicyParts {
     pub roles: Vec<Role>,
     pub members: Vec<Member>,
     pub concurrency: Concurrency,
+    /// `spawn_policy` (SPEC §14.5); enforced only on `kernel`-authority Swarms.
+    pub spawn_policy: Option<crate::lineage::SpawnPolicy>,
 }
 
 /// Why a policy snapshot was rejected (`invalid_params`).
@@ -164,6 +166,7 @@ pub struct Policy {
     roles: BTreeMap<RoleId, Role>,
     members: BTreeMap<MemberId, Member>,
     concurrency: Concurrency,
+    spawn_policy: Option<crate::lineage::SpawnPolicy>,
 }
 
 impl Policy {
@@ -221,6 +224,7 @@ impl Policy {
             roles,
             members,
             concurrency: parts.concurrency,
+            spawn_policy: parts.spawn_policy,
         })
     }
 
@@ -249,6 +253,33 @@ impl Policy {
         &self.concurrency
     }
 
+    /// The stored `spawn_policy`, if any (absent means the defaults, §14.5).
+    pub fn spawn_policy(&self) -> Option<&crate::lineage::SpawnPolicy> {
+        self.spawn_policy.as_ref()
+    }
+
+    /// Whether any member carries `parent_member_id` (refused on `kernel` Swarms,
+    /// §14.5 `generated_member_in_policy`).
+    pub fn has_generated_members(&self) -> bool {
+        self.members.values().any(Member::is_generated)
+    }
+
+    /// The member with its Role's grants, as authorization reads it. A member whose
+    /// Role is missing (never after [`Policy::new`]) gets no grants: fail closed.
+    pub fn entry(&self, id: &MemberId) -> Option<crate::authz::Entry<'_>> {
+        let (id, member) = self.members.get_key_value(id)?;
+        let grants = match self.role(&member.role) {
+            Some(role) => role.grants.as_deref(),
+            None => Some(&[][..]),
+        };
+        Some(crate::authz::Entry {
+            id,
+            parent: member.parent(),
+            generated: member.is_generated(),
+            grants,
+        })
+    }
+
     /// The snapshot's parts, roles and members in ID order: the input for a derived
     /// snapshot (the shadow lineage overlay), which [`Policy::new`] validates again.
     pub fn to_parts(&self) -> PolicyParts {
@@ -257,6 +288,17 @@ impl Policy {
             roles: self.roles.values().cloned().collect(),
             members: self.members.values().cloned().collect(),
             concurrency: self.concurrency.clone(),
+            spawn_policy: self.spawn_policy.clone(),
         }
+    }
+}
+
+impl crate::authz::Membership for Policy {
+    fn orchestrator(&self) -> &MemberId {
+        &self.orchestrator
+    }
+
+    fn entry(&self, id: &MemberId) -> Option<crate::authz::Entry<'_>> {
+        Policy::entry(self, id)
     }
 }

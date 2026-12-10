@@ -26,6 +26,8 @@ fn operation_id(params: &Params) -> Option<&OperationId> {
         Params::ShadowWindowOpen(p) => Some(&p.operation_id.0),
         Params::ShadowWindowClose(p) => Some(&p.operation_id.0),
         Params::ShadowWindowDiscard(p) => Some(&p.operation_id.0),
+        Params::MemberApprove(p) => Some(&p.operation_id.0),
+        Params::MemberTerminate(p) => Some(&p.operation_id.0),
         _ => None,
     }
 }

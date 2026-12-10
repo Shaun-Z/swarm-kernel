@@ -13,6 +13,7 @@ use swarm_kernel_core::authority::{
 use swarm_kernel_core::delivery::{DeliveryEvent, DeliveryState};
 use swarm_kernel_core::error::{KernelError, Reason};
 use swarm_kernel_core::ids::SwarmId;
+use swarm_kernel_core::lineage::TerminateScope;
 use swarm_kernel_core::traits::{AttachWrite, DriverRef, OperationKey, SwarmRecord};
 use swarm_kernel_proto::authority::{
     AuthorityRecordWire, DriverAttachParams, DriverAttachResult, OperationLookupParams,
@@ -58,9 +59,28 @@ fn uint(value: u64) -> Result<Uint53, KernelError> {
 }
 
 /// Methods that admit new work: refused while a switch is open (SPEC §14.2
-/// admission gate; `member.*`, `policy.commit` and `placement.change` join in P3-9).
+/// admission gate; `member.reset` and `placement.change` join in P3-9b).
 fn is_admission(method: Method) -> bool {
-    matches!(method, Method::MessageSend | Method::PolicyCommit)
+    matches!(
+        method,
+        Method::MessageSend | Method::PolicyCommit | Method::MemberSpawn | Method::MemberApprove
+    )
+}
+
+/// The member and lifecycle methods (SPEC §14.6, §14.7): `conflict` /
+/// `not_kernel_primary` unless the Swarm's authority is `kernel` (§14.2 admission
+/// gate; design ruling 3: one authority per Swarm).
+fn is_kernel_only(method: Method) -> bool {
+    matches!(
+        method,
+        Method::MemberSpawn
+            | Method::MemberApprove
+            | Method::MemberReject
+            | Method::MemberTerminate
+            | Method::LineageGet
+            | Method::MemberProposals
+            | Method::DriverIntents
+    )
 }
 
 /// Driver binding and admission methods that name their Swarm: refused on a managed
@@ -74,7 +94,11 @@ fn is_driver_write(method: Method) -> bool {
 /// those that name their Swarm (SPEC §14.2).
 fn is_attached_only(params: &Params) -> bool {
     match params {
-        Params::SessionBind(_) | Params::MessageSend(_) => true,
+        Params::SessionBind(_)
+        | Params::MessageSend(_)
+        | Params::MemberSpawn(_)
+        | Params::DriverIntents(_) => true,
+        Params::MemberTerminate(p) => p.scope.0 == TerminateScope::One,
         Params::MessageGet(p) => p.viewer.is_some(),
         Params::MessageList(p) => p.viewer.is_some(),
         _ => false,
@@ -231,6 +255,19 @@ impl<S: Store> Service<S> {
         method: Method,
         params: &Params,
     ) -> Result<(), KernelError> {
+        // `driver.intents` requires the `lifecycle` capability (SPEC §14.7), a role
+        // check that precedes every resource and attachment gate.
+        if matches!(params, Params::DriverIntents(_)) && !caller.lifecycle {
+            return Err(KernelError::Forbidden);
+        }
+        // Role authorization per scope (SPEC §14.6): `one` is a driver call,
+        // `remove` and `stop_all` operator calls.
+        if let Params::MemberTerminate(p) = params {
+            let driver_scope = p.scope.0 == TerminateScope::One;
+            if driver_scope != caller.driver_id().is_some() {
+                return Err(KernelError::Forbidden);
+            }
+        }
         let swarm = match params.named() {
             Named::Swarm(s) => s,
             Named::Window(w) => match self.store.shadow_window(&w)? {
@@ -252,7 +289,7 @@ impl<S: Store> Service<S> {
                 return Err(KernelError::Forbidden);
             }
         } else {
-            if managed_write {
+            if managed_write || (is_kernel_only(method) && !record.is_kernel()) {
                 return Err(refused(Reason::NotKernelPrimary));
             }
             if record.is_kernel() && method == Method::ShadowWindowOpen {

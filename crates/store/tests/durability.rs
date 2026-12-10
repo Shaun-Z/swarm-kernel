@@ -421,7 +421,7 @@ mod tests {
             pragmas["user_version"],
             format!("Integer({SCHEMA_VERSION})")
         );
-        assert_eq!(SCHEMA_VERSION, 7);
+        assert_eq!(SCHEMA_VERSION, 8);
         use swarm_kernel_core::traits::{ControlStore, OutboxStore, PrincipalRef, PrincipalStore};
         assert!(store.swarm(&SWARM.parse().unwrap()).unwrap().is_some());
         assert!(store.delivery(&D1.parse().unwrap()).unwrap().is_some());
@@ -1429,6 +1429,55 @@ mod tests {
         check_invariants(&path, None);
     }
 
+    /// A v7 database migrates to v8: the lifecycle tables start empty, every
+    /// Swarm keeps `lineage_revision` 0, and earlier rows are untouched.
+    #[test]
+    fn a_v7_database_migrates_to_v8_with_empty_lifecycle_tables() {
+        use swarm_kernel_core::lineage::LifecycleStore;
+        use swarm_kernel_core::traits::{AuthorityStore, ControlStore, OperationKey, PrincipalRef};
+        const OP: &str = "op_0123456789ABCDEFGHJKMNPQRS";
+        let dir = temp_store_dir().unwrap();
+        let _guard = DirGuard(dir.clone());
+        let path = swarm_kernel_store::create_v7_database(&dir).unwrap();
+        let c = Connection::open(&path).unwrap();
+        c.execute_batch(&format!(
+            "INSERT INTO operations (principal, method, operation_id, params_digest, result, at, request_digest)
+               VALUES ('{OP}', 'swarm.register', 'r1', X'{d}', X'7B7D', {NOW}, X'{d}');",
+            d = "CD".repeat(32)
+        ))
+        .unwrap();
+        drop(c);
+        assert_eq!(
+            SqliteStore::open_with(&dir, Arc::new(NoFaults), false).err(),
+            Some(OpenError::NeedsMigration(7))
+        );
+        let store = SqliteStore::open(&dir, Arc::new(NoFaults)).unwrap();
+        let pragmas: BTreeMap<String, String> = store.pragmas().unwrap().into_iter().collect();
+        assert_eq!(pragmas["user_version"], "Integer(8)");
+        let swarm = SWARM.parse().unwrap();
+        assert!(store.lineage(&swarm).unwrap().is_empty());
+        assert!(store.proposals(&swarm).unwrap().is_empty());
+        assert!(store.intents(&swarm).unwrap().is_empty());
+        assert_eq!(
+            store
+                .spawns_since(&swarm, swarm_kernel_core::traits::WallMs(0))
+                .unwrap(),
+            0
+        );
+        assert!(store.authority(&swarm).unwrap().is_none());
+        let op = store
+            .operation(&OperationKey {
+                principal: PrincipalRef::Operator(OP.parse().unwrap()),
+                method: "swarm.register",
+                operation_id: "r1".parse().unwrap(),
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(op.request_digest, Some([0xCD; 32]));
+        drop(store);
+        check_invariants(&path, None);
+    }
+
     /// A v6 database migrates to v7: earlier operations carry no authentication
     /// method or grant, and the operator tables start empty (no passphrase, no
     /// failures, no grants).
@@ -1454,7 +1503,10 @@ mod tests {
         );
         let store = SqliteStore::open(&dir, Arc::new(NoFaults)).unwrap();
         let pragmas: BTreeMap<String, String> = store.pragmas().unwrap().into_iter().collect();
-        assert_eq!(pragmas["user_version"], "Integer(7)");
+        assert_eq!(
+            pragmas["user_version"],
+            format!("Integer({SCHEMA_VERSION})")
+        );
         let op = store
             .operation(&OperationKey {
                 principal: PrincipalRef::Operator(OP.parse().unwrap()),

@@ -1,0 +1,120 @@
+//! Effective membership of one Swarm as the service reads it (SPEC §14.3): the
+//! committed policy and, on a `kernel`-authority Swarm, the lineage. Member state
+//! comes only from the policy, the lineage and `session.bind`; shadow facts are never
+//! read.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use swarm_kernel_core::error::KernelError;
+use swarm_kernel_core::ids::{MemberId, ProviderId, SwarmId};
+use swarm_kernel_core::lineage::{Effective, LineageEntry, LineageMember};
+use swarm_kernel_core::policy::{Grant, Policy};
+use swarm_kernel_core::traits::SessionRecord;
+use swarm_kernel_proto::wire::{GrantWire, grant_to_core};
+
+use crate::service::{Service, Store};
+
+/// Grants of a lineage record, parsed with the policy grant schema.
+pub(crate) fn lineage_grants(json: &[u8]) -> Result<Vec<Grant>, KernelError> {
+    let wire: Vec<GrantWire> =
+        serde_json::from_slice(json).map_err(|_| KernelError::CorruptStore)?;
+    wire.iter()
+        .map(grant_to_core)
+        .collect::<Result<_, _>>()
+        .map_err(|_| KernelError::CorruptStore)
+}
+
+/// One Swarm's members for a request.
+#[derive(Clone, Debug)]
+pub(crate) struct Members {
+    pub policy: Arc<Policy>,
+    /// `kernel`-authority Swarm: lineage rules apply.
+    pub kernel: bool,
+    /// The latest generation of every lineage member whose ID is not a policy
+    /// member (empty on `native` Swarms).
+    pub latest: BTreeMap<MemberId, LineageMember>,
+    /// The non-terminated ones, as authorization sees them.
+    pub entries: BTreeMap<MemberId, LineageEntry>,
+}
+
+impl Members {
+    pub fn effective(&self) -> Effective<'_> {
+        Effective::new(&self.policy, self.entries.clone())
+    }
+
+    /// Whether a current session belongs to its member: always on `native` Swarms
+    /// and for policy members; for a lineage member only an epoch of its `active`
+    /// generation (§14.3: terminated and earlier generations are revoked).
+    pub fn owns(&self, s: &SessionRecord) -> bool {
+        if !self.kernel || self.policy.member(&s.member).is_some() {
+            return true;
+        }
+        self.latest
+            .get(&s.member)
+            .is_some_and(|m| m.owns_epoch(s.epoch.get()))
+    }
+
+    /// A policy member or an `active` lineage member (§14.3 recipients).
+    pub fn reachable(&self, member: &MemberId) -> bool {
+        self.policy.member(member).is_some()
+            || (self.kernel && self.effective().is_reachable(member))
+    }
+
+    pub fn provider(&self, member: &MemberId) -> Option<ProviderId> {
+        self.policy
+            .member(member)
+            .map(|m| m.provider.clone())
+            .or_else(|| self.latest.get(member).map(|m| m.provider.clone()))
+    }
+}
+
+impl<S: Store> Service<S> {
+    /// The members of `swarm`, or `None` without a committed policy.
+    pub(crate) fn members(&mut self, swarm: &SwarmId) -> Result<Option<Members>, KernelError> {
+        let Some(policy) = self.policy(swarm)? else {
+            return Ok(None);
+        };
+        let kernel = self
+            .store
+            .authority(swarm)?
+            .ok_or(KernelError::CorruptStore)?
+            .is_kernel();
+        let mut latest: BTreeMap<MemberId, LineageMember> = BTreeMap::new();
+        if kernel {
+            for m in self.store.lineage(swarm)? {
+                if policy.member(&m.member_id).is_some() {
+                    continue;
+                }
+                let newer = latest
+                    .get(&m.member_id)
+                    .is_none_or(|l| l.generation < m.generation);
+                if newer {
+                    latest.insert(m.member_id.clone(), m);
+                }
+            }
+        }
+        let mut entries = BTreeMap::new();
+        for (id, m) in &latest {
+            if m.is_terminated() {
+                continue;
+            }
+            entries.insert(
+                id.clone(),
+                LineageEntry {
+                    parent: m.parent.clone(),
+                    grants: lineage_grants(&m.grants_json)?,
+                    state: m.state,
+                    depth: m.depth,
+                    generation: m.generation,
+                },
+            );
+        }
+        Ok(Some(Members {
+            policy,
+            kernel,
+            latest,
+            entries,
+        }))
+    }
+}

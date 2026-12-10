@@ -8,6 +8,7 @@ pub mod canonical;
 pub mod envelope;
 pub mod frame;
 pub mod handshake;
+pub mod lifecycle;
 pub mod preauth;
 pub mod shadow;
 pub mod strict;

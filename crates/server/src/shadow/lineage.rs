@@ -472,6 +472,7 @@ mod tests {
                 per_provider: BTreeMap::new(),
                 expiry_minutes: 30,
             },
+            spawn_policy: None,
         })
         .unwrap()
     }

@@ -13,6 +13,7 @@ pub mod conn;
 mod content;
 mod cursor;
 pub mod event;
+mod members;
 mod methods;
 pub mod service;
 pub mod shadow;

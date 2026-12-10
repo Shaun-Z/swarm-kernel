@@ -3,7 +3,8 @@
 
 pub(crate) mod authority;
 mod control;
-mod driver;
+pub(crate) mod driver;
+mod lifecycle;
 mod messages;
 pub(crate) mod operator;
 pub(crate) mod shadow;

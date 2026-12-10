@@ -290,6 +290,21 @@ impl Digest {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+
+    /// The 32 digest bytes (the format guarantees 64 lowercase hex digits).
+    pub fn to_bytes(&self) -> Option<[u8; 32]> {
+        let hex = self.0.strip_prefix("sha256:")?.as_bytes();
+        let mut out = [0u8; 32];
+        let (pairs, rest) = hex.as_chunks::<2>();
+        if pairs.len() != 32 || !rest.is_empty() {
+            return None;
+        }
+        for (byte, pair) in out.iter_mut().zip(pairs) {
+            let text = std::str::from_utf8(pair).ok()?;
+            *byte = u8::from_str_radix(text, 16).ok()?;
+        }
+        Some(out)
+    }
 }
 
 impl fmt::Debug for Digest {

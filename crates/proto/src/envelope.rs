@@ -13,6 +13,7 @@ use swarm_kernel_core::ids::MAX_SAFE_INTEGER;
 
 use crate::authority;
 use crate::handshake::{ClientRole, Version};
+use crate::lifecycle;
 use crate::shadow;
 use crate::strict::{self, StrictError};
 use crate::text::{ErrorMessage, present};
@@ -50,10 +51,17 @@ pub enum Method {
     SwarmList,
     OperationLookup,
     DriverAttach,
+    MemberSpawn,
+    MemberApprove,
+    MemberReject,
+    MemberTerminate,
+    LineageGet,
+    MemberProposals,
+    DriverIntents,
 }
 
 impl Method {
-    pub const ALL: [Method; 26] = [
+    pub const ALL: [Method; 33] = [
         Method::Hello,
         Method::Auth,
         Method::PolicyCommit,
@@ -80,6 +88,13 @@ impl Method {
         Method::SwarmList,
         Method::OperationLookup,
         Method::DriverAttach,
+        Method::MemberSpawn,
+        Method::MemberApprove,
+        Method::MemberReject,
+        Method::MemberTerminate,
+        Method::LineageGet,
+        Method::MemberProposals,
+        Method::DriverIntents,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -110,6 +125,13 @@ impl Method {
             Method::SwarmList => "swarm.list",
             Method::OperationLookup => "operation.lookup",
             Method::DriverAttach => "driver.attach",
+            Method::MemberSpawn => "member.spawn",
+            Method::MemberApprove => "member.approve",
+            Method::MemberReject => "member.reject",
+            Method::MemberTerminate => "member.terminate",
+            Method::LineageGet => "lineage.get",
+            Method::MemberProposals => "member.proposals",
+            Method::DriverIntents => "driver.intents",
         }
     }
 
@@ -128,7 +150,14 @@ impl Method {
             Method::SwarmModeGet
             | Method::SwarmList
             | Method::OperationLookup
-            | Method::DriverAttach => Version::V0_3,
+            | Method::DriverAttach
+            | Method::MemberSpawn
+            | Method::MemberApprove
+            | Method::MemberReject
+            | Method::MemberTerminate
+            | Method::LineageGet
+            | Method::MemberProposals
+            | Method::DriverIntents => Version::V0_3,
             _ => Version::V0_1,
         }
     }
@@ -175,6 +204,12 @@ impl Method {
             }
             Method::SwarmList => role == ClientRole::Operator,
             Method::DriverAttach => role == ClientRole::Driver,
+            // SPEC §14.6–§14.7, `lifecycle.json` `x-methods`.
+            Method::MemberSpawn | Method::DriverIntents => role == ClientRole::Driver,
+            Method::MemberApprove | Method::MemberReject => role == ClientRole::Operator,
+            Method::MemberTerminate | Method::LineageGet | Method::MemberProposals => {
+                matches!(role, ClientRole::Operator | ClientRole::Driver)
+            }
         }
     }
 }
@@ -503,6 +538,13 @@ pub enum Params {
     SwarmList(authority::SwarmListParams),
     OperationLookup(authority::OperationLookupParams),
     DriverAttach(authority::DriverAttachParams),
+    MemberSpawn(Box<lifecycle::MemberSpawnParams>),
+    MemberApprove(lifecycle::MemberApproveParams),
+    MemberReject(lifecycle::MemberRejectParams),
+    MemberTerminate(lifecycle::MemberTerminateParams),
+    LineageGet(lifecycle::LineageGetParams),
+    MemberProposals(lifecycle::MemberProposalsParams),
+    DriverIntents(lifecycle::DriverIntentsParams),
 }
 
 /// The Swarm a request names directly, or through the message or window it names.
@@ -532,6 +574,13 @@ impl Params {
             Params::ShadowStages(p) => Named::Swarm(p.swarm_id.0),
             Params::SwarmModeGet(p) => Named::Swarm(p.swarm_id.0),
             Params::DriverAttach(p) => Named::Swarm(p.swarm_id.0),
+            Params::MemberSpawn(p) => Named::Swarm(p.swarm_id.0),
+            Params::MemberApprove(p) => Named::Swarm(p.swarm_id.0),
+            Params::MemberReject(p) => Named::Swarm(p.swarm_id.0),
+            Params::MemberTerminate(p) => Named::Swarm(p.swarm_id.0),
+            Params::LineageGet(p) => Named::Swarm(p.swarm_id.0),
+            Params::MemberProposals(p) => Named::Swarm(p.swarm_id.0),
+            Params::DriverIntents(p) => Named::Swarm(p.swarm_id.0),
             Params::ShadowWindowClose(p) => Named::Window(p.window_id.0),
             Params::ShadowWindowDiscard(p) => Named::Window(p.window_id.0),
             Params::ShadowSubmit(p) => Named::Window(p.window_id.0),
@@ -552,6 +601,7 @@ impl Params {
     pub fn min_version(&self) -> Version {
         match self {
             Params::SwarmRegister(p) if p.registration.is_some() => Version::V0_3,
+            Params::SessionBind(p) if p.intent_id.is_some() => Version::V0_3,
             _ => Version::V0_1,
         }
     }
@@ -589,6 +639,13 @@ pub fn parse_params(method: Method, params: Object) -> Result<Params, KernelErro
         Method::SwarmList => Params::SwarmList(typed_checked(params)?),
         Method::OperationLookup => Params::OperationLookup(typed(params)?),
         Method::DriverAttach => Params::DriverAttach(typed(params)?),
+        Method::MemberSpawn => Params::MemberSpawn(Box::new(typed_checked(params)?)),
+        Method::MemberApprove => Params::MemberApprove(typed(params)?),
+        Method::MemberReject => Params::MemberReject(typed(params)?),
+        Method::MemberTerminate => Params::MemberTerminate(typed_checked(params)?),
+        Method::LineageGet => Params::LineageGet(typed(params)?),
+        Method::MemberProposals => Params::MemberProposals(typed_checked(params)?),
+        Method::DriverIntents => Params::DriverIntents(typed_checked(params)?),
     })
 }
 

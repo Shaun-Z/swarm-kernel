@@ -156,19 +156,21 @@ fn principal(label: &str, p: &Value) -> Result<Caller, String> {
                 .and_then(parse)
         })
         .collect::<Result<_, _>>()?;
-    let idempotent = list(p, "capabilities")
-        .iter()
-        .any(|c| c.as_str() == Some("idempotent_deliver"));
+    let has = |name: &str| {
+        list(p, "capabilities")
+            .iter()
+            .any(|c| c.as_str() == Some(name))
+    };
+    let idempotent = has("idempotent_deliver");
     match text(p, "kind")? {
         "operator" => Ok(Caller::operator(
             parse::<OperatorId>(text(p, "id")?)?,
             scopes,
         )),
-        "driver" => Ok(Caller::driver(
-            parse::<DriverId>(text(p, "id")?)?,
-            scopes,
-            idempotent,
-        )),
+        "driver" => Ok(
+            Caller::driver(parse::<DriverId>(text(p, "id")?)?, scopes, idempotent)
+                .with_lifecycle(has("lifecycle"), has("idempotent_lifecycle")),
+        ),
         "observer" => Ok(Caller::observer(
             parse::<ObserverId>(text(p, "id")?)?,
             scopes,

@@ -126,7 +126,21 @@
           "native_mode": "off",
           "mode_revision": 1
         }
-      }
+      },
+      "intents": [
+        {
+          "intent_id": "int_0123456789ABCDEFGHJKMNPQRS",
+          "kind": "create",
+          "member_id": "alice",
+          "origin": "apply",
+          "replay_key": "rk-alice",
+          "state": "dispatching",
+          "lease_epoch": 1,
+          "driver_epoch": 5,
+          "launch_digest": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+          "prompt_digest": "sha256:2222222222222222222222222222222222222222222222222222222222222222"
+        }
+      ]
     },
     "steps": [
       {
@@ -225,6 +239,7 @@
             "kind": "paseo",
             "agent_id": "agent-1"
           },
+          "intent_id": "int_0123456789ABCDEFGHJKMNPQRS",
           "operation_id": "b-w2"
         }
       },
@@ -240,6 +255,7 @@
             "kind": "paseo",
             "agent_id": "agent-1"
           },
+          "intent_id": "int_0123456789ABCDEFGHJKMNPQRS",
           "operation_id": "b-w1"
         }
       },
@@ -340,6 +356,21 @@
         }
       }
     ],
+    "intents_of": {
+      "alice": [
+        {
+          "kind": "create",
+          "state": "done"
+        }
+      ]
+    },
+    "approved_launch": {
+      "alice": {
+        "generation": 0,
+        "launch_digest": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+        "prompt_digest": "sha256:2222222222222222222222222222222222222222222222222222222222222222"
+      }
+    },
     "authority": {
       "swarm_0123456789ABCDEFGHJKMNPQRS": {
         "driver_epoch": 5,

@@ -315,6 +315,68 @@ pub struct PolicyWire {
     pub roles: Vec<RoleWire>,
     pub members: Vec<MemberWire>,
     pub concurrency: ConcurrencyWire,
+    /// SPEC §14.5: optional in every version, enforced only on `kernel` Swarms.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub spawn_policy: Option<SpawnPolicyWire>,
+}
+
+/// `spawn_policy.rate`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SpawnRateWire {
+    pub window_minutes: u32,
+    pub max_spawns: u32,
+}
+
+/// `spawn_policy` (`policy.json#/$defs/spawn_policy`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SpawnPolicyWire {
+    pub auto_approve: bool,
+    pub max_generated_members: u32,
+    pub max_depth: u32,
+    pub allowed_providers: Vec<Str<ProviderId>>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub rate: Option<SpawnRateWire>,
+}
+
+impl SpawnPolicyWire {
+    pub fn to_core(&self) -> Result<swarm_kernel_core::lineage::SpawnPolicy, PolicyWireError> {
+        if self.max_generated_members > 256 || self.max_depth > 16 {
+            return Err(PolicyWireError::Range);
+        }
+        if self.allowed_providers.len() > 64 {
+            return Err(PolicyWireError::Size);
+        }
+        if !unique(&self.allowed_providers) {
+            return Err(PolicyWireError::Duplicates);
+        }
+        let rate = match &self.rate {
+            None => None,
+            Some(r) if !(1..=1440).contains(&r.window_minutes) || r.max_spawns > 1000 => {
+                return Err(PolicyWireError::Range);
+            }
+            Some(r) => Some(swarm_kernel_core::lineage::SpawnRate {
+                window_minutes: r.window_minutes,
+                max_spawns: r.max_spawns,
+            }),
+        };
+        Ok(swarm_kernel_core::lineage::SpawnPolicy {
+            auto_approve: self.auto_approve,
+            max_generated_members: self.max_generated_members,
+            max_depth: self.max_depth,
+            allowed_providers: self.allowed_providers.iter().map(|p| p.0.clone()).collect(),
+            rate,
+        })
+    }
 }
 
 /// Why a wire policy could not become a core [`Policy`].
@@ -456,11 +518,17 @@ impl PolicyWire {
                 .collect(),
             expiry_minutes: c.expiry_minutes,
         };
+        let spawn_policy = self
+            .spawn_policy
+            .as_ref()
+            .map(SpawnPolicyWire::to_core)
+            .transpose()?;
         Ok(Policy::new(PolicyParts {
             orchestrator: self.orchestrator_member_id.0.clone(),
             roles,
             members,
             concurrency,
+            spawn_policy,
         })?)
     }
 
@@ -543,6 +611,14 @@ pub struct SessionBindParams {
     pub member_id: Str<MemberId>,
     pub binding: DriverBinding,
     pub operation_id: Str<OperationId>,
+    /// 0.3, required on `kernel` Swarms: the `dispatching` `create`, `reset` or
+    /// `rebind` intent this bind completes (SPEC §14.3).
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub intent_id: Option<Str<swarm_kernel_core::ids::IntentId>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -102,7 +102,7 @@
             "member_exists", "member_busy", "proposal_exists", "proposal_closed", "digest_differs",
             "import_mismatch", "parentless_member", "settlement_incomplete", "drain_pending",
             "intent_required", "intent_stale", "intent_closed", "bind_required",
-            "replay_key_in_use", "operation_conflict"
+            "replay_key_in_use", "operation_conflict", "depth_exceeded"
           ]
         }
       },

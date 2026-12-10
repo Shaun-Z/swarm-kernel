@@ -11,5 +11,6 @@ pub mod sim;
 pub mod store;
 pub mod vectors;
 mod vectors_authority;
+mod vectors_lifecycle;
 mod vectors_service;
 mod vectors_shadow;

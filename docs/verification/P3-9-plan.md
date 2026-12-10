@@ -33,6 +33,18 @@ separately.
   expectation. Verify each change against SPEC §14.2/§14.7, and confirm that 0.1/0.2
   and native-Swarm bind vectors are unchanged (0.3 on a revision-0 native Swarm keeps
   the 0.1/0.2 bind rule).
+- **Ruling (Lead #1188): kernel-made delivery settlements never go `queued → failed`.**
+  They follow §8's authorization-loss rule: `queued` → `expired`, or `uncertain`
+  when `outcome_unknown` is set; `dispatching` → `uncertain`; the reason
+  (`member_terminated`, `downgraded`, `switch_abandoned`) stays in the audit event
+  and the counts. This covers termination (§14.6), the offline downgrade (§12.5) and
+  switch abandonment at the drain deadline (§14.9). Intents keep `pending` → `failed`.
+  `state-machine/illegal-from-queued.json` stays unchanged. kernel-dev amends the
+  SPEC prose in the 9a diff.
+- **Ruling (Lead #1188): hard lineage depth cap 16, approvals included.** Approving a
+  proposal at depth 16 is allowed; at depth 17 it is `conflict` / `depth_exceeded` (a
+  new closed reason). A kernel-made `stop_all` policy revision keeps the old plugin
+  `digest`; `policy.get` must return `auto_approve: false` regardless.
 
 ## 1. Runner fixtures needed (request to kernel-dev with the handoff)
 
@@ -61,10 +73,11 @@ separately.
 | `member-spawn-routing` | absent policy → every spawn pending; count/depth/provider/rate at boundaries; fake clock; manual approval not counted | `admitted` or proposal with exactly the routing reason; history only on automatic admissions |
 | `member-spawn-repeat` | identical repeat; differing repeat | same proposal; `proposal_exists` |
 | `member-approve` | digest mismatch; closed; parent changed/died; `member_id` taken; caps; gated | `digest_differs`, `proposal_closed`, `forbidden` (spawn reasons/`not_live`), `superseded`+`member_exists`, `busy`, `approval_required` |
+| `member-approve-depth` | approve at lineage depth 16; at depth 17 | admitted; `conflict`/`depth_exceeded` |
 | `member-reject` | pending; closed; ungated | `rejected`; `proposal_closed`; no grant required |
 | `member-terminate-checks` | configured target; unknown/terminated; self; non-ancestor; driver calling remove/stop_all; operator calling one | `configured_target`, `not_found`, `self_target`, `not_ancestor`, `forbidden`; actor/scope gate |
-| `member-terminate-cascade` | target generated chain; `one`/`remove`/`stop_all`; `auto_approve` true | deepest first; descendants `ancestor_terminated`; stop_all all lineage; policy revision flips `auto_approve:false` |
-| `member-terminate-deliveries` | queued/dispatching/uncertain/terminal in both directions; counts | `failed member_terminated`; `dispatching`→`uncertain`; counters released; audit counts |
+| `member-terminate-cascade` | target generated chain; `one`/`remove`/`stop_all`; `auto_approve` true | deepest first; descendants `ancestor_terminated`; stop_all all lineage; policy revision flips `auto_approve:false`, keeps the old plugin `digest`, and `policy.get` reports `auto_approve:false` |
+| `member-terminate-deliveries` | queued/dispatching/uncertain/terminal in both directions; queued with `outcome_unknown`; counts | queued → `expired member_terminated` (or `uncertain` with `outcome_unknown`); `dispatching`→`uncertain`; terminal unchanged; counters released; audit counts |
 | `member-native-refusal` | `member.spawn`/`approve`/`reject`/`terminate` on revision-0 native and managed native; lower session (unknown method); a known 0.1/0.2 method naming a kernel Swarm; kernel control | `conflict`/`not_kernel_primary` with reason in 0.3; lower session `protocol_error` then close; `forbidden` without `data` for the known lower method; kernel Swarm accepted |
 
 ## 3. §3.7 member state (`member/`)
@@ -139,3 +152,60 @@ kernel-primary state machine. Exact write-point names requested with the handoff
    ways.
 5. The list of existing kernel-Swarm vectors/tests whose `session.bind` now needs
    `intent_id`, with old and new expectations (the 9a ruling in §0).
+
+## 9. 9a verification result (verifier, 2026-12-10)
+
+**Status: Passed** for P3-9a on Linux aarch64.
+
+- Snapshot: detached worktree at HEAD `7e87c11` plus the 43 files of HANDOFF
+  #1270; all 43 SHA-256 values matched before and after the runs. The snapshot
+  also carried the verifier's vector edits.
+- Vectors added/updated (SHA-256):
+  - `protocol/vectors/authority/attached-only.json` `55aaa8ed258812869197f2c6e3d72d3b4b14814394e78d1c5518893795cdfc0a`
+    — create intent for alice at `driver_epoch` 1, `intent_id` on every kernel
+    bind, final `intents_of` done and `approved_launch` generation 0.
+  - `protocol/vectors/authority/attach-generations.json` `5a0c7f3a7b10cdbe3bc6fb798591a8a4f56ffcf03d7cee9ff9fbf5d5fa2e6004`
+    — create intent at `driver_epoch` 5, `intent_id` on the binds, final
+    `intents_of` done and `approved_launch` generation 0.
+  - `protocol/vectors/member/member-spawn-bind.json` `f3624c16f8d2d5576dd0b1aeb596a1fa1d4071af28989460aaa70bc99eb35df4`
+    — spawn → lease → intent bind; plain bind `intent_required`, unleased
+    `intent_stale`, a done-intent rebind `intent_stale`, missing lifecycle
+    capability `forbidden`, approved launch generation 1, intent done and spawn
+    history.
+  - `protocol/vectors/member/member-native-refusal.json` `9cd65cfc0f00dbe12d2911b7fc84dd5885b73dad9da2d838ecb9a289676344b2`
+    — member methods refused with `conflict`/`not_kernel_primary` on revision-0
+    native and managed native; the kernel control is `member-spawn-bind`.
+- Commands/results (aarch64 Linux, cargo/rustc 1.100.1):
+  - `cargo fmt --all -- --check` OK.
+  - `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings`
+    OK.
+  - `cargo test --workspace --locked --no-fail-fast`: **353 passed, 0 failed,
+    2 ignored** across 25 binaries; the vector suite passed 2/2 on memory and
+    sqlite; focused `testkit --test lifecycle` 12/12 and `--test authority`
+    14/14. Logs: `/tmp/opencode/p39a-test-verifier.log`,
+    `/tmp/opencode/p39a-vectors-verifier.log`,
+    `/tmp/opencode/p39a-clippy-verifier.log`.
+  - `sh scripts/check-release-hygiene.sh` OK
+    (`/tmp/opencode/p39a-hygiene-verifier.log`).
+  - The two ignored tests are the `durability.rs` timing measurement and its
+    SIGKILL child harness; the parent recovery test runs.
+- Bind change verified: only 0.3 kernel-Swarm binds gained the `intent_id`
+  requirement; the two authority vectors and the two
+  `testkit/tests/authority.rs` bind tests carry a pending Create intent with
+  unchanged expectations. Native-Swarm and 0.1/0.2 binds are unchanged and
+  green.
+- #1221/#1222: approval at depth 16 is admitted and 17 is
+  `conflict`/`depth_exceeded` (`Reason::ALL` 40, `error.json`, schema maxima 16);
+  configured-member generation 0 and generated-member generation 1 approved
+  launches pass in the 12 lifecycle tests.
+- The settlement prose, depth row, `stop_all` digest and design doc match the
+  #1188/#1226 rulings (SPEC and design-doc diff).
+- Coverage gaps: the remaining 9a plan vectors (`member-spawn-check-order`,
+  `member-spawn-routing`, `member-spawn-repeat`, `member-approve`,
+  `member-reject`, `member-terminate-checks`/`cascade`/`deliveries`,
+  `member-recipient-state`, `member-bind-window`, `member-never-bound`,
+  `member-generation`, `intent-issue`, `intent-lease-order`, `intent-expiry`,
+  and the lower-session 0.1/0.2 native bind cases) are exercised by the Rust
+  tests but are not yet independent vectors. 9b methods stay out of scope.
+  Cross clippy for non-host targets is the HANDOFF's check-only evidence, not
+  rerun here.

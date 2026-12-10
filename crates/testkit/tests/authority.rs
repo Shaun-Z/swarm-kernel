@@ -12,6 +12,16 @@ const OTHER: &str = "swarm_1123456789ABCDEFGHJKMNPQRS";
 const THIRD: &str = "swarm_2123456789ABCDEFGHJKMNPQRS";
 const NODE: &str = "node_0123456789ABCDEFGHJKMNPQRS";
 const DLV: &str = "dlv_0123456789ABCDEFGHJKMNPQRS";
+const INTENT: &str = "int_0123456789ABCDEFGHJKMNPQRS";
+
+/// A `create` intent for `alice`, leased at `driver_epoch` (SPEC §14.7).
+fn create_intent(driver_epoch: u64) -> Value {
+    json!([{"intent_id": INTENT, "kind": "create", "member_id": "alice", "origin": "apply",
+        "replay_key": "rk-alice", "state": "dispatching", "lease_epoch": 1,
+        "driver_epoch": driver_epoch,
+        "launch_digest": format!("sha256:{}", "11".repeat(32)),
+        "prompt_digest": format!("sha256:{}", "22".repeat(32))}])
+}
 
 fn run(input: Value, expected: Value) {
     let v = Vector {
@@ -247,6 +257,8 @@ fn operation_lookup_committed_absent_and_pre_v6() {
 #[test]
 fn attach_worker_generations_epochs_and_audit() {
     let f = with(fixture(), "authority", kernel(1));
+    // A kernel Swarm binds only by completing a leased create intent (SPEC §14.3).
+    let f = with(f, "intents", create_intent(5));
     run(
         json!({"fixture": f, "steps": [
             attach("a5", "w1", 5, 1),
@@ -262,10 +274,12 @@ fn attach_worker_generations_epochs_and_audit() {
                 "params": {"swarm_id": SWARM, "worker_generation": 7, "expected_mode_revision": 1, "operation_id": "op-a7"}},
             {"name": "w2_revoked", "connection": "w2", "caller": "driver_a", "method": "session.bind",
                 "params": {"swarm_id": SWARM, "member_id": "alice",
-                    "binding": {"kind": "paseo", "agent_id": "agent-1"}, "operation_id": "b-w2"}},
+                    "binding": {"kind": "paseo", "agent_id": "agent-1"}, "operation_id": "b-w2",
+                    "intent_id": INTENT}},
             {"name": "w1_bound", "connection": "w1", "caller": "driver_a", "method": "session.bind",
                 "params": {"swarm_id": SWARM, "member_id": "alice",
-                    "binding": {"kind": "paseo", "agent_id": "agent-1"}, "operation_id": "b-w1"}},
+                    "binding": {"kind": "paseo", "agent_id": "agent-1"}, "operation_id": "b-w1",
+                    "intent_id": INTENT}},
             {"name": "other_params", "connection": "w1", "caller": "driver_a", "method": "driver.attach",
                 "params": {"swarm_id": SWARM, "worker_generation": 8, "expected_mode_revision": 1, "operation_id": "op-a7"}},
             {"name": "lookup", "caller": "driver_a", "method": "operation.lookup",
@@ -323,10 +337,12 @@ fn attach_gates_native_managed_and_transitions() {
 #[test]
 fn attached_only_methods_and_supersede() {
     let f = with(fixture(), "authority", kernel(1));
+    let f = with(f, "intents", create_intent(1));
     let bind = |name: &str, conn: &str| {
         json!({"name": name, "connection": conn, "caller": "driver_a", "method": "session.bind",
             "params": {"swarm_id": SWARM, "member_id": "alice",
-                "binding": {"kind": "paseo", "agent_id": "agent-1"}, "operation_id": format!("b-{name}")}})
+                "binding": {"kind": "paseo", "agent_id": "agent-1"}, "operation_id": format!("b-{name}"),
+                "intent_id": INTENT}})
     };
     run(
         json!({"fixture": f, "steps": [

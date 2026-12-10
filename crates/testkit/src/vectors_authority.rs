@@ -206,7 +206,7 @@ fn seed<S: FixtureStore>(h: &mut Harness<S>, fixture: &Value) -> R {
             .store_mut()
             .seed_transition(&swarm, transition(t)?)?;
     }
-    Ok(())
+    crate::vectors_lifecycle::seed(h, fixture)
 }
 
 // ---------------------------------------------------------------- connections
@@ -320,6 +320,7 @@ impl<S: FixtureStore> Runner<S> {
                 .ok_or(format!("no next_cursor from {from}"))?;
             p.insert("cursor".into(), cursor);
         }
+        crate::vectors_lifecycle::substitute(&mut params, results)?;
         let point = match step.get("fail_point").and_then(Value::as_str) {
             Some(name) => Some(S::write_point(name).ok_or(format!("unknown write point {name}"))?),
             None => None,
@@ -511,6 +512,7 @@ fn check_final<S: FixtureStore>(h: &Harness<S>, e: &Expect<'_>) -> R {
             )?;
         }
     }
+    crate::vectors_lifecycle::check_final(h, e)?;
     if let Some(states) = e.get("delivery_states") {
         crate::vectors_service::check_states(h, states)?;
     }

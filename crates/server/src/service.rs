@@ -22,6 +22,7 @@ use swarm_kernel_core::error::KernelError;
 use swarm_kernel_core::ids::{
     DeliveryId, DriverId, Epoch, MemberId, OperationId, SessionId, SwarmId,
 };
+use swarm_kernel_core::lineage::LifecycleStore;
 use swarm_kernel_core::operator::OperatorStore;
 use swarm_kernel_core::policy::Policy;
 use swarm_kernel_core::shadow::ShadowStore;
@@ -55,10 +56,12 @@ pub trait Store:
     + ShadowStore
     + AuthorityStore
     + OperatorStore
+    + LifecycleStore
 {
 }
 impl<
     T: LedgerStore
+        + LifecycleStore
         + MessageStore
         + OutboxStore
         + ControlStore
@@ -91,6 +94,10 @@ pub fn operation_digest(params: &Params) -> Option<[u8; 32]> {
         Params::ShadowWindowOpen(p) => digest(p),
         Params::ShadowWindowClose(p) => digest(p),
         Params::ShadowWindowDiscard(p) => digest(p),
+        Params::MemberSpawn(p) => digest(&**p),
+        Params::MemberApprove(p) => digest(p),
+        Params::MemberReject(p) => digest(p),
+        Params::MemberTerminate(p) => digest(p),
         _ => None,
     }
 }
@@ -139,6 +146,8 @@ pub struct Service<S: Store> {
     available: BTreeMap<DriverId, (Option<MonoMs>, bool)>,
     /// When the last retention pass committed.
     last_prune: Option<MonoMs>,
+    /// The last lifecycle retention pass (SPEC §14.4).
+    pub(crate) last_lifecycle_prune: Option<MonoMs>,
     /// Diagnostics gathered while handling the current request.
     pub(crate) notes: Vec<String>,
     /// Shadow comparison rate buckets and pending counters (SPEC §13.7).
@@ -214,6 +223,7 @@ impl<S: Store> Service<S> {
             policies: BTreeMap::new(),
             available: BTreeMap::new(),
             last_prune: None,
+            last_lifecycle_prune: None,
             notes: Vec::new(),
             shadow: Default::default(),
             attachments: Default::default(),
@@ -371,6 +381,13 @@ impl<S: Store> Service<S> {
             Params::SwarmList(p) => self.swarm_list(caller, p),
             Params::OperationLookup(p) => self.operation_lookup(caller, p),
             Params::DriverAttach(p) => self.driver_attach(caller, p),
+            Params::MemberSpawn(p) => self.member_spawn(caller, *p),
+            Params::MemberApprove(p) => self.member_approve(caller, p),
+            Params::MemberReject(p) => self.member_reject(caller, p),
+            Params::MemberTerminate(p) => self.member_terminate(caller, p),
+            Params::LineageGet(p) => self.lineage_get(caller, p),
+            Params::MemberProposals(p) => self.member_proposals(caller, p),
+            Params::DriverIntents(p) => self.driver_intents(caller, p),
         };
         let mut reply = match out {
             Ok((result, events)) => Reply {
@@ -515,11 +532,15 @@ impl<S: Store> Service<S> {
         Ok(Some(policy))
     }
 
-    pub(crate) fn live(&self, swarm: &SwarmId) -> Result<Live, KernelError> {
+    /// Members with a current session; on a `kernel` Swarm only sessions of an
+    /// `active` lineage generation count (SPEC §14.3).
+    pub(crate) fn live(&mut self, swarm: &SwarmId) -> Result<Live, KernelError> {
+        let members = self.members(swarm)?;
         Ok(Live(
             self.store
                 .current_sessions(swarm)?
                 .into_iter()
+                .filter(|s| members.as_ref().is_none_or(|m| m.owns(s)))
                 .map(|s| s.member)
                 .collect(),
         ))
@@ -529,7 +550,7 @@ impl<S: Store> Service<S> {
     /// another swarm, or bound by another driver → `not_found`; known but not current
     /// → `conflict`.
     pub(crate) fn attested_session(
-        &self,
+        &mut self,
         caller: &Caller,
         swarm: &SwarmId,
         reference: &SessionRef,
@@ -542,6 +563,12 @@ impl<S: Store> Service<S> {
         let current = self.store.current_session(swarm, &session.member)?;
         let is_current = current.is_some_and(|c| c.session_id == session.session_id);
         if !is_current || session.epoch.get() != reference.epoch.get() {
+            return Err(KernelError::Conflict("the session epoch is not current"));
+        }
+        // A terminated lineage member's epochs are revoked (SPEC §14.3, §14.6).
+        if let Some(members) = self.members(swarm)?
+            && !members.owns(&session)
+        {
             return Err(KernelError::Conflict("the session epoch is not current"));
         }
         Ok(session)
@@ -723,6 +750,7 @@ impl<S: Store> Service<S> {
             }
         }
         events.extend(self.revoke_tick());
+        events.extend(self.lifecycle_tick(now));
         self.retention(now, mono);
         self.shadow_tick(now, mono);
         events.extend(self.flush_available());

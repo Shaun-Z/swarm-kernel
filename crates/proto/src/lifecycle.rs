@@ -1,0 +1,495 @@
+//! Wire types of the 0.3 member-lifecycle methods (SPEC §14.4–§14.7,
+//! `schema/lifecycle.json`): `member.spawn`, `member.approve`, `member.reject`,
+//! `member.terminate`, `lineage.get`, `member.proposals` and `driver.intents`, with
+//! the lineage member, proposal and intent views and `as_of` (`common.json`).
+
+use serde::{Deserialize, Serialize};
+use swarm_kernel_core::authority::AuthMethod;
+use swarm_kernel_core::ids::{
+    IntentId, MemberId, NodeId, OperationId, OperatorId, ProposalId, ProviderId, ReplayKey,
+    SessionId, SwarmId,
+};
+use swarm_kernel_core::lineage::{
+    IntentKind, IntentOrigin, IntentState, LineageState, ProposalState, SettlementReason,
+    SpawnReason, TerminateScope, TerminationReason,
+};
+
+use crate::authority::PlacementWire;
+use crate::shadow::OpaqueRef;
+use crate::text::{Cursor, Digest, Positive, Str, Uint53, present};
+use crate::wire::{DriverBinding, GrantWire, Limits, SessionRef};
+
+/// `as_of` (SPEC §14.11): provenance of a 0.3 read, read in its transaction.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AsOf {
+    pub mode_revision: Uint53,
+    pub policy_revision: Uint53,
+    pub lineage_revision: Uint53,
+    pub placement_revision: Uint53,
+    pub driver_epoch: Uint53,
+    pub read_at_ms: Uint53,
+}
+
+/// `lineage_member`: every §14.4 field except `terminated_*`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LineageMemberWire {
+    pub member_id: Str<MemberId>,
+    pub generation: Positive,
+    pub parent_member_id: Str<MemberId>,
+    pub provider: Str<ProviderId>,
+    pub grants: Vec<GrantWire>,
+    pub depth: u32,
+    pub state: Str<LineageState>,
+    pub origin_node: Str<NodeId>,
+    pub admitted_at_ms: Uint53,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub activated_at_ms: Option<Uint53>,
+}
+
+/// `proposal`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProposalWire {
+    pub proposal_id: Str<ProposalId>,
+    pub parent_member_id: Str<MemberId>,
+    pub member_id: Str<MemberId>,
+    pub provider: Str<ProviderId>,
+    pub grants: Vec<GrantWire>,
+    pub depth: u32,
+    pub request_digest: Digest,
+    pub launch_digest: Digest,
+    pub prompt_digest: Digest,
+    pub replay_key: Str<ReplayKey>,
+    pub reasons: Vec<Str<SpawnReason>>,
+    pub proposal_digest: Digest,
+    pub state: Str<ProposalState>,
+    pub created_at_ms: Uint53,
+    pub expires_at_ms: Uint53,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub decided_at_ms: Option<Uint53>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub decided_by: Option<Str<OperatorId>>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub decision_auth_method: Option<Str<AuthMethod>>,
+}
+
+/// The object `proposal_digest` is computed over (SPEC §14.6): `swarm_id` and every
+/// proposal field from `proposal_id` to `reasons`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ProposalDigestInput<'a> {
+    pub swarm_id: Str<SwarmId>,
+    pub proposal_id: Str<ProposalId>,
+    pub parent_member_id: &'a Str<MemberId>,
+    pub member_id: &'a Str<MemberId>,
+    pub provider: &'a Str<ProviderId>,
+    pub grants: &'a [GrantWire],
+    pub depth: u32,
+    pub request_digest: &'a Digest,
+    pub launch_digest: &'a Digest,
+    pub prompt_digest: &'a Digest,
+    pub replay_key: &'a Str<ReplayKey>,
+    pub reasons: &'a [Str<SpawnReason>],
+}
+
+/// `intent`: identifiers, digests, states and reasons; never prompt text or launch
+/// details.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IntentWire {
+    pub intent_id: Str<IntentId>,
+    pub swarm_id: Str<SwarmId>,
+    pub kind: Str<IntentKind>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub member_id: Option<Str<MemberId>>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub generation: Option<Positive>,
+    pub origin: Str<IntentOrigin>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub expected_session: Option<SessionRef>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub binding: Option<DriverBinding>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub launch_digest: Option<Digest>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub prompt_digest: Option<Digest>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub placement: Option<PlacementWire>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub project_ref: Option<OpaqueRef>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub publication_digest: Option<Digest>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub depends_on: Vec<Str<IntentId>>,
+    pub replay_key: Str<ReplayKey>,
+    pub state: Str<IntentState>,
+    pub lease_epoch: Uint53,
+    pub outcome_unknown: bool,
+    pub issued_at_ms: Uint53,
+    pub expires_at_ms: Uint53,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub settled_at_ms: Option<Uint53>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub reason: Option<Str<SettlementReason>>,
+}
+
+// ------------------------------------------------------------------ member.spawn
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MemberSpawnParams {
+    pub swarm_id: Str<SwarmId>,
+    pub parent: SessionRef,
+    pub member_id: Str<MemberId>,
+    pub provider: Str<ProviderId>,
+    pub grants: Vec<GrantWire>,
+    pub request_digest: Digest,
+    pub launch_digest: Digest,
+    pub prompt_digest: Digest,
+    pub replay_key: Str<ReplayKey>,
+    pub operation_id: Str<OperationId>,
+}
+
+impl Limits for MemberSpawnParams {
+    fn within_limits(&self) -> bool {
+        self.grants.len() <= swarm_kernel_core::lineage::MAX_LINEAGE_GRANTS
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case", deny_unknown_fields)]
+pub enum MemberSpawnResult {
+    Admitted {
+        member: LineageMemberWire,
+        intent_id: Str<IntentId>,
+        lineage_revision: Uint53,
+    },
+    Pending {
+        proposal: ProposalWire,
+    },
+}
+
+// ------------------------------------------------------------------ approve / reject
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MemberApproveParams {
+    pub swarm_id: Str<SwarmId>,
+    pub proposal_id: Str<ProposalId>,
+    pub proposal_digest: Digest,
+    pub operation_id: Str<OperationId>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MemberApproveResult {
+    pub member: LineageMemberWire,
+    pub intent_id: Str<IntentId>,
+    pub lineage_revision: Uint53,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MemberRejectParams {
+    pub swarm_id: Str<SwarmId>,
+    pub proposal_id: Str<ProposalId>,
+    pub operation_id: Str<OperationId>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MemberRejectResult {
+    pub proposal: ProposalWire,
+}
+
+// ------------------------------------------------------------------ terminate
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MemberTerminateParams {
+    pub swarm_id: Str<SwarmId>,
+    pub scope: Str<TerminateScope>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub actor: Option<SessionRef>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub target_member_id: Option<Str<MemberId>>,
+    pub operation_id: Str<OperationId>,
+}
+
+impl Limits for MemberTerminateParams {
+    /// The schema's `allOf`: `one` needs `actor` and `target_member_id`; only `one`
+    /// takes `actor`; `remove` needs a target; `stop_all` takes none.
+    fn within_limits(&self) -> bool {
+        match self.scope.0 {
+            TerminateScope::One => self.actor.is_some() && self.target_member_id.is_some(),
+            TerminateScope::Remove => self.actor.is_none() && self.target_member_id.is_some(),
+            TerminateScope::StopAll => self.actor.is_none() && self.target_member_id.is_none(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TerminatedWire {
+    pub member_id: Str<MemberId>,
+    pub generation: Positive,
+    pub reason: Str<TerminationReason>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MemberTerminateResult {
+    pub terminated: Vec<TerminatedWire>,
+    pub intents: Vec<Str<IntentId>>,
+    pub lineage_revision: Uint53,
+    pub policy_revision: Uint53,
+}
+
+// ------------------------------------------------------------------ reads
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LineageGetParams {
+    pub swarm_id: Str<SwarmId>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LineageGetResult {
+    pub policy_revision: Uint53,
+    pub lineage_revision: Uint53,
+    pub members: Vec<LineageMemberWire>,
+    pub as_of: AsOf,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MemberProposalsParams {
+    pub swarm_id: Str<SwarmId>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub state: Option<Str<ProposalState>>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub cursor: Option<Cursor>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub limit: Option<u8>,
+}
+
+impl MemberProposalsParams {
+    pub const DEFAULT_LIMIT: u8 = 50;
+    pub const MAX_LIMIT: u8 = 200;
+}
+
+impl Limits for MemberProposalsParams {
+    fn within_limits(&self) -> bool {
+        self.limit
+            .is_none_or(|l| (1..=Self::MAX_LIMIT).contains(&l))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MemberProposalsResult {
+    pub proposals: Vec<ProposalWire>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub next_cursor: Option<Cursor>,
+}
+
+// ------------------------------------------------------------------ driver.intents
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DriverIntentsParams {
+    pub swarm_id: Str<SwarmId>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub max: Option<u8>,
+}
+
+impl Limits for DriverIntentsParams {
+    fn within_limits(&self) -> bool {
+        self.max.is_none_or(|m| {
+            (1..=swarm_kernel_core::lineage::MAX_INTENT_BATCH).contains(&usize::from(m))
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DriverIntentsResult {
+    pub intents: Vec<IntentWire>,
+}
+
+/// A session reference from a stored pin.
+/// `proposal_digest` (SPEC §14.6): SHA-256 of `C(o)` (§12.4) with `o` the object of
+/// `swarm_id` and every proposal field from `proposal_id` to `reasons`. `None` if the
+/// stored grants do not decode.
+pub fn proposal_digest(
+    swarm: SwarmId,
+    p: &swarm_kernel_core::lineage::Proposal,
+) -> Option<[u8; 32]> {
+    use sha2::Digest as _;
+    let parent = Str(p.parent.clone());
+    let member = Str(p.member_id.clone());
+    let provider = Str(p.provider.clone());
+    let grants: Vec<GrantWire> = serde_json::from_slice(&p.grants_json).ok()?;
+    let request = Digest::sha256(&p.request_digest);
+    let launch = Digest::sha256(&p.launch.launch);
+    let prompt = Digest::sha256(&p.launch.prompt);
+    let replay = Str(p.replay_key.clone());
+    let reasons: Vec<Str<SpawnReason>> = p.reasons.iter().map(|r| Str(*r)).collect();
+    let input = ProposalDigestInput {
+        swarm_id: Str(swarm),
+        proposal_id: Str(p.proposal_id),
+        parent_member_id: &parent,
+        member_id: &member,
+        provider: &provider,
+        grants: &grants,
+        depth: p.depth,
+        request_digest: &request,
+        launch_digest: &launch,
+        prompt_digest: &prompt,
+        replay_key: &replay,
+        reasons: &reasons,
+    };
+    let value = serde_json::to_value(&input).ok()?;
+    let bytes = crate::canonical::to_vec(&value).ok()?;
+    Some(sha2::Sha256::digest(&bytes).into())
+}
+
+pub fn session_ref(session_id: SessionId, epoch: u64) -> Option<SessionRef> {
+    Some(SessionRef {
+        session_id: Str(session_id),
+        epoch: Positive::try_from(epoch).ok()?,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    const SWARM: &str = "swarm_0123456789ABCDEFGHJKMNPQRS";
+    const SESS: &str = "sess_0123456789ABCDEFGHJKMNPQRS";
+
+    #[test]
+    fn terminate_scopes_follow_the_schema() {
+        let parse = |v: serde_json::Value| {
+            let p: MemberTerminateParams = serde_json::from_value(v).unwrap();
+            p.within_limits()
+        };
+        let actor = json!({"session_id": SESS, "epoch": 1});
+        assert!(parse(
+            json!({"swarm_id": SWARM, "scope": "one", "actor": actor,
+            "target_member_id": "kid", "operation_id": "t"})
+        ));
+        assert!(!parse(
+            json!({"swarm_id": SWARM, "scope": "one", "target_member_id": "kid", "operation_id": "t"})
+        ));
+        assert!(!parse(
+            json!({"swarm_id": SWARM, "scope": "remove", "actor": actor,
+            "target_member_id": "kid", "operation_id": "t"})
+        ));
+        assert!(parse(
+            json!({"swarm_id": SWARM, "scope": "stop_all", "operation_id": "t"})
+        ));
+        assert!(!parse(
+            json!({"swarm_id": SWARM, "scope": "stop_all", "target_member_id": "kid", "operation_id": "t"})
+        ));
+    }
+
+    #[test]
+    fn spawn_result_is_tagged_by_outcome() {
+        let v = json!({"outcome": "pending", "proposal": {}});
+        assert!(serde_json::from_value::<MemberSpawnResult>(v).is_err());
+        let digest = Digest::sha256(&[1; 32]);
+        assert_eq!(digest.to_bytes(), Some([1; 32]));
+    }
+}

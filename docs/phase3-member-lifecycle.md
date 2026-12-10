@@ -247,7 +247,7 @@ In the same transaction as the termination, for every delivery whose sender or r
 
 | State | Result |
 |---|---|
-| `queued` | `failed`, reason `member_terminated` |
+| `queued` | `expired` (`uncertain` when `outcome_unknown`), reason `member_terminated` in the audit event: the SPEC §8 authorization-loss rule; never `failed` (Lead ruling #1189) |
 | `dispatching` (leased) | `uncertain`, following the SPEC §8 rule. A later `driver.report` follows the terminal rule; an operator `delivery.resolve` settles it |
 | `uncertain` | Unchanged; `delivery.resolve` settles it |
 | Terminal states | Unchanged |
@@ -367,7 +367,7 @@ Core and server, on both stores:
 2. **Spawn policy from kernel state.** Count counts `admitted` + `active` only; depth from the chain; provider allow-list; rate window on a fake clock, including that manual approvals don't count; absent `spawn_policy` → every spawn pending.
 3. **Approve.** A digest mismatch → `digest_differs`; closed proposals → `proposal_closed`; a parent that changed or died → `forbidden`; `member_id` taken → `superseded` + `member_exists`; hard limits → `busy`; reasons ignored; a gated `kernel_primary` call without a grant → `forbidden`/`approval_required`; `auth_method` recorded.
 4. **Terminate.** Descendant cascade across policy → lineage → lineage; `stop_all` covers all lineage and no configured member; `configured_target`; `not_ancestor`; `self_target`; an unknown or terminated target → `not_found`; `remove`/`stop_all` refused for a Driver and gated for an Operator; pending proposals of a terminated parent → `superseded`.
-5. **Deliveries on termination.** `queued` → `failed` `member_terminated` in both directions; `dispatching` → `uncertain`; queue counters released; audit counts.
+5. **Deliveries on termination.** `queued` → `expired` (`uncertain` when `outcome_unknown`), reason `member_terminated`, in both directions; `dispatching` → `uncertain`; queue counters released; audit counts.
 6. **Bind.** An `admitted` member binds → `active` and the revision rises; a terminated or unknown member → `not_found`; bind and terminate interleavings in both orders; admission-deadline expiry → `never_bound`.
 7. **Recipient liveness.** A send to `admitted` or `terminated` → `not_found`; to an `active` member without a current session → queued.
 8. **`policy.commit`.** Removing a parent configured member cascades `parent_removed`; `parent_member_id` refused on `kernel_primary`; narrowed parent grants narrow lineage members at once.
@@ -397,5 +397,5 @@ Core and server, on both stores:
 2. **`member.reject`:** ungated, because it only removes authority. A same-UID process rejecting proposals is a denial of service under R1, and the audit trail records it.
 3. **Before the switch:** member methods are refused with `conflict` on `off` and `shadow` Swarms. Each Swarm has one authority at a time.
 4. **Caps:** accepted at the plugin's scale (256 / 512 / 64 / 8 / 24 h / 15 min). They are constants in this revision; making them configurable is a later, separate decision.
-5. **Audit on large cascades:** one summary per terminated member, with counts per delivery state. Each failed delivery already carries `member_terminated` in its own record.
+5. **Audit on large cascades:** one summary per terminated member, with counts per delivery state. Each settled delivery already carries `member_terminated` in its own audit event.
 6. **Rollback `kernel_primary` → `shadow`:** the Lead recommends that it exist as a gated escape hatch. Whether it does, and how, is a human decision in the phase-3 ADR (ATK-036, both switch directions). §5.2 stays written on the assumption that it exists.

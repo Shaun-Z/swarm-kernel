@@ -116,3 +116,41 @@ pub fn decode_swarm_position(cursor: &Cursor, tag: [u8; 8]) -> Result<(u64, Swar
         SwarmId::from_u128(u128::from_be_bytes(swarm)),
     ))
 }
+
+// ---------------------------------------------------------------- generic positions
+
+/// The tag binding a cursor to `params` (serialized without their cursor) under a
+/// per-method `label`.
+pub fn params_tag<T: serde::Serialize>(label: &[u8], params: &T) -> Result<[u8; 8], KernelError> {
+    let bytes = serde_json::to_vec(params).map_err(|_| KernelError::Internal)?;
+    let mut hash = Sha256::new();
+    hash.update(label);
+    hash.update(&bytes);
+    let digest: [u8; 32] = hash.finalize().into();
+    let mut out = [0u8; 8];
+    out.copy_from_slice(digest.get(..8).ok_or(KernelError::Internal)?);
+    Ok(out)
+}
+
+/// Layout (base64url): 8-byte tag ‖ an opaque position of at most 64 bytes. A forged
+/// position only moves the page start; every row is still filtered by scope.
+pub fn encode_position(tag: [u8; 8], position: &[u8]) -> Result<Cursor, KernelError> {
+    if position.len() > 64 {
+        return Err(KernelError::Internal);
+    }
+    let mut bytes = Vec::with_capacity(tag.len().saturating_add(position.len()));
+    bytes.extend_from_slice(&tag);
+    bytes.extend_from_slice(position);
+    Cursor::try_from(b64::encode(&bytes)).map_err(|_| KernelError::Internal)
+}
+
+/// The position of a cursor issued by [`encode_position`] for the same tag;
+/// `invalid_params` otherwise.
+pub fn decode_position(cursor: &Cursor, tag: [u8; 8]) -> Result<Vec<u8>, KernelError> {
+    let text: String = cursor.clone().into();
+    let bytes = b64::decode(&text).map_err(|_| invalid())?;
+    if bytes.len() < 8 || bytes.len() > 72 || bytes.get(..8) != Some(&tag[..]) {
+        return Err(invalid());
+    }
+    Ok(bytes.get(8..).ok_or_else(invalid)?.to_vec())
+}

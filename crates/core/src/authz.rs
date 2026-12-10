@@ -13,9 +13,29 @@
 use std::collections::BTreeSet;
 
 use crate::ids::MemberId;
-use crate::policy::{
-    Capability, Grant, Member, MemberOrigin, MessageScope, PaseoReadTool, Policy, Role,
-};
+use crate::policy::{Capability, Grant, MessageScope, PaseoReadTool};
+
+/// One member as authorization sees it: a committed policy member (its Role's
+/// grants) or, on a `kernel` Swarm, a lineage member (its own stored grants, SPEC
+/// §14.3).
+#[derive(Clone, Copy, Debug)]
+pub struct Entry<'a> {
+    pub id: &'a MemberId,
+    /// The generated member's parent (`None` for configured members and for
+    /// historical generated members without a recorded parent).
+    pub parent: Option<&'a MemberId>,
+    pub generated: bool,
+    /// `None`: omitted grants (the Role's defaults).
+    pub grants: Option<&'a [Grant]>,
+}
+
+/// The member set authorization decides over: the committed policy, or the
+/// effective membership of a `kernel` Swarm
+/// ([`crate::lineage::Effective`]).
+pub trait Membership {
+    fn orchestrator(&self) -> &MemberId;
+    fn entry(&self, id: &MemberId) -> Option<Entry<'_>>;
+}
 
 /// Whether a member currently has a bound session at its current epoch.
 pub trait Liveness {
@@ -65,7 +85,7 @@ fn require(condition: bool, reason: DenyReason) -> Result<(), DenyReason> {
 
 /// Authorizes `principal` (an authenticated member session) to perform `action`.
 pub fn authorize(
-    policy: &Policy,
+    policy: &dyn Membership,
     liveness: &dyn Liveness,
     principal: &MemberId,
     action: Action<'_>,
@@ -77,61 +97,50 @@ pub fn authorize(
 }
 
 fn decide(
-    policy: &Policy,
+    policy: &dyn Membership,
     liveness: &dyn Liveness,
     principal: &MemberId,
     action: Action<'_>,
 ) -> Result<(), DenyReason> {
     let sender = policy
-        .member(principal)
+        .entry(principal)
         .ok_or(DenyReason::UnknownPrincipal)?;
     match action {
         Action::MessageSend { to } => {
             require(to != principal, DenyReason::SelfTarget)?;
-            require(policy.member(to).is_some(), DenyReason::UnknownTarget)?;
+            require(policy.entry(to).is_some(), DenyReason::UnknownTarget)?;
             let chain = actor_chain(policy, liveness, principal)?;
-            match &sender.origin {
-                MemberOrigin::Configured => {
-                    let role = role_of(policy, sender)?;
-                    require(
-                        allows_tool(role.grants.as_deref(), Capability::TeamMessage, Some(to)),
-                        DenyReason::NotGranted,
-                    )
-                }
-                MemberOrigin::Generated { parent } => {
-                    // Rule 4: the topology exception to the direct parent and the
-                    // Orchestrator needs a live chain (checked above) and at least one
-                    // explicit team.message grant of the member's own Role.
-                    if parent.as_ref() == Some(to)
-                        || (parent.is_some() && to == policy.orchestrator())
-                    {
-                        let role = role_of(policy, sender)?;
-                        let explicit = role.grants.as_deref().is_some_and(|grants| {
-                            grants
-                                .iter()
-                                .any(|g| g.capability() == Some(Capability::TeamMessage))
-                        });
-                        return require(explicit, DenyReason::NotGranted);
-                    }
-                    require(
-                        chain.iter().all(|link| {
-                            allows_tool(
-                                link.role.grants.as_deref(),
-                                Capability::TeamMessage,
-                                Some(to),
-                            )
-                        }),
-                        DenyReason::NotGranted,
-                    )
-                }
+            if !sender.generated {
+                return require(
+                    allows_tool(sender.grants, Capability::TeamMessage, Some(to)),
+                    DenyReason::NotGranted,
+                );
             }
+            let parent = sender.parent;
+            // Rule 4: the topology exception to the direct parent and the
+            // Orchestrator needs a live chain (checked above) and at least one
+            // explicit team.message grant of the member's own grants.
+            if parent == Some(to) || (parent.is_some() && to == policy.orchestrator()) {
+                let explicit = sender.grants.is_some_and(|grants| {
+                    grants
+                        .iter()
+                        .any(|g| g.capability() == Some(Capability::TeamMessage))
+                });
+                return require(explicit, DenyReason::NotGranted);
+            }
+            require(
+                chain
+                    .iter()
+                    .all(|link| allows_tool(link.grants, Capability::TeamMessage, Some(to))),
+                DenyReason::NotGranted,
+            )
         }
         Action::GuideRead => {
             let chain = actor_chain(policy, liveness, principal)?;
             require(
                 chain
                     .iter()
-                    .all(|l| can_read_guide(l.role, l.member == policy.orchestrator())),
+                    .all(|l| can_read_guide(l.grants, l.member == policy.orchestrator())),
                 DenyReason::NotGranted,
             )
         }
@@ -140,7 +149,7 @@ fn decide(
             require(
                 chain
                     .iter()
-                    .all(|l| can_propose_guide(l.role, l.member == policy.orchestrator())),
+                    .all(|l| can_propose_guide(l.grants, l.member == policy.orchestrator())),
                 DenyReason::NotGranted,
             )
         }
@@ -149,11 +158,11 @@ fn decide(
             require(
                 chain
                     .iter()
-                    .all(|l| allows_tool(l.role.grants.as_deref(), Capability::SwarmSpawn, None)),
+                    .all(|l| allows_tool(l.grants, Capability::SwarmSpawn, None)),
                 DenyReason::NotGranted,
             )?;
             let within = grants.iter().all(|grant| {
-                chain.iter().all(|l| match l.role.grants.as_deref() {
+                chain.iter().all(|l| match l.grants {
                     None => true,
                     Some(parent) => allows_delegation(grant, parent),
                 })
@@ -162,9 +171,9 @@ fn decide(
         }
         Action::MemberTerminate { target } => {
             require(target != principal, DenyReason::SelfTarget)?;
-            let target_member = policy.member(target).ok_or(DenyReason::UnknownTarget)?;
+            let target_member = policy.entry(target).ok_or(DenyReason::UnknownTarget)?;
             // Rule 3: configured members can never be terminated.
-            require(target_member.is_generated(), DenyReason::ConfiguredTarget)?;
+            require(target_member.generated, DenyReason::ConfiguredTarget)?;
             let chain = actor_chain(policy, liveness, principal)?;
             // Rule 3: the Orchestrator needs no swarm.spawn grant.
             if principal == policy.orchestrator() {
@@ -173,11 +182,11 @@ fn decide(
             require(
                 chain
                     .iter()
-                    .all(|l| allows_tool(l.role.grants.as_deref(), Capability::SwarmSpawn, None)),
+                    .all(|l| allows_tool(l.grants, Capability::SwarmSpawn, None)),
                 DenyReason::NotGranted,
             )?;
             require(
-                descends_from(policy, target_member, principal),
+                descends_from(policy, &target_member, principal),
                 DenyReason::NotAncestor,
             )
         }
@@ -186,47 +195,43 @@ fn decide(
 
 struct ChainLink<'p> {
     member: &'p MemberId,
-    role: &'p Role,
-}
-
-fn role_of<'p>(policy: &'p Policy, member: &Member) -> Result<&'p Role, DenyReason> {
-    policy.role(&member.role).ok_or(DenyReason::InvalidChain)
+    grants: Option<&'p [Grant]>,
 }
 
 fn actor_chain<'p>(
-    policy: &'p Policy,
+    policy: &'p dyn Membership,
     liveness: &dyn Liveness,
     principal: &MemberId,
 ) -> Result<Vec<ChainLink<'p>>, DenyReason> {
     let mut chain = Vec::new();
     let mut seen = BTreeSet::new();
     let mut current = policy
-        .member(principal)
+        .entry(principal)
         .ok_or(DenyReason::UnknownPrincipal)?;
     loop {
-        require(seen.insert(&current.id), DenyReason::InvalidChain)?;
+        require(seen.insert(current.id), DenyReason::InvalidChain)?;
         require(
-            liveness.is_live(&current.id),
+            liveness.is_live(current.id),
             DenyReason::NotLive(current.id.clone()),
         )?;
         chain.push(ChainLink {
-            member: &current.id,
-            role: role_of(policy, current)?,
+            member: current.id,
+            grants: current.grants,
         });
-        match &current.origin {
-            MemberOrigin::Configured => return Ok(chain),
-            MemberOrigin::Generated {
-                parent: Some(parent),
-            } => {
-                current = policy.member(parent).ok_or(DenyReason::InvalidChain)?;
+        if !current.generated {
+            return Ok(chain);
+        }
+        match current.parent {
+            Some(parent) => {
+                current = policy.entry(parent).ok_or(DenyReason::InvalidChain)?;
             }
-            MemberOrigin::Generated { parent: None } => {
+            None => {
                 let orchestrator = policy
-                    .member(policy.orchestrator())
+                    .entry(policy.orchestrator())
                     .ok_or(DenyReason::InvalidChain)?;
                 chain.push(ChainLink {
-                    member: &orchestrator.id,
-                    role: role_of(policy, orchestrator)?,
+                    member: orchestrator.id,
+                    grants: orchestrator.grants,
                 });
                 return Ok(chain);
             }
@@ -258,16 +263,15 @@ fn allows_tool(
 }
 
 /// `canProposeModelGuide` (rule 1: the Orchestrator's default includes guide access).
-fn can_propose_guide(role: &Role, is_orchestrator: bool) -> bool {
-    (is_orchestrator || role.grants.is_some())
-        && allows_tool(role.grants.as_deref(), Capability::SwarmPropose, None)
+fn can_propose_guide(grants: Option<&[Grant]>, is_orchestrator: bool) -> bool {
+    (is_orchestrator || grants.is_some()) && allows_tool(grants, Capability::SwarmPropose, None)
 }
 
 /// `canReadModelGuide` (rule 2: `paseo.read` also grants `guide.read`).
-fn can_read_guide(role: &Role, is_orchestrator: bool) -> bool {
-    can_propose_guide(role, is_orchestrator)
-        || ((is_orchestrator || role.grants.is_some())
-            && allows_tool(role.grants.as_deref(), Capability::PaseoRead, None))
+fn can_read_guide(grants: Option<&[Grant]>, is_orchestrator: bool) -> bool {
+    can_propose_guide(grants, is_orchestrator)
+        || ((is_orchestrator || grants.is_some())
+            && allows_tool(grants, Capability::PaseoRead, None))
 }
 
 /// A grant's scope for delegation: `None` = unscoped (omitted or `"*"`).
@@ -305,17 +309,17 @@ fn allows_delegation(grant: &Grant, parent: &[Grant]) -> bool {
     whole || piecewise
 }
 
-fn descends_from(policy: &Policy, target: &Member, ancestor: &MemberId) -> bool {
+fn descends_from(policy: &dyn Membership, target: &Entry<'_>, ancestor: &MemberId) -> bool {
     let mut seen = BTreeSet::new();
-    let mut current = target.parent();
+    let mut current = target.parent.cloned();
     while let Some(id) = current {
-        if id == ancestor {
+        if &id == ancestor {
             return true;
         }
-        if !seen.insert(id) {
+        if !seen.insert(id.clone()) {
             return false;
         }
-        current = policy.member(id).and_then(Member::parent);
+        current = policy.entry(&id).and_then(|e| e.parent.cloned());
     }
     false
 }
@@ -324,7 +328,7 @@ fn descends_from(policy: &Policy, target: &Member, ancestor: &MemberId) -> bool 
 mod tests {
     use super::*;
     use crate::ids::{ProviderId, RoleId};
-    use crate::policy::{Concurrency, PolicyParts};
+    use crate::policy::{Concurrency, Member, MemberOrigin, Policy, PolicyParts, Role};
     use std::collections::{BTreeMap, BTreeSet};
 
     fn id(s: &str) -> MemberId {
@@ -416,6 +420,7 @@ mod tests {
                 per_provider: BTreeMap::new(),
                 expiry_minutes: 30,
             },
+            spawn_policy: None,
         })
         .unwrap()
     }

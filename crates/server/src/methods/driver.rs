@@ -24,6 +24,7 @@ use swarm_kernel_proto::wire::{
 use super::Outcome;
 use crate::caller::Caller;
 use crate::content::record;
+use crate::members::Members;
 use crate::methods::authority::{DriverAccess, DriverRefusal};
 use crate::service::{Live, Occupancy, Service, Store, audit, invalid, not_found, to_object};
 
@@ -56,7 +57,9 @@ pub(crate) const RESPONSE_OVERHEAD: usize = 512;
 
 /// One swarm's lease state during a `driver.lease` call, updated after each selection.
 struct SwarmView {
-    policy: std::sync::Arc<swarm_kernel_core::policy::Policy>,
+    members: Members,
+    /// Every current session, including a terminated lineage member's that still
+    /// occupies its provider until archived; only owned ones are lease targets.
     sessions: Vec<SessionRecord>,
     live: Live,
     /// `queued` and `dispatching` deliveries in local admission order.
@@ -95,11 +98,13 @@ impl SwarmView {
     }
 
     fn session_of(&self, member: &MemberId) -> Option<&SessionRecord> {
-        self.sessions.iter().find(|s| s.member == *member)
+        self.sessions
+            .iter()
+            .find(|s| s.member == *member && self.members.owns(s))
     }
 
     fn provider_of(&self, s: &SessionRecord) -> Option<swarm_kernel_core::ids::ProviderId> {
-        self.policy.member(&s.member).map(|m| m.provider.clone())
+        self.members.provider(&s.member)
     }
 
     /// A recipient the driver last reported `running` or `awaiting_permission`
@@ -113,10 +118,14 @@ impl SwarmView {
             return true;
         }
         let provider = self.provider_of(session);
-        let Some(cap) = provider
-            .as_ref()
-            .and_then(|p| self.policy.concurrency().per_provider.get(p).copied())
-        else {
+        let Some(cap) = provider.as_ref().and_then(|p| {
+            self.members
+                .policy
+                .concurrency()
+                .per_provider
+                .get(p)
+                .copied()
+        }) else {
             return true;
         };
         let used = self
@@ -133,8 +142,11 @@ impl SwarmView {
     fn allowed(&self, d: &DeliveryRecord) -> bool {
         let mut chain = Live(self.live.0.clone());
         chain.0.insert(d.sender.clone());
+        if !self.members.reachable(&d.recipient) {
+            return false;
+        }
         authorize(
-            &self.policy,
+            &self.members.effective(),
             &chain,
             &d.sender,
             Action::MessageSend { to: &d.recipient },
@@ -418,7 +430,7 @@ impl<S: Store> Service<S> {
 
     /// The lease-relevant state of one swarm, or `None` without a policy.
     fn swarm_view(&mut self, swarm: SwarmId) -> Result<Option<SwarmView>, KernelError> {
-        let Some(policy) = self.policy(&swarm)? else {
+        let Some(members) = self.members(&swarm)? else {
             return Ok(None);
         };
         let sessions = self.store.current_sessions(&swarm)?;
@@ -461,7 +473,7 @@ impl<S: Store> Service<S> {
             lanes.insert(recipient, order);
         }
         Ok(Some(SwarmView {
-            policy,
+            members,
             sessions,
             live,
             pending,

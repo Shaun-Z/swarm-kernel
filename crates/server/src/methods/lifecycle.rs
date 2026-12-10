@@ -1,0 +1,1612 @@
+//! Kernel-owned member lifecycle (SPEC §14.3–§14.7; P3-9a): `member.spawn`,
+//! `member.approve`, `member.reject`, `member.terminate`, `lineage.get`,
+//! `member.proposals`, `driver.intents`, the intent-completing `session.bind` of a
+//! `kernel` Swarm, the `policy.commit` lineage rules and the lifecycle tick.
+//!
+//! Every method here runs only on a `kernel`-authority Swarm; the authority gate
+//! refuses the others with `conflict` / `not_kernel_primary` first.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use swarm_kernel_core::authority::{AuthorityRecord, TransitionPhase};
+use swarm_kernel_core::authz::{Action, Decision, DenyReason, authorize};
+use swarm_kernel_core::delivery::{DeliveryEvent, DeliveryState};
+use swarm_kernel_core::error::{KernelError, Reason};
+use swarm_kernel_core::ids::{
+    Epoch, IntentId, MemberId, ProposalId, ReplayKey, SessionId, SwarmId,
+};
+use swarm_kernel_core::lineage::{
+    ADMISSION_DEADLINE_MS, ApprovedLaunch, DEFAULT_INTENT_BATCH, INTENT_TTL_MS, Intent, IntentKind,
+    IntentLease, IntentOrigin, IntentState, IntentUpsert, LINEAGE_RETENTION_MS, LaunchDigests,
+    LifecycleWrite, LineageMember, LineageState, MAX_EFFECTIVE, MAX_INTENT_BATCH,
+    MAX_INTENTS_PER_MEMBER, MAX_INTENTS_PER_SWARM, MAX_LINEAGE, MAX_LINEAGE_DEPTH,
+    MAX_PENDING_PER_PARENT, MAX_PENDING_PROPOSALS, PROPOSAL_LIFETIME_MS, Proposal, ProposalState,
+    SPAWN_HISTORY_MS, SessionPin, SettlementReason, SpawnHistoryRow, TerminateScope,
+    TerminationReason,
+};
+use swarm_kernel_core::policy::{Grant, Policy};
+use swarm_kernel_core::traits::{PolicyRecord, SessionRecord, TransitionWrite, WallMs};
+use swarm_kernel_proto::authority::PlacementWire;
+use swarm_kernel_proto::canonical;
+use swarm_kernel_proto::envelope::Method;
+use swarm_kernel_proto::lifecycle::{
+    AsOf, DriverIntentsParams, DriverIntentsResult, IntentWire, LineageGetParams, LineageGetResult,
+    LineageMemberWire, MemberApproveParams, MemberApproveResult, MemberProposalsParams,
+    MemberProposalsResult, MemberRejectParams, MemberRejectResult, MemberSpawnParams,
+    MemberSpawnResult, MemberTerminateParams, MemberTerminateResult, ProposalWire, TerminatedWire,
+    session_ref,
+};
+use swarm_kernel_proto::text::{Digest, Positive, Str, Uint53};
+use swarm_kernel_proto::wire::{
+    GrantWire, PolicyWire, SessionBindParams, SessionBindResult, SessionRef, grant_to_core,
+};
+
+use super::Outcome;
+use crate::caller::Caller;
+use crate::cursor;
+use crate::event::Event;
+use crate::members::{Members, lineage_grants};
+use crate::methods::driver::RESPONSE_OVERHEAD;
+use crate::service::{Service, Store, audit, holder_traits, invalid, not_found, to_object};
+
+// ------------------------------------------------------------------ helpers
+
+fn refused(reason: Reason) -> KernelError {
+    KernelError::Refused(reason)
+}
+
+fn corrupt<E>(_: E) -> KernelError {
+    KernelError::CorruptStore
+}
+
+fn internal<E>(_: E) -> KernelError {
+    KernelError::Internal
+}
+
+fn uint(value: u64) -> Result<Uint53, KernelError> {
+    Uint53::try_from(value).map_err(corrupt)
+}
+
+fn positive(value: u64) -> Result<Positive, KernelError> {
+    Positive::try_from(value).map_err(corrupt)
+}
+
+fn digest_bytes(d: &Digest) -> Result<[u8; 32], KernelError> {
+    d.to_bytes().ok_or_else(|| invalid("a digest is not valid"))
+}
+
+/// The wire error of an authorization denial (SPEC §14.6 rule 3, `member.terminate`
+/// rules 2–3).
+fn denied(reason: DenyReason) -> KernelError {
+    match reason {
+        DenyReason::NotLive(_) | DenyReason::UnknownPrincipal => refused(Reason::NotLive),
+        DenyReason::InvalidChain => refused(Reason::InvalidChain),
+        DenyReason::NotGranted => refused(Reason::NotGranted),
+        DenyReason::DelegationExceeds => refused(Reason::DelegationExceeds),
+        DenyReason::NotAncestor => refused(Reason::NotAncestor),
+        DenyReason::ConfiguredTarget => refused(Reason::ConfiguredTarget),
+        DenyReason::SelfTarget => refused(Reason::SelfTarget),
+        DenyReason::UnknownTarget => not_found(),
+    }
+}
+
+fn check(decision: Decision) -> Result<(), KernelError> {
+    match decision {
+        Decision::Allow => Ok(()),
+        Decision::Deny(reason) => Err(denied(reason)),
+    }
+}
+
+/// Canonical JSON (§12.4 `C`) of a grant list, as stored with lineage records and
+/// proposals.
+fn grants_json(grants: &[GrantWire]) -> Result<Vec<u8>, KernelError> {
+    let value = serde_json::to_value(grants).map_err(internal)?;
+    canonical::to_vec(&value).map_err(internal)
+}
+
+fn grants_wire(json: &[u8]) -> Result<Vec<GrantWire>, KernelError> {
+    serde_json::from_slice(json).map_err(corrupt)
+}
+
+fn core_grants(grants: &[GrantWire]) -> Result<Vec<Grant>, KernelError> {
+    grants
+        .iter()
+        .map(grant_to_core)
+        .collect::<Result<_, _>>()
+        .map_err(|_| invalid("grants are not valid"))
+}
+
+/// A proposal still awaiting a decision at `now` (the tick records the expiry).
+fn is_pending(p: &Proposal, now: WallMs) -> bool {
+    p.state == ProposalState::Pending && now.0 < p.expires_at.0
+}
+
+fn next_seq(intents: &[Intent]) -> Result<u64, KernelError> {
+    match intents.iter().map(|i| i.seq).max() {
+        None => Ok(1),
+        Some(seq) => seq.checked_add(1).ok_or(KernelError::Internal),
+    }
+}
+
+fn replay_in_use(intents: &[Intent], key: &ReplayKey) -> bool {
+    intents.iter().any(|i| i.is_open() && i.replay_key == *key)
+}
+
+fn after(now: WallMs, ms: u64) -> WallMs {
+    WallMs(now.0.saturating_add(ms))
+}
+
+fn session_wire(id: SessionId, epoch: u64) -> Result<SessionRef, KernelError> {
+    session_ref(id, epoch).ok_or(KernelError::Internal)
+}
+
+/// `proposal_digest` (SPEC §14.6).
+fn proposal_digest(swarm: SwarmId, p: &Proposal) -> Result<[u8; 32], KernelError> {
+    swarm_kernel_proto::lifecycle::proposal_digest(swarm, p).ok_or(KernelError::CorruptStore)
+}
+
+// ------------------------------------------------------------------ views
+
+pub(crate) fn lineage_wire(m: &LineageMember) -> Result<LineageMemberWire, KernelError> {
+    Ok(LineageMemberWire {
+        member_id: Str(m.member_id.clone()),
+        generation: positive(m.generation)?,
+        parent_member_id: Str(m.parent.clone()),
+        provider: Str(m.provider.clone()),
+        grants: grants_wire(&m.grants_json)?,
+        depth: m.depth,
+        state: Str(m.state),
+        origin_node: Str(m.origin_node),
+        admitted_at_ms: uint(m.admitted_at.0)?,
+        activated_at_ms: m.activated_at.map(|t| uint(t.0)).transpose()?,
+    })
+}
+
+pub(crate) fn proposal_wire(p: &Proposal) -> Result<ProposalWire, KernelError> {
+    Ok(ProposalWire {
+        proposal_id: Str(p.proposal_id),
+        parent_member_id: Str(p.parent.clone()),
+        member_id: Str(p.member_id.clone()),
+        provider: Str(p.provider.clone()),
+        grants: grants_wire(&p.grants_json)?,
+        depth: p.depth,
+        request_digest: Digest::sha256(&p.request_digest),
+        launch_digest: Digest::sha256(&p.launch.launch),
+        prompt_digest: Digest::sha256(&p.launch.prompt),
+        replay_key: Str(p.replay_key.clone()),
+        reasons: p.reasons.iter().map(|r| Str(*r)).collect(),
+        proposal_digest: Digest::sha256(&p.proposal_digest),
+        state: Str(p.state),
+        created_at_ms: uint(p.created_at.0)?,
+        expires_at_ms: uint(p.expires_at.0)?,
+        decided_at_ms: p.decided_at.map(|t| uint(t.0)).transpose()?,
+        decided_by: p.decided_by.map(Str),
+        decision_auth_method: p.decision_auth.map(Str),
+    })
+}
+
+pub(crate) fn intent_wire(i: &Intent) -> Result<IntentWire, KernelError> {
+    Ok(IntentWire {
+        intent_id: Str(i.intent_id),
+        swarm_id: Str(i.swarm),
+        kind: Str(i.kind),
+        member_id: i.member.clone().map(Str),
+        generation: i.generation.map(positive).transpose()?,
+        origin: Str(i.origin),
+        expected_session: i
+            .expected_session
+            .map(|pin| session_ref(pin.session_id, pin.epoch).ok_or(KernelError::CorruptStore))
+            .transpose()?,
+        binding: i
+            .binding
+            .as_ref()
+            .map(|b| serde_json::from_slice(b).map_err(corrupt))
+            .transpose()?,
+        launch_digest: i.launch.map(|l| Digest::sha256(&l.launch)),
+        prompt_digest: i.launch.map(|l| Digest::sha256(&l.prompt)),
+        placement: i
+            .placement
+            .as_ref()
+            .map(|p| PlacementWire::from_core(p).map_err(corrupt))
+            .transpose()?,
+        project_ref: i
+            .project_ref
+            .clone()
+            .map(|r| r.try_into().map_err(corrupt))
+            .transpose()?,
+        publication_digest: i.publication_digest.map(|d| Digest::sha256(&d)),
+        depends_on: i.depends_on.iter().map(|d| Str(*d)).collect(),
+        replay_key: Str(i.replay_key.clone()),
+        state: Str(i.state),
+        lease_epoch: uint(i.lease_epoch)?,
+        outcome_unknown: i.outcome_unknown,
+        issued_at_ms: uint(i.issued_at.0)?,
+        expires_at_ms: uint(i.expires_at.0)?,
+        settled_at_ms: i.settled_at.map(|t| uint(t.0)).transpose()?,
+        reason: i.reason.map(Str),
+    })
+}
+
+/// What a termination settled, for the result and the audit trail.
+#[derive(Default)]
+struct Settled {
+    terminated: Vec<TerminatedWire>,
+    intents: Vec<IntentId>,
+}
+
+impl<S: Store> Service<S> {
+    fn busy(&self) -> KernelError {
+        KernelError::Busy {
+            retry_after_ms: self.config.busy_retry_after_ms,
+        }
+    }
+
+    /// The authority record of a `kernel` Swarm (re-checked inside the method; the
+    /// gate already refused the others).
+    fn kernel_record(&self, swarm: &SwarmId) -> Result<AuthorityRecord, KernelError> {
+        let record = self.authority_of(swarm)?;
+        if record.is_kernel() {
+            Ok(record)
+        } else {
+            Err(refused(Reason::NotKernelPrimary))
+        }
+    }
+
+    /// A `parent` or `actor` session attested by the calling Driver: current and
+    /// owned by a policy member or an `active` lineage member, else `forbidden` /
+    /// `not_live`. A session the caller never bound in this Swarm stays `not_found`
+    /// (§7.1: it is not revealed).
+    fn attest_live(
+        &mut self,
+        caller: &Caller,
+        swarm: &SwarmId,
+        reference: &SessionRef,
+        members: &Members,
+    ) -> Result<MemberId, KernelError> {
+        let session = match self.attested_session(caller, swarm, reference) {
+            Ok(s) => s,
+            Err(KernelError::Conflict(_)) => return Err(refused(Reason::NotLive)),
+            Err(e) => return Err(e),
+        };
+        if members.reachable(&session.member) {
+            Ok(session.member)
+        } else {
+            Err(refused(Reason::NotLive))
+        }
+    }
+
+    /// The §14.4 hard caps for admitting one more lineage member at `depth`.
+    fn hard_caps(&self, members: &Members, depth: u32) -> Result<(), KernelError> {
+        let lineage = members.entries.len();
+        let total = members.policy.members().count().saturating_add(lineage);
+        // Depth never frees up: a retry cannot help (Lead ruling #1189).
+        if depth > MAX_LINEAGE_DEPTH {
+            return Err(refused(Reason::DepthExceeded));
+        }
+        if lineage >= MAX_LINEAGE || total >= MAX_EFFECTIVE {
+            return Err(self.busy());
+        }
+        Ok(())
+    }
+
+    /// The §14.7 intent caps for one more intent (for `member`, when named).
+    fn intent_caps(
+        &self,
+        intents: &[Intent],
+        member: Option<&MemberId>,
+    ) -> Result<(), KernelError> {
+        let open: Vec<&Intent> = intents
+            .iter()
+            .filter(|i| i.is_open() && !i.exempt)
+            .collect();
+        let per_member = member.map_or(0, |m| {
+            open.iter().filter(|i| i.member.as_ref() == Some(m)).count()
+        });
+        if open.len() >= MAX_INTENTS_PER_SWARM || per_member >= MAX_INTENTS_PER_MEMBER {
+            return Err(self.busy());
+        }
+        Ok(())
+    }
+
+    /// A new generation of `member_id` in state `admitted`.
+    #[allow(clippy::too_many_arguments)]
+    fn new_lineage(
+        &self,
+        members: &Members,
+        swarm: SwarmId,
+        member_id: MemberId,
+        parent: MemberId,
+        provider: swarm_kernel_core::ids::ProviderId,
+        grants_json: Vec<u8>,
+        depth: u32,
+        now: WallMs,
+    ) -> Result<LineageMember, KernelError> {
+        let generation = match members.latest.get(&member_id) {
+            None => 1,
+            Some(m) => m.generation.checked_add(1).ok_or(KernelError::Internal)?,
+        };
+        Ok(LineageMember {
+            swarm,
+            member_id,
+            generation,
+            parent,
+            provider,
+            grants_json,
+            depth,
+            state: LineageState::Admitted,
+            origin_node: self.config.node_id,
+            admitted_at: now,
+            activated_at: None,
+            activated_epoch: None,
+            terminated_at: None,
+            terminated_reason: None,
+            terminated_by: None,
+        })
+    }
+
+    fn new_intent_id(&self) -> Result<IntentId, KernelError> {
+        IntentId::generate(self.random.as_ref()).map_err(internal)
+    }
+
+    /// The `create` intent of an admitted lineage member: it expires with the
+    /// member's admission deadline (§14.7).
+    fn create_intent(
+        &self,
+        m: &LineageMember,
+        origin: IntentOrigin,
+        launch: LaunchDigests,
+        replay_key: ReplayKey,
+        seq: u64,
+    ) -> Result<Intent, KernelError> {
+        Ok(Intent {
+            intent_id: self.new_intent_id()?,
+            swarm: m.swarm,
+            seq,
+            kind: IntentKind::Create,
+            member: Some(m.member_id.clone()),
+            generation: Some(m.generation),
+            origin,
+            expected_session: None,
+            binding: None,
+            launch: Some(launch),
+            placement: None,
+            project_ref: None,
+            publication_digest: None,
+            depends_on: Vec::new(),
+            replay_key,
+            state: IntentState::Pending,
+            lease_epoch: 0,
+            outcome_unknown: false,
+            lease: None,
+            issued_at: m.admitted_at,
+            expires_at: after(m.admitted_at, ADMISSION_DEADLINE_MS),
+            settled_at: None,
+            reason: None,
+            exempt: false,
+        })
+    }
+
+    /// An `archive` or `cleanup` intent issued by a termination (cap-exempt).
+    #[allow(clippy::too_many_arguments)]
+    fn settlement_intent(
+        &self,
+        swarm: SwarmId,
+        kind: IntentKind,
+        member: &LineageMember,
+        origin: IntentOrigin,
+        session: Option<&SessionRecord>,
+        replay_key: ReplayKey,
+        seq: u64,
+        now: WallMs,
+    ) -> Result<Intent, KernelError> {
+        Ok(Intent {
+            intent_id: self.new_intent_id()?,
+            swarm,
+            seq,
+            kind,
+            member: Some(member.member_id.clone()),
+            generation: Some(member.generation),
+            origin,
+            expected_session: session.map(|s| SessionPin {
+                session_id: s.session_id,
+                epoch: s.epoch.get(),
+            }),
+            binding: session.map(|s| s.binding.clone()),
+            launch: None,
+            placement: None,
+            project_ref: None,
+            publication_digest: None,
+            depends_on: Vec::new(),
+            replay_key,
+            state: IntentState::Pending,
+            lease_epoch: 0,
+            outcome_unknown: false,
+            lease: None,
+            issued_at: now,
+            expires_at: after(now, INTENT_TTL_MS),
+            settled_at: None,
+            reason: None,
+            exempt: true,
+        })
+    }
+
+    // ------------------------------------------------------------ member.spawn
+
+    pub(crate) fn member_spawn(&mut self, caller: &Caller, p: MemberSpawnParams) -> Outcome {
+        let swarm = p.swarm_id.0;
+        self.in_scope(caller, &swarm)?;
+        caller.driver_id().ok_or(KernelError::Forbidden)?;
+        let key = Self::op_key(caller, Method::MemberSpawn, &p.operation_id.0);
+        let digest = Self::params_digest(&p)?;
+        if let Some(result) = self.replay(&key, &digest)? {
+            return Ok((result, Vec::new()));
+        }
+        let now = self.now();
+        let record = self.kernel_record(&swarm)?;
+        let members = self.members(&swarm)?.ok_or_else(not_found)?;
+        // 1. The parent session is current and its member live.
+        let parent = self.attest_live(caller, &swarm, &p.parent, &members)?;
+        // 2. The member ID is free.
+        let member_id = p.member_id.0.clone();
+        if members.policy.member(&member_id).is_some() || members.entries.contains_key(&member_id) {
+            return Err(refused(Reason::MemberExists));
+        }
+        // 3. Chain authorization and delegation.
+        let grants = core_grants(&p.grants)?;
+        let live = self.live(&swarm)?;
+        check(authorize(
+            &members.effective(),
+            &live,
+            &parent,
+            Action::MemberSpawn { grants: &grants },
+        ))?;
+        let grants_json = grants_json(&p.grants)?;
+        let launch = LaunchDigests {
+            launch: digest_bytes(&p.launch_digest)?,
+            prompt: digest_bytes(&p.prompt_digest)?,
+        };
+        let request_digest = digest_bytes(&p.request_digest)?;
+        let replay_key = p.replay_key.0.clone();
+        let provider = p.provider.0.clone();
+        let mut write = LifecycleWrite::new(swarm, now, record.lineage_revision);
+        // 4. An identical pending proposal is returned unchanged.
+        let proposals = self.store.proposals(&swarm)?;
+        let pending: Vec<&Proposal> = proposals.iter().filter(|x| is_pending(x, now)).collect();
+        if let Some(existing) = pending.iter().find(|x| x.member_id == member_id) {
+            if !existing.same_request(
+                &parent,
+                &provider,
+                &grants_json,
+                &request_digest,
+                &launch,
+                &replay_key,
+            ) {
+                return Err(refused(Reason::ProposalExists));
+            }
+            let result = to_object(&MemberSpawnResult::Pending {
+                proposal: proposal_wire(existing)?,
+            })?;
+            write.audit.push(audit(
+                "member.spawn",
+                format!(
+                    "parent {parent} member {member_id} outcome pending (repeat of {}) lineage_revision {}",
+                    existing.proposal_id, record.lineage_revision
+                ),
+            ));
+            write.operation = Some(self.operation(key, digest, &result)?);
+            self.store.commit_lifecycle(write)?;
+            self.committed()?;
+            return Ok((result, Vec::new()));
+        }
+        // 5. Hard caps.
+        let depth = members
+            .effective()
+            .depth(&parent)
+            .ok_or(KernelError::Internal)?
+            .saturating_add(1);
+        self.hard_caps(&members, depth)?;
+        // 6. Routing by spawn_policy.
+        let spawn_policy = members.policy.spawn_policy().cloned().unwrap_or_default();
+        let recent = match spawn_policy.rate {
+            Some(rate) => self
+                .store
+                .spawns_since(&swarm, WallMs(now.0.saturating_sub(rate.window_ms())))?,
+            None => 0,
+        };
+        let reasons = spawn_policy.reasons(&provider, depth, members.entries.len(), recent);
+        let result = if reasons.is_empty() {
+            let intents = self.store.intents(&swarm)?;
+            self.intent_caps(&intents, None)?;
+            if replay_in_use(&intents, &replay_key) {
+                return Err(refused(Reason::ReplayKeyInUse));
+            }
+            let member = self.new_lineage(
+                &members,
+                swarm,
+                member_id.clone(),
+                parent.clone(),
+                provider,
+                grants_json,
+                depth,
+                now,
+            )?;
+            let intent = self.create_intent(
+                &member,
+                IntentOrigin::Spawn,
+                launch,
+                replay_key,
+                next_seq(&intents)?,
+            )?;
+            let revision = write.raise_lineage()?;
+            let result = to_object(&MemberSpawnResult::Admitted {
+                member: lineage_wire(&member)?,
+                intent_id: Str(intent.intent_id),
+                lineage_revision: uint(revision)?,
+            })?;
+            write.audit.push(audit(
+                "member.spawn",
+                format!(
+                    "parent {parent} member {member_id} generation {} outcome admitted intent {} lineage_revision {revision}",
+                    member.generation, intent.intent_id
+                ),
+            ));
+            write.spawn_history.push(SpawnHistoryRow {
+                swarm,
+                member_id,
+                at: now,
+            });
+            write.lineage.push(member);
+            write.intents.push(IntentUpsert {
+                intent,
+                expected: None,
+            });
+            result
+        } else {
+            let per_parent = pending.iter().filter(|x| x.parent == parent).count();
+            if pending.len() >= MAX_PENDING_PROPOSALS || per_parent >= MAX_PENDING_PER_PARENT {
+                return Err(self.busy());
+            }
+            let mut proposal = Proposal {
+                proposal_id: ProposalId::generate(self.random.as_ref()).map_err(internal)?,
+                swarm,
+                parent: parent.clone(),
+                member_id: member_id.clone(),
+                provider,
+                grants_json,
+                depth,
+                request_digest,
+                launch,
+                replay_key,
+                reasons,
+                proposal_digest: [0; 32],
+                state: ProposalState::Pending,
+                created_at: now,
+                expires_at: after(now, PROPOSAL_LIFETIME_MS),
+                decided_at: None,
+                decided_by: None,
+                decision_auth: None,
+                decision_grant: None,
+            };
+            proposal.proposal_digest = proposal_digest(swarm, &proposal)?;
+            let reasons: Vec<&str> = proposal.reasons.iter().map(|r| r.as_str()).collect();
+            write.audit.push(audit(
+                "member.spawn",
+                format!(
+                    "parent {parent} member {member_id} outcome pending proposal {} reasons {} lineage_revision {}",
+                    proposal.proposal_id,
+                    reasons.join(","),
+                    record.lineage_revision
+                ),
+            ));
+            let result = to_object(&MemberSpawnResult::Pending {
+                proposal: proposal_wire(&proposal)?,
+            })?;
+            write.proposals.push(proposal);
+            result
+        };
+        write.operation = Some(self.operation(key, digest, &result)?);
+        self.store.commit_lifecycle(write)?;
+        self.committed()?;
+        Ok((result, Vec::new()))
+    }
+
+    // ------------------------------------------------------------ member.approve
+
+    pub(crate) fn member_approve(&mut self, caller: &Caller, p: MemberApproveParams) -> Outcome {
+        let swarm = p.swarm_id.0;
+        self.in_scope(caller, &swarm)?;
+        let operator = caller.operator_id().ok_or(KernelError::Forbidden)?;
+        let key = Self::op_key(caller, Method::MemberApprove, &p.operation_id.0);
+        let digest = Self::params_digest(&p)?;
+        if let Some(result) = self.replay(&key, &digest)? {
+            return Ok((result, Vec::new()));
+        }
+        let now = self.now();
+        let record = self.kernel_record(&swarm)?;
+        let members = self.members(&swarm)?.ok_or_else(not_found)?;
+        // 1. Exists and pending.
+        let proposal = self
+            .store
+            .proposal(&p.proposal_id.0)?
+            .filter(|x| x.swarm == swarm)
+            .ok_or_else(not_found)?;
+        if !is_pending(&proposal, now) {
+            return Err(refused(Reason::ProposalClosed));
+        }
+        // 2. The digest the operator reviewed.
+        if p.proposal_digest.to_bytes() != Some(proposal.proposal_digest) {
+            return Err(refused(Reason::DigestDiffers));
+        }
+        // 3. Re-authorization against current state.
+        if !members.reachable(&proposal.parent) {
+            return Err(refused(Reason::NotLive));
+        }
+        let grants = lineage_grants(&proposal.grants_json)?;
+        let live = self.live(&swarm)?;
+        check(authorize(
+            &members.effective(),
+            &live,
+            &proposal.parent,
+            Action::MemberSpawn { grants: &grants },
+        ))?;
+        let mut write = LifecycleWrite::new(swarm, now, record.lineage_revision);
+        // 4. The member ID is still free; otherwise the proposal is superseded.
+        let member_id = proposal.member_id.clone();
+        if members.policy.member(&member_id).is_some() || members.entries.contains_key(&member_id) {
+            let mut closed = proposal.clone();
+            closed.state = ProposalState::Superseded;
+            closed.decided_at = Some(now);
+            write.audit.push(audit(
+                "member.proposal_superseded",
+                format!(
+                    "proposal {} member {member_id} admitted another way",
+                    proposal.proposal_id
+                ),
+            ));
+            write.proposals.push(closed);
+            self.store.commit_lifecycle(write)?;
+            return Err(refused(Reason::MemberExists));
+        }
+        // 5. Hard caps (spawn_policy reasons do not apply).
+        let depth = members
+            .effective()
+            .depth(&proposal.parent)
+            .ok_or(KernelError::Internal)?
+            .saturating_add(1);
+        self.hard_caps(&members, depth)?;
+        let intents = self.store.intents(&swarm)?;
+        self.intent_caps(&intents, None)?;
+        if replay_in_use(&intents, &proposal.replay_key) {
+            return Err(refused(Reason::ReplayKeyInUse));
+        }
+        // 6. Admit, with the proposal's pinned digests and replay key.
+        let member = self.new_lineage(
+            &members,
+            swarm,
+            member_id.clone(),
+            proposal.parent.clone(),
+            proposal.provider.clone(),
+            proposal.grants_json.clone(),
+            depth,
+            now,
+        )?;
+        let intent = self.create_intent(
+            &member,
+            IntentOrigin::Approve,
+            proposal.launch,
+            proposal.replay_key.clone(),
+            next_seq(&intents)?,
+        )?;
+        let revision = write.raise_lineage()?;
+        let result = to_object(&MemberApproveResult {
+            member: lineage_wire(&member)?,
+            intent_id: Str(intent.intent_id),
+            lineage_revision: uint(revision)?,
+        })?;
+        let mut approved = proposal.clone();
+        approved.state = ProposalState::Approved;
+        approved.decided_at = Some(now);
+        approved.decided_by = Some(operator);
+        approved.decision_auth = self.auth.map(|a| a.method);
+        approved.decision_grant = self.auth.and_then(|a| a.grant);
+        write.audit.push(audit(
+            "member.approve",
+            format!(
+                "proposal {} member {member_id} generation {} intent {} by {operator} lineage_revision {revision}",
+                proposal.proposal_id, member.generation, intent.intent_id
+            ),
+        ));
+        write.proposals.push(approved);
+        write.lineage.push(member);
+        write.intents.push(IntentUpsert {
+            intent,
+            expected: None,
+        });
+        write.operation = Some(self.operation(key, digest, &result)?);
+        self.store.commit_lifecycle(write)?;
+        self.committed()?;
+        Ok((result, Vec::new()))
+    }
+
+    // ------------------------------------------------------------ member.reject
+
+    pub(crate) fn member_reject(&mut self, caller: &Caller, p: MemberRejectParams) -> Outcome {
+        let swarm = p.swarm_id.0;
+        self.in_scope(caller, &swarm)?;
+        let operator = caller.operator_id().ok_or(KernelError::Forbidden)?;
+        let key = Self::op_key(caller, Method::MemberReject, &p.operation_id.0);
+        let digest = Self::params_digest(&p)?;
+        if let Some(result) = self.replay(&key, &digest)? {
+            return Ok((result, Vec::new()));
+        }
+        let now = self.now();
+        let record = self.kernel_record(&swarm)?;
+        let proposal = self
+            .store
+            .proposal(&p.proposal_id.0)?
+            .filter(|x| x.swarm == swarm)
+            .ok_or_else(not_found)?;
+        if !is_pending(&proposal, now) {
+            return Err(refused(Reason::ProposalClosed));
+        }
+        let mut rejected = proposal;
+        rejected.state = ProposalState::Rejected;
+        rejected.decided_at = Some(now);
+        rejected.decided_by = Some(operator);
+        let result = to_object(&MemberRejectResult {
+            proposal: proposal_wire(&rejected)?,
+        })?;
+        let mut write = LifecycleWrite::new(swarm, now, record.lineage_revision);
+        write.audit.push(audit(
+            "member.reject",
+            format!(
+                "proposal {} member {} by {operator}",
+                rejected.proposal_id, rejected.member_id
+            ),
+        ));
+        write.proposals.push(rejected);
+        write.operation = Some(self.operation(key, digest, &result)?);
+        self.store.commit_lifecycle(write)?;
+        self.committed()?;
+        Ok((result, Vec::new()))
+    }
+
+    // ------------------------------------------------------------ member.terminate
+
+    pub(crate) fn member_terminate(
+        &mut self,
+        caller: &Caller,
+        p: MemberTerminateParams,
+    ) -> Outcome {
+        let swarm = p.swarm_id.0;
+        self.in_scope(caller, &swarm)?;
+        let scope = p.scope.0;
+        // Role per scope (the authority gate checks it first as well).
+        if (scope == TerminateScope::One) != caller.driver_id().is_some() {
+            return Err(KernelError::Forbidden);
+        }
+        let key = Self::op_key(caller, Method::MemberTerminate, &p.operation_id.0);
+        let digest = Self::params_digest(&p)?;
+        if let Some(result) = self.replay(&key, &digest)? {
+            return Ok((result, Vec::new()));
+        }
+        let now = self.now();
+        let record = self.kernel_record(&swarm)?;
+        let members = self.members(&swarm)?.ok_or_else(not_found)?;
+        // 1. The actor is current.
+        let actor = match (scope, &p.actor) {
+            (TerminateScope::One, Some(r)) => Some(self.attest_live(caller, &swarm, r, &members)?),
+            (TerminateScope::One, None) => return Err(invalid("scope one requires actor")),
+            _ => None,
+        };
+        let targets: Vec<(MemberId, TerminationReason)> = match scope {
+            TerminateScope::StopAll => members
+                .effective()
+                .all_lineage_deepest_first()
+                .into_iter()
+                .map(|id| (id, TerminationReason::StopAll))
+                .collect(),
+            TerminateScope::One | TerminateScope::Remove => {
+                let target = p
+                    .target_member_id
+                    .as_ref()
+                    .ok_or_else(|| invalid("target_member_id is required"))?
+                    .0
+                    .clone();
+                // 2. A non-terminated lineage member other than the actor's own.
+                if members.policy.member(&target).is_some() {
+                    return Err(refused(Reason::ConfiguredTarget));
+                }
+                if !members.entries.contains_key(&target) {
+                    return Err(not_found());
+                }
+                if actor.as_ref() == Some(&target) {
+                    return Err(refused(Reason::SelfTarget));
+                }
+                // 3. The actor is the Orchestrator or a granted ancestor.
+                if let Some(actor) = &actor {
+                    let live = self.live(&swarm)?;
+                    check(authorize(
+                        &members.effective(),
+                        &live,
+                        actor,
+                        Action::MemberTerminate { target: &target },
+                    ))?;
+                }
+                let mut out: Vec<(MemberId, TerminationReason)> = members
+                    .effective()
+                    .descendants(&target)
+                    .into_iter()
+                    .map(|id| (id, TerminationReason::AncestorTerminated))
+                    .collect();
+                out.push((target, scope.reason()));
+                out
+            }
+        };
+        // 4. One transaction.
+        let mut write = LifecycleWrite::new(swarm, now, record.lineage_revision);
+        let by = Self::who(caller);
+        let settled = self.settle_terminations(
+            &mut write,
+            &members,
+            &targets,
+            scope.origin(),
+            &by,
+            now,
+            false,
+        )?;
+        let mut policy_revision = self.store.policy(&swarm)?.map_or(0, |r| r.revision);
+        if scope == TerminateScope::StopAll
+            && let Some(policy) = self.stop_all_policy(&swarm, now)?
+        {
+            policy_revision = policy.revision;
+            write.policy = Some(policy);
+        }
+        let result = to_object(&MemberTerminateResult {
+            terminated: settled.terminated,
+            intents: settled.intents.iter().map(|i| Str(*i)).collect(),
+            lineage_revision: uint(write.lineage_revision)?,
+            policy_revision: uint(policy_revision)?,
+        })?;
+        write.audit.push(audit(
+            "member.terminate",
+            format!(
+                "scope {scope} target {} terminated {} by {by} lineage_revision {} policy_revision {policy_revision}",
+                p.target_member_id
+                    .as_ref()
+                    .map_or_else(|| "-".to_owned(), |t| t.0.to_string()),
+                targets.len(),
+                write.lineage_revision
+            ),
+        ));
+        write.operation = Some(self.operation(key, digest, &result)?);
+        let deliveries = write.deliveries.clone();
+        self.store.commit_lifecycle(write)?;
+        self.committed()?;
+        let events = self.committed_events(&deliveries)?;
+        Ok((result, events))
+    }
+
+    /// Terminates `targets` (deepest first) inside `write` (SPEC §14.6 rule 4,
+    /// §14.7 revocation): lineage records, deliveries in both directions, open
+    /// intents, archive intents for current sessions and the proposals of
+    /// terminated parents. `expire_creates` settles a pending `create` as `failed` /
+    /// `expired` (the admission deadline) instead of `cancelled` / `superseded`.
+    #[allow(clippy::too_many_arguments)]
+    fn settle_terminations(
+        &mut self,
+        write: &mut LifecycleWrite,
+        members: &Members,
+        targets: &[(MemberId, TerminationReason)],
+        origin: IntentOrigin,
+        by: &str,
+        now: WallMs,
+        expire_creates: bool,
+    ) -> Result<Settled, KernelError> {
+        let mut settled = Settled::default();
+        if targets.is_empty() {
+            return Ok(settled);
+        }
+        let swarm = write.swarm;
+        write.raise_lineage()?;
+        let set: BTreeSet<&MemberId> = targets.iter().map(|(id, _)| id).collect();
+        // Deliveries: queued → expired (uncertain with an unknown outcome),
+        // dispatching → uncertain.
+        let mut counts: BTreeMap<MemberId, (u64, u64)> = BTreeMap::new();
+        let open = [DeliveryState::Queued, DeliveryState::Dispatching];
+        for d in self.store.deliveries_in(&swarm, &open)? {
+            if !set.contains(&d.sender) && !set.contains(&d.recipient) {
+                continue;
+            }
+            let note = audit(
+                "delivery.member_terminated",
+                format!("{} reason member_terminated", d.delivery_id),
+            );
+            let Some(w) =
+                self.plan(&d, DeliveryEvent::MemberTerminated, holder_traits(&d), note)?
+            else {
+                continue;
+            };
+            for member in [&d.sender, &d.recipient] {
+                if set.contains(member) {
+                    let c = counts.entry(member.clone()).or_default();
+                    if d.status.state == DeliveryState::Queued {
+                        c.0 = c.0.saturating_add(1);
+                    } else {
+                        c.1 = c.1.saturating_add(1);
+                    }
+                }
+            }
+            write.deliveries.push(w);
+        }
+        let sessions = self.store.current_sessions(&swarm)?;
+        let intents = self.store.intents(&swarm)?;
+        let mut seq = next_seq(&intents)?;
+        for (id, reason) in targets {
+            let m = members.latest.get(id).ok_or(KernelError::Internal)?;
+            let mut ended = m.clone();
+            ended.state = LineageState::Terminated;
+            ended.terminated_at = Some(now);
+            ended.terminated_reason = Some(*reason);
+            ended.terminated_by = Some(by.to_owned());
+            // Open intents of this generation.
+            let mine = intents.iter().filter(|i| {
+                i.is_open() && i.member.as_ref() == Some(id) && i.generation == Some(m.generation)
+            });
+            for i in mine {
+                let mut next = i.clone();
+                match i.state {
+                    IntentState::Pending => {
+                        if expire_creates && i.kind == IntentKind::Create {
+                            next.state = IntentState::Failed;
+                            next.reason = Some(SettlementReason::Expired);
+                        } else {
+                            next.state = IntentState::Cancelled;
+                            next.reason = Some(SettlementReason::Superseded);
+                        }
+                    }
+                    IntentState::Dispatching if i.kind.completes_by_bind() => {
+                        next.state = IntentState::Failed;
+                        next.reason = Some(SettlementReason::Superseded);
+                        let cleanup = self.settlement_intent(
+                            swarm,
+                            IntentKind::Cleanup,
+                            m,
+                            origin,
+                            None,
+                            i.replay_key.clone(),
+                            seq,
+                            now,
+                        )?;
+                        seq = seq.checked_add(1).ok_or(KernelError::Internal)?;
+                        settled.intents.push(cleanup.intent_id);
+                        write.intents.push(IntentUpsert {
+                            intent: cleanup,
+                            expected: None,
+                        });
+                    }
+                    // A dispatching archive or cleanup continues; uncertain intents
+                    // wait for evidence or the operator.
+                    _ => continue,
+                }
+                next.settled_at = Some(now);
+                write.intents.push(IntentUpsert {
+                    intent: next,
+                    expected: Some((i.state, i.lease_epoch)),
+                });
+            }
+            // Archive the generation's current session, unless an archive of it is
+            // already open.
+            if let Some(session) = sessions.iter().find(|s| s.member == *id && members.owns(s)) {
+                let pin = SessionPin {
+                    session_id: session.session_id,
+                    epoch: session.epoch.get(),
+                };
+                let archiving = intents.iter().any(|i| {
+                    i.is_open() && i.kind == IntentKind::Archive && i.expected_session == Some(pin)
+                });
+                if !archiving {
+                    let key = ReplayKey::parse(&format!(
+                        "kernel-archive:{}:{}",
+                        session.session_id,
+                        session.epoch.get()
+                    ))
+                    .map_err(internal)?;
+                    let archive = self.settlement_intent(
+                        swarm,
+                        IntentKind::Archive,
+                        m,
+                        origin,
+                        Some(session),
+                        key,
+                        seq,
+                        now,
+                    )?;
+                    seq = seq.checked_add(1).ok_or(KernelError::Internal)?;
+                    settled.intents.push(archive.intent_id);
+                    write.intents.push(IntentUpsert {
+                        intent: archive,
+                        expected: None,
+                    });
+                }
+            }
+            let (expired, uncertain) = counts.get(id).copied().unwrap_or_default();
+            write.audit.push(audit(
+                "member.terminated",
+                format!(
+                    "member {id} generation {} reason {reason} by {by} deliveries from_queued {expired} from_dispatching {uncertain}",
+                    m.generation
+                ),
+            ));
+            settled.terminated.push(TerminatedWire {
+                member_id: Str(id.clone()),
+                generation: positive(m.generation)?,
+                reason: Str(*reason),
+            });
+            write.lineage.push(ended);
+        }
+        // Proposals of terminated parents.
+        for proposal in self.store.proposals(&swarm)? {
+            if proposal.state == ProposalState::Pending && set.contains(&proposal.parent) {
+                let mut closed = proposal;
+                closed.state = ProposalState::Superseded;
+                closed.decided_at = Some(now);
+                write.audit.push(audit(
+                    "member.proposal_superseded",
+                    format!(
+                        "proposal {} parent {} terminated",
+                        closed.proposal_id, closed.parent
+                    ),
+                ));
+                write.proposals.push(closed);
+            }
+        }
+        Ok(settled)
+    }
+
+    /// `stop_all`: the current policy with `spawn_policy.auto_approve: false` as the
+    /// next revision, when it is `true` (SPEC §14.6). The plugin's definition digest is
+    /// carried over unchanged.
+    fn stop_all_policy(
+        &self,
+        swarm: &SwarmId,
+        now: WallMs,
+    ) -> Result<Option<PolicyRecord>, KernelError> {
+        let Some(current) = self.store.policy(swarm)? else {
+            return Ok(None);
+        };
+        let mut wire: PolicyWire = serde_json::from_slice(&current.policy).map_err(corrupt)?;
+        let Some(spawn) = wire.spawn_policy.as_mut() else {
+            return Ok(None);
+        };
+        if !spawn.auto_approve {
+            return Ok(None);
+        }
+        spawn.auto_approve = false;
+        let policy_digest = wire.digest().map_err(internal)?;
+        let canonical = serde_json::to_vec(&serde_json::to_value(&wire).map_err(internal)?)
+            .map_err(internal)?;
+        Ok(Some(PolicyRecord {
+            swarm: *swarm,
+            revision: current
+                .revision
+                .checked_add(1)
+                .ok_or(KernelError::Internal)?,
+            digest: current.digest,
+            policy_digest: policy_digest.as_str().to_owned(),
+            policy: canonical,
+            committed_at: now,
+        }))
+    }
+
+    // ------------------------------------------------------------ policy.commit
+
+    /// The lineage rules of `policy.commit` on a `kernel` Swarm (SPEC §14.5, design
+    /// §4.4): no generated members in the policy, and the non-terminated lineage
+    /// descendants of removed configured members are terminated (`parent_removed`)
+    /// in the commit's transaction. Returns the write to commit with the policy, or
+    /// `None` on other Swarms.
+    pub(crate) fn kernel_policy_commit(
+        &mut self,
+        swarm: &SwarmId,
+        next: &Policy,
+        by: &str,
+    ) -> Result<Option<(LifecycleWrite, Vec<TransitionWrite>)>, KernelError> {
+        let record = self.authority_of(swarm)?;
+        if !record.is_kernel() {
+            return Ok(None);
+        }
+        if next.has_generated_members() {
+            return Err(refused(Reason::GeneratedMemberInPolicy));
+        }
+        let now = self.now();
+        let mut write = LifecycleWrite::new(*swarm, now, record.lineage_revision);
+        let Some(members) = self.members(swarm)? else {
+            return Ok(Some((write, Vec::new())));
+        };
+        let effective = members.effective();
+        let mut targets: Vec<(u32, MemberId)> = Vec::new();
+        for removed in members
+            .policy
+            .members()
+            .filter(|m| next.member(&m.id).is_none())
+        {
+            for id in effective.descendants(&removed.id) {
+                let depth = effective.depth(&id).unwrap_or(0);
+                if !targets.iter().any(|(_, t)| *t == id) {
+                    targets.push((depth, id));
+                }
+            }
+        }
+        // A lineage member whose ID the new policy adopts stays in the lineage until
+        // terminated; it is shadowed by the policy member (§14.3).
+        targets.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        let targets: Vec<(MemberId, TerminationReason)> = targets
+            .into_iter()
+            .map(|(_, id)| (id, TerminationReason::ParentRemoved))
+            .collect();
+        self.settle_terminations(
+            &mut write,
+            &members,
+            &targets,
+            IntentOrigin::ParentRemoved,
+            by,
+            now,
+            false,
+        )?;
+        let deliveries = write.deliveries.clone();
+        Ok(Some((write, deliveries)))
+    }
+
+    // ------------------------------------------------------------ reads
+
+    fn as_of(
+        &self,
+        record: &AuthorityRecord,
+        policy_revision: u64,
+        now: WallMs,
+    ) -> Result<AsOf, KernelError> {
+        Ok(AsOf {
+            mode_revision: uint(record.mode_revision)?,
+            policy_revision: uint(policy_revision)?,
+            lineage_revision: uint(record.lineage_revision)?,
+            placement_revision: uint(record.placement_revision)?,
+            driver_epoch: uint(record.driver_epoch)?,
+            read_at_ms: uint(now.0)?,
+        })
+    }
+
+    pub(crate) fn lineage_get(&mut self, caller: &Caller, p: LineageGetParams) -> Outcome {
+        let swarm = p.swarm_id.0;
+        self.in_scope(caller, &swarm)?;
+        let now = self.now();
+        let record = self.kernel_record(&swarm)?;
+        let policy_revision = self.store.policy(&swarm)?.map_or(0, |r| r.revision);
+        let members = self.members(&swarm)?;
+        let mut out = Vec::new();
+        if let Some(members) = &members {
+            for id in members.entries.keys() {
+                let m = members.latest.get(id).ok_or(KernelError::Internal)?;
+                out.push(lineage_wire(m)?);
+            }
+        }
+        let result = to_object(&LineageGetResult {
+            policy_revision: uint(policy_revision)?,
+            lineage_revision: uint(record.lineage_revision)?,
+            members: out,
+            as_of: self.as_of(&record, policy_revision, now)?,
+        })?;
+        Ok((result, Vec::new()))
+    }
+
+    pub(crate) fn member_proposals(
+        &mut self,
+        caller: &Caller,
+        p: MemberProposalsParams,
+    ) -> Outcome {
+        let swarm = p.swarm_id.0;
+        self.in_scope(caller, &swarm)?;
+        self.kernel_record(&swarm)?;
+        let limit = usize::from(p.limit.unwrap_or(MemberProposalsParams::DEFAULT_LIMIT));
+        if !(1..=usize::from(MemberProposalsParams::MAX_LIMIT)).contains(&limit) {
+            return Err(invalid("limit must be 1-200"));
+        }
+        let mut unbound = p.clone();
+        unbound.cursor = None;
+        let tag = cursor::params_tag(b"swarm-kernel/member-proposals-cursor/1", &unbound)?;
+        let start: Option<(u64, String)> = match &p.cursor {
+            None => None,
+            Some(c) => {
+                let position = cursor::decode_position(c, tag)?;
+                let (at, id) = position
+                    .split_at_checked(8)
+                    .ok_or_else(|| invalid("cursor is not valid for these params"))?;
+                let at = <[u8; 8]>::try_from(at)
+                    .map_err(|_| invalid("cursor is not valid for these params"))?;
+                let id = String::from_utf8(id.to_vec())
+                    .map_err(|_| invalid("cursor is not valid for these params"))?;
+                Some((u64::from_be_bytes(at), id))
+            }
+        };
+        let mut rows: Vec<Proposal> = self
+            .store
+            .proposals(&swarm)?
+            .into_iter()
+            .filter(|x| p.state.as_ref().is_none_or(|s| s.0 == x.state))
+            .collect();
+        // Newest first; ties by proposal ID, descending.
+        rows.sort_by(|a, b| {
+            b.created_at
+                .0
+                .cmp(&a.created_at.0)
+                .then_with(|| b.proposal_id.to_string().cmp(&a.proposal_id.to_string()))
+        });
+        let mut page = Vec::new();
+        let mut last: Option<&Proposal> = None;
+        let mut more = false;
+        for row in rows.iter().filter(|x| {
+            start.as_ref().is_none_or(|(at, id)| {
+                (x.created_at.0, x.proposal_id.to_string()) < (*at, id.clone())
+            })
+        }) {
+            if page.len() >= limit {
+                more = true;
+                break;
+            }
+            page.push(proposal_wire(row)?);
+            last = Some(row);
+        }
+        let next_cursor = match (more, last) {
+            (true, Some(row)) => {
+                let mut position = row.created_at.0.to_be_bytes().to_vec();
+                position.extend_from_slice(row.proposal_id.to_string().as_bytes());
+                Some(cursor::encode_position(tag, &position)?)
+            }
+            _ => None,
+        };
+        let result = to_object(&MemberProposalsResult {
+            proposals: page,
+            next_cursor,
+        })?;
+        Ok((result, Vec::new()))
+    }
+
+    // ------------------------------------------------------------ driver.intents
+
+    pub(crate) fn driver_intents(&mut self, caller: &Caller, p: DriverIntentsParams) -> Outcome {
+        let swarm = p.swarm_id.0;
+        self.in_scope(caller, &swarm)?;
+        caller.driver_id().ok_or(KernelError::Forbidden)?;
+        if !caller.lifecycle {
+            return Err(KernelError::Forbidden);
+        }
+        let now = self.now();
+        let record = self.kernel_record(&swarm)?;
+        let epoch = self.check_attached(caller, &record)?;
+        let max = p.max.map_or(DEFAULT_INTENT_BATCH, usize::from);
+        if !(1..=MAX_INTENT_BATCH).contains(&max) {
+            return Err(invalid("max must be 1-64"));
+        }
+        let mut leased: Vec<IntentWire> = Vec::new();
+        // A draining_out transition leases only its frozen manifest (P3-10): none yet.
+        if record.open_phase() == Some(TransitionPhase::DrainingOut) {
+            return Ok((
+                to_object(&DriverIntentsResult { intents: leased })?,
+                Vec::new(),
+            ));
+        }
+        let intents = self.store.intents(&swarm)?;
+        let done: BTreeSet<IntentId> = intents
+            .iter()
+            .filter(|i| i.state == IntentState::Done)
+            .map(|i| i.intent_id)
+            .collect();
+        let mut busy: BTreeSet<MemberId> = intents
+            .iter()
+            .filter(|i| i.state == IntentState::Dispatching)
+            .filter_map(|i| i.member.clone())
+            .collect();
+        let mut write = LifecycleWrite::new(swarm, now, record.lineage_revision);
+        let mut used = RESPONSE_OVERHEAD;
+        let mut ids = Vec::new();
+        for i in &intents {
+            if leased.len() >= max {
+                break;
+            }
+            if i.state != IntentState::Pending || now.0 >= i.expires_at.0 {
+                continue;
+            }
+            if i.depends_on.iter().any(|d| !done.contains(d)) {
+                continue;
+            }
+            if let Some(member) = &i.member
+                && busy.contains(member)
+            {
+                continue;
+            }
+            let mut next = i.clone();
+            next.state = IntentState::Dispatching;
+            next.lease_epoch = i.lease_epoch.checked_add(1).ok_or(KernelError::Internal)?;
+            next.lease = Some(IntentLease {
+                driver_epoch: epoch,
+                idempotent: caller.idempotent_lifecycle,
+            });
+            let wire = intent_wire(&next)?;
+            let size = serde_json::to_vec(&wire)
+                .map_err(internal)?
+                .len()
+                .saturating_add(1);
+            if !leased.is_empty() && used.saturating_add(size) > self.config.max_frame {
+                break;
+            }
+            used = used.saturating_add(size);
+            if let Some(member) = &i.member {
+                busy.insert(member.clone());
+            }
+            ids.push(i.intent_id.to_string());
+            leased.push(wire);
+            write.intents.push(IntentUpsert {
+                intent: next,
+                expected: Some((i.state, i.lease_epoch)),
+            });
+        }
+        if !write.intents.is_empty() {
+            write.audit.push(audit(
+                "intent.leased",
+                format!("driver_epoch {epoch} intents {}", ids.join(",")),
+            ));
+            self.store.commit_lifecycle(write)?;
+            self.committed()?;
+        }
+        Ok((
+            to_object(&DriverIntentsResult { intents: leased })?,
+            Vec::new(),
+        ))
+    }
+
+    // ------------------------------------------------------------ session.bind (0.3)
+
+    /// `session.bind` on a `kernel` Swarm (SPEC §14.3): completes the named
+    /// `dispatching` `create`, `reset` or `rebind` intent leased at the current
+    /// `driver_epoch`, activates an `admitted` lineage member, raises
+    /// `lineage_revision`, and records the new epoch, in one transaction.
+    pub(crate) fn kernel_session_bind(
+        &mut self,
+        caller: &Caller,
+        p: SessionBindParams,
+        record: AuthorityRecord,
+        key: swarm_kernel_core::traits::OperationKey,
+        digest: [u8; 32],
+    ) -> Outcome {
+        let swarm = p.swarm_id.0;
+        let driver = caller.driver_id().ok_or(KernelError::Forbidden)?;
+        let intent_id = p
+            .intent_id
+            .as_ref()
+            .ok_or_else(|| refused(Reason::IntentRequired))?
+            .0;
+        let now = self.now();
+        let members = self.members(&swarm)?.ok_or_else(not_found)?;
+        let member = p.member_id.0.clone();
+        // A policy member, or a non-terminated lineage member.
+        let lineage = if members.policy.member(&member).is_some() {
+            None
+        } else {
+            Some(
+                members
+                    .latest
+                    .get(&member)
+                    .filter(|m| !m.is_terminated())
+                    .ok_or_else(not_found)?
+                    .clone(),
+            )
+        };
+        let intent = self
+            .store
+            .intent(&intent_id)?
+            .filter(|i| i.swarm == swarm)
+            .ok_or_else(|| refused(Reason::IntentStale))?;
+        let previous = self.store.current_session(&swarm, &member)?;
+        let pinned = match intent.expected_session {
+            None => true,
+            Some(pin) => previous
+                .as_ref()
+                .is_some_and(|s| s.session_id == pin.session_id && s.epoch.get() == pin.epoch),
+        };
+        let current = intent.kind.completes_by_bind()
+            && intent.state == IntentState::Dispatching
+            && intent.member.as_ref() == Some(&member)
+            && intent.generation == lineage.as_ref().map(|m| m.generation)
+            && intent.lease.map(|l| l.driver_epoch) == Some(record.driver_epoch)
+            && pinned;
+        if !current {
+            return Err(refused(Reason::IntentStale));
+        }
+        let epoch = match &previous {
+            None => Epoch::FIRST,
+            Some(prev) => prev.epoch.next().ok_or(KernelError::Internal)?,
+        };
+        let session_id = SessionId::generate(self.random.as_ref()).map_err(internal)?;
+        let result = to_object(&SessionBindResult {
+            session: session_wire(session_id, epoch.get())?,
+            revoked: previous
+                .as_ref()
+                .map(|prev| session_wire(prev.session_id, prev.epoch.get()))
+                .transpose()?,
+        })?;
+        let mut write = LifecycleWrite::new(swarm, now, record.lineage_revision);
+        if let Some(m) = &lineage
+            && m.state == LineageState::Admitted
+        {
+            let mut active = m.clone();
+            active.state = LineageState::Active;
+            active.activated_at = Some(now);
+            active.activated_epoch = Some(epoch.get());
+            write.raise_lineage()?;
+            write.lineage.push(active);
+        }
+        // The approved launch (§14.8 `member.reset`): the digests of the member's
+        // last completed `create` or `reset`; configured members use generation 0.
+        if matches!(intent.kind, IntentKind::Create | IntentKind::Reset)
+            && let Some(launch) = intent.launch
+        {
+            write.launch = Some(ApprovedLaunch {
+                swarm,
+                member_id: member.clone(),
+                generation: lineage.as_ref().map_or(0, |m| m.generation),
+                launch,
+            });
+        }
+        let mut done = intent.clone();
+        done.state = IntentState::Done;
+        done.settled_at = Some(now);
+        write.intents.push(IntentUpsert {
+            intent: done,
+            expected: Some((IntentState::Dispatching, intent.lease_epoch)),
+        });
+        write.audit.push(audit(
+            "intent.done",
+            format!(
+                "intent {intent_id} kind {} member {member} epoch {} lineage_revision {}",
+                intent.kind,
+                epoch.get(),
+                write.lineage_revision
+            ),
+        ));
+        write.session = Some(SessionRecord {
+            session_id,
+            swarm,
+            member,
+            epoch,
+            driver,
+            binding: serde_json::to_vec(&p.binding).map_err(internal)?,
+        });
+        write.operation = Some(self.operation(key, digest, &result)?);
+        self.store.commit_lifecycle(write)?;
+        self.committed()?;
+        self.mark_available_for(driver);
+        Ok((result, Vec::new()))
+    }
+
+    // ------------------------------------------------------------ tick
+
+    /// Lifecycle timers of every `kernel` Swarm (SPEC §14.4, §14.7): admission
+    /// deadlines (`never_bound`), proposal and intent expiry, and the bounded
+    /// lifecycle retention pass. Everything is re-derived from the store, so a
+    /// failed write is retried on the next tick, including after a restart.
+    pub(crate) fn lifecycle_tick(&mut self, now: WallMs) -> Vec<Event> {
+        let mut events = Vec::new();
+        let Ok(swarms) = self.store.swarms() else {
+            return events;
+        };
+        for s in swarms {
+            let kernel = self
+                .store
+                .authority(&s.swarm_id)
+                .ok()
+                .flatten()
+                .is_some_and(|r| r.is_kernel());
+            if kernel && let Ok(more) = self.expire_lifecycle(&s.swarm_id, now) {
+                events.extend(more);
+            }
+        }
+        let mono = self.mono();
+        let due = self
+            .last_lifecycle_prune
+            .is_none_or(|last| mono.0 >= last.0.saturating_add(self.config.retention_interval_ms));
+        if due {
+            let before = WallMs(now.0.saturating_sub(LINEAGE_RETENTION_MS));
+            let history = WallMs(now.0.saturating_sub(SPAWN_HISTORY_MS));
+            let max = usize::try_from(self.config.retention_batch).unwrap_or(usize::MAX);
+            match self.store.prune_lifecycle(before, history, max) {
+                // A full batch leaves more: the next tick runs another pass.
+                Ok(n) if n >= max => self.last_lifecycle_prune = None,
+                Ok(_) => self.last_lifecycle_prune = Some(mono),
+                Err(_) => {}
+            }
+        }
+        events
+    }
+
+    fn expire_lifecycle(
+        &mut self,
+        swarm: &SwarmId,
+        now: WallMs,
+    ) -> Result<Vec<Event>, KernelError> {
+        let record = self.kernel_record(swarm)?;
+        let Some(members) = self.members(swarm)? else {
+            return Ok(Vec::new());
+        };
+        let never: Vec<(MemberId, TerminationReason)> = members
+            .latest
+            .values()
+            .filter(|m| {
+                m.state == LineageState::Admitted
+                    && now.0 >= m.admitted_at.0.saturating_add(ADMISSION_DEADLINE_MS)
+            })
+            .map(|m| (m.member_id.clone(), TerminationReason::NeverBound))
+            .collect();
+        let proposals: Vec<Proposal> = self
+            .store
+            .proposals(swarm)?
+            .into_iter()
+            .filter(|p| p.state == ProposalState::Pending && now.0 >= p.expires_at.0)
+            .collect();
+        let gone: BTreeSet<&MemberId> = never.iter().map(|(id, _)| id).collect();
+        let intents: Vec<Intent> = self
+            .store
+            .intents(swarm)?
+            .into_iter()
+            .filter(|i| {
+                i.state == IntentState::Pending
+                    && now.0 >= i.expires_at.0
+                    && i.member.as_ref().is_none_or(|m| !gone.contains(m))
+            })
+            .collect();
+        if never.is_empty() && proposals.is_empty() && intents.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut write = LifecycleWrite::new(*swarm, now, record.lineage_revision);
+        self.settle_terminations(
+            &mut write,
+            &members,
+            &never,
+            IntentOrigin::NeverBound,
+            "kernel",
+            now,
+            true,
+        )?;
+        for p in proposals {
+            let mut expired = p;
+            expired.state = ProposalState::Expired;
+            expired.decided_at = Some(now);
+            write.audit.push(audit(
+                "member.proposal_expired",
+                format!(
+                    "proposal {} member {}",
+                    expired.proposal_id, expired.member_id
+                ),
+            ));
+            write.proposals.push(expired);
+        }
+        for i in intents {
+            // An expired lineage create terminates its member (handled above); a
+            // stale lineage create of an earlier generation only fails.
+            let mut failed = i.clone();
+            failed.state = IntentState::Failed;
+            failed.reason = Some(SettlementReason::Expired);
+            failed.settled_at = Some(now);
+            write.audit.push(audit(
+                "intent.expired",
+                format!("intent {} kind {}", i.intent_id, i.kind),
+            ));
+            write.intents.push(IntentUpsert {
+                intent: failed,
+                expected: Some((i.state, i.lease_epoch)),
+            });
+        }
+        let deliveries = write.deliveries.clone();
+        self.store.commit_lifecycle(write)?;
+        self.committed_events(&deliveries)
+    }
+}

@@ -1,0 +1,719 @@
+//! Lineage, proposals, spawn history, intents and approved launches (SPEC
+//! §14.4–§14.7, store v8). One [`LifecycleWrite`] is one transaction: the
+//! `lineage_revision` compare-and-set on the authority record first, then the rows,
+//! delivery settlements, an optional bind and policy revision, audit and the
+//! operation record.
+
+use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
+use swarm_kernel_core::authority::{AuthMethod, Placement};
+use swarm_kernel_core::ids::{
+    IntentId, MemberId, NodeId, OperatorId, ProposalId, ProviderId, ReplayKey, SessionId, SwarmId,
+};
+use swarm_kernel_core::lineage::{
+    Intent, IntentKind, IntentLease, IntentOrigin, IntentState, IntentUpsert, LaunchDigests,
+    LifecycleStore, LifecycleWrite, LineageMember, LineageState, Proposal, ProposalState,
+    SessionPin, SettlementReason, SpawnReason, TerminationReason,
+};
+use swarm_kernel_core::operator::GrantId;
+use swarm_kernel_core::traits::{StoreError, WallMs};
+
+use crate::codec::{corrupt, int, parse, sql_err, uint};
+use crate::{
+    AuditCtx, SqliteStore, apply_transitions, bind_session_in, commit_policy_in, points,
+    push_audit, record_operation,
+};
+
+fn bytes32(v: Vec<u8>) -> Result<[u8; 32], StoreError> {
+    <[u8; 32]>::try_from(v).map_err(|_| corrupt())
+}
+
+fn opt_wall(v: Option<i64>) -> Result<Option<WallMs>, StoreError> {
+    v.map(|t| uint(t).map(WallMs)).transpose()
+}
+
+fn opt_int(v: Option<u64>) -> Result<Option<i64>, StoreError> {
+    v.map(int).transpose()
+}
+
+fn join<T: std::fmt::Display>(items: &[T]) -> String {
+    items
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn split<T: std::str::FromStr>(text: &str) -> Result<Vec<T>, StoreError> {
+    if text.is_empty() {
+        return Ok(Vec::new());
+    }
+    text.split(',').map(parse).collect()
+}
+
+// ---------------------------------------------------------------- lineage rows
+
+const LINEAGE_COLUMNS: &str = "swarm_id, member_id, generation, parent_member_id, provider, \
+    grants, depth, state, origin_node, admitted_at, activated_at, activated_epoch, \
+    terminated_at, terminated_reason, terminated_by";
+
+type LineageRow = (
+    String,
+    String,
+    i64,
+    String,
+    String,
+    Vec<u8>,
+    i64,
+    String,
+    String,
+    i64,
+    Option<i64>,
+    Option<i64>,
+    Option<i64>,
+    Option<String>,
+    Option<String>,
+);
+
+fn lineage_row(r: &Row<'_>) -> rusqlite::Result<LineageRow> {
+    Ok((
+        r.get(0)?,
+        r.get(1)?,
+        r.get(2)?,
+        r.get(3)?,
+        r.get(4)?,
+        r.get(5)?,
+        r.get(6)?,
+        r.get(7)?,
+        r.get(8)?,
+        r.get(9)?,
+        r.get(10)?,
+        r.get(11)?,
+        r.get(12)?,
+        r.get(13)?,
+        r.get(14)?,
+    ))
+}
+
+fn lineage_from(row: LineageRow) -> Result<LineageMember, StoreError> {
+    let (swarm, member, generation, parent, provider, grants, depth, state, node, admitted) = (
+        row.0, row.1, row.2, row.3, row.4, row.5, row.6, row.7, row.8, row.9,
+    );
+    let generation = uint(generation)?;
+    if generation == 0 {
+        return Err(corrupt());
+    }
+    let terminated_reason = row
+        .13
+        .as_deref()
+        .map(|t| TerminationReason::parse(t).ok_or_else(corrupt))
+        .transpose()?;
+    let state = LineageState::parse(&state).ok_or_else(corrupt)?;
+    // A terminated record always says why; a live one never does.
+    if (state == LineageState::Terminated) != terminated_reason.is_some() {
+        return Err(corrupt());
+    }
+    Ok(LineageMember {
+        swarm: parse::<SwarmId>(&swarm)?,
+        member_id: parse::<MemberId>(&member)?,
+        generation,
+        parent: parse::<MemberId>(&parent)?,
+        provider: parse::<ProviderId>(&provider)?,
+        grants_json: grants,
+        depth: u32::try_from(uint(depth)?).map_err(|_| corrupt())?,
+        state,
+        origin_node: parse::<NodeId>(&node)?,
+        admitted_at: WallMs(uint(admitted)?),
+        activated_at: opt_wall(row.10)?,
+        activated_epoch: row.11.map(uint).transpose()?,
+        terminated_at: opt_wall(row.12)?,
+        terminated_reason,
+        terminated_by: row.14,
+    })
+}
+
+fn upsert_lineage(tx: &Transaction<'_>, m: &LineageMember) -> Result<(), StoreError> {
+    tx.execute(
+        &format!(
+            "INSERT INTO lineage ({LINEAGE_COLUMNS})
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+             ON CONFLICT (swarm_id, member_id, generation) DO UPDATE SET
+               state = excluded.state, activated_at = excluded.activated_at,
+               activated_epoch = excluded.activated_epoch,
+               terminated_at = excluded.terminated_at,
+               terminated_reason = excluded.terminated_reason,
+               terminated_by = excluded.terminated_by"
+        ),
+        params![
+            m.swarm.to_string(),
+            m.member_id.as_str(),
+            int(m.generation)?,
+            m.parent.as_str(),
+            m.provider.as_str(),
+            m.grants_json,
+            i64::from(m.depth),
+            m.state.as_str(),
+            m.origin_node.to_string(),
+            int(m.admitted_at.0)?,
+            opt_int(m.activated_at.map(|t| t.0))?,
+            opt_int(m.activated_epoch)?,
+            opt_int(m.terminated_at.map(|t| t.0))?,
+            m.terminated_reason.map(TerminationReason::as_str),
+            m.terminated_by,
+        ],
+    )
+    .map_err(|e| sql_err(&e))
+    .map(drop)
+}
+
+// ---------------------------------------------------------------- proposals
+
+const PROPOSAL_COLUMNS: &str = "proposal_id, swarm_id, parent_member_id, member_id, provider, \
+    grants, depth, request_digest, launch_digest, prompt_digest, replay_key, reasons, \
+    proposal_digest, state, created_at, expires_at, decided_at, decided_by, decision_auth, \
+    decision_grant";
+
+fn proposal_from(r: &Row<'_>) -> rusqlite::Result<Result<Proposal, StoreError>> {
+    let raw = (
+        r.get::<_, String>(0)?,
+        r.get::<_, String>(1)?,
+        r.get::<_, String>(2)?,
+        r.get::<_, String>(3)?,
+        r.get::<_, String>(4)?,
+        r.get::<_, Vec<u8>>(5)?,
+        r.get::<_, i64>(6)?,
+        r.get::<_, Vec<u8>>(7)?,
+        r.get::<_, Vec<u8>>(8)?,
+        r.get::<_, Vec<u8>>(9)?,
+    );
+    let rest = (
+        r.get::<_, String>(10)?,
+        r.get::<_, String>(11)?,
+        r.get::<_, Vec<u8>>(12)?,
+        r.get::<_, String>(13)?,
+        r.get::<_, i64>(14)?,
+        r.get::<_, i64>(15)?,
+        r.get::<_, Option<i64>>(16)?,
+        r.get::<_, Option<String>>(17)?,
+        r.get::<_, Option<String>>(18)?,
+        r.get::<_, Option<String>>(19)?,
+    );
+    Ok((|| {
+        let reasons: Vec<SpawnReason> = rest
+            .1
+            .split(',')
+            .map(|t| SpawnReason::parse(t).ok_or_else(corrupt))
+            .collect::<Result<_, _>>()?;
+        if reasons.is_empty() {
+            return Err(corrupt());
+        }
+        Ok(Proposal {
+            proposal_id: parse::<ProposalId>(&raw.0)?,
+            swarm: parse::<SwarmId>(&raw.1)?,
+            parent: parse::<MemberId>(&raw.2)?,
+            member_id: parse::<MemberId>(&raw.3)?,
+            provider: parse::<ProviderId>(&raw.4)?,
+            grants_json: raw.5,
+            depth: u32::try_from(uint(raw.6)?).map_err(|_| corrupt())?,
+            request_digest: bytes32(raw.7)?,
+            launch: LaunchDigests {
+                launch: bytes32(raw.8)?,
+                prompt: bytes32(raw.9)?,
+            },
+            replay_key: parse::<ReplayKey>(&rest.0)?,
+            reasons,
+            proposal_digest: bytes32(rest.2)?,
+            state: ProposalState::parse(&rest.3).ok_or_else(corrupt)?,
+            created_at: WallMs(uint(rest.4)?),
+            expires_at: WallMs(uint(rest.5)?),
+            decided_at: opt_wall(rest.6)?,
+            decided_by: rest.7.as_deref().map(parse::<OperatorId>).transpose()?,
+            decision_auth: rest
+                .8
+                .as_deref()
+                .map(|t| AuthMethod::parse(t).ok_or_else(corrupt))
+                .transpose()?,
+            decision_grant: rest
+                .9
+                .as_deref()
+                .map(|t| GrantId::parse(t).ok_or_else(corrupt))
+                .transpose()?,
+        })
+    })())
+}
+
+fn upsert_proposal(tx: &Transaction<'_>, p: &Proposal) -> Result<(), StoreError> {
+    tx.execute(
+        &format!(
+            "INSERT INTO proposals ({PROPOSAL_COLUMNS})
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16,
+                     ?17, ?18, ?19, ?20)
+             ON CONFLICT (proposal_id) DO UPDATE SET state = excluded.state,
+               decided_at = excluded.decided_at, decided_by = excluded.decided_by,
+               decision_auth = excluded.decision_auth, decision_grant = excluded.decision_grant"
+        ),
+        params![
+            p.proposal_id.to_string(),
+            p.swarm.to_string(),
+            p.parent.as_str(),
+            p.member_id.as_str(),
+            p.provider.as_str(),
+            p.grants_json,
+            i64::from(p.depth),
+            p.request_digest.to_vec(),
+            p.launch.launch.to_vec(),
+            p.launch.prompt.to_vec(),
+            p.replay_key.as_str(),
+            join(&p.reasons),
+            p.proposal_digest.to_vec(),
+            p.state.as_str(),
+            int(p.created_at.0)?,
+            int(p.expires_at.0)?,
+            opt_int(p.decided_at.map(|t| t.0))?,
+            p.decided_by.map(|o| o.to_string()),
+            p.decision_auth.map(AuthMethod::as_str),
+            p.decision_grant.map(|g| g.to_string()),
+        ],
+    )
+    .map_err(|e| sql_err(&e))
+    .map(drop)
+}
+
+// ---------------------------------------------------------------- intents
+
+const INTENT_COLUMNS: &str = "intent_id, swarm_id, seq, kind, member_id, generation, origin, \
+    expected_session, expected_epoch, binding, launch_digest, prompt_digest, \
+    placement_project, placement_workspace, project_ref, publication_digest, depends_on, \
+    replay_key, state, lease_epoch, outcome_unknown, lease_driver_epoch, lease_idempotent, \
+    issued_at, expires_at, settled_at, reason, exempt";
+
+#[allow(clippy::type_complexity)]
+fn intent_from(r: &Row<'_>) -> rusqlite::Result<Result<Intent, StoreError>> {
+    let a = (
+        r.get::<_, String>(0)?,
+        r.get::<_, String>(1)?,
+        r.get::<_, i64>(2)?,
+        r.get::<_, String>(3)?,
+        r.get::<_, Option<String>>(4)?,
+        r.get::<_, Option<i64>>(5)?,
+        r.get::<_, String>(6)?,
+        r.get::<_, Option<String>>(7)?,
+        r.get::<_, Option<i64>>(8)?,
+        r.get::<_, Option<Vec<u8>>>(9)?,
+    );
+    let b = (
+        r.get::<_, Option<Vec<u8>>>(10)?,
+        r.get::<_, Option<Vec<u8>>>(11)?,
+        r.get::<_, Option<String>>(12)?,
+        r.get::<_, Option<String>>(13)?,
+        r.get::<_, Option<String>>(14)?,
+        r.get::<_, Option<Vec<u8>>>(15)?,
+        r.get::<_, String>(16)?,
+        r.get::<_, String>(17)?,
+        r.get::<_, String>(18)?,
+    );
+    let c = (
+        r.get::<_, i64>(19)?,
+        r.get::<_, bool>(20)?,
+        r.get::<_, Option<i64>>(21)?,
+        r.get::<_, Option<bool>>(22)?,
+        r.get::<_, i64>(23)?,
+        r.get::<_, i64>(24)?,
+        r.get::<_, Option<i64>>(25)?,
+        r.get::<_, Option<String>>(26)?,
+        r.get::<_, bool>(27)?,
+    );
+    Ok((|| {
+        let expected_session = match (a.7, a.8) {
+            (Some(s), Some(e)) => Some(SessionPin {
+                session_id: parse::<SessionId>(&s)?,
+                epoch: uint(e)?,
+            }),
+            (None, None) => None,
+            _ => return Err(corrupt()),
+        };
+        let launch = match (b.0, b.1) {
+            (Some(l), Some(p)) => Some(LaunchDigests {
+                launch: bytes32(l)?,
+                prompt: bytes32(p)?,
+            }),
+            (None, None) => None,
+            _ => return Err(corrupt()),
+        };
+        let placement = match (b.2, b.3) {
+            (Some(project_ref), Some(workspace_ref)) => Some(Placement {
+                project_ref,
+                workspace_ref,
+            }),
+            (None, None) => None,
+            _ => return Err(corrupt()),
+        };
+        let lease = match (c.2, c.3) {
+            (Some(e), Some(idempotent)) => Some(IntentLease {
+                driver_epoch: uint(e)?,
+                idempotent,
+            }),
+            (None, None) => None,
+            _ => return Err(corrupt()),
+        };
+        let depends_on: Vec<IntentId> = split(&b.6)?;
+        if depends_on.len() > 2 {
+            return Err(corrupt());
+        }
+        Ok(Intent {
+            intent_id: parse::<IntentId>(&a.0)?,
+            swarm: parse::<SwarmId>(&a.1)?,
+            seq: uint(a.2)?,
+            kind: IntentKind::parse(&a.3).ok_or_else(corrupt)?,
+            member: a.4.as_deref().map(parse::<MemberId>).transpose()?,
+            generation: a.5.map(uint).transpose()?,
+            origin: IntentOrigin::parse(&a.6).ok_or_else(corrupt)?,
+            expected_session,
+            binding: a.9,
+            launch,
+            placement,
+            project_ref: b.4,
+            publication_digest: b.5.map(bytes32).transpose()?,
+            depends_on,
+            replay_key: parse::<ReplayKey>(&b.7)?,
+            state: IntentState::parse(&b.8).ok_or_else(corrupt)?,
+            lease_epoch: uint(c.0)?,
+            outcome_unknown: c.1,
+            lease,
+            issued_at: WallMs(uint(c.4)?),
+            expires_at: WallMs(uint(c.5)?),
+            settled_at: opt_wall(c.6)?,
+            reason: c
+                .7
+                .as_deref()
+                .map(|t| SettlementReason::parse(t).ok_or_else(corrupt))
+                .transpose()?,
+            exempt: c.8,
+        })
+    })())
+}
+
+fn upsert_intent(tx: &Transaction<'_>, u: &IntentUpsert) -> Result<(), StoreError> {
+    let i = &u.intent;
+    let stored: Option<(String, i64)> = tx
+        .query_row(
+            "SELECT state, lease_epoch FROM intents WHERE intent_id = ?1",
+            [i.intent_id.to_string()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(|e| sql_err(&e))?;
+    match (&u.expected, stored) {
+        (None, None) => {}
+        (Some((state, epoch)), Some((s, e)))
+            if IntentState::parse(&s) == Some(*state) && uint(e)? == *epoch => {}
+        _ => return Err(StoreError::Conflict),
+    }
+    tx.execute(
+        &format!(
+            "INSERT INTO intents ({INTENT_COLUMNS})
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16,
+                     ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28)
+             ON CONFLICT (intent_id) DO UPDATE SET state = excluded.state,
+               lease_epoch = excluded.lease_epoch, outcome_unknown = excluded.outcome_unknown,
+               lease_driver_epoch = excluded.lease_driver_epoch,
+               lease_idempotent = excluded.lease_idempotent,
+               expires_at = excluded.expires_at, settled_at = excluded.settled_at,
+               reason = excluded.reason"
+        ),
+        params![
+            i.intent_id.to_string(),
+            i.swarm.to_string(),
+            int(i.seq)?,
+            i.kind.as_str(),
+            i.member.as_ref().map(MemberId::as_str),
+            opt_int(i.generation)?,
+            i.origin.as_str(),
+            i.expected_session.map(|p| p.session_id.to_string()),
+            opt_int(i.expected_session.map(|p| p.epoch))?,
+            i.binding,
+            i.launch.map(|l| l.launch.to_vec()),
+            i.launch.map(|l| l.prompt.to_vec()),
+            i.placement.as_ref().map(|p| p.project_ref.clone()),
+            i.placement.as_ref().map(|p| p.workspace_ref.clone()),
+            i.project_ref,
+            i.publication_digest.map(|d| d.to_vec()),
+            join(&i.depends_on),
+            i.replay_key.as_str(),
+            i.state.as_str(),
+            int(i.lease_epoch)?,
+            i.outcome_unknown,
+            opt_int(i.lease.map(|l| l.driver_epoch))?,
+            i.lease.map(|l| l.idempotent),
+            int(i.issued_at.0)?,
+            int(i.expires_at.0)?,
+            opt_int(i.settled_at.map(|t| t.0))?,
+            i.reason.map(SettlementReason::as_str),
+            i.exempt,
+        ],
+    )
+    .map_err(|e| sql_err(&e))
+    .map(drop)
+}
+
+// ---------------------------------------------------------------- transaction
+
+fn lineage_revision(tx: &Connection, swarm: &SwarmId) -> Result<u64, StoreError> {
+    crate::authority::read(tx, swarm)?
+        .map(|a| a.lineage_revision)
+        .ok_or(StoreError::Conflict)
+}
+
+fn commit_in(
+    tx: &Transaction<'_>,
+    faults: &dyn swarm_kernel_core::traits::FaultInjector,
+    w: &LifecycleWrite,
+) -> Result<(), StoreError> {
+    if lineage_revision(tx, &w.swarm)? != w.expected_lineage_revision
+        || w.lineage_revision < w.expected_lineage_revision
+    {
+        return Err(StoreError::Conflict);
+    }
+    if w.lineage_revision != w.expected_lineage_revision {
+        tx.execute(
+            "UPDATE swarm_authority SET lineage_revision = ?2 WHERE swarm_id = ?1",
+            params![w.swarm.to_string(), int(w.lineage_revision)?],
+        )
+        .map_err(|e| sql_err(&e))?;
+    }
+    faults.check(points::LIFECYCLE_AFTER_CAS)?;
+    for m in &w.lineage {
+        if m.swarm != w.swarm {
+            return Err(StoreError::Conflict);
+        }
+        upsert_lineage(tx, m)?;
+    }
+    for p in &w.proposals {
+        if p.swarm != w.swarm {
+            return Err(StoreError::Conflict);
+        }
+        upsert_proposal(tx, p)?;
+    }
+    for h in &w.spawn_history {
+        tx.execute(
+            "INSERT INTO spawn_history (swarm_id, member_id, at) VALUES (?1, ?2, ?3)",
+            params![h.swarm.to_string(), h.member_id.as_str(), int(h.at.0)?],
+        )
+        .map_err(|e| sql_err(&e))?;
+    }
+    for u in &w.intents {
+        if u.intent.swarm != w.swarm {
+            return Err(StoreError::Conflict);
+        }
+        upsert_intent(tx, u)?;
+    }
+    if let Some(l) = &w.launch {
+        tx.execute(
+            "INSERT INTO member_launch (swarm_id, member_id, generation, launch_digest,
+               prompt_digest) VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT (swarm_id, member_id, generation) DO UPDATE SET
+               launch_digest = excluded.launch_digest, prompt_digest = excluded.prompt_digest",
+            params![
+                l.swarm.to_string(),
+                l.member_id.as_str(),
+                int(l.generation)?,
+                l.launch.launch.to_vec(),
+                l.launch.prompt.to_vec()
+            ],
+        )
+        .map_err(|e| sql_err(&e))?;
+    }
+    faults.check(points::LIFECYCLE_AFTER_ROWS)?;
+    apply_transitions(tx, faults, &w.deliveries)?;
+    faults.check(points::LIFECYCLE_AFTER_DELIVERIES)?;
+    if let Some(session) = &w.session {
+        bind_session_in(tx, faults, session, w.at)?;
+    }
+    if let Some(policy) = &w.policy {
+        let by = w
+            .operation
+            .as_ref()
+            .map(|o| o.key.principal)
+            .ok_or(StoreError::Conflict)?;
+        commit_policy_in(tx, faults, policy, w.at, &by)?;
+    }
+    for event in &w.audit {
+        push_audit(
+            tx,
+            AuditCtx {
+                at: w.at,
+                swarm: Some(&w.swarm),
+                delivery: None,
+            },
+            event,
+        )?;
+    }
+    if let Some(op) = &w.operation {
+        record_operation(tx, op)?;
+    }
+    Ok(())
+}
+
+impl LifecycleStore for SqliteStore {
+    fn lineage(&self, swarm: &SwarmId) -> Result<Vec<LineageMember>, StoreError> {
+        self.read(|c| {
+            let mut stmt = c
+                .prepare(&format!(
+                    "SELECT {LINEAGE_COLUMNS} FROM lineage WHERE swarm_id = ?1
+                     ORDER BY member_id, generation"
+                ))
+                .map_err(|e| sql_err(&e))?;
+            let rows = stmt
+                .query_map([swarm.to_string()], lineage_row)
+                .map_err(|e| sql_err(&e))?;
+            rows.map(|r| lineage_from(r.map_err(|e| sql_err(&e))?))
+                .collect()
+        })
+    }
+
+    fn proposals(&self, swarm: &SwarmId) -> Result<Vec<Proposal>, StoreError> {
+        self.read(|c| {
+            let mut stmt = c
+                .prepare(&format!(
+                    "SELECT {PROPOSAL_COLUMNS} FROM proposals WHERE swarm_id = ?1
+                     ORDER BY created_at, proposal_id"
+                ))
+                .map_err(|e| sql_err(&e))?;
+            let rows = stmt
+                .query_map([swarm.to_string()], proposal_from)
+                .map_err(|e| sql_err(&e))?;
+            rows.map(|r| r.map_err(|e| sql_err(&e))?).collect()
+        })
+    }
+
+    fn proposal(&self, id: &ProposalId) -> Result<Option<Proposal>, StoreError> {
+        self.read(|c| {
+            c.query_row(
+                &format!("SELECT {PROPOSAL_COLUMNS} FROM proposals WHERE proposal_id = ?1"),
+                [id.to_string()],
+                proposal_from,
+            )
+            .optional()
+            .map_err(|e| sql_err(&e))?
+            .transpose()
+        })
+    }
+
+    fn spawns_since(&self, swarm: &SwarmId, since: WallMs) -> Result<usize, StoreError> {
+        self.read(|c| {
+            let n: i64 = c
+                .query_row(
+                    "SELECT COUNT(*) FROM spawn_history WHERE swarm_id = ?1 AND at >= ?2",
+                    params![swarm.to_string(), int(since.0)?],
+                    |r| r.get(0),
+                )
+                .map_err(|e| sql_err(&e))?;
+            usize::try_from(uint(n)?).map_err(|_| corrupt())
+        })
+    }
+
+    fn intents(&self, swarm: &SwarmId) -> Result<Vec<Intent>, StoreError> {
+        self.read(|c| {
+            let mut stmt = c
+                .prepare(&format!(
+                    "SELECT {INTENT_COLUMNS} FROM intents WHERE swarm_id = ?1 ORDER BY seq"
+                ))
+                .map_err(|e| sql_err(&e))?;
+            let rows = stmt
+                .query_map([swarm.to_string()], intent_from)
+                .map_err(|e| sql_err(&e))?;
+            rows.map(|r| r.map_err(|e| sql_err(&e))?).collect()
+        })
+    }
+
+    fn intent(&self, id: &IntentId) -> Result<Option<Intent>, StoreError> {
+        self.read(|c| {
+            c.query_row(
+                &format!("SELECT {INTENT_COLUMNS} FROM intents WHERE intent_id = ?1"),
+                [id.to_string()],
+                intent_from,
+            )
+            .optional()
+            .map_err(|e| sql_err(&e))?
+            .transpose()
+        })
+    }
+
+    fn approved_launch(
+        &self,
+        swarm: &SwarmId,
+        member: &MemberId,
+        generation: u64,
+    ) -> Result<Option<LaunchDigests>, StoreError> {
+        self.read(|c| {
+            let row: Option<(Vec<u8>, Vec<u8>)> = c
+                .query_row(
+                    "SELECT launch_digest, prompt_digest FROM member_launch
+                     WHERE swarm_id = ?1 AND member_id = ?2 AND generation = ?3",
+                    params![swarm.to_string(), member.as_str(), int(generation)?],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()
+                .map_err(|e| sql_err(&e))?;
+            row.map(|(l, p)| {
+                Ok(LaunchDigests {
+                    launch: bytes32(l)?,
+                    prompt: bytes32(p)?,
+                })
+            })
+            .transpose()
+        })
+    }
+
+    fn commit_lifecycle(&mut self, write: LifecycleWrite) -> Result<(), StoreError> {
+        self.write(points::LIFECYCLE, points::LIFECYCLE_COMMIT, |tx, faults| {
+            commit_in(tx, faults, &write)
+        })
+    }
+
+    fn prune_lifecycle(
+        &mut self,
+        before: WallMs,
+        history_before: WallMs,
+        max: usize,
+    ) -> Result<usize, StoreError> {
+        let limit = i64::try_from(max).unwrap_or(i64::MAX);
+        self.write(
+            points::LIFECYCLE_PRUNE,
+            points::LIFECYCLE_PRUNE_COMMIT,
+            |tx, _| {
+                let before = int(before.0)?;
+                let mut removed = 0usize;
+                let statements = [
+                    "DELETE FROM lineage WHERE rowid IN (SELECT rowid FROM lineage
+                       WHERE state = 'terminated' AND terminated_at < ?1 LIMIT ?2)",
+                    "DELETE FROM proposals WHERE proposal_id IN (SELECT proposal_id FROM proposals
+                       WHERE state <> 'pending' AND decided_at < ?1 LIMIT ?2)",
+                    "DELETE FROM intents WHERE intent_id IN (SELECT intent_id FROM intents
+                       WHERE state IN ('done', 'failed', 'cancelled') AND settled_at < ?1 LIMIT ?2)",
+                ];
+                for sql in statements {
+                    let left = limit.saturating_sub(i64::try_from(removed).unwrap_or(i64::MAX));
+                    if left <= 0 {
+                        return Ok(removed);
+                    }
+                    let n = tx
+                        .execute(sql, params![before, left])
+                        .map_err(|e| sql_err(&e))?;
+                    removed = removed.saturating_add(n);
+                }
+                let left = limit.saturating_sub(i64::try_from(removed).unwrap_or(i64::MAX));
+                if left > 0 {
+                    let n = tx
+                        .execute(
+                            "DELETE FROM spawn_history WHERE rowid IN (SELECT rowid FROM spawn_history
+                               WHERE at < ?1 LIMIT ?2)",
+                            params![int(history_before.0)?, left],
+                        )
+                        .map_err(|e| sql_err(&e))?;
+                    removed = removed.saturating_add(n);
+                }
+                Ok(removed)
+            },
+        )
+    }
+}

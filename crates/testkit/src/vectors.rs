@@ -154,7 +154,9 @@ pub fn run_with<S: crate::backend::FixtureStore>(vector: &Vector) -> Verdict {
             None => return Verdict::Deferred("no shadow adapter for this vector id"),
         },
         // Protocol 0.3 step vectors (SPEC §14.1, §14.2; P3-5 runner extensions).
-        "version" | "authority" | "operator" => crate::vectors_authority::run::<S>(vector),
+        "version" | "authority" | "operator" | "member" | "intent" => {
+            crate::vectors_authority::run::<S>(vector)
+        }
         "driver" if single_delivery_cases(&vector.input) => run_driver_cases(vector),
         "policy" | "message" | "driver" => match crate::vectors_service::run::<S>(vector) {
             Some(r) => r,

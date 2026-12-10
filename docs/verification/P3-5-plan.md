@@ -120,7 +120,7 @@ Format: `id` — steps → expected. `R` = existing runner, `X` = needs extensio
 | `phase3-switch-result-digest` | wrong `resulting_policy_digest` | `conflict`/`digest_differs` |
 | `phase3-switch-settle` | settle items; duplicate same content; other content; >16,384 | recorded/duplicate/`operation_conflict`/`busy` |
 | `phase3-switch-settlement-incomplete` | commit with missing/extra/digest-mismatched settlement | `conflict`/`settlement_incomplete`; transition stays open |
-| `phase3-switch-draining-out` | `to: native`; leases outside the manifest; before/after deadline | only manifest leases; before deadline `drain_pending`; after settles `switch_abandoned`/`uncertain` |
+| `phase3-switch-draining-out` | `to: native`; leases outside the manifest; before/after deadline | only manifest leases; before deadline `drain_pending`; after deadline queued `expired` (or `uncertain` with `outcome_unknown`), dispatching `uncertain`, reason `switch_abandoned` |
 | `phase3-switch-commit-revokes` | commit while leases open | attachment revoked, epoch advanced, leases lapse |
 | `phase3-switch-import-active-admitted` | commit import with/without bindings | bound member `active`; unbound `admitted` + deadline |
 | `phase3-switch-reattach-draining` | `draining_out`; attach any generation not lower than the highest; old attachment has open leases | attach accepted, epoch advances, old leases lapse, only frozen-manifest items leasable |
@@ -136,7 +136,7 @@ Format: `id` — steps → expected. `R` = existing runner, `X` = needs extensio
 | `phase3-downgrade-online` | `mode.begin to native` + commit | hand-back record; authority native; managed native |
 | `phase3-downgrade-offline-kernel-running` (CLI) | `swarm downgrade` while `serve` holds the lock | `kernel_running` |
 | `phase3-downgrade-offline-cas` (CLI) | wrong expected revision | `conflict`; nothing changes |
-| `phase3-downgrade-offline-settle` (CLI) | commit; inspect deliveries/intents/proposals | queued `failed`/`downgraded`, dispatching `uncertain`, proposals superseded, no replay |
+| `phase3-downgrade-offline-settle` (CLI) | commit; inspect deliveries/intents/proposals | queued `expired`/`downgraded` (or `uncertain` with `outcome_unknown`), dispatching `uncertain`, proposals superseded, no replay |
 | `phase3-handback-digest` (CLI) | fixed record | pinned digest; consumption fields excluded |
 | `phase3-handback-get-paging` | pages of policy/lineage/intents/deliveries | digest on every page; cursor params-bound |
 | `phase3-handback-consume` | consume once; same consumer retry; other consumer; wrong digest | first records; same returns same; other `already_consumed`; wrong `digest_differs` |
@@ -152,7 +152,7 @@ Format: `id` — steps → expected. `R` = existing runner, `X` = needs extensio
 | `phase3-member-approve` | digest mismatch; closed; parent changed/died; member taken; caps; gated | `digest_differs`, `proposal_closed`, `forbidden`, superseded+`member_exists`, `busy`, `approval_required` |
 | `phase3-member-reject` | pending; closed; ungated operator | rejected; `proposal_closed`; no grant needed |
 | `phase3-member-terminate` | one/remove/stop_all; configured/non-ancestor/self/unknown; cascade order; stop_all policy revision | exact reasons; deepest first; `auto_approve:false` revision; intents |
-| `phase3-member-terminate-deliveries` | queued/dispatching/uncertain in both directions | `failed member_terminated` / `uncertain` / unchanged; counters released |
+| `phase3-member-terminate-deliveries` | queued/dispatching/uncertain in both directions; queued with `outcome_unknown` | queued `expired member_terminated` (or `uncertain` with `outcome_unknown`), dispatching `uncertain`, terminal unchanged; counters released |
 
 ### 3.7 Member state (`member/`)
 

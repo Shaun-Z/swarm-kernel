@@ -15,6 +15,7 @@
 
 mod authority;
 mod codec;
+mod lifecycle;
 mod operator;
 mod schema;
 mod shadow;
@@ -98,6 +99,13 @@ pub mod points {
     pub const GRANT_CONSUME: &str = "store.grant_consume";
     pub const GRANT_CONSUME_AFTER_CAS: &str = "store.grant_consume.after_cas";
     pub const GRANT_CONSUME_COMMIT: &str = "store.grant_consume.commit";
+    pub const LIFECYCLE: &str = "store.lifecycle";
+    pub const LIFECYCLE_AFTER_CAS: &str = "store.lifecycle.after_cas";
+    pub const LIFECYCLE_AFTER_ROWS: &str = "store.lifecycle.after_rows";
+    pub const LIFECYCLE_AFTER_DELIVERIES: &str = "store.lifecycle.after_deliveries";
+    pub const LIFECYCLE_COMMIT: &str = "store.lifecycle.commit";
+    pub const LIFECYCLE_PRUNE: &str = "store.lifecycle_prune";
+    pub const LIFECYCLE_PRUNE_COMMIT: &str = "store.lifecycle_prune.commit";
     /// Simulated integrity failure: when it fires, the call fails with `Corrupt`.
     pub const INTEGRITY: &str = "store.integrity";
 
@@ -155,6 +163,19 @@ pub mod points {
         GRANT_CONSUME,
         GRANT_CONSUME_AFTER_CAS,
         GRANT_CONSUME_COMMIT,
+    ];
+
+    /// Every point inside a lifecycle write transaction (SPEC §14.4–§14.7, V8), for
+    /// crash tests (ATK-016): spawn, approve, reject, terminate, intent leases, binds
+    /// completing intents, the tick's expiries, and retention.
+    pub const LIFECYCLE_WRITE_POINTS: [&str; 7] = [
+        LIFECYCLE,
+        LIFECYCLE_AFTER_CAS,
+        LIFECYCLE_AFTER_ROWS,
+        LIFECYCLE_AFTER_DELIVERIES,
+        LIFECYCLE_COMMIT,
+        LIFECYCLE_PRUNE,
+        LIFECYCLE_PRUNE_COMMIT,
     ];
 
     /// Every point inside a shadow write transaction (SPEC §13), for crash tests.
@@ -1073,54 +1094,7 @@ impl OutboxStore for SqliteStore {
         operation: Option<OperationRecord>,
     ) -> Result<(), StoreError> {
         self.write(points::APPLY, points::APPLY_COMMIT, |tx, faults| {
-            for w in writes {
-                let record = delivery_by_id(tx, &w.delivery_id)?.ok_or(StoreError::Conflict)?;
-                if record.status != w.expected || record.lease_epoch != w.expected_lease {
-                    return Err(StoreError::Conflict);
-                }
-                let lease_open = lease_open_after(record.lease_open, w.expected.state, w.next.state);
-                let (epoch, holder) = match w.lease {
-                    Some((epoch, holder)) => (epoch.get(), Some(holder)),
-                    None => (record.lease_epoch, record.lease_holder),
-                };
-                let terminal_at = w.next.state.is_terminal().then_some(w.at);
-                tx.execute(
-                    "UPDATE deliveries SET state = ?2, outcome_unknown = ?3, lease_epoch = ?4,
-                       lease_open = ?5, holder = ?6, holder_idempotent = ?7,
-                       terminal_at = COALESCE(?8, terminal_at), holder_driver_epoch = ?9
-                     WHERE delivery_id = ?1",
-                    params![
-                        w.delivery_id.to_string(),
-                        w.next.state.as_str(),
-                        w.next.outcome_unknown,
-                        int(epoch)?,
-                        lease_open,
-                        holder.map(|h| h.driver.to_string()),
-                        holder.is_some_and(|h| h.idempotent_deliver),
-                        terminal_at.map(|t| int(t.0)).transpose()?,
-                        holder.and_then(|h| h.driver_epoch).map(int).transpose()?,
-                    ],
-                )
-                .map_err(|e| sql_err(&e))?;
-                if w.lease.is_some() {
-                    let position = counter_next(tx, "lease_order")?;
-                    let m = record.message_id;
-                    tx.execute(
-                        "INSERT INTO lanes (swarm, recipient, sender, position) VALUES (?1, ?2, ?3, ?4)
-                         ON CONFLICT (swarm, recipient, sender) DO UPDATE SET position = excluded.position",
-                        params![m.swarm.to_string(), record.recipient.as_str(), record.sender.as_str(), int(position)?],
-                    )
-                    .map_err(|e| sql_err(&e))?;
-                }
-                faults.check(points::APPLY_AFTER_CAS)?;
-                let ctx = AuditCtx {
-                    at: w.at,
-                    swarm: Some(&record.message_id.swarm),
-                    delivery: Some(&w.delivery_id),
-                };
-                push_audit(tx, ctx, &w.audit)?;
-                faults.check(points::APPLY_AFTER_AUDIT)?;
-            }
+            apply_transitions(tx, faults, writes)?;
             if let Some(op) = &operation {
                 record_operation(tx, op)?;
             }
@@ -1430,53 +1404,14 @@ impl ControlStore for SqliteStore {
         policy: PolicyRecord,
         operation: OperationRecord,
     ) -> Result<(), StoreError> {
-        self.write(points::COMMIT_POLICY, points::POLICY_COMMIT, |tx, faults| {
-            let current: Option<i64> = tx
-                .query_row(
-                    "SELECT revision FROM policies WHERE swarm_id = ?1",
-                    [policy.swarm.to_string()],
-                    |r| r.get(0),
-                )
-                .optional()
-                .map_err(|e| sql_err(&e))?;
-            let current = current.map(uint).transpose()?.unwrap_or(0);
-            if current.checked_add(1) != Some(policy.revision) {
-                return Err(StoreError::Conflict);
-            }
-            faults.check(points::POLICY_AFTER_CAS)?;
-            tx.execute(
-                "INSERT INTO policies (swarm_id, revision, digest, policy_digest, policy, committed_at,
-                   committed_by)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-                 ON CONFLICT (swarm_id) DO UPDATE SET revision = excluded.revision,
-                   digest = excluded.digest, policy_digest = excluded.policy_digest,
-                   policy = excluded.policy, committed_at = excluded.committed_at,
-                   committed_by = excluded.committed_by",
-                params![
-                    policy.swarm.to_string(),
-                    int(policy.revision)?,
-                    policy.digest,
-                    policy.policy_digest,
-                    policy.policy,
-                    int(policy.committed_at.0)?,
-                    principal(&operation.key.principal)
-                ],
-            )
-            .map_err(|e| sql_err(&e))?;
-            push_audit(
-                tx,
-                AuditCtx {
-                    at: operation.at,
-                    swarm: Some(&policy.swarm),
-                    delivery: None,
-                },
-                &AuditEvent {
-                    kind: "policy.committed",
-                    detail: format!("{} revision {}", policy.swarm, policy.revision),
-                },
-            )?;
-            record_operation(tx, &operation)
-        })
+        self.write(
+            points::COMMIT_POLICY,
+            points::POLICY_COMMIT,
+            |tx, faults| {
+                commit_policy_in(tx, faults, &policy, operation.at, &operation.key.principal)?;
+                record_operation(tx, &operation)
+            },
+        )
     }
 
     fn session(&self, id: &SessionId) -> Result<Option<SessionRecord>, StoreError> {
@@ -1522,46 +1457,177 @@ impl ControlStore for SqliteStore {
         operation: OperationRecord,
     ) -> Result<(), StoreError> {
         self.write(points::BIND_SESSION, points::BIND_COMMIT, |tx, faults| {
-            let current = current_session_of(tx, &session.swarm, &session.member)?
-                .map_or(0, |s| s.epoch.get());
-            if current.checked_add(1) != Some(session.epoch.get()) {
-                return Err(StoreError::Conflict);
-            }
-            // The new epoch is the revocation: the previous session stays readable
-            // but is no longer current.
-            let inserted = tx
-                .execute(
-                    "INSERT INTO sessions (session_id, swarm_id, member, epoch, driver, binding)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT DO NOTHING",
-                    params![
-                        session.session_id.to_string(),
-                        session.swarm.to_string(),
-                        session.member.as_str(),
-                        int(session.epoch.get())?,
-                        session.driver.to_string(),
-                        session.binding
-                    ],
-                )
-                .map_err(|e| sql_err(&e))?;
-            if inserted != 1 {
-                return Err(StoreError::Conflict);
-            }
-            faults.check(points::BIND_AFTER_EPOCH)?;
-            push_audit(
-                tx,
-                AuditCtx {
-                    at: operation.at,
-                    swarm: Some(&session.swarm),
-                    delivery: None,
-                },
-                &AuditEvent {
-                    kind: "session.bound",
-                    detail: format!("{} epoch {}", session.member, session.epoch.get()),
-                },
-            )?;
+            bind_session_in(tx, faults, &session, operation.at)?;
             record_operation(tx, &operation)
         })
     }
+}
+
+/// The compare-and-set delivery transitions of [`OutboxStore::apply`], inside a
+/// caller's transaction (also used by lifecycle settlements).
+pub(crate) fn apply_transitions(
+    tx: &Transaction<'_>,
+    faults: &dyn FaultInjector,
+    writes: &[TransitionWrite],
+) -> Result<(), StoreError> {
+    for w in writes {
+        let record = delivery_by_id(tx, &w.delivery_id)?.ok_or(StoreError::Conflict)?;
+        if record.status != w.expected || record.lease_epoch != w.expected_lease {
+            return Err(StoreError::Conflict);
+        }
+        let lease_open = lease_open_after(record.lease_open, w.expected.state, w.next.state);
+        let (epoch, holder) = match w.lease {
+            Some((epoch, holder)) => (epoch.get(), Some(holder)),
+            None => (record.lease_epoch, record.lease_holder),
+        };
+        let terminal_at = w.next.state.is_terminal().then_some(w.at);
+        tx.execute(
+            "UPDATE deliveries SET state = ?2, outcome_unknown = ?3, lease_epoch = ?4,
+               lease_open = ?5, holder = ?6, holder_idempotent = ?7,
+               terminal_at = COALESCE(?8, terminal_at), holder_driver_epoch = ?9
+             WHERE delivery_id = ?1",
+            params![
+                w.delivery_id.to_string(),
+                w.next.state.as_str(),
+                w.next.outcome_unknown,
+                int(epoch)?,
+                lease_open,
+                holder.map(|h| h.driver.to_string()),
+                holder.is_some_and(|h| h.idempotent_deliver),
+                terminal_at.map(|t| int(t.0)).transpose()?,
+                holder.and_then(|h| h.driver_epoch).map(int).transpose()?,
+            ],
+        )
+        .map_err(|e| sql_err(&e))?;
+        if w.lease.is_some() {
+            let position = counter_next(tx, "lease_order")?;
+            let m = record.message_id;
+            tx.execute(
+                "INSERT INTO lanes (swarm, recipient, sender, position) VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT (swarm, recipient, sender) DO UPDATE SET position = excluded.position",
+                params![
+                    m.swarm.to_string(),
+                    record.recipient.as_str(),
+                    record.sender.as_str(),
+                    int(position)?
+                ],
+            )
+            .map_err(|e| sql_err(&e))?;
+        }
+        faults.check(points::APPLY_AFTER_CAS)?;
+        let ctx = AuditCtx {
+            at: w.at,
+            swarm: Some(&record.message_id.swarm),
+            delivery: Some(&w.delivery_id),
+        };
+        push_audit(tx, ctx, &w.audit)?;
+        faults.check(points::APPLY_AFTER_AUDIT)?;
+    }
+    Ok(())
+}
+
+/// The compare-and-set policy write of [`ControlStore::commit_policy`], inside a
+/// caller's transaction (also used by `member.terminate` `stop_all`).
+pub(crate) fn commit_policy_in(
+    tx: &Transaction<'_>,
+    faults: &dyn FaultInjector,
+    policy: &PolicyRecord,
+    at: WallMs,
+    by: &PrincipalRef,
+) -> Result<(), StoreError> {
+    let current: Option<i64> = tx
+        .query_row(
+            "SELECT revision FROM policies WHERE swarm_id = ?1",
+            [policy.swarm.to_string()],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| sql_err(&e))?;
+    let current = current.map(uint).transpose()?.unwrap_or(0);
+    if current.checked_add(1) != Some(policy.revision) {
+        return Err(StoreError::Conflict);
+    }
+    faults.check(points::POLICY_AFTER_CAS)?;
+    tx.execute(
+        "INSERT INTO policies (swarm_id, revision, digest, policy_digest, policy, committed_at,
+           committed_by)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+         ON CONFLICT (swarm_id) DO UPDATE SET revision = excluded.revision,
+           digest = excluded.digest, policy_digest = excluded.policy_digest,
+           policy = excluded.policy, committed_at = excluded.committed_at,
+           committed_by = excluded.committed_by",
+        params![
+            policy.swarm.to_string(),
+            int(policy.revision)?,
+            policy.digest,
+            policy.policy_digest,
+            policy.policy,
+            int(policy.committed_at.0)?,
+            principal(by)
+        ],
+    )
+    .map_err(|e| sql_err(&e))?;
+    push_audit(
+        tx,
+        AuditCtx {
+            at,
+            swarm: Some(&policy.swarm),
+            delivery: None,
+        },
+        &AuditEvent {
+            kind: "policy.committed",
+            detail: format!("{} revision {}", policy.swarm, policy.revision),
+        },
+    )?;
+    Ok(())
+}
+
+/// The compare-and-set epoch write of [`ControlStore::bind_session`], inside a
+/// caller's transaction (also used by intent-completing binds).
+pub(crate) fn bind_session_in(
+    tx: &Transaction<'_>,
+    faults: &dyn FaultInjector,
+    session: &SessionRecord,
+    at: WallMs,
+) -> Result<(), StoreError> {
+    let current =
+        current_session_of(tx, &session.swarm, &session.member)?.map_or(0, |s| s.epoch.get());
+    if current.checked_add(1) != Some(session.epoch.get()) {
+        return Err(StoreError::Conflict);
+    }
+    // The new epoch is the revocation: the previous session stays readable
+    // but is no longer current.
+    let inserted = tx
+        .execute(
+            "INSERT INTO sessions (session_id, swarm_id, member, epoch, driver, binding)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT DO NOTHING",
+            params![
+                session.session_id.to_string(),
+                session.swarm.to_string(),
+                session.member.as_str(),
+                int(session.epoch.get())?,
+                session.driver.to_string(),
+                session.binding
+            ],
+        )
+        .map_err(|e| sql_err(&e))?;
+    if inserted != 1 {
+        return Err(StoreError::Conflict);
+    }
+    faults.check(points::BIND_AFTER_EPOCH)?;
+    push_audit(
+        tx,
+        AuditCtx {
+            at,
+            swarm: Some(&session.swarm),
+            delivery: None,
+        },
+        &AuditEvent {
+            kind: "session.bound",
+            detail: format!("{} epoch {}", session.member, session.epoch.get()),
+        },
+    )?;
+    Ok(())
 }
 
 // ---------------------------------------------------------------- principals
@@ -1885,6 +1951,21 @@ pub fn create_v6_database(dir: &Path) -> Result<PathBuf, StoreError> {
         conn.execute_batch(migration).map_err(|e| sql_err(&e))?;
     }
     conn.execute_batch("PRAGMA user_version=6")
+        .map_err(|e| sql_err(&e))?;
+    Ok(path)
+}
+
+/// Creates `<dir>/ledger.sqlite3` with exactly the v7 schema (the last before
+/// lineage, proposals, spawn history and intents), for migration tests. Test fixtures only.
+#[cfg(feature = "test-fixtures")]
+pub fn create_v7_database(dir: &Path) -> Result<PathBuf, StoreError> {
+    let path = dir.join(DB_FILE);
+    create_owner_only(&path).map_err(|_| StoreError::Unavailable)?;
+    let conn = Connection::open(&path).map_err(|e| sql_err(&e))?;
+    for migration in schema::MIGRATIONS.get(..7).unwrap_or_default() {
+        conn.execute_batch(migration).map_err(|e| sql_err(&e))?;
+    }
+    conn.execute_batch("PRAGMA user_version=7")
         .map_err(|e| sql_err(&e))?;
     Ok(path)
 }
