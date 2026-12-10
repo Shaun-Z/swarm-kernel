@@ -414,7 +414,7 @@ mod tests {
             pragmas["user_version"],
             format!("Integer({SCHEMA_VERSION})")
         );
-        assert_eq!(SCHEMA_VERSION, 5);
+        assert_eq!(SCHEMA_VERSION, 6);
         use swarm_kernel_core::traits::{ControlStore, OutboxStore, PrincipalRef, PrincipalStore};
         assert!(store.swarm(&SWARM.parse().unwrap()).unwrap().is_some());
         assert!(store.delivery(&D1.parse().unwrap()).unwrap().is_some());
@@ -1237,5 +1237,87 @@ mod tests {
             assert_eq!(ok["message_id"]["origin_seq"], json!(last + 1), "run {run}");
             check_invariants(&db, None);
         }
+    }
+    /// A v5 database migrates to v6: every Swarm gets the record of a never-switched
+    /// Swarm (native, off, revision 0) registered at its earliest audit time, earlier
+    /// operations carry no request digest, and earlier deliveries no driver epoch.
+    #[test]
+    fn a_v5_database_migrates_to_v6_with_native_authority_records() {
+        use swarm_kernel_core::authority::{Authority, NativeMode};
+        use swarm_kernel_core::traits::{
+            AuthorityStore, ControlStore, OperationKey, OutboxStore, PrincipalRef,
+        };
+        const OTHER: &str = "swarm_1123456789ABCDEFGHJKMNPQRS";
+        const OP: &str = "op_0123456789ABCDEFGHJKMNPQRS";
+        let dir = temp_store_dir().unwrap();
+        let _guard = DirGuard(dir.clone());
+        let path = swarm_kernel_store::create_v5_database(&dir).unwrap();
+        let c = Connection::open(&path).unwrap();
+        c.execute_batch(&format!(
+            "PRAGMA foreign_keys=OFF;
+             INSERT INTO swarms VALUES ('{SWARM}', 'proj_0123456789ABCDEFGHJKMNPQRS', 'loc', 'team');
+             INSERT INTO swarms VALUES ('{OTHER}', 'proj_0123456789ABCDEFGHJKMNPQRS', 'loc', 'team-2');
+             INSERT INTO seqs VALUES ('{SWARM}', '{NODE}', 1);
+             INSERT INTO messages VALUES ('{SWARM}', '{NODE}', 1, '{D1}', {NOW}, X'7B7D');
+             INSERT INTO deliveries VALUES ('{D1}', '{SWARM}', '{NODE}', 1, 'alice', 'bob',
+               'queued', 0, 0, 0, NULL, 0, {}, 1, NULL);
+             INSERT INTO audit (at, swarm, delivery_id, kind, detail)
+               VALUES ({NOW}, '{SWARM}', '{D1}', 'message.admitted', '');
+             INSERT INTO audit (at, swarm, delivery_id, kind, detail)
+               VALUES ({early}, '{SWARM}', NULL, 'swarm.registered', '');
+             INSERT INTO operations VALUES ('{OP}', 'swarm.register', 'r1', X'{d}', X'7B7D', {NOW});",
+            NOW + 1_800_000,
+            early = NOW - 5,
+            d = "AB".repeat(32)
+        ))
+        .unwrap();
+        drop(c);
+        assert_eq!(
+            SqliteStore::open_with(&dir, Arc::new(NoFaults), false).err(),
+            Some(OpenError::NeedsMigration(5))
+        );
+        let store = SqliteStore::open(&dir, Arc::new(NoFaults)).unwrap();
+        let pragmas: BTreeMap<String, String> = store.pragmas().unwrap().into_iter().collect();
+        assert_eq!(pragmas["user_version"], "Integer(6)");
+        let a = store.authority(&SWARM.parse().unwrap()).unwrap().unwrap();
+        assert_eq!(
+            (a.authority, a.native_mode, a.mode_revision, a.driver_epoch),
+            (Authority::Native, NativeMode::Off, 0, 0)
+        );
+        assert_eq!(
+            (
+                a.worker_generation,
+                a.placement_revision,
+                a.registration_revision
+            ),
+            (0, 0, 0)
+        );
+        assert_eq!((a.registered_at.0, a.lineage_revision), (NOW - 5, 0));
+        assert!(a.transition.is_none() && a.registration.is_none() && a.placement.is_none());
+        let b = store.authority(&OTHER.parse().unwrap()).unwrap().unwrap();
+        assert_eq!(b.registered_at.0, 0, "no audit row: registered at 0");
+        assert_eq!(
+            store.last_transition(&SWARM.parse().unwrap()).unwrap(),
+            None
+        );
+        let op = store
+            .operation(&OperationKey {
+                principal: PrincipalRef::Operator(OP.parse().unwrap()),
+                method: "swarm.register",
+                operation_id: "r1".parse().unwrap(),
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(op.request_digest, None);
+        assert_eq!(
+            store
+                .delivery(&D1.parse().unwrap())
+                .unwrap()
+                .unwrap()
+                .lease_holder,
+            None
+        );
+        drop(store);
+        check_invariants(&path, None);
     }
 }

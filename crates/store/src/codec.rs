@@ -59,9 +59,11 @@ impl Row {
         let holder: Option<String> = r.get(10).map_err(g)?;
         let holder = holder
             .map(|h| -> Result<DriverRef, StoreError> {
+                let driver_epoch: Option<i64> = r.get(14).map_err(g)?;
                 Ok(DriverRef {
                     driver: parse::<DriverId>(&h)?,
                     idempotent_deliver: flag(11)?,
+                    driver_epoch: driver_epoch.map(uint).transpose()?,
                 })
             })
             .transpose()?;

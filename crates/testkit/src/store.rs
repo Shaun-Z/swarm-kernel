@@ -7,6 +7,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+use swarm_kernel_core::authority::{
+    AuthorityRecord, Registration, TransitionPhase, TransitionRecord,
+};
 use swarm_kernel_core::delivery::{DeliveryState, DeliveryStatus, lease_open_after};
 use swarm_kernel_core::fingerprint::Fingerprint;
 use swarm_kernel_core::ids::{
@@ -14,10 +17,10 @@ use swarm_kernel_core::ids::{
     SwarmId, TeamId,
 };
 use swarm_kernel_core::traits::{
-    Admission, AdmitOutcome, AuditEvent, ControlStore, DeliveryRecord, FaultInjector, LedgerStore,
-    MessageStore, NoFaults, OperationKey, OperationRecord, OutboxStore, PolicyRecord,
-    PrincipalRecord, PrincipalRef, PrincipalStore, PruneReport, QueueLimits, SessionRecord,
-    StoreError, StoredMessage, SwarmRecord, TransitionWrite, WallMs,
+    Admission, AdmitOutcome, AttachWrite, AuditEvent, AuthorityStore, ControlStore, DeliveryRecord,
+    FaultInjector, LedgerStore, MessageStore, NoFaults, OperationKey, OperationRecord, OutboxStore,
+    PolicyRecord, PrincipalRecord, PrincipalRef, PrincipalStore, PruneReport, QueueLimits,
+    SessionRecord, StoreError, StoredMessage, SwarmRecord, TransitionWrite, WallMs,
 };
 
 mod shadow;
@@ -36,6 +39,10 @@ pub mod points {
     pub const SHADOW_WINDOW: &str = "store.shadow_window";
     pub const SHADOW_RECORD: &str = "store.shadow_record";
     pub const SHADOW_PRUNE: &str = "store.shadow_prune";
+    pub const ATTACH: &str = "store.attach";
+    pub const AUTHORITY_AUDIT: &str = "store.authority_audit";
+    /// The authority write points (SPEC §14.2, store v6).
+    pub const AUTHORITY: [&str; 3] = [REGISTER_SWARM, ATTACH, AUTHORITY_AUDIT];
     /// The shadow write points (SPEC §13).
     pub const SHADOW: [&str; 3] = [SHADOW_WINDOW, SHADOW_RECORD, SHADOW_PRUNE];
     pub const ALL: [&str; 8] = [
@@ -108,6 +115,27 @@ pub struct Tables {
     principals: BTreeMap<PrincipalRef, Principal>,
     node_id: Option<NodeId>,
     shadow: shadow::ShadowTables,
+    /// Authority records (SPEC §14.2), with their open switch.
+    authority: BTreeMap<SwarmId, AuthorityRecord>,
+    /// Swarms whose record a fixture made unreadable.
+    unreadable_authority: BTreeSet<SwarmId>,
+    /// Closed switch records per Swarm, in insertion order.
+    transitions: Vec<(SwarmId, TransitionRecord)>,
+}
+
+/// The authority record of a registered Swarm; corrupt when it is missing, made
+/// unreadable or inconsistent (fail closed, as the SQLite store).
+fn authority_of(t: &Tables, swarm: &SwarmId) -> Result<Option<AuthorityRecord>, StoreError> {
+    if !t.swarms.contains_key(swarm) {
+        return Ok(None);
+    }
+    if t.unreadable_authority.contains(swarm) {
+        return Err(StoreError::Corrupt);
+    }
+    match t.authority.get(swarm) {
+        Some(r) if r.is_consistent() => Ok(Some(r.clone())),
+        _ => Err(StoreError::Corrupt),
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -253,8 +281,35 @@ impl MemoryStore {
         self.t.sessions.insert(session.session_id, session);
     }
 
+    /// Inserts the Swarm with the record of a never-switched Swarm, unless it has one.
     pub fn seed_swarm(&mut self, swarm: SwarmRecord) {
+        self.t
+            .authority
+            .entry(swarm.swarm_id)
+            .or_insert_with(|| AuthorityRecord::registered(swarm.swarm_id, WallMs(0), None));
         self.t.swarms.insert(swarm.swarm_id, swarm);
+    }
+
+    /// Replaces the Swarm's authority record exactly as given (test-only: the only way
+    /// a fixture gets a `kernel` Swarm before P3-10).
+    pub fn seed_authority(&mut self, record: AuthorityRecord) {
+        self.t.unreadable_authority.remove(&record.swarm);
+        self.t.authority.insert(record.swarm, record);
+    }
+
+    /// Records a closed switch (fixtures for `last_transition`).
+    pub fn seed_transition(&mut self, swarm: SwarmId, t: TransitionRecord) {
+        self.t.transitions.push((swarm, t));
+    }
+
+    /// Deletes the Swarm's record, leaving it registered (missing-row case).
+    pub fn remove_authority(&mut self, swarm: &SwarmId) {
+        self.t.authority.remove(swarm);
+    }
+
+    /// Makes the Swarm's record unreadable (corrupt-row case).
+    pub fn corrupt_authority(&mut self, swarm: SwarmId) {
+        self.t.unreadable_authority.insert(swarm);
     }
 
     pub fn seed_policy(&mut self, policy: PolicyRecord) {
@@ -282,6 +337,18 @@ pub fn prune_detail(report: &PruneReport) -> String {
         .map(|(s, n, lo, hi)| format!("{s}/{n}:{}-{}", lo.get(), hi.get()))
         .collect();
     format!("{} messages; {}", report.messages, ranges.join(", "))
+}
+
+/// See the SQLite `upsert_operation`: same params replace, different params conflict.
+fn upsert_operation(t: &mut Tables, op: OperationRecord) -> Result<(), StoreError> {
+    if t.operations
+        .get(&op.key)
+        .is_some_and(|old| old.params_digest != op.params_digest)
+    {
+        return Err(StoreError::Conflict);
+    }
+    t.operations.insert(op.key.clone(), op);
+    Ok(())
 }
 
 fn record_operation(t: &mut Tables, op: OperationRecord) -> Result<(), StoreError> {
@@ -613,6 +680,62 @@ impl OutboxStore for MemoryStore {
     }
 }
 
+impl AuthorityStore for MemoryStore {
+    fn authority(&self, swarm: &SwarmId) -> Result<Option<AuthorityRecord>, StoreError> {
+        authority_of(self.read()?, swarm)
+    }
+
+    fn last_transition(&self, swarm: &SwarmId) -> Result<Option<TransitionRecord>, StoreError> {
+        Ok(self
+            .read()?
+            .transitions
+            .iter()
+            .filter(|(s, t)| s == swarm && t.phase == TransitionPhase::Committed)
+            .max_by_key(|(_, t)| (t.committed_at, t.transition_id))
+            .map(|(_, t)| t.clone()))
+    }
+
+    fn attach(&mut self, w: AttachWrite) -> Result<(), StoreError> {
+        self.write(points::ATTACH, |t| {
+            let current = authority_of(t, &w.swarm)?.ok_or(StoreError::Conflict)?;
+            let unchanged = current.driver_epoch == w.expected_driver_epoch
+                && current.worker_generation == w.expected_worker_generation
+                && current.mode_revision == w.expected_mode_revision;
+            if !unchanged || w.driver_epoch <= current.driver_epoch {
+                return Err(StoreError::Conflict);
+            }
+            let record = t.authority.get_mut(&w.swarm).ok_or(StoreError::Conflict)?;
+            record.driver_epoch = w.driver_epoch;
+            record.worker_generation = w.worker_generation;
+            t.audit.push(AuditRow {
+                at: w.operation.at,
+                swarm: Some(w.swarm),
+                delivery: None,
+                event: w.audit,
+            });
+            upsert_operation(t, w.operation)
+        })
+    }
+
+    fn authority_audit(
+        &mut self,
+        swarm: &SwarmId,
+        audit: AuditEvent,
+        at: WallMs,
+    ) -> Result<(), StoreError> {
+        self.write(points::AUTHORITY_AUDIT, |t| {
+            authority_of(t, swarm)?.ok_or(StoreError::Conflict)?;
+            t.audit.push(AuditRow {
+                at,
+                swarm: Some(*swarm),
+                delivery: None,
+                event: audit,
+            });
+            Ok(())
+        })
+    }
+}
+
 impl ControlStore for MemoryStore {
     fn operation(&self, key: &OperationKey) -> Result<Option<OperationRecord>, StoreError> {
         Ok(self.read()?.operations.get(key).cloned())
@@ -651,6 +774,7 @@ impl ControlStore for MemoryStore {
     fn register_swarm(
         &mut self,
         swarm: SwarmRecord,
+        registration: Option<Registration>,
         scope_to: PrincipalRef,
         operation: OperationRecord,
     ) -> Result<(), StoreError> {
@@ -682,6 +806,10 @@ impl ControlStore for MemoryStore {
                 "swarm.registered",
                 swarm.swarm_id.to_string(),
             ));
+            t.authority.insert(
+                swarm.swarm_id,
+                AuthorityRecord::registered(swarm.swarm_id, operation.at, registration),
+            );
             t.swarms.insert(swarm.swarm_id, swarm);
             record_operation(t, operation)
         })
@@ -988,6 +1116,7 @@ mod tests {
         DriverRef {
             driver: DriverId::from_u128(7),
             idempotent_deliver: false,
+            driver_epoch: None,
         }
     }
 

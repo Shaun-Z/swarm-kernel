@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use swarm_kernel_core::authority::{AuthorityRecord, TransitionRecord};
 use swarm_kernel_core::ids::{MemberId, SwarmId};
 use swarm_kernel_core::traits::{
     DeliveryRecord, FaultInjector, OperationRecord, PolicyRecord, SessionRecord, SwarmRecord,
@@ -54,6 +55,19 @@ pub trait FixtureStore: Store + Sized {
         window: &swarm_kernel_core::ids::WindowId,
         row: swarm_kernel_core::shadow::CaptureRow,
     ) -> Result<(), String>;
+    /// Replaces a Swarm's authority record and its open switch exactly as given
+    /// (0.3 fixtures: the only way a test gets a `kernel` Swarm before P3-10).
+    fn seed_authority(&mut self, r: AuthorityRecord) -> Result<(), String>;
+    /// Records a closed switch (`last_transition` fixtures).
+    fn seed_transition(&mut self, swarm: &SwarmId, t: TransitionRecord) -> Result<(), String>;
+    /// Deletes a registered Swarm's authority record (fail-closed fixtures).
+    fn remove_authority(&mut self, swarm: &SwarmId) -> Result<(), String>;
+    /// Makes a registered Swarm's authority record unreadable (fail-closed fixtures).
+    fn corrupt_authority(&mut self, swarm: &SwarmId) -> Result<(), String>;
+    /// The backend's failpoint for a SQLite write point name: the point itself, or
+    /// for the memory store the write method it belongs to (any fault inside a
+    /// memory transaction rolls all of it back). `None` for unknown names.
+    fn write_point(name: &str) -> Option<&'static str>;
     /// Every row, for before/after comparisons.
     fn snapshot_text(&self) -> String;
     /// Every delivery, control and audit row: neither principals nor shadow rows.
@@ -82,7 +96,48 @@ impl Drop for DirGuard {
     }
 }
 
+/// Every named SQLite write point, by name.
+fn sql_point(name: &str) -> Option<&'static str> {
+    sql_points::WRITE_POINTS
+        .iter()
+        .chain(sql_points::SHADOW_WRITE_POINTS.iter())
+        .chain(sql_points::AUTHORITY_WRITE_POINTS.iter())
+        .copied()
+        .find(|p| *p == name)
+}
+
 impl FixtureStore for MemoryStore {
+    fn seed_authority(&mut self, r: AuthorityRecord) -> Result<(), String> {
+        MemoryStore::seed_authority(self, r);
+        Ok(())
+    }
+    fn seed_transition(&mut self, swarm: &SwarmId, t: TransitionRecord) -> Result<(), String> {
+        MemoryStore::seed_transition(self, *swarm, t);
+        Ok(())
+    }
+    fn remove_authority(&mut self, swarm: &SwarmId) -> Result<(), String> {
+        MemoryStore::remove_authority(self, swarm);
+        Ok(())
+    }
+    fn corrupt_authority(&mut self, swarm: &SwarmId) -> Result<(), String> {
+        MemoryStore::corrupt_authority(self, *swarm);
+        Ok(())
+    }
+    fn write_point(name: &str) -> Option<&'static str> {
+        let sql = sql_point(name)?;
+        crate::store::points::ALL
+            .iter()
+            .chain(crate::store::points::SHADOW.iter())
+            .chain(crate::store::points::AUTHORITY.iter())
+            .copied()
+            .filter(|p| {
+                sql == *p
+                    || sql
+                        .strip_prefix(*p)
+                        .is_some_and(|rest| rest.starts_with('.'))
+            })
+            .max_by_key(|p| p.len())
+    }
     fn create(faults: Arc<Failpoints>) -> Result<Self, String> {
         Ok(MemoryStore::new(faults))
     }
@@ -272,6 +327,21 @@ impl FixtureStore for SqliteStore {
     }
     fn temp_dir(&self) -> Option<PathBuf> {
         self.dir().map(Path::to_path_buf)
+    }
+    fn seed_authority(&mut self, r: AuthorityRecord) -> Result<(), String> {
+        SqliteStore::seed_authority(self, &r).map_err(err)
+    }
+    fn seed_transition(&mut self, swarm: &SwarmId, t: TransitionRecord) -> Result<(), String> {
+        SqliteStore::seed_transition(self, swarm, &t).map_err(err)
+    }
+    fn remove_authority(&mut self, swarm: &SwarmId) -> Result<(), String> {
+        SqliteStore::remove_authority(self, swarm).map_err(err)
+    }
+    fn corrupt_authority(&mut self, swarm: &SwarmId) -> Result<(), String> {
+        SqliteStore::corrupt_authority(self, swarm).map_err(err)
+    }
+    fn write_point(name: &str) -> Option<&'static str> {
+        sql_point(name)
     }
     fn set_corrupt(&mut self, faults: &Failpoints, on: bool) {
         if on {

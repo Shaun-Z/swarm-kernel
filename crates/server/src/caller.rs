@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 
 use swarm_kernel_core::ids::{DriverId, ObserverId, OperatorId, SwarmId};
 use swarm_kernel_core::traits::PrincipalRef;
-use swarm_kernel_proto::handshake::{ClientRole, PrincipalKind};
+use swarm_kernel_proto::handshake::{ClientRole, PrincipalKind, Version};
 use swarm_kernel_proto::preauth::Authenticated;
 
 /// Who is calling, as established by `auth` (SPEC §5).
@@ -19,7 +19,17 @@ pub struct Caller {
     /// The principal's credential epoch at authentication; re-validated on every
     /// request when set (SPEC §12.2). `None` only for in-process callers in tests.
     pub credential_epoch: Option<u64>,
+    /// The session's negotiated protocol version (0.2 for in-process callers unless
+    /// set): 0.3 rules apply only from 0.3 (SPEC §14.1).
+    pub version: Version,
+    /// The transport connection the request arrived on. A Driver attachment belongs
+    /// to one connection (SPEC §14.2); `None` (in-process callers) is never attached.
+    pub connection: Option<ConnectionId>,
 }
+
+/// Identifies one transport connection for the lifetime of the process; never reused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ConnectionId(pub u64);
 
 impl Caller {
     pub fn operator(id: OperatorId, scopes: impl IntoIterator<Item = SwarmId>) -> Self {
@@ -28,6 +38,8 @@ impl Caller {
             scopes: scopes.into_iter().collect(),
             idempotent_deliver: false,
             credential_epoch: None,
+            version: Version::V0_2,
+            connection: None,
         }
     }
 
@@ -41,6 +53,8 @@ impl Caller {
             scopes: scopes.into_iter().collect(),
             idempotent_deliver,
             credential_epoch: None,
+            version: Version::V0_2,
+            connection: None,
         }
     }
 
@@ -50,6 +64,8 @@ impl Caller {
             scopes: scopes.into_iter().collect(),
             idempotent_deliver: false,
             credential_epoch: None,
+            version: Version::V0_2,
+            connection: None,
         }
     }
 
@@ -80,6 +96,19 @@ impl Caller {
             )),
             _ => None,
         }
+        .map(|caller| caller.at(auth.version))
+    }
+
+    /// The same caller in a session negotiated at `version`.
+    pub fn at(mut self, version: Version) -> Self {
+        self.version = version;
+        self
+    }
+
+    /// The same caller on connection `connection`.
+    pub fn on(mut self, connection: ConnectionId) -> Self {
+        self.connection = Some(connection);
+        self
     }
 
     pub fn role(&self) -> ClientRole {

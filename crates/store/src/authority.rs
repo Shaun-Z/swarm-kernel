@@ -1,0 +1,411 @@
+//! The per-Swarm authority record and switch records (SPEC §14.2, store v6).
+//!
+//! Every value is validated on read: an unknown name, an out-of-range integer, a
+//! half-present optional group or a missing row of a registered Swarm is
+//! [`StoreError::Corrupt`], so every caller refuses (fail closed).
+
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use swarm_kernel_core::authority::{
+    AuthMethod, Authority, AuthorityRecord, NativeMode, Placement, Registration, TransitionPhase,
+    TransitionRecord,
+};
+use swarm_kernel_core::ids::{MAX_SAFE_INTEGER, OperationId, SwarmId, TransitionId};
+use swarm_kernel_core::traits::{
+    AttachWrite, AuditEvent, AuthorityStore, FaultInjector, StoreError, WallMs,
+};
+
+use crate::codec::{corrupt, int, parse, sql_err, uint};
+use crate::{AuditCtx, SqliteStore, points, push_audit, upsert_operation};
+
+fn ranged(value: i64) -> Result<u64, StoreError> {
+    let v = uint(value)?;
+    if v <= MAX_SAFE_INTEGER {
+        Ok(v)
+    } else {
+        Err(corrupt())
+    }
+}
+
+fn pair(a: Option<String>, b: Option<String>) -> Result<Option<(String, String)>, StoreError> {
+    match (a, b) {
+        (Some(a), Some(b)) => Ok(Some((a, b))),
+        (None, None) => Ok(None),
+        _ => Err(corrupt()),
+    }
+}
+
+/// Inserts the record of a newly registered Swarm (inside the registration
+/// transaction).
+pub(crate) fn insert(tx: &Transaction<'_>, r: &AuthorityRecord) -> Result<(), StoreError> {
+    let (rp, rw, rt) = match &r.registration {
+        Some(g) => (
+            Some(g.project_ref.as_str()),
+            Some(g.workspace_ref.as_str()),
+            Some(g.team_title.as_str()),
+        ),
+        None => (None, None, None),
+    };
+    let (pp, pw) = match &r.placement {
+        Some(p) => (Some(p.project_ref.as_str()), Some(p.workspace_ref.as_str())),
+        None => (None, None),
+    };
+    tx.execute(
+        "INSERT INTO swarm_authority (swarm_id, authority, native_mode, mode_revision,
+            driver_epoch, worker_generation, placement_revision, placement_project,
+            placement_workspace, registration_project, registration_workspace,
+            registration_title, registration_revision, registered_at, lineage_revision)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+        params![
+            r.swarm.to_string(),
+            r.authority.as_str(),
+            r.native_mode.as_str(),
+            int(r.mode_revision)?,
+            int(r.driver_epoch)?,
+            int(r.worker_generation)?,
+            int(r.placement_revision)?,
+            pp,
+            pw,
+            rp,
+            rw,
+            rt,
+            int(r.registration_revision)?,
+            int(r.registered_at.0)?,
+            int(r.lineage_revision)?,
+        ],
+    )
+    .map_err(|e| sql_err(&e))
+    .map(drop)
+}
+
+type TransitionRow = (
+    String,
+    String,
+    String,
+    String,
+    String,
+    i64,
+    i64,
+    Option<i64>,
+    Option<String>,
+);
+
+const TRANSITION_COLUMNS: &str = "transition_id, operation_id, from_authority, to_authority,
+    phase, started_at, drain_deadline, committed_at, auth_method";
+
+fn transition_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<TransitionRow> {
+    Ok((
+        r.get(0)?,
+        r.get(1)?,
+        r.get(2)?,
+        r.get(3)?,
+        r.get(4)?,
+        r.get(5)?,
+        r.get(6)?,
+        r.get(7)?,
+        r.get(8)?,
+    ))
+}
+
+fn transition(row: TransitionRow) -> Result<TransitionRecord, StoreError> {
+    let (id, op, from, to, phase, started, deadline, committed, auth) = row;
+    Ok(TransitionRecord {
+        transition_id: parse::<TransitionId>(&id)?,
+        operation_id: OperationId::parse(&op).map_err(|_| corrupt())?,
+        from: Authority::parse(&from).ok_or_else(corrupt)?,
+        to: Authority::parse(&to).ok_or_else(corrupt)?,
+        phase: TransitionPhase::parse(&phase).ok_or_else(corrupt)?,
+        started_at: WallMs(ranged(started)?),
+        drain_deadline: WallMs(ranged(deadline)?),
+        committed_at: committed.map(ranged).transpose()?.map(WallMs),
+        auth_method: auth
+            .map(|a| AuthMethod::parse(&a).ok_or_else(corrupt))
+            .transpose()?,
+    })
+}
+
+fn open_transition(
+    c: &Connection,
+    swarm: &SwarmId,
+) -> Result<Option<TransitionRecord>, StoreError> {
+    let mut stmt = c
+        .prepare(&format!(
+            "SELECT {TRANSITION_COLUMNS} FROM swarm_transitions
+             WHERE swarm_id = ?1 AND phase IN ('fencing_in', 'draining_out')"
+        ))
+        .map_err(|e| sql_err(&e))?;
+    let rows = stmt
+        .query_map([swarm.to_string()], transition_row)
+        .map_err(|e| sql_err(&e))?;
+    let mut open = Vec::new();
+    for row in rows {
+        open.push(transition(row.map_err(|e| sql_err(&e))?)?);
+    }
+    // The unique index allows one; anything else is not a state we can act on.
+    match open.len() {
+        0 => Ok(None),
+        1 => Ok(open.pop()),
+        _ => Err(corrupt()),
+    }
+}
+
+type AuthorityRow = (
+    String,
+    String,
+    i64,
+    i64,
+    i64,
+    i64,
+    [Option<String>; 5],
+    i64,
+    i64,
+    i64,
+);
+
+/// The record of `swarm`; `None` if the Swarm is not registered, corrupt if it is
+/// registered without a valid record.
+pub(crate) fn read(c: &Connection, swarm: &SwarmId) -> Result<Option<AuthorityRecord>, StoreError> {
+    let registered: Option<String> = c
+        .query_row(
+            "SELECT swarm_id FROM swarms WHERE swarm_id = ?1",
+            [swarm.to_string()],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| sql_err(&e))?;
+    if registered.is_none() {
+        return Ok(None);
+    }
+    let row: Option<AuthorityRow> = c
+        .query_row(
+            "SELECT authority, native_mode, mode_revision, driver_epoch, worker_generation,
+                placement_revision, placement_project, placement_workspace,
+                registration_project, registration_workspace, registration_title,
+                registration_revision, registered_at, lineage_revision
+             FROM swarm_authority WHERE swarm_id = ?1",
+            [swarm.to_string()],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    [r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?],
+                    r.get(11)?,
+                    r.get(12)?,
+                    r.get(13)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(|e| sql_err(&e))?;
+    let (authority, mode, revision, epoch, generation, placement_revision, refs, reg_rev, at, lin) =
+        row.ok_or_else(corrupt)?;
+    let [pp, pw, rp, rw, rt] = refs;
+    let placement = pair(pp, pw)?.map(|(project_ref, workspace_ref)| Placement {
+        project_ref,
+        workspace_ref,
+    });
+    let registration = match (rp, rw, rt) {
+        (Some(project_ref), Some(workspace_ref), Some(team_title)) => Some(Registration {
+            project_ref,
+            workspace_ref,
+            team_title,
+        }),
+        (None, None, None) => None,
+        _ => return Err(corrupt()),
+    };
+    let record = AuthorityRecord {
+        swarm: *swarm,
+        authority: Authority::parse(&authority).ok_or_else(corrupt)?,
+        native_mode: NativeMode::parse(&mode).ok_or_else(corrupt)?,
+        mode_revision: ranged(revision)?,
+        driver_epoch: ranged(epoch)?,
+        worker_generation: ranged(generation)?,
+        placement_revision: ranged(placement_revision)?,
+        placement,
+        transition: open_transition(c, swarm)?,
+        registration,
+        registration_revision: ranged(reg_rev)?,
+        registered_at: WallMs(ranged(at)?),
+        lineage_revision: ranged(lin)?,
+    };
+    if record.is_consistent() {
+        Ok(Some(record))
+    } else {
+        Err(corrupt())
+    }
+}
+
+fn attach_in(
+    tx: &Transaction<'_>,
+    faults: &dyn FaultInjector,
+    w: &AttachWrite,
+) -> Result<(), StoreError> {
+    let current = read(tx, &w.swarm)?.ok_or(StoreError::Conflict)?;
+    let unchanged = current.driver_epoch == w.expected_driver_epoch
+        && current.worker_generation == w.expected_worker_generation
+        && current.mode_revision == w.expected_mode_revision;
+    if !unchanged || w.driver_epoch <= current.driver_epoch {
+        return Err(StoreError::Conflict);
+    }
+    tx.execute(
+        "UPDATE swarm_authority SET driver_epoch = ?2, worker_generation = ?3
+         WHERE swarm_id = ?1",
+        params![
+            w.swarm.to_string(),
+            int(w.driver_epoch)?,
+            int(w.worker_generation)?
+        ],
+    )
+    .map_err(|e| sql_err(&e))?;
+    faults.check(points::ATTACH_AFTER_CAS)?;
+    let ctx = AuditCtx {
+        at: w.operation.at,
+        swarm: Some(&w.swarm),
+        delivery: None,
+    };
+    push_audit(tx, ctx, &w.audit)?;
+    faults.check(points::ATTACH_AFTER_AUDIT)?;
+    upsert_operation(tx, &w.operation)
+}
+
+impl AuthorityStore for SqliteStore {
+    fn authority(&self, swarm: &SwarmId) -> Result<Option<AuthorityRecord>, StoreError> {
+        self.read(|c| read(c, swarm))
+    }
+
+    fn last_transition(&self, swarm: &SwarmId) -> Result<Option<TransitionRecord>, StoreError> {
+        self.read(|c| {
+            c.query_row(
+                &format!(
+                    "SELECT {TRANSITION_COLUMNS} FROM swarm_transitions
+                     WHERE swarm_id = ?1 AND phase = 'committed'
+                     ORDER BY committed_at DESC, transition_id DESC LIMIT 1"
+                ),
+                [swarm.to_string()],
+                transition_row,
+            )
+            .optional()
+            .map_err(|e| sql_err(&e))?
+            .map(transition)
+            .transpose()
+        })
+    }
+
+    fn attach(&mut self, write: AttachWrite) -> Result<(), StoreError> {
+        self.write(points::ATTACH, points::ATTACH_COMMIT, |tx, faults| {
+            attach_in(tx, faults, &write)
+        })
+    }
+
+    fn authority_audit(
+        &mut self,
+        swarm: &SwarmId,
+        audit: AuditEvent,
+        at: WallMs,
+    ) -> Result<(), StoreError> {
+        self.write(
+            points::AUTHORITY_AUDIT,
+            points::AUTHORITY_AUDIT_COMMIT,
+            |tx, _| {
+                read(tx, swarm)?.ok_or(StoreError::Conflict)?;
+                let ctx = AuditCtx {
+                    at,
+                    swarm: Some(swarm),
+                    delivery: None,
+                };
+                push_audit(tx, ctx, &audit)
+            },
+        )
+    }
+}
+
+#[cfg(feature = "test-fixtures")]
+impl SqliteStore {
+    /// Replaces the Swarm's authority record and its open switch exactly as given
+    /// (test-only: the only way a fixture gets a `kernel` Swarm before P3-10).
+    pub fn seed_authority(&mut self, r: &AuthorityRecord) -> Result<(), StoreError> {
+        let tx = self.conn.transaction().map_err(|e| sql_err(&e))?;
+        tx.execute(
+            "DELETE FROM swarm_authority WHERE swarm_id = ?1",
+            [r.swarm.to_string()],
+        )
+        .map_err(|e| sql_err(&e))?;
+        tx.execute(
+            "DELETE FROM swarm_transitions WHERE swarm_id = ?1
+               AND phase IN ('fencing_in', 'draining_out')",
+            [r.swarm.to_string()],
+        )
+        .map_err(|e| sql_err(&e))?;
+        insert(&tx, r)?;
+        if let Some(t) = &r.transition {
+            insert_transition(&tx, &r.swarm, t)?;
+        }
+        tx.commit().map_err(|e| sql_err(&e))
+    }
+
+    /// Inserts a switch record exactly as given (test-only).
+    pub fn seed_transition(
+        &mut self,
+        swarm: &SwarmId,
+        t: &TransitionRecord,
+    ) -> Result<(), StoreError> {
+        let tx = self.conn.transaction().map_err(|e| sql_err(&e))?;
+        insert_transition(&tx, swarm, t)?;
+        tx.commit().map_err(|e| sql_err(&e))
+    }
+
+    /// Deletes the Swarm's authority record, leaving the Swarm registered
+    /// (test-only: the missing-row fail-closed case).
+    pub fn remove_authority(&mut self, swarm: &SwarmId) -> Result<(), StoreError> {
+        self.conn
+            .execute(
+                "DELETE FROM swarm_authority WHERE swarm_id = ?1",
+                [swarm.to_string()],
+            )
+            .map_err(|e| sql_err(&e))
+            .map(drop)
+    }
+
+    /// Overwrites one column of the Swarm's authority row with raw text
+    /// (test-only: the unreadable-row fail-closed case).
+    pub fn corrupt_authority(&mut self, swarm: &SwarmId) -> Result<(), StoreError> {
+        self.conn
+            .execute(
+                "UPDATE swarm_authority SET authority = 'kernel_primary' WHERE swarm_id = ?1",
+                [swarm.to_string()],
+            )
+            .map_err(|e| sql_err(&e))
+            .map(drop)
+    }
+}
+
+#[cfg(feature = "test-fixtures")]
+fn insert_transition(
+    tx: &Transaction<'_>,
+    swarm: &SwarmId,
+    t: &TransitionRecord,
+) -> Result<(), StoreError> {
+    tx.execute(
+        &format!(
+            "INSERT INTO swarm_transitions (swarm_id, {TRANSITION_COLUMNS})
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)"
+        ),
+        params![
+            swarm.to_string(),
+            t.transition_id.to_string(),
+            t.operation_id.as_str(),
+            t.from.as_str(),
+            t.to.as_str(),
+            t.phase.as_str(),
+            int(t.started_at.0)?,
+            int(t.drain_deadline.0)?,
+            t.committed_at.map(|c| int(c.0)).transpose()?,
+            t.auth_method.map(AuthMethod::as_str),
+        ],
+    )
+    .map_err(|e| sql_err(&e))
+    .map(drop)
+}

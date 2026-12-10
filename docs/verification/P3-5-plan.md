@@ -38,13 +38,15 @@ new TTLs.
 2. **Attachment harness**: multiple named connections per Swarm, `driver.attach`
    with worker generations/epochs, connection close, supersede, and assertions on
    `not_attached`/`attachment_revoked`/`epoch_advanced`.
-3. **Grant fixtures**: a test-only `seed_grant` behind the store's `test-fixtures`
-   feature: `{principal, kind, method or read set, swarm_id, operation_id?,
-   request_digest?, issued_at, expires_at, kernel_instance_id: current|stale}`. It
-   seeds a grant row without Argon2 and covers consumed, future-issued, over-900 s,
-   foreign-instance and read-set cases. The real CLI (Argon2, terminal, backoff,
-   approve, downgrade, receipt consume) stays a separate CLI harness; the
-   request-digest canonicalization is its own language-neutral vector.
+3. **Grant fixtures** (**decided #990**, lands with P3-8): a test-only `seed_grant`
+   behind the store's `test-fixtures` feature: `{principal, kind, method or read set,
+   swarm_id, operation_id?, request_digest?, issued_at, expires_at,
+   kernel_instance_id: current|stale}`. It seeds a grant row without Argon2 and covers
+   consumed, future-issued, over-900 s, foreign-instance and read-set cases. The
+   `test-fixtures` feature is never enabled in release builds and the release-hygiene
+   script must check that. The real CLI (Argon2, terminal, backoff, approve,
+   downgrade, receipt consume) stays a separate CLI harness; the request-digest
+   canonicalization is its own language-neutral vector.
 4. **Fake clock**: admission deadline (`never_bound`), lease TTL/lapse, switch
    `drain_timeout_ms`, proposal expiry (24 h), spawn rate window, grant TTL.
 5. **Transition fixture**: `swarm.mode.begin/settle/commit/abort`, manifest
@@ -125,7 +127,7 @@ Format: `id` — steps → expected. `R` = existing runner, `X` = needs extensio
 | `phase3-switch-abort` | abort `fencing_in`/`draining_out` | authority unchanged; `draining_out` reopens admission |
 | `phase3-switch-replay` | replay each begin/settle/commit/abort by `operation_id` | idempotent stored result |
 | `phase3-switch-shadow-close` | commit to kernel with an open shadow window | window closed `switched` |
-| `phase3-switch-confirmed-differences` | `confirmed_differences` with a valid §13.5 expected-difference code; an unknown code | recorded/audited now; after the Lead's enum ruling an unknown code must be `invalid_params` (pending) |
+| `phase3-switch-confirmed-differences` | `confirmed_differences` with the five closed §13.5 codes; a duplicate; an unknown code | recorded/audited; duplicate or unknown → `invalid_params` (P3-6 schema) |
 
 ### 3.5 Downgrade and hand-back (`switch/`, CLI)
 
@@ -192,7 +194,7 @@ Format: `id` — steps → expected. `R` = existing runner, `X` = needs extensio
 | id | steps | expected |
 |---|---|---|
 | `phase3-capability-check` | allow; deny by scope; non-live actor; narrowing chain | `allowed`/`not_live`; `as_of`; audit |
-| `phase3-status-counts` | provider/member/intent counts, occupancy vs state; `queued_in/queued_out` | exact counts; occupancy is concurrency only; `queued_in`/`queued_out` are uint53 counts with semantics pending the Lead ruling (proposed: non-terminal deliveries by recipient/sender); `as_of` |
+| `phase3-status-counts` | provider/member/intent counts, occupancy vs state; `queued_in/queued_out` | exact counts; occupancy is concurrency only; `queued_in`/`queued_out` count the member's non-terminal deliveries (`queued`, `dispatching`, `uncertain`) as recipient/sender, as §7.1 rule 6 (P3-6); `as_of` |
 | `phase3-feed-operator-token` | operator message reads on kernel/managed native | token-only; every message; no member view |
 | `phase3-feed-viewer` | driver `message.get/list` with viewer; member ID/agent ID/plugin field | own member only; other proofs rejected |
 | `phase3-feed-cursor` | cursor with different params/principal | rejected/not valid |
@@ -275,19 +277,18 @@ reason shapes are covered by the group vectors.
 
 ## 8. Answers from kernel-dev (#984) and open rulings
 
-1. **`driver.attach` during `draining_out`** — answered from §14.2: the
+1. **`driver.attach` during `draining_out`** — **decided** (P3-6, #987): the
    `worker_generation` rules apply unchanged, so a worker with a generation not
-   lower than the highest accepted may attach (a higher one supersedes); each
-   accepted attach advances `driver_epoch` and revokes the previous attachment,
-   its leases lapse, and the frozen manifest belongs to the transition and is kept.
-   The Lead is asked to tighten the "may reattach" wording; vectors use the rule
-   above.
-2. **`confirmed_differences`** — SPEC says expected-difference codes of §13.5; the
-   schema is pattern-only today, so unknown codes are accepted. Pending the Lead's
-   ruling on a closed enum of the five codes (`member_level_lease_authorization`,
-   `label_routing_recovery`, `manual_approval_pending`, `round_robin_order`,
-   `native_provider_block`); if adopted, unknown codes are `invalid_params`.
-   Vectors keep this case pending.
+   lower than the highest accepted may attach (a higher one supersedes; an equal one
+   reattaches); each accepted attach advances `driver_epoch` and revokes the
+   previous attachment, its leases lapse, and the frozen manifest is kept; only
+   manifest items are leasable. During `fencing_in` an attach gets
+   `conflict`/`transition_in_progress`.
+2. **`confirmed_differences`** — **decided** (P3-6, #987): a closed enum of exactly
+   `member_level_lease_authorization`, `label_routing_recovery`,
+   `manual_approval_pending`, `round_robin_order`, `native_provider_block`; at most
+   five distinct codes, duplicate or unknown → `invalid_params`, enforced by the
+   schema. Vectors can assert the full set and both failures.
 3. **Pinned digests** — answered: `member.approve` pins the proposal's
    `launch_digest`, `prompt_digest` and `replay_key` exactly; a spawn admits from
    its params and a reset uses the member's stored approved launch. The kernel
@@ -301,14 +302,13 @@ reason shapes are covered by the group vectors.
    harness; request-digest canonicalization is its own vector.
 5. **Read shapes** — answered: `capability.check.scope` is one optional string,
    1–1,024 UTF-8 bytes without C0/C1 controls (member ID, tool name, path or URL
-   by capability). `swarm.status` `queued_in`/`queued_out` are uint53; their
-   semantics are undefined in the SPEC. Pending the Lead's ruling (proposed:
-   non-terminal deliveries by recipient/sender, matching §7.1 rule 6). Vectors use
-   the shape now and the semantics once ruled.
+   by capability). `swarm.status` `queued_in`/`queued_out` are uint53 counts of the
+   member's non-terminal deliveries (`queued`, `dispatching`, `uncertain`) as
+   recipient/sender, as §7.1 rule 6 (**decided**, P3-6 #987).
 
-**Open rulings**: the `draining_out` attach wording, the `confirmed_differences`
-enum, and the `queued_in`/`queued_out` semantics. None blocks the plan; the JSON
-for those cases waits for the ruling.
+**Remaining dependency**: none for the SPEC. `seed_grant` is **decided** (#990) and
+lands with P3-8; the §3.2 gated vectors are written then. The P3-7 runner extension
+covers the authority/attachment and remaining version vectors.
 
 ## 9. Deliverables and sequencing
 

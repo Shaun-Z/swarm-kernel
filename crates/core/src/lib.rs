@@ -3,6 +3,7 @@
 //! No I/O, no async, no clocks or randomness of its own: everything that touches the
 //! outside world is a trait in [`traits`], implemented elsewhere.
 
+pub mod authority;
 pub mod authz;
 pub mod base32;
 pub mod deadline;

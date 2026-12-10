@@ -486,6 +486,13 @@ pub struct SwarmRegisterParams {
     pub locator: Locator,
     pub team_id: Str<TeamId>,
     pub operation_id: Str<OperationId>,
+    /// 0.3 only (SPEC §14.2): opaque refs recorded with a newly created Swarm.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub registration: Option<crate::authority::RegistrationWire>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -624,6 +624,7 @@ impl<S: Store> Service<S> {
         }
         let now = self.wall_now();
         let who = Self::who(caller);
+        let request_digest = self.request_digest;
         let build = |observations: u64, gaps: u64| -> Result<_, StoreError> {
             let result = to_object(&ShadowWindowDiscardResult {
                 observations: Uint53::try_from(observations).map_err(|_| StoreError::Exhausted)?,
@@ -633,6 +634,7 @@ impl<S: Store> Service<S> {
             let op = OperationRecord {
                 key: key.clone(),
                 params_digest,
+                request_digest,
                 result: serde_json::to_vec(&result).map_err(|_| StoreError::Corrupt)?,
                 at: now,
             };

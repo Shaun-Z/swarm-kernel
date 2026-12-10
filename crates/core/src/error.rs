@@ -72,6 +72,169 @@ impl fmt::Display for ErrorCode {
     }
 }
 
+/// The closed `data.reason` values of protocol 0.3 (SPEC §14.13, `error.json`
+/// `forbidden_data`, `conflict_data`, `invalid_params_data`). Each belongs to exactly
+/// one code. Sessions below 0.3 receive the code without `data` (SPEC §14.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Reason {
+    ApprovalRequired,
+    NotLive,
+    NotGranted,
+    DelegationExceeds,
+    InvalidChain,
+    NotAncestor,
+    ConfiguredTarget,
+    NotKernelPrimary,
+    NotNative,
+    TransitionInProgress,
+    TransitionClosed,
+    AlreadyInMode,
+    RevisionMismatch,
+    NotAttached,
+    AttachmentRevoked,
+    StaleWorker,
+    EpochAdvanced,
+    LaunchUnknown,
+    AlreadyConsumed,
+    MemberExists,
+    MemberBusy,
+    ProposalExists,
+    ProposalClosed,
+    DigestDiffers,
+    ImportMismatch,
+    ParentlessMember,
+    SettlementIncomplete,
+    DrainPending,
+    IntentRequired,
+    IntentStale,
+    IntentClosed,
+    BindRequired,
+    ReplayKeyInUse,
+    OperationConflict,
+    SelfTarget,
+    GeneratedMemberInPolicy,
+    PlanIncomplete,
+    PlanInvalid,
+    BindingUnknown,
+}
+
+impl Reason {
+    pub const ALL: [Reason; 39] = [
+        Reason::ApprovalRequired,
+        Reason::NotLive,
+        Reason::NotGranted,
+        Reason::DelegationExceeds,
+        Reason::InvalidChain,
+        Reason::NotAncestor,
+        Reason::ConfiguredTarget,
+        Reason::NotKernelPrimary,
+        Reason::NotNative,
+        Reason::TransitionInProgress,
+        Reason::TransitionClosed,
+        Reason::AlreadyInMode,
+        Reason::RevisionMismatch,
+        Reason::NotAttached,
+        Reason::AttachmentRevoked,
+        Reason::StaleWorker,
+        Reason::EpochAdvanced,
+        Reason::LaunchUnknown,
+        Reason::AlreadyConsumed,
+        Reason::MemberExists,
+        Reason::MemberBusy,
+        Reason::ProposalExists,
+        Reason::ProposalClosed,
+        Reason::DigestDiffers,
+        Reason::ImportMismatch,
+        Reason::ParentlessMember,
+        Reason::SettlementIncomplete,
+        Reason::DrainPending,
+        Reason::IntentRequired,
+        Reason::IntentStale,
+        Reason::IntentClosed,
+        Reason::BindRequired,
+        Reason::ReplayKeyInUse,
+        Reason::OperationConflict,
+        Reason::SelfTarget,
+        Reason::GeneratedMemberInPolicy,
+        Reason::PlanIncomplete,
+        Reason::PlanInvalid,
+        Reason::BindingUnknown,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Reason::ApprovalRequired => "approval_required",
+            Reason::NotLive => "not_live",
+            Reason::NotGranted => "not_granted",
+            Reason::DelegationExceeds => "delegation_exceeds",
+            Reason::InvalidChain => "invalid_chain",
+            Reason::NotAncestor => "not_ancestor",
+            Reason::ConfiguredTarget => "configured_target",
+            Reason::NotKernelPrimary => "not_kernel_primary",
+            Reason::NotNative => "not_native",
+            Reason::TransitionInProgress => "transition_in_progress",
+            Reason::TransitionClosed => "transition_closed",
+            Reason::AlreadyInMode => "already_in_mode",
+            Reason::RevisionMismatch => "revision_mismatch",
+            Reason::NotAttached => "not_attached",
+            Reason::AttachmentRevoked => "attachment_revoked",
+            Reason::StaleWorker => "stale_worker",
+            Reason::EpochAdvanced => "epoch_advanced",
+            Reason::LaunchUnknown => "launch_unknown",
+            Reason::AlreadyConsumed => "already_consumed",
+            Reason::MemberExists => "member_exists",
+            Reason::MemberBusy => "member_busy",
+            Reason::ProposalExists => "proposal_exists",
+            Reason::ProposalClosed => "proposal_closed",
+            Reason::DigestDiffers => "digest_differs",
+            Reason::ImportMismatch => "import_mismatch",
+            Reason::ParentlessMember => "parentless_member",
+            Reason::SettlementIncomplete => "settlement_incomplete",
+            Reason::DrainPending => "drain_pending",
+            Reason::IntentRequired => "intent_required",
+            Reason::IntentStale => "intent_stale",
+            Reason::IntentClosed => "intent_closed",
+            Reason::BindRequired => "bind_required",
+            Reason::ReplayKeyInUse => "replay_key_in_use",
+            Reason::OperationConflict => "operation_conflict",
+            Reason::SelfTarget => "self_target",
+            Reason::GeneratedMemberInPolicy => "generated_member_in_policy",
+            Reason::PlanIncomplete => "plan_incomplete",
+            Reason::PlanInvalid => "plan_invalid",
+            Reason::BindingUnknown => "binding_unknown",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|r| r.as_str() == text)
+    }
+
+    /// The error code the reason belongs to.
+    pub const fn code(self) -> ErrorCode {
+        match self {
+            Reason::ApprovalRequired
+            | Reason::NotLive
+            | Reason::NotGranted
+            | Reason::DelegationExceeds
+            | Reason::InvalidChain
+            | Reason::NotAncestor
+            | Reason::ConfiguredTarget => ErrorCode::Forbidden,
+            Reason::SelfTarget
+            | Reason::GeneratedMemberInPolicy
+            | Reason::PlanIncomplete
+            | Reason::PlanInvalid
+            | Reason::BindingUnknown => ErrorCode::InvalidParams,
+            _ => ErrorCode::Conflict,
+        }
+    }
+}
+
+impl fmt::Display for Reason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// A refused operation. `Display` is the wire `message`.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum KernelError {
@@ -99,6 +262,18 @@ pub enum KernelError {
     CorruptStore,
     #[error("internal error")]
     Internal,
+    /// A refusal under a rule of protocol 0.3 with its closed reason (SPEC §14.13):
+    /// `forbidden`, `conflict` or `invalid_params` by [`Reason::code`].
+    #[error("{}", refusal_message(*.0))]
+    Refused(Reason),
+}
+
+fn refusal_message(reason: Reason) -> String {
+    match reason.code() {
+        ErrorCode::Forbidden => "the operation is not permitted".to_owned(),
+        ErrorCode::InvalidParams => format!("invalid parameters: {reason}"),
+        _ => format!("conflict: {reason}"),
+    }
 }
 
 impl KernelError {
@@ -116,6 +291,7 @@ impl KernelError {
             KernelError::StaleLease => ErrorCode::StaleLease,
             KernelError::CorruptStore => ErrorCode::CorruptStore,
             KernelError::Internal => ErrorCode::Internal,
+            KernelError::Refused(reason) => reason.code(),
         }
     }
 }
@@ -143,5 +319,24 @@ mod tests {
             assert_eq!(ErrorCode::parse(code.as_str()), Some(code));
         }
         assert_eq!(ErrorCode::parse("nope"), None);
+    }
+
+    #[test]
+    fn reasons_round_trip_and_map_to_their_code() {
+        for r in Reason::ALL {
+            assert_eq!(Reason::parse(r.as_str()), Some(r));
+            assert!(matches!(
+                r.code(),
+                ErrorCode::Forbidden | ErrorCode::Conflict | ErrorCode::InvalidParams
+            ));
+            assert_eq!(KernelError::Refused(r).code(), r.code());
+        }
+        assert_eq!(Reason::NotAttached.code(), ErrorCode::Conflict);
+        assert_eq!(Reason::ApprovalRequired.code(), ErrorCode::Forbidden);
+        assert_eq!(Reason::PlanInvalid.code(), ErrorCode::InvalidParams);
+        assert_eq!(
+            KernelError::Refused(Reason::ApprovalRequired).to_string(),
+            "the operation is not permitted"
+        );
     }
 }

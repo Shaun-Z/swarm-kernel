@@ -102,6 +102,11 @@ random_id!(
     WindowId,
     "win_"
 );
+random_id!(
+    /// A switch between authorities (SPEC §14.9).
+    TransitionId,
+    "trn_"
+);
 
 /// `^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$` — the plugin's `TEAM_ID_PATTERN` capped at 64.
 pub fn is_valid_name(text: &str) -> bool {

@@ -11,9 +11,7 @@ use swarm_kernel_core::delivery::{
 use swarm_kernel_core::error::{ErrorCode, KernelError};
 use swarm_kernel_core::fifo::{FifoEntry, eligible};
 use swarm_kernel_core::ids::{LeaseEpoch, MemberId, SessionId, SwarmId};
-use swarm_kernel_core::traits::{
-    DeliveryRecord, DriverRef, MonoMs, SessionRecord, TransitionWrite,
-};
+use swarm_kernel_core::traits::{DeliveryRecord, MonoMs, SessionRecord, TransitionWrite};
 use swarm_kernel_proto::envelope::Method;
 use swarm_kernel_proto::text::{Positive, Str, Uint53};
 use swarm_kernel_proto::wire::{
@@ -26,6 +24,7 @@ use swarm_kernel_proto::wire::{
 use super::Outcome;
 use crate::caller::Caller;
 use crate::content::record;
+use crate::methods::authority::{DriverAccess, DriverRefusal};
 use crate::service::{Live, Occupancy, Service, Store, audit, invalid, not_found, to_object};
 
 fn traits(caller: &Caller) -> DriverTraits {
@@ -172,7 +171,7 @@ impl<S: Store> Service<S> {
     // ------------------------------------------------------------ driver.lease
 
     pub(crate) fn driver_lease(&mut self, caller: &Caller, p: DriverLeaseParams) -> Outcome {
-        let driver = caller.driver_id().ok_or(KernelError::Forbidden)?;
+        caller.driver_id().ok_or(KernelError::Forbidden)?;
         let max = usize::from(p.max.unwrap_or(DriverLeaseParams::DEFAULT_MAX));
         if !(1..=usize::from(DriverLeaseParams::MAX)).contains(&max) {
             return Err(invalid("max must be 1-64"));
@@ -198,12 +197,12 @@ impl<S: Store> Service<S> {
             used = used.saturating_add(size);
             leases.push((lease, epoch, next, g.record.clone()));
         }
-        let holder = DriverRef {
-            driver,
-            idempotent_deliver: caller.idempotent_deliver,
-        };
         let mut writes = Vec::with_capacity(leases.len());
         for (_, epoch, next, record) in &leases {
+            // Each lease records the capability and, for a `kernel` Swarm, the
+            // attachment epoch it was issued under (SPEC §14.2).
+            let access = self.driver_access(caller, &record.message_id.swarm, true);
+            let holder = Self::holder_for(caller, access).ok_or(KernelError::Internal)?;
             writes.push(TransitionWrite {
                 delivery_id: record.delivery_id,
                 expected: record.status,
@@ -310,6 +309,17 @@ impl<S: Store> Service<S> {
     ) -> Result<(), KernelError> {
         let mut views = Vec::new();
         for swarm in self.scoped_swarms(caller)? {
+            // Only Swarms this session may lease from (SPEC §14.1, §14.2): never a
+            // `kernel` Swarm in a lower session or from an unattached connection,
+            // never a managed `native` one, and nothing from an unreadable record.
+            if let DriverAccess::Refused(r) = self.driver_access(caller, &swarm, true) {
+                if r == DriverRefusal::Corrupt {
+                    self.notes.push(format!(
+                        "swarm {swarm}: authority record unreadable; not leased"
+                    ));
+                }
+                continue;
+            }
             if let Some(view) = self.swarm_view(swarm)? {
                 views.push(view);
             }
@@ -466,6 +476,7 @@ impl<S: Store> Service<S> {
 
     pub(crate) fn driver_report(&mut self, caller: &Caller, p: DriverReportParams) -> Outcome {
         let d = self.leased_to_caller(caller, &p.delivery_id.0)?;
+        self.lease_gate(caller, &d.message_id.swarm, d.lease_holder, true)?;
         let event = match p.outcome {
             ReportOutcome::HandedOff {} => DeliveryEvent::ReportHandedOff,
             ReportOutcome::Refused { retryable, .. } => DeliveryEvent::ReportRefused { retryable },
@@ -556,7 +567,12 @@ impl<S: Store> Service<S> {
             let session = self.store.session(&e.session.session_id.0)?;
             let current = match &session {
                 Some(s)
-                    if Some(s.driver) == caller.driver_id() && self.scoped(caller, &s.swarm)? =>
+                    if Some(s.driver) == caller.driver_id()
+                        && self.scoped(caller, &s.swarm)?
+                        && !matches!(
+                            self.driver_access(caller, &s.swarm, false),
+                            DriverAccess::Refused(_)
+                        ) =>
                 {
                     self.store
                         .current_session(&s.swarm, &s.member)?
@@ -608,8 +624,16 @@ impl<S: Store> Service<S> {
             let d = match working.get(&id) {
                 Some(d) => d.clone(),
                 None => match self.leased_to_caller(caller, &id) {
-                    Ok(d) => d,
-                    Err(KernelError::NotFound) => continue, // other entries are ignored
+                    // Entries for a Swarm this connection may not act on are ignored
+                    // (SPEC §14.2), as are other drivers' and unknown ones.
+                    Ok(d)
+                        if self
+                            .lease_gate(caller, &d.message_id.swarm, d.lease_holder, false)
+                            .is_ok() =>
+                    {
+                        d
+                    }
+                    Ok(_) | Err(KernelError::NotFound) => continue,
                     Err(err) => return Err(err),
                 },
             };

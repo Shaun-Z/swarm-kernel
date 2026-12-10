@@ -31,6 +31,8 @@ impl Version {
     pub const V0_1: Version = Version { major: 0, minor: 1 };
     /// 0.1 plus shadow comparison (SPEC §13).
     pub const V0_2: Version = Version { major: 0, minor: 2 };
+    /// 0.2 plus operator grants, offline downgrade and kernel-primary (SPEC §14).
+    pub const V0_3: Version = Version { major: 0, minor: 3 };
 }
 
 fn parse_component(text: &str) -> Option<u16> {
@@ -112,19 +114,27 @@ impl CapabilityName {
 pub const ACCEPTED_DRIVER_CAPABILITIES: [&str; 4] =
     ["ack", "idempotent_deliver", "lifecycle", "occupancy"];
 
+/// Driver capabilities accepted only in sessions negotiated at 0.3 (SPEC §14.1).
+pub const ACCEPTED_DRIVER_CAPABILITIES_0_3: [&str; 1] = ["idempotent_lifecycle"];
+
 /// The kernel's echoed capabilities: accepted names the client offered, sorted
-/// bytewise and deduplicated.
+/// bytewise and deduplicated. `version` is the negotiated version.
 pub fn negotiate_capabilities(
     role: ClientRole,
+    version: Version,
     offered: &[Str<CapabilityName>],
 ) -> Vec<Str<CapabilityName>> {
     if role != ClientRole::Driver {
         return Vec::new();
     }
+    let accepted = |name: &&str| {
+        ACCEPTED_DRIVER_CAPABILITIES.contains(name)
+            || (version >= Version::V0_3 && ACCEPTED_DRIVER_CAPABILITIES_0_3.contains(name))
+    };
     let set: BTreeSet<&str> = offered
         .iter()
         .map(|c| c.0.as_str())
-        .filter(|name| ACCEPTED_DRIVER_CAPABILITIES.contains(name))
+        .filter(accepted)
         .collect();
     set.into_iter()
         .filter_map(|name| name.parse().ok().map(Str))
@@ -407,7 +417,7 @@ mod tests {
             kernel_instance_id: Str(KernelInstanceId::from_u128(7)),
             node_id: Str(NodeId::from_u128(9)),
             server_nonce: Bytes32([2; 32]),
-            capabilities: negotiate_capabilities(hello.role, &hello.capabilities),
+            capabilities: negotiate_capabilities(hello.role, Version::V0_1, &hello.capabilities),
             max_frame: 1_048_576,
             proof: Bytes32([0; 32]),
         };
@@ -433,6 +443,22 @@ mod tests {
     }
 
     #[test]
+    fn idempotent_lifecycle_only_in_0_3() {
+        let offered: Vec<Str<CapabilityName>> = ["idempotent_lifecycle", "lifecycle"]
+            .iter()
+            .map(|s| Str(s.parse().unwrap()))
+            .collect();
+        let names = |v: Version| -> Vec<String> {
+            negotiate_capabilities(ClientRole::Driver, v, &offered)
+                .iter()
+                .map(|c| c.0.to_string())
+                .collect()
+        };
+        assert_eq!(names(Version::V0_2), ["lifecycle"]);
+        assert_eq!(names(Version::V0_3), ["idempotent_lifecycle", "lifecycle"]);
+    }
+
+    #[test]
     fn capabilities_are_filtered_sorted_and_driver_only() {
         let offered: Vec<Str<CapabilityName>> = [
             "occupancy",
@@ -445,12 +471,13 @@ mod tests {
         .iter()
         .map(|s| Str(s.parse().unwrap()))
         .collect();
-        let echoed: Vec<String> = negotiate_capabilities(ClientRole::Driver, &offered)
-            .iter()
-            .map(|c| c.0.to_string())
-            .collect();
+        let echoed: Vec<String> =
+            negotiate_capabilities(ClientRole::Driver, Version::V0_2, &offered)
+                .iter()
+                .map(|c| c.0.to_string())
+                .collect();
         assert_eq!(echoed, ["ack", "occupancy"]);
-        assert!(negotiate_capabilities(ClientRole::Operator, &offered).is_empty());
+        assert!(negotiate_capabilities(ClientRole::Operator, Version::V0_3, &offered).is_empty());
     }
 
     #[test]

@@ -1,0 +1,606 @@
+//! Protocol 0.3 vectors (`version/` and `authority/` areas, SPEC §14.1, §14.2): one
+//! generic step engine over [`Harness`], with the P3-5 runner extensions 1, 2 and 8:
+//! a 0.3 session and an `authority` fixture per Swarm, named connections (attach,
+//! close, supersede, reconnect), and the store v6 write points.
+//!
+//! Every `expected` key must be consulted, so a vector the runner cannot fully
+//! interpret never passes.
+//!
+//! # Format
+//!
+//! `input.fixture` takes the existing harness keys (`policy`, `principals`,
+//! `sessions`, `messages`, `deliveries`, `operations`, `clock`, `config`) plus:
+//!
+//! - `version`: the default session version, `"0.3"` when absent.
+//! - `authority`: `{swarm_id: record}`. A record overrides the native/off/0 default
+//!   field by field: `authority`, `native_mode`, `mode_revision`, `driver_epoch`,
+//!   `worker_generation`, `placement_revision`, `placement {project_ref,
+//!   workspace_ref}`, `registration {project_ref, workspace_ref, team_title}`,
+//!   `registration_revision`, `registered_at_ms`, `lineage_revision`, `transition
+//!   {transition_id, operation_id, from, to, phase, started_at_ms, drain_deadline_ms,
+//!   committed_at_ms?, auth_method?}`. `{"missing": true}` deletes the row and
+//!   `{"unreadable": true}` stores a corrupt one; both must fail closed.
+//! - `transitions`: `[{swarm_id, ...transition}]`, extra (e.g. committed) history.
+//! - `operations[].pre_v6: true` stores the operation without a request digest;
+//!   `deliveries[].driver_epoch` sets the lease holder's attachment epoch.
+//!
+//! `input.steps` run in order; each is one of:
+//!
+//! - a request `{name, method, params, caller | caller_role, connection?, version?,
+//!   fail_point?}`. `params.use_cursor_from: "<step>"` takes `next_cursor` from that
+//!   step's result. A named `connection` keeps its principal and version across
+//!   steps; after `close` the same name reopens as a new connection (a reconnect).
+//!   Without `connection` every request gets a fresh one. `fail_point` arms one
+//!   store write point (SQLite names; the memory store maps them to its own).
+//! - `{name, close: "<connection>"}`: the connection closes (its attachment ends).
+//! - `{name, tick: true, advance_ms?}`: the clock advances, then one service tick.
+//! - `{name, restart: true}`: the service restarts on the same store; all
+//!   attachments and connections are gone.
+//!
+//! `input.cases` (optional) runs each `{name, fixture, steps, expected}` with its
+//! fixture merged over the top-level one; the top-level `expected` is then
+//! `{"all_cases_match": true}`.
+//!
+//! `expected`:
+//!
+//! - `step_expectations: [{name, ...}]` with any of `closed`, `error_code`,
+//!   `error_reason` (the 0.3 `data.reason`), `error_data_absent`, `result` (exact),
+//!   `result_fields` (subset), `result_has` / `result_absent` (keys), `same_result_as`
+//!   (another step's result), `swarm_ids` (`swarm.list` order), `leases` (leased
+//!   delivery IDs in order).
+//! - `authority: {swarm_id: partial record}` read back from the store at the end.
+//! - `audit_counts: {kind: n}` and `delivery_states: {delivery_id: partial state}`.
+
+use std::collections::BTreeMap;
+
+use serde_json::{Map, Value, json};
+use swarm_kernel_core::authority::{
+    AuthMethod, Authority, AuthorityRecord, NativeMode, Placement, Registration, TransitionPhase,
+    TransitionRecord,
+};
+use swarm_kernel_core::ids::{OperationId, SwarmId, TransitionId};
+use swarm_kernel_core::traits::WallMs;
+use swarm_kernel_proto::authority::{AuthorityRecordWire, RegistrationWire};
+use swarm_kernel_proto::envelope::{self, Envelope, ErrorWire};
+use swarm_kernel_proto::handshake::Version;
+use swarm_kernel_server::Caller;
+use swarm_kernel_server::caller::ConnectionId;
+use swarm_kernel_server::conn::{Connection, Step};
+
+use crate::backend::FixtureStore;
+use crate::fakes::SeededRandom;
+use crate::harness::{Harness, NoTokens, Response, merge, parse};
+use crate::vectors::{Expect, R, Vector, check};
+
+/// Runs a `version/` or `authority/` vector.
+pub(crate) fn run<S: FixtureStore>(v: &Vector) -> R {
+    match v.input.get("cases").and_then(Value::as_array) {
+        Some(cases) => {
+            let base = v.input.get("fixture").cloned().unwrap_or(json!({}));
+            for (i, case) in cases.iter().enumerate() {
+                let name = case
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map_or_else(|| format!("case {i}"), str::to_owned);
+                let fixture = merge(&base, case.get("fixture"));
+                let expected = case.get("expected").ok_or(format!("{name}: expected"))?;
+                run_one::<S>(&fixture, case, expected, &v.input)
+                    .map_err(|m| format!("{name}: {m}"))?;
+            }
+            let e = Expect::new(&v.expected)?;
+            e.ignore(&["all_cases_match"]);
+            e.finish()
+        }
+        None => {
+            let fixture = v.input.get("fixture").cloned().unwrap_or(json!({}));
+            run_one::<S>(&fixture, &v.input, &v.expected, &v.input)
+        }
+    }
+}
+
+fn text<'a>(v: &'a Value, key: &str) -> Result<&'a str, String> {
+    v.get(key)
+        .and_then(Value::as_str)
+        .ok_or_else(|| format!("missing string `{key}`"))
+}
+
+fn uint(v: &Value, key: &str) -> Result<u64, String> {
+    v.get(key)
+        .and_then(Value::as_u64)
+        .ok_or_else(|| format!("missing integer `{key}`"))
+}
+
+fn opt_uint(v: &Value, key: &str, default: u64) -> u64 {
+    v.get(key).and_then(Value::as_u64).unwrap_or(default)
+}
+
+fn version(t: &str) -> Result<Version, String> {
+    t.parse().map_err(|_| format!("bad version `{t}`"))
+}
+
+// ---------------------------------------------------------------- fixtures
+
+fn transition(v: &Value) -> Result<TransitionRecord, String> {
+    Ok(TransitionRecord {
+        transition_id: parse::<TransitionId>(text(v, "transition_id")?)?,
+        operation_id: OperationId::parse(text(v, "operation_id")?).map_err(|_| "operation_id")?,
+        from: Authority::parse(text(v, "from")?).ok_or("from")?,
+        to: Authority::parse(text(v, "to")?).ok_or("to")?,
+        phase: TransitionPhase::parse(text(v, "phase")?).ok_or("phase")?,
+        started_at: WallMs(uint(v, "started_at_ms")?),
+        drain_deadline: WallMs(uint(v, "drain_deadline_ms")?),
+        committed_at: v.get("committed_at_ms").and_then(Value::as_u64).map(WallMs),
+        auth_method: v
+            .get("auth_method")
+            .and_then(Value::as_str)
+            .map(|a| AuthMethod::parse(a).ok_or("auth_method"))
+            .transpose()?,
+    })
+}
+
+/// An authority record from its fixture form: the `authority_record` wire fields
+/// plus `registration`, `registration_revision`, `registered_at_ms` and
+/// `lineage_revision`. Omitted values are those of a never-switched Swarm.
+fn record(swarm: SwarmId, v: &Value) -> Result<AuthorityRecord, String> {
+    let mut r =
+        AuthorityRecord::registered(swarm, WallMs(opt_uint(v, "registered_at_ms", 0)), None);
+    if let Some(a) = v.get("authority").and_then(Value::as_str) {
+        r.authority = Authority::parse(a).ok_or("authority")?;
+    }
+    if let Some(m) = v.get("native_mode").and_then(Value::as_str) {
+        r.native_mode = NativeMode::parse(m).ok_or("native_mode")?;
+    }
+    r.mode_revision = opt_uint(v, "mode_revision", 0);
+    r.driver_epoch = opt_uint(v, "driver_epoch", 0);
+    r.worker_generation = opt_uint(v, "worker_generation", 0);
+    r.placement_revision = opt_uint(v, "placement_revision", 0);
+    r.lineage_revision = opt_uint(v, "lineage_revision", 0);
+    if let Some(p) = v.get("placement") {
+        r.placement = Some(Placement {
+            project_ref: text(p, "project_ref")?.to_owned(),
+            workspace_ref: text(p, "workspace_ref")?.to_owned(),
+        });
+    }
+    if let Some(g) = v.get("registration") {
+        r.registration = Some(Registration {
+            project_ref: text(g, "project_ref")?.to_owned(),
+            workspace_ref: text(g, "workspace_ref")?.to_owned(),
+            team_title: text(g, "team_title")?.to_owned(),
+        });
+    }
+    r.registration_revision = opt_uint(
+        v,
+        "registration_revision",
+        u64::from(r.registration.is_some()),
+    );
+    if let Some(t) = v.get("transition") {
+        r.transition = Some(transition(t)?);
+    }
+    Ok(r)
+}
+
+/// Applies `fixture.authority` (`{swarm_id: record | {"missing": true} |
+/// {"unreadable": true}}`) and `fixture.transitions` (closed switches).
+fn seed<S: FixtureStore>(h: &mut Harness<S>, fixture: &Value) -> R {
+    if let Some(map) = fixture.get("authority").and_then(Value::as_object) {
+        for (id, v) in map {
+            let swarm: SwarmId = parse(id)?;
+            let store = h.service.store_mut();
+            if v.get("missing").and_then(Value::as_bool) == Some(true) {
+                store.remove_authority(&swarm)?;
+            } else if v.get("unreadable").and_then(Value::as_bool) == Some(true) {
+                store.corrupt_authority(&swarm)?;
+            } else {
+                store.seed_authority(record(swarm, v)?)?;
+            }
+        }
+    }
+    for t in fixture
+        .get("transitions")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let swarm: SwarmId = parse(text(t, "swarm_id")?)?;
+        h.service
+            .store_mut()
+            .seed_transition(&swarm, transition(t)?)?;
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------- connections
+
+struct Conn {
+    id: ConnectionId,
+    label: String,
+    version: Version,
+    open: bool,
+}
+
+struct Runner<S: FixtureStore> {
+    h: Harness<S>,
+    /// The session version of steps that name none (`fixture.version`, default 0.3).
+    default_version: Version,
+    conns: BTreeMap<String, Conn>,
+    next_conn: u64,
+    next_request: u64,
+}
+
+impl<S: FixtureStore> Runner<S> {
+    fn fresh_id(&mut self) -> ConnectionId {
+        self.next_conn = self.next_conn.saturating_add(1);
+        ConnectionId(self.next_conn)
+    }
+
+    /// The caller of a step: `caller` label, else `caller_role`, else the operator.
+    fn caller(&self, step: &Value) -> Result<(String, Caller), String> {
+        if let Some(label) = step.get("caller").and_then(Value::as_str) {
+            return Ok((label.to_owned(), self.h.caller(label)?));
+        }
+        let role = step
+            .get("caller_role")
+            .and_then(Value::as_str)
+            .unwrap_or("operator");
+        let c = self.h.by_role(role)?;
+        let label = self
+            .h
+            .principals
+            .iter()
+            .find(|(_, p)| **p == c)
+            .map(|(l, _)| l.clone())
+            .ok_or("caller label")?;
+        Ok((label, c))
+    }
+
+    /// The connection of a step. A named connection keeps its principal and version;
+    /// naming one that was closed opens a new connection (a reconnect).
+    fn connection(&mut self, step: &Value, label: &str) -> Result<(ConnectionId, Version), String> {
+        let wanted = step
+            .get("version")
+            .and_then(Value::as_str)
+            .map(version)
+            .transpose()?;
+        let Some(name) = step.get("connection").and_then(Value::as_str) else {
+            return Ok((self.fresh_id(), wanted.unwrap_or(self.default_version)));
+        };
+        let reopen = self.conns.get(name).is_none_or(|c| !c.open);
+        if reopen {
+            let id = self.fresh_id();
+            self.conns.insert(
+                name.to_owned(),
+                Conn {
+                    id,
+                    label: label.to_owned(),
+                    version: wanted.unwrap_or(self.default_version),
+                    open: true,
+                },
+            );
+        }
+        let c = self.conns.get(name).ok_or("connection")?;
+        if c.label != label {
+            return Err(format!("connection {name} belongs to {}", c.label));
+        }
+        if wanted.is_some_and(|w| w != c.version) {
+            return Err(format!("connection {name} is at version {}", c.version));
+        }
+        Ok((c.id, c.version))
+    }
+
+    fn close(&mut self, name: &str) -> R {
+        let c = self
+            .conns
+            .get_mut(name)
+            .ok_or(format!("no connection {name}"))?;
+        if c.open {
+            c.open = false;
+            let id = c.id;
+            self.h.service.connection_closed(id);
+        }
+        Ok(())
+    }
+
+    fn request(
+        &mut self,
+        step: &Value,
+        results: &BTreeMap<String, Map<String, Value>>,
+    ) -> Result<Response, String> {
+        let (label, caller) = self.caller(step)?;
+        let (id, version) = self.connection(step, &label)?;
+        let caller = caller.on(id).at(version);
+        let mut params = step.get("params").cloned().ok_or("params")?;
+        if let Some(p) = params.as_object_mut()
+            && let Some(from) = p.remove("use_cursor_from")
+        {
+            let from = from.as_str().ok_or("use_cursor_from")?;
+            let cursor = results
+                .get(from)
+                .and_then(|r| r.get("next_cursor"))
+                .cloned()
+                .ok_or(format!("no next_cursor from {from}"))?;
+            p.insert("cursor".into(), cursor);
+        }
+        let point = match step.get("fail_point").and_then(Value::as_str) {
+            Some(name) => Some(S::write_point(name).ok_or(format!("unknown write point {name}"))?),
+            None => None,
+        };
+        self.next_request = self.next_request.saturating_add(1);
+        let payload =
+            json!({"id": self.next_request, "method": text(step, "method")?, "params": params})
+                .to_string();
+        let mut conn = Connection::authenticated_at(caller.clone(), version);
+        let (raw, events, closed) =
+            match conn.on_payload(payload.as_bytes(), &SeededRandom::new(1), &NoTokens) {
+                Step::Execute {
+                    id: rid,
+                    method,
+                    params,
+                } => {
+                    let digest = conn.request_digest(rid);
+                    if let Some(p) = point {
+                        self.h.faults.arm(p, 1);
+                    }
+                    let reply = self
+                        .h
+                        .service
+                        .handle_request(&caller, method, params, digest);
+                    if let Some(p) = point {
+                        self.h.faults.disarm(p);
+                    }
+                    let raw = conn.complete(rid, &reply).unwrap_or_default();
+                    (raw, reply.events.clone(), reply.closes())
+                }
+                Step::Respond { reply, close } => (reply.unwrap_or_default(), Vec::new(), close),
+                Step::Authenticated { reply, .. } => (reply, Vec::new(), false),
+            };
+        if closed && let Some(name) = step.get("connection").and_then(Value::as_str) {
+            self.close(name)?;
+        }
+        let result = match envelope::decode_at(&raw, version) {
+            Ok(Envelope::Response { result, .. }) => Ok(result),
+            Ok(Envelope::Error { error, .. }) => Err(error),
+            Ok(_) => return Err("not a response".into()),
+            Err(e) => return Err(format!("undecodable response ({})", e.code())),
+        };
+        Ok(Response {
+            raw,
+            result,
+            events,
+            closed,
+        })
+    }
+}
+
+// ---------------------------------------------------------------- checks
+
+fn error_of<'a>(r: &'a Response, what: &str) -> Result<&'a ErrorWire, String> {
+    r.result
+        .as_ref()
+        .err()
+        .ok_or_else(|| format!("{what}: expected an error, got {:?}", r.ok()))
+}
+
+fn check_step(w: &Value, r: &Response, results: &BTreeMap<String, Map<String, Value>>) -> R {
+    let e = Expect::new(w)?;
+    e.ignore(&["name"]);
+    if let Some(want) = e.bool("closed") {
+        check("closed", r.closed, want)?;
+    }
+    if let Some(code) = e.str("error_code") {
+        let err = error_of(r, "error_code")?;
+        check("error_code", err.code.0.as_str(), code)?;
+        if let Some(reason) = e.str("error_reason") {
+            let got = err
+                .data
+                .as_ref()
+                .and_then(|d| d.get("reason"))
+                .and_then(Value::as_str);
+            check("error_reason", got, Some(reason))?;
+        }
+        if e.bool("error_data_absent") == Some(true) {
+            check("error data", err.data.as_ref(), None)?;
+        }
+        return e.finish();
+    }
+    let got = r
+        .ok()
+        .ok_or_else(|| format!("expected a result, got {:?}", r.result.as_ref().err()))?;
+    if let Some(want) = e.get("result") {
+        check("result", &Value::Object(got.clone()), want)?;
+    }
+    if let Some(want) = e.get("result_fields").and_then(Value::as_object) {
+        for (k, v) in want {
+            check(&format!("result.{k}"), got.get(k), Some(v))?;
+        }
+    }
+    for k in e
+        .get("result_has")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let k = k.as_str().ok_or("result_has")?;
+        check(&format!("result has {k}"), got.contains_key(k), true)?;
+    }
+    for k in e
+        .get("result_absent")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let k = k.as_str().ok_or("result_absent")?;
+        check(&format!("result lacks {k}"), got.contains_key(k), false)?;
+    }
+    if let Some(other) = e.str("same_result_as") {
+        let earlier = results
+            .get(other)
+            .ok_or(format!("no result from {other}"))?;
+        check(&format!("same result as {other}"), got, earlier)?;
+    }
+    if let Some(ids) = e.get("swarm_ids").and_then(Value::as_array) {
+        let listed: Vec<&Value> = got
+            .get("swarms")
+            .and_then(Value::as_array)
+            .ok_or("swarms")?
+            .iter()
+            .filter_map(|s| s.get("swarm_id"))
+            .collect();
+        check("swarm_ids", listed, ids.iter().collect())?;
+    }
+    if let Some(ids) = e.get("leases").and_then(Value::as_array) {
+        let leased: Vec<&Value> = got
+            .get("leases")
+            .and_then(Value::as_array)
+            .ok_or("leases")?
+            .iter()
+            .filter_map(|l| l.get("delivery_id"))
+            .collect();
+        check("leases", leased, ids.iter().collect())?;
+    }
+    e.finish()
+}
+
+/// The stored record in its fixture form, for `authority` expectations.
+fn record_json<S: FixtureStore>(h: &Harness<S>, swarm: &SwarmId) -> Result<Value, String> {
+    let r = h
+        .service
+        .store()
+        .authority(swarm)
+        .map_err(|e| format!("authority of {swarm}: {e}"))?
+        .ok_or(format!("{swarm} is not registered"))?;
+    let mut v =
+        serde_json::to_value(AuthorityRecordWire::from_core(&r).map_err(|e| e.to_string())?)
+            .map_err(|e| e.to_string())?;
+    if let Some(o) = v.as_object_mut() {
+        if let Some(g) = &r.registration {
+            let g = RegistrationWire::from_core(g).map_err(|e| e.to_string())?;
+            o.insert(
+                "registration".into(),
+                serde_json::to_value(g).map_err(|e| e.to_string())?,
+            );
+        }
+        o.insert(
+            "registration_revision".into(),
+            json!(r.registration_revision),
+        );
+        o.insert("registered_at_ms".into(), json!(r.registered_at.0));
+        o.insert("lineage_revision".into(), json!(r.lineage_revision));
+    }
+    Ok(v)
+}
+
+fn check_final<S: FixtureStore>(h: &Harness<S>, e: &Expect<'_>) -> R {
+    if let Some(want) = e.get("authority").and_then(Value::as_object) {
+        for (id, w) in want {
+            let got = record_json(h, &parse(id)?)?;
+            let w = w.as_object().ok_or("authority entry")?;
+            for (k, v) in w {
+                check(&format!("{id}.{k}"), got.get(k), Some(v))?;
+            }
+            // `transition` is compared only when named; naming it as null means none.
+        }
+    }
+    if let Some(want) = e.get("audit_counts").and_then(Value::as_object) {
+        let rows = h.service.store().audit_view();
+        for (kind, n) in want {
+            let count = rows.iter().filter(|r| r.3 == *kind).count();
+            check(
+                &format!("audit {kind}"),
+                u64::try_from(count).ok(),
+                n.as_u64(),
+            )?;
+        }
+    }
+    if let Some(states) = e.get("delivery_states") {
+        crate::vectors_service::check_states(h, states)?;
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------- engine
+
+fn run_one<S: FixtureStore>(
+    fixture: &Value,
+    input: &Value,
+    expected: &Value,
+    vector_input: &Value,
+) -> R {
+    let mut h = Harness::<S>::from_fixture(fixture)?;
+    seed(&mut h, fixture)?;
+    let default_version = version(
+        fixture
+            .get("version")
+            .or_else(|| vector_input.get("version"))
+            .and_then(Value::as_str)
+            .unwrap_or("0.3"),
+    )?;
+    let mut runner = Runner {
+        h,
+        default_version,
+        conns: BTreeMap::new(),
+        next_conn: 0,
+        next_request: 0,
+    };
+    let exp = Expect::new(expected)?;
+    let mut want: BTreeMap<&str, &Value> = BTreeMap::new();
+    for w in exp
+        .get("step_expectations")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        want.insert(text(w, "name")?, w);
+    }
+    let steps = input
+        .get("steps")
+        .and_then(Value::as_array)
+        .ok_or("missing `steps`")?;
+    let names: Vec<&str> = steps
+        .iter()
+        .filter_map(|s| s.get("name")?.as_str())
+        .collect();
+    if let Some(orphan) = want.keys().find(|n| !names.contains(*n)) {
+        return Err(format!("step expectation `{orphan}` names no step"));
+    }
+    let mut results: BTreeMap<String, Map<String, Value>> = BTreeMap::new();
+    for step in steps {
+        let name = text(step, "name")?;
+        if let Some(conn) = step.get("close").and_then(Value::as_str) {
+            runner.close(conn)?;
+            continue;
+        }
+        if step.get("tick").and_then(Value::as_bool) == Some(true) {
+            let ms = opt_uint(step, "advance_ms", 0);
+            runner.h.clock.advance(ms);
+            runner.h.tick()?;
+            continue;
+        }
+        if step.get("restart").and_then(Value::as_bool) == Some(true) {
+            // A restart drops every connection with the process.
+            for c in runner.conns.values_mut() {
+                c.open = false;
+            }
+            let Runner { h, .. } = runner;
+            let h = h.restart()?;
+            runner = Runner {
+                h,
+                default_version,
+                conns: BTreeMap::new(),
+                next_conn: 1_000_000,
+                next_request: 0,
+            };
+            continue;
+        }
+        let r = runner
+            .request(step, &results)
+            .map_err(|m| format!("{name}: {m}"))?;
+        if let Some(w) = want.get(name) {
+            check_step(w, &r, &results).map_err(|m| format!("{name}: {m}"))?;
+        }
+        if let Some(map) = r.ok() {
+            results.insert(name.to_owned(), map.clone());
+        }
+    }
+    check_final(&runner.h, &exp)?;
+    exp.finish()
+}

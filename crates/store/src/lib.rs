@@ -13,6 +13,7 @@
 //!
 //! Calls are blocking; the threading model belongs to the transport (P1-8).
 
+mod authority;
 mod codec;
 mod schema;
 mod shadow;
@@ -22,6 +23,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use swarm_kernel_core::authority::{AuthorityRecord, Registration};
 use swarm_kernel_core::delivery::{DeliveryState, DeliveryStatus, lease_open_after};
 use swarm_kernel_core::ids::{
     DeliveryId, MemberId, MessageId, NodeId, ProjectId, Seq, SessionId, SwarmId, TeamId,
@@ -79,6 +81,13 @@ pub mod points {
     pub const SHADOW_RECORD_COMMIT: &str = "store.shadow_record.commit";
     pub const SHADOW_PRUNE: &str = "store.shadow_prune";
     pub const SHADOW_PRUNE_COMMIT: &str = "store.shadow_prune.commit";
+    pub const REGISTER_AFTER_AUTHORITY: &str = "store.register_swarm.after_authority";
+    pub const ATTACH: &str = "store.attach";
+    pub const ATTACH_AFTER_CAS: &str = "store.attach.after_cas";
+    pub const ATTACH_AFTER_AUDIT: &str = "store.attach.after_audit";
+    pub const ATTACH_COMMIT: &str = "store.attach.commit";
+    pub const AUTHORITY_AUDIT: &str = "store.authority_audit";
+    pub const AUTHORITY_AUDIT_COMMIT: &str = "store.authority_audit.commit";
     /// Simulated integrity failure: when it fires, the call fails with `Corrupt`.
     pub const INTEGRITY: &str = "store.integrity";
 
@@ -106,6 +115,22 @@ pub mod points {
         BIND_AFTER_EPOCH,
         BIND_COMMIT,
         PRUNE,
+    ];
+
+    /// Every point inside an authority write transaction (SPEC §14.2, V6), for crash
+    /// tests: registration with its authority record, `driver.attach`, and the
+    /// audit-only write of a refused `stale_worker` attach.
+    pub const AUTHORITY_WRITE_POINTS: [&str; 10] = [
+        REGISTER_SWARM,
+        REGISTER_AFTER_SWARM,
+        REGISTER_AFTER_AUTHORITY,
+        REGISTER_COMMIT,
+        ATTACH,
+        ATTACH_AFTER_CAS,
+        ATTACH_AFTER_AUDIT,
+        ATTACH_COMMIT,
+        AUTHORITY_AUDIT,
+        AUTHORITY_AUDIT_COMMIT,
     ];
 
     /// Every point inside a shadow write transaction (SPEC §13), for crash tests.
@@ -499,18 +524,54 @@ fn push_audit(
     .map(drop)
 }
 
-fn record_operation(tx: &Transaction<'_>, op: &OperationRecord) -> Result<(), StoreError> {
-    let inserted = tx
+/// Records an operation that is evaluated afresh on every call (`driver.attach`, SPEC
+/// §14.2): a repeat with the same params replaces the stored result, so lookup shows
+/// the latest commit; different params are a conflict.
+pub(crate) fn upsert_operation(
+    tx: &Transaction<'_>,
+    op: &OperationRecord,
+) -> Result<(), StoreError> {
+    let written = tx
         .execute(
-            "INSERT INTO operations (principal, method, operation_id, params_digest, result, at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT DO NOTHING",
+            "INSERT INTO operations (principal, method, operation_id, params_digest, result, at,
+                request_digest)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT (principal, method, operation_id) DO UPDATE
+                SET result = excluded.result, at = excluded.at,
+                    request_digest = excluded.request_digest
+                WHERE operations.params_digest = excluded.params_digest",
             params![
                 principal(&op.key.principal),
                 op.key.method,
                 op.key.operation_id.as_str(),
                 &op.params_digest[..],
                 op.result,
-                int(op.at.0)?
+                int(op.at.0)?,
+                op.request_digest.as_ref().map(|d| &d[..]),
+            ],
+        )
+        .map_err(|e| sql_err(&e))?;
+    if written == 1 {
+        Ok(())
+    } else {
+        Err(StoreError::Conflict)
+    }
+}
+
+fn record_operation(tx: &Transaction<'_>, op: &OperationRecord) -> Result<(), StoreError> {
+    let inserted = tx
+        .execute(
+            "INSERT INTO operations (principal, method, operation_id, params_digest, result, at,
+                request_digest)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) ON CONFLICT DO NOTHING",
+            params![
+                principal(&op.key.principal),
+                op.key.method,
+                op.key.operation_id.as_str(),
+                &op.params_digest[..],
+                op.result,
+                int(op.at.0)?,
+                op.request_digest.as_ref().map(|d| &d[..]),
             ],
         )
         .map_err(|e| sql_err(&e))?;
@@ -523,7 +584,7 @@ fn record_operation(tx: &Transaction<'_>, op: &OperationRecord) -> Result<(), St
 
 const DELIVERY_COLUMNS: &str = "delivery_id, swarm, node, seq, sender, recipient, state,
     outcome_unknown, lease_epoch, lease_open, holder, holder_idempotent, expires_at,
-    admission_order";
+    admission_order, holder_driver_epoch";
 
 fn query_deliveries(
     c: &Connection,
@@ -579,7 +640,7 @@ fn insert_delivery(
     tx.execute(
         &format!(
             "INSERT INTO deliveries ({DELIVERY_COLUMNS}, terminal_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)"
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)"
         ),
         params![
             d.delivery_id.to_string(),
@@ -596,6 +657,10 @@ fn insert_delivery(
             d.lease_holder.is_some_and(|h| h.idempotent_deliver),
             int(d.expires_at.0)?,
             int(d.admission_order)?,
+            d.lease_holder
+                .and_then(|h| h.driver_epoch)
+                .map(int)
+                .transpose()?,
             terminal_at.map(|t| int(t.0)).transpose()?,
         ],
     )
@@ -993,7 +1058,7 @@ impl OutboxStore for SqliteStore {
                 tx.execute(
                     "UPDATE deliveries SET state = ?2, outcome_unknown = ?3, lease_epoch = ?4,
                        lease_open = ?5, holder = ?6, holder_idempotent = ?7,
-                       terminal_at = COALESCE(?8, terminal_at)
+                       terminal_at = COALESCE(?8, terminal_at), holder_driver_epoch = ?9
                      WHERE delivery_id = ?1",
                     params![
                         w.delivery_id.to_string(),
@@ -1004,6 +1069,7 @@ impl OutboxStore for SqliteStore {
                         holder.map(|h| h.driver.to_string()),
                         holder.is_some_and(|h| h.idempotent_deliver),
                         terminal_at.map(|t| int(t.0)).transpose()?,
+                        holder.and_then(|h| h.driver_epoch).map(int).transpose()?,
                     ],
                 )
                 .map_err(|e| sql_err(&e))?;
@@ -1117,24 +1183,28 @@ fn current_session_of(
 impl ControlStore for SqliteStore {
     fn operation(&self, key: &OperationKey) -> Result<Option<OperationRecord>, StoreError> {
         self.read(|c| {
-            let row: Option<(Vec<u8>, Vec<u8>, i64)> = c
+            type OpRow = (Vec<u8>, Vec<u8>, i64, Option<Vec<u8>>);
+            let row: Option<OpRow> = c
                 .query_row(
-                    "SELECT params_digest, result, at FROM operations
+                    "SELECT params_digest, result, at, request_digest FROM operations
                      WHERE principal = ?1 AND method = ?2 AND operation_id = ?3",
                     params![
                         principal(&key.principal),
                         key.method,
                         key.operation_id.as_str()
                     ],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
                 )
                 .optional()
                 .map_err(|e| sql_err(&e))?;
-            row.map(|(digest, result, at)| {
+            row.map(|(digest, result, at, request)| {
                 Ok(OperationRecord {
                     key: key.clone(),
                     params_digest: <[u8; 32]>::try_from(digest.as_slice())
                         .map_err(|_| corrupt())?,
+                    request_digest: request
+                        .map(|d| <[u8; 32]>::try_from(d.as_slice()).map_err(|_| corrupt()))
+                        .transpose()?,
                     result,
                     at: WallMs(uint(at)?),
                 })
@@ -1206,6 +1276,7 @@ impl ControlStore for SqliteStore {
     fn register_swarm(
         &mut self,
         swarm: SwarmRecord,
+        registration: Option<Registration>,
         scope_to: PrincipalRef,
         operation: OperationRecord,
     ) -> Result<(), StoreError> {
@@ -1226,6 +1297,9 @@ impl ControlStore for SqliteStore {
                 return Err(StoreError::Conflict);
             }
             faults.check(points::REGISTER_AFTER_SWARM)?;
+            let record = AuthorityRecord::registered(swarm.swarm_id, operation.at, registration);
+            authority::insert(tx, &record)?;
+            faults.check(points::REGISTER_AFTER_AUTHORITY)?;
             tx.execute(
                 "INSERT INTO grants (principal, swarm_id) VALUES (?1, ?2)",
                 params![principal(&scope_to), swarm.swarm_id.to_string()],
@@ -1725,13 +1799,39 @@ pub fn create_v3_database(dir: &Path) -> Result<PathBuf, StoreError> {
     Ok(path)
 }
 
+/// Creates `<dir>/ledger.sqlite3` with exactly the v5 schema (the last before the
+/// authority record), for migration tests. Test fixtures only.
+#[cfg(feature = "test-fixtures")]
+pub fn create_v5_database(dir: &Path) -> Result<PathBuf, StoreError> {
+    let path = dir.join(DB_FILE);
+    create_owner_only(&path).map_err(|_| StoreError::Unavailable)?;
+    let conn = Connection::open(&path).map_err(|e| sql_err(&e))?;
+    for migration in schema::MIGRATIONS.get(..5).unwrap_or_default() {
+        conn.execute_batch(migration).map_err(|e| sql_err(&e))?;
+    }
+    conn.execute_batch("PRAGMA user_version=5")
+        .map_err(|e| sql_err(&e))?;
+    Ok(path)
+}
+
 #[cfg(feature = "test-fixtures")]
 impl SqliteStore {
+    /// Inserts the Swarm with the record of a never-switched Swarm (`native`, `off`,
+    /// revision 0), as registration and the v6 migration create it.
     pub fn seed_swarm(&mut self, s: &SwarmRecord) -> Result<(), StoreError> {
         self.conn
             .execute(
                 "INSERT OR REPLACE INTO swarms (swarm_id, project_id, locator, team_id) VALUES (?1, ?2, ?3, ?4)",
                 params![s.swarm_id.to_string(), s.project_id.to_string(), s.locator, s.team_id.as_str()],
+            )
+            .map_err(|e| sql_err(&e))?;
+        self.conn
+            .execute(
+                "INSERT OR IGNORE INTO swarm_authority (swarm_id, authority, native_mode,
+                    mode_revision, driver_epoch, worker_generation, placement_revision,
+                    registration_revision, registered_at, lineage_revision)
+                 VALUES (?1, 'native', 'off', 0, 0, 0, 0, 0, 0, 0)",
+                [s.swarm_id.to_string()],
             )
             .map_err(|e| sql_err(&e))
             .map(drop)
@@ -1917,6 +2017,8 @@ impl SqliteStore {
             "policies",
             "sessions",
             "lanes",
+            "swarm_authority",
+            "swarm_transitions",
         ])
     }
 

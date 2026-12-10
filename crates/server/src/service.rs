@@ -25,8 +25,8 @@ use swarm_kernel_core::ids::{
 use swarm_kernel_core::policy::Policy;
 use swarm_kernel_core::shadow::ShadowStore;
 use swarm_kernel_core::traits::{
-    AuditEvent, Clock, ControlStore, DeliveryRecord, FaultInjector, LedgerStore, MessageStore,
-    MonoMs, OperationKey, OperationRecord, OutboxStore, PrincipalStore, RandomSource,
+    AuditEvent, AuthorityStore, Clock, ControlStore, DeliveryRecord, FaultInjector, LedgerStore,
+    MessageStore, MonoMs, OperationKey, OperationRecord, OutboxStore, PrincipalStore, RandomSource,
     SessionRecord, TransitionWrite, WallMs,
 };
 use swarm_kernel_proto::envelope::{Method, Params};
@@ -46,11 +46,24 @@ pub(crate) fn holder_traits(d: &DeliveryRecord) -> DriverTraits {
 
 /// Every store trait the service needs.
 pub trait Store:
-    LedgerStore + MessageStore + OutboxStore + ControlStore + PrincipalStore + ShadowStore
+    LedgerStore
+    + MessageStore
+    + OutboxStore
+    + ControlStore
+    + PrincipalStore
+    + ShadowStore
+    + AuthorityStore
 {
 }
-impl<T: LedgerStore + MessageStore + OutboxStore + ControlStore + PrincipalStore + ShadowStore>
-    Store for T
+impl<
+    T: LedgerStore
+        + MessageStore
+        + OutboxStore
+        + ControlStore
+        + PrincipalStore
+        + ShadowStore
+        + AuthorityStore,
+> Store for T
 {
 }
 
@@ -127,6 +140,11 @@ pub struct Service<S: Store> {
     pub(crate) notes: Vec<String>,
     /// Shadow comparison rate buckets and pending counters (SPEC §13.7).
     pub(crate) shadow: crate::methods::shadow::ShadowState,
+    /// Attached Driver connections per `kernel` Swarm (SPEC §14.2).
+    pub(crate) attachments: crate::methods::authority::Attachments,
+    /// The SPEC §12.4 request digest of the request being handled, recorded with its
+    /// operation (`operation.lookup`).
+    pub(crate) request_digest: Option<[u8; 32]>,
 }
 
 impl<S: Store> std::fmt::Debug for Service<S> {
@@ -192,6 +210,8 @@ impl<S: Store> Service<S> {
             last_prune: None,
             notes: Vec::new(),
             shadow: Default::default(),
+            attachments: Default::default(),
+            request_digest: None,
         };
         let mut pending = BTreeMap::new();
         for swarm in service.store.swarms()? {
@@ -270,9 +290,33 @@ impl<S: Store> Service<S> {
     /// ([`crate::conn::Connection`]); it is repeated here so the service never runs a
     /// method for a role that may not call it.
     pub fn handle(&mut self, caller: &Caller, method: Method, params: Params) -> Reply {
+        self.handle_request(caller, method, params, None)
+    }
+
+    /// [`Self::handle`] with the SPEC §12.4 request digest of the params as received
+    /// ([`crate::conn::Connection::request_digest`]); without it, the digest of the
+    /// typed params is recorded.
+    pub fn handle_request(
+        &mut self,
+        caller: &Caller,
+        method: Method,
+        params: Params,
+        request_digest: Option<[u8; 32]>,
+    ) -> Reply {
         if !method.allowed(caller.role()) {
             return Reply::error(KernelError::Forbidden);
         }
+        // A method of a later version is unknown in this session (SPEC §13.1, §14.1);
+        // the connection enforces this, and so does the service for in-process use.
+        if method.since() > caller.version {
+            return Reply::error(KernelError::Protocol("unknown method"));
+        }
+        self.request_digest = request_digest.or_else(|| match serde_json::to_value(&params) {
+            Ok(Value::Object(map)) => {
+                swarm_kernel_proto::canonical::request_digest_bytes(method.as_str(), &map).ok()
+            }
+            _ => None,
+        });
         // The principal's credential must still be current (SPEC §12.2): a rotated
         // or revoked principal gets `unauthenticated`, and the connection closes.
         if let Some(epoch) = caller.credential_epoch {
@@ -287,6 +331,9 @@ impl<S: Store> Service<S> {
         }
         // Observe the clock once, so every write of this request carries its time.
         self.now();
+        if let Err(e) = self.authority_gate(caller, method, &params) {
+            return Reply::error(e);
+        }
         let out = match params {
             Params::SwarmRegister(p) => self.swarm_register(caller, p),
             Params::PolicyCommit(p) => self.policy_commit(caller, *p),
@@ -308,6 +355,10 @@ impl<S: Store> Service<S> {
             Params::ShadowReport(p) => self.shadow_report(caller, p),
             Params::ShadowWindows(p) => self.shadow_windows(caller, p),
             Params::ShadowStages(p) => self.shadow_stages(caller, p),
+            Params::SwarmModeGet(p) => self.swarm_mode_get(caller, p),
+            Params::SwarmList(p) => self.swarm_list(caller, p),
+            Params::OperationLookup(p) => self.operation_lookup(caller, p),
+            Params::DriverAttach(p) => self.driver_attach(caller, p),
         };
         let mut reply = match out {
             Ok((result, events)) => Reply {
@@ -418,6 +469,7 @@ impl<S: Store> Service<S> {
         Ok(OperationRecord {
             key,
             params_digest: digest,
+            request_digest: self.request_digest,
             result: serde_json::to_vec(result).map_err(|_| KernelError::Internal)?,
             at: self.wall_now(),
         })
@@ -657,6 +709,7 @@ impl<S: Store> Service<S> {
                 }
             }
         }
+        events.extend(self.revoke_tick());
         self.retention(now, mono);
         self.shadow_tick(now, mono);
         events.extend(self.flush_available());

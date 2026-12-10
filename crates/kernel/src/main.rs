@@ -21,7 +21,7 @@ use swarm_kernel_store::{OpenError, SqliteStore};
 use crate::cli::{Command, Invocation};
 use crate::home::LockState;
 
-const PROTOCOL_VERSIONS: [&str; 2] = ["0.1", "0.2"];
+const PROTOCOL_VERSIONS: [&str; 3] = ["0.1", "0.2", "0.3"];
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();

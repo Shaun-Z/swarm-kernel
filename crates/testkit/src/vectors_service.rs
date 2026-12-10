@@ -192,7 +192,7 @@ fn caller_of<S: FixtureStore>(
     }
 }
 
-fn check_states<S: FixtureStore>(h: &Harness<S>, want: &Value) -> R {
+pub(crate) fn check_states<S: FixtureStore>(h: &Harness<S>, want: &Value) -> R {
     let want = want.as_object().ok_or("delivery_states")?;
     for (id, w) in want {
         let rec = h

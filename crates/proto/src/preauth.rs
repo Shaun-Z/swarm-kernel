@@ -181,7 +181,7 @@ impl PreAuth {
         if random.fill(&mut nonce).is_err() {
             return close(Some(id), &KernelError::Internal);
         }
-        let capabilities = negotiate_capabilities(hello.role, &hello.capabilities);
+        let capabilities = negotiate_capabilities(hello.role, version, &hello.capabilities);
         let mut result = HelloResult {
             version: Str(version),
             kernel_instance_id: Str(self.kernel.instance),

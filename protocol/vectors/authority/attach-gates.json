@@ -1,0 +1,281 @@
+{
+  "id": "authority-attach-gates",
+  "spec_section": "14.2",
+  "applies_to": "kernel",
+  "description": "SPEC \u00a714.2 \u2014 attach is refused on native (not_kernel_primary), in fencing_in (transition_in_progress), and during draining_out it is accepted only to settle the frozen manifest (nothing leased yet). [ATK-026, ATK-028]",
+  "input": {
+    "fixture": {
+      "policy": {
+        "format": 1,
+        "orchestrator_member_id": "lead",
+        "roles": [
+          {
+            "role_id": "orchestrator"
+          },
+          {
+            "role_id": "worker",
+            "grants": [
+              {
+                "capability": "team.message",
+                "scope": "*"
+              }
+            ]
+          }
+        ],
+        "members": [
+          {
+            "member_id": "lead",
+            "role_id": "orchestrator",
+            "provider": "claude"
+          },
+          {
+            "member_id": "alice",
+            "role_id": "worker",
+            "provider": "codex"
+          },
+          {
+            "member_id": "bob",
+            "role_id": "worker",
+            "provider": "codex"
+          }
+        ],
+        "concurrency": {
+          "per_provider": {
+            "claude": 1,
+            "codex": 4
+          },
+          "expiry_minutes": 30
+        }
+      },
+      "principals": {
+        "operator": {
+          "kind": "operator",
+          "id": "op_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ]
+        },
+        "driver_a": {
+          "kind": "driver",
+          "id": "drv_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ],
+          "capabilities": [
+            "ack"
+          ]
+        },
+        "driver_b": {
+          "kind": "driver",
+          "id": "drv_1123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ],
+          "capabilities": [
+            "ack"
+          ]
+        }
+      },
+      "sessions": [
+        {
+          "session_id": "sess_0123456789ABCDEFGHJKMNPQRS",
+          "member_id": "alice",
+          "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS",
+          "epoch": 1
+        },
+        {
+          "session_id": "sess_1123456789ABCDEFGHJKMNPQRS",
+          "member_id": "bob",
+          "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS",
+          "epoch": 1
+        }
+      ],
+      "messages": [
+        {
+          "message_id": {
+            "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+            "origin_node": "node_0123456789ABCDEFGHJKMNPQRS",
+            "origin_seq": 1
+          },
+          "thread_id": "t1",
+          "summary": "s",
+          "body": "b",
+          "from_member_id": "alice",
+          "to_member_id": "bob",
+          "admitted_at_utc_ms": 1700000000000
+        }
+      ],
+      "deliveries": [
+        {
+          "delivery_id": "dlv_0123456789ABCDEFGHJKMNPQRS",
+          "message_id": {
+            "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+            "origin_node": "node_0123456789ABCDEFGHJKMNPQRS",
+            "origin_seq": 1
+          },
+          "state": "queued",
+          "outcome_unknown": false,
+          "lease_epoch": 0,
+          "lease_open": false,
+          "expires_at_utc_ms": 1700001800000
+        }
+      ]
+    },
+    "cases": [
+      {
+        "name": "native",
+        "fixture": {},
+        "steps": [
+          {
+            "name": "a",
+            "connection": "w",
+            "caller": "driver_a",
+            "method": "driver.attach",
+            "params": {
+              "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+              "worker_generation": 1,
+              "expected_mode_revision": 0,
+              "operation_id": "op-a"
+            }
+          }
+        ],
+        "expected": {
+          "step_expectations": [
+            {
+              "name": "a",
+              "error_code": "conflict",
+              "error_reason": "not_kernel_primary"
+            }
+          ]
+        }
+      },
+      {
+        "name": "fencing_in",
+        "fixture": {
+          "authority": {
+            "swarm_0123456789ABCDEFGHJKMNPQRS": {
+              "mode_revision": 1,
+              "authority": "native",
+              "transition": {
+                "transition_id": "trn_0123456789ABCDEFGHJKMNPQRS",
+                "operation_id": "switch-1",
+                "from": "native",
+                "to": "kernel",
+                "phase": "fencing_in",
+                "started_at_ms": 1,
+                "drain_deadline_ms": 2
+              }
+            }
+          }
+        },
+        "steps": [
+          {
+            "name": "a",
+            "connection": "w",
+            "caller": "driver_a",
+            "method": "driver.attach",
+            "params": {
+              "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+              "worker_generation": 1,
+              "expected_mode_revision": 1,
+              "operation_id": "op-a"
+            }
+          }
+        ],
+        "expected": {
+          "step_expectations": [
+            {
+              "name": "a",
+              "error_code": "conflict",
+              "error_reason": "transition_in_progress"
+            }
+          ]
+        }
+      },
+      {
+        "name": "draining_out",
+        "fixture": {
+          "authority": {
+            "swarm_0123456789ABCDEFGHJKMNPQRS": {
+              "mode_revision": 1,
+              "authority": "kernel",
+              "transition": {
+                "transition_id": "trn_0123456789ABCDEFGHJKMNPQRS",
+                "operation_id": "switch-1",
+                "from": "kernel",
+                "to": "native",
+                "phase": "draining_out",
+                "started_at_ms": 1,
+                "drain_deadline_ms": 2
+              }
+            }
+          }
+        },
+        "steps": [
+          {
+            "name": "a",
+            "connection": "w",
+            "caller": "driver_a",
+            "method": "driver.attach",
+            "params": {
+              "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+              "worker_generation": 1,
+              "expected_mode_revision": 1,
+              "operation_id": "op-a"
+            }
+          },
+          {
+            "name": "commit",
+            "connection": "w",
+            "caller": "driver_a",
+            "method": "message.send",
+            "params": {
+              "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+              "from": {
+                "session_id": "sess_0123456789ABCDEFGHJKMNPQRS",
+                "epoch": 1
+              },
+              "to": "bob",
+              "thread_id": "t1",
+              "summary": "s",
+              "body": "b",
+              "idempotency_key": "k1"
+            }
+          },
+          {
+            "name": "lease",
+            "connection": "w",
+            "caller": "driver_a",
+            "method": "driver.lease",
+            "params": {}
+          }
+        ],
+        "expected": {
+          "step_expectations": [
+            {
+              "name": "a",
+              "result": {
+                "driver_epoch": 1,
+                "mode_revision": 1
+              }
+            },
+            {
+              "name": "commit",
+              "error_code": "conflict",
+              "error_reason": "transition_in_progress"
+            },
+            {
+              "name": "lease",
+              "result": {
+                "leases": []
+              }
+            }
+          ]
+        }
+      }
+    ]
+  },
+  "expected": {
+    "all_cases_match": true
+  }
+}

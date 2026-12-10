@@ -7,6 +7,7 @@
 use sha2::{Digest, Sha256};
 use swarm_kernel_core::error::KernelError;
 use swarm_kernel_core::ids::{MessageId, NodeId, Seq, SwarmId};
+use swarm_kernel_proto::authority::SwarmListParams;
 use swarm_kernel_proto::b64;
 use swarm_kernel_proto::text::Cursor;
 use swarm_kernel_proto::wire::MessageListParams;
@@ -60,4 +61,58 @@ pub fn decode(cursor: &Cursor, swarm: SwarmId, tag: [u8; 8]) -> Result<MessageId
         origin_node: NodeId::from_u128(u128::from_be_bytes(node)),
         origin_seq: Seq::new(u64::from_be_bytes(seq)).map_err(|_| invalid())?,
     })
+}
+
+// ---------------------------------------------------------------- swarm.list
+
+/// Layout (base64url): 8-byte tag of the params ‖ 8-byte registration time ‖ 16-byte
+/// `swarm_id` of the last Swarm returned. A forged position only moves the page
+/// start; scopes are applied to every row.
+const SWARM_LEN: usize = 32;
+
+/// The tag binding a `swarm.list` cursor to its params (all but `cursor`).
+pub fn list_tag(params: &SwarmListParams) -> Result<[u8; 8], KernelError> {
+    let mut unbound = params.clone();
+    unbound.cursor = None;
+    let bytes = serde_json::to_vec(&unbound).map_err(|_| KernelError::Internal)?;
+    let mut hash = Sha256::new();
+    hash.update(b"swarm-kernel/swarm-list-cursor/1");
+    hash.update(&bytes);
+    let digest: [u8; 32] = hash.finalize().into();
+    let mut out = [0u8; 8];
+    out.copy_from_slice(digest.get(..8).ok_or(KernelError::Internal)?);
+    Ok(out)
+}
+
+pub fn encode_swarm_position(
+    tag: [u8; 8],
+    registered_at: u64,
+    swarm: SwarmId,
+) -> Result<Cursor, KernelError> {
+    let mut bytes = Vec::with_capacity(SWARM_LEN);
+    bytes.extend_from_slice(&tag);
+    bytes.extend_from_slice(&registered_at.to_be_bytes());
+    bytes.extend_from_slice(&swarm.as_u128().to_be_bytes());
+    Cursor::try_from(b64::encode(&bytes)).map_err(|_| KernelError::Internal)
+}
+
+/// The (registration time, `swarm_id`) after which the next page starts.
+pub fn decode_swarm_position(cursor: &Cursor, tag: [u8; 8]) -> Result<(u64, SwarmId), KernelError> {
+    let text: String = cursor.clone().into();
+    let bytes = b64::decode(&text).map_err(|_| invalid())?;
+    if bytes.len() != SWARM_LEN || bytes.get(..8) != Some(&tag[..]) {
+        return Err(invalid());
+    }
+    let at = bytes
+        .get(8..16)
+        .and_then(|b| <[u8; 8]>::try_from(b).ok())
+        .ok_or_else(invalid)?;
+    let swarm = bytes
+        .get(16..32)
+        .and_then(|b| <[u8; 16]>::try_from(b).ok())
+        .ok_or_else(invalid)?;
+    Ok((
+        u64::from_be_bytes(at),
+        SwarmId::from_u128(u128::from_be_bytes(swarm)),
+    ))
 }

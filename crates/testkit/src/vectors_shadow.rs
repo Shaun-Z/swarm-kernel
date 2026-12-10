@@ -193,6 +193,7 @@ fn seed_window<S: FixtureStore>(
             operation_id: parse(&format!("seed-{}", &id[4..]))?,
         },
         params_digest: [0; 32],
+        request_digest: None,
         result: serde_json::to_vec(&json!({"window_id": id, "opened_at": opened_at.0}))
             .map_err(|e| e.to_string())?,
         at: opened_at,

@@ -320,6 +320,8 @@ impl<S: FixtureStore> Harness<S> {
                 .as_object()
                 .cloned()
                 .ok_or("fixture operation params")?;
+            let request_digest =
+                swarm_kernel_proto::canonical::request_digest_bytes(method.as_str(), &params).ok();
             let typed = envelope::parse_params(method, params).map_err(|e| e.to_string())?;
             let digest = operation_digest(&typed).ok_or("method takes no operation_id")?;
             store.seed_operation(OperationRecord {
@@ -329,6 +331,12 @@ impl<S: FixtureStore> Harness<S> {
                     operation_id: parse(text(op, "operation_id")?)?,
                 },
                 params_digest: digest,
+                // `pre_v6: true` models an operation committed before store v6.
+                request_digest: if op.get("pre_v6").and_then(Value::as_bool) == Some(true) {
+                    None
+                } else {
+                    request_digest
+                },
                 result: serde_json::to_vec(field(op, "result")?).map_err(|e| e.to_string())?,
                 at: WallMs(now),
             })?;
@@ -401,6 +409,9 @@ impl<S: FixtureStore> Harness<S> {
                             Some(DriverRef {
                                 driver: c.driver_id().ok_or("lease_holder is not a driver")?,
                                 idempotent_deliver: c.idempotent_deliver,
+                                // A lease of a `kernel` Swarm records its attachment
+                                // epoch (0.3 fixtures).
+                                driver_epoch: d.get("driver_epoch").and_then(Value::as_u64),
                             })
                         }
                         None => None,
@@ -440,6 +451,7 @@ impl<S: FixtureStore> Harness<S> {
                     lease_holder: any_driver.map(|driver| DriverRef {
                         driver,
                         idempotent_deliver: false,
+                        driver_epoch: None,
                     }),
                     admission_order: 0, // assigned by seed_message
                     expires_at: WallMs(admitted_at.0.saturating_add(1_800_000)),

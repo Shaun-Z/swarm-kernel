@@ -58,7 +58,12 @@ impl<S: Store> Service<S> {
             team_id: team,
         };
         let op = self.operation(key, digest, &result)?;
-        self.store.register_swarm(record, caller.principal, op)?;
+        let registration = p
+            .registration
+            .as_ref()
+            .map(swarm_kernel_proto::authority::RegistrationWire::to_core);
+        self.store
+            .register_swarm(record, registration, caller.principal, op)?;
         self.committed()?;
         Ok((result, Vec::new()))
     }

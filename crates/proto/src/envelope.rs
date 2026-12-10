@@ -11,6 +11,7 @@ use serde_json::{Map, Value};
 use swarm_kernel_core::error::{ErrorCode, KernelError};
 use swarm_kernel_core::ids::MAX_SAFE_INTEGER;
 
+use crate::authority;
 use crate::handshake::{ClientRole, Version};
 use crate::shadow;
 use crate::strict::{self, StrictError};
@@ -19,7 +20,8 @@ use crate::wire::{self, Limits};
 
 pub type Object = Map<String, Value>;
 
-/// The 0.1 methods and the 0.2 shadow methods (SPEC §13).
+/// The 0.1 methods, the 0.2 shadow methods (SPEC §13) and the 0.3 authority
+/// methods implemented so far (SPEC §14.2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Method {
     Hello,
@@ -44,10 +46,14 @@ pub enum Method {
     ShadowReport,
     ShadowWindows,
     ShadowStages,
+    SwarmModeGet,
+    SwarmList,
+    OperationLookup,
+    DriverAttach,
 }
 
 impl Method {
-    pub const ALL: [Method; 22] = [
+    pub const ALL: [Method; 26] = [
         Method::Hello,
         Method::Auth,
         Method::PolicyCommit,
@@ -70,6 +76,10 @@ impl Method {
         Method::ShadowReport,
         Method::ShadowWindows,
         Method::ShadowStages,
+        Method::SwarmModeGet,
+        Method::SwarmList,
+        Method::OperationLookup,
+        Method::DriverAttach,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -96,6 +106,10 @@ impl Method {
             Method::ShadowReport => "shadow.report",
             Method::ShadowWindows => "shadow.windows",
             Method::ShadowStages => "shadow.stages",
+            Method::SwarmModeGet => "swarm.mode.get",
+            Method::SwarmList => "swarm.list",
+            Method::OperationLookup => "operation.lookup",
+            Method::DriverAttach => "driver.attach",
         }
     }
 
@@ -111,6 +125,10 @@ impl Method {
             | Method::ShadowReport
             | Method::ShadowWindows
             | Method::ShadowStages => Version::V0_2,
+            Method::SwarmModeGet
+            | Method::SwarmList
+            | Method::OperationLookup
+            | Method::DriverAttach => Version::V0_3,
             _ => Version::V0_1,
         }
     }
@@ -151,6 +169,12 @@ impl Method {
             | Method::ShadowStages => role == ClientRole::Operator,
             // An observer may call only these (SPEC §13.2).
             Method::ShadowSubmit | Method::ShadowGap => role == ClientRole::Observer,
+            // SPEC §14.2, `authority.json` `x-methods`; observers get none (§14.12).
+            Method::SwarmModeGet | Method::OperationLookup => {
+                matches!(role, ClientRole::Operator | ClientRole::Driver)
+            }
+            Method::SwarmList => role == ClientRole::Operator,
+            Method::DriverAttach => role == ClientRole::Driver,
         }
     }
 }
@@ -209,10 +233,22 @@ pub struct ErrorWire {
 }
 
 impl ErrorWire {
-    /// The wire form of a kernel error. `message` is the error's `Display`, which never
-    /// contains secrets or message content.
+    /// The wire form of a kernel error in a 0.1/0.2 session. `message` is the error's
+    /// `Display`, which never contains secrets or message content.
     pub fn from_error(error: &KernelError) -> Self {
+        Self::from_error_at(error, Version::V0_2)
+    }
+
+    /// The wire form of a kernel error in a session negotiated at `version`: a 0.3
+    /// refusal carries `data: {"reason"}`; lower sessions never receive `data` on
+    /// `forbidden`, `conflict` or `invalid_params` (SPEC §14.1).
+    pub fn from_error_at(error: &KernelError, version: Version) -> Self {
         let data = match error {
+            KernelError::Refused(reason) if version >= Version::V0_3 => {
+                let mut data = Object::new();
+                data.insert("reason".into(), Value::from(reason.as_str()));
+                Some(data)
+            }
             KernelError::UnsupportedVersion { supported } => {
                 let mut data = Object::new();
                 data.insert("supported".into(), Value::from(supported.clone()));
@@ -242,9 +278,30 @@ impl ErrorWire {
         }
     }
 
-    /// `data` is present exactly for `unsupported_version` and `busy`, with their shapes.
+    /// `data` is present exactly for `unsupported_version` and `busy`, with their shapes
+    /// (the root of `error.json`, sessions below 0.3).
     pub fn data_valid(&self) -> bool {
+        self.data_valid_at(Version::V0_2)
+    }
+
+    /// [`Self::data_valid`] for a session negotiated at `version`: from 0.3,
+    /// `forbidden`, `conflict` and `invalid_params` may also carry `{"reason"}` from
+    /// their closed enum (`error.json#/$defs/error_v0_3`).
+    pub fn data_valid_at(&self, version: Version) -> bool {
         let data = self.data.as_ref();
+        let reasoned = matches!(
+            self.code.0,
+            ErrorCode::Forbidden | ErrorCode::Conflict | ErrorCode::InvalidParams
+        );
+        if version >= Version::V0_3 && reasoned {
+            return data.is_none_or(|d| {
+                d.len() == 1
+                    && d.get("reason")
+                        .and_then(Value::as_str)
+                        .and_then(swarm_kernel_core::error::Reason::parse)
+                        .is_some_and(|r| r.code() == self.code.0)
+            });
+        }
         match self.code.0 {
             ErrorCode::UnsupportedVersion => data.is_some_and(|d| {
                 d.len() == 1
@@ -339,17 +396,23 @@ impl DecodeError {
     }
 }
 
-/// Decodes one frame payload into an envelope.
+/// Decodes one frame payload into an envelope, with the error rules of 0.1/0.2.
 pub fn decode(payload: &[u8]) -> Result<Envelope, DecodeError> {
+    decode_at(payload, Version::V0_2)
+}
+
+/// Decodes one frame payload of a session negotiated at `version` (error `data`
+/// rules differ from 0.3, SPEC §14.1).
+pub fn decode_at(payload: &[u8], version: Version) -> Result<Envelope, DecodeError> {
     let no_id = |error| DecodeError { id: None, error };
     strict::check(payload).map_err(|e| no_id(protocol(strict_reason(e))))?;
     let mut map: Object =
         serde_json::from_slice(payload).map_err(|_| no_id(protocol("invalid JSON or UTF-8")))?;
     let id = request_id(map.get("id")).ok();
-    classify(&mut map).map_err(|error| DecodeError { id, error })
+    classify(&mut map, version).map_err(|error| DecodeError { id, error })
 }
 
-fn classify(map: &mut Object) -> Result<Envelope, KernelError> {
+fn classify(map: &mut Object, version: Version) -> Result<Envelope, KernelError> {
     let mut keys: Vec<&str> = map.keys().map(String::as_str).collect();
     keys.sort_unstable();
     match keys.as_slice() {
@@ -374,7 +437,7 @@ fn classify(map: &mut Object) -> Result<Envelope, KernelError> {
                 .remove("error")
                 .and_then(|v| serde_json::from_value(v).ok())
                 .ok_or(protocol("malformed error object"))?;
-            if !error.data_valid() {
+            if !error.data_valid_at(version) {
                 return Err(protocol("malformed error data"));
             }
             Ok(Envelope::Error { id, error })
@@ -411,8 +474,10 @@ pub fn typed_checked<T: DeserializeOwned + Limits>(object: Object) -> Result<T, 
     }
 }
 
-/// Typed `params` of a post-authentication request.
-#[derive(Clone, Debug, PartialEq)]
+/// Typed `params` of a post-authentication request. Serializes as the params
+/// object itself.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(untagged)]
 pub enum Params {
     SwarmRegister(wire::SwarmRegisterParams),
     PolicyCommit(Box<wire::PolicyCommitParams>),
@@ -434,6 +499,62 @@ pub enum Params {
     ShadowReport(shadow::ShadowReportParams),
     ShadowWindows(shadow::ShadowWindowsParams),
     ShadowStages(shadow::ShadowStagesParams),
+    SwarmModeGet(authority::SwarmModeGetParams),
+    SwarmList(authority::SwarmListParams),
+    OperationLookup(authority::OperationLookupParams),
+    DriverAttach(authority::DriverAttachParams),
+}
+
+/// The Swarm a request names directly, or through the message or window it names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Named {
+    Swarm(swarm_kernel_core::ids::SwarmId),
+    Window(swarm_kernel_core::ids::WindowId),
+    /// No Swarm, or Swarms only through deliveries and sessions (checked per item).
+    None,
+}
+
+impl Params {
+    /// The Swarm the request names (SPEC §14.1: a lower session gets `forbidden` for
+    /// any request naming a `kernel` Swarm).
+    pub fn named(&self) -> Named {
+        match self {
+            Params::PolicyCommit(p) => Named::Swarm(p.swarm_id.0),
+            Params::PolicyGet(p) => Named::Swarm(p.swarm_id.0),
+            Params::SessionBind(p) => Named::Swarm(p.swarm_id.0),
+            Params::MessageSend(p) => Named::Swarm(p.swarm_id.0),
+            Params::MessageGet(p) => Named::Swarm(p.message_id.swarm_id.0),
+            Params::MessageList(p) => Named::Swarm(p.swarm_id.0),
+            Params::DeliveryResolve(p) => Named::Swarm(p.swarm_id.0),
+            Params::ShadowWindowOpen(p) => Named::Swarm(p.swarm_id.0),
+            Params::ShadowReport(p) => Named::Swarm(p.swarm_id.0),
+            Params::ShadowWindows(p) => Named::Swarm(p.swarm_id.0),
+            Params::ShadowStages(p) => Named::Swarm(p.swarm_id.0),
+            Params::SwarmModeGet(p) => Named::Swarm(p.swarm_id.0),
+            Params::DriverAttach(p) => Named::Swarm(p.swarm_id.0),
+            Params::ShadowWindowClose(p) => Named::Window(p.window_id.0),
+            Params::ShadowWindowDiscard(p) => Named::Window(p.window_id.0),
+            Params::ShadowSubmit(p) => Named::Window(p.window_id.0),
+            Params::ShadowGap(p) => Named::Window(p.window_id.0),
+            Params::SwarmRegister(_)
+            | Params::DriverLease(_)
+            | Params::DriverReport(_)
+            | Params::DriverReconcile(_)
+            | Params::DriverOccupancy(_)
+            | Params::SwarmList(_)
+            | Params::OperationLookup(_) => Named::None,
+        }
+    }
+
+    /// The lowest protocol version whose schema admits these params: a field added
+    /// in a later version is not part of the method's schema in an earlier session
+    /// (`invalid_params`).
+    pub fn min_version(&self) -> Version {
+        match self {
+            Params::SwarmRegister(p) if p.registration.is_some() => Version::V0_3,
+            _ => Version::V0_1,
+        }
+    }
 }
 
 /// Parses the `params` of a post-authentication request: `invalid_params` when they
@@ -464,6 +585,10 @@ pub fn parse_params(method: Method, params: Object) -> Result<Params, KernelErro
         Method::ShadowReport => Params::ShadowReport(bounded(params)?),
         Method::ShadowWindows => Params::ShadowWindows(bounded(params)?),
         Method::ShadowStages => Params::ShadowStages(bounded(params)?),
+        Method::SwarmModeGet => Params::SwarmModeGet(typed(params)?),
+        Method::SwarmList => Params::SwarmList(typed_checked(params)?),
+        Method::OperationLookup => Params::OperationLookup(typed(params)?),
+        Method::DriverAttach => Params::DriverAttach(typed(params)?),
     })
 }
 
@@ -510,11 +635,21 @@ pub fn encode_response<T: Serialize>(id: u64, result: &T) -> Result<Vec<u8>, Ker
 }
 
 pub fn encode_error(id: u64, error: &KernelError) -> Result<Vec<u8>, KernelError> {
+    encode_error_at(id, error, Version::V0_2)
+}
+
+/// An error response in a session negotiated at `version` ([`ErrorWire::from_error_at`]).
+pub fn encode_error_at(
+    id: u64,
+    error: &KernelError,
+    version: Version,
+) -> Result<Vec<u8>, KernelError> {
     let mut map = Object::new();
     map.insert("id".into(), Value::from(id));
     map.insert(
         "error".into(),
-        serde_json::to_value(ErrorWire::from_error(error)).map_err(|_| KernelError::Internal)?,
+        serde_json::to_value(ErrorWire::from_error_at(error, version))
+            .map_err(|_| KernelError::Internal)?,
     );
     encode_value(&Value::Object(map))
 }
@@ -634,6 +769,71 @@ mod tests {
         assert_eq!(err.code(), ErrorCode::InvalidParams);
         assert!(!err.to_string().contains("hunter2") && !err.to_string().contains("secret-field"));
         assert!(typed::<Empty>(Object::new()).is_ok());
+    }
+
+    #[test]
+    fn reason_data_only_in_0_3_sessions() {
+        use swarm_kernel_core::error::Reason;
+        let refused = KernelError::Refused(Reason::NotAttached);
+        let low = ErrorWire::from_error_at(&refused, Version::V0_2);
+        assert_eq!((low.code.0, low.data.as_ref()), (ErrorCode::Conflict, None));
+        let high = ErrorWire::from_error_at(&refused, Version::V0_3);
+        assert_eq!(
+            high.data.as_ref().and_then(|d| d.get("reason")),
+            Some(&Value::from("not_attached"))
+        );
+        assert!(high.data_valid_at(Version::V0_3) && !high.data_valid_at(Version::V0_2));
+        let frame = encode_error_at(4, &refused, Version::V0_3).unwrap();
+        assert!(matches!(
+            decode_at(&frame, Version::V0_3),
+            Ok(Envelope::Error { id: 4, .. })
+        ));
+        assert_eq!(decode(&frame).unwrap_err().code(), ErrorCode::ProtocolError);
+        // A reason of another code, or outside the enum, is malformed even in 0.3.
+        for bad in [
+            br#"{"id":1,"error":{"code":"forbidden","message":"m","data":{"reason":"not_attached"}}}"#.as_slice(),
+            br#"{"id":1,"error":{"code":"conflict","message":"m","data":{"reason":"grant_missing"}}}"#,
+            br#"{"id":1,"error":{"code":"conflict","message":"m","data":{"reason":"not_attached","x":1}}}"#,
+            br#"{"id":1,"error":{"code":"not_found","message":"m","data":{"reason":"not_attached"}}}"#,
+        ] {
+            assert_eq!(decode_at(bad, Version::V0_3).unwrap_err().code(), ErrorCode::ProtocolError);
+        }
+        // 0.3 errors from 0.1/0.2 rules may omit data.
+        assert!(
+            decode_at(
+                br#"{"id":1,"error":{"code":"forbidden","message":"m"}}"#,
+                Version::V0_3
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn authority_methods_are_0_3_with_their_roles() {
+        for m in [
+            Method::SwarmModeGet,
+            Method::SwarmList,
+            Method::OperationLookup,
+            Method::DriverAttach,
+        ] {
+            assert_eq!(m.since(), Version::V0_3);
+            assert_eq!(Method::parse(m.as_str()), Some(m));
+            assert!(!m.allowed(ClientRole::Observer));
+        }
+        assert!(
+            Method::SwarmList.allowed(ClientRole::Operator)
+                && !Method::SwarmList.allowed(ClientRole::Driver)
+        );
+        assert!(
+            Method::DriverAttach.allowed(ClientRole::Driver)
+                && !Method::DriverAttach.allowed(ClientRole::Operator)
+        );
+        let with_refs = parse_params(
+            Method::SwarmRegister,
+            serde_json::from_str(r#"{"locator":"l","team_id":"t","operation_id":"o","registration":{"project_ref":"p","workspace_ref":"w","team_title":"T"}}"#).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(with_refs.min_version(), Version::V0_3);
     }
 
     #[test]

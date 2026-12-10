@@ -765,7 +765,7 @@ mod tests {
     fn status_and_version_print_no_secrets() {
         let home = Home::new(None);
         let (ok, v) = home.cli(&["version"]);
-        assert!(ok && v["protocol_versions"] == json!(["0.1", "0.2"]));
+        assert!(ok && v["protocol_versions"] == json!(["0.1", "0.2", "0.3"]));
         let _kernel = home.serve();
         let secret = home.discovery()["discovery_secret"]
             .as_str()

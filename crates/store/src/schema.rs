@@ -5,10 +5,10 @@
 
 /// The schema version this build writes. A database with a higher version was
 /// written by a newer kernel and is refused (no downgrade).
-pub const VERSION: u32 = 5;
+pub const VERSION: u32 = 6;
 
 /// Migration `n` (index `n - 1`) moves the schema from version `n - 1` to `n`.
-pub const MIGRATIONS: [&str; 5] = [V1, V2, V3, V4, V5];
+pub const MIGRATIONS: [&str; 6] = [V1, V2, V3, V4, V5, V6];
 
 const V1: &str = r"
 CREATE TABLE counters (
@@ -359,4 +359,59 @@ CREATE TABLE shadow_lineage (
     data BLOB NOT NULL,
     PRIMARY KEY (window_id, key)
 ) STRICT;
+";
+
+/// v6 (P3-7, protocol 0.3): the per-Swarm authority record and switch records (SPEC
+/// §14.2, §14.9), the `driver_epoch` a lease was issued under, and the request
+/// digest of each operation (`operation.lookup`). Swarms registered before v6 get the
+/// record of a never-switched Swarm: `native`, `off`, revision 0, no registration
+/// refs, registered at their first audit event (0 if none). Values are validated on
+/// every read, so a row that does not parse is refused as corrupt (fail closed).
+const V6: &str = r"
+CREATE TABLE swarm_authority (
+    swarm_id TEXT PRIMARY KEY REFERENCES swarms (swarm_id),
+    authority TEXT NOT NULL,
+    native_mode TEXT NOT NULL,
+    mode_revision INTEGER NOT NULL,
+    driver_epoch INTEGER NOT NULL,
+    worker_generation INTEGER NOT NULL,
+    placement_revision INTEGER NOT NULL,
+    placement_project TEXT,
+    placement_workspace TEXT,
+    registration_project TEXT,
+    registration_workspace TEXT,
+    registration_title TEXT,
+    registration_revision INTEGER NOT NULL,
+    registered_at INTEGER NOT NULL,
+    lineage_revision INTEGER NOT NULL
+) STRICT;
+
+INSERT INTO swarm_authority (swarm_id, authority, native_mode, mode_revision,
+    driver_epoch, worker_generation, placement_revision, registration_revision,
+    registered_at, lineage_revision)
+SELECT swarm_id, 'native', 'off', 0, 0, 0, 0, 0,
+    COALESCE((SELECT MIN(at) FROM audit WHERE audit.swarm = swarms.swarm_id), 0), 0
+FROM swarms;
+
+CREATE TABLE swarm_transitions (
+    transition_id TEXT PRIMARY KEY,
+    swarm_id TEXT NOT NULL REFERENCES swarms (swarm_id),
+    operation_id TEXT NOT NULL,
+    from_authority TEXT NOT NULL,
+    to_authority TEXT NOT NULL,
+    phase TEXT NOT NULL,
+    started_at INTEGER NOT NULL,
+    drain_deadline INTEGER NOT NULL,
+    committed_at INTEGER,
+    auth_method TEXT
+) STRICT;
+
+-- At most one open switch per Swarm (SPEC §14.13).
+CREATE UNIQUE INDEX swarm_transitions_open ON swarm_transitions (swarm_id)
+    WHERE phase IN ('fencing_in', 'draining_out');
+CREATE INDEX swarm_transitions_committed ON swarm_transitions (swarm_id, committed_at)
+    WHERE phase = 'committed';
+
+ALTER TABLE deliveries ADD COLUMN holder_driver_epoch INTEGER;
+ALTER TABLE operations ADD COLUMN request_digest BLOB;
 ";

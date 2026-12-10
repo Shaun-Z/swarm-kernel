@@ -17,6 +17,7 @@ use swarm_kernel_proto::shadow::{
 };
 use swarm_kernel_proto::wire::Empty;
 use swarm_kernel_server::auth::PrincipalVerifier;
+use swarm_kernel_server::caller::ConnectionId;
 use swarm_kernel_server::conn::{Connection, Step};
 use swarm_kernel_server::{Event, Service, Store};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -186,7 +187,7 @@ impl<S: Store> Engine<S> {
                 self.conns.insert(
                     conn,
                     ConnState {
-                        conn: Connection::new(pre),
+                        conn: Connection::new(pre).with_id(ConnectionId(conn)),
                         shared,
                     },
                 );
@@ -201,6 +202,10 @@ impl<S: Store> Engine<S> {
         {
             self.authenticated = self.authenticated.saturating_sub(1);
         }
+        // A closed connection's Driver attachments end and their leases lapse now
+        // (SPEC §14.2).
+        let events = self.service.connection_closed(ConnectionId(conn));
+        self.route(&events);
     }
 
     fn frame(&mut self, conn: u64, payload: &[u8], id: Option<u64>) {
@@ -302,7 +307,8 @@ impl<S: Store> Engine<S> {
                     close(&shared);
                     return;
                 };
-                let reply = self.service.handle(&caller, method, params);
+                let digest = state.conn.request_digest(req);
+                let reply = self.service.handle_request(&caller, method, params, digest);
                 for note in &reply.notes {
                     self.log.warn(&format!("conn {conn}: {note}"));
                 }

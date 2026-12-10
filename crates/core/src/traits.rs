@@ -1,6 +1,7 @@
 //! The I/O seams of the kernel. `core` defines them; concrete implementations live in
 //! the store, transport and binary crates, and deterministic ones in `testkit`.
 
+use crate::authority::{AuthorityRecord, Registration, TransitionRecord};
 use crate::delivery::{DeliveryState, DeliveryStatus};
 use crate::fingerprint::Fingerprint;
 use crate::ids::{
@@ -271,6 +272,9 @@ pub trait OutboxStore {
 pub struct DriverRef {
     pub driver: DriverId,
     pub idempotent_deliver: bool,
+    /// The Swarm's `driver_epoch` the lease was issued under, for leases of a
+    /// `kernel` Swarm (SPEC §14.2); `None` for every other lease.
+    pub driver_epoch: Option<u64>,
 }
 
 /// A message as stored: its delivery plus the opaque content given at admission.
@@ -344,6 +348,9 @@ pub struct OperationKey {
 pub struct OperationRecord {
     pub key: OperationKey,
     pub params_digest: [u8; 32],
+    /// The SPEC §12.4 request digest of the params as received (`operation.lookup`,
+    /// SPEC §14.2); `None` for operations committed before store version 6.
+    pub request_digest: Option<[u8; 32]>,
     pub result: Vec<u8>,
     /// Wall time of the operation; also the time of the audit event written with it.
     pub at: WallMs,
@@ -400,9 +407,12 @@ pub trait ControlStore {
     /// when `scope_to` is an operator, to every live driver created under it, in the
     /// same transaction (SPEC §12.2).
     /// [`StoreError::Conflict`] if the natural key or the swarm ID exists.
+    /// The Swarm's authority record starts `native`, `off`, revision 0, with
+    /// `registration` (SPEC §14.2) and `operation.at` as its registration time.
     fn register_swarm(
         &mut self,
         swarm: SwarmRecord,
+        registration: Option<Registration>,
         scope_to: PrincipalRef,
         operation: OperationRecord,
     ) -> Result<(), StoreError>;
@@ -432,6 +442,41 @@ pub trait ControlStore {
         &mut self,
         session: SessionRecord,
         operation: OperationRecord,
+    ) -> Result<(), StoreError>;
+}
+
+/// An accepted `driver.attach` (SPEC §14.2): a compare-and-set on the authority
+/// record's `driver_epoch`, `worker_generation` and `mode_revision`, written with its
+/// audit event and operation record.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AttachWrite {
+    pub swarm: SwarmId,
+    pub expected_driver_epoch: u64,
+    pub expected_worker_generation: u64,
+    pub expected_mode_revision: u64,
+    pub driver_epoch: u64,
+    pub worker_generation: u64,
+    pub audit: AuditEvent,
+    pub operation: OperationRecord,
+}
+
+/// The per-Swarm authority records (SPEC §14.2). Every registered Swarm has exactly
+/// one; a registered Swarm whose record is missing or unreadable is
+/// [`StoreError::Corrupt`], so every caller refuses (fail closed).
+pub trait AuthorityStore {
+    /// `None` when the Swarm is not registered.
+    fn authority(&self, swarm: &SwarmId) -> Result<Option<AuthorityRecord>, StoreError>;
+    /// The most recently committed switch of the Swarm, if any.
+    fn last_transition(&self, swarm: &SwarmId) -> Result<Option<TransitionRecord>, StoreError>;
+    /// Applies an accepted attach; [`StoreError::Conflict`] if the record changed.
+    fn attach(&mut self, write: AttachWrite) -> Result<(), StoreError>;
+    /// Writes an audit event about `swarm` that changes no state (a refused
+    /// `stale_worker` attach).
+    fn authority_audit(
+        &mut self,
+        swarm: &SwarmId,
+        audit: AuditEvent,
+        at: WallMs,
     ) -> Result<(), StoreError>;
 }
 
