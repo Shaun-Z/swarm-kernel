@@ -264,3 +264,7 @@ Accepted. Phase 2 meets its ADR 261208-034153 criteria on the evidence above, wi
 - code-point sorting of generated members in `livePolicyProjection`;
 - in phase 3, checking recipient and target liveness from real state.
 Entry into phase 3 still requires the phase-3 ADR and SPEC, the terminal passphrase, and the human's approval per Swarm.
+
+## Human acceptance (2026-12-09)
+
+The human accepted the phase-2 close with the residuals in §5, and approved starting the phase-3 design. That design includes a disposable ACP driver feasibility spike; the Paseo plugin stays the phase-3 driver (ADR 261208-034152 §1).
