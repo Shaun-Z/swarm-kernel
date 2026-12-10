@@ -18,6 +18,33 @@
 
 ---
 
+## REPORT — 2026-12-09 (P3-0d: kernel-primary attack catalogue)
+
+- **Related Task**: `P3-0d` (Lead `#898`; ADR 261208-034152 §1 Driver, ADR
+  261208-034153 phase 3).
+- **Owner**: `verifier`.
+- **Deliverable**: this file, new `ATK-026`–`ATK-036` (uncommitted).
+- **Scope**: the kernel-primary authority switch, the Paseo plugin as authenticated
+  Driver, outage fail-closed behaviour, fenced lifecycle intents, the remaining native
+  `send_agent_prompt` bypass, and the Operator passphrase gate on the switch.
+- **Verification Status**: **Draft** for the Lead's phase-3 ADR/SPEC; docs-only, no
+  code, tests or daemon calls.
+- **Human decisions**:
+  1. At the switch, are in-flight native sends and plugin-queue items delivered
+     before the fence, or explicitly abandoned with a visible failure?
+  2. In a kernel-primary outage, is a hard reject (proposed) preferred over a bounded
+     local queue that would be a fallback path?
+  3. Must Paseo hide or mediate `send_agent_prompt` in phase 3, or is the documented
+     detection-only limitation accepted?
+  4. Confirm that entering/leaving kernel-primary requires a `token+passphrase`
+     action-bound grant.
+- **Design stance**: kernel-primary admits new work only after the switch fence; the
+  kernel never replays state-unknown old-path work; the Driver's report is evidence,
+  not authority; the fence proof is the audit event plus the queue disposition plus
+  the absence of native admissions after the fence.
+
+---
+
 ## REPORT — 2026-12-08 (TASK P0-2b)
 
 - **Related Task**: `P0-2b` (re: `#25`, thread `p0-threat-model`)
@@ -254,9 +281,20 @@ Interfaces reserved now (under `R1`–`R4`) so `v1` does not become multi-device
 | [`ATK-020`](#atk-020-offline-brute-force-of-a-readable-passphrase-hash) | Offline brute force of a readable passphrase hash | `A1, A3` | N/A (phase 3 design) | High (weak passphrase) | `v1 kernel` (phase 3, `R1`) + OS isolation (`R1`) | Partial |
 | [`ATK-021`](#atk-021-online-passphrase-guessing) | Online passphrase guessing | `A1, A3` | N/A (phase 3 design) | High | `v1 kernel` (phase 3, `R1`) + OS isolation (`R1`) | Yes |
 | [`ATK-022`](#atk-022-terminal-input-capture-keylogging-ptrace-process-memory) | Terminal input capture (keylogging, ptrace, process memory) | `A1, A3` | N/A (phase 3 design) | High | `v1 kernel` (phase 3, `R1`) + OS isolation (`R1`) | Partial |
-| [`ATK-023`](#atk-023-operator-session-replay-or-reuse-for-another-action) | Operator session replay or reuse for another action | `A1, A3, A4` | N/A (phase 3 design) | High | `v1 kernel` (phase 3, `R1`) | Yes |
+| [`ATK-023`](#atk-023-operator-grant-replay-or-reuse-for-another-action) | Operator grant replay or reuse for another action | `A1, A3, A4` | N/A (phase 3 design) | High | `v1 kernel` (phase 3, `R1`) | Yes |
 | [`ATK-024`](#atk-024-recovery-path-abuse) | Recovery-path abuse | `A1, A3, A4` | N/A (phase 3 design) | High | `v1 kernel` (phase 3, `R1`) + OS isolation (`R1`) | Yes |
 | [`ATK-025`](#atk-025-downgrade-to-token-only-audits-counted-as-phase-3-evidence) | Downgrade to token-only audits counted as phase-3 evidence | `A1, A4` / operator error | N/A (phase 3 design) | Critical (evidence) | `v1 kernel` (phase 3, `R1`) + OS isolation (`R1`) | Yes |
+| [`ATK-026`](#atk-026-switch-point-double-delivery-or-loss-in-flight-work-and-rollback) | Switch-point double delivery or loss, in-flight work and rollback | `A1, A4` / faults | N/A (phase 3) | Critical | `v1 kernel` phase 3 + Driver + OS isolation | Yes |
+| [`ATK-027`](#atk-027-stale-plugin-worker-or-native-delivery-after-the-switch) | Stale plugin worker or native delivery after the switch | `A1, A4` | N/A (phase 3) | Critical | `v1 kernel` phase 3 + Plugin + OS isolation | Partial |
+| [`ATK-028`](#atk-028-switch-fence-proof-and-rollback-replay) | Switch fence proof and rollback replay | `A1, A4` / faults | N/A (phase 3) | High | `v1 kernel` phase 3 + Driver | Yes |
+| [`ATK-029`](#atk-029-driver-impersonation-and-delivery-lease-replay) | Driver impersonation and delivery-lease replay | `A1, A3` | N/A (phase 3) | High | `v1 kernel` phase 3 + OS isolation (`R1`) | Yes |
+| [`ATK-030`](#atk-030-forged-handed_off-or-occupancy-reports) | Forged `handed_off` or occupancy reports | `A1, A4` | N/A (phase 3) | High | `v1 kernel` phase 3 + OS isolation (`R1`) | Partial |
+| [`ATK-031`](#atk-031-wrong-session-delivery-epoch-or-agent_ref-mismatch) | Wrong-session delivery (epoch or `agent_ref` mismatch) | `A1, A4` / faults | N/A (phase 3) | Critical | `v1 kernel` phase 3 + Driver | Yes |
+| [`ATK-032`](#atk-032-reconcile-after-reconnect-uncertain-and-dispatching) | Reconcile after reconnect (uncertain and dispatching) | `A1, A4` / faults | N/A (phase 3) | High | `v1 kernel` phase 3 + Driver | Yes |
+| [`ATK-033`](#atk-033-kernel-primary-outage-fail-closed-dos-and-forced-fallback) | Kernel-primary outage: fail-closed, DoS and forced fallback | `A1, A3, A4` / faults | N/A (phase 3) | Critical | `v1 kernel` phase 3 + Plugin + OS isolation | Partial |
+| [`ATK-034`](#atk-034-fenced-lifecycle-intents-double-execution-after-revocation-and-liveness) | Fenced lifecycle intents: double execution, after revocation, liveness | `A1, A4` / faults | N/A (phase 3) | Critical | `v1 kernel` phase 3 + Driver | Yes |
+| [`ATK-035`](#atk-035-native-send_agent_prompt-bypass-remains-in-phase-3) | Native `send_agent_prompt` bypass remains in phase 3 | `A1` | N/A (phase 3) | High | **Requires Paseo/harness** + detection | No (partial) |
+| [`ATK-036`](#atk-036-operator-passphrase-gating-of-the-switch-and-downgrade) | Operator passphrase gating of the switch and downgrade | `A1, A3, A4` | N/A (phase 3) | Critical | `v1 kernel` phase 3 + OS isolation (`R1`) | Yes |
 
 ---
 
@@ -655,7 +693,7 @@ Interfaces reserved now (under `R1`–`R4`) so `v1` does not become multi-device
 - **Preconditions**: Read access to the hash file (same UID, backup copy, or a copied kernel home); a guessable passphrase; weak Argon2id parameters.
 - **Current Status in Plugin**: **N/A** today; phase-3 design only ([ADR 261208-201500](../../.forge/adr/261208-201500-kernel-operator-authentication.md) `[Code-reading]`).
 - **Kernel Property Allocation**:
-  - **`v1 kernel` (phase 3)**: Argon2id with documented memory/time/parallelism, a per-hash random salt and a versioned hash-file format fixed in SPEC §12; the hash file is `0600` in the `0700` kernel home outside the checkout; the hash is never exposed over RPC or the wire; passphrase-quality guidance at setup.
+  - **`v1 kernel` (phase 3)**: Argon2id with documented memory/time/parallelism, a per-hash random salt and a versioned hash record fixed in SPEC §12; the hash is a row in the kernel store (`0600` file in the `0700` home outside the checkout, one transaction with grants/audit); it is never exposed over RPC or the wire; passphrase-quality guidance at setup.
   - **Residual accepted under `R1`**: a same-UID shell can read the hash, so Argon2id cost and passphrase entropy are the only barriers. A weak passphrase can be cracked offline; OS isolation closes this.
 - **Conformance Vector Testable**: **Partial** (hash format/parameters and the absence of an RPC read are testable; brute-force resistance is not).
 - **Multi-Device Impact**: Operator credentials stay per node; each kernel home holds its own hash, never replicated.
@@ -664,12 +702,12 @@ Interfaces reserved now (under `R1`–`R4`) so `v1` does not become multi-device
 - **Risk**: High.
 - **Attacker Model(s)**: `A1`, `A3` (same UID can run the CLI and answer its prompt).
 - **Affected Asset(s)**: Credentials & Capabilities (phase-3 Operator authentication).
-- **Description**: Repeated attempts at the terminal prompt or a scripted CLI loop guess the passphrase; a success issues a valid Operator session.
+- **Description**: Repeated attempts at the terminal prompt or a scripted CLI loop guess the passphrase; a success issues a valid Operator grant.
 - **Preconditions**: A weak passphrase; no attempt limiting; an error response that distinguishes "wrong passphrase" from "wrong action binding".
 - **Current Status in Plugin**: **N/A** today; phase-3 design only.
 - **Kernel Property Allocation**:
-  - **`v1 kernel` (phase 3)**: a persisted per-kernel attempt counter with exponential backoff and lockout, constant-time verification, a uniform failure response that never reveals whether the passphrase or the action binding failed, and an audit event for each failure. The CLI reads from a TTY only and does not auto-retry.
-  - **Residual accepted under `R1`**: a same-UID attacker can drive the CLI and guess online; lockout is a denial-of-service trade-off, documented. OS isolation closes this.
+  - **`v1 kernel` (phase 3)**: a persisted per-kernel attempt counter, **3 free attempts then exponential backoff capped at 60 s**, **no permanent lockout**, constant-time verification, a uniform failure response that never reveals whether the passphrase or the action binding failed, and an audit event for each failure. The CLI reads from a TTY only and does not auto-retry. The cap avoids a same-UID member locking the human out ([ADR 261208-201500](../../.forge/adr/261208-201500-kernel-operator-authentication.md), design revision `16fa6b7`).
+  - **Residual accepted under `R1`**: a same-UID attacker can drive the CLI and guess online; the bounded backoff is a delay, not a lockout, and OS isolation closes the guess path.
 - **Conformance Vector Testable**: **Yes** (attempt counter, backoff and uniform-error tests).
 - **Multi-Device Impact**: Attempt state is per node.
 
@@ -686,16 +724,16 @@ Interfaces reserved now (under `R1`–`R4`) so `v1` does not become multi-device
 - **Conformance Vector Testable**: **Partial** (no-echo/no-argv/zeroize and non-dumpable behaviour can be unit-tested; the OS capture surface is not CI-testable).
 - **Multi-Device Impact**: Capture is local to the node that prompts; no passphrase crosses the wire.
 
-#### `ATK-023`: Operator session replay or reuse for another action
+#### `ATK-023`: Operator grant replay or reuse for another action
 - **Risk**: High.
 - **Attacker Model(s)**: `A1`, `A3` (a process that obtains the session), `A4` (a malicious or buggy plugin).
 - **Affected Asset(s)**: Credentials & Capabilities; policy/mode control.
-- **Description**: A valid Operator session is replayed, or reused with different parameters, to submit another policy, mode or baseline action than the one approved.
-- **Preconditions**: A session identifier or grant that is bearer-only, not action-bound, reused, or not consumed atomically.
+- **Description**: A valid Operator grant is replayed, or reused with different parameters, to submit another policy, mode or baseline action than the one approved.
+- **Preconditions**: A grant identifier that is bearer-only, not action-bound, reused, or not consumed atomically.
 - **Current Status in Plugin**: **N/A** today; phase-3 design only.
 - **Kernel Property Allocation**:
-  - **`v1 kernel` (phase 3)**: a random 256-bit session identifier stored hashed; the session binds the action tuple (operation, Swarm, policy/control/mode revisions, candidate digest, operation ID) and a short expiry; it is single-use and consumed atomically before the action executes; a mismatch, reuse or expiry is a uniform deny; audit records the method and the bound action.
-  - **Residual accepted under `R1`**: a same-UID attacker who captures a live session can still cause the one bound action before it is consumed; replaying the same action is blocked by the operation ID/idempotency, but the first execution was already authorized. OS isolation closes capture.
+  - **`v1 kernel` (phase 3)**: a **single-use grant bound to the SHA-256 of the canonical `{method, params}`** (operation, Swarm, policy/control/mode revisions, candidate digest, operation ID) with a short expiry; it is consumed in its own transaction **before** the operation executes and stays consumed on failure. There is no Operator session and no bearer grant secret on the wire; a mismatch, reuse or expiry is a uniform deny; audit records the method and the bound action (design revision `16fa6b7`).
+  - **Residual accepted under `R1`**: a same-UID attacker who captures a live grant can still cause the one bound action before it is consumed; replaying the same action is blocked by the operation ID/idempotency, but the first execution was already authorized. OS isolation closes capture.
 - **Conformance Vector Testable**: **Yes** (binding tuple, single use, expiry, uniform deny).
 - **Multi-Device Impact**: Sessions are per node and never portable.
 
@@ -724,6 +762,245 @@ Interfaces reserved now (under `R1`–`R4`) so `v1` does not become multi-device
   - **Residual accepted under `R1`**: a same-UID attacker who replaces the kernel binary or the audit store can forge the method (ATK-019, ATK-008); the release SHA-256 and a non-agent-writable launch path are the mitigation, and OS isolation closes the rest.
 - **Conformance Vector Testable**: **Yes** (token-only phase-3 refusal, audit method, report provenance).
 - **Multi-Device Impact**: The method is part of the per-node audit and is replicated with it.
+
+#### `ATK-026`: Switch-point double delivery or loss, in-flight work and rollback
+- **Risk**: Critical.
+- **Attacker Model(s)**: `A1`, `A4`, or a fault during the switch.
+- **Affected Asset(s)**: Delivery path, audit ledger, policy authority.
+- **Description**: The authority switch (`off`/`shadow` → `kernel_primary`, or back)
+  races native sends, the plugin outbox and the kernel outbox. An item in flight on
+  both sides can be delivered twice (native and kernel) or dropped by both; a stale
+  worker can deliver after the switch; a rollback can replay work whose outcome is
+  unknown.
+- **Preconditions**: Switching while native sends or queued items are in flight; no
+  fence; no recorded disposition for old-path work; rollback without a new fence.
+- **Impact**: Duplicate or lost messages, ledger divergence, evidence corruption.
+- **Proposed Mitigation / Residual**: A per-Swarm switch fence: stop native admission,
+  wait for in-flight native sends to settle or explicitly abandon them with a visible
+  reason, settle/abandon the plugin outbox, then let the kernel admit new work. No
+  state-unknown old-path item is replayed. Rollback is a new fenced switch with the
+  same settlement rule. The switch is Operator-gated (ATK-036). Residual: native
+  `send_agent_prompt` bypass (ATK-035) cannot be fenced; a same-UID process can still
+  act outside the fence (`R1`).
+- **Human Decision**: Deliver in-flight items before the fence, or abandon them (with
+  a user-visible failure)? The choice sets the phase-3 acceptance test.
+- **Phase-3 Closing Evidence**: Fault-injection at the fence with an in-flight direct
+  send and a capped queue item, before and after the commit; exactly-once or an
+  audited abandonment; no post-fence native admission; rollback test with no replay.
+
+#### `ATK-027`: Stale plugin worker or native delivery after the switch
+- **Risk**: Critical.
+- **Attacker Model(s)**: `A1`, `A4`.
+- **Affected Asset(s)**: Delivery path, policy authority.
+- **Description**: A plugin worker from before the switch (or a second worker surviving
+  a reload) still holds outbox state and calls native delivery after the Swarm is in
+  `kernel_primary`, bypassing kernel authorization and duplicating messages.
+- **Preconditions**: Worker/reload race; no per-Swarm mode check on native admission;
+  no driver epoch; a second worker.
+- **Impact**: Native delivery without kernel control and double delivery.
+- **Proposed Mitigation / Residual**: The host-local per-Swarm mode record is checked
+  under the Project lock at every native admission; the switch revokes the old Driver
+  epoch and fences the old worker; a stale worker fails closed. The plugin reloads or
+  terminates the old worker. Residual: direct native tools called by a same-UID
+  process (ATK-003/035) cannot be stopped by the plugin; OS isolation.
+- **Human Decision**: None.
+- **Phase-3 Closing Evidence**: Old/second worker after the switch, reload race,
+  epoch-mismatch lease rejection; no native effect and no duplicate.
+
+#### `ATK-028`: Switch fence proof and rollback replay
+- **Risk**: High.
+- **Attacker Model(s)**: `A1`, `A4`, or a fault.
+- **Description**: The switch claims `kernel_primary` without proof that native
+  admission stopped, or a rollback replays old-path work whose state is unknown.
+- **Preconditions**: Non-atomic fence; no barrier; no audit of the disposition;
+  rollback treated as a mode flag rather than a new fenced switch.
+- **Impact**: The kernel is authoritative while native delivery continues, or messages
+  are replayed/garbled on rollback.
+- **Proposed Mitigation / Residual**: The kernel commits the switch only after the
+  Driver reports the fence: the queue disposition, the native admission barrier and
+  the absence of native admissions after the fence timestamp. The audit records the
+  mode, epoch, fence time, disposition and the Driver report. Rollback is a new fenced
+  switch; unknown work is never replayed. Residual: native bypass (ATK-035) is outside
+  the fence; same-UID processes can act directly.
+- **Human Decision**: None, unless the human wants a stricter proof (e.g., a native
+  admission tombstone file) than the audit plus queue disposition.
+- **Phase-3 Closing Evidence**: Barrier test with a concurrent native admission after
+  the fence (rejected); audit fields; rollback test.
+
+#### `ATK-029`: Driver impersonation and delivery-lease replay
+- **Risk**: High.
+- **Attacker Model(s)**: `A1`, `A3`.
+- **Affected Asset(s)**: Delivery path, credentials.
+- **Description**: A local process impersonates the plugin Driver principal (token) or
+  replays a previously issued delivery lease to deliver an old message or deliver
+  twice.
+- **Preconditions**: Driver token readable by the same UID; lease not bound to an
+  epoch/delivery/recipient/expiry; no single-use; no capability check.
+- **Impact**: Unauthorized or duplicate delivery, stale messages, ledger divergence.
+- **Proposed Mitigation / Residual**: Driver is a principal with a 256-bit hashed
+  token, proof-before-token handshake and capability declaration. A lease binds the
+  session epoch, delivery ID, recipient, expiry and a fencing epoch; it is single-use
+  and consumed atomically. A stale-epoch or consumed lease is rejected; a driver with
+  `idempotent_deliver` may reuse the delivery key, otherwise an uncertain retry is
+  not redelivered. Residual: a same-UID process can read the Driver token (`R1`); OS
+  isolation.
+- **Human Decision**: None.
+- **Phase-3 Closing Evidence**: Lease replay, stale-epoch, token rotation/revocation,
+  idempotent/non-idempotent redelivery tests.
+
+#### `ATK-030`: Forged `handed_off` or occupancy reports
+- **Risk**: High.
+- **Attacker Model(s)**: `A1`, `A4`.
+- **Affected Asset(s)**: Delivery ledger, authorization/cap decisions.
+- **Description**: The Driver reports `handed_off` without delivering, or reports false
+  occupancy (idle/running/awaiting) to skew cap and liveness decisions; a report for a
+  different session/epoch is accepted.
+- **Preconditions**: Driver reports trusted as evidence; no session/epoch binding; no
+  reconciliation with native evidence; no `consumed`.
+- **Impact**: Lost messages marked as delivered; cap bypass or starvation; wrong
+  authorization.
+- **Proposed Mitigation / Residual**: `handed_off` means the Driver accepted delivery,
+  not that the model read it; `consumed` is recorded only when the capability is
+  declared. Occupancy/lease reports are bound to the session epoch and `agent_ref`
+  and carry their source. Reconcile against native queue evidence where available.
+  The audit records the Driver report separately from independent evidence. Residual:
+  a compromised Driver cannot be proven wrong without the harness; phase-3 evidence
+  relies on the Driver and must say so.
+- **Human Decision**: Whether phase 3 accepts Driver-attested delivery as the closing
+  evidence, or requires an independent harness signal.
+- **Phase-3 Closing Evidence**: Forged handoff/occupancy with epoch mismatch; reconcile
+  mismatch; report provenance shows the source.
+
+#### `ATK-031`: Wrong-session delivery (epoch or `agent_ref` mismatch)
+- **Risk**: Critical.
+- **Attacker Model(s)**: `A1`, `A4`, or a fault.
+- **Affected Asset(s)**: Delivery path, session identity.
+- **Description**: A lease or delivered envelope is applied to a replaced/restarted
+  session (stale epoch) or a different `agent_ref`, so a message reaches the wrong
+  member or is accepted by a session that no longer exists.
+- **Preconditions**: Session reset/restart between lease and delivery; lease not bound
+  to epoch/agent; a reused session/agent ID.
+- **Impact**: Wrong recipient, stale delivery, lost authorization context.
+- **Proposed Mitigation / Residual**: The lease binds the session epoch and
+  `agent_ref`; the Driver verifies before delivery; the kernel rejects a report for a
+  different epoch/agent and marks the delivery `uncertain`/reconciles. A replaced
+  session never receives an old lease. Residual: a harness that reuses IDs must report
+  the epoch; the kernel cannot see inside the harness.
+- **Human Decision**: None.
+- **Phase-3 Closing Evidence**: Epoch/agent mismatch tests; reset during
+  `dispatching`; reconcile outcome.
+
+#### `ATK-032`: Reconcile after reconnect (uncertain and dispatching)
+- **Risk**: High.
+- **Attacker Model(s)**: `A1`, `A4`, or a fault.
+- **Affected Asset(s)**: Delivery state, ledger.
+- **Description**: After a Driver reconnect or kernel restart, `dispatching` and
+  `uncertain` deliveries are left unsettled; a Driver claims state without evidence;
+  a message is duplicated or lost.
+- **Preconditions**: Crash/reconnect; no mandatory reconcile; hooks treated as
+  evidence; stale session state.
+- **Impact**: Duplicate/lost delivery, wrong state, evidence gaps.
+- **Proposed Mitigation / Residual**: Mandatory `reconcile` on reconnect: registered
+  session epochs, native queue evidence and occupancy; the kernel settles
+  `dispatching`/`uncertain` and records the evidence. Only the Driver's real state
+  registers an epoch; hooks do not. Unresolved deliveries stay visible as uncertain.
+  Residual: native queue evidence may be incomplete or unavailable; the kernel then
+  stays uncertain rather than guessing.
+- **Human Decision**: None.
+- **Phase-3 Closing Evidence**: Crash/reconnect tests, uncertain paths, reconcile
+  mismatch, no double delivery.
+
+#### `ATK-033`: Kernel-primary outage: fail-closed, DoS and forced fallback
+- **Risk**: Critical.
+- **Attacker Model(s)**: `A1`, `A3`, `A4`, or a fault.
+- **Affected Asset(s)**: Availability, delivery path, policy authority.
+- **Description**: In `kernel_primary` the kernel is killed, blocked, made slow or
+  version-incompatible. A fallback to native delivery would deliver without kernel
+  authorization/ledger; a hard reject stops the Swarm (availability DoS); an attacker
+  could force a downgrade.
+- **Preconditions**: Any fallback path; timeouts that accept native delivery; the mode
+  not checked on each operation; a user/operator path that silently downgrades.
+- **Impact**: Unauthorized delivery, split authority, or a full stop of the Swarm.
+- **Proposed Mitigation / Residual**: Fail closed: every kernel-primary send, Apply
+  and lifecycle intent requires the kernel; unreachable/refusing/slow/version-mismatch
+  returns a clear `kernel_unavailable`/`not_ready` and never falls back. The UI shows
+  the state; a deliberate downgrade is an Operator-gated, audited switch (ATK-036),
+  never automatic. DoS remains an availability risk by design; OS-level protection is
+  outside the kernel. Residual: same-UID can kill the process; a user can choose to
+  downgrade.
+- **Human Decision**: Hard reject (proposed) versus a bounded local queue while the
+  kernel is down; the queue would be a fallback path and needs explicit acceptance.
+- **Phase-3 Closing Evidence**: Outage matrix (kill/block/slow/version) → no native
+  effect, no ledger change; forced-fallback attempt rejected; UI/operator downgrade
+  path audited.
+
+#### `ATK-034`: Fenced lifecycle intents: double execution, after revocation and liveness
+- **Risk**: Critical.
+- **Attacker Model(s)**: `A1`, `A4`, or a fault.
+- **Affected Asset(s)**: Session lifecycle, policy/membership, spawn budgets.
+- **Description**: Apply/reset/spawn/terminate are authorized by the kernel and
+  executed by the Driver, but an intent runs twice, runs after the member/session is
+  revoked, or uses cached liveness so a recipient/target is dead or replaced.
+- **Preconditions**: Intent replay; no operation ID/epoch/expiry; revocation without
+  invalidating pending intents; liveness from stale facts.
+- **Impact**: Duplicate members/sessions, terminated-after-revoke, messages to dead or
+  wrong sessions, budget drift.
+- **Proposed Mitigation / Residual**: Every intent carries an operation ID, epoch,
+  target, expected state and expiry; the Driver executes idempotently and reports the
+  result; the kernel commits once. Revocation increments the epoch and invalidates
+  pending intents; execution checks the current epoch. Liveness for recipients and
+  targets comes from real Driver/session state at execution and reconcile, not cached
+  phase-2 facts (the phase-2 residual). A lifecycle the Driver cannot execute is
+  disabled on that Swarm. Residual: a race between execution and revocation is
+  recorded and reconciled; the harness remains authoritative for what it did.
+- **Human Decision**: Accept disabling a lifecycle on a Swarm whose Driver cannot
+  report the needed capability/evidence?
+- **Phase-3 Closing Evidence**: Double-execution, execute-after-revoke, stale-liveness,
+  crash mid-intent, disabled-lifecycle tests.
+
+#### `ATK-035`: Native `send_agent_prompt` bypass remains in phase 3
+- **Risk**: High.
+- **Attacker Model(s)**: `A1`.
+- **Affected Asset(s)**: Delivery path, audit completeness.
+- **Description**: Paseo's native `send_agent_prompt` (and provider subagents) still
+  bypass kernel authorization, the ledger and the Driver. A member can send outside
+  the kernel; phase-3 evidence undercounts the real traffic.
+- **Preconditions**: Paseo exposes the native tool; the harness allows it.
+- **Impact**: Unauthorized/uncounted delivery, misleading phase-3 evidence.
+- **Proposed Mitigation / Residual**: State it as a documented limitation; detect
+  best-effort from native timelines/feed and show the bypass count, but never treat
+  it as kernel evidence. The phase-3 gate compares kernel-managed sends and reports
+  the bypass volume separately. Request that Paseo hide or mediate the native route
+  (phase 4 / kernel-only). Residual: sends that leave no timeline trace are
+  undetectable; the plugin cannot enforce.
+- **Human Decision**: Require Paseo mediation for phase 3, or accept detection-only
+  with the limitation.
+- **Phase-3 Closing Evidence**: Bypass detection/provenance, report flag, evidence
+  denominator; no claim that the kernel saw all traffic.
+
+#### `ATK-036`: Operator passphrase gating of the switch and downgrade
+- **Risk**: Critical.
+- **Attacker Model(s)**: `A1`, `A3`, `A4`.
+- **Affected Asset(s)**: Policy authority, operator credentials, phase-3 evidence.
+- **Description**: The switch into/out of `kernel_primary` (and a downgrade) is the
+  highest-authority action; if a token-only operator can perform it, or the audit
+  omits the method, a member or plugin can move authority without the human
+  passphrase, and the phase-3 gate can count it as evidence.
+- **Preconditions**: The switch is not on the gated method list; token-only sessions
+  accepted for phase-3 operations; `auth_method` not recorded; downgrade not visible.
+- **Impact**: Unauthorized authority switch, forged phase-3 evidence, regression to
+  phase-2 authority.
+- **Proposed Mitigation / Residual**: The switch and its rollback are gated methods
+  requiring an action-bound `token+passphrase` grant (ATK-020–ATK-025): Argon2id hash,
+  single-use grant bound to the canonical `{method, params}`, consumed before the
+  operation, audited as `token+passphrase`, no session. Token-only switch/downgrade
+  is refused; a downgrade is visible and revokes the kernel-primary evidence.
+  Residual: a same-UID process can replace the binary or insert a grant row (`R1`,
+  ATK-019/020–025); OS isolation closes the rest.
+- **Human Decision**: Confirm the passphrase gate applies to both directions
+  (enter and leave kernel-primary) and to every mode switch.
+- **Phase-3 Closing Evidence**: Token-only switch refused; grant bound to the switch
+  action; replay/other-action refused; audit method; downgrade evidence excluded.
 
 ---
 
