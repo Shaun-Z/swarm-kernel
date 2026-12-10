@@ -494,10 +494,16 @@
         "confirmed_differences": {
           "type": "array",
           "items": {
-            "type": "string",
-            "pattern": "^[a-z][a-z0-9_]{0,63}$"
+            "description": "Closed set of the SPEC §13.5 expected-difference codes; any other code is invalid_params (SPEC §14.9).",
+            "enum": [
+              "member_level_lease_authorization",
+              "label_routing_recovery",
+              "manual_approval_pending",
+              "round_robin_order",
+              "native_provider_block"
+            ]
           },
-          "maxItems": 64,
+          "maxItems": 5,
           "uniqueItems": true
         }
       },
@@ -1427,9 +1433,11 @@
                 "$ref": "urn:swarm-kernel:0.1:common#/$defs/occupancy_state"
               },
               "queued_in": {
+                "description": "Non-terminal deliveries (queued, dispatching, uncertain) with this member as recipient; the SPEC §7.1 message.send rule 6 counting.",
                 "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
               },
               "queued_out": {
+                "description": "Non-terminal deliveries (queued, dispatching, uncertain) with this member as sender; the SPEC §7.1 message.send rule 6 counting.",
                 "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
               }
             },
