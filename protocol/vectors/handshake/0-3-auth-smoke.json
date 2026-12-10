@@ -1,13 +1,17 @@
 {
   "id": "handshake-0-3-auth-smoke",
   "spec_section": "5, 14.1",
-  "applies_to": "kernel",
-  "description": "SPEC §14.1 — a 0.3 kernel offers 0.1/0.2/0.3 and a 0.3 operator negotiates 0.3 and authenticates; the testkit version selector must accept 0.3 before the full 0.3 server lands. Pending the P3-7 runner extension for proof/version assertions.",
+  "applies_to": "both",
+  "description": "SPEC §14.1 — a 0.3 client offers only [\"0.3\"]; the kernel selects 0.3, returns a valid hello proof bound to the 0.3 transcript, and a 0.3 operator authenticates. The proof and negotiated version are asserted, so this is no longer a generic-version smoke. [ATK-002, ATK-013]",
   "input": {
     "context": {
+      "discovery_file": {
+        "versions": ["0.1", "0.2", "0.3"],
+        "kernel_instance_id": "inst_0123456789ABCDEFGHJKMNPQRS",
+        "discovery_secret": "VVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVU"
+      },
       "kernel_supported_versions": ["0.1", "0.2", "0.3"],
-      "version": "0.3",
-      "role": "operator",
+      "server_nonce": "IiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiI",
       "node_id": "node_0123456789ABCDEFGHJKMNPQRS",
       "max_frame": 1048576,
       "valid_tokens": [
@@ -18,18 +22,60 @@
         }
       ]
     },
-    "cases": [
+    "steps": [
       {
-        "name": "operator_auth_0_3",
-        "role": "operator",
-        "auth_frame": {
+        "direction": "client_to_kernel",
+        "frame": {
+          "id": 1,
+          "method": "hello",
+          "params": {
+            "versions": ["0.3"],
+            "role": "operator",
+            "capabilities": [],
+            "client_nonce": "ERERERERERERERERERERERERERERERERERERERERERE"
+          }
+        }
+      },
+      {
+        "direction": "kernel_to_client",
+        "frame": {
+          "id": 1,
+          "result": {
+            "version": "0.3",
+            "kernel_instance_id": "inst_0123456789ABCDEFGHJKMNPQRS",
+            "node_id": "node_0123456789ABCDEFGHJKMNPQRS",
+            "server_nonce": "IiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiI",
+            "capabilities": [],
+            "max_frame": 1048576,
+            "proof": "oW1U1JiL8RG6IJzfAHyll-O-37f8sOsKI0JuQN4qwDI"
+          }
+        }
+      },
+      {
+        "direction": "client_to_kernel",
+        "frame": {
           "id": 2,
           "method": "auth",
           "params": {"token": "MzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzM"}
-        },
-        "expected": {"authenticated": true}
+        }
+      },
+      {
+        "direction": "kernel_to_client",
+        "frame": {
+          "id": 2,
+          "result": {
+            "principal": {"kind": "operator", "id": "op_0123456789ABCDEFGHJKMNPQRS"},
+            "scopes": ["swarm_0123456789ABCDEFGHJKMNPQRS"]
+          }
+        }
       }
     ]
   },
-  "expected": {"all_cases_match": true}
+  "expected": {
+    "authenticated": true,
+    "close_connection": false,
+    "proof": "oW1U1JiL8RG6IJzfAHyll-O-37f8sOsKI0JuQN4qwDI",
+    "principal": {"kind": "operator", "id": "op_0123456789ABCDEFGHJKMNPQRS"},
+    "scopes": ["swarm_0123456789ABCDEFGHJKMNPQRS"]
+  }
 }
