@@ -1152,46 +1152,109 @@
       "additionalProperties": false
     },
     "swarm.handback.get.result": {
-      "type": "object",
-      "properties": {
-        "handback_digest": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/digest"
-        },
-        "header": {
-          "$ref": "#/$defs/handback_header"
-        },
-        "policy": {
-          "$ref": "urn:swarm-kernel:0.1:policy#/$defs/policy"
-        },
-        "lineage": {
-          "type": "array",
-          "items": {
-            "$ref": "urn:swarm-kernel:0.3:lifecycle#/$defs/lineage_record"
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "handback_digest": {
+              "$ref": "urn:swarm-kernel:0.1:common#/$defs/digest"
+            },
+            "header": {
+              "$ref": "#/$defs/handback_header"
+            }
           },
-          "maxItems": 1280
+          "required": [
+            "handback_digest",
+            "header"
+          ],
+          "additionalProperties": false
         },
-        "intents": {
-          "type": "array",
-          "items": {
-            "$ref": "#/$defs/handback_intent"
+        {
+          "type": "object",
+          "properties": {
+            "handback_digest": {
+              "$ref": "urn:swarm-kernel:0.1:common#/$defs/digest"
+            },
+            "policy": {
+              "$ref": "urn:swarm-kernel:0.1:policy#/$defs/policy"
+            }
           },
-          "maxItems": 1024
+          "required": [
+            "handback_digest",
+            "policy"
+          ],
+          "additionalProperties": false
         },
-        "deliveries": {
-          "type": "array",
-          "items": {
-            "$ref": "#/$defs/handback_delivery"
+        {
+          "type": "object",
+          "properties": {
+            "handback_digest": {
+              "$ref": "urn:swarm-kernel:0.1:common#/$defs/digest"
+            },
+            "lineage": {
+              "type": "array",
+              "items": {
+                "$ref": "urn:swarm-kernel:0.3:lifecycle#/$defs/lineage_record"
+              },
+              "maxItems": 1280
+            },
+            "next_cursor": {
+              "$ref": "urn:swarm-kernel:0.1:common#/$defs/cursor"
+            }
           },
-          "maxItems": 4096
+          "required": [
+            "handback_digest",
+            "lineage"
+          ],
+          "additionalProperties": false
         },
-        "next_cursor": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/cursor"
+        {
+          "type": "object",
+          "properties": {
+            "handback_digest": {
+              "$ref": "urn:swarm-kernel:0.1:common#/$defs/digest"
+            },
+            "intents": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/handback_intent"
+              },
+              "maxItems": 1024
+            },
+            "next_cursor": {
+              "$ref": "urn:swarm-kernel:0.1:common#/$defs/cursor"
+            }
+          },
+          "required": [
+            "handback_digest",
+            "intents"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "handback_digest": {
+              "$ref": "urn:swarm-kernel:0.1:common#/$defs/digest"
+            },
+            "deliveries": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/handback_delivery"
+              },
+              "maxItems": 4096
+            },
+            "next_cursor": {
+              "$ref": "urn:swarm-kernel:0.1:common#/$defs/cursor"
+            }
+          },
+          "required": [
+            "handback_digest",
+            "deliveries"
+          ],
+          "additionalProperties": false
         }
-      },
-      "required": [
-        "handback_digest"
-      ],
-      "additionalProperties": false
+      ]
     },
     "swarm.handback.consume.params": {
       "type": "object",
