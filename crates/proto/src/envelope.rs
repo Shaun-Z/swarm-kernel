@@ -63,10 +63,14 @@ pub enum Method {
     IntentList,
     MemberReset,
     PlacementChange,
+    SwarmModeBegin,
+    SwarmModeSettle,
+    SwarmModeCommit,
+    SwarmModeAbort,
 }
 
 impl Method {
-    pub const ALL: [Method; 38] = [
+    pub const ALL: [Method; 42] = [
         Method::Hello,
         Method::Auth,
         Method::PolicyCommit,
@@ -105,6 +109,10 @@ impl Method {
         Method::IntentList,
         Method::MemberReset,
         Method::PlacementChange,
+        Method::SwarmModeBegin,
+        Method::SwarmModeSettle,
+        Method::SwarmModeCommit,
+        Method::SwarmModeAbort,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -147,6 +155,10 @@ impl Method {
             Method::IntentList => "intent.list",
             Method::MemberReset => "member.reset",
             Method::PlacementChange => "placement.change",
+            Method::SwarmModeBegin => "swarm.mode.begin",
+            Method::SwarmModeSettle => "swarm.mode.settle",
+            Method::SwarmModeCommit => "swarm.mode.commit",
+            Method::SwarmModeAbort => "swarm.mode.abort",
         }
     }
 
@@ -177,7 +189,11 @@ impl Method {
             | Method::IntentResolve
             | Method::IntentList
             | Method::MemberReset
-            | Method::PlacementChange => Version::V0_3,
+            | Method::PlacementChange
+            | Method::SwarmModeBegin
+            | Method::SwarmModeSettle
+            | Method::SwarmModeCommit
+            | Method::SwarmModeAbort => Version::V0_3,
             _ => Version::V0_1,
         }
     }
@@ -233,6 +249,11 @@ impl Method {
             | Method::IntentResolve
             | Method::MemberReset
             | Method::PlacementChange => role == ClientRole::Operator,
+            // SPEC §14.9, `authority.json` `x-methods`.
+            Method::SwarmModeBegin
+            | Method::SwarmModeSettle
+            | Method::SwarmModeCommit
+            | Method::SwarmModeAbort => role == ClientRole::Operator,
             Method::MemberTerminate
             | Method::LineageGet
             | Method::MemberProposals
@@ -584,6 +605,10 @@ pub enum Params {
     IntentList(lifecycle::IntentListParams),
     MemberReset(lifecycle::MemberResetParams),
     PlacementChange(Box<lifecycle::PlacementChangeParams>),
+    SwarmModeBegin(Box<authority::SwarmModeBeginParams>),
+    SwarmModeSettle(authority::SwarmModeSettleParams),
+    SwarmModeCommit(authority::SwarmModeCommitParams),
+    SwarmModeAbort(authority::SwarmModeAbortParams),
 }
 
 /// The Swarm a request names directly, or through the message or window it names.
@@ -623,6 +648,7 @@ impl Params {
             Params::IntentList(p) => Named::Swarm(p.swarm_id.0),
             Params::MemberReset(p) => Named::Swarm(p.swarm_id.0),
             Params::PlacementChange(p) => Named::Swarm(p.swarm_id.0),
+            Params::SwarmModeBegin(p) => Named::Swarm(p.swarm_id.0),
             Params::ShadowWindowClose(p) => Named::Window(p.window_id.0),
             Params::ShadowWindowDiscard(p) => Named::Window(p.window_id.0),
             Params::ShadowSubmit(p) => Named::Window(p.window_id.0),
@@ -635,7 +661,11 @@ impl Params {
             | Params::SwarmList(_)
             | Params::OperationLookup(_)
             | Params::DriverIntentReport(_)
-            | Params::IntentResolve(_) => Named::None,
+            | Params::IntentResolve(_)
+            // Name their Swarm through the transition.
+            | Params::SwarmModeSettle(_)
+            | Params::SwarmModeCommit(_)
+            | Params::SwarmModeAbort(_) => Named::None,
         }
     }
 
@@ -697,6 +727,10 @@ pub fn parse_params(method: Method, params: Object) -> Result<Params, KernelErro
         Method::IntentList => Params::IntentList(typed_checked(params)?),
         Method::MemberReset => Params::MemberReset(typed(params)?),
         Method::PlacementChange => Params::PlacementChange(Box::new(typed_checked(params)?)),
+        Method::SwarmModeBegin => Params::SwarmModeBegin(Box::new(typed_checked(params)?)),
+        Method::SwarmModeSettle => Params::SwarmModeSettle(typed_checked(params)?),
+        Method::SwarmModeCommit => Params::SwarmModeCommit(typed_checked(params)?),
+        Method::SwarmModeAbort => Params::SwarmModeAbort(typed(params)?),
     })
 }
 

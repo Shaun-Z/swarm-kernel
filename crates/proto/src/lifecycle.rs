@@ -41,7 +41,14 @@ pub struct LineageMemberWire {
     pub generation: Positive,
     pub parent_member_id: Str<MemberId>,
     pub provider: Str<ProviderId>,
-    pub grants: Vec<GrantWire>,
+    /// Absent means the default rules (an imported member whose Role has no
+    /// `grants`); spawned members always carry an explicit list.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub grants: Option<Vec<GrantWire>>,
     pub depth: u32,
     pub state: Str<LineageState>,
     pub origin_node: Str<NodeId>,

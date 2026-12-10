@@ -1,0 +1,190 @@
+{
+  "id": "switch-begin-import",
+  "spec_section": "14.9",
+  "applies_to": "kernel",
+  "description": "SPEC §14.9 and Lead #1393 D — to:native is not available in 10a: a gated begin toward native on a kernel Swarm is invalid_params and writes no transition or audit.",
+  "input": {
+    "fixture": {
+      "policy": {
+        "format": 1,
+        "orchestrator_member_id": "lead",
+        "roles": [
+          {
+            "role_id": "orchestrator",
+            "grants": [
+              {
+                "capability": "swarm.spawn"
+              },
+              {
+                "capability": "team.message",
+                "scope": "*"
+              }
+            ]
+          },
+          {
+            "role_id": "worker",
+            "grants": [
+              {
+                "capability": "team.message",
+                "scope": "*"
+              }
+            ]
+          }
+        ],
+        "members": [
+          {
+            "member_id": "lead",
+            "role_id": "orchestrator",
+            "provider": "claude"
+          },
+          {
+            "member_id": "alice",
+            "role_id": "worker",
+            "provider": "codex"
+          },
+          {
+            "member_id": "kid",
+            "role_id": "worker",
+            "provider": "codex",
+            "parent_member_id": "lead"
+          }
+        ],
+        "concurrency": {
+          "per_provider": {
+            "claude": 1,
+            "codex": 4
+          },
+          "expiry_minutes": 30
+        }
+      },
+      "authority": {
+        "swarm_0123456789ABCDEFGHJKMNPQRS": {
+          "authority": "kernel",
+          "native_mode": "off",
+          "mode_revision": 1,
+          "driver_epoch": 1
+        }
+      },
+      "principals": {
+        "operator": {
+          "kind": "operator",
+          "id": "op_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ]
+        },
+        "other": {
+          "kind": "operator",
+          "id": "op_1123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ]
+        },
+        "driver_a": {
+          "kind": "driver",
+          "id": "drv_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ],
+          "operator": "op_0123456789ABCDEFGHJKMNPQRS",
+          "capabilities": [
+            "ack",
+            "lifecycle"
+          ]
+        },
+        "driver_b": {
+          "kind": "driver",
+          "id": "drv_1123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ],
+          "operator": "op_1123456789ABCDEFGHJKMNPQRS",
+          "capabilities": [
+            "ack",
+            "lifecycle"
+          ]
+        }
+      },
+      "passphrases": [
+        "operator",
+        "other"
+      ],
+      "grants": [
+        {
+          "operator": "operator",
+          "kind": "operation",
+          "method": "swarm.mode.begin",
+          "operation_id": "op-native",
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "request": {
+            "method": "swarm.mode.begin",
+            "params": {
+              "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+              "operation_id": "op-native",
+              "to": "native",
+              "native_mode": "off",
+              "expected_mode_revision": 1,
+              "expected_policy_revision": 1,
+              "expected_lineage_revision": 0,
+              "expected_placement_revision": 0,
+              "expected_driver_epoch": 1,
+              "drain_timeout_ms": 60000,
+              "host": {
+                "control_revision": 7,
+                "worker_ref": "worker-1",
+                "barrier": {
+                  "closed_at_ms": 1,
+                  "workers_quiesced": true
+                }
+              }
+            }
+          }
+        }
+      ]
+    },
+    "steps": [
+      {
+        "name": "n",
+        "caller": "operator",
+        "method": "swarm.mode.begin",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "operation_id": "op-native",
+          "to": "native",
+          "native_mode": "off",
+          "expected_mode_revision": 1,
+          "expected_policy_revision": 1,
+          "expected_lineage_revision": 0,
+          "expected_placement_revision": 0,
+          "expected_driver_epoch": 1,
+          "drain_timeout_ms": 60000,
+          "host": {
+            "control_revision": 7,
+            "worker_ref": "worker-1",
+            "barrier": {
+              "closed_at_ms": 1,
+              "workers_quiesced": true
+            }
+          }
+        }
+      }
+    ]
+  },
+  "expected": {
+    "step_expectations": [
+      {
+        "name": "n",
+        "error_code": "invalid_params"
+      }
+    ],
+    "authority": {
+      "swarm_0123456789ABCDEFGHJKMNPQRS": {
+        "authority": "kernel",
+        "mode_revision": 1
+      }
+    },
+    "audit_counts": {
+      "swarm.mode.begin": 0
+    }
+  }
+}

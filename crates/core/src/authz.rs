@@ -629,4 +629,87 @@ mod tests {
         assert!(allows_delegation(&Grant::Shell, &[Grant::Shell]));
         assert!(!allows_delegation(&Grant::Shell, &[Grant::WebSearch]));
     }
+
+    /// Ruling #1393 B: a generated member imported by the switch from a Role without
+    /// `grants` keeps the default rules as a lineage entry with `grants: None`, so
+    /// every authorization answer is the same as under the policy.
+    #[test]
+    fn imported_default_rules_member_keeps_every_answer() {
+        use crate::lineage::{Effective, LineageEntry, LineageState};
+        let parts = |with_generated: bool| {
+            let mut members = vec![
+                member("lead", "default", MemberOrigin::Configured),
+                member("dev", "default", MemberOrigin::Configured),
+                member("mute", "empty", MemberOrigin::Configured),
+            ];
+            if with_generated {
+                members.push(member("kid", "default", generated(Some("lead"))));
+                members.push(member("grandkid", "default", generated(Some("kid"))));
+            }
+            Policy::new(PolicyParts {
+                orchestrator: id("lead"),
+                roles: vec![role("default", None), role("empty", Some(vec![]))],
+                members,
+                concurrency: Concurrency {
+                    per_provider: BTreeMap::new(),
+                    expiry_minutes: 30,
+                },
+                spawn_policy: None,
+            })
+            .unwrap()
+        };
+        let before = parts(true);
+        let after_policy = parts(false);
+        let entry = |parent: &str, depth: u32| LineageEntry {
+            parent: id(parent),
+            grants: None,
+            state: LineageState::Active,
+            depth,
+            generation: 2,
+        };
+        let after = Effective::new(
+            &after_policy,
+            [
+                (id("kid"), entry("lead", 1)),
+                (id("grandkid"), entry("kid", 2)),
+            ]
+            .into_iter()
+            .collect(),
+        );
+        let live = all_live(&before);
+        let names = ["lead", "dev", "mute", "kid", "grandkid"];
+        let mut checked = 0;
+        for from in names {
+            let from = id(from);
+            let mut actions = vec![
+                Action::GuideRead,
+                Action::GuidePropose,
+                Action::MemberSpawn { grants: &[] },
+            ];
+            let targets: Vec<MemberId> = names.iter().map(|n| id(n)).collect();
+            for to in &targets {
+                actions.push(Action::MessageSend { to });
+                actions.push(Action::MemberTerminate { target: to });
+            }
+            for action in actions {
+                assert_eq!(
+                    authorize(&before, &live, &from, action),
+                    authorize(&after, &live, &from, action),
+                    "{from} {action:?}"
+                );
+                checked += 1;
+            }
+        }
+        assert_eq!(checked, 65);
+        // The default rules really apply: kid messages anyone and proposes nothing.
+        assert!(
+            authorize(
+                &after,
+                &live,
+                &id("kid"),
+                Action::MessageSend { to: &id("dev") }
+            )
+            .is_allowed()
+        );
+    }
 }

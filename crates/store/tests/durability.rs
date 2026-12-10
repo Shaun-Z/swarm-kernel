@@ -421,7 +421,7 @@ mod tests {
             pragmas["user_version"],
             format!("Integer({SCHEMA_VERSION})")
         );
-        assert_eq!(SCHEMA_VERSION, 8);
+        assert_eq!(SCHEMA_VERSION, 9);
         use swarm_kernel_core::traits::{ControlStore, OutboxStore, PrincipalRef, PrincipalStore};
         assert!(store.swarm(&SWARM.parse().unwrap()).unwrap().is_some());
         assert!(store.delivery(&D1.parse().unwrap()).unwrap().is_some());
@@ -1429,8 +1429,66 @@ mod tests {
         check_invariants(&path, None);
     }
 
-    /// A v7 database migrates to v8: the lifecycle tables start empty, every
-    /// Swarm keeps `lineage_revision` 0, and earlier rows are untouched.
+    /// A v8 database migrates to v9: lineage rows keep their explicit grants, the
+    /// rebuilt table accepts NULL grants (default rules, #1393 B) and the switch
+    /// settlement table starts empty.
+    #[test]
+    fn a_v8_database_migrates_to_v9_with_nullable_lineage_grants() {
+        use swarm_kernel_core::lineage::{LifecycleStore, LineageState};
+        let dir = temp_store_dir().unwrap();
+        let _guard = DirGuard(dir.clone());
+        let path = swarm_kernel_store::create_v8_database(&dir).unwrap();
+        let c = Connection::open(&path).unwrap();
+        c.execute_batch(&format!(
+            "INSERT INTO lineage (swarm_id, member_id, generation, parent_member_id, provider,
+               grants, depth, state, origin_node, admitted_at)
+             VALUES ('{SWARM}', 'kid', 1, 'lead', 'codex', X'5B5D', 1, 'admitted', '{NODE}', {NOW});"
+        ))
+        .unwrap();
+        drop(c);
+        assert_eq!(
+            SqliteStore::open_with(&dir, Arc::new(NoFaults), false).err(),
+            Some(OpenError::NeedsMigration(8))
+        );
+        let store = SqliteStore::open(&dir, Arc::new(NoFaults)).unwrap();
+        let pragmas: BTreeMap<String, String> = store.pragmas().unwrap().into_iter().collect();
+        assert_eq!(
+            pragmas["user_version"],
+            format!("Integer({SCHEMA_VERSION})")
+        );
+        let swarm = SWARM.parse().unwrap();
+        let lineage = store.lineage(&swarm).unwrap();
+        assert_eq!(lineage.len(), 1);
+        assert_eq!(lineage[0].grants_json.as_deref(), Some(&b"[]"[..]));
+        assert_eq!(lineage[0].state, LineageState::Admitted);
+        drop(store);
+        let c = Connection::open(&path).unwrap();
+        c.execute_batch(&format!(
+            "INSERT INTO lineage (swarm_id, member_id, generation, parent_member_id, provider,
+               grants, depth, state, origin_node, admitted_at)
+             VALUES ('{SWARM}', 'imported', 1, 'lead', 'codex', NULL, 1, 'admitted', '{NODE}', {NOW});"
+        ))
+        .unwrap();
+        let settlements: i64 = c
+            .query_row("SELECT COUNT(*) FROM switch_settlements", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(settlements, 0);
+        drop(c);
+        let store = SqliteStore::open(&dir, Arc::new(NoFaults)).unwrap();
+        let imported = store
+            .lineage(&swarm)
+            .unwrap()
+            .into_iter()
+            .find(|m| m.member_id.as_str() == "imported")
+            .unwrap();
+        assert_eq!(imported.grants_json, None);
+        drop(store);
+        check_invariants(&path, None);
+    }
+
+    /// A v7 database migrates to the current schema through v8: the lifecycle
+    /// tables start empty, every Swarm keeps `lineage_revision` 0, and earlier rows
+    /// are untouched.
     #[test]
     fn a_v7_database_migrates_to_v8_with_empty_lifecycle_tables() {
         use swarm_kernel_core::lineage::LifecycleStore;
@@ -1453,7 +1511,10 @@ mod tests {
         );
         let store = SqliteStore::open(&dir, Arc::new(NoFaults)).unwrap();
         let pragmas: BTreeMap<String, String> = store.pragmas().unwrap().into_iter().collect();
-        assert_eq!(pragmas["user_version"], "Integer(8)");
+        assert_eq!(
+            pragmas["user_version"],
+            format!("Integer({SCHEMA_VERSION})")
+        );
         let swarm = SWARM.parse().unwrap();
         assert!(store.lineage(&swarm).unwrap().is_empty());
         assert!(store.proposals(&swarm).unwrap().is_empty());

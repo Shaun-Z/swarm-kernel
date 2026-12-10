@@ -106,6 +106,10 @@ pub mod points {
     pub const LIFECYCLE_COMMIT: &str = "store.lifecycle.commit";
     pub const LIFECYCLE_PRUNE: &str = "store.lifecycle_prune";
     pub const LIFECYCLE_PRUNE_COMMIT: &str = "store.lifecycle_prune.commit";
+    pub const SWITCH: &str = "store.switch";
+    pub const SWITCH_AFTER_CAS: &str = "store.switch.after_cas";
+    pub const SWITCH_AFTER_ROWS: &str = "store.switch.after_rows";
+    pub const SWITCH_COMMIT: &str = "store.switch.commit";
     /// Simulated integrity failure: when it fires, the call fails with `Corrupt`.
     pub const INTEGRITY: &str = "store.integrity";
 
@@ -177,6 +181,11 @@ pub mod points {
         LIFECYCLE_PRUNE,
         LIFECYCLE_PRUNE_COMMIT,
     ];
+
+    /// Every point inside a switch write transaction (SPEC §14.9, V9), for crash
+    /// tests: begin, settle, abort and commit (with its lifecycle points).
+    pub const SWITCH_WRITE_POINTS: [&str; 4] =
+        [SWITCH, SWITCH_AFTER_CAS, SWITCH_AFTER_ROWS, SWITCH_COMMIT];
 
     /// Every point inside a shadow write transaction (SPEC §13), for crash tests.
     pub const SHADOW_WRITE_POINTS: [&str; 7] = [
@@ -1966,6 +1975,22 @@ pub fn create_v7_database(dir: &Path) -> Result<PathBuf, StoreError> {
         conn.execute_batch(migration).map_err(|e| sql_err(&e))?;
     }
     conn.execute_batch("PRAGMA user_version=7")
+        .map_err(|e| sql_err(&e))?;
+    Ok(path)
+}
+
+/// Creates `<dir>/ledger.sqlite3` with exactly the v8 schema (the last before the
+/// switch detail, settlement rows and nullable lineage grants), for migration tests.
+/// Test fixtures only.
+#[cfg(feature = "test-fixtures")]
+pub fn create_v8_database(dir: &Path) -> Result<PathBuf, StoreError> {
+    let path = dir.join(DB_FILE);
+    create_owner_only(&path).map_err(|_| StoreError::Unavailable)?;
+    let conn = Connection::open(&path).map_err(|e| sql_err(&e))?;
+    for migration in schema::MIGRATIONS.get(..8).unwrap_or_default() {
+        conn.execute_batch(migration).map_err(|e| sql_err(&e))?;
+    }
+    conn.execute_batch("PRAGMA user_version=8")
         .map_err(|e| sql_err(&e))?;
     Ok(path)
 }

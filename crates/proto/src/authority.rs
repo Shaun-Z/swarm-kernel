@@ -5,13 +5,16 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use swarm_kernel_core::authority::{
-    AuthMethod, Authority, AuthorityRecord, NativeMode, Placement, Registration, TransitionPhase,
-    TransitionRecord,
+    AuthMethod, Authority, AuthorityRecord, ConfirmedDifference, Disposition, NativeMode,
+    Placement, Registration, SettlementKind, TransitionPhase, TransitionRecord,
 };
-use swarm_kernel_core::ids::{OperationId, ProjectId, SwarmId, TeamId, TransitionId};
+use swarm_kernel_core::ids::{
+    DriverId, MemberId, OperationId, ProjectId, SwarmId, TeamId, TransitionId,
+};
 
 use crate::shadow::OpaqueRef;
 use crate::text::{Cursor, Digest, Str, TextError, ThreadTitle, Uint53, present};
+use crate::wire::{DriverBinding, SessionRef};
 
 /// The stored record does not fit the wire schema: refuse as corrupt.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
@@ -62,6 +65,13 @@ pub struct PlacementWire {
 }
 
 impl PlacementWire {
+    pub fn to_core(&self) -> Placement {
+        Placement {
+            project_ref: self.project_ref.as_str().to_owned(),
+            workspace_ref: self.workspace_ref.as_str().to_owned(),
+        }
+    }
+
     pub fn from_core(p: &Placement) -> Result<Self, StoredMismatch> {
         Ok(Self {
             project_ref: opaque(&p.project_ref)?,
@@ -318,6 +328,339 @@ pub struct DriverAttachParams {
 #[serde(deny_unknown_fields)]
 pub struct DriverAttachResult {
     pub driver_epoch: Uint53,
+    pub mode_revision: Uint53,
+}
+
+// ---------------------------------------------------------------- switch (§14.9)
+
+/// `drain_timeout_ms` range (SPEC §14.9).
+pub const DRAIN_TIMEOUT_MS: std::ops::RangeInclusive<u64> = 1_000..=3_600_000;
+/// The most old-path items one switch may settle (SPEC §14.9).
+pub const MAX_MANIFEST: u64 = 16_384;
+
+/// `manifest_digest` (SPEC §14.9): `"sha256:" + hex(SHA-256(C(list)))`, `list` the
+/// `{item_ref, kind}` entries sorted by `item_ref` bytewise, C the §12.4 canonical
+/// JSON.
+pub fn manifest_digest<'a>(
+    entries: impl IntoIterator<Item = (&'a str, SettlementKind)>,
+) -> Result<Digest, crate::canonical::CanonicalError> {
+    use sha2::{Digest as _, Sha256};
+    let mut sorted: Vec<(&str, SettlementKind)> = entries.into_iter().collect();
+    sorted.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+    let list: Vec<Value> = sorted
+        .iter()
+        .map(|(item_ref, kind)| serde_json::json!({"item_ref": item_ref, "kind": kind.as_str()}))
+        .collect();
+    let bytes = crate::canonical::to_vec(&Value::Array(list))?;
+    let hash: [u8; 32] = Sha256::digest(&bytes).into();
+    Ok(Digest::sha256(&hash))
+}
+
+fn unique<T: Ord>(items: &[T]) -> bool {
+    let mut seen = std::collections::BTreeSet::new();
+    items.iter().all(|i| seen.insert(i))
+}
+
+/// `host.barrier`: the plugin's evidence that native admission closed; recorded,
+/// never verified (SPEC §14.9).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BarrierWire {
+    pub closed_at_ms: Uint53,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub last_admission_ms: Option<Uint53>,
+    pub workers_quiesced: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HostWire {
+    pub control_revision: Uint53,
+    pub worker_ref: OpaqueRef,
+    pub barrier: BarrierWire,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SwarmModeBeginParams {
+    pub swarm_id: Str<SwarmId>,
+    pub operation_id: Str<OperationId>,
+    pub to: Str<Authority>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub native_mode: Option<Str<NativeMode>>,
+    pub expected_mode_revision: Uint53,
+    pub expected_policy_revision: Uint53,
+    pub expected_lineage_revision: Uint53,
+    pub expected_placement_revision: Uint53,
+    pub expected_driver_epoch: Uint53,
+    pub drain_timeout_ms: Uint53,
+    pub host: HostWire,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub manifest_digest: Option<Digest>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub manifest_count: Option<Uint53>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub placement: Option<PlacementWire>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub import: Option<Vec<Str<MemberId>>>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub parentless_generated: Option<Vec<Str<MemberId>>>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub resulting_policy_digest: Option<Digest>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub confirmed_differences: Option<Vec<Str<ConfirmedDifference>>>,
+    /// The Drivers (under the beginning operator) that may own the sessions the
+    /// commit binds; each commit binding names one of them.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub drivers: Option<Vec<Str<DriverId>>>,
+}
+
+/// At most this many Drivers in `swarm.mode.begin` `drivers`.
+pub const MAX_BEGIN_DRIVERS: usize = 16;
+
+impl SwarmModeBeginParams {
+    /// The `to: kernel` fields, all present (the schema's conditional).
+    pub fn kernel_fields(&self) -> Option<KernelBegin<'_>> {
+        Some(KernelBegin {
+            manifest_digest: self.manifest_digest.as_ref()?,
+            manifest_count: self.manifest_count?.get(),
+            placement: self.placement.as_ref()?,
+            import: self.import.as_deref()?,
+            parentless_generated: self.parentless_generated.as_deref()?,
+            resulting_policy_digest: self.resulting_policy_digest.as_ref()?,
+            confirmed_differences: self.confirmed_differences.as_deref()?,
+            drivers: self.drivers.as_deref()?,
+        })
+    }
+
+    fn has_kernel_field(&self) -> bool {
+        self.manifest_digest.is_some()
+            || self.manifest_count.is_some()
+            || self.placement.is_some()
+            || self.import.is_some()
+            || self.parentless_generated.is_some()
+            || self.resulting_policy_digest.is_some()
+            || self.confirmed_differences.is_some()
+            || self.drivers.is_some()
+    }
+}
+
+/// The `to: kernel` fields of `swarm.mode.begin`.
+#[derive(Clone, Copy, Debug)]
+pub struct KernelBegin<'a> {
+    pub manifest_digest: &'a Digest,
+    pub manifest_count: u64,
+    pub placement: &'a PlacementWire,
+    pub import: &'a [Str<MemberId>],
+    pub parentless_generated: &'a [Str<MemberId>],
+    pub resulting_policy_digest: &'a Digest,
+    pub confirmed_differences: &'a [Str<ConfirmedDifference>],
+    pub drivers: &'a [Str<DriverId>],
+}
+
+impl crate::wire::Limits for SwarmModeBeginParams {
+    /// Ranges, list limits, unique items and the `to` conditional: `kernel` requires
+    /// every `to: kernel` field and no `native_mode`; `native` the reverse.
+    fn within_limits(&self) -> bool {
+        let ranged = DRAIN_TIMEOUT_MS.contains(&self.drain_timeout_ms.get())
+            && self.manifest_count.is_none_or(|c| c.get() <= MAX_MANIFEST);
+        let lists = self.import.as_ref().is_none_or(|l| l.len() <= 256 && unique(l))
+            && self
+                .parentless_generated
+                .as_ref()
+                .is_none_or(|l| l.len() <= 256 && unique(l))
+            && self
+                .confirmed_differences
+                .as_ref()
+                .is_none_or(|l| l.len() <= 5 && unique(l))
+            && self
+                .drivers
+                .as_ref()
+                .is_none_or(|l| l.len() <= MAX_BEGIN_DRIVERS && unique(l))
+            // An import needs a Driver to own its sessions.
+            && (self.import.as_ref().is_none_or(Vec::is_empty)
+                || self.drivers.as_ref().is_some_and(|l| !l.is_empty()));
+        let shaped = match self.to.0 {
+            Authority::Kernel => self.native_mode.is_none() && self.kernel_fields().is_some(),
+            Authority::Native => self.native_mode.is_some() && !self.has_kernel_field(),
+        };
+        ranged && lists && shaped
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SwarmModeBeginResult {
+    pub transition_id: Str<TransitionId>,
+    pub phase: Str<TransitionPhase>,
+    pub drain_deadline_ms: Uint53,
+    pub manifest_digest: Digest,
+    pub manifest_count: Uint53,
+    pub driver_epoch: Uint53,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SettlementItemWire {
+    pub item_ref: OpaqueRef,
+    pub kind: Str<SettlementKind>,
+    pub disposition: Str<Disposition>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SwarmModeSettleParams {
+    pub transition_id: Str<TransitionId>,
+    pub operation_id: Str<OperationId>,
+    pub items: Vec<SettlementItemWire>,
+}
+
+impl crate::wire::Limits for SwarmModeSettleParams {
+    fn within_limits(&self) -> bool {
+        (1..=256).contains(&self.items.len())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SwarmModeSettleResult {
+    pub recorded: Uint53,
+    pub duplicates: Uint53,
+    pub total: Uint53,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CommitBindingWire {
+    pub member_id: Str<MemberId>,
+    /// One of the begin's `drivers`: the principal that owns the imported session.
+    pub driver_id: Str<DriverId>,
+    pub binding: DriverBinding,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SwarmModeCommitParams {
+    pub transition_id: Str<TransitionId>,
+    pub operation_id: Str<OperationId>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub bindings: Option<Vec<CommitBindingWire>>,
+}
+
+impl crate::wire::Limits for SwarmModeCommitParams {
+    fn within_limits(&self) -> bool {
+        self.bindings.as_ref().is_none_or(|b| b.len() <= 512)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CommitSessionWire {
+    pub member_id: Str<MemberId>,
+    pub session: SessionRef,
+}
+
+/// One `settled` count (SPEC §14.9 commit result).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SettledCount {
+    pub kind: SettledKind,
+    pub state: String,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub reason: Option<String>,
+    pub count: Uint53,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SettledKind {
+    Delivery,
+    Intent,
+    Proposal,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SwarmModeCommitResult {
+    pub mode_revision: Uint53,
+    pub policy_revision: Uint53,
+    pub lineage_revision: Uint53,
+    pub driver_epoch: Uint53,
+    pub sessions: Vec<CommitSessionWire>,
+    pub settled: Vec<SettledCount>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub handback_id: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub handback_digest: Option<Digest>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SwarmModeAbortParams {
+    pub transition_id: Str<TransitionId>,
+    pub operation_id: Str<OperationId>,
+    pub reason: crate::text::Reason,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SwarmModeAbortResult {
     pub mode_revision: Uint53,
 }
 

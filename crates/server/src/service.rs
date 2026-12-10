@@ -101,6 +101,10 @@ pub fn operation_digest(params: &Params) -> Option<[u8; 32]> {
         Params::IntentResolve(p) => digest(p),
         Params::MemberReset(p) => digest(p),
         Params::PlacementChange(p) => digest(&**p),
+        Params::SwarmModeBegin(p) => digest(&**p),
+        Params::SwarmModeSettle(p) => digest(p),
+        Params::SwarmModeCommit(p) => digest(p),
+        Params::SwarmModeAbort(p) => digest(p),
         _ => None,
     }
 }
@@ -404,6 +408,10 @@ impl<S: Store> Service<S> {
             Params::IntentList(p) => self.intent_list(caller, p),
             Params::MemberReset(p) => self.member_reset(caller, p),
             Params::PlacementChange(p) => self.placement_change(caller, *p),
+            Params::SwarmModeBegin(p) => self.swarm_mode_begin(caller, *p),
+            Params::SwarmModeSettle(p) => self.swarm_mode_settle(caller, p),
+            Params::SwarmModeCommit(p) => self.swarm_mode_commit(caller, p),
+            Params::SwarmModeAbort(p) => self.swarm_mode_abort(caller, p),
         };
         let mut reply = match out {
             Ok((result, events)) => Reply {

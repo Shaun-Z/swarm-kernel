@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use swarm_kernel_core::authority::{AuthorityRecord, TransitionPhase};
 use swarm_kernel_core::authz::{Action, Decision, DenyReason, authorize};
-use swarm_kernel_core::delivery::{DeliveryEvent, DeliveryState};
+use swarm_kernel_core::delivery::{DeliveryEvent, DeliveryState, LossReason};
 use swarm_kernel_core::error::{KernelError, Reason};
 use swarm_kernel_core::ids::{
     Epoch, IntentId, MemberId, ProposalId, ReplayKey, SessionId, SwarmId,
@@ -153,7 +153,7 @@ pub(crate) fn lineage_wire(m: &LineageMember) -> Result<LineageMemberWire, Kerne
         generation: positive(m.generation)?,
         parent_member_id: Str(m.parent.clone()),
         provider: Str(m.provider.clone()),
-        grants: grants_wire(&m.grants_json)?,
+        grants: m.grants_json.as_deref().map(grants_wire).transpose()?,
         depth: m.depth,
         state: Str(m.state),
         origin_node: Str(m.origin_node),
@@ -331,7 +331,7 @@ impl<S: Store> Service<S> {
             generation,
             parent,
             provider,
-            grants_json,
+            grants_json: Some(grants_json),
             depth,
             state: LineageState::Admitted,
             origin_node: self.config.node_id,
@@ -917,8 +917,14 @@ impl<S: Store> Service<S> {
                 "delivery.member_terminated",
                 format!("{} reason member_terminated", d.delivery_id),
             );
-            let Some(w) =
-                self.plan(&d, DeliveryEvent::MemberTerminated, holder_traits(&d), note)?
+            let Some(w) = self.plan(
+                &d,
+                DeliveryEvent::AuthorizationLoss {
+                    reason: LossReason::MemberTerminated,
+                },
+                holder_traits(&d),
+                note,
+            )?
             else {
                 continue;
             };

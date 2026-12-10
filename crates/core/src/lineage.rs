@@ -97,7 +97,9 @@ wire_enum!(
 );
 
 wire_enum!(
-    /// Why a lineage member was terminated (§14.4, §14.6, §14.8).
+    /// Why a lineage member was terminated (§14.4, §14.6, §14.8). `switch_retired`:
+    /// a generation of an earlier kernel period retired by a switch to `kernel`
+    /// (§14.9), so no stale session becomes live again.
     TerminationReason {
         Terminated => "terminated",
         Removed => "removed",
@@ -105,6 +107,7 @@ wire_enum!(
         AncestorTerminated => "ancestor_terminated",
         NeverBound => "never_bound",
         ParentRemoved => "parent_removed",
+        SwitchRetired => "switch_retired",
     }
 );
 
@@ -252,8 +255,10 @@ pub struct LineageMember {
     pub generation: u64,
     pub parent: MemberId,
     pub provider: ProviderId,
-    /// Canonical JSON array of the wire grants (policy grant format).
-    pub grants_json: Vec<u8>,
+    /// Canonical JSON array of the wire grants (policy grant format). `None` means
+    /// the default rules (a member imported from a Role without `grants`); spawned
+    /// members always carry an explicit list.
+    pub grants_json: Option<Vec<u8>>,
     pub depth: u32,
     pub state: LineageState,
     pub origin_node: NodeId,
@@ -452,7 +457,8 @@ impl SpawnPolicy {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LineageEntry {
     pub parent: MemberId,
-    pub grants: Vec<Grant>,
+    /// `None` means the default rules, as for a Role without `grants`.
+    pub grants: Option<Vec<Grant>>,
     pub state: LineageState,
     pub depth: u32,
     pub generation: u64,
@@ -556,7 +562,7 @@ impl Membership for Effective<'_> {
             id,
             parent: Some(&e.parent),
             generated: true,
-            grants: Some(&e.grants),
+            grants: e.grants.as_deref(),
         })
     }
 }

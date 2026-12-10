@@ -36,6 +36,8 @@
 //! - `{name, tick: true, advance_ms?}`: the clock advances, then one service tick.
 //! - `{name, restart: true}`: the service restarts on the same store; all
 //!   attachments and connections are gone.
+//! - `{name, revoke: "<principal label>"}`: the stored principal is revoked in the
+//!   store, as the offline CLI does (it must have been stored by the fixture).
 //!
 //! `input.cases` (optional) runs each `{name, fixture, steps, expected}` with its
 //! fixture merged over the top-level one; the top-level `expected` is then
@@ -647,6 +649,25 @@ fn run_one<S: FixtureStore>(
             let ms = opt_uint(step, "advance_ms", 0);
             runner.h.clock.advance(ms);
             runner.h.tick()?;
+            continue;
+        }
+        if let Some(label) = step.get("revoke").and_then(Value::as_str) {
+            let id = runner
+                .h
+                .principals
+                .get(label)
+                .ok_or_else(|| format!("{name}: revoke names no principal `{label}`"))?
+                .principal;
+            let at = swarm_kernel_core::traits::Clock::wall(&*runner.h.clock);
+            let revoked = swarm_kernel_core::traits::PrincipalStore::revoke_principal(
+                runner.h.service.store_mut(),
+                &id,
+                at,
+            )
+            .map_err(|e| format!("{name}: revoke: {e}"))?;
+            if !revoked {
+                return Err(format!("{name}: revoke: `{label}` is not stored"));
+            }
             continue;
         }
         if step.get("restart").and_then(Value::as_bool) == Some(true) {

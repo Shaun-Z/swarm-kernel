@@ -6,16 +6,20 @@
 
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use swarm_kernel_core::authority::{
-    AuthMethod, Authority, AuthorityRecord, NativeMode, Placement, Registration, TransitionPhase,
-    TransitionRecord,
+    AuthMethod, Authority, AuthorityRecord, Disposition, NativeMode, Placement, Registration,
+    Revisions, SettlementKind, SettlementRecord, SwitchCommit, SwitchStep, SwitchWrite,
+    TransitionDetail, TransitionPhase, TransitionRecord,
 };
-use swarm_kernel_core::ids::{MAX_SAFE_INTEGER, OperationId, SwarmId, TransitionId};
+use swarm_kernel_core::ids::{MAX_SAFE_INTEGER, OperationId, OperatorId, SwarmId, TransitionId};
+use swarm_kernel_core::operator::GrantId;
 use swarm_kernel_core::traits::{
     AttachWrite, AuditEvent, AuthorityStore, FaultInjector, StoreError, WallMs,
 };
 
 use crate::codec::{corrupt, int, parse, sql_err, uint};
-use crate::{AuditCtx, SqliteStore, points, push_audit, upsert_operation};
+use crate::{
+    AuditCtx, SqliteStore, bind_session_in, points, push_audit, record_operation, upsert_operation,
+};
 
 fn ranged(value: i64) -> Result<u64, StoreError> {
     let v = uint(value)?;
@@ -320,6 +324,325 @@ impl AuthorityStore for SqliteStore {
             },
         )
     }
+
+    fn transition_detail(&self, id: &TransitionId) -> Result<Option<TransitionDetail>, StoreError> {
+        self.read(|c| detail(c, id))
+    }
+
+    fn settlements(&self, id: &TransitionId) -> Result<Vec<SettlementRecord>, StoreError> {
+        self.read(|c| {
+            let mut stmt = c
+                .prepare(
+                    "SELECT item_ref, kind, disposition, recorded_at FROM switch_settlements
+                     WHERE transition_id = ?1 ORDER BY item_ref",
+                )
+                .map_err(|e| sql_err(&e))?;
+            let rows = stmt
+                .query_map([id.to_string()], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, i64>(3)?,
+                    ))
+                })
+                .map_err(|e| sql_err(&e))?;
+            let mut out = Vec::new();
+            for row in rows {
+                let (item_ref, kind, disposition, at) = row.map_err(|e| sql_err(&e))?;
+                out.push(SettlementRecord {
+                    item_ref,
+                    kind: SettlementKind::parse(&kind).ok_or_else(corrupt)?,
+                    disposition: Disposition::parse(&disposition).ok_or_else(corrupt)?,
+                    recorded_at: WallMs(ranged(at)?),
+                });
+            }
+            Ok(out)
+        })
+    }
+
+    fn switch(&mut self, write: SwitchWrite) -> Result<(), StoreError> {
+        self.write(points::SWITCH, points::SWITCH_COMMIT, |tx, faults| {
+            switch_in(tx, faults, &write)
+        })
+    }
+}
+
+/// The detail of a switch; `None` if unknown, corrupt if it lacks the V9 columns.
+fn detail(c: &Connection, id: &TransitionId) -> Result<Option<TransitionDetail>, StoreError> {
+    type DetailRow = (
+        String,
+        Option<String>,
+        Option<String>,
+        Option<Vec<u8>>,
+        [Option<i64>; 4],
+        Option<i64>,
+        Option<String>,
+    );
+    let row: Option<(TransitionRow, DetailRow)> = c
+        .query_row(
+            &format!(
+                "SELECT {TRANSITION_COLUMNS}, swarm_id, principal, grant_id, begin_params,
+                    mode_revision, policy_revision, lineage_revision, placement_revision,
+                    closed_at, abort_reason
+                 FROM swarm_transitions WHERE transition_id = ?1"
+            ),
+            [id.to_string()],
+            |r| {
+                Ok((
+                    transition_row(r)?,
+                    (
+                        r.get(9)?,
+                        r.get(10)?,
+                        r.get(11)?,
+                        r.get(12)?,
+                        [r.get(13)?, r.get(14)?, r.get(15)?, r.get(16)?],
+                        r.get(17)?,
+                        r.get(18)?,
+                    ),
+                ))
+            },
+        )
+        .optional()
+        .map_err(|e| sql_err(&e))?;
+    let Some((t, (swarm, principal, grant, params, revisions, closed, reason))) = row else {
+        return Ok(None);
+    };
+    let [mode, policy, lineage, placement] = revisions;
+    let rev = |v: Option<i64>| v.ok_or_else(corrupt).and_then(ranged);
+    Ok(Some(TransitionDetail {
+        swarm: parse::<SwarmId>(&swarm)?,
+        record: transition(t)?,
+        principal: OperatorId::parse(&principal.ok_or_else(corrupt)?).map_err(|_| corrupt())?,
+        grant: grant
+            .map(|g| GrantId::parse(&g).ok_or_else(corrupt))
+            .transpose()?,
+        begin_params: params.ok_or_else(corrupt)?,
+        revisions: Revisions {
+            mode: rev(mode)?,
+            policy: rev(policy)?,
+            lineage: rev(lineage)?,
+            placement: rev(placement)?,
+        },
+        closed_at: closed.map(ranged).transpose()?.map(WallMs),
+        abort_reason: reason,
+    }))
+}
+
+/// The Swarm's current revisions, `policy` from its committed policy (0 if none).
+fn revisions_of(tx: &Connection, record: &AuthorityRecord) -> Result<Revisions, StoreError> {
+    let policy: Option<i64> = tx
+        .query_row(
+            "SELECT revision FROM policies WHERE swarm_id = ?1",
+            [record.swarm.to_string()],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| sql_err(&e))?;
+    Ok(Revisions {
+        mode: record.mode_revision,
+        policy: policy.map(uint).transpose()?.unwrap_or(0),
+        lineage: record.lineage_revision,
+        placement: record.placement_revision,
+    })
+}
+
+/// The open switch `id` of `swarm`, or `Conflict`.
+fn open_detail(
+    tx: &Connection,
+    swarm: &SwarmId,
+    id: &TransitionId,
+) -> Result<TransitionDetail, StoreError> {
+    match detail(tx, id)? {
+        Some(d) if d.swarm == *swarm && d.record.phase.is_open() => Ok(d),
+        _ => Err(StoreError::Conflict),
+    }
+}
+
+fn insert_detail(tx: &Transaction<'_>, d: &TransitionDetail) -> Result<(), StoreError> {
+    let t = &d.record;
+    tx.execute(
+        &format!(
+            "INSERT INTO swarm_transitions (swarm_id, {TRANSITION_COLUMNS}, principal, grant_id,
+               begin_params, mode_revision, policy_revision, lineage_revision,
+               placement_revision)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)"
+        ),
+        params![
+            d.swarm.to_string(),
+            t.transition_id.to_string(),
+            t.operation_id.as_str(),
+            t.from.as_str(),
+            t.to.as_str(),
+            t.phase.as_str(),
+            int(t.started_at.0)?,
+            int(t.drain_deadline.0)?,
+            t.committed_at.map(|c| int(c.0)).transpose()?,
+            t.auth_method.map(AuthMethod::as_str),
+            d.principal.to_string(),
+            d.grant.map(|g| g.to_string()),
+            d.begin_params,
+            int(d.revisions.mode)?,
+            int(d.revisions.policy)?,
+            int(d.revisions.lineage)?,
+            int(d.revisions.placement)?,
+        ],
+    )
+    .map_err(|e| sql_err(&e))
+    .map(drop)
+}
+
+fn close_transition(
+    tx: &Transaction<'_>,
+    id: &TransitionId,
+    phase: TransitionPhase,
+    at: WallMs,
+    reason: Option<&str>,
+) -> Result<(), StoreError> {
+    let committed = (phase == TransitionPhase::Committed).then_some(at);
+    let changed = tx
+        .execute(
+            "UPDATE swarm_transitions SET phase = ?2, committed_at = ?3, closed_at = ?4,
+               abort_reason = ?5
+             WHERE transition_id = ?1 AND phase IN ('fencing_in', 'draining_out')",
+            params![
+                id.to_string(),
+                phase.as_str(),
+                committed.map(|c| int(c.0)).transpose()?,
+                int(at.0)?,
+                reason
+            ],
+        )
+        .map_err(|e| sql_err(&e))?;
+    if changed == 1 {
+        Ok(())
+    } else {
+        Err(StoreError::Conflict)
+    }
+}
+
+fn commit_in(
+    tx: &Transaction<'_>,
+    faults: &dyn FaultInjector,
+    w: &SwitchWrite,
+    c: &SwitchCommit,
+) -> Result<(), StoreError> {
+    let current = read(tx, &w.swarm)?.ok_or(StoreError::Conflict)?;
+    open_detail(tx, &w.swarm, &c.transition)?;
+    if revisions_of(tx, &current)? != c.expected
+        || c.change.mode_revision != current.mode_revision.saturating_add(1)
+        || c.change.driver_epoch <= current.driver_epoch
+    {
+        return Err(StoreError::Conflict);
+    }
+    faults.check(points::SWITCH_AFTER_CAS)?;
+    // Policy, lineage, deliveries, placement, audit and the operation record.
+    crate::lifecycle::commit_in(tx, faults, &c.lifecycle)?;
+    for session in &c.sessions {
+        if session.swarm != w.swarm {
+            return Err(StoreError::Conflict);
+        }
+        bind_session_in(tx, faults, session, w.at)?;
+    }
+    tx.execute(
+        "UPDATE swarm_authority SET authority = ?2, native_mode = ?3, mode_revision = ?4,
+           driver_epoch = ?5 WHERE swarm_id = ?1",
+        params![
+            w.swarm.to_string(),
+            c.change.authority.as_str(),
+            c.change.native_mode.as_str(),
+            int(c.change.mode_revision)?,
+            int(c.change.driver_epoch)?
+        ],
+    )
+    .map_err(|e| sql_err(&e))?;
+    if let Some(operation_id) = &c.close_window {
+        tx.execute(
+            "UPDATE shadow_windows SET state = 'closed', closed_at = ?2, close_operation = ?3
+             WHERE swarm_id = ?1 AND state = 'open'",
+            params![w.swarm.to_string(), int(w.at.0)?, operation_id],
+        )
+        .map_err(|e| sql_err(&e))?;
+    }
+    close_transition(tx, &c.transition, TransitionPhase::Committed, w.at, None)?;
+    // The stored record must still be one the kernel can act on.
+    if read(tx, &w.swarm)?.is_none() {
+        return Err(StoreError::Conflict);
+    }
+    Ok(())
+}
+
+fn switch_in(
+    tx: &Transaction<'_>,
+    faults: &dyn FaultInjector,
+    w: &SwitchWrite,
+) -> Result<(), StoreError> {
+    match &w.step {
+        SwitchStep::Begin {
+            detail: d,
+            expected_driver_epoch,
+        } => {
+            let current = read(tx, &w.swarm)?.ok_or(StoreError::Conflict)?;
+            if d.swarm != w.swarm
+                || current.transition.is_some()
+                || current.authority != d.record.from
+                || current.driver_epoch != *expected_driver_epoch
+                || revisions_of(tx, &current)? != d.revisions
+                || d.record.phase != TransitionPhase::FencingIn
+                    && d.record.phase != TransitionPhase::DrainingOut
+            {
+                return Err(StoreError::Conflict);
+            }
+            faults.check(points::SWITCH_AFTER_CAS)?;
+            insert_detail(tx, d)?;
+        }
+        SwitchStep::Settle { transition, items } => {
+            let d = open_detail(tx, &w.swarm, transition)?;
+            if d.record.phase != TransitionPhase::FencingIn {
+                return Err(StoreError::Conflict);
+            }
+            faults.check(points::SWITCH_AFTER_CAS)?;
+            for item in items {
+                tx.execute(
+                    "INSERT INTO switch_settlements (transition_id, item_ref, kind, disposition,
+                       recorded_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![
+                        transition.to_string(),
+                        item.item_ref,
+                        item.kind.as_str(),
+                        item.disposition.as_str(),
+                        int(item.recorded_at.0)?
+                    ],
+                )
+                .map_err(|e| sql_err(&e))?;
+            }
+        }
+        SwitchStep::Abort { transition, reason } => {
+            open_detail(tx, &w.swarm, transition)?;
+            faults.check(points::SWITCH_AFTER_CAS)?;
+            close_transition(
+                tx,
+                transition,
+                TransitionPhase::Aborted,
+                w.at,
+                Some(reason.as_str()),
+            )?;
+        }
+        SwitchStep::Commit(c) => commit_in(tx, faults, w, c)?,
+    }
+    faults.check(points::SWITCH_AFTER_ROWS)?;
+    for event in &w.audit {
+        let ctx = AuditCtx {
+            at: w.at,
+            swarm: Some(&w.swarm),
+            delivery: None,
+        };
+        push_audit(tx, ctx, event)?;
+    }
+    if let Some(op) = &w.operation {
+        record_operation(tx, op)?;
+    }
+    Ok(())
 }
 
 #[cfg(feature = "test-fixtures")]

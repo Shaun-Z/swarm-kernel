@@ -246,13 +246,15 @@ impl<S: FixtureStore> Harness<S> {
         }
 
         // Observers live in the store (a window binds one, SPEC §13.3), created under
-        // their operator, which is created first. Both get a placeholder token hash.
+        // their operator, which is created first. So does a driver that names its
+        // `operator` (a switch Driver, SPEC §14.9); other drivers stay caller-only.
+        // Each gets a placeholder token hash.
         if let Some(map) = fixture.get("principals").and_then(Value::as_object) {
             let mut operators: Vec<OperatorId> = Vec::new();
-            for p in map
-                .values()
-                .filter(|p| p.get("kind") == Some(&json!("observer")))
-            {
+            for p in map.values().filter(|p| {
+                p.get("kind") == Some(&json!("observer"))
+                    || (p.get("kind") == Some(&json!("driver")) && p.get("operator").is_some())
+            }) {
                 let op: OperatorId = parse(text(p, "operator")?)?;
                 if !operators.contains(&op) {
                     operators.push(op);
@@ -261,10 +263,14 @@ impl<S: FixtureStore> Harness<S> {
                     PrincipalStore::create_principal(&mut store, id, None, hash, WallMs(now))
                         .map_err(|e| format!("fixture operator: {e}"))?;
                 }
-                let id = PrincipalRef::Observer(parse(text(p, "id")?)?);
+                let id = if p.get("kind") == Some(&json!("driver")) {
+                    PrincipalRef::Driver(parse(text(p, "id")?)?)
+                } else {
+                    PrincipalRef::Observer(parse(text(p, "id")?)?)
+                };
                 let hash = sha_placeholder(&id);
                 PrincipalStore::create_principal(&mut store, id, Some(op), hash, WallMs(now))
-                    .map_err(|e| format!("fixture observer: {e}"))?;
+                    .map_err(|e| format!("fixture principal: {e}"))?;
             }
         }
 

@@ -113,6 +113,7 @@ fn sql_point(name: &str) -> Option<&'static str> {
         .chain(sql_points::AUTHORITY_WRITE_POINTS.iter())
         .chain(sql_points::OPERATOR_WRITE_POINTS.iter())
         .chain(sql_points::LIFECYCLE_WRITE_POINTS.iter())
+        .chain(sql_points::SWITCH_WRITE_POINTS.iter())
         .copied()
         .find(|p| *p == name)
 }
@@ -154,6 +155,7 @@ impl FixtureStore for MemoryStore {
             .chain(crate::store::points::AUTHORITY.iter())
             .chain(crate::store::points::OPERATOR.iter())
             .chain(crate::store::points::LIFECYCLE_POINTS.iter())
+            .chain(crate::store::points::SWITCH_POINTS.iter())
             .copied()
             .filter(|p| {
                 sql == *p

@@ -9,6 +9,7 @@ mod lifecycle;
 mod messages;
 pub(crate) mod operator;
 pub(crate) mod shadow;
+mod switch;
 
 use serde_json::{Map, Value};
 use swarm_kernel_core::error::KernelError;

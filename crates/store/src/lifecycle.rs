@@ -62,7 +62,7 @@ type LineageRow = (
     i64,
     String,
     String,
-    Vec<u8>,
+    Option<Vec<u8>>,
     i64,
     String,
     String,
@@ -463,7 +463,7 @@ fn lineage_revision(tx: &Connection, swarm: &SwarmId) -> Result<u64, StoreError>
         .ok_or(StoreError::Conflict)
 }
 
-fn commit_in(
+pub(crate) fn commit_in(
     tx: &Transaction<'_>,
     faults: &dyn swarm_kernel_core::traits::FaultInjector,
     w: &LifecycleWrite,

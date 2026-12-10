@@ -129,7 +129,13 @@ pub(crate) fn seed<S: FixtureStore>(h: &mut Harness<S>, fixture: &Value) -> R {
             generation: opt_u64(m, "generation").unwrap_or(1),
             parent: parse(text(m, "parent_member_id")?)?,
             provider: parse(text(m, "provider")?)?,
-            grants_json: grants_json(m)?,
+            // `"grants": null` is a member on the default rules (an imported Role
+            // without grants); an absent key stays the explicit empty list.
+            grants_json: if m.get("grants").is_some_and(Value::is_null) {
+                None
+            } else {
+                Some(grants_json(m)?)
+            },
             depth: opt_u64(m, "depth")
                 .unwrap_or(1)
                 .try_into()
@@ -358,6 +364,29 @@ pub(crate) fn check_final<S: FixtureStore>(h: &Harness<S>, e: &crate::vectors::E
                 "terminated_reason": m.terminated_reason.map(|r| r.as_str()),
             });
             for (k, v) in w.as_object().ok_or("lineage entry")? {
+                // `generations`: every record of the member, oldest first.
+                if k == "generations" {
+                    let mut mine: Vec<&LineageMember> =
+                        all.iter().filter(|m| m.member_id.as_str() == id).collect();
+                    mine.sort_by_key(|m| m.generation);
+                    let want = v.as_array().ok_or("lineage generations")?;
+                    check(&format!("lineage {id} generations"), mine.len(), want.len())?;
+                    for (m, w) in mine.iter().zip(want) {
+                        let g = serde_json::json!({
+                            "generation": m.generation,
+                            "state": m.state.as_str(),
+                            "terminated_reason": m.terminated_reason.map(|r| r.as_str()),
+                        });
+                        for (gk, gv) in w.as_object().ok_or("lineage generation")? {
+                            check(
+                                &format!("lineage {id} generation {}.{gk}", m.generation),
+                                g.get(gk),
+                                Some(gv),
+                            )?;
+                        }
+                    }
+                    continue;
+                }
                 check(&format!("lineage {id}.{k}"), got.get(k), Some(v))?;
             }
         }

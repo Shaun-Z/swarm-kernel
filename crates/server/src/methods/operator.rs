@@ -30,6 +30,7 @@ fn operation_id(params: &Params) -> Option<&OperationId> {
         Params::MemberTerminate(p) => Some(&p.operation_id.0),
         Params::PlacementChange(p) => Some(&p.operation_id.0),
         Params::IntentResolve(p) => Some(&p.operation_id.0),
+        Params::SwarmModeBegin(p) => Some(&p.operation_id.0),
         _ => None,
     }
 }

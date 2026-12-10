@@ -1,0 +1,783 @@
+//! The online switch (SPEC §14.9): `swarm.mode.begin`, `swarm.mode.settle`,
+//! `swarm.mode.abort` and `swarm.mode.commit` toward `kernel`. Every step is one
+//! store transaction, idempotent per `operation_id`. Only the operator that began a
+//! transition may settle, commit or abort it; begin is gated (§12.4), and its grant
+//! binds the canonical params the commit later relies on.
+//!
+//! `to: native` (the drain, the frozen manifest and the hand-back record) is not
+//! available yet: begin refuses it with `invalid_params`.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use swarm_kernel_core::authority::{
+    Authority, ModeChange, Revisions, SettlementRecord, SwitchCommit, SwitchStep, SwitchWrite,
+    TransitionDetail, TransitionPhase, TransitionRecord,
+};
+use swarm_kernel_core::delivery::{DeliveryEvent, DeliveryState, LossReason};
+use swarm_kernel_core::error::{KernelError, Reason};
+use swarm_kernel_core::ids::{
+    DriverId, Epoch, MemberId, OperatorId, RoleId, SessionId, SwarmId, TransitionId,
+};
+use swarm_kernel_core::lineage::{
+    LifecycleWrite, LineageMember, LineageState, PlacementWrite, TerminationReason,
+};
+use swarm_kernel_core::lineage::{MAX_EFFECTIVE, MAX_LINEAGE, MAX_LINEAGE_DEPTH};
+use swarm_kernel_core::traits::{PolicyRecord, PrincipalRef, SessionRecord, WallMs};
+use swarm_kernel_proto::authority::{
+    CommitBindingWire, CommitSessionWire, SettledCount, SettledKind, SwarmModeAbortParams,
+    SwarmModeAbortResult, SwarmModeBeginParams, SwarmModeBeginResult, SwarmModeCommitParams,
+    SwarmModeCommitResult, SwarmModeSettleParams, SwarmModeSettleResult, manifest_digest,
+};
+use swarm_kernel_proto::envelope::Method;
+use swarm_kernel_proto::text::{Str, Uint53};
+use swarm_kernel_proto::wire::{MemberWire, PolicyWire};
+
+use super::Outcome;
+use super::lifecycle::session_wire;
+use crate::caller::Caller;
+use crate::service::{Service, Store, audit, holder_traits, invalid, not_found, to_object};
+
+/// The most settlement rows one transition may hold (SPEC §14.9; `busy` beyond).
+pub(crate) const MAX_SETTLEMENTS: usize = 16_384;
+
+fn refused(reason: Reason) -> KernelError {
+    KernelError::Refused(reason)
+}
+
+fn uint(value: u64) -> Result<Uint53, KernelError> {
+    Uint53::try_from(value).map_err(|_| KernelError::Internal)
+}
+
+/// The depth of every member with a parent in `policy`: 1 + the parent's depth,
+/// configured members 0 (SPEC §14.4). `None` for a parent cycle or a missing parent,
+/// which the policy schema never allows.
+pub(crate) fn import_depths(policy: &PolicyWire) -> Option<BTreeMap<MemberId, u32>> {
+    let parents: BTreeMap<&MemberId, Option<&MemberId>> = policy
+        .members
+        .iter()
+        .map(|m| (&m.member_id.0, m.parent_member_id.as_ref().map(|p| &p.0)))
+        .collect();
+    let mut out = BTreeMap::new();
+    for (id, parent) in &parents {
+        if parent.is_none() {
+            continue;
+        }
+        let mut depth = 0u32;
+        let mut current = *id;
+        let mut seen = BTreeSet::new();
+        while let Some(Some(parent)) = parents.get(current) {
+            if !seen.insert(current) {
+                return None;
+            }
+            depth = depth.checked_add(1)?;
+            current = *parent;
+        }
+        parents.get(current)?;
+        out.insert((*id).clone(), depth);
+    }
+    Some(out)
+}
+
+impl<S: Store> Service<S> {
+    /// The transition `id` and its detail, for the operator that began it: unknown or
+    /// out of scope is `not_found`; another operator gets `forbidden`.
+    fn own_transition(
+        &self,
+        caller: &Caller,
+        id: &TransitionId,
+    ) -> Result<TransitionDetail, KernelError> {
+        let detail = self.store.transition_detail(id)?.ok_or_else(not_found)?;
+        self.in_scope(caller, &detail.swarm)?;
+        if caller.operator_id() != Some(detail.principal) {
+            return Err(KernelError::Forbidden);
+        }
+        Ok(detail)
+    }
+
+    /// `swarm.mode.begin` (SPEC §14.9; gated, the grant is consumed before this runs).
+    pub(crate) fn swarm_mode_begin(&mut self, caller: &Caller, p: SwarmModeBeginParams) -> Outcome {
+        let swarm = p.swarm_id.0;
+        self.in_scope(caller, &swarm)?;
+        let operator = caller.operator_id().ok_or(KernelError::Forbidden)?;
+        let key = Self::op_key(caller, Method::SwarmModeBegin, &p.operation_id.0);
+        let digest = Self::params_digest(&p)?;
+        if let Some(result) = self.replay(&key, &digest)? {
+            return Ok((result, Vec::new()));
+        }
+        let record = self.authority_of(&swarm)?;
+        // 1. One open transition per Swarm.
+        if record.open_phase().is_some() {
+            return Err(refused(Reason::TransitionInProgress));
+        }
+        // 2. Every expected revision.
+        let policy_record = self.store.policy(&swarm)?;
+        let revisions = Revisions {
+            mode: record.mode_revision,
+            policy: policy_record.as_ref().map_or(0, |r| r.revision),
+            lineage: record.lineage_revision,
+            placement: record.placement_revision,
+        };
+        let expected = Revisions {
+            mode: p.expected_mode_revision.get(),
+            policy: p.expected_policy_revision.get(),
+            lineage: p.expected_lineage_revision.get(),
+            placement: p.expected_placement_revision.get(),
+        };
+        if expected != revisions || p.expected_driver_epoch.get() != record.driver_epoch {
+            return Err(refused(Reason::RevisionMismatch));
+        }
+        // 3. The direction.
+        if p.to.0 == record.authority {
+            return Err(refused(Reason::AlreadyInMode));
+        }
+        if p.to.0 == Authority::Native {
+            return Err(invalid("to: native is not available yet"));
+        }
+        let k = p
+            .kernel_fields()
+            .ok_or_else(|| invalid("the to: kernel fields are required"))?;
+        // 4. The Drivers that may own imported sessions.
+        for d in k.drivers {
+            self.check_switch_driver(&operator, &d.0)?;
+        }
+        // 5. The import, against the committed policy.
+        let Some(policy_record) = policy_record else {
+            // No policy: no resulting policy can match.
+            return Err(refused(Reason::DigestDiffers));
+        };
+        let policy: PolicyWire =
+            serde_json::from_slice(&policy_record.policy).map_err(|_| KernelError::CorruptStore)?;
+        let generated: BTreeSet<&MemberId> = policy
+            .members
+            .iter()
+            .filter(|m| m.parent_member_id.is_some())
+            .map(|m| &m.member_id.0)
+            .collect();
+        let import: BTreeSet<&MemberId> = k.import.iter().map(|m| &m.0).collect();
+        if generated != import {
+            return Err(refused(Reason::ImportMismatch));
+        }
+        if !k.parentless_generated.is_empty() {
+            return Err(refused(Reason::ParentlessMember));
+        }
+        let depths = import_depths(&policy).ok_or(KernelError::CorruptStore)?;
+        if depths.values().any(|d| *d > MAX_LINEAGE_DEPTH) {
+            return Err(refused(Reason::DepthExceeded));
+        }
+        let mut resulting = policy.clone();
+        resulting.members.retain(|m| m.parent_member_id.is_none());
+        // The §14.4 caps on the membership the commit would create: every earlier
+        // generation is retired, so the imports are the only live lineage members.
+        if import.len() > MAX_LINEAGE
+            || resulting.members.len().saturating_add(import.len()) > MAX_EFFECTIVE
+        {
+            return Err(self.busy());
+        }
+        let resulting_digest = resulting.digest().map_err(|_| KernelError::Internal)?;
+        if &resulting_digest != k.resulting_policy_digest {
+            return Err(refused(Reason::DigestDiffers));
+        }
+        // Commit the open transition.
+        let transition_id =
+            TransitionId::generate(self.random.as_ref()).map_err(|_| KernelError::Internal)?;
+        let now = self.wall_now();
+        let deadline = now
+            .0
+            .checked_add(p.drain_timeout_ms.get())
+            .ok_or(KernelError::Internal)?;
+        let auth = self.auth;
+        let begin_params = swarm_kernel_proto::canonical::to_vec(
+            &serde_json::to_value(&p).map_err(|_| KernelError::Internal)?,
+        )
+        .map_err(|_| KernelError::Internal)?;
+        let detail = TransitionDetail {
+            swarm,
+            record: TransitionRecord {
+                transition_id,
+                operation_id: p.operation_id.0.clone(),
+                from: record.authority,
+                to: p.to.0,
+                phase: TransitionPhase::FencingIn,
+                started_at: now,
+                drain_deadline: WallMs(deadline),
+                committed_at: None,
+                auth_method: auth.map(|a| a.method),
+            },
+            principal: operator,
+            grant: auth.and_then(|a| a.grant),
+            begin_params,
+            revisions,
+            closed_at: None,
+            abort_reason: None,
+        };
+        let result = to_object(&SwarmModeBeginResult {
+            transition_id: Str(transition_id),
+            phase: Str(TransitionPhase::FencingIn),
+            drain_deadline_ms: uint(deadline)?,
+            manifest_digest: k.manifest_digest.clone(),
+            manifest_count: uint(k.manifest_count)?,
+            driver_epoch: uint(record.driver_epoch)?,
+        })?;
+        let confirmed: Vec<&str> = k
+            .confirmed_differences
+            .iter()
+            .map(|c| c.0.as_str())
+            .collect();
+        let event = audit(
+            "swarm.mode.begin",
+            format!(
+                "transition {transition_id} to {} by {operator} auth_method {} grant {} \
+                 mode_revision {} policy_revision {} lineage_revision {} placement_revision {} \
+                 driver_epoch {} manifest {} count {} import {} confirmed [{}] \
+                 control_revision {} worker {} closed_at {} quiesced {}",
+                p.to.0,
+                auth.map_or("-", |a| a.method.as_str()),
+                auth.and_then(|a| a.grant)
+                    .map_or_else(|| "-".to_owned(), |g| g.to_string()),
+                revisions.mode,
+                revisions.policy,
+                revisions.lineage,
+                revisions.placement,
+                record.driver_epoch,
+                k.manifest_digest.as_str(),
+                k.manifest_count,
+                import.len(),
+                confirmed.join(","),
+                p.host.control_revision.get(),
+                p.host.worker_ref.as_str(),
+                p.host.barrier.closed_at_ms.get(),
+                p.host.barrier.workers_quiesced,
+            ),
+        );
+        let op = self.operation(key, digest, &result)?;
+        self.store.switch(SwitchWrite {
+            swarm,
+            at: now,
+            step: SwitchStep::Begin {
+                detail: Box::new(detail),
+                expected_driver_epoch: record.driver_epoch,
+            },
+            audit: vec![event],
+            operation: Some(op),
+        })?;
+        self.committed()?;
+        Ok((result, Vec::new()))
+    }
+
+    /// `swarm.mode.settle` (SPEC §14.9; `fencing_in` only): records the host's
+    /// settlement of old-path items, idempotent per (transition, `item_ref`).
+    pub(crate) fn swarm_mode_settle(
+        &mut self,
+        caller: &Caller,
+        p: SwarmModeSettleParams,
+    ) -> Outcome {
+        let detail = self.own_transition(caller, &p.transition_id.0)?;
+        let key = Self::op_key(caller, Method::SwarmModeSettle, &p.operation_id.0);
+        let digest = Self::params_digest(&p)?;
+        if let Some(result) = self.replay(&key, &digest)? {
+            return Ok((result, Vec::new()));
+        }
+        match detail.record.phase {
+            TransitionPhase::FencingIn => {}
+            TransitionPhase::DrainingOut => {
+                return Err(invalid("swarm.mode.settle applies to fencing_in only"));
+            }
+            TransitionPhase::Committed | TransitionPhase::Aborted => {
+                return Err(refused(Reason::TransitionClosed));
+            }
+        }
+        let now = self.wall_now();
+        let stored: BTreeMap<String, SettlementRecord> = self
+            .store
+            .settlements(&p.transition_id.0)?
+            .into_iter()
+            .map(|r| (r.item_ref.clone(), r))
+            .collect();
+        let mut fresh: BTreeMap<String, SettlementRecord> = BTreeMap::new();
+        let mut duplicates = 0u64;
+        for item in &p.items {
+            let row = SettlementRecord {
+                item_ref: item.item_ref.as_str().to_owned(),
+                kind: item.kind.0,
+                disposition: item.disposition.0,
+                recorded_at: now,
+            };
+            let same =
+                |r: &SettlementRecord| r.kind == row.kind && r.disposition == row.disposition;
+            match stored
+                .get(&row.item_ref)
+                .or_else(|| fresh.get(&row.item_ref))
+            {
+                Some(r) if same(r) => duplicates = duplicates.saturating_add(1),
+                Some(_) => return Err(refused(Reason::OperationConflict)),
+                None => {
+                    fresh.insert(row.item_ref.clone(), row);
+                }
+            }
+        }
+        let total = stored.len().saturating_add(fresh.len());
+        if total > MAX_SETTLEMENTS {
+            return Err(self.busy());
+        }
+        let recorded = u64::try_from(fresh.len()).map_err(|_| KernelError::Internal)?;
+        let result = to_object(&SwarmModeSettleResult {
+            recorded: uint(recorded)?,
+            duplicates: uint(duplicates)?,
+            total: uint(u64::try_from(total).map_err(|_| KernelError::Internal)?)?,
+        })?;
+        let event = audit(
+            "swarm.mode.settle",
+            format!(
+                "transition {} recorded {recorded} duplicates {duplicates} total {total}",
+                p.transition_id.0
+            ),
+        );
+        let op = self.operation(key, digest, &result)?;
+        self.store.switch(SwitchWrite {
+            swarm: detail.swarm,
+            at: now,
+            step: SwitchStep::Settle {
+                transition: p.transition_id.0,
+                items: fresh.into_values().collect(),
+            },
+            audit: vec![event],
+            operation: Some(op),
+        })?;
+        self.committed()?;
+        Ok((result, Vec::new()))
+    }
+
+    /// `swarm.mode.abort` (SPEC §14.9): closes an open transition without changing
+    /// authority.
+    pub(crate) fn swarm_mode_abort(&mut self, caller: &Caller, p: SwarmModeAbortParams) -> Outcome {
+        let detail = self.own_transition(caller, &p.transition_id.0)?;
+        let key = Self::op_key(caller, Method::SwarmModeAbort, &p.operation_id.0);
+        let digest = Self::params_digest(&p)?;
+        if let Some(result) = self.replay(&key, &digest)? {
+            return Ok((result, Vec::new()));
+        }
+        if !detail.record.phase.is_open() {
+            return Err(refused(Reason::TransitionClosed));
+        }
+        let record = self.authority_of(&detail.swarm)?;
+        let now = self.wall_now();
+        let result = to_object(&SwarmModeAbortResult {
+            mode_revision: uint(record.mode_revision)?,
+        })?;
+        let event = audit(
+            "swarm.mode.abort",
+            format!(
+                "transition {} phase {} by {} reason_bytes {}",
+                p.transition_id.0,
+                detail.record.phase,
+                Self::who(caller),
+                p.reason.as_str().len()
+            ),
+        );
+        let op = self.operation(key, digest, &result)?;
+        self.store.switch(SwitchWrite {
+            swarm: detail.swarm,
+            at: now,
+            step: SwitchStep::Abort {
+                transition: p.transition_id.0,
+                reason: p.reason.as_str().to_owned(),
+            },
+            audit: vec![event],
+            operation: Some(op),
+        })?;
+        self.committed()?;
+        Ok((result, Vec::new()))
+    }
+}
+
+// ---------------------------------------------------------------- commit to kernel
+
+/// Canonical JSON of an imported member's grants: its Role's grants, or `None` when
+/// the Role omits them (the default rules, SPEC §14.9). Default rules are never
+/// expanded into a list, so authorization answers stay as they were under the policy.
+fn role_grants_json(policy: &PolicyWire, role: &RoleId) -> Result<Option<Vec<u8>>, KernelError> {
+    let Some(grants) = policy
+        .roles
+        .iter()
+        .find(|r| r.role_id.0 == *role)
+        .ok_or(KernelError::CorruptStore)?
+        .grants
+        .as_ref()
+    else {
+        return Ok(None);
+    };
+    let value = serde_json::to_value(grants).map_err(|_| KernelError::Internal)?;
+    swarm_kernel_proto::canonical::to_vec(&value)
+        .map(Some)
+        .map_err(|_| KernelError::Internal)
+}
+
+impl<S: Store> Service<S> {
+    /// `swarm.mode.commit` (SPEC §14.9). Toward `kernel`: the recorded settlement
+    /// must match the begin manifest; then one transaction commits the policy
+    /// without the imported members, retires every earlier lineage generation
+    /// (`switch_retired`), imports the members as new generations, binds the given
+    /// sessions, sets the placement, raises `mode_revision` and `driver_epoch`, closes
+    /// any open shadow window and closes the transition.
+    pub(crate) fn swarm_mode_commit(
+        &mut self,
+        caller: &Caller,
+        p: SwarmModeCommitParams,
+    ) -> Outcome {
+        let detail = self.own_transition(caller, &p.transition_id.0)?;
+        let key = Self::op_key(caller, Method::SwarmModeCommit, &p.operation_id.0);
+        let digest = Self::params_digest(&p)?;
+        if let Some(result) = self.replay(&key, &digest)? {
+            return Ok((result, Vec::new()));
+        }
+        if !detail.record.phase.is_open() {
+            return Err(refused(Reason::TransitionClosed));
+        }
+        if detail.record.to != Authority::Kernel {
+            return Err(invalid("to: native is not available yet"));
+        }
+        let swarm = detail.swarm;
+        let record = self.authority_of(&swarm)?;
+        let policy_record = self
+            .store
+            .policy(&swarm)?
+            .ok_or(KernelError::CorruptStore)?;
+        let current = Revisions {
+            mode: record.mode_revision,
+            policy: policy_record.revision,
+            lineage: record.lineage_revision,
+            placement: record.placement_revision,
+        };
+        // 1. Nothing changed since begin (the transition stays open otherwise).
+        if current != detail.revisions {
+            return Err(refused(Reason::RevisionMismatch));
+        }
+        let begin: SwarmModeBeginParams =
+            serde_json::from_slice(&detail.begin_params).map_err(|_| KernelError::CorruptStore)?;
+        let k = begin.kernel_fields().ok_or(KernelError::CorruptStore)?;
+        // 2. The settlement matches the manifest the human approved.
+        let rows = self.store.settlements(&p.transition_id.0)?;
+        let count = u64::try_from(rows.len()).map_err(|_| KernelError::Internal)?;
+        if count != k.manifest_count
+            || manifest_digest(rows.iter().map(|r| (r.item_ref.as_str(), r.kind)))
+                .map_err(|_| KernelError::Internal)?
+                != *k.manifest_digest
+        {
+            return Err(refused(Reason::SettlementIncomplete));
+        }
+        // 3. The resulting policy, recomputed.
+        let policy: PolicyWire =
+            serde_json::from_slice(&policy_record.policy).map_err(|_| KernelError::CorruptStore)?;
+        let mut resulting = policy.clone();
+        resulting.members.retain(|m| m.parent_member_id.is_none());
+        let resulting_digest = resulting.digest().map_err(|_| KernelError::Internal)?;
+        if resulting_digest != *k.resulting_policy_digest {
+            return Err(refused(Reason::DigestDiffers));
+        }
+        let imported: BTreeMap<&MemberId, &MemberWire> = policy
+            .members
+            .iter()
+            .filter(|m| m.parent_member_id.is_some())
+            .map(|m| (&m.member_id.0, m))
+            .collect();
+        // 4. Bindings: kept configured members and imported members only.
+        let bindings = p.bindings.as_deref().unwrap_or_default();
+        let mut bound: BTreeMap<&MemberId, &CommitBindingWire> = BTreeMap::new();
+        for b in bindings {
+            let id = &b.member_id.0;
+            let known =
+                imported.contains_key(id) || resulting.members.iter().any(|m| m.member_id.0 == *id);
+            if !known {
+                return Err(refused(Reason::BindingUnknown));
+            }
+            if bound.insert(id, b).is_some() {
+                return Err(invalid("a member is bound twice"));
+            }
+            // The owner is one of begin's Drivers and is still live under the
+            // operator that began (a revocation since begin refuses the commit).
+            if !k.drivers.iter().any(|d| d.0 == b.driver_id.0) {
+                return Err(invalid("a binding names a driver the begin did not list"));
+            }
+            self.check_switch_driver(&detail.principal, &b.driver_id.0)?;
+        }
+        let depths = import_depths(&policy).ok_or(KernelError::CorruptStore)?;
+        // The transaction.
+        let now = self.now();
+        let by = Self::who(caller);
+        let mut write = LifecycleWrite::new(swarm, now, record.lineage_revision);
+        let lineage = self.store.lineage(&swarm)?;
+        let mut generation: BTreeMap<&MemberId, u64> = BTreeMap::new();
+        let mut retired: BTreeSet<MemberId> = BTreeSet::new();
+        for m in &lineage {
+            let g = generation.entry(&m.member_id).or_insert(0);
+            *g = (*g).max(m.generation);
+            if m.is_terminated() {
+                continue;
+            }
+            let mut ended = m.clone();
+            ended.state = LineageState::Terminated;
+            ended.terminated_at = Some(now);
+            ended.terminated_reason = Some(TerminationReason::SwitchRetired);
+            ended.terminated_by = Some(by.clone());
+            write.lineage.push(ended);
+            retired.insert(m.member_id.clone());
+        }
+        // Deliveries of retired members that are neither kept nor imported lose
+        // authorization (deny by default; none normally exist on a native Swarm).
+        let mut settled: BTreeMap<(SettledKind, String, Option<String>), u64> = BTreeMap::new();
+        let gone: BTreeSet<&MemberId> = retired
+            .iter()
+            .filter(|id| {
+                !imported.contains_key(id)
+                    && !resulting.members.iter().any(|m| m.member_id.0 == **id)
+            })
+            .collect();
+        if !gone.is_empty() {
+            let open = [DeliveryState::Queued, DeliveryState::Dispatching];
+            for d in self.store.deliveries_in(&swarm, &open)? {
+                if !gone.contains(&d.sender) && !gone.contains(&d.recipient) {
+                    continue;
+                }
+                let note = audit(
+                    "delivery.member_terminated",
+                    format!("{} reason member_terminated", d.delivery_id),
+                );
+                let event = DeliveryEvent::AuthorizationLoss {
+                    reason: LossReason::MemberTerminated,
+                };
+                if let Some(w) = self.plan(&d, event, holder_traits(&d), note)? {
+                    let key = (
+                        SettledKind::Delivery,
+                        w.next.state.as_str().to_owned(),
+                        Some(LossReason::MemberTerminated.as_str().to_owned()),
+                    );
+                    let n = settled.entry(key).or_insert(0);
+                    *n = n.saturating_add(1);
+                    write.deliveries.push(w);
+                }
+            }
+        }
+        // Imports, in policy order, each as its member's next generation.
+        let mut sessions = Vec::new();
+        let mut session_wires = Vec::new();
+        for (id, m) in &imported {
+            let parent = m
+                .parent_member_id
+                .as_ref()
+                .ok_or(KernelError::Internal)?
+                .0
+                .clone();
+            let next = generation
+                .get(id)
+                .copied()
+                .unwrap_or(0)
+                .checked_add(1)
+                .ok_or(KernelError::Internal)?;
+            let mut member = LineageMember {
+                swarm,
+                member_id: (*id).clone(),
+                generation: next,
+                parent,
+                provider: m.provider.0.clone(),
+                grants_json: role_grants_json(&policy, &m.role_id.0)?,
+                depth: depths.get(*id).copied().ok_or(KernelError::Internal)?,
+                state: LineageState::Admitted,
+                origin_node: self.config.node_id,
+                admitted_at: now,
+                activated_at: None,
+                activated_epoch: None,
+                terminated_at: None,
+                terminated_reason: None,
+                terminated_by: None,
+            };
+            if let Some(b) = bound.get(id) {
+                let session = self.import_session(&swarm, id, b)?;
+                member.state = LineageState::Active;
+                member.activated_at = Some(now);
+                member.activated_epoch = Some(session.epoch.get());
+                session_wires.push(CommitSessionWire {
+                    member_id: Str((*id).clone()),
+                    session: session_wire(session.session_id, session.epoch.get())?,
+                });
+                sessions.push(session);
+            }
+            write.lineage.push(member);
+        }
+        // Kept configured members with a binding get a new session as well.
+        for (id, b) in &bound {
+            if imported.contains_key(id) {
+                continue;
+            }
+            let session = self.import_session(&swarm, id, b)?;
+            session_wires.push(CommitSessionWire {
+                member_id: Str((*id).clone()),
+                session: session_wire(session.session_id, session.epoch.get())?,
+            });
+            sessions.push(session);
+        }
+        if !write.lineage.is_empty() {
+            write.raise_lineage()?;
+        }
+        // The policy revision without the imported members; the plugin's digest is
+        // kept (a kernel-made revision, as Stop All's).
+        let policy_revision = policy_record
+            .revision
+            .checked_add(1)
+            .ok_or(KernelError::Internal)?;
+        let canonical = serde_json::to_vec(
+            &serde_json::to_value(&resulting).map_err(|_| KernelError::Internal)?,
+        )
+        .map_err(|_| KernelError::Internal)?;
+        write.policy = Some(PolicyRecord {
+            swarm,
+            revision: policy_revision,
+            digest: policy_record.digest.clone(),
+            policy_digest: resulting_digest.as_str().to_owned(),
+            policy: canonical,
+            committed_at: now,
+        });
+        write.placement = Some(PlacementWrite {
+            expected: record.placement_revision,
+            placement: k.placement.to_core(),
+        });
+        let mode_revision = record
+            .mode_revision
+            .checked_add(1)
+            .ok_or(KernelError::Internal)?;
+        let driver_epoch = record
+            .driver_epoch
+            .checked_add(1)
+            .ok_or(KernelError::Internal)?;
+        let window = self.store.open_window_of(&swarm)?;
+        let settled: Vec<SettledCount> = settled
+            .into_iter()
+            .map(|((kind, state, reason), n)| {
+                Ok(SettledCount {
+                    kind,
+                    state,
+                    reason,
+                    count: uint(n)?,
+                })
+            })
+            .collect::<Result<_, KernelError>>()?;
+        let result = to_object(&SwarmModeCommitResult {
+            mode_revision: uint(mode_revision)?,
+            policy_revision: uint(policy_revision)?,
+            lineage_revision: uint(write.lineage_revision)?,
+            driver_epoch: uint(driver_epoch)?,
+            sessions: session_wires,
+            settled,
+            handback_id: None,
+            handback_digest: None,
+        })?;
+        let mut dispositions: BTreeMap<&str, u64> = BTreeMap::new();
+        for r in &rows {
+            let n = dispositions.entry(r.disposition.as_str()).or_insert(0);
+            *n = n.saturating_add(1);
+        }
+        let confirmed: Vec<&str> = k
+            .confirmed_differences
+            .iter()
+            .map(|c| c.0.as_str())
+            .collect();
+        let mut events = vec![audit(
+            "swarm.mode.commit",
+            format!(
+                "transition {} to kernel by {by} auth_method {} grant {} mode_revision {mode_revision} \
+                 policy_revision {policy_revision} lineage_revision {} placement_revision {} \
+                 driver_epoch {driver_epoch} manifest {} count {count} settled {:?} \
+                 imported {} retired {} sessions {} confirmed [{}] control_revision {} worker {} \
+                 closed_at {} quiesced {}",
+                p.transition_id.0,
+                detail.record.auth_method.map_or("-", |a| a.as_str()),
+                detail
+                    .grant
+                    .map_or_else(|| "-".to_owned(), |g| g.to_string()),
+                write.lineage_revision,
+                record.placement_revision.saturating_add(1),
+                k.manifest_digest.as_str(),
+                dispositions,
+                imported.len(),
+                retired.len(),
+                sessions.len(),
+                confirmed.join(","),
+                begin.host.control_revision.get(),
+                begin.host.worker_ref.as_str(),
+                begin.host.barrier.closed_at_ms.get(),
+                begin.host.barrier.workers_quiesced,
+            ),
+        )];
+        if let Some(w) = &window {
+            events.push(audit(
+                "shadow.window.closed",
+                format!("{} reason switched", w.window_id),
+            ));
+        }
+        write.operation = Some(self.operation(key, digest, &result)?);
+        let deliveries = write.deliveries.clone();
+        self.store.switch(SwitchWrite {
+            swarm,
+            at: now,
+            step: SwitchStep::Commit(Box::new(SwitchCommit {
+                transition: p.transition_id.0,
+                expected: current,
+                change: ModeChange {
+                    authority: Authority::Kernel,
+                    native_mode: record.native_mode,
+                    mode_revision,
+                    driver_epoch,
+                },
+                lifecycle: write,
+                sessions,
+                close_window: window.map(|_| p.operation_id.0.as_str().to_owned()),
+            })),
+            audit: events,
+            operation: None,
+        })?;
+        // The epoch advanced: no attachment survives the switch.
+        if let Some(prev) = self.attachments.by_swarm.remove(&swarm) {
+            self.attachments.revoked.insert((prev.connection, swarm));
+        }
+        self.committed()?;
+        let events = self.committed_events(&deliveries)?;
+        Ok((result, events))
+    }
+
+    /// A switch Driver (begin `drivers`, commit `driver_id`) is a live Driver created
+    /// under `operator`; anything else is `invalid_params`.
+    fn check_switch_driver(
+        &self,
+        operator: &OperatorId,
+        driver: &DriverId,
+    ) -> Result<(), KernelError> {
+        let record = self.store.principal(&PrincipalRef::Driver(*driver))?;
+        match record {
+            Some(r) if !r.revoked && r.operator.as_ref() == Some(operator) => Ok(()),
+            _ => Err(invalid("a driver is not a live driver of the operator")),
+        }
+    }
+
+    /// A new session for `member` at its current epoch + 1, owned by the binding's
+    /// Driver.
+    fn import_session(
+        &self,
+        swarm: &SwarmId,
+        member: &MemberId,
+        b: &CommitBindingWire,
+    ) -> Result<SessionRecord, KernelError> {
+        let driver = b.driver_id.0;
+        let epoch = match self.store.current_session(swarm, member)? {
+            None => Epoch::FIRST,
+            Some(prev) => prev.epoch.next().ok_or(KernelError::Internal)?,
+        };
+        Ok(SessionRecord {
+            session_id: SessionId::generate(self.random.as_ref())
+                .map_err(|_| KernelError::Internal)?,
+            swarm: *swarm,
+            member: member.clone(),
+            epoch,
+            driver,
+            binding: serde_json::to_vec(&b.binding).map_err(|_| KernelError::Internal)?,
+        })
+    }
+}

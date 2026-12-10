@@ -214,7 +214,7 @@ pub enum GateKind {
 }
 
 /// The methods §12.4 can gate today, with their grant kind. Gated methods of later
-/// tasks (`swarm.mode.begin`, `member.approve`, …) are added when they land.
+/// tasks (`swarm.reconcile`) are added when they land.
 pub fn gate_kind(method: &str) -> Option<GateKind> {
     match method {
         "swarm.register"
@@ -226,7 +226,8 @@ pub fn gate_kind(method: &str) -> Option<GateKind> {
         | "member.approve"
         | "member.terminate"
         | "placement.change"
-        | "intent.resolve" => Some(GateKind::Operation),
+        | "intent.resolve"
+        | "swarm.mode.begin" => Some(GateKind::Operation),
         m if READ_METHODS.contains(&m) => Some(GateKind::Read),
         _ => None,
     }
@@ -242,6 +243,10 @@ pub fn needs_grant(
 ) -> bool {
     if gate_kind(method).is_none() {
         return false;
+    }
+    // Every switch, in both directions, by every operator (ATK-036).
+    if method == "swarm.mode.begin" {
+        return true;
     }
     let switched = authority.is_some_and(|a| a.is_kernel() || a.is_managed_native());
     // `member.terminate` reaches the gate only as an operator call (`remove`,

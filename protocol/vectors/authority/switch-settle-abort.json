@@ -1,0 +1,536 @@
+{
+  "id": "switch-settle-abort",
+  "spec_section": "14.9",
+  "applies_to": "kernel",
+  "description": "SPEC §14.9 — settle is idempotent per item and owned by the beginning operator; a second begin is transition_in_progress; a different operator gets forbidden; commit before the full settlement is settlement_incomplete; conflicting content is operation_conflict; abort closes without changing authority.",
+  "input": {
+    "fixture": {
+      "policy": {
+        "format": 1,
+        "orchestrator_member_id": "lead",
+        "roles": [
+          {
+            "role_id": "orchestrator",
+            "grants": [
+              {
+                "capability": "swarm.spawn"
+              },
+              {
+                "capability": "team.message",
+                "scope": "*"
+              }
+            ]
+          },
+          {
+            "role_id": "worker",
+            "grants": [
+              {
+                "capability": "team.message",
+                "scope": "*"
+              }
+            ]
+          }
+        ],
+        "members": [
+          {
+            "member_id": "lead",
+            "role_id": "orchestrator",
+            "provider": "claude"
+          },
+          {
+            "member_id": "alice",
+            "role_id": "worker",
+            "provider": "codex"
+          },
+          {
+            "member_id": "kid",
+            "role_id": "worker",
+            "provider": "codex",
+            "parent_member_id": "lead"
+          }
+        ],
+        "concurrency": {
+          "per_provider": {
+            "claude": 1,
+            "codex": 4
+          },
+          "expiry_minutes": 30
+        }
+      },
+      "authority": {
+        "swarm_0123456789ABCDEFGHJKMNPQRS": {
+          "authority": "native",
+          "native_mode": "shadow",
+          "mode_revision": 0
+        }
+      },
+      "principals": {
+        "operator": {
+          "kind": "operator",
+          "id": "op_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ]
+        },
+        "other": {
+          "kind": "operator",
+          "id": "op_1123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ]
+        },
+        "driver_a": {
+          "kind": "driver",
+          "id": "drv_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ],
+          "operator": "op_0123456789ABCDEFGHJKMNPQRS",
+          "capabilities": [
+            "ack",
+            "lifecycle"
+          ]
+        },
+        "driver_b": {
+          "kind": "driver",
+          "id": "drv_1123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ],
+          "operator": "op_1123456789ABCDEFGHJKMNPQRS",
+          "capabilities": [
+            "ack",
+            "lifecycle"
+          ]
+        }
+      },
+      "passphrases": [
+        "operator",
+        "other"
+      ],
+      "grants": [
+        {
+          "operator": "operator",
+          "kind": "operation",
+          "method": "swarm.mode.begin",
+          "operation_id": "op-b",
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "request": {
+            "method": "swarm.mode.begin",
+            "params": {
+              "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+              "operation_id": "op-b",
+              "to": "kernel",
+              "expected_mode_revision": 0,
+              "expected_policy_revision": 1,
+              "expected_lineage_revision": 0,
+              "expected_placement_revision": 0,
+              "expected_driver_epoch": 0,
+              "drain_timeout_ms": 60000,
+              "host": {
+                "control_revision": 7,
+                "worker_ref": "worker-1",
+                "barrier": {
+                  "closed_at_ms": 1700000000000,
+                  "workers_quiesced": true
+                }
+              },
+              "manifest_digest": "sha256:27417ea785eb7deff8dc47228999682176ec5139c7f1adeb1daa2d437cd8ffcd",
+              "manifest_count": 2,
+              "placement": {
+                "project_ref": "proj-1",
+                "workspace_ref": "ws-1"
+              },
+              "import": [
+                "kid"
+              ],
+              "parentless_generated": [],
+              "resulting_policy_digest": "sha256:178fff6b2043875c5786bcbf8d0bbb7ec1811a44777b2cce1b6b2c0b156505ea",
+              "confirmed_differences": [
+                "round_robin_order"
+              ],
+              "drivers": [
+                "drv_0123456789ABCDEFGHJKMNPQRS"
+              ]
+            }
+          }
+        },
+        {
+          "operator": "operator",
+          "kind": "operation",
+          "method": "swarm.mode.begin",
+          "operation_id": "op-b2",
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "request": {
+            "method": "swarm.mode.begin",
+            "params": {
+              "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+              "operation_id": "op-b2",
+              "to": "kernel",
+              "expected_mode_revision": 0,
+              "expected_policy_revision": 1,
+              "expected_lineage_revision": 0,
+              "expected_placement_revision": 0,
+              "expected_driver_epoch": 0,
+              "drain_timeout_ms": 60000,
+              "host": {
+                "control_revision": 7,
+                "worker_ref": "worker-1",
+                "barrier": {
+                  "closed_at_ms": 1700000000000,
+                  "workers_quiesced": true
+                }
+              },
+              "manifest_digest": "sha256:27417ea785eb7deff8dc47228999682176ec5139c7f1adeb1daa2d437cd8ffcd",
+              "manifest_count": 2,
+              "placement": {
+                "project_ref": "proj-1",
+                "workspace_ref": "ws-1"
+              },
+              "import": [
+                "kid"
+              ],
+              "parentless_generated": [],
+              "resulting_policy_digest": "sha256:178fff6b2043875c5786bcbf8d0bbb7ec1811a44777b2cce1b6b2c0b156505ea",
+              "confirmed_differences": [
+                "round_robin_order"
+              ],
+              "drivers": [
+                "drv_0123456789ABCDEFGHJKMNPQRS"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    "steps": [
+      {
+        "name": "b",
+        "caller": "operator",
+        "method": "swarm.mode.begin",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "operation_id": "op-b",
+          "to": "kernel",
+          "expected_mode_revision": 0,
+          "expected_policy_revision": 1,
+          "expected_lineage_revision": 0,
+          "expected_placement_revision": 0,
+          "expected_driver_epoch": 0,
+          "drain_timeout_ms": 60000,
+          "host": {
+            "control_revision": 7,
+            "worker_ref": "worker-1",
+            "barrier": {
+              "closed_at_ms": 1700000000000,
+              "workers_quiesced": true
+            }
+          },
+          "manifest_digest": "sha256:27417ea785eb7deff8dc47228999682176ec5139c7f1adeb1daa2d437cd8ffcd",
+          "manifest_count": 2,
+          "placement": {
+            "project_ref": "proj-1",
+            "workspace_ref": "ws-1"
+          },
+          "import": [
+            "kid"
+          ],
+          "parentless_generated": [],
+          "resulting_policy_digest": "sha256:178fff6b2043875c5786bcbf8d0bbb7ec1811a44777b2cce1b6b2c0b156505ea",
+          "confirmed_differences": [
+            "round_robin_order"
+          ],
+          "drivers": [
+            "drv_0123456789ABCDEFGHJKMNPQRS"
+          ]
+        }
+      },
+      {
+        "name": "b2",
+        "caller": "operator",
+        "method": "swarm.mode.begin",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "operation_id": "op-b2",
+          "to": "kernel",
+          "expected_mode_revision": 0,
+          "expected_policy_revision": 1,
+          "expected_lineage_revision": 0,
+          "expected_placement_revision": 0,
+          "expected_driver_epoch": 0,
+          "drain_timeout_ms": 60000,
+          "host": {
+            "control_revision": 7,
+            "worker_ref": "worker-1",
+            "barrier": {
+              "closed_at_ms": 1700000000000,
+              "workers_quiesced": true
+            }
+          },
+          "manifest_digest": "sha256:27417ea785eb7deff8dc47228999682176ec5139c7f1adeb1daa2d437cd8ffcd",
+          "manifest_count": 2,
+          "placement": {
+            "project_ref": "proj-1",
+            "workspace_ref": "ws-1"
+          },
+          "import": [
+            "kid"
+          ],
+          "parentless_generated": [],
+          "resulting_policy_digest": "sha256:178fff6b2043875c5786bcbf8d0bbb7ec1811a44777b2cce1b6b2c0b156505ea",
+          "confirmed_differences": [
+            "round_robin_order"
+          ],
+          "drivers": [
+            "drv_0123456789ABCDEFGHJKMNPQRS"
+          ]
+        }
+      },
+      {
+        "name": "foreign",
+        "caller": "other",
+        "method": "swarm.mode.settle",
+        "params": {
+          "operation_id": "op-f",
+          "items": [
+            {
+              "item_ref": "s1",
+              "kind": "spawn_reservation",
+              "disposition": "cleaned"
+            },
+            {
+              "item_ref": "m1",
+              "kind": "message",
+              "disposition": "delivered"
+            }
+          ],
+          "use_results": {
+            "transition_id": "b.transition_id"
+          }
+        }
+      },
+      {
+        "name": "early",
+        "caller": "operator",
+        "method": "swarm.mode.commit",
+        "params": {
+          "operation_id": "op-c0",
+          "use_results": {
+            "transition_id": "b.transition_id"
+          }
+        }
+      },
+      {
+        "name": "s1",
+        "caller": "operator",
+        "method": "swarm.mode.settle",
+        "params": {
+          "operation_id": "op-s1",
+          "items": [
+            {
+              "item_ref": "m1",
+              "kind": "message",
+              "disposition": "delivered"
+            }
+          ],
+          "use_results": {
+            "transition_id": "b.transition_id"
+          }
+        }
+      },
+      {
+        "name": "s2",
+        "caller": "operator",
+        "method": "swarm.mode.settle",
+        "params": {
+          "operation_id": "op-s2",
+          "items": [
+            {
+              "item_ref": "s1",
+              "kind": "spawn_reservation",
+              "disposition": "cleaned"
+            },
+            {
+              "item_ref": "m1",
+              "kind": "message",
+              "disposition": "delivered"
+            }
+          ],
+          "use_results": {
+            "transition_id": "b.transition_id"
+          }
+        }
+      },
+      {
+        "name": "s2_retry",
+        "caller": "operator",
+        "method": "swarm.mode.settle",
+        "params": {
+          "operation_id": "op-s2",
+          "items": [
+            {
+              "item_ref": "s1",
+              "kind": "spawn_reservation",
+              "disposition": "cleaned"
+            },
+            {
+              "item_ref": "m1",
+              "kind": "message",
+              "disposition": "delivered"
+            }
+          ],
+          "use_results": {
+            "transition_id": "b.transition_id"
+          }
+        }
+      },
+      {
+        "name": "s3",
+        "caller": "operator",
+        "method": "swarm.mode.settle",
+        "params": {
+          "operation_id": "op-s3",
+          "items": [
+            {
+              "item_ref": "m1",
+              "kind": "message",
+              "disposition": "abandoned"
+            }
+          ],
+          "use_results": {
+            "transition_id": "b.transition_id"
+          }
+        }
+      },
+      {
+        "name": "abort",
+        "caller": "operator",
+        "method": "swarm.mode.abort",
+        "params": {
+          "operation_id": "op-a",
+          "reason": "human cancelled",
+          "use_results": {
+            "transition_id": "b.transition_id"
+          }
+        }
+      },
+      {
+        "name": "abort_again",
+        "caller": "operator",
+        "method": "swarm.mode.abort",
+        "params": {
+          "operation_id": "op-a2",
+          "reason": "again",
+          "use_results": {
+            "transition_id": "b.transition_id"
+          }
+        }
+      },
+      {
+        "name": "late",
+        "caller": "operator",
+        "method": "swarm.mode.commit",
+        "params": {
+          "operation_id": "op-c1",
+          "use_results": {
+            "transition_id": "b.transition_id"
+          }
+        }
+      },
+      {
+        "name": "get",
+        "caller": "operator",
+        "method": "swarm.mode.get",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS"
+        }
+      }
+    ]
+  },
+  "expected": {
+    "step_expectations": [
+      {
+        "name": "b",
+        "result_fields": {
+          "phase": "fencing_in"
+        }
+      },
+      {
+        "name": "b2",
+        "error_code": "conflict",
+        "error_reason": "transition_in_progress"
+      },
+      {
+        "name": "foreign",
+        "error_code": "forbidden"
+      },
+      {
+        "name": "early",
+        "error_code": "conflict",
+        "error_reason": "settlement_incomplete"
+      },
+      {
+        "name": "s1",
+        "result_fields": {
+          "recorded": 1,
+          "duplicates": 0,
+          "total": 1
+        }
+      },
+      {
+        "name": "s2",
+        "result_fields": {
+          "recorded": 1,
+          "duplicates": 1,
+          "total": 2
+        }
+      },
+      {
+        "name": "s2_retry",
+        "result_fields": {
+          "recorded": 1,
+          "duplicates": 1,
+          "total": 2
+        }
+      },
+      {
+        "name": "s3",
+        "error_code": "conflict",
+        "error_reason": "operation_conflict"
+      },
+      {
+        "name": "abort",
+        "result_fields": {
+          "mode_revision": 0
+        }
+      },
+      {
+        "name": "abort_again",
+        "error_code": "conflict",
+        "error_reason": "transition_closed"
+      },
+      {
+        "name": "late",
+        "error_code": "conflict",
+        "error_reason": "transition_closed"
+      },
+      {
+        "name": "get",
+        "result_absent": [
+          "last_transition"
+        ]
+      }
+    ],
+    "authority": {
+      "swarm_0123456789ABCDEFGHJKMNPQRS": {
+        "authority": "native",
+        "mode_revision": 0
+      }
+    },
+    "audit_counts": {
+      "swarm.mode.begin": 1,
+      "swarm.mode.settle": 2,
+      "swarm.mode.abort": 1
+    }
+  }
+}

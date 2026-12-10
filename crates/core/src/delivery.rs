@@ -103,11 +103,13 @@ pub enum DeliveryEvent {
     Deadline,
     /// The sender lost authorization before dispatch.
     AuthorizationLost,
-    /// The sender or recipient lineage member was terminated (SPEC §14.6): a
-    /// `queued` delivery follows the authorization-loss rule (`expired`, or
-    /// `uncertain` with an unknown earlier outcome; §8 never allows `queued` →
-    /// `failed`), a `dispatching` one becomes `uncertain` whatever the driver.
-    MemberTerminated,
+    /// The kernel settled the delivery by the §8 authorization-loss rule: its sender
+    /// or recipient was terminated (SPEC §14.6), the Swarm was downgraded (§12.5) or
+    /// a switch abandoned it (§14.9). A `queued` delivery becomes `expired`, or
+    /// `uncertain` with an unknown earlier outcome (§8 never allows `queued` →
+    /// `failed`); a `dispatching` one becomes `uncertain` whatever the driver. The
+    /// reason never changes the transition; it is recorded in audit and counts.
+    AuthorizationLoss { reason: LossReason },
     /// `driver.reconcile` evidence `handed_off`.
     ReconcileHandedOff,
     /// `driver.reconcile` evidence `refused` (durable record of a definite,
@@ -123,9 +125,35 @@ pub enum DeliveryEvent {
     OperatorRequeue { accept_duplicate: bool },
 }
 
+/// Why the kernel settled a delivery by the authorization-loss rule (SPEC §8,
+/// `settlement_reason`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum LossReason {
+    MemberTerminated,
+    Downgraded,
+    SwitchAbandoned,
+}
+
+impl LossReason {
+    pub const ALL: [LossReason; 3] = [
+        LossReason::MemberTerminated,
+        LossReason::Downgraded,
+        LossReason::SwitchAbandoned,
+    ];
+
+    /// The wire `settlement_reason`.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            LossReason::MemberTerminated => "member_terminated",
+            LossReason::Downgraded => "downgraded",
+            LossReason::SwitchAbandoned => "switch_abandoned",
+        }
+    }
+}
+
 impl DeliveryEvent {
     /// Every event value, for exhaustive tests.
-    pub const ALL: [DeliveryEvent; 18] = [
+    pub const ALL: [DeliveryEvent; 20] = [
         DeliveryEvent::Enqueue,
         DeliveryEvent::Lease,
         DeliveryEvent::ReportHandedOff,
@@ -136,7 +164,15 @@ impl DeliveryEvent {
         DeliveryEvent::GraceExpired,
         DeliveryEvent::Deadline,
         DeliveryEvent::AuthorizationLost,
-        DeliveryEvent::MemberTerminated,
+        DeliveryEvent::AuthorizationLoss {
+            reason: LossReason::MemberTerminated,
+        },
+        DeliveryEvent::AuthorizationLoss {
+            reason: LossReason::Downgraded,
+        },
+        DeliveryEvent::AuthorizationLoss {
+            reason: LossReason::SwitchAbandoned,
+        },
         DeliveryEvent::ReconcileHandedOff,
         DeliveryEvent::ReconcileRefused,
         DeliveryEvent::ReconcileNotAttempted,
@@ -216,14 +252,16 @@ pub fn transition(
         (S::Queued, E::Lease) => Ok(Transition::to(S::Dispatching, unknown)),
         // `expired` asserts "never handed off"; with an unknown earlier outcome the
         // delivery becomes `uncertain` instead (C10).
-        (S::Queued, E::Deadline | E::AuthorizationLost | E::MemberTerminated) => Ok(if unknown {
-            Transition::to(S::Uncertain, true)
-        } else {
-            Transition::to(S::Expired, false)
-        }),
+        (S::Queued, E::Deadline | E::AuthorizationLost | E::AuthorizationLoss { .. }) => {
+            Ok(if unknown {
+                Transition::to(S::Uncertain, true)
+            } else {
+                Transition::to(S::Expired, false)
+            })
+        }
 
         // The kernel cannot know whether the leased attempt ran (SPEC §14.6, §8).
-        (S::Dispatching, E::MemberTerminated) => Ok(Transition::to(S::Uncertain, true)),
+        (S::Dispatching, E::AuthorizationLoss { .. }) => Ok(Transition::to(S::Uncertain, true)),
 
         (S::Dispatching, E::ReportHandedOff | E::ReconcileHandedOff) => {
             Ok(Transition::to(S::HandedOff, unknown))
@@ -357,6 +395,10 @@ mod tests {
     use DeliveryEvent as E;
     use DeliveryState as S;
 
+    const LOSS: E = E::AuthorizationLoss {
+        reason: LossReason::MemberTerminated,
+    };
+
     /// (state, outcome_unknown or any, event, idempotent or any, next status).
     type Row = (S, Option<bool>, E, Option<bool>, (S, bool));
 
@@ -420,27 +462,9 @@ mod tests {
                 None,
                 (S::Uncertain, true),
             ),
-            (
-                S::Queued,
-                Some(false),
-                E::MemberTerminated,
-                None,
-                (S::Expired, false),
-            ),
-            (
-                S::Queued,
-                Some(true),
-                E::MemberTerminated,
-                None,
-                (S::Uncertain, true),
-            ),
-            (
-                S::Dispatching,
-                None,
-                E::MemberTerminated,
-                None,
-                (S::Uncertain, true),
-            ),
+            (S::Queued, Some(false), LOSS, None, (S::Expired, false)),
+            (S::Queued, Some(true), LOSS, None, (S::Uncertain, true)),
+            (S::Dispatching, None, LOSS, None, (S::Uncertain, true)),
             (
                 S::Dispatching,
                 Some(false),
@@ -701,6 +725,12 @@ mod tests {
                 (S::Queued, true),
             ),
         ];
+        // The reason never changes the transition: every reason uses the rows
+        // written for one of them.
+        let event = match event {
+            E::AuthorizationLoss { .. } => LOSS,
+            other => other,
+        };
         rows.iter()
             .find(|(s, u, e, i, _)| {
                 *s == state

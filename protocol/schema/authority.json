@@ -505,6 +505,15 @@
           },
           "maxItems": 5,
           "uniqueItems": true
+        },
+        "drivers": {
+          "description": "The Drivers (live, created under the beginning operator) that may own the sessions the commit binds; at least one when import is non-empty (SPEC §14.9, Lead ruling #1393 A).",
+          "type": "array",
+          "items": {
+            "$ref": "urn:swarm-kernel:0.1:common#/$defs/driver_id"
+          },
+          "maxItems": 16,
+          "uniqueItems": true
         }
       },
       "required": [
@@ -537,7 +546,8 @@
               "import",
               "parentless_generated",
               "resulting_policy_digest",
-              "confirmed_differences"
+              "confirmed_differences",
+              "drivers"
             ],
             "not": {
               "required": [
@@ -585,9 +595,36 @@
                   "required": [
                     "confirmed_differences"
                   ]
+                },
+                {
+                  "required": [
+                    "drivers"
+                  ]
                 }
               ]
             }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "import": {
+                "minItems": 1
+              }
+            },
+            "required": [
+              "import"
+            ]
+          },
+          "then": {
+            "properties": {
+              "drivers": {
+                "minItems": 1
+              }
+            },
+            "required": [
+              "drivers"
+            ]
           }
         }
       ]
@@ -723,12 +760,17 @@
               "member_id": {
                 "$ref": "urn:swarm-kernel:0.1:common#/$defs/member_id"
               },
+              "driver_id": {
+                "description": "One of the begin's drivers; owns the imported session (SPEC §14.9).",
+                "$ref": "urn:swarm-kernel:0.1:common#/$defs/driver_id"
+              },
               "binding": {
                 "$ref": "urn:swarm-kernel:0.1:common#/$defs/driver_binding"
               }
             },
             "required": [
               "member_id",
+              "driver_id",
               "binding"
             ],
             "additionalProperties": false

@@ -6,7 +6,7 @@ use crate::delivery::{DeliveryState, DeliveryStatus};
 use crate::fingerprint::Fingerprint;
 use crate::ids::{
     DeliveryId, DriverId, Epoch, IdempotencyKey, LeaseEpoch, MemberId, MessageId, NodeId,
-    ObserverId, OperationId, OperatorId, ProjectId, Seq, SessionId, SwarmId, TeamId,
+    ObserverId, OperationId, OperatorId, ProjectId, Seq, SessionId, SwarmId, TeamId, TransitionId,
 };
 
 /// Milliseconds since the Unix epoch, UTC. Only for persisted deadlines and display.
@@ -481,6 +481,19 @@ pub trait AuthorityStore {
         audit: AuditEvent,
         at: WallMs,
     ) -> Result<(), StoreError>;
+    /// A switch, open or closed, with the Swarm it belongs to (SPEC §14.9).
+    fn transition_detail(
+        &self,
+        id: &TransitionId,
+    ) -> Result<Option<crate::authority::TransitionDetail>, StoreError>;
+    /// The settlement rows recorded for a switch, by `item_ref`.
+    fn settlements(
+        &self,
+        id: &TransitionId,
+    ) -> Result<Vec<crate::authority::SettlementRecord>, StoreError>;
+    /// Writes one switch step in one transaction; [`StoreError::Conflict`] when a
+    /// compared value changed or the transition is not open.
+    fn switch(&mut self, write: crate::authority::SwitchWrite) -> Result<(), StoreError>;
 }
 
 /// A principal of SPEC §12.2: an operator, or a driver created under one operator.

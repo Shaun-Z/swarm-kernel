@@ -4,7 +4,8 @@
 //! attached connection per Swarm, and [`decide_attach`] / [`admission`] decide.
 
 use crate::error::Reason;
-use crate::ids::{MAX_SAFE_INTEGER, OperationId, SwarmId, TransitionId};
+use crate::ids::{MAX_SAFE_INTEGER, OperationId, OperatorId, SwarmId, TransitionId};
+use crate::operator::GrantId;
 use crate::traits::WallMs;
 
 /// Who decides for a Swarm (SPEC §14.2 `authority`).
@@ -128,6 +129,158 @@ pub struct TransitionRecord {
     pub auth_method: Option<AuthMethod>,
 }
 
+macro_rules! closed_enum {
+    ($(#[$doc:meta])* $name:ident { $($variant:ident => $text:literal,)+ }) => {
+        $(#[$doc])*
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+        pub enum $name { $($variant),+ }
+
+        impl $name {
+            pub const ALL: &'static [$name] = &[$($name::$variant),+];
+
+            pub const fn as_str(self) -> &'static str {
+                match self { $($name::$variant => $text),+ }
+            }
+
+            pub fn parse(text: &str) -> Option<Self> {
+                Self::ALL.iter().copied().find(|v| v.as_str() == text)
+            }
+        }
+    };
+}
+
+closed_enum!(
+    /// A settlement item's kind (SPEC §14.9 `swarm.mode.settle`).
+    SettlementKind {
+        Message => "message",
+        SpawnProposal => "spawn_proposal",
+        SpawnReservation => "spawn_reservation",
+        ArchiveBatch => "archive_batch",
+        SessionReservation => "session_reservation",
+        Other => "other",
+    }
+);
+
+closed_enum!(
+    /// How the host settled an old-path item (SPEC §14.9, ADR §6.3).
+    Disposition {
+        Delivered => "delivered",
+        Abandoned => "abandoned",
+        LeftNative => "left_native",
+        Uncertain => "uncertain",
+        Superseded => "superseded",
+        Cleaned => "cleaned",
+    }
+);
+
+closed_enum!(
+    /// The closed set of §13.5 expected-difference codes a human may confirm at
+    /// `swarm.mode.begin` (SPEC §14.9). Adding one needs a SPEC change.
+    ConfirmedDifference {
+        MemberLevelLeaseAuthorization => "member_level_lease_authorization",
+        LabelRoutingRecovery => "label_routing_recovery",
+        ManualApprovalPending => "manual_approval_pending",
+        RoundRobinOrder => "round_robin_order",
+        NativeProviderBlock => "native_provider_block",
+    }
+);
+
+/// The revisions a switch compares at begin and again at commit (SPEC §14.9).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Revisions {
+    pub mode: u64,
+    pub policy: u64,
+    pub lineage: u64,
+    pub placement: u64,
+}
+
+/// What `swarm.mode.begin` stored about a switch, beyond its [`TransitionRecord`]:
+/// who began it (only that operator may settle, commit or abort, SPEC §14.9), the
+/// grant that authorized it, and the begin params as canonical JSON, which bind the
+/// commit to what the human approved.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TransitionDetail {
+    pub swarm: SwarmId,
+    pub record: TransitionRecord,
+    pub principal: OperatorId,
+    pub grant: Option<GrantId>,
+    pub begin_params: Vec<u8>,
+    /// The revisions at begin; commit requires them unchanged.
+    pub revisions: Revisions,
+    pub closed_at: Option<WallMs>,
+    pub abort_reason: Option<String>,
+}
+
+/// One old-path item the host settled (SPEC §14.9 `swarm.mode.settle`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SettlementRecord {
+    pub item_ref: String,
+    pub kind: SettlementKind,
+    pub disposition: Disposition,
+    pub recorded_at: WallMs,
+}
+
+/// The authority change of a switch commit (SPEC §14.9).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModeChange {
+    pub authority: Authority,
+    pub native_mode: NativeMode,
+    pub mode_revision: u64,
+    /// The advanced epoch: every attachment and lease of the earlier one is revoked.
+    pub driver_epoch: u64,
+}
+
+/// One step of a switch, written in one store transaction with its audit events
+/// and operation record.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SwitchStep {
+    /// Inserts the open transition. The Swarm's stored revisions and `driver_epoch`
+    /// must equal `detail.revisions` and `expected_driver_epoch`, its authority
+    /// `detail.record.from`, and no transition may be open.
+    Begin {
+        detail: Box<TransitionDetail>,
+        expected_driver_epoch: u64,
+    },
+    /// Inserts settlement rows; none may exist yet for the same `item_ref`.
+    Settle {
+        transition: TransitionId,
+        items: Vec<SettlementRecord>,
+    },
+    /// Closes the open transition as `aborted`.
+    Abort {
+        transition: TransitionId,
+        reason: String,
+    },
+    /// Closes the open transition as `committed`, after the revision compare-and-set,
+    /// with the lifecycle write (policy, lineage, deliveries, placement), the bound
+    /// sessions, the authority change and the closing of any open shadow window.
+    Commit(Box<SwitchCommit>),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SwitchCommit {
+    pub transition: TransitionId,
+    pub expected: Revisions,
+    pub change: ModeChange,
+    /// Its `operation` is the commit's operation record.
+    pub lifecycle: crate::lineage::LifecycleWrite,
+    /// New sessions, each at the member's current epoch + 1.
+    pub sessions: Vec<crate::traits::SessionRecord>,
+    /// Closes the Swarm's open shadow window, recording this operation ID.
+    pub close_window: Option<String>,
+}
+
+/// A switch step for `swarm` at `at`. `operation` is `None` only for a commit,
+/// whose operation travels in its lifecycle write.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SwitchWrite {
+    pub swarm: SwarmId,
+    pub at: WallMs,
+    pub step: SwitchStep,
+    pub audit: Vec<crate::traits::AuditEvent>,
+    pub operation: Option<crate::traits::OperationRecord>,
+}
+
 /// A Swarm's Project and Workspace placement (SPEC §14.8): opaque references.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Placement {
@@ -165,7 +318,15 @@ macro_rules! text_enum {
 #[error("unknown name")]
 pub struct UnknownName;
 
-text_enum!(Authority, NativeMode, TransitionPhase, AuthMethod);
+text_enum!(
+    Authority,
+    NativeMode,
+    TransitionPhase,
+    AuthMethod,
+    SettlementKind,
+    Disposition,
+    ConfirmedDifference
+);
 
 /// The persisted authority record of one registered Swarm (SPEC §14.2), with the
 /// registration refs and revisions `swarm.list` serves.

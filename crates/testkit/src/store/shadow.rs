@@ -43,6 +43,19 @@ pub struct ShadowTables {
     pub(super) committers: BTreeMap<SwarmId, PrincipalRef>,
 }
 
+impl ShadowTables {
+    /// Closes the Swarm's open window, if any, as the switch commit does (SPEC §14.9).
+    pub(super) fn close_open_window(&mut self, swarm: &SwarmId, at: WallMs, operation_id: &str) {
+        for w in self.windows.values_mut() {
+            if w.swarm == *swarm && w.state == WindowState::Open {
+                w.state = WindowState::Closed;
+                w.closed_at = Some(at);
+                w.close_operation = Some(operation_id.to_owned());
+            }
+        }
+    }
+}
+
 fn precedes(a: &CapturePoint, b: &CapturePoint) -> bool {
     if a.run_id == b.run_id {
         a.ordinal < b.ordinal

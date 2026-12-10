@@ -5,10 +5,10 @@
 
 /// The schema version this build writes. A database with a higher version was
 /// written by a newer kernel and is refused (no downgrade).
-pub const VERSION: u32 = 8;
+pub const VERSION: u32 = 9;
 
 /// Migration `n` (index `n - 1`) moves the schema from version `n - 1` to `n`.
-pub const MIGRATIONS: [&str; 8] = [V1, V2, V3, V4, V5, V6, V7, V8];
+pub const MIGRATIONS: [&str; 9] = [V1, V2, V3, V4, V5, V6, V7, V8, V9];
 
 const V1: &str = r"
 CREATE TABLE counters (
@@ -553,5 +553,54 @@ CREATE TABLE member_launch (
     launch_digest BLOB NOT NULL,
     prompt_digest BLOB NOT NULL,
     PRIMARY KEY (swarm_id, member_id, generation)
+) STRICT;
+";
+
+/// The online switch (SPEC §14.9): who began a transition, its grant, its canonical
+/// begin params and the revisions it compares, how it closed, and the host's
+/// settlement rows. Rows written before V9 have no detail and are refused as
+/// corrupt by the switch methods (only test fixtures wrote them). The lineage table
+/// is rebuilt so `grants` may be NULL: a member imported from a Role without
+/// `grants` keeps the default rules instead of an expanded list.
+const V9: &str = r"
+CREATE TABLE lineage_v9 (
+    swarm_id TEXT NOT NULL,
+    member_id TEXT NOT NULL,
+    generation INTEGER NOT NULL,
+    parent_member_id TEXT NOT NULL,
+    provider TEXT NOT NULL,
+    grants BLOB,
+    depth INTEGER NOT NULL,
+    state TEXT NOT NULL,
+    origin_node TEXT NOT NULL,
+    admitted_at INTEGER NOT NULL,
+    activated_at INTEGER,
+    activated_epoch INTEGER,
+    terminated_at INTEGER,
+    terminated_reason TEXT,
+    terminated_by TEXT,
+    PRIMARY KEY (swarm_id, member_id, generation)
+) STRICT;
+INSERT INTO lineage_v9 SELECT * FROM lineage;
+DROP TABLE lineage;
+ALTER TABLE lineage_v9 RENAME TO lineage;
+
+ALTER TABLE swarm_transitions ADD COLUMN principal TEXT;
+ALTER TABLE swarm_transitions ADD COLUMN grant_id TEXT;
+ALTER TABLE swarm_transitions ADD COLUMN begin_params BLOB;
+ALTER TABLE swarm_transitions ADD COLUMN mode_revision INTEGER;
+ALTER TABLE swarm_transitions ADD COLUMN policy_revision INTEGER;
+ALTER TABLE swarm_transitions ADD COLUMN lineage_revision INTEGER;
+ALTER TABLE swarm_transitions ADD COLUMN placement_revision INTEGER;
+ALTER TABLE swarm_transitions ADD COLUMN closed_at INTEGER;
+ALTER TABLE swarm_transitions ADD COLUMN abort_reason TEXT;
+
+CREATE TABLE switch_settlements (
+    transition_id TEXT NOT NULL REFERENCES swarm_transitions (transition_id),
+    item_ref TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    disposition TEXT NOT NULL,
+    recorded_at INTEGER NOT NULL,
+    PRIMARY KEY (transition_id, item_ref)
 ) STRICT;
 ";

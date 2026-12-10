@@ -103,7 +103,7 @@ impl<S: Store> Service<S> {
                 id.clone(),
                 LineageEntry {
                     parent: m.parent.clone(),
-                    grants: lineage_grants(&m.grants_json)?,
+                    grants: m.grants_json.as_deref().map(lineage_grants).transpose()?,
                     state: m.state,
                     depth: m.depth,
                     generation: m.generation,

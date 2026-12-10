@@ -8,13 +8,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use swarm_kernel_core::authority::{
-    AuthorityRecord, Registration, TransitionPhase, TransitionRecord,
+    AuthorityRecord, Registration, Revisions, SettlementRecord, SwitchStep, SwitchWrite,
+    TransitionDetail, TransitionPhase, TransitionRecord,
 };
 use swarm_kernel_core::delivery::{DeliveryState, DeliveryStatus, lease_open_after};
 use swarm_kernel_core::fingerprint::Fingerprint;
 use swarm_kernel_core::ids::{
     DeliveryId, IdempotencyKey, MemberId, MessageId, NodeId, OperatorId, ProjectId, Seq, SessionId,
-    SwarmId, TeamId,
+    SwarmId, TeamId, TransitionId,
 };
 use swarm_kernel_core::ids::{IntentId, ProposalId};
 use swarm_kernel_core::lineage::{
@@ -54,8 +55,11 @@ pub mod points {
     pub const GRANT_CONSUME: &str = "store.grant_consume";
     pub const LIFECYCLE: &str = "store.lifecycle";
     pub const LIFECYCLE_PRUNE: &str = "store.lifecycle_prune";
+    pub const SWITCH: &str = "store.switch";
     /// The lifecycle write points (SPEC §14.4–§14.7).
     pub const LIFECYCLE_POINTS: [&str; 2] = [LIFECYCLE, LIFECYCLE_PRUNE];
+    /// The switch write point (SPEC §14.9).
+    pub const SWITCH_POINTS: [&str; 1] = [SWITCH];
     /// The operator write points (SPEC §12.4, store v7).
     pub const OPERATOR: [&str; 3] = [PASSPHRASE, GRANT, GRANT_CONSUME];
     /// The authority write points (SPEC §14.2, store v6).
@@ -149,6 +153,9 @@ pub struct Tables {
     spawn_history: Vec<SpawnHistoryRow>,
     intents: BTreeMap<IntentId, Intent>,
     launches: BTreeMap<(SwarmId, MemberId, u64), LaunchDigests>,
+    /// Switch details (SPEC §14.9) and the host's settlement rows.
+    switch_details: BTreeMap<TransitionId, TransitionDetail>,
+    settlement_rows: BTreeMap<(TransitionId, String), SettlementRecord>,
 }
 
 /// The authority record of a registered Swarm; corrupt when it is missing, made
@@ -728,6 +735,159 @@ impl AuthorityStore for MemoryStore {
             Ok(())
         })
     }
+
+    fn transition_detail(&self, id: &TransitionId) -> Result<Option<TransitionDetail>, StoreError> {
+        Ok(self.read()?.switch_details.get(id).cloned())
+    }
+
+    fn settlements(&self, id: &TransitionId) -> Result<Vec<SettlementRecord>, StoreError> {
+        Ok(self
+            .read()?
+            .settlement_rows
+            .range((*id, String::new())..)
+            .take_while(|((t, _), _)| t == id)
+            .map(|(_, r)| r.clone())
+            .collect())
+    }
+
+    fn switch(&mut self, w: SwitchWrite) -> Result<(), StoreError> {
+        self.write(points::SWITCH, |t| switch_in(t, &w))
+    }
+}
+
+fn revisions_of(t: &Tables, record: &AuthorityRecord) -> Revisions {
+    Revisions {
+        mode: record.mode_revision,
+        policy: t.policies.get(&record.swarm).map_or(0, |p| p.revision),
+        lineage: record.lineage_revision,
+        placement: record.placement_revision,
+    }
+}
+
+fn open_detail(
+    t: &Tables,
+    swarm: &SwarmId,
+    id: &TransitionId,
+) -> Result<TransitionDetail, StoreError> {
+    match t.switch_details.get(id) {
+        Some(d) if d.swarm == *swarm && d.record.phase.is_open() => Ok(d.clone()),
+        _ => Err(StoreError::Conflict),
+    }
+}
+
+/// Closes the open switch `id`: its detail, the closed-switch list and the record.
+fn close_switch(
+    t: &mut Tables,
+    swarm: &SwarmId,
+    id: &TransitionId,
+    phase: TransitionPhase,
+    at: WallMs,
+    reason: Option<String>,
+) -> Result<(), StoreError> {
+    let d = t.switch_details.get_mut(id).ok_or(StoreError::Conflict)?;
+    d.record.phase = phase;
+    d.record.committed_at = (phase == TransitionPhase::Committed).then_some(at);
+    d.closed_at = Some(at);
+    d.abort_reason = reason;
+    let closed = d.record.clone();
+    t.transitions.push((*swarm, closed));
+    let a = t.authority.get_mut(swarm).ok_or(StoreError::Conflict)?;
+    a.transition = None;
+    Ok(())
+}
+
+fn switch_in(t: &mut Tables, w: &SwitchWrite) -> Result<(), StoreError> {
+    match &w.step {
+        SwitchStep::Begin {
+            detail,
+            expected_driver_epoch,
+        } => {
+            let current = authority_of(t, &w.swarm)?.ok_or(StoreError::Conflict)?;
+            if detail.swarm != w.swarm
+                || current.transition.is_some()
+                || current.authority != detail.record.from
+                || current.driver_epoch != *expected_driver_epoch
+                || revisions_of(t, &current) != detail.revisions
+                || !detail.record.phase.is_open()
+                || t.switch_details.contains_key(&detail.record.transition_id)
+            {
+                return Err(StoreError::Conflict);
+            }
+            t.switch_details
+                .insert(detail.record.transition_id, (**detail).clone());
+            let a = t.authority.get_mut(&w.swarm).ok_or(StoreError::Conflict)?;
+            a.transition = Some(detail.record.clone());
+        }
+        SwitchStep::Settle { transition, items } => {
+            let d = open_detail(t, &w.swarm, transition)?;
+            if d.record.phase != TransitionPhase::FencingIn {
+                return Err(StoreError::Conflict);
+            }
+            for item in items {
+                let key = (*transition, item.item_ref.clone());
+                if t.settlement_rows.insert(key, item.clone()).is_some() {
+                    return Err(StoreError::Conflict);
+                }
+            }
+        }
+        SwitchStep::Abort { transition, reason } => {
+            open_detail(t, &w.swarm, transition)?;
+            close_switch(
+                t,
+                &w.swarm,
+                transition,
+                TransitionPhase::Aborted,
+                w.at,
+                Some(reason.clone()),
+            )?;
+        }
+        SwitchStep::Commit(c) => {
+            let current = authority_of(t, &w.swarm)?.ok_or(StoreError::Conflict)?;
+            open_detail(t, &w.swarm, &c.transition)?;
+            if revisions_of(t, &current) != c.expected
+                || Some(c.change.mode_revision) != current.mode_revision.checked_add(1)
+                || c.change.driver_epoch <= current.driver_epoch
+            {
+                return Err(StoreError::Conflict);
+            }
+            commit_lifecycle_in(t, &c.lifecycle)?;
+            for session in &c.sessions {
+                if session.swarm != w.swarm {
+                    return Err(StoreError::Conflict);
+                }
+                bind_in(t, session.clone(), w.at)?;
+            }
+            let a = t.authority.get_mut(&w.swarm).ok_or(StoreError::Conflict)?;
+            a.authority = c.change.authority;
+            a.native_mode = c.change.native_mode;
+            a.mode_revision = c.change.mode_revision;
+            a.driver_epoch = c.change.driver_epoch;
+            if let Some(operation_id) = &c.close_window {
+                t.shadow.close_open_window(&w.swarm, w.at, operation_id);
+            }
+            close_switch(
+                t,
+                &w.swarm,
+                &c.transition,
+                TransitionPhase::Committed,
+                w.at,
+                None,
+            )?;
+            authority_of(t, &w.swarm)?.ok_or(StoreError::Conflict)?;
+        }
+    }
+    for event in &w.audit {
+        t.audit.push(AuditRow {
+            at: w.at,
+            swarm: Some(w.swarm),
+            delivery: None,
+            event: event.clone(),
+        });
+    }
+    if let Some(op) = &w.operation {
+        record_operation(t, op.clone())?;
+    }
+    Ok(())
 }
 
 impl ControlStore for MemoryStore {
@@ -1446,88 +1606,7 @@ impl LifecycleStore for MemoryStore {
     }
 
     fn commit_lifecycle(&mut self, w: LifecycleWrite) -> Result<(), StoreError> {
-        self.write(points::LIFECYCLE, |t| {
-            let record = authority_of(t, &w.swarm)?.ok_or(StoreError::Conflict)?;
-            if record.lineage_revision != w.expected_lineage_revision
-                || w.lineage_revision < w.expected_lineage_revision
-            {
-                return Err(StoreError::Conflict);
-            }
-            if let Some(a) = t.authority.get_mut(&w.swarm) {
-                a.lineage_revision = w.lineage_revision;
-            }
-            for m in &w.lineage {
-                if m.swarm != w.swarm {
-                    return Err(StoreError::Conflict);
-                }
-                t.lineage
-                    .insert((m.swarm, m.member_id.clone(), m.generation), m.clone());
-            }
-            for p in &w.proposals {
-                if p.swarm != w.swarm {
-                    return Err(StoreError::Conflict);
-                }
-                t.proposals.insert(p.proposal_id, p.clone());
-            }
-            t.spawn_history.extend(w.spawn_history.iter().cloned());
-            for u in &w.intents {
-                let i = &u.intent;
-                if i.swarm != w.swarm {
-                    return Err(StoreError::Conflict);
-                }
-                let stored = t
-                    .intents
-                    .get(&i.intent_id)
-                    .map(|s| (s.state, s.lease_epoch));
-                if stored != u.expected {
-                    return Err(StoreError::Conflict);
-                }
-                if u.expected.is_none()
-                    && t.intents
-                        .values()
-                        .any(|o| o.swarm == i.swarm && o.seq == i.seq)
-                {
-                    return Err(StoreError::Conflict);
-                }
-                t.intents.insert(i.intent_id, i.clone());
-            }
-            if let Some(l) = &w.launch {
-                t.launches
-                    .insert((l.swarm, l.member_id.clone(), l.generation), l.launch);
-            }
-            if let Some(pw) = &w.placement {
-                let a = t.authority.get_mut(&w.swarm).ok_or(StoreError::Conflict)?;
-                if a.placement_revision != pw.expected {
-                    return Err(StoreError::Conflict);
-                }
-                a.placement_revision = pw.expected.checked_add(1).ok_or(StoreError::Exhausted)?;
-                a.placement = Some(pw.placement.clone());
-            }
-            apply_transitions(t, &w.deliveries)?;
-            if let Some(session) = &w.session {
-                bind_in(t, session.clone(), w.at)?;
-            }
-            if let Some(policy) = &w.policy {
-                let by = w
-                    .operation
-                    .as_ref()
-                    .map(|o| o.key.principal)
-                    .ok_or(StoreError::Conflict)?;
-                commit_policy_in(t, policy.clone(), w.at, by)?;
-            }
-            for event in &w.audit {
-                t.audit.push(AuditRow {
-                    at: w.at,
-                    swarm: Some(w.swarm),
-                    delivery: None,
-                    event: event.clone(),
-                });
-            }
-            if let Some(op) = &w.operation {
-                record_operation(t, op.clone())?;
-            }
-            Ok(())
-        })
+        self.write(points::LIFECYCLE, |t| commit_lifecycle_in(t, &w))
     }
 
     fn prune_lifecycle(
@@ -1591,6 +1670,91 @@ impl LifecycleStore for MemoryStore {
             Ok(removed)
         })
     }
+}
+
+/// One lifecycle transaction on the write's copy (`commit_lifecycle`, and the
+/// lifecycle part of a switch commit).
+fn commit_lifecycle_in(t: &mut Tables, w: &LifecycleWrite) -> Result<(), StoreError> {
+    let record = authority_of(t, &w.swarm)?.ok_or(StoreError::Conflict)?;
+    if record.lineage_revision != w.expected_lineage_revision
+        || w.lineage_revision < w.expected_lineage_revision
+    {
+        return Err(StoreError::Conflict);
+    }
+    if let Some(a) = t.authority.get_mut(&w.swarm) {
+        a.lineage_revision = w.lineage_revision;
+    }
+    for m in &w.lineage {
+        if m.swarm != w.swarm {
+            return Err(StoreError::Conflict);
+        }
+        t.lineage
+            .insert((m.swarm, m.member_id.clone(), m.generation), m.clone());
+    }
+    for p in &w.proposals {
+        if p.swarm != w.swarm {
+            return Err(StoreError::Conflict);
+        }
+        t.proposals.insert(p.proposal_id, p.clone());
+    }
+    t.spawn_history.extend(w.spawn_history.iter().cloned());
+    for u in &w.intents {
+        let i = &u.intent;
+        if i.swarm != w.swarm {
+            return Err(StoreError::Conflict);
+        }
+        let stored = t
+            .intents
+            .get(&i.intent_id)
+            .map(|s| (s.state, s.lease_epoch));
+        if stored != u.expected {
+            return Err(StoreError::Conflict);
+        }
+        if u.expected.is_none()
+            && t.intents
+                .values()
+                .any(|o| o.swarm == i.swarm && o.seq == i.seq)
+        {
+            return Err(StoreError::Conflict);
+        }
+        t.intents.insert(i.intent_id, i.clone());
+    }
+    if let Some(l) = &w.launch {
+        t.launches
+            .insert((l.swarm, l.member_id.clone(), l.generation), l.launch);
+    }
+    if let Some(pw) = &w.placement {
+        let a = t.authority.get_mut(&w.swarm).ok_or(StoreError::Conflict)?;
+        if a.placement_revision != pw.expected {
+            return Err(StoreError::Conflict);
+        }
+        a.placement_revision = pw.expected.checked_add(1).ok_or(StoreError::Exhausted)?;
+        a.placement = Some(pw.placement.clone());
+    }
+    apply_transitions(t, &w.deliveries)?;
+    if let Some(session) = &w.session {
+        bind_in(t, session.clone(), w.at)?;
+    }
+    if let Some(policy) = &w.policy {
+        let by = w
+            .operation
+            .as_ref()
+            .map(|o| o.key.principal)
+            .ok_or(StoreError::Conflict)?;
+        commit_policy_in(t, policy.clone(), w.at, by)?;
+    }
+    for event in &w.audit {
+        t.audit.push(AuditRow {
+            at: w.at,
+            swarm: Some(w.swarm),
+            delivery: None,
+            event: event.clone(),
+        });
+    }
+    if let Some(op) = &w.operation {
+        record_operation(t, op.clone())?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
