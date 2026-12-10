@@ -18,6 +18,27 @@
 
 ---
 
+## REPORT — 2026-12-09 (P3-0d addendum: kernel-owned member lifecycle)
+
+- **Related Task**: P3-0d extension (Lead `#921`;
+  `kernel/docs/phase3-member-lifecycle.md` at `a0a7113`, §8 rulings).
+- **Owner**: `verifier`.
+- **Deliverable**: this file, `ATK-037`–`ATK-041` and an ATK-034 cross-reference
+  (uncommitted).
+- **Scope**: `member.spawn`, `member.approve`, `member.reject`, `member.terminate`
+  (`one`/`remove`/`stop_all`), the `never_bound` admission deadline, and the
+  `kernel_primary` switch migration of generated members.
+- **Status**: **Draft** for the phase-3 ADR/SPEC; docs-only, no code, tests or
+  daemon calls.
+- **Human decisions**: (a) gate `member.approve` with a passphrase grant? (Lead
+  recommends yes); (b) whether `kernel_primary` → `shadow` rollback exists at all
+  (ATK-036 / §8.6). Caps 256/512/64/8/24 h/15 min are accepted constants.
+- **Design stance**: the kernel owns lineage and the `member.*` decisions; the Driver
+  attests the parent/actor session and performs the native effects; the kernel record
+  wins where they diverge.
+
+---
+
 ## REPORT — 2026-12-09 (P3-0d: kernel-primary attack catalogue)
 
 - **Related Task**: `P3-0d` (Lead `#898`; ADR 261208-034152 §1 Driver, ADR
@@ -295,6 +316,11 @@ Interfaces reserved now (under `R1`–`R4`) so `v1` does not become multi-device
 | [`ATK-034`](#atk-034-fenced-lifecycle-intents-double-execution-after-revocation-and-liveness) | Fenced lifecycle intents: double execution, after revocation, liveness | `A1, A4` / faults | N/A (phase 3) | Critical | `v1 kernel` phase 3 + Driver | Yes |
 | [`ATK-035`](#atk-035-native-send_agent_prompt-bypass-remains-in-phase-3) | Native `send_agent_prompt` bypass remains in phase 3 | `A1` | N/A (phase 3) | High | **Requires Paseo/harness** + detection | No (partial) |
 | [`ATK-036`](#atk-036-operator-passphrase-gating-of-the-switch-and-downgrade) | Operator passphrase gating of the switch and downgrade | `A1, A3, A4` | N/A (phase 3) | Critical | `v1 kernel` phase 3 + OS isolation (`R1`) | Yes |
+| [`ATK-037`](#atk-037-member.spawn-forged-parent-attestation-and-capsrate) | `member.spawn`: forged parent attestation and caps/rate | `A1, A4` | N/A (phase 3) | High | `v1 kernel` phase 3 + Driver | Yes |
+| [`ATK-038`](#atk-038-member.approve-and-reject-digest-binding-stale-proposal-re-authorization-and-gating) | `member.approve`/`reject`: digest binding, stale proposal, re-authorization and gating | `A1, A4` | N/A (phase 3) | High | `v1 kernel` phase 3 + OS isolation (`R1`) | Yes |
+| [`ATK-039`](#atk-039-member.terminate-cascade-delivery-failure-and-the-bindterminate-race) | `member.terminate`: cascade, delivery failure and the bind/terminate race | `A1, A4` / faults | N/A (phase 3) | Critical | `v1 kernel` phase 3 + Driver | Yes |
+| [`ATK-040`](#atk-040-admission-deadline-never_bound-and-cap-release) | Admission deadline `never_bound` and cap release | `A4` / faults | N/A (phase 3) | Medium | `v1 kernel` phase 3 | Yes |
+| [`ATK-041`](#atk-041-switch-migration-of-generated-members-parentless-block-and-gated-import) | Switch migration of generated members: parentless block and gated import | `A1, A4` | N/A (phase 3) | Critical | `v1 kernel` phase 3 + Driver + OS isolation | Yes |
 
 ---
 
@@ -957,6 +983,8 @@ Interfaces reserved now (under `R1`–`R4`) so `v1` does not become multi-device
   report the needed capability/evidence?
 - **Phase-3 Closing Evidence**: Double-execution, execute-after-revoke, stale-liveness,
   crash mid-intent, disabled-lifecycle tests.
+- **Member methods**: the concrete `member.spawn`, `member.approve`, `member.reject`
+  and `member.terminate` surface is catalogued in `ATK-037`–`ATK-041`.
 
 #### `ATK-035`: Native `send_agent_prompt` bypass remains in phase 3
 - **Risk**: High.
@@ -1001,6 +1029,139 @@ Interfaces reserved now (under `R1`–`R4`) so `v1` does not become multi-device
   (enter and leave kernel-primary) and to every mode switch.
 - **Phase-3 Closing Evidence**: Token-only switch refused; grant bound to the switch
   action; replay/other-action refused; audit method; downgrade evidence excluded.
+
+#### `ATK-037`: `member.spawn`: forged parent attestation and caps/rate
+- **Risk**: High.
+- **Attacker Model(s)**: `A1`, `A4`.
+- **Affected Asset(s)**: Membership, spawn budgets, policy/lineage authority.
+- **Description**: A Driver attests a parent session for `member.spawn`; a forged or
+  stale parent session (wrong epoch/agent), a non-live chain, spawning past the caps
+  or rate, a duplicate proposal, or a grant escalation can create members the human
+  did not intend.
+- **Preconditions**: A compromised/buggy Driver; parent liveness not checked against
+  the current epoch; caps/rate taken from plugin-reported state; no proposal dedupe;
+  grants not narrowed along the chain.
+- **Impact**: Unauthorized or extra members, budget exhaustion, delegation
+  escalation, cap bypass.
+- **Proposed Mitigation / Residual**: The parent session must be current and belong
+  to a policy member or an `active` lineage member (Driver-attested epoch, not shadow
+  facts); `member_id` must be free; every chain link must be live and grant
+  `swarm.spawn`, with requested grants narrowed at each link; hard caps and the rate
+  window come from kernel state in the same transaction; an identical pending
+  proposal is returned, a different one conflicts; the audit carries parent, member,
+  reasons and `lineage_revision`. Methods are refused on `off`/`shadow`. Residual: a
+  compromised Driver can attest a parent it controls; the kernel cannot see inside
+  the session; Driver token is same-UID readable (`R1`); a backward clock can
+  re-allow rate-counted spawns (documented, no clock control under `R1`).
+- **Human Decision**: None for the accepted caps; decide whether a Driver-attested
+  parent on a compromised Driver is acceptable under `R1`.
+- **Phase-3 Closing Evidence**: Forged/stale parent, non-live chain, cap/rate
+  boundaries, duplicate proposal, grant escalation, `off`/`shadow` refusal.
+
+#### `ATK-038`: `member.approve` and `reject`: digest binding, stale proposal, re-authorization and gating
+- **Risk**: High.
+- **Attacker Model(s)**: `A1`, `A4`.
+- **Affected Asset(s)**: Membership, operator authority, phase-3 evidence.
+- **Description**: Approval without quoting the stored proposal digest, approval of a
+  stale/superseded proposal, approval against a parent that changed or died, a
+  `member_id` taken in between, a token-only approval if the method is not gated, or a
+  reject flood by a same-UID process (a DoS on manual spawning).
+- **Preconditions**: Digest not bound; proposal state not checked; no re-authorization;
+  gating off; unbounded pending proposals/rejects; the plugin's `request_digest` not
+  bound to what it launches.
+- **Impact**: Wrong member admitted, authority escalation, approval DoS, evidence
+  corruption.
+- **Proposed Mitigation / Residual**: The kernel computes `proposal_digest` over every
+  proposal field plus `swarm_id`; `member.approve` must quote it and is
+  re-authorized against current policy ∪ lineage; closed proposals conflict; a taken
+  `member_id` supersedes; hard limits return `busy`; on `kernel_primary` the call
+  requires an action-bound `token+passphrase` grant (pending human); `member.reject`
+  is ungated but audited; proposal caps (64/8) bound the flood. Residual: a same-UID
+  process can reject pending proposals (DoS, `R1`, audited); the plugin's
+  `request_digest` binds the human to what the plugin says it will launch, so a
+  compromised Driver could launch differently after approval — the kernel record wins
+  and the divergence is visible; a Driver token is same-UID readable.
+- **Human Decision**: Gate `member.approve` with a passphrase grant? (Lead recommends
+  yes.)
+- **Phase-3 Closing Evidence**: Digest mismatch, stale/closed, parent changed/died,
+  `member_id` taken, gated without grant, reject flood/audit, `off`/`shadow` refusal.
+
+#### `ATK-039`: `member.terminate`: cascade, delivery failure and the bind/terminate race
+- **Risk**: Critical.
+- **Attacker Model(s)**: `A1`, `A4`, or a fault.
+- **Affected Asset(s)**: Session lifecycle, deliveries, audit ledger.
+- **Description**: A forged actor session, termination of a configured or
+  non-descendant member, a cascade/`stop_all`, deliveries to terminated members, a
+  bind racing the termination, or an archive failure that leaves a native session
+  alive.
+- **Preconditions**: Actor session not current; target check missing; cascade not one
+  transaction; delivery states not updated; bind/terminate not serialized; archive
+  failure treated as a rollback.
+- **Impact**: Wrong member terminated, lost/stuck messages, split state between the
+  kernel record and native sessions.
+- **Proposed Mitigation / Residual**: The actor session must be current; the target
+  must be a non-terminated lineage member (configured target forbidden); the actor is
+  authorized (Orchestrator or an ancestor with `swarm.spawn`); target and descendants
+  are terminated in one transaction; `queued` deliveries become `failed`
+  `member_terminated`, `dispatching` becomes `uncertain`, `uncertain`/terminal stay;
+  pending proposals with a terminated parent are superseded; the single writer
+  serializes bind/terminate and each transaction re-reads state; an archive failure
+  does not undo the kernel revocation; one audit event per member plus a summary.
+  Residual: native `send_agent_prompt` from a surviving native session remains a
+  bypass (ATK-035); an archive failure is visible but the native session may still
+  exist; same-UID.
+- **Human Decision**: None.
+- **Phase-3 Closing Evidence**: Cascade/`stop_all`, configured target, non-ancestor,
+  self-target, queued/dispatching delivery states, bind/terminate interleavings in
+  both orders, archive failure, mutation retry.
+
+#### `ATK-040`: Admission deadline `never_bound` and cap release
+- **Risk**: Medium.
+- **Attacker Model(s)**: `A4`, or a fault (native creation fails).
+- **Affected Asset(s)**: Lineage caps, availability of spawning.
+- **Description**: An `admitted` member never binds (the native creation failed), so
+  it holds a cap slot indefinitely; a delayed tick or a backward clock step delays
+  the deadline; a bind racing the expiry can be terminated just after it bound.
+- **Preconditions**: Tick stopped or delayed; clock step backwards; bind/expiry not
+  serialized.
+- **Impact**: Cap exhaustion, orphan admitted members, a just-bound member terminated.
+- **Proposed Mitigation / Residual**: The kernel tick terminates an unbound `admitted`
+  member after the deadline (15 min default) with reason `never_bound`, audit event
+  and cap release; bind and expiry are serialized by the single writer and each
+  re-reads the state; a restart resumes the tick. Residual: a backward clock can
+  delay expiry (`R1`); a paused tick delays it temporarily; the deadline is a bound,
+  not a guarantee.
+- **Human Decision**: None.
+- **Phase-3 Closing Evidence**: Fake-clock expiry, bind/expiry race in both orders,
+  restart resume, cap release, audit.
+
+#### `ATK-041`: Switch migration of generated members: parentless block and gated import
+- **Risk**: Critical.
+- **Attacker Model(s)**: `A1`, `A4`.
+- **Affected Asset(s)**: Membership, policy authority, the switch.
+- **Description**: The switch to `kernel_primary` imports live generated members into
+  lineage; a live parentless generated member (no recorded parent) would be imported
+  without a verifiable chain, or the import could happen under an ungated/mismatched
+  policy revision, partially, or while a member changes between review and commit.
+- **Preconditions**: Live parentless generated members; import not transactional; the
+  switch not gated; the policy digest not approved; no precondition check.
+- **Impact**: Unauthorized or untracked members, policy drift, failed switch, split
+  authority.
+- **Proposed Mitigation / Residual**: The switch is a gated Operator operation
+  (ATK-036). Its precondition: no live parentless generated member; if one exists the
+  switch fails with `conflict`/`parentless_member` and the review lists it for
+  termination or re-approval with a recorded parent. Live verified generated members
+  are imported as lineage (`active` with a current session epoch, else `admitted` with
+  the deadline), removed from the committed policy, producing a new policy revision
+  and digest the human approves as part of the switch; the whole import is one
+  transaction. Rollback to `shadow` (if allowed) terminates nothing and the shadow
+  baseline re-projects them. Residual: a non-live parentless member is not imported
+  and reads `lineage_unknown` if it later appears; a Driver-attested live state can be
+  wrong (ATK-030); whether rollback exists is a human decision.
+- **Human Decision**: Whether `kernel_primary` → `shadow` rollback exists (ATK-036 /
+  §8.6), and the disposition of live parentless members.
+- **Phase-3 Closing Evidence**: Parentless block, live import `active`/`admitted`,
+  policy revision/digest, gated switch, partial-failure rollback, rollback test.
 
 ---
 
