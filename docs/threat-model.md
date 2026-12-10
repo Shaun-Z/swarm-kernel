@@ -18,6 +18,19 @@
 
 ---
 
+## REPORT — 2026-12-09 (P3-0d review resolution: ATK-042 and ATK-023/026 folds)
+
+- **Related Task**: P3-0d review (`#930`; ADR 261209-140000 range `3c79901`,
+  already-decided note `b59af35`).
+- **Owner**: `verifier`.
+- **Deliverable**: `ATK-042`, the issued-in-future/over-900 s denial in `ATK-023`, and
+  the switch-review expected-difference confirmation in `ATK-026` (uncommitted).
+- **Status**: **Draft** for commit; docs-only, no code, tests or daemon calls.
+- **Notes**: §9's ATK range and §10's already-decided outage/both-direction items are
+  accepted; no further decision rows are needed.
+
+---
+
 ## REPORT — 2026-12-09 (P3-0d addendum: kernel-owned member lifecycle)
 
 - **Related Task**: P3-0d extension (Lead `#921`;
@@ -321,6 +334,7 @@ Interfaces reserved now (under `R1`–`R4`) so `v1` does not become multi-device
 | [`ATK-039`](#atk-039-member.terminate-cascade-delivery-failure-and-the-bindterminate-race) | `member.terminate`: cascade, delivery failure and the bind/terminate race | `A1, A4` / faults | N/A (phase 3) | Critical | `v1 kernel` phase 3 + Driver | Yes |
 | [`ATK-040`](#atk-040-admission-deadline-never_bound-and-cap-release) | Admission deadline `never_bound` and cap release | `A4` / faults | N/A (phase 3) | Medium | `v1 kernel` phase 3 | Yes |
 | [`ATK-041`](#atk-041-switch-migration-of-generated-members-parentless-block-and-gated-import) | Switch migration of generated members: parentless block and gated import | `A1, A4` | N/A (phase 3) | Critical | `v1 kernel` phase 3 + Driver + OS isolation | Yes |
+| [`ATK-042`](#atk-042-authoritative-drainexpiry-inputs-and-observer-facts) | Authoritative drain/expiry inputs and Observer facts | `A1, A4` | N/A (phase 3) | High | `v1 kernel` phase 3 + Driver + OS isolation (`R1`) | Yes |
 
 ---
 
@@ -755,10 +769,10 @@ Interfaces reserved now (under `R1`–`R4`) so `v1` does not become multi-device
 - **Attacker Model(s)**: `A1`, `A3` (a process that obtains the session), `A4` (a malicious or buggy plugin).
 - **Affected Asset(s)**: Credentials & Capabilities; policy/mode control.
 - **Description**: A valid Operator grant is replayed, or reused with different parameters, to submit another policy, mode or baseline action than the one approved.
-- **Preconditions**: A grant identifier that is bearer-only, not action-bound, reused, or not consumed atomically.
+- **Preconditions**: A grant identifier that is bearer-only, not action-bound, reused, or not consumed atomically; a grant issued in the future or with a TTL above 900 s is accepted.
 - **Current Status in Plugin**: **N/A** today; phase-3 design only.
 - **Kernel Property Allocation**:
-  - **`v1 kernel` (phase 3)**: a **single-use grant bound to the SHA-256 of the canonical `{method, params}`** (operation, Swarm, policy/control/mode revisions, candidate digest, operation ID) with a short expiry; it is consumed in its own transaction **before** the operation executes and stays consumed on failure. There is no Operator session and no bearer grant secret on the wire; a mismatch, reuse or expiry is a uniform deny; audit records the method and the bound action (design revision `16fa6b7`).
+  - **`v1 kernel` (phase 3)**: a **single-use grant bound to the SHA-256 of the canonical `{method, params}`** (operation, Swarm, policy/control/mode revisions, candidate digest, operation ID) with a TTL of at most 900 s; a grant with `issued_at` in the future or a TTL above 900 s is denied. It is consumed in its own transaction **before** the operation executes and stays consumed on failure. There is no Operator session and no bearer grant secret on the wire; a mismatch, reuse or expiry is a uniform deny; audit records the method and the bound action (design revision `16fa6b7`).
   - **Residual accepted under `R1`**: a same-UID attacker who captures a live grant can still cause the one bound action before it is consumed; replaying the same action is blocked by the operation ID/idempotency, but the first execution was already authorized. OS isolation closes capture.
 - **Conformance Vector Testable**: **Yes** (binding tuple, single use, expiry, uniform deny).
 - **Multi-Device Impact**: Sessions are per node and never portable.
@@ -805,7 +819,9 @@ Interfaces reserved now (under `R1`–`R4`) so `v1` does not become multi-device
   wait for in-flight native sends to settle or explicitly abandon them with a visible
   reason, settle/abandon the plugin outbox, then let the kernel admit new work. No
   state-unknown old-path item is replayed. Rollback is a new fenced switch with the
-  same settlement rule. The switch is Operator-gated (ATK-036). Residual: native
+  same settlement rule. The switch review lists the expected-difference codes observed
+  in shadow, and the human confirms each because it becomes a real behaviour change in
+  `kernel_primary` (ADR §6); the switch is Operator-gated (ATK-036). Residual: native
   `send_agent_prompt` bypass (ATK-035) cannot be fenced; a same-UID process can still
   act outside the fence (`R1`).
 - **Human Decision**: Deliver in-flight items before the fence, or abandon them (with
@@ -1162,6 +1178,34 @@ Interfaces reserved now (under `R1`–`R4`) so `v1` does not become multi-device
   §8.6), and the disposition of live parentless members.
 - **Phase-3 Closing Evidence**: Parentless block, live import `active`/`admitted`,
   policy revision/digest, gated switch, partial-failure rollback, rollback test.
+
+#### `ATK-042`: Authoritative drain/expiry inputs and Observer facts
+- **Risk**: High (cap/queue/expiry bypass, or a liveness/lineage change).
+- **Attacker Model(s)**: `A1`, `A4`.
+- **Affected Asset(s)**: Delivery concurrency, expiry, liveness, lineage.
+- **Description**: In `kernel_primary`, drain and expiry must decide from kernel
+  delivery state and the kernel clock. A malicious or buggy plugin reports a larger
+  `cap`, a zero `position`, a later `now_ms` or false `running`, or an Observer submits
+  `session_bound`/`occupancy` facts, to make a blocked send allowed, reorder the
+  queue, prevent an expiry, or change liveness/lineage.
+- **Preconditions**: The authoritative path reads the shadow comparator's stage data
+  or Observer facts; a shared code path with shadow; plugin-reported cap/position/now
+  accepted as authority.
+- **Impact**: Cap and queue-order bypass, expiry bypass, unauthorized delivery,
+  member liveness or lineage changed by an unprivileged observer.
+- **Proposed Mitigation / Residual**: Kernel-primary drain uses the kernel's own
+  leases, occupied slots and queue order; expiry uses the kernel clock. The shadow
+  stage fields `cap`, `running`, `position` and `now_ms` are never read for authority,
+  and an Observer cannot call member methods or change liveness/lineage. The
+  authenticated Driver's `driver.occupancy` remains the **only** accepted
+  liveness/bypass signal (§5; forgery is ATK-030), so a contrary stage or Observer
+  report cannot change a decision. Residual: a compromised Driver can lie on the
+  accepted occupancy channel (`R1`/ATK-030); OS isolation.
+- **Human Decision**: None; the §5 Driver-occupancy trust is an accepted residual.
+- **Phase-3 Closing Evidence**: Contrived shadow stage data (`cap` larger,
+  `running` true, `position` 0, `now_ms` later) and Observer facts leave the
+  authoritative decision unchanged; a valid `driver.occupancy` changes only the
+  documented bypass; an authority test asserts no shadow table/comparator read.
 
 ---
 
