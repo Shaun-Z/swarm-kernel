@@ -681,6 +681,10 @@ impl<S: Store> Service<S> {
         if !writes.is_empty() {
             self.store.apply(&writes, None)?;
         }
+        // 0.3: intent evidence, one lifecycle transaction per `kernel` Swarm.
+        if let Some(intents) = &p.intents {
+            self.reconcile_intents(caller, intents)?;
+        }
         // Occupancy and timers follow the committed state, never a failed call.
         self.apply_occupancy(occupancy);
         self.committed()?;

@@ -579,6 +579,49 @@ pub struct PolicyCommitParams {
     pub digest: Digest,
     pub policy: PolicyWire,
     pub operation_id: Str<OperationId>,
+    /// The Apply plan (0.3; required on `kernel` Swarms, refused on `native` ones;
+    /// SPEC §14.8).
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub plan: Option<Vec<crate::lifecycle::PlanEntryWire>>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub publication: Option<crate::lifecycle::PublicationWire>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub workspace: Option<crate::lifecycle::WorkspaceWire>,
+}
+
+impl PolicyCommitParams {
+    /// Whether the request carries any 0.3 plan field.
+    pub fn has_plan_fields(&self) -> bool {
+        self.plan.is_some() || self.publication.is_some() || self.workspace.is_some()
+    }
+}
+
+impl Limits for PolicyCommitParams {
+    /// `plan` at most 512 entries, each following the `plan_entry` `allOf`;
+    /// `publication` and `workspace` require `plan` (`dependentRequired`).
+    fn within_limits(&self) -> bool {
+        match &self.plan {
+            None => self.publication.is_none() && self.workspace.is_none(),
+            Some(plan) => {
+                plan.len() <= crate::lifecycle::MAX_PLAN_ENTRIES
+                    && plan
+                        .iter()
+                        .all(crate::lifecycle::PlanEntryWire::is_well_formed)
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -586,6 +629,20 @@ pub struct PolicyCommitParams {
 pub struct PolicyCommitResult {
     pub revision: Positive,
     pub policy_digest: Digest,
+    /// 0.3, `kernel` Swarms: the lineage revision after the commit.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub lineage_revision: Option<Uint53>,
+    /// Present when the request carried a plan (SPEC §14.8).
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub intents: Option<Vec<crate::lifecycle::MemberIntentWire>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -881,6 +938,13 @@ pub struct DeliveryEvidence {
 pub struct DriverReconcileParams {
     pub sessions: Vec<SessionOccupancy>,
     pub deliveries: Vec<DeliveryEvidence>,
+    /// 0.3: evidence per open lifecycle-intent lease (SPEC §14.7).
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub intents: Option<Vec<crate::lifecycle::IntentEvidenceWire>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -952,7 +1016,9 @@ pub trait Limits {
 
 impl Limits for DriverReconcileParams {
     fn within_limits(&self) -> bool {
-        self.sessions.len() <= 1024 && self.deliveries.len() <= 1024
+        self.sessions.len() <= 1024
+            && self.deliveries.len() <= 1024
+            && self.intents.as_ref().is_none_or(|i| i.len() <= 1024)
     }
 }
 

@@ -224,7 +224,9 @@ pub fn gate_kind(method: &str) -> Option<GateKind> {
         | "shadow.window.close"
         | "shadow.window.discard"
         | "member.approve"
-        | "member.terminate" => Some(GateKind::Operation),
+        | "member.terminate"
+        | "placement.change"
+        | "intent.resolve" => Some(GateKind::Operation),
         m if READ_METHODS.contains(&m) => Some(GateKind::Read),
         _ => None,
     }
@@ -246,7 +248,12 @@ pub fn needs_grant(
     // `stop_all`); scope `one` is a driver call.
     let always = matches!(
         method,
-        "policy.commit" | "delivery.resolve" | "member.approve" | "member.terminate"
+        "policy.commit"
+            | "delivery.resolve"
+            | "member.approve"
+            | "member.terminate"
+            | "placement.change"
+            | "intent.resolve"
     );
     match authority {
         // Every operator, with or without a passphrase.

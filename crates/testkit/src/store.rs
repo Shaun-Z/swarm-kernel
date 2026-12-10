@@ -1495,6 +1495,14 @@ impl LifecycleStore for MemoryStore {
                 t.launches
                     .insert((l.swarm, l.member_id.clone(), l.generation), l.launch);
             }
+            if let Some(pw) = &w.placement {
+                let a = t.authority.get_mut(&w.swarm).ok_or(StoreError::Conflict)?;
+                if a.placement_revision != pw.expected {
+                    return Err(StoreError::Conflict);
+                }
+                a.placement_revision = pw.expected.checked_add(1).ok_or(StoreError::Exhausted)?;
+                a.placement = Some(pw.placement.clone());
+            }
             apply_transitions(t, &w.deliveries)?;
             if let Some(session) = &w.session {
                 bind_in(t, session.clone(), w.at)?;

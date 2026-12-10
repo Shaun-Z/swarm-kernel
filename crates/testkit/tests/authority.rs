@@ -258,7 +258,16 @@ fn operation_lookup_committed_absent_and_pre_v6() {
 fn attach_worker_generations_epochs_and_audit() {
     let f = with(fixture(), "authority", kernel(1));
     // A kernel Swarm binds only by completing a leased create intent (SPEC §14.3).
-    let f = with(f, "intents", create_intent(5));
+    // It is leased under the final attachment: a lease of another `driver_epoch`
+    // lapses when the attachment changes (§14.7 revocation).
+    let mut f = with(f, "intents", create_intent(5));
+    f["intents"][0]["state"] = json!("pending");
+    f["intents"][0]["lease_epoch"] = json!(0);
+    f["intents"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("driver_epoch");
+    f["principals"]["driver_a"]["capabilities"] = json!(["ack", "lifecycle"]);
     run(
         json!({"fixture": f, "steps": [
             attach("a5", "w1", 5, 1),
@@ -272,6 +281,8 @@ fn attach_worker_generations_epochs_and_audit() {
                 "params": {"swarm_id": SWARM, "worker_generation": 7, "expected_mode_revision": 1, "operation_id": "op-a7"}},
             {"name": "same_op_w1", "connection": "w1", "caller": "driver_a", "method": "driver.attach",
                 "params": {"swarm_id": SWARM, "worker_generation": 7, "expected_mode_revision": 1, "operation_id": "op-a7"}},
+            {"name": "lease_w1", "connection": "w1", "caller": "driver_a", "method": "driver.intents",
+                "params": {"swarm_id": SWARM}},
             {"name": "w2_revoked", "connection": "w2", "caller": "driver_a", "method": "session.bind",
                 "params": {"swarm_id": SWARM, "member_id": "alice",
                     "binding": {"kind": "paseo", "agent_id": "agent-1"}, "operation_id": "b-w2",

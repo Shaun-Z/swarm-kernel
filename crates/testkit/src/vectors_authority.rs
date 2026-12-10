@@ -47,7 +47,8 @@
 //!   `error_reason` (the 0.3 `data.reason`), `error_data_absent`, `result` (exact),
 //!   `result_fields` (subset), `result_has` / `result_absent` (keys), `same_result_as`
 //!   (another step's result), `swarm_ids` (`swarm.list` order), `leases` (leased
-//!   delivery IDs in order).
+//!   delivery IDs in order), `events` (the names of the events routed with a
+//!   successful reply, in order).
 //! - `authority: {swarm_id: partial record}` read back from the store at the end.
 //! - `audit_counts: {kind: n}` and `delivery_states: {delivery_id: partial state}`.
 
@@ -66,6 +67,7 @@ use swarm_kernel_proto::handshake::Version;
 use swarm_kernel_server::Caller;
 use swarm_kernel_server::caller::ConnectionId;
 use swarm_kernel_server::conn::{Connection, Step};
+use swarm_kernel_server::event::Event;
 
 use crate::backend::FixtureStore;
 use crate::fakes::SeededRandom;
@@ -447,6 +449,20 @@ fn check_step(w: &Value, r: &Response, results: &BTreeMap<String, Map<String, Va
             .filter_map(|s| s.get("swarm_id"))
             .collect();
         check("swarm_ids", listed, ids.iter().collect())?;
+    }
+    if let Some(want) = e.get("events").and_then(Value::as_array) {
+        let names: Vec<Value> = r
+            .events
+            .iter()
+            .map(|ev| {
+                Value::from(match ev {
+                    Event::DeliveryAvailable { .. } => "delivery.available",
+                    Event::LifecycleAvailable { .. } => "lifecycle.available",
+                    Event::MessageState { .. } => "message.state",
+                })
+            })
+            .collect();
+        check("events", &names, want)?;
     }
     if let Some(ids) = e.get("leases").and_then(Value::as_array) {
         let leased: Vec<&Value> = got

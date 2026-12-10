@@ -112,6 +112,7 @@ pub enum Reason {
     ReplayKeyInUse,
     OperationConflict,
     DepthExceeded,
+    AcceptDuplicateRequired,
     SelfTarget,
     GeneratedMemberInPolicy,
     PlanIncomplete,
@@ -120,7 +121,7 @@ pub enum Reason {
 }
 
 impl Reason {
-    pub const ALL: [Reason; 40] = [
+    pub const ALL: [Reason; 41] = [
         Reason::ApprovalRequired,
         Reason::NotLive,
         Reason::NotGranted,
@@ -156,6 +157,7 @@ impl Reason {
         Reason::ReplayKeyInUse,
         Reason::OperationConflict,
         Reason::DepthExceeded,
+        Reason::AcceptDuplicateRequired,
         Reason::SelfTarget,
         Reason::GeneratedMemberInPolicy,
         Reason::PlanIncomplete,
@@ -200,6 +202,7 @@ impl Reason {
             Reason::ReplayKeyInUse => "replay_key_in_use",
             Reason::OperationConflict => "operation_conflict",
             Reason::DepthExceeded => "depth_exceeded",
+            Reason::AcceptDuplicateRequired => "accept_duplicate_required",
             Reason::SelfTarget => "self_target",
             Reason::GeneratedMemberInPolicy => "generated_member_in_policy",
             Reason::PlanIncomplete => "plan_incomplete",

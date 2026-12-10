@@ -465,9 +465,13 @@ pub(crate) fn substitute(
                 .cloned()
                 .ok_or(format!("use_results: no result from {step}"))?,
         );
+        // A numeric segment indexes an array (`l.intents.0.intent_id`).
         for part in parts {
-            value = value
-                .get(part)
+            let next = match (&value, part.parse::<usize>()) {
+                (Value::Array(items), Ok(n)) => items.get(n),
+                _ => value.get(part),
+            };
+            value = next
                 .cloned()
                 .ok_or(format!("use_results: {path} not found"))?;
         }

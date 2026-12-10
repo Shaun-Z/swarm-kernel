@@ -98,6 +98,9 @@ pub fn operation_digest(params: &Params) -> Option<[u8; 32]> {
         Params::MemberApprove(p) => digest(p),
         Params::MemberReject(p) => digest(p),
         Params::MemberTerminate(p) => digest(p),
+        Params::IntentResolve(p) => digest(p),
+        Params::MemberReset(p) => digest(p),
+        Params::PlacementChange(p) => digest(&**p),
         _ => None,
     }
 }
@@ -144,6 +147,12 @@ pub struct Service<S: Store> {
     policies: BTreeMap<SwarmId, (u64, Arc<Policy>)>,
     /// `delivery.available` pacing per driver: last sent, and whether one is pending.
     available: BTreeMap<DriverId, (Option<MonoMs>, bool)>,
+    /// `lifecycle.available` pacing per `kernel` Swarm (SPEC §14.7).
+    pub(crate) lifecycle_available: BTreeMap<SwarmId, (Option<MonoMs>, bool)>,
+    /// Intent lease timers: intent → (lease epoch, monotonic deadline) (SPEC §14.7,
+    /// lease TTL as §8). Volatile: a restart drops attachments, and the revocation
+    /// pass lapses every lease of an earlier attachment.
+    pub(crate) intent_leases: BTreeMap<swarm_kernel_core::ids::IntentId, (u64, MonoMs)>,
     /// When the last retention pass committed.
     last_prune: Option<MonoMs>,
     /// The last lifecycle retention pass (SPEC §14.4).
@@ -222,6 +231,8 @@ impl<S: Store> Service<S> {
             occupancy: BTreeMap::new(),
             policies: BTreeMap::new(),
             available: BTreeMap::new(),
+            lifecycle_available: BTreeMap::new(),
+            intent_leases: BTreeMap::new(),
             last_prune: None,
             last_lifecycle_prune: None,
             notes: Vec::new(),
@@ -388,6 +399,11 @@ impl<S: Store> Service<S> {
             Params::LineageGet(p) => self.lineage_get(caller, p),
             Params::MemberProposals(p) => self.member_proposals(caller, p),
             Params::DriverIntents(p) => self.driver_intents(caller, p),
+            Params::DriverIntentReport(p) => self.driver_intent_report(caller, p),
+            Params::IntentResolve(p) => self.intent_resolve(caller, p),
+            Params::IntentList(p) => self.intent_list(caller, p),
+            Params::MemberReset(p) => self.member_reset(caller, p),
+            Params::PlacementChange(p) => self.placement_change(caller, *p),
         };
         let mut reply = match out {
             Ok((result, events)) => Reply {
@@ -671,6 +687,20 @@ impl<S: Store> Service<S> {
                 events.push(Event::DeliveryAvailable { driver: *driver });
             }
         }
+        // `lifecycle.available` goes to the Swarm's attached connection only; with
+        // no attachment the hint is dropped (an attach leases from the store).
+        for (swarm, (last, pending)) in &mut self.lifecycle_available {
+            let due = last.is_none_or(|l| now.0 >= l.0.saturating_add(interval));
+            if *pending && due {
+                *pending = false;
+                if let Some(a) = self.attachments.by_swarm.get(swarm) {
+                    *last = Some(now);
+                    events.push(Event::LifecycleAvailable {
+                        connection: a.connection,
+                    });
+                }
+            }
+        }
         events
     }
 
@@ -750,6 +780,7 @@ impl<S: Store> Service<S> {
             }
         }
         events.extend(self.revoke_tick());
+        self.intent_lease_tick(now, mono);
         events.extend(self.lifecycle_tick(now));
         self.retention(now, mono);
         self.shadow_tick(now, mono);

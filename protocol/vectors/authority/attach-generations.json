@@ -62,7 +62,8 @@
             "swarm_0123456789ABCDEFGHJKMNPQRS"
           ],
           "capabilities": [
-            "ack"
+            "ack",
+            "lifecycle"
           ]
         },
         "driver_b": {
@@ -134,9 +135,8 @@
           "member_id": "alice",
           "origin": "apply",
           "replay_key": "rk-alice",
-          "state": "dispatching",
-          "lease_epoch": 1,
-          "driver_epoch": 5,
+          "state": "pending",
+          "lease_epoch": 0,
           "launch_digest": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
           "prompt_digest": "sha256:2222222222222222222222222222222222222222222222222222222222222222"
         }
@@ -225,6 +225,15 @@
           "worker_generation": 7,
           "expected_mode_revision": 1,
           "operation_id": "op-a7"
+        }
+      },
+      {
+        "name": "lease_w1",
+        "connection": "w1",
+        "caller": "driver_a",
+        "method": "driver.intents",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS"
         }
       },
       {
@@ -328,6 +337,12 @@
           "driver_epoch": 5,
           "mode_revision": 1
         }
+      },
+      {
+        "name": "lease_w1",
+        "result_has": [
+          "intents"
+        ]
       },
       {
         "name": "w2_revoked",

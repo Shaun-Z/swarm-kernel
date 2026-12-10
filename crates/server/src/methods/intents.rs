@@ -1,0 +1,1147 @@
+//! Lifecycle intents after issue (SPEC §14.7–§14.8; P3-9b): `driver.intent_report`,
+//! the intent evidence of `driver.reconcile`, lease lapse and revocation,
+//! `intent.resolve`, `intent.list`, dependencies (`dependency_failed`, `workspace`
+//! placement), `lifecycle.available`, the Apply plan of `policy.commit`,
+//! `member.reset` and `placement.change`.
+//!
+//! Every write goes through [`Service::commit_intents`], which cancels the
+//! dependents of failed or cancelled intents in the same transaction and wakes the
+//! attached Driver when something may have become leasable.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use swarm_kernel_core::authority::{AuthorityRecord, Placement};
+use swarm_kernel_core::error::{KernelError, Reason};
+use swarm_kernel_core::ids::{IntentId, MemberId, ReplayKey, SwarmId};
+use swarm_kernel_core::lineage::{
+    INTENT_TTL_MS, Intent, IntentKind, IntentOrigin, IntentState, IntentUpsert, LaunchDigests,
+    LifecycleWrite, LineageState, MAX_INTENTS_PER_SWARM, PlacementWrite, SessionPin,
+    SettlementReason,
+};
+use swarm_kernel_core::policy::Policy;
+use swarm_kernel_core::traits::{MonoMs, SessionRecord, TransitionWrite, WallMs};
+use swarm_kernel_proto::authority::PlacementWire;
+use swarm_kernel_proto::envelope::Method;
+use swarm_kernel_proto::lifecycle::{
+    DriverIntentReportParams, IntentEvidence, IntentEvidenceWire, IntentListParams,
+    IntentListResult, IntentOutcomeWire, IntentResolveParams, IntentStateResult, MemberIntentWire,
+    MemberResetParams, MemberResetResult, PlacementChangeParams, PlacementChangeResult, PlanAction,
+    PlanEntryWire, ResolveAction,
+};
+use swarm_kernel_proto::text::Str;
+use swarm_kernel_proto::wire::{PolicyCommitParams, SessionRef};
+
+use super::Outcome;
+use super::lifecycle::{after, digest_bytes, intent_wire, next_seq, refused, replay_in_use, uint};
+use crate::caller::Caller;
+use crate::cursor;
+use crate::members::Members;
+use crate::service::{Service, Store, audit, invalid, not_found, to_object};
+
+// ------------------------------------------------------------------ helpers
+
+/// The current `seq`, advancing it for the next intent.
+fn bump(seq: &mut u64) -> Result<u64, KernelError> {
+    let current = *seq;
+    *seq = seq.checked_add(1).ok_or(KernelError::Internal)?;
+    Ok(current)
+}
+
+/// What a new intent carries; [`Service::issue`] fills in the bookkeeping.
+pub(super) struct Spec {
+    pub kind: IntentKind,
+    pub member: Option<MemberId>,
+    pub generation: Option<u64>,
+    pub origin: IntentOrigin,
+    pub expected_session: Option<SessionPin>,
+    pub binding: Option<Vec<u8>>,
+    pub launch: Option<LaunchDigests>,
+    pub placement: Option<Placement>,
+    pub project_ref: Option<String>,
+    pub publication_digest: Option<[u8; 32]>,
+    pub depends_on: Vec<IntentId>,
+    pub replay_key: ReplayKey,
+    pub exempt: bool,
+}
+
+impl Spec {
+    pub fn new(kind: IntentKind, origin: IntentOrigin, replay_key: ReplayKey) -> Self {
+        Self {
+            kind,
+            member: None,
+            generation: None,
+            origin,
+            expected_session: None,
+            binding: None,
+            launch: None,
+            placement: None,
+            project_ref: None,
+            publication_digest: None,
+            depends_on: Vec::new(),
+            replay_key,
+            exempt: false,
+        }
+    }
+}
+
+fn pin(s: &SessionRecord) -> SessionPin {
+    SessionPin {
+        session_id: s.session_id,
+        epoch: s.epoch.get(),
+    }
+}
+
+fn pin_of(r: &SessionRef) -> SessionPin {
+    SessionPin {
+        session_id: r.session_id.0,
+        epoch: r.epoch.get(),
+    }
+}
+
+fn placement_core(p: &PlacementWire) -> Placement {
+    Placement {
+        project_ref: p.project_ref.as_str().to_owned(),
+        workspace_ref: p.workspace_ref.as_str().to_owned(),
+    }
+}
+
+/// The lapse rule (SPEC §14.7): `pending` with `outcome_unknown` when the lease
+/// declared `idempotent_lifecycle`, else `uncertain`. The outcome is unknown either
+/// way, and a later retry keeps that.
+fn lapsed(i: &Intent) -> Intent {
+    let mut next = i.clone();
+    next.outcome_unknown = true;
+    next.state = if i.lease.is_some_and(|l| l.idempotent) {
+        IntentState::Pending
+    } else {
+        IntentState::Uncertain
+    };
+    next
+}
+
+fn settle(i: &Intent, state: IntentState, reason: Option<SettlementReason>, now: WallMs) -> Intent {
+    let mut next = i.clone();
+    next.state = state;
+    next.reason = reason;
+    next.settled_at = Some(now);
+    next
+}
+
+fn upsert(next: Intent, stored: &Intent) -> IntentUpsert {
+    IntentUpsert {
+        intent: next,
+        expected: Some((stored.state, stored.lease_epoch)),
+    }
+}
+
+fn state_result(
+    state: IntentState,
+) -> Result<serde_json::Map<String, serde_json::Value>, KernelError> {
+    to_object(&IntentStateResult { state: Str(state) })
+}
+
+/// The result `intents` of a plan or placement write: the new intents that name a
+/// member, in issue order.
+pub(super) fn member_intents(write: &LifecycleWrite) -> Vec<MemberIntentWire> {
+    let mut new: Vec<&Intent> = write
+        .intents
+        .iter()
+        .filter(|u| u.expected.is_none())
+        .map(|u| &u.intent)
+        .collect();
+    new.sort_by_key(|i| i.seq);
+    new.into_iter()
+        .filter_map(|i| {
+            i.member.as_ref().map(|m| MemberIntentWire {
+                member_id: Str(m.clone()),
+                intent_id: Str(i.intent_id),
+            })
+        })
+        .collect()
+}
+
+/// What the Apply plan adds to a `kernel` `policy.commit` (SPEC §14.8).
+pub(crate) struct KernelCommit {
+    pub write: LifecycleWrite,
+    pub deliveries: Vec<TransitionWrite>,
+    pub intents: Vec<MemberIntentWire>,
+}
+
+impl<S: Store> Service<S> {
+    // ------------------------------------------------------------ commit
+
+    /// Commits `write` after cancelling, transitively and in the same transaction,
+    /// every `pending` dependent of an intent the write fails or cancels
+    /// (`dependency_failed`). Marks `lifecycle.available` when an intent leaves
+    /// `dispatching` or is issued, since that can make another one leasable.
+    pub(crate) fn commit_intents(&mut self, mut write: LifecycleWrite) -> Result<(), KernelError> {
+        if !write.intents.is_empty() {
+            self.cascade_dependencies(&mut write)?;
+        }
+        let wake = write
+            .intents
+            .iter()
+            .any(|u| u.intent.state != IntentState::Dispatching);
+        let swarm = write.swarm;
+        self.store.commit_lifecycle(write)?;
+        if wake {
+            self.mark_lifecycle_available(swarm);
+        }
+        Ok(())
+    }
+
+    /// [`Self::commit_intents`] for a request: the after-commit fault point follows.
+    pub(crate) fn commit_lifecycle_write(
+        &mut self,
+        write: LifecycleWrite,
+    ) -> Result<(), KernelError> {
+        self.commit_intents(write)?;
+        self.committed()
+    }
+
+    pub(crate) fn mark_lifecycle_available(&mut self, swarm: SwarmId) {
+        self.lifecycle_available
+            .entry(swarm)
+            .or_insert((None, false))
+            .1 = true;
+    }
+
+    fn cascade_dependencies(&self, write: &mut LifecycleWrite) -> Result<(), KernelError> {
+        let mut ended: BTreeSet<IntentId> = write
+            .intents
+            .iter()
+            .filter(|u| matches!(u.intent.state, IntentState::Failed | IntentState::Cancelled))
+            .map(|u| u.intent.intent_id)
+            .collect();
+        if ended.is_empty() {
+            return Ok(());
+        }
+        let stored = self.store.intents(&write.swarm)?;
+        let now = write.at;
+        // Bounded: every pass cancels at least one stored `pending` intent or ends,
+        // so there are at most as many passes as open intents in the Swarm (1,024
+        // capped, plus cap-exempt termination intents; a plan adds at most 512 + 2).
+        loop {
+            let touched: BTreeSet<IntentId> =
+                write.intents.iter().map(|u| u.intent.intent_id).collect();
+            let next: Vec<&Intent> = stored
+                .iter()
+                .filter(|i| {
+                    i.state == IntentState::Pending
+                        && !touched.contains(&i.intent_id)
+                        && i.depends_on.iter().any(|d| ended.contains(d))
+                })
+                .collect();
+            if next.is_empty() {
+                return Ok(());
+            }
+            for i in next {
+                ended.insert(i.intent_id);
+                write.audit.push(audit(
+                    "intent.dependency_failed",
+                    format!("intent {} kind {}", i.intent_id, i.kind),
+                ));
+                write.intents.push(upsert(
+                    settle(
+                        i,
+                        IntentState::Cancelled,
+                        Some(SettlementReason::DependencyFailed),
+                        now,
+                    ),
+                    i,
+                ));
+            }
+        }
+    }
+
+    /// A new `pending` intent at `seq`; `create` intents of admitted lineage members
+    /// use `create_intent` (their admission deadline), everything else expires 15
+    /// minutes after issue.
+    pub(super) fn issue(
+        &self,
+        spec: Spec,
+        swarm: SwarmId,
+        seq: u64,
+        now: WallMs,
+    ) -> Result<Intent, KernelError> {
+        Ok(Intent {
+            intent_id: self.new_intent_id()?,
+            swarm,
+            seq,
+            kind: spec.kind,
+            member: spec.member,
+            generation: spec.generation,
+            origin: spec.origin,
+            expected_session: spec.expected_session,
+            binding: spec.binding,
+            launch: spec.launch,
+            placement: spec.placement,
+            project_ref: spec.project_ref,
+            publication_digest: spec.publication_digest,
+            depends_on: spec.depends_on,
+            replay_key: spec.replay_key,
+            state: IntentState::Pending,
+            lease_epoch: 0,
+            outcome_unknown: false,
+            lease: None,
+            issued_at: now,
+            expires_at: after(now, INTENT_TTL_MS),
+            settled_at: None,
+            reason: None,
+            exempt: spec.exempt,
+        })
+    }
+
+    /// The intent named by a driver or operator request: unknown or outside the
+    /// caller's scopes is `not_found`; a non-`kernel` Swarm `not_kernel_primary`.
+    fn named_intent(
+        &self,
+        caller: &Caller,
+        id: &IntentId,
+    ) -> Result<(Intent, AuthorityRecord), KernelError> {
+        let intent = self.store.intent(id)?.ok_or_else(not_found)?;
+        self.in_scope(caller, &intent.swarm)?;
+        let record = self.kernel_record(&intent.swarm)?;
+        Ok((intent, record))
+    }
+
+    /// The member's current session and generation for an intent that acts on it:
+    /// a policy member, or an `active` lineage member whose session is of its active
+    /// generation. `None` when it has no such session.
+    fn current_of(
+        &self,
+        swarm: &SwarmId,
+        members: &Members,
+        member: &MemberId,
+    ) -> Result<(Option<SessionRecord>, Option<u64>), KernelError> {
+        let generation = if members.policy.member(member).is_some() {
+            None
+        } else {
+            Some(
+                members
+                    .latest
+                    .get(member)
+                    .filter(|m| m.state == LineageState::Active)
+                    .ok_or_else(|| refused(Reason::RevisionMismatch))?
+                    .generation,
+            )
+        };
+        let session = self
+            .store
+            .current_session(swarm, member)?
+            .filter(|s| members.owns(s));
+        Ok((session, generation))
+    }
+
+    // ------------------------------------------------------------ lapse and revocation
+
+    /// Lapses intent leases whose TTL ran out (SPEC §14.7, lease TTL as §8). Timers
+    /// stay until the lapse commits, so a failed write is retried next tick.
+    pub(crate) fn intent_lease_tick(&mut self, now: WallMs, mono: MonoMs) {
+        let due: Vec<(IntentId, u64)> = self
+            .intent_leases
+            .iter()
+            .filter(|(_, (_, deadline))| mono >= *deadline)
+            .map(|(id, (epoch, _))| (*id, *epoch))
+            .collect();
+        for (id, lease_epoch) in due {
+            let spent = match self.store.intent(&id) {
+                Ok(Some(i))
+                    if i.state == IntentState::Dispatching && i.lease_epoch == lease_epoch =>
+                {
+                    self.lapse_intents(&i.swarm, std::slice::from_ref(&i), "lease_ttl", now)
+                        .is_ok()
+                }
+                Ok(_) => true,
+                Err(_) => false,
+            };
+            if spent {
+                self.intent_leases.remove(&id);
+            }
+        }
+    }
+
+    /// Lapses every `dispatching` intent of `swarm` leased under a `driver_epoch`
+    /// other than the current attachment's (SPEC §14.2 revocation, §14.7).
+    pub(crate) fn revoke_intent_leases(&mut self, swarm: &SwarmId) -> Result<(), KernelError> {
+        let current = self.attachments.by_swarm.get(swarm).map(|a| a.epoch);
+        let stale: Vec<Intent> = self
+            .store
+            .intents(swarm)?
+            .into_iter()
+            .filter(|i| {
+                i.state == IntentState::Dispatching && i.lease.map(|l| l.driver_epoch) != current
+            })
+            .collect();
+        if stale.is_empty() {
+            return Ok(());
+        }
+        let now = self.wall_now();
+        self.lapse_intents(swarm, &stale, "attachment_revoked", now)
+    }
+
+    fn lapse_intents(
+        &mut self,
+        swarm: &SwarmId,
+        intents: &[Intent],
+        why: &str,
+        now: WallMs,
+    ) -> Result<(), KernelError> {
+        let record = self.kernel_record(swarm)?;
+        let mut write = LifecycleWrite::new(*swarm, now, record.lineage_revision);
+        for i in intents {
+            let next = lapsed(i);
+            write.audit.push(audit(
+                "intent.lapsed",
+                format!(
+                    "intent {} lease_epoch {} {why} state {}",
+                    i.intent_id, i.lease_epoch, next.state
+                ),
+            ));
+            write.intents.push(upsert(next, i));
+        }
+        self.commit_intents(write)?;
+        for i in intents {
+            self.intent_leases.remove(&i.intent_id);
+        }
+        Ok(())
+    }
+
+    // ------------------------------------------------------------ driver.intent_report
+
+    pub(crate) fn driver_intent_report(
+        &mut self,
+        caller: &Caller,
+        p: DriverIntentReportParams,
+    ) -> Outcome {
+        caller.driver_id().ok_or(KernelError::Forbidden)?;
+        let (i, record) = self.named_intent(caller, &p.intent_id.0)?;
+        let epoch = self.check_attached(caller, &record)?;
+        let now = self.now();
+        // The terminal rule (§7.1): a repeat of the outcome that settled it answers
+        // with its state; anything else on a terminal intent is `conflict`.
+        if i.state.is_terminal() && p.lease_epoch.get() == i.lease_epoch {
+            let repeat = match (&p.outcome, i.state) {
+                (IntentOutcomeWire::Done { .. }, IntentState::Done) => true,
+                (
+                    IntentOutcomeWire::Refused {
+                        retryable: false, ..
+                    },
+                    IntentState::Failed,
+                ) => i.reason.is_none(),
+                _ => false,
+            };
+            return if repeat {
+                Ok((state_result(i.state)?, Vec::new()))
+            } else {
+                Err(KernelError::Conflict(
+                    "the intent is already in another final state",
+                ))
+            };
+        }
+        if p.lease_epoch.get() != i.lease_epoch || i.state != IntentState::Dispatching {
+            return Err(KernelError::StaleLease);
+        }
+        if i.lease.map(|l| l.driver_epoch) != Some(epoch) {
+            return Err(refused(Reason::EpochAdvanced));
+        }
+        let mut write = LifecycleWrite::new(i.swarm, now, record.lineage_revision);
+        let detail = format!(
+            "intent {} kind {} lease_epoch {} by {}",
+            i.intent_id,
+            i.kind,
+            i.lease_epoch,
+            Self::who(caller)
+        );
+        let next = match &p.outcome {
+            IntentOutcomeWire::Done { placement } => {
+                if i.kind.completes_by_bind() {
+                    return Err(refused(Reason::BindRequired));
+                }
+                match (i.kind, placement) {
+                    (IntentKind::Workspace, Some(placement)) => {
+                        let placement = placement_core(placement);
+                        // Dependents carry the new placement (§14.7).
+                        for d in self.store.intents(&i.swarm)? {
+                            if d.state == IntentState::Pending
+                                && d.depends_on.contains(&i.intent_id)
+                            {
+                                let mut carried = d.clone();
+                                carried.placement = Some(placement.clone());
+                                write.intents.push(upsert(carried, &d));
+                            }
+                        }
+                        write.placement = Some(PlacementWrite {
+                            expected: record.placement_revision,
+                            placement,
+                        });
+                    }
+                    (IntentKind::Workspace, None) => {
+                        return Err(invalid("a workspace intent's done report needs placement"));
+                    }
+                    (_, Some(_)) => {
+                        return Err(invalid("placement is reported only for a workspace intent"));
+                    }
+                    (_, None) => {}
+                }
+                write.audit.push(audit("intent.done", detail));
+                settle(&i, IntentState::Done, None, now)
+            }
+            IntentOutcomeWire::Refused { retryable, reason } => {
+                write.audit.push(audit(
+                    "intent.refused",
+                    format!(
+                        "{detail} retryable {retryable} reason_bytes {}",
+                        reason.as_str().len()
+                    ),
+                ));
+                if *retryable {
+                    let mut next = i.clone();
+                    next.state = IntentState::Pending;
+                    if i.lease.is_some_and(|l| l.idempotent) {
+                        next.outcome_unknown = false;
+                    }
+                    next
+                } else {
+                    settle(&i, IntentState::Failed, None, now)
+                }
+            }
+            IntentOutcomeWire::Uncertain {} => {
+                write.audit.push(audit("intent.uncertain", detail));
+                lapsed(&i)
+            }
+        };
+        let state = next.state;
+        write.intents.push(upsert(next, &i));
+        self.commit_lifecycle_write(write)?;
+        self.intent_leases.remove(&i.intent_id);
+        Ok((state_result(state)?, Vec::new()))
+    }
+
+    // ------------------------------------------------------------ driver.reconcile
+
+    /// The `intents` evidence of `driver.reconcile` (SPEC §14.7): applied only to a
+    /// `dispatching` intent of a `kernel` Swarm the caller's connection is attached
+    /// to, leased at the current `driver_epoch` with the entry's `lease_epoch`;
+    /// other entries are ignored. One transaction per Swarm, after the deliveries.
+    pub(crate) fn reconcile_intents(
+        &mut self,
+        caller: &Caller,
+        entries: &[IntentEvidenceWire],
+    ) -> Result<(), KernelError> {
+        let now = self.now();
+        let mut by_swarm: BTreeMap<SwarmId, (AuthorityRecord, Vec<(Intent, IntentEvidence)>)> =
+            BTreeMap::new();
+        for e in entries {
+            let (i, record) = match self.named_intent(caller, &e.intent_id.0) {
+                Ok(found) => found,
+                Err(_) => continue,
+            };
+            let Ok(epoch) = self.check_attached(caller, &record) else {
+                continue;
+            };
+            let live = i.state == IntentState::Dispatching
+                && i.lease_epoch == e.lease_epoch.get()
+                && i.lease.map(|l| l.driver_epoch) == Some(epoch);
+            let entry = by_swarm
+                .entry(i.swarm)
+                .or_insert_with(|| (record, Vec::new()));
+            // A second entry for one intent: the first one decides.
+            if live && !entry.1.iter().any(|(x, _)| x.intent_id == i.intent_id) {
+                entry.1.push((i, e.evidence));
+            }
+        }
+        for (swarm, (record, items)) in by_swarm {
+            let mut write = LifecycleWrite::new(swarm, now, record.lineage_revision);
+            for (i, evidence) in items {
+                let next = match evidence {
+                    IntentEvidence::Done
+                        if matches!(
+                            i.kind,
+                            IntentKind::Archive | IntentKind::Cleanup | IntentKind::Publish
+                        ) =>
+                    {
+                        settle(&i, IntentState::Done, None, now)
+                    }
+                    // `done` for a bind-completed or workspace intent proves nothing
+                    // the kernel can apply: it needs the bind or the report.
+                    IntentEvidence::Done => {
+                        write.audit.push(audit(
+                            "intent.reconcile.ignored",
+                            format!("intent {} kind {} evidence done", i.intent_id, i.kind),
+                        ));
+                        continue;
+                    }
+                    IntentEvidence::Refused => settle(&i, IntentState::Failed, None, now),
+                    IntentEvidence::NotAttempted => {
+                        let mut next = i.clone();
+                        next.state = IntentState::Pending;
+                        next
+                    }
+                    IntentEvidence::Unknown => lapsed(&i),
+                };
+                write.audit.push(audit(
+                    "intent.reconcile",
+                    format!(
+                        "intent {} kind {} lease_epoch {} state {}",
+                        i.intent_id, i.kind, i.lease_epoch, next.state
+                    ),
+                ));
+                let id = i.intent_id;
+                write.intents.push(upsert(next, &i));
+                self.intent_leases.remove(&id);
+            }
+            if !write.intents.is_empty() || !write.audit.is_empty() {
+                self.commit_intents(write)?;
+            }
+        }
+        Ok(())
+    }
+
+    // ------------------------------------------------------------ intent.resolve
+
+    pub(crate) fn intent_resolve(&mut self, caller: &Caller, p: IntentResolveParams) -> Outcome {
+        let operator = caller.operator_id().ok_or(KernelError::Forbidden)?;
+        let (i, record) = self.named_intent(caller, &p.intent_id.0)?;
+        let key = Self::op_key(caller, Method::IntentResolve, &p.operation_id.0);
+        let digest = Self::params_digest(&p)?;
+        if let Some(result) = self.replay(&key, &digest)? {
+            return Ok((result, Vec::new()));
+        }
+        if i.state != IntentState::Uncertain {
+            return Err(refused(Reason::IntentClosed));
+        }
+        let now = self.now();
+        let accept = p.accept_duplicate == Some(true);
+        let next = match p.action {
+            ResolveAction::Abandon => settle(&i, IntentState::Failed, None, now),
+            ResolveAction::Retry => {
+                let idempotent = i.lease.is_some_and(|l| l.idempotent);
+                if !idempotent && !accept {
+                    return Err(refused(Reason::AcceptDuplicateRequired));
+                }
+                let mut next = i.clone();
+                next.state = IntentState::Pending;
+                next
+            }
+        };
+        let state = next.state;
+        let result = state_result(state)?;
+        let mut write = LifecycleWrite::new(i.swarm, now, record.lineage_revision);
+        write.audit.push(audit(
+            "intent.resolve",
+            format!(
+                "intent {} kind {} action {} accept_duplicate {accept} by {operator}",
+                i.intent_id,
+                i.kind,
+                match p.action {
+                    ResolveAction::Abandon => "abandon",
+                    ResolveAction::Retry => "retry",
+                }
+            ),
+        ));
+        write.intents.push(upsert(next, &i));
+        write.operation = Some(self.operation(key, digest, &result)?);
+        self.commit_lifecycle_write(write)?;
+        Ok((result, Vec::new()))
+    }
+
+    // ------------------------------------------------------------ intent.list
+
+    pub(crate) fn intent_list(&mut self, caller: &Caller, p: IntentListParams) -> Outcome {
+        let swarm = p.swarm_id.0;
+        self.in_scope(caller, &swarm)?;
+        let now = self.now();
+        let record = self.kernel_record(&swarm)?;
+        let limit = usize::from(p.limit.unwrap_or(IntentListParams::DEFAULT_LIMIT));
+        if !(1..=usize::from(IntentListParams::MAX_LIMIT)).contains(&limit) {
+            return Err(invalid("limit must be 1-200"));
+        }
+        let mut unbound = p.clone();
+        unbound.cursor = None;
+        let tag = cursor::params_tag(b"swarm-kernel/intent-list-cursor/1", &unbound)?;
+        let before: Option<u64> = match &p.cursor {
+            None => None,
+            Some(c) => {
+                let position = cursor::decode_position(c, tag)?;
+                let seq = <[u8; 8]>::try_from(position.as_slice())
+                    .map_err(|_| invalid("cursor is not valid for these params"))?;
+                Some(u64::from_be_bytes(seq))
+            }
+        };
+        let policy_revision = self.store.policy(&swarm)?.map_or(0, |r| r.revision);
+        let mut rows: Vec<Intent> = self
+            .store
+            .intents(&swarm)?
+            .into_iter()
+            .filter(|i| p.state.as_ref().is_none_or(|s| s.0 == i.state))
+            .filter(|i| {
+                p.member_id
+                    .as_ref()
+                    .is_none_or(|m| i.member.as_ref() == Some(&m.0))
+            })
+            .filter(|i| before.is_none_or(|b| i.seq < b))
+            .collect();
+        // Newest first.
+        rows.sort_by_key(|i| std::cmp::Reverse(i.seq));
+        let more = rows.len() > limit;
+        rows.truncate(limit);
+        let next_cursor = match (more, rows.last()) {
+            (true, Some(last)) => Some(cursor::encode_position(tag, &last.seq.to_be_bytes())?),
+            _ => None,
+        };
+        let intents = rows.iter().map(intent_wire).collect::<Result<_, _>>()?;
+        let result = to_object(&IntentListResult {
+            intents,
+            next_cursor,
+            as_of: self.as_of(&record, policy_revision, now)?,
+        })?;
+        Ok((result, Vec::new()))
+    }
+
+    // ------------------------------------------------------------ member.reset
+
+    pub(crate) fn member_reset(&mut self, caller: &Caller, p: MemberResetParams) -> Outcome {
+        let swarm = p.swarm_id.0;
+        self.in_scope(caller, &swarm)?;
+        let operator = caller.operator_id().ok_or(KernelError::Forbidden)?;
+        let key = Self::op_key(caller, Method::MemberReset, &p.operation_id.0);
+        let digest = Self::params_digest(&p)?;
+        if let Some(result) = self.replay(&key, &digest)? {
+            return Ok((result, Vec::new()));
+        }
+        let now = self.now();
+        let record = self.kernel_record(&swarm)?;
+        let members = self.members(&swarm)?.ok_or_else(not_found)?;
+        let member = p.member_id.0.clone();
+        if members.policy.member(&member).is_none() && !members.latest.contains_key(&member) {
+            return Err(not_found());
+        }
+        let (session, generation) = self.current_of(&swarm, &members, &member)?;
+        let session = session
+            .filter(|s| pin(s) == pin_of(&p.expected_session))
+            .ok_or_else(|| refused(Reason::RevisionMismatch))?;
+        let launch = self
+            .store
+            .approved_launch(&swarm, &member, generation.unwrap_or(0))?
+            .ok_or_else(|| refused(Reason::LaunchUnknown))?;
+        let intents = self.store.intents(&swarm)?;
+        if replay_in_use(&intents, &p.replay_key.0) {
+            return Err(refused(Reason::ReplayKeyInUse));
+        }
+        self.intent_caps(&intents, Some(&member))?;
+        let mut spec = Spec::new(
+            IntentKind::Reset,
+            IntentOrigin::Reset,
+            p.replay_key.0.clone(),
+        );
+        spec.member = Some(member.clone());
+        spec.generation = generation;
+        spec.expected_session = Some(pin(&session));
+        spec.launch = Some(launch);
+        let intent = self.issue(spec, swarm, next_seq(&intents)?, now)?;
+        let result = to_object(&MemberResetResult {
+            intent_id: Str(intent.intent_id),
+        })?;
+        let mut write = LifecycleWrite::new(swarm, now, record.lineage_revision);
+        write.audit.push(audit(
+            "member.reset",
+            format!(
+                "member {member} session {} epoch {} intent {} by {operator}",
+                session.session_id,
+                session.epoch.get(),
+                intent.intent_id
+            ),
+        ));
+        write.intents.push(IntentUpsert {
+            intent,
+            expected: None,
+        });
+        write.operation = Some(self.operation(key, digest, &result)?);
+        self.commit_lifecycle_write(write)?;
+        Ok((result, Vec::new()))
+    }
+
+    // ------------------------------------------------------------ placement.change
+
+    pub(crate) fn placement_change(
+        &mut self,
+        caller: &Caller,
+        p: PlacementChangeParams,
+    ) -> Outcome {
+        let swarm = p.swarm_id.0;
+        self.in_scope(caller, &swarm)?;
+        let operator = caller.operator_id().ok_or(KernelError::Forbidden)?;
+        let key = Self::op_key(caller, Method::PlacementChange, &p.operation_id.0);
+        let digest = Self::params_digest(&p)?;
+        if let Some(result) = self.replay(&key, &digest)? {
+            return Ok((result, Vec::new()));
+        }
+        let now = self.now();
+        let record = self.kernel_record(&swarm)?;
+        if p.expected_placement_revision.get() != record.placement_revision {
+            return Err(refused(Reason::RevisionMismatch));
+        }
+        let members = self.members(&swarm)?.ok_or_else(not_found)?;
+        let intents = self.store.intents(&swarm)?;
+        let placement = placement_core(&p.placement);
+        let mut seen_members = BTreeSet::new();
+        let mut seen_keys = BTreeSet::new();
+        let mut planned = Vec::with_capacity(p.rebind.len());
+        for e in &p.rebind {
+            let member = e.member_id.0.clone();
+            if !seen_members.insert(member.clone()) || !seen_keys.insert(e.replay_key.0.clone()) {
+                return Err(invalid("rebind names a member or replay_key twice"));
+            }
+            if members.policy.member(&member).is_none() && !members.latest.contains_key(&member) {
+                return Err(not_found());
+            }
+            let (session, generation) = self.current_of(&swarm, &members, &member)?;
+            let session = session
+                .filter(|s| pin(s) == pin_of(&e.expected_session))
+                .ok_or_else(|| refused(Reason::RevisionMismatch))?;
+            if replay_in_use(&intents, &e.replay_key.0) {
+                return Err(refused(Reason::ReplayKeyInUse));
+            }
+            self.intent_caps(&intents, Some(&member))?;
+            planned.push((member, generation, session, e.replay_key.0.clone()));
+        }
+        let open = intents.iter().filter(|i| i.is_open() && !i.exempt).count();
+        if open.saturating_add(planned.len()) > MAX_INTENTS_PER_SWARM {
+            return Err(self.busy());
+        }
+        let mut write = LifecycleWrite::new(swarm, now, record.lineage_revision);
+        let mut seq = next_seq(&intents)?;
+        for (member, generation, session, replay_key) in planned {
+            let mut spec = Spec::new(IntentKind::Rebind, IntentOrigin::Placement, replay_key);
+            spec.member = Some(member);
+            spec.generation = generation;
+            spec.expected_session = Some(pin(&session));
+            spec.placement = Some(placement.clone());
+            let intent = self.issue(spec, swarm, seq, now)?;
+            seq = seq.checked_add(1).ok_or(KernelError::Internal)?;
+            write.intents.push(IntentUpsert {
+                intent,
+                expected: None,
+            });
+        }
+        let revision = record
+            .placement_revision
+            .checked_add(1)
+            .ok_or(KernelError::Internal)?;
+        write.placement = Some(PlacementWrite {
+            expected: record.placement_revision,
+            placement,
+        });
+        let issued = member_intents(&write);
+        let result = to_object(&PlacementChangeResult {
+            placement_revision: uint(revision)?,
+            intents: issued,
+        })?;
+        write.audit.push(audit(
+            "placement.change",
+            format!(
+                "placement_revision {revision} rebind {} by {operator}",
+                p.rebind.len()
+            ),
+        ));
+        write.operation = Some(self.operation(key, digest, &result)?);
+        self.commit_lifecycle_write(write)?;
+        Ok((result, Vec::new()))
+    }
+
+    // ------------------------------------------------------------ Apply plan
+
+    /// The Apply plan of a `kernel` `policy.commit` (SPEC §14.8), added to `write`
+    /// (which already holds the `parent_removed` cascade). Checks every entry before
+    /// issuing anything: `plan_invalid`, then `plan_incomplete`, then `member_busy`,
+    /// `replay_key_in_use` and the caps.
+    #[allow(clippy::too_many_lines)]
+    pub(crate) fn apply_plan(
+        &mut self,
+        write: &mut LifecycleWrite,
+        members: Option<&Members>,
+        next: &Policy,
+        p: &PolicyCommitParams,
+    ) -> Result<(), KernelError> {
+        let swarm = write.swarm;
+        let now = write.at;
+        let plan = p
+            .plan
+            .as_ref()
+            .ok_or_else(|| refused(Reason::PlanInvalid))?;
+        let restore = p.workspace.is_some();
+        // 1. Shape: one entry per member, unique replay keys, no archive/reset in a
+        // Restore.
+        let mut keys: BTreeSet<&ReplayKey> = BTreeSet::new();
+        let mut planned: BTreeSet<&MemberId> = BTreeSet::new();
+        for e in plan {
+            if !planned.insert(&e.member_id.0) || !keys.insert(&e.replay_key.0) {
+                return Err(refused(Reason::PlanInvalid));
+            }
+            if restore && e.action != PlanAction::Create {
+                return Err(refused(Reason::PlanInvalid));
+            }
+        }
+        for extra in [
+            p.publication.as_ref().map(|x| &x.replay_key.0),
+            p.workspace.as_ref().map(|x| &x.replay_key.0),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if !keys.insert(extra) {
+                return Err(refused(Reason::PlanInvalid));
+            }
+        }
+        // 2. Each entry against the current sessions and the new policy.
+        let current_policy = members.map(|m| m.policy.clone());
+        let mut sessions: BTreeMap<MemberId, SessionRecord> = BTreeMap::new();
+        for s in self.store.current_sessions(&swarm)? {
+            sessions.insert(s.member.clone(), s);
+        }
+        let in_current = |id: &MemberId| {
+            current_policy
+                .as_ref()
+                .is_some_and(|c| c.member(id).is_some())
+        };
+        for e in plan {
+            let id = &e.member_id.0;
+            let kept = next.member(id).is_some();
+            let session = sessions.get(id).filter(|_| in_current(id));
+            let ok = match e.action {
+                PlanAction::Create => kept && session.is_none(),
+                PlanAction::Reset => {
+                    kept && session.is_some_and(|s| {
+                        e.expected_session
+                            .as_ref()
+                            .is_some_and(|x| pin(s) == pin_of(x))
+                    })
+                }
+                PlanAction::Archive => {
+                    (kept || in_current(id))
+                        && session.is_some_and(|s| {
+                            e.expected_session
+                                .as_ref()
+                                .is_some_and(|x| pin(s) == pin_of(x))
+                        })
+                }
+            };
+            if !ok {
+                return Err(refused(Reason::PlanInvalid));
+            }
+        }
+        // 3. Every removed configured member with a current session is archived.
+        if let Some(current) = &current_policy {
+            for m in current.members() {
+                let removed = next.member(&m.id).is_none();
+                let archived = plan
+                    .iter()
+                    .any(|e| e.action == PlanAction::Archive && e.member_id.0 == m.id);
+                if removed && sessions.contains_key(&m.id) && !archived {
+                    return Err(refused(Reason::PlanIncomplete));
+                }
+            }
+        }
+        // 4. Busy members, replay keys in use, caps.
+        let intents = self.store.intents(&swarm)?;
+        let closing: BTreeSet<IntentId> =
+            write.intents.iter().map(|u| u.intent.intent_id).collect();
+        let open: Vec<&Intent> = intents
+            .iter()
+            .filter(|i| i.is_open() && !closing.contains(&i.intent_id))
+            .collect();
+        if plan.iter().any(|e| {
+            open.iter()
+                .any(|i| i.member.as_ref() == Some(&e.member_id.0))
+        }) {
+            return Err(refused(Reason::MemberBusy));
+        }
+        let pending_new: Vec<&Intent> = write
+            .intents
+            .iter()
+            .filter(|u| u.expected.is_none())
+            .map(|u| &u.intent)
+            .collect();
+        if keys.iter().any(|k| {
+            open.iter().any(|i| i.replay_key == **k)
+                || pending_new.iter().any(|i| i.replay_key == **k)
+        }) {
+            return Err(refused(Reason::ReplayKeyInUse));
+        }
+        let extra = plan
+            .len()
+            .saturating_add(usize::from(p.publication.is_some()))
+            .saturating_add(usize::from(p.workspace.is_some()));
+        let counted = open.iter().filter(|i| !i.exempt).count();
+        if counted.saturating_add(extra) > MAX_INTENTS_PER_SWARM {
+            return Err(self.busy());
+        }
+        // 5. Issue: workspace, publication, then the entries in plan order.
+        let mut seq = next_seq(&intents)?;
+        if let Some(max) = pending_new.iter().map(|i| i.seq).max() {
+            seq = seq.max(max.checked_add(1).ok_or(KernelError::Internal)?);
+        }
+        let origin = if restore {
+            IntentOrigin::Restore
+        } else {
+            IntentOrigin::Apply
+        };
+        let mut roots: Vec<IntentId> = Vec::new();
+        if let Some(w) = &p.workspace {
+            let mut spec = Spec::new(
+                IntentKind::Workspace,
+                IntentOrigin::Restore,
+                w.replay_key.0.clone(),
+            );
+            spec.project_ref = Some(w.project_ref.as_str().to_owned());
+            let intent = self.issue(spec, swarm, bump(&mut seq)?, now)?;
+            roots.push(intent.intent_id);
+            write.intents.push(IntentUpsert {
+                intent,
+                expected: None,
+            });
+        }
+        if let Some(pb) = &p.publication {
+            let mut spec = Spec::new(IntentKind::Publish, origin, pb.replay_key.0.clone());
+            spec.publication_digest = Some(digest_bytes(&pb.publication_digest)?);
+            spec.depends_on = roots.clone();
+            let intent = self.issue(spec, swarm, bump(&mut seq)?, now)?;
+            roots.push(intent.intent_id);
+            write.intents.push(IntentUpsert {
+                intent,
+                expected: None,
+            });
+        }
+        for e in plan {
+            write.intents.push(IntentUpsert {
+                intent: self.plan_intent(
+                    e,
+                    &sessions,
+                    &roots,
+                    origin,
+                    swarm,
+                    bump(&mut seq)?,
+                    now,
+                )?,
+                expected: None,
+            });
+        }
+        write.audit.push(audit(
+            "policy.plan",
+            format!(
+                "entries {} publication {} workspace {}",
+                plan.len(),
+                p.publication.is_some(),
+                restore
+            ),
+        ));
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn plan_intent(
+        &self,
+        e: &PlanEntryWire,
+        sessions: &BTreeMap<MemberId, SessionRecord>,
+        roots: &[IntentId],
+        origin: IntentOrigin,
+        swarm: SwarmId,
+        seq: u64,
+        now: WallMs,
+    ) -> Result<Intent, KernelError> {
+        let kind = match e.action {
+            PlanAction::Create => IntentKind::Create,
+            PlanAction::Reset => IntentKind::Reset,
+            PlanAction::Archive => IntentKind::Archive,
+        };
+        let mut spec = Spec::new(kind, origin, e.replay_key.0.clone());
+        spec.member = Some(e.member_id.0.clone());
+        if let (Some(l), Some(pr)) = (&e.launch_digest, &e.prompt_digest) {
+            spec.launch = Some(LaunchDigests {
+                launch: digest_bytes(l)?,
+                prompt: digest_bytes(pr)?,
+            });
+        }
+        let session = sessions.get(&e.member_id.0);
+        match e.action {
+            // Every create and reset waits for the publication (and the Workspace).
+            PlanAction::Create | PlanAction::Reset => spec.depends_on = roots.to_vec(),
+            PlanAction::Archive => spec.binding = session.map(|s| s.binding.clone()),
+        }
+        if e.action != PlanAction::Create {
+            spec.expected_session = session.map(pin);
+        }
+        self.issue(spec, swarm, seq, now)
+    }
+
+    // ------------------------------------------------------------ bind supersession
+
+    /// A bind that replaces `previous` (SPEC §14.7 revocation): the member's other
+    /// open intents pinned to it are superseded inside `write`. `pending` ones are
+    /// `cancelled`; a `dispatching` `reset` or `rebind` is `failed` with a `cleanup`
+    /// intent under its `replay_key`; a `dispatching` `archive` continues.
+    pub(crate) fn supersede_pinned(
+        &self,
+        write: &mut LifecycleWrite,
+        previous: &SessionRecord,
+        completing: &IntentId,
+        now: WallMs,
+    ) -> Result<(), KernelError> {
+        let old = pin(previous);
+        let intents = self.store.intents(&write.swarm)?;
+        let mut seq = next_seq(&intents)?;
+        for i in &intents {
+            if i.intent_id == *completing || !i.is_open() || i.expected_session != Some(old) {
+                continue;
+            }
+            match i.state {
+                IntentState::Pending => {
+                    write.intents.push(upsert(
+                        settle(
+                            i,
+                            IntentState::Cancelled,
+                            Some(SettlementReason::Superseded),
+                            now,
+                        ),
+                        i,
+                    ));
+                }
+                IntentState::Dispatching if i.kind.completes_by_bind() => {
+                    write.intents.push(upsert(
+                        settle(
+                            i,
+                            IntentState::Failed,
+                            Some(SettlementReason::Superseded),
+                            now,
+                        ),
+                        i,
+                    ));
+                    let mut spec = Spec::new(
+                        IntentKind::Cleanup,
+                        IntentOrigin::Superseded,
+                        i.replay_key.clone(),
+                    );
+                    spec.member = i.member.clone();
+                    spec.generation = i.generation;
+                    spec.exempt = true;
+                    let cleanup = self.issue(spec, write.swarm, seq, now)?;
+                    seq = seq.checked_add(1).ok_or(KernelError::Internal)?;
+                    write.intents.push(IntentUpsert {
+                        intent: cleanup,
+                        expected: None,
+                    });
+                }
+                _ => continue,
+            }
+            write.audit.push(audit(
+                "intent.superseded",
+                format!(
+                    "intent {} kind {} session {}",
+                    i.intent_id, i.kind, previous.session_id
+                ),
+            ));
+        }
+        Ok(())
+    }
+}

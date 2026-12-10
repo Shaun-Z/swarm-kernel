@@ -80,8 +80,9 @@ impl<S: Store> Service<S> {
             .policy
             .to_core()
             .map_err(|_| invalid("the policy is not valid"))?;
-        // `kernel` Swarms: lineage rules, committed with the policy (SPEC §14.5).
-        let lifecycle = self.kernel_policy_commit(&swarm, &next, &Self::who(caller))?;
+        // `kernel` Swarms: lineage rules and the Apply plan, committed with the
+        // policy (SPEC §14.5, §14.8).
+        let lifecycle = self.kernel_policy_commit(&swarm, &next, &p, &Self::who(caller))?;
         let current = self.store.policy(&swarm)?.map_or(0, |r| r.revision);
         if p.expected_revision.get() != current {
             return Err(KernelError::Conflict("expected_revision is not current"));
@@ -95,6 +96,12 @@ impl<S: Store> Service<S> {
         let result = to_object(&PolicyCommitResult {
             revision: Positive::try_from(revision).map_err(|_| KernelError::Internal)?,
             policy_digest: policy_digest.clone(),
+            lineage_revision: lifecycle
+                .as_ref()
+                .map(|k| Uint53::try_from(k.write.lineage_revision))
+                .transpose()
+                .map_err(|_| KernelError::Internal)?,
+            intents: lifecycle.as_ref().map(|k| k.intents.clone()),
         })?;
         let record = PolicyRecord {
             swarm,
@@ -105,12 +112,12 @@ impl<S: Store> Service<S> {
             committed_at: self.now(),
         };
         let op = self.operation(key, digest, &result)?;
-        if let Some((mut write, deliveries)) = lifecycle {
+        if let Some(kernel) = lifecycle {
+            let mut write = kernel.write;
             write.policy = Some(record);
             write.operation = Some(op);
-            self.store.commit_lifecycle(write)?;
-            self.committed()?;
-            let events = self.committed_events(&deliveries)?;
+            self.commit_lifecycle_write(write)?;
+            let events = self.committed_events(&kernel.deliveries)?;
             return Ok((result, events));
         }
         self.store.commit_policy(record, op)?;

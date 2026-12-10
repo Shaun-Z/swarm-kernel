@@ -522,6 +522,30 @@ fn commit_in(
         )
         .map_err(|e| sql_err(&e))?;
     }
+    if let Some(pw) = &w.placement {
+        let current: i64 = tx
+            .query_row(
+                "SELECT placement_revision FROM swarm_authority WHERE swarm_id = ?1",
+                [w.swarm.to_string()],
+                |r| r.get(0),
+            )
+            .map_err(|e| sql_err(&e))?;
+        let next = pw.expected.checked_add(1).ok_or(StoreError::Exhausted)?;
+        if current != int(pw.expected)? {
+            return Err(StoreError::Conflict);
+        }
+        tx.execute(
+            "UPDATE swarm_authority SET placement_revision = ?2, placement_project = ?3,
+               placement_workspace = ?4 WHERE swarm_id = ?1",
+            params![
+                w.swarm.to_string(),
+                int(next)?,
+                pw.placement.project_ref.as_str(),
+                pw.placement.workspace_ref.as_str()
+            ],
+        )
+        .map_err(|e| sql_err(&e))?;
+    }
     faults.check(points::LIFECYCLE_AFTER_ROWS)?;
     apply_transitions(tx, faults, &w.deliveries)?;
     faults.check(points::LIFECYCLE_AFTER_DELIVERIES)?;

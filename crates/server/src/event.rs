@@ -10,6 +10,11 @@ use swarm_kernel_proto::wire::MessageStateParams;
 pub enum Event {
     /// To every connection of `driver`: `driver.lease` has work.
     DeliveryAvailable { driver: DriverId },
+    /// To one attached Driver connection that declared the `lifecycle` capability:
+    /// `driver.intents` has work (SPEC §14.7).
+    LifecycleAvailable {
+        connection: crate::caller::ConnectionId,
+    },
     /// To operator connections scoped to `swarm`, and to `driver`, the driver that
     /// attested the sender.
     MessageState {

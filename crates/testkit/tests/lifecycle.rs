@@ -1,4 +1,4 @@
-//! Kernel-owned member lifecycle (SPEC §14.3–§14.7, P3-9a) through the phase-3 step
+//! Kernel-owned member lifecycle (SPEC §14.3–§14.8, P3-9a/9b) through the phase-3 step
 //! runner, on both store backends. The verifier's language-neutral vectors live in
 //! `protocol/vectors/{member,intent}/`; these are the implementation's own.
 
@@ -530,9 +530,11 @@ mod tests {
             .as_array_mut()
             .unwrap()
             .retain(|m| m["member_id"] != "alice");
+        // The removed `alice` has a current session: the plan archives it (§14.8).
         let commit = |op: &str, policy: &Value, rev: u64| {
             json!({"swarm_id": SWARM, "expected_revision": rev, "digest": d("dd"), "policy": policy,
-                "operation_id": op})
+                "operation_id": op, "plan": [{"action": "archive", "member_id": "alice",
+                    "expected_session": {"session_id": ALICE, "epoch": 1}, "replay_key": "rk-arch-alice"}]})
         };
         f["grants"] = json!([
             {"operator": "operator", "kind": "operation", "method": "policy.commit", "swarm_id": SWARM,
@@ -548,7 +550,7 @@ mod tests {
             json!({
                 "step_expectations": [
                     {"name": "gen", "error_code": "invalid_params", "error_reason": "generated_member_in_policy"},
-                    {"name": "rm", "result_fields": {"revision": 2}}
+                    {"name": "rm", "result_fields": {"revision": 2, "lineage_revision": 2}}
                 ],
                 "lineage": {"kid": {"state": "active"}, "grandkid": {"state": "admitted"},
                     "ak": {"state": "terminated", "terminated_reason": "parent_removed"}},
@@ -706,5 +708,393 @@ mod tests {
                 expected,
             );
         }
+    }
+
+    // ---------------------------------------------------------------- P3-9b
+
+    const BOB: &str = "sess_1123456789ABCDEFGHJKMNPQRS";
+    const I1: &str = "int_1123456789ABCDEFGHJKMNPQRS";
+    const I2: &str = "int_2123456789ABCDEFGHJKMNPQRS";
+    const I3: &str = "int_3123456789ABCDEFGHJKMNPQRS";
+    const I4: &str = "int_4123456789ABCDEFGHJKMNPQRS";
+
+    /// Adds `passphrases` and a single-use grant for `params` (§12.4: every
+    /// operator needs one for a gated method on a `kernel` Swarm). `intent.resolve`
+    /// names no Swarm, so its grant has none.
+    fn grant(f: &mut Value, method: &str, params: &Value) {
+        f["passphrases"] = json!(["operator"]);
+        let mut g = json!({"operator": "operator", "kind": "operation", "method": method,
+            "operation_id": params["operation_id"].clone(),
+            "request": {"method": method, "params": params}});
+        if params.get("swarm_id").is_some() {
+            g["swarm_id"] = json!(SWARM);
+        }
+        match f.get_mut("grants").and_then(Value::as_array_mut) {
+            Some(list) => list.push(g),
+            None => f["grants"] = json!([g]),
+        }
+    }
+
+    fn report(name: &str, intent: Value, lease_epoch: u64, outcome: Value) -> Value {
+        let mut params = json!({"lease_epoch": lease_epoch, "outcome": outcome});
+        match intent {
+            Value::String(id) if id.starts_with("int_") => params["intent_id"] = json!(id),
+            path => params["use_results"] = json!({"intent_id": path}),
+        }
+        json!({"name": name, "connection": "w", "caller": "driver_a",
+            "method": "driver.intent_report", "params": params})
+    }
+
+    /// The Apply plan (§14.8): `plan_invalid` (absent plan, create over a session,
+    /// a stale pin), `plan_incomplete`, then one commit issuing the publication and
+    /// every member intent; creates and resets wait for the publication, `done`
+    /// reports and bind complete them, and `lifecycle.available` is paced.
+    #[test]
+    fn the_apply_plan_checks_everything_then_issues_it_in_one_commit() {
+        let mut f = fixture();
+        let mut next = f["policy"].clone();
+        let members = next["members"].as_array_mut().unwrap();
+        members.retain(|m| m["member_id"] != "bob");
+        members.push(json!({"member_id": "carol", "role_id": "worker", "provider": "codex"}));
+        let create = |m: &str| {
+            json!({"action": "create", "member_id": m,
+            "launch_digest": d("bb"), "prompt_digest": d("cc"), "replay_key": format!("rk-c-{m}")})
+        };
+        let archive_bob = |epoch: u64| {
+            json!({"action": "archive", "member_id": "bob",
+            "expected_session": {"session_id": BOB, "epoch": epoch}, "replay_key": "rk-a-bob"})
+        };
+        let reset_alice_again = || {
+            json!({"action": "reset", "member_id": "alice",
+            "expected_session": {"session_id": ALICE, "epoch": 1},
+            "launch_digest": d("bb"), "prompt_digest": d("cc"), "replay_key": "rk-r-alice"})
+        };
+        let reset_alice = reset_alice_again();
+        let commit = |op: &str, plan: Option<Value>| {
+            let mut c = json!({"swarm_id": SWARM, "expected_revision": 1, "digest": d("dd"),
+                "policy": next, "operation_id": op});
+            if let Some(plan) = plan {
+                c["plan"] = plan;
+                c["publication"] = json!({"publication_digest": d("ee"), "replay_key": "rk-pub"});
+            }
+            c
+        };
+        let steps_params = [
+            ("no_plan", commit("op-1", None)),
+            ("incomplete", commit("op-2", Some(json!([create("carol")])))),
+            (
+                "over_session",
+                commit(
+                    "op-3",
+                    Some(json!([create("carol"), archive_bob(1), create("alice")])),
+                ),
+            ),
+            (
+                "stale_pin",
+                commit("op-4", Some(json!([create("carol"), archive_bob(2)]))),
+            ),
+            (
+                "twice",
+                commit("op-5", Some(json!([create("carol"), create("carol")]))),
+            ),
+            (
+                "ok",
+                commit(
+                    "op-6",
+                    Some(json!([create("carol"), archive_bob(1), reset_alice])),
+                ),
+            ),
+        ];
+        let ok = commit(
+            "op-6",
+            Some(json!([
+                create("carol"),
+                archive_bob(1),
+                reset_alice_again()
+            ])),
+        );
+        let mut steps = Vec::new();
+        for (name, params) in &steps_params {
+            grant(&mut f, "policy.commit", params);
+            steps.push(json!({"name": name, "caller": "operator", "method": "policy.commit", "params": params}));
+        }
+        steps.extend([
+            json!({"name": "retry", "caller": "operator", "method": "policy.commit", "params": ok}),
+            attach(),
+            // Issue order: publish, create carol, archive bob, reset alice; the create
+            // and the reset depend on the publication.
+            lease("l1"),
+            report("pub_done", json!("l1.intents.0.intent_id"), 1, json!({"kind": "done"})),
+            report("archive_placement", json!("l1.intents.1.intent_id"), 1,
+                json!({"kind": "done", "placement": {"project_ref": "p", "workspace_ref": "w"}})),
+            report("archive_done", json!("l1.intents.1.intent_id"), 1, json!({"kind": "done"})),
+            report("archive_repeat", json!("l1.intents.1.intent_id"), 1, json!({"kind": "done"})),
+            lease("l2"),
+            report("create_done", json!("l2.intents.0.intent_id"), 1, json!({"kind": "done"})),
+            json!({"name": "carol_bind", "connection": "w", "caller": "driver_a", "method": "session.bind",
+                "params": {"swarm_id": SWARM, "member_id": "carol",
+                    "binding": {"kind": "paseo", "agent_id": "agent-carol"}, "operation_id": "op-bind-carol",
+                    "use_results": {"intent_id": "l2.intents.0.intent_id"}}}),
+            report("reset_refused", json!("l2.intents.1.intent_id"), 1,
+                json!({"kind": "refused", "retryable": false, "reason": "launch failed"})),
+        ]);
+        run(
+            json!({"fixture": f, "steps": steps}),
+            json!({
+                "step_expectations": [
+                    {"name": "no_plan", "error_code": "invalid_params", "error_reason": "plan_invalid"},
+                    {"name": "incomplete", "error_code": "invalid_params", "error_reason": "plan_incomplete"},
+                    {"name": "over_session", "error_code": "invalid_params", "error_reason": "plan_invalid"},
+                    {"name": "stale_pin", "error_code": "invalid_params", "error_reason": "plan_invalid"},
+                    {"name": "twice", "error_code": "invalid_params", "error_reason": "plan_invalid"},
+                    {"name": "ok", "result_fields": {"revision": 2, "lineage_revision": 0},
+                        "result_has": ["intents"]},
+                    {"name": "retry", "same_result_as": "ok"},
+                    {"name": "pub_done", "result": {"state": "done"}, "events": ["lifecycle.available"]},
+                    {"name": "archive_placement", "error_code": "invalid_params"},
+                    // Paced: at most one `lifecycle.available` per 100 ms.
+                    {"name": "archive_done", "result": {"state": "done"}, "events": []},
+                    {"name": "archive_repeat", "result": {"state": "done"}},
+                    {"name": "create_done", "error_code": "conflict", "error_reason": "bind_required"},
+                    {"name": "carol_bind", "result_has": ["session"], "result_absent": ["revoked"]},
+                    {"name": "reset_refused", "result": {"state": "failed"}}
+                ],
+                "intents_of": {
+                    "carol": [{"kind": "create", "state": "done", "origin": "apply"}],
+                    "bob": [{"kind": "archive", "state": "done", "origin": "apply"}],
+                    "alice": [{"kind": "reset", "state": "failed", "origin": "apply"}]
+                },
+                "intent_counts": {"done": 3, "failed": 1, "pending": 0},
+                "approved_launch": {"carol": {"generation": 0, "launch_digest": d("bb"), "prompt_digest": d("cc")}},
+                "audit_counts": {"policy.plan": 1, "intent.done": 3, "intent.refused": 1}
+            }),
+        );
+    }
+
+    /// `member.reset` (token-only, §14.8) pins the approved launch and the current
+    /// session; its bind revokes the old epoch. `placement.change` (gated) commits
+    /// the placement and one `rebind` per entry.
+    #[test]
+    fn reset_reuses_the_approved_launch_and_placement_change_issues_rebinds() {
+        let mut f = fixture();
+        f["intents"] = json!([{"intent_id": INTENT, "kind": "create", "member_id": "alice",
+            "origin": "apply", "replay_key": "rk-alice", "state": "dispatching", "lease_epoch": 1,
+            "driver_epoch": 1, "launch_digest": d("bb"), "prompt_digest": d("cc")}]);
+        let reset = |op: &str, member: &str, replay: &str, session: Option<Value>| {
+            let mut p = json!({"swarm_id": SWARM, "member_id": member, "replay_key": replay, "operation_id": op});
+            match session {
+                Some(s) => p["expected_session"] = s,
+                None => p["use_results"] = json!({"expected_session": "bind.session"}),
+            }
+            json!({"name": op, "caller": "operator", "method": "member.reset", "params": p})
+        };
+        let placement = |op: &str, revision: u64| {
+            json!({"swarm_id": SWARM,
+            "expected_placement_revision": revision,
+            "placement": {"project_ref": "proj-2", "workspace_ref": "ws-2"},
+            "rebind": [{"member_id": "bob", "expected_session": {"session_id": BOB, "epoch": 1},
+                "replay_key": "rk-rebind-bob"}],
+            "operation_id": op})
+        };
+        grant(&mut f, "placement.change", &placement("op-pc-stale", 5));
+        grant(&mut f, "placement.change", &placement("op-pc", 0));
+        run(
+            json!({"fixture": f, "steps": [
+                attach(),
+                {"name": "bind", "connection": "w", "caller": "driver_a", "method": "session.bind",
+                    "params": {"swarm_id": SWARM, "member_id": "alice",
+                        "binding": {"kind": "paseo", "agent_id": "agent-alice"},
+                        "operation_id": "op-bind", "intent_id": INTENT}},
+                reset("no_launch", "bob", "rk-x", Some(json!({"session_id": BOB, "epoch": 1}))),
+                reset("old_epoch", "alice", "rk-y", Some(json!({"session_id": ALICE, "epoch": 1}))),
+                reset("ghost", "nobody", "rk-z", Some(json!({"session_id": ALICE, "epoch": 1}))),
+                reset("reset", "alice", "rk-reset", None),
+                reset("reset", "alice", "rk-reset", None),
+                reset("key_in_use", "alice", "rk-reset", None),
+                lease("l"),
+                {"name": "rebound", "connection": "w", "caller": "driver_a", "method": "session.bind",
+                    "params": {"swarm_id": SWARM, "member_id": "alice",
+                        "binding": {"kind": "paseo", "agent_id": "agent-alice-2"},
+                        "operation_id": "op-rebound", "use_results": {"intent_id": "reset.intent_id"}}},
+                {"name": "pc_stale", "caller": "operator", "method": "placement.change",
+                    "params": placement("op-pc-stale", 5)},
+                {"name": "pc", "caller": "operator", "method": "placement.change", "params": placement("op-pc", 0)}
+            ]}),
+            json!({
+                "step_expectations": [
+                    {"name": "bind", "result_has": ["session", "revoked"]},
+                    {"name": "no_launch", "error_code": "conflict", "error_reason": "launch_unknown"},
+                    {"name": "old_epoch", "error_code": "conflict", "error_reason": "revision_mismatch"},
+                    {"name": "ghost", "error_code": "not_found"},
+                    {"name": "reset", "result_has": ["intent_id"]},
+                    {"name": "key_in_use", "error_code": "conflict", "error_reason": "replay_key_in_use"},
+                    {"name": "rebound", "result_has": ["session", "revoked"]},
+                    {"name": "pc_stale", "error_code": "conflict", "error_reason": "revision_mismatch"},
+                    {"name": "pc", "result_fields": {"placement_revision": 1}, "result_has": ["intents"]}
+                ],
+                "intents_of": {
+                    "alice": [{"kind": "create", "state": "done"},
+                        {"kind": "reset", "state": "done", "origin": "reset", "lease_epoch": 1}],
+                    "bob": [{"kind": "rebind", "state": "pending", "origin": "placement"}]
+                },
+                "approved_launch": {"alice": {"generation": 0, "launch_digest": d("bb"), "prompt_digest": d("cc")}},
+                "authority": {SWARM: {"placement_revision": 1,
+                    "placement": {"project_ref": "proj-2", "workspace_ref": "ws-2"}}},
+                "audit_counts": {"member.reset": 1, "placement.change": 1}
+            }),
+        );
+    }
+
+    /// `driver.intent_report` rules and dependencies (§14.7): a non-retryable
+    /// refusal fails the intent and cancels its dependents; the terminal rule; a
+    /// stale lease; a closed connection lapses the rest by their lease capability.
+    #[test]
+    fn reports_settle_cascade_and_lapse_by_the_lease_capability() {
+        let mut f = fixture();
+        f["intents"] = json!([
+            {"intent_id": I1, "kind": "publish", "origin": "apply", "replay_key": "rk-pub",
+                "publication_digest": d("ee"), "state": "dispatching", "lease_epoch": 1, "driver_epoch": 1},
+            {"intent_id": I2, "kind": "create", "member_id": "carol", "origin": "apply",
+                "replay_key": "rk-carol", "launch_digest": d("bb"), "prompt_digest": d("cc"),
+                "depends_on": [I1]},
+            {"intent_id": I3, "kind": "archive", "member_id": "bob", "origin": "apply",
+                "replay_key": "rk-bob", "expected_session": {"session_id": BOB, "epoch": 1},
+                "state": "dispatching", "lease_epoch": 1, "driver_epoch": 1, "idempotent": true},
+            {"intent_id": I4, "kind": "archive", "member_id": "alice", "origin": "apply",
+                "replay_key": "rk-alice", "expected_session": {"session_id": ALICE, "epoch": 1},
+                "state": "dispatching", "lease_epoch": 1, "driver_epoch": 1}
+        ]);
+        run(
+            json!({"fixture": f, "steps": [
+                report("not_attached", json!(I1), 1, json!({"kind": "done"})),
+                attach(),
+                report("refused", json!(I1), 1,
+                    json!({"kind": "refused", "retryable": false, "reason": "write failed"})),
+                report("repeat", json!(I1), 1,
+                    json!({"kind": "refused", "retryable": false, "reason": "write failed"})),
+                report("contradicts", json!(I1), 1, json!({"kind": "done"})),
+                report("stale", json!(I3), 2, json!({"kind": "done"})),
+                report("unknown", json!("int_7123456789ABCDEFGHJKMNPQRS"), 1, json!({"kind": "done"})),
+                {"name": "close", "close": "w"}
+            ]}),
+            json!({
+                "step_expectations": [
+                    {"name": "not_attached", "error_code": "conflict", "error_reason": "not_attached"},
+                    {"name": "refused", "result": {"state": "failed"}},
+                    {"name": "repeat", "result": {"state": "failed"}},
+                    {"name": "contradicts", "error_code": "conflict"},
+                    {"name": "stale", "error_code": "stale_lease"},
+                    {"name": "unknown", "error_code": "not_found"}
+                ],
+                "intents_of": {
+                    "carol": [{"kind": "create", "state": "cancelled", "reason": "dependency_failed"}],
+                    "bob": [{"kind": "archive", "state": "pending", "outcome_unknown": true}],
+                    "alice": [{"kind": "archive", "state": "uncertain", "outcome_unknown": true}]
+                },
+                "audit_counts": {"intent.refused": 1, "intent.dependency_failed": 1, "intent.lapsed": 2}
+            }),
+        );
+    }
+
+    /// A lease that ends without a report lapses after the lease TTL; reconcile
+    /// evidence settles open leases; `intent.resolve` (gated) and `intent.list`.
+    #[test]
+    fn lease_ttl_reconcile_resolve_and_list() {
+        let mut f = fixture();
+        f["intents"] = json!([
+            {"intent_id": I1, "kind": "archive", "member_id": "bob", "origin": "apply",
+                "replay_key": "rk-bob", "expected_session": {"session_id": BOB, "epoch": 1}},
+            {"intent_id": I2, "kind": "archive", "member_id": "alice", "origin": "apply",
+                "replay_key": "rk-alice", "expected_session": {"session_id": ALICE, "epoch": 1}},
+            {"intent_id": I3, "kind": "publish", "origin": "apply", "replay_key": "rk-pub",
+                "publication_digest": d("ee")}
+        ]);
+        let resolve = |op: &str, id: &str, action: &str, accept: Option<bool>| {
+            let mut p = json!({"intent_id": id, "action": action, "operation_id": op});
+            if let Some(a) = accept {
+                p["accept_duplicate"] = json!(a);
+            }
+            p
+        };
+        let calls = [
+            ("pending_closed", resolve("op-r1", I3, "retry", None)),
+            ("needs_accept", resolve("op-r2", I1, "retry", None)),
+            ("retry", resolve("op-r3", I1, "retry", Some(true))),
+            ("abandon", resolve("op-r4", I2, "abandon", None)),
+        ];
+        for (_, params) in &calls {
+            grant(&mut f, "intent.resolve", params);
+        }
+        let mut steps = vec![
+            attach(),
+            lease("l"),
+            // The publication's lease reconciles as `done`; the archives lapse after
+            // the lease TTL (not idempotent: `uncertain`).
+            json!({"name": "reconcile", "connection": "w", "caller": "driver_a", "method": "driver.reconcile",
+                "params": {"sessions": [], "deliveries": [],
+                    "intents": [{"intent_id": I3, "lease_epoch": 1, "evidence": "done"},
+                        {"intent_id": I3, "lease_epoch": 1, "evidence": "refused"}]}}),
+            json!({"name": "early", "tick": true, "advance_ms": 119_999}),
+            json!({"name": "ttl", "tick": true, "advance_ms": 1}),
+        ];
+        for (name, params) in &calls {
+            steps.push(json!({"name": name, "caller": "operator", "method": "intent.resolve", "params": params}));
+        }
+        steps.extend([
+            json!({"name": "list", "caller": "operator", "method": "intent.list",
+                "params": {"swarm_id": SWARM, "limit": 1}}),
+            json!({"name": "list_2", "caller": "operator", "method": "intent.list",
+                "params": {"swarm_id": SWARM, "limit": 1, "use_cursor_from": "list"}}),
+            json!({"name": "list_member", "caller": "driver_a", "method": "intent.list",
+                "params": {"swarm_id": SWARM, "member_id": "alice", "state": "failed"}}),
+        ]);
+        run(
+            json!({"fixture": f, "steps": steps}),
+            json!({
+                "step_expectations": [
+                    {"name": "reconcile", "result": {"resolved": [], "stale_sessions": []}},
+                    {"name": "pending_closed", "error_code": "conflict", "error_reason": "intent_closed"},
+                    {"name": "needs_accept", "error_code": "conflict", "error_reason": "accept_duplicate_required"},
+                    {"name": "retry", "result": {"state": "pending"}},
+                    {"name": "abandon", "result": {"state": "failed"}},
+                    {"name": "list", "result_has": ["intents", "next_cursor", "as_of"]},
+                    {"name": "list_2", "result_has": ["intents", "as_of"]},
+                    {"name": "list_member", "result_has": ["intents", "as_of"], "result_absent": ["next_cursor"]}
+                ],
+                "intents_of": {
+                    "bob": [{"kind": "archive", "state": "pending", "outcome_unknown": true, "lease_epoch": 1}],
+                    "alice": [{"kind": "archive", "state": "failed", "outcome_unknown": true}]
+                },
+                "intent_counts": {"done": 1, "pending": 1, "failed": 1, "uncertain": 0},
+                "audit_counts": {"intent.reconcile": 1, "intent.lapsed": 2, "intent.resolve": 2}
+            }),
+        );
+    }
+
+    /// A plan or `placement.change` on a native Swarm is refused; `intent.*`,
+    /// `member.reset` and `placement.change` are kernel-only.
+    #[test]
+    fn plans_and_intent_methods_are_refused_on_native_swarms() {
+        let mut f = fixture();
+        f.as_object_mut().unwrap().remove("authority");
+        let commit = json!({"swarm_id": SWARM, "expected_revision": 1, "digest": d("dd"),
+            "policy": f["policy"].clone(), "operation_id": "op-native", "plan": []});
+        run(
+            json!({"fixture": f, "steps": [
+                {"name": "plan", "caller": "operator", "method": "policy.commit", "params": commit},
+                {"name": "list", "caller": "operator", "method": "intent.list", "params": {"swarm_id": SWARM}},
+                {"name": "reset", "caller": "operator", "method": "member.reset",
+                    "params": {"swarm_id": SWARM, "member_id": "alice",
+                        "expected_session": {"session_id": ALICE, "epoch": 1}, "replay_key": "rk", "operation_id": "op"}},
+                {"name": "report", "caller": "driver_a", "method": "driver.intent_report",
+                    "params": {"intent_id": INTENT, "lease_epoch": 1, "outcome": {"kind": "done"}}}
+            ]}),
+            json!({"step_expectations": [
+                {"name": "plan", "error_code": "invalid_params"},
+                {"name": "list", "error_code": "conflict", "error_reason": "not_kernel_primary"},
+                {"name": "reset", "error_code": "conflict", "error_reason": "not_kernel_primary"},
+                {"name": "report", "error_code": "not_found"}
+            ]}),
+        );
     }
 }

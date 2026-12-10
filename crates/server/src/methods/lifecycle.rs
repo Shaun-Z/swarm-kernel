@@ -25,7 +25,7 @@ use swarm_kernel_core::lineage::{
     TerminationReason,
 };
 use swarm_kernel_core::policy::{Grant, Policy};
-use swarm_kernel_core::traits::{PolicyRecord, SessionRecord, TransitionWrite, WallMs};
+use swarm_kernel_core::traits::{PolicyRecord, SessionRecord, WallMs};
 use swarm_kernel_proto::authority::PlacementWire;
 use swarm_kernel_proto::canonical;
 use swarm_kernel_proto::envelope::Method;
@@ -51,27 +51,27 @@ use crate::service::{Service, Store, audit, holder_traits, invalid, not_found, t
 
 // ------------------------------------------------------------------ helpers
 
-fn refused(reason: Reason) -> KernelError {
+pub(super) fn refused(reason: Reason) -> KernelError {
     KernelError::Refused(reason)
 }
 
-fn corrupt<E>(_: E) -> KernelError {
+pub(super) fn corrupt<E>(_: E) -> KernelError {
     KernelError::CorruptStore
 }
 
-fn internal<E>(_: E) -> KernelError {
+pub(super) fn internal<E>(_: E) -> KernelError {
     KernelError::Internal
 }
 
-fn uint(value: u64) -> Result<Uint53, KernelError> {
+pub(super) fn uint(value: u64) -> Result<Uint53, KernelError> {
     Uint53::try_from(value).map_err(corrupt)
 }
 
-fn positive(value: u64) -> Result<Positive, KernelError> {
+pub(super) fn positive(value: u64) -> Result<Positive, KernelError> {
     Positive::try_from(value).map_err(corrupt)
 }
 
-fn digest_bytes(d: &Digest) -> Result<[u8; 32], KernelError> {
+pub(super) fn digest_bytes(d: &Digest) -> Result<[u8; 32], KernelError> {
     d.to_bytes().ok_or_else(|| invalid("a digest is not valid"))
 }
 
@@ -121,22 +121,22 @@ fn is_pending(p: &Proposal, now: WallMs) -> bool {
     p.state == ProposalState::Pending && now.0 < p.expires_at.0
 }
 
-fn next_seq(intents: &[Intent]) -> Result<u64, KernelError> {
+pub(super) fn next_seq(intents: &[Intent]) -> Result<u64, KernelError> {
     match intents.iter().map(|i| i.seq).max() {
         None => Ok(1),
         Some(seq) => seq.checked_add(1).ok_or(KernelError::Internal),
     }
 }
 
-fn replay_in_use(intents: &[Intent], key: &ReplayKey) -> bool {
+pub(super) fn replay_in_use(intents: &[Intent], key: &ReplayKey) -> bool {
     intents.iter().any(|i| i.is_open() && i.replay_key == *key)
 }
 
-fn after(now: WallMs, ms: u64) -> WallMs {
+pub(super) fn after(now: WallMs, ms: u64) -> WallMs {
     WallMs(now.0.saturating_add(ms))
 }
 
-fn session_wire(id: SessionId, epoch: u64) -> Result<SessionRef, KernelError> {
+pub(super) fn session_wire(id: SessionId, epoch: u64) -> Result<SessionRef, KernelError> {
     session_ref(id, epoch).ok_or(KernelError::Internal)
 }
 
@@ -235,7 +235,7 @@ struct Settled {
 }
 
 impl<S: Store> Service<S> {
-    fn busy(&self) -> KernelError {
+    pub(super) fn busy(&self) -> KernelError {
         KernelError::Busy {
             retry_after_ms: self.config.busy_retry_after_ms,
         }
@@ -243,7 +243,7 @@ impl<S: Store> Service<S> {
 
     /// The authority record of a `kernel` Swarm (re-checked inside the method; the
     /// gate already refused the others).
-    fn kernel_record(&self, swarm: &SwarmId) -> Result<AuthorityRecord, KernelError> {
+    pub(super) fn kernel_record(&self, swarm: &SwarmId) -> Result<AuthorityRecord, KernelError> {
         let record = self.authority_of(swarm)?;
         if record.is_kernel() {
             Ok(record)
@@ -290,7 +290,7 @@ impl<S: Store> Service<S> {
     }
 
     /// The §14.7 intent caps for one more intent (for `member`, when named).
-    fn intent_caps(
+    pub(super) fn intent_caps(
         &self,
         intents: &[Intent],
         member: Option<&MemberId>,
@@ -344,7 +344,7 @@ impl<S: Store> Service<S> {
         })
     }
 
-    fn new_intent_id(&self) -> Result<IntentId, KernelError> {
+    pub(super) fn new_intent_id(&self) -> Result<IntentId, KernelError> {
         IntentId::generate(self.random.as_ref()).map_err(internal)
     }
 
@@ -494,8 +494,7 @@ impl<S: Store> Service<S> {
                 ),
             ));
             write.operation = Some(self.operation(key, digest, &result)?);
-            self.store.commit_lifecycle(write)?;
-            self.committed()?;
+            self.commit_lifecycle_write(write)?;
             return Ok((result, Vec::new()));
         }
         // 5. Hard caps.
@@ -605,8 +604,7 @@ impl<S: Store> Service<S> {
             result
         };
         write.operation = Some(self.operation(key, digest, &result)?);
-        self.store.commit_lifecycle(write)?;
-        self.committed()?;
+        self.commit_lifecycle_write(write)?;
         Ok((result, Vec::new()))
     }
 
@@ -723,8 +721,7 @@ impl<S: Store> Service<S> {
             expected: None,
         });
         write.operation = Some(self.operation(key, digest, &result)?);
-        self.store.commit_lifecycle(write)?;
-        self.committed()?;
+        self.commit_lifecycle_write(write)?;
         Ok((result, Vec::new()))
     }
 
@@ -766,8 +763,7 @@ impl<S: Store> Service<S> {
         ));
         write.proposals.push(rejected);
         write.operation = Some(self.operation(key, digest, &result)?);
-        self.store.commit_lifecycle(write)?;
-        self.committed()?;
+        self.commit_lifecycle_write(write)?;
         Ok((result, Vec::new()))
     }
 
@@ -881,8 +877,7 @@ impl<S: Store> Service<S> {
         ));
         write.operation = Some(self.operation(key, digest, &result)?);
         let deliveries = write.deliveries.clone();
-        self.store.commit_lifecycle(write)?;
-        self.committed()?;
+        self.commit_lifecycle_write(write)?;
         let events = self.committed_events(&deliveries)?;
         Ok((result, events))
     }
@@ -1110,10 +1105,16 @@ impl<S: Store> Service<S> {
         &mut self,
         swarm: &SwarmId,
         next: &Policy,
+        p: &swarm_kernel_proto::wire::PolicyCommitParams,
         by: &str,
-    ) -> Result<Option<(LifecycleWrite, Vec<TransitionWrite>)>, KernelError> {
+    ) -> Result<Option<super::intents::KernelCommit>, KernelError> {
         let record = self.authority_of(swarm)?;
         if !record.is_kernel() {
+            // The plan exists only on `kernel` Swarms (§14.8): 0.1/0.2 behaviour is
+            // unchanged elsewhere.
+            if p.has_plan_fields() {
+                return Err(invalid("plan is refused on a native Swarm"));
+            }
             return Ok(None);
         }
         if next.has_generated_members() {
@@ -1121,46 +1122,52 @@ impl<S: Store> Service<S> {
         }
         let now = self.now();
         let mut write = LifecycleWrite::new(*swarm, now, record.lineage_revision);
-        let Some(members) = self.members(swarm)? else {
-            return Ok(Some((write, Vec::new())));
-        };
-        let effective = members.effective();
-        let mut targets: Vec<(u32, MemberId)> = Vec::new();
-        for removed in members
-            .policy
-            .members()
-            .filter(|m| next.member(&m.id).is_none())
-        {
-            for id in effective.descendants(&removed.id) {
-                let depth = effective.depth(&id).unwrap_or(0);
-                if !targets.iter().any(|(_, t)| *t == id) {
-                    targets.push((depth, id));
+        let members = self.members(swarm)?;
+        if let Some(members) = &members {
+            let effective = members.effective();
+            let mut targets: Vec<(u32, MemberId)> = Vec::new();
+            for removed in members
+                .policy
+                .members()
+                .filter(|m| next.member(&m.id).is_none())
+            {
+                for id in effective.descendants(&removed.id) {
+                    let depth = effective.depth(&id).unwrap_or(0);
+                    if !targets.iter().any(|(_, t)| *t == id) {
+                        targets.push((depth, id));
+                    }
                 }
             }
+            // A lineage member whose ID the new policy adopts stays in the lineage
+            // until terminated; it is shadowed by the policy member (§14.3).
+            targets.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            let targets: Vec<(MemberId, TerminationReason)> = targets
+                .into_iter()
+                .map(|(_, id)| (id, TerminationReason::ParentRemoved))
+                .collect();
+            self.settle_terminations(
+                &mut write,
+                members,
+                &targets,
+                IntentOrigin::ParentRemoved,
+                by,
+                now,
+                false,
+            )?;
         }
-        // A lineage member whose ID the new policy adopts stays in the lineage until
-        // terminated; it is shadowed by the policy member (§14.3).
-        targets.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-        let targets: Vec<(MemberId, TerminationReason)> = targets
-            .into_iter()
-            .map(|(_, id)| (id, TerminationReason::ParentRemoved))
-            .collect();
-        self.settle_terminations(
-            &mut write,
-            &members,
-            &targets,
-            IntentOrigin::ParentRemoved,
-            by,
-            now,
-            false,
-        )?;
+        self.apply_plan(&mut write, members.as_ref(), next, p)?;
         let deliveries = write.deliveries.clone();
-        Ok(Some((write, deliveries)))
+        let intents = super::intents::member_intents(&write);
+        Ok(Some(super::intents::KernelCommit {
+            write,
+            deliveries,
+            intents,
+        }))
     }
 
     // ------------------------------------------------------------ reads
 
-    fn as_of(
+    pub(super) fn as_of(
         &self,
         record: &AuthorityRecord,
         policy_revision: u64,
@@ -1355,7 +1362,19 @@ impl<S: Store> Service<S> {
                 "intent.leased",
                 format!("driver_epoch {epoch} intents {}", ids.join(",")),
             ));
+            let timers: Vec<(IntentId, u64)> = write
+                .intents
+                .iter()
+                .map(|u| (u.intent.intent_id, u.intent.lease_epoch))
+                .collect();
             self.store.commit_lifecycle(write)?;
+            // Lease TTL as §8: a lease that ends without a report lapses.
+            let deadline = swarm_kernel_core::traits::MonoMs(
+                self.mono().0.saturating_add(self.config.lease_ttl_ms),
+            );
+            for (id, lease_epoch) in timers {
+                self.intent_leases.insert(id, (lease_epoch, deadline));
+            }
             self.committed()?;
         }
         Ok((
@@ -1457,6 +1476,10 @@ impl<S: Store> Service<S> {
                 launch,
             });
         }
+        // The replaced session's other pinned intents are revoked (§14.7).
+        if let Some(prev) = &previous {
+            self.supersede_pinned(&mut write, prev, &intent_id, now)?;
+        }
         let mut done = intent.clone();
         done.state = IntentState::Done;
         done.settled_at = Some(now);
@@ -1482,8 +1505,7 @@ impl<S: Store> Service<S> {
             binding: serde_json::to_vec(&p.binding).map_err(internal)?,
         });
         write.operation = Some(self.operation(key, digest, &result)?);
-        self.store.commit_lifecycle(write)?;
-        self.committed()?;
+        self.commit_lifecycle_write(write)?;
         self.mark_available_for(driver);
         Ok((result, Vec::new()))
     }
@@ -1606,7 +1628,7 @@ impl<S: Store> Service<S> {
             });
         }
         let deliveries = write.deliveries.clone();
-        self.store.commit_lifecycle(write)?;
+        self.commit_intents(write)?;
         self.committed_events(&deliveries)
     }
 }

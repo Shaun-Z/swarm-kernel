@@ -45,6 +45,27 @@ separately.
   proposal at depth 16 is allowed; at depth 17 it is `conflict` / `depth_exceeded` (a
   new closed reason). A kernel-made `stop_all` policy revision keeps the old plugin
   `digest`; `policy.get` must return `auto_approve: false` regardless.
+- **Ruling (Lead #1325): retrying a non-idempotent lease without
+  `accept_duplicate` is `conflict` / `accept_duplicate_required`** (a new
+  `error_v0_3` reason). Add it to the 9b `intent-resolve` case; it applies to a
+  retry of an intent whose last lease did not declare `idempotent_lifecycle`.
+- **Ruling (Lead #1325): `plan` is required on a `kernel` Swarm.** The existing
+  9a `policy.commit` vectors that omit it gain `plan: []`; kernel-dev sends the
+  exact vector list with the 9b HANDOFF. This is a vector amendment, not a
+  relaxation of the plan validation cases in §5.
+- **Ruling (Lead #1324, Q2): intent leases lapse on every attachment change.**
+  Attach, supersede, close and restart revoke every `dispatching` intent leased
+  under another `driver_epoch`; it becomes `uncertain`, or `pending` with
+  `outcome_unknown` when the lease was idempotent. The 9a
+  `authority/attach-generations` vector now seeds its create intent as `pending`
+  (`lease_epoch` 0, no `driver_epoch`) and leases it on w1 at epoch 5 before
+  `w1_bound`; `attached-only` keeps its epoch-1 seed. The attach-generations
+  fixture is the Q2 regression: its old `dispatching` epoch-5 seed lapsed on the
+  first epoch-1 attach (`intent_stale` at `w1_bound`), and the fixed case leases
+  on w1 after the epoch-5 attach, so it covers the stale-driver_epoch
+  revocation without changing its worker-generation/reattach/supersede purpose.
+  The detailed `uncertain`/`pending outcome_unknown` assertions remain in
+  `intent-lapse`.
 
 ## 1. Runner fixtures needed (request to kernel-dev with the handoff)
 
@@ -64,6 +85,13 @@ separately.
 - V8 write points: the exact point names from `AUTHORITY_WRITE_POINTS`-style
   `LIFECYCLE_WRITE_POINTS` (spawn/approve/reject/terminate/bind/intent/plan/
   expiry), plus the V7→V8 migration test.
+- 9b runner support: step expectations accept `events` (for example
+  `["lifecycle.available", ...]`, routed with a successful reply, in order);
+  `use_results` paths accept numeric array indices (`"l1.intents.0.intent_id"`);
+  fixture intents accept `idempotent`, `driver_epoch`, `depends_on`,
+  `publication_digest` and `expected_session`. `lifecycle.available` is per
+  Swarm, paced to at most one per 100 ms, and dropped for a Swarm without an
+  attachment.
 
 ## 2. §3.6 member methods (`member/`)
 
@@ -99,9 +127,9 @@ separately.
 | `intent-lease-order` | two intents one member; cap 8/1024; max leases | one `dispatching`; later waits; `busy` at caps |
 | `intent-bind-completes` | create/reset/rebind bind names the intent; plain bind; stale intent | intent `done`; `intent_required`; `intent_stale` |
 | `intent-supersede-cleanup` | terminate/epoch change while a create is dispatching; archive dispatching | create `failed superseded` + cleanup; archive continues |
-| `intent-lapse` | connection close/switch with `idempotent_lifecycle` true/false | `pending outcome_unknown` vs `uncertain`; no revival; reconcile |
+| `intent-lapse` | connection close/switch/attach/supersede/restart with `idempotent_lifecycle` true/false | `pending outcome_unknown` vs `uncertain`; no revival; reconcile |
 | `intent-report` | done for archive/cleanup/publish/workspace; done for create; refused retryable/non-retryable | accepted with placement where required; `bind_required`; `pending`/`failed` |
-| `intent-resolve` | uncertain abandon/retry; non-idempotent retry without accept | `failed`, `pending`, conflict |
+| `intent-resolve` | uncertain abandon/retry; non-idempotent retry without accept | `failed`, `pending`; `conflict`/`accept_duplicate_required` when the lease was not idempotent |
 | `intent-expiry` | fake clock; lineage create expiry | `failed expired`; lineage create terminates `never_bound` |
 | `intent-reconcile` | reconnect with open intent leases | `driver.reconcile` `intents` evidence; no automatic retry |
 
@@ -167,6 +195,10 @@ kernel-primary state machine. Exact write-point names requested with the handoff
   - `protocol/vectors/authority/attach-generations.json` `5a0c7f3a7b10cdbe3bc6fb798591a8a4f56ffcf03d7cee9ff9fbf5d5fa2e6004`
     — create intent at `driver_epoch` 5, `intent_id` on the binds, final
     `intents_of` done and `approved_launch` generation 0.
+  - 9b Q2 update: `attach-generations.json` is now
+    `e383c1a81f99daefcfb849657e77c44b29b80fe200e0924cc201e33b52933a76`
+    (pending seed, `lifecycle` capability, `lease_w1` step); the `5a0c7f3a…`
+    value is the 9a byte.
   - `protocol/vectors/member/member-spawn-bind.json` `f3624c16f8d2d5576dd0b1aeb596a1fa1d4071af28989460aaa70bc99eb35df4`
     — spawn → lease → intent bind; plain bind `intent_required`, unleased
     `intent_stale`, a done-intent rebind `intent_stale`, missing lifecycle

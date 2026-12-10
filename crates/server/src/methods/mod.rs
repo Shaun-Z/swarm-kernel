@@ -4,6 +4,7 @@
 pub(crate) mod authority;
 mod control;
 pub(crate) mod driver;
+mod intents;
 mod lifecycle;
 mod messages;
 pub(crate) mod operator;

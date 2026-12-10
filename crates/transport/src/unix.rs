@@ -354,6 +354,15 @@ impl<S: Store> Engine<S> {
                         })
                         .collect(),
                 ),
+                Event::LifecycleAvailable { connection } => (
+                    envelope::encode_event(EventName::LifecycleAvailable, &Empty {})
+                        .unwrap_or_default(),
+                    self.conns
+                        .get(&connection.0)
+                        .filter(|c| c.conn.caller().is_some_and(|k| k.lifecycle))
+                        .into_iter()
+                        .collect(),
+                ),
                 Event::MessageState {
                     swarm,
                     driver,
@@ -377,6 +386,7 @@ impl<S: Store> Engine<S> {
             };
             let kind = match event {
                 Event::DeliveryAvailable { .. } => "delivery.available",
+                Event::LifecycleAvailable { .. } => "lifecycle.available",
                 Event::MessageState { .. } => "message.state",
             };
             if payload.is_empty() {

@@ -1,7 +1,9 @@
 //! Wire types of the 0.3 member-lifecycle methods (SPEC §14.4–§14.7,
 //! `schema/lifecycle.json`): `member.spawn`, `member.approve`, `member.reject`,
-//! `member.terminate`, `lineage.get`, `member.proposals` and `driver.intents`, with
-//! the lineage member, proposal and intent views and `as_of` (`common.json`).
+//! `member.terminate`, `lineage.get`, `member.proposals`, `driver.intents`,
+//! `driver.intent_report`, `intent.resolve`, `intent.list`, `member.reset` and
+//! `placement.change`, the Apply plan of `policy.commit`, with the lineage member,
+//! proposal and intent views and `as_of` (`common.json`).
 
 use serde::{Deserialize, Serialize};
 use swarm_kernel_core::authority::AuthMethod;
@@ -16,7 +18,7 @@ use swarm_kernel_core::lineage::{
 
 use crate::authority::PlacementWire;
 use crate::shadow::OpaqueRef;
-use crate::text::{Cursor, Digest, Positive, Str, Uint53, present};
+use crate::text::{Cursor, Digest, Positive, Reason, Str, Uint53, present};
 use crate::wire::{DriverBinding, GrantWire, Limits, SessionRef};
 
 /// `as_of` (SPEC §14.11): provenance of a 0.3 read, read in its transaction.
@@ -405,6 +407,267 @@ impl Limits for DriverIntentsParams {
 #[serde(deny_unknown_fields)]
 pub struct DriverIntentsResult {
     pub intents: Vec<IntentWire>,
+}
+
+// ------------------------------------------------------------------ driver.intent_report
+
+/// `intent_outcome` (SPEC §14.7 `driver.intent_report`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum IntentOutcomeWire {
+    Done {
+        #[serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        placement: Option<PlacementWire>,
+    },
+    Refused {
+        retryable: bool,
+        reason: Reason,
+    },
+    Uncertain {},
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DriverIntentReportParams {
+    pub intent_id: Str<IntentId>,
+    pub lease_epoch: Positive,
+    pub outcome: IntentOutcomeWire,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IntentStateResult {
+    pub state: Str<IntentState>,
+}
+
+/// `driver.reconcile` `intents[]` evidence (0.3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IntentEvidence {
+    Done,
+    Refused,
+    NotAttempted,
+    Unknown,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IntentEvidenceWire {
+    pub intent_id: Str<IntentId>,
+    pub lease_epoch: Positive,
+    pub evidence: IntentEvidence,
+}
+
+// ------------------------------------------------------------------ intent.resolve / list
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResolveAction {
+    Abandon,
+    Retry,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IntentResolveParams {
+    pub intent_id: Str<IntentId>,
+    pub action: ResolveAction,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub accept_duplicate: Option<bool>,
+    pub operation_id: Str<OperationId>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IntentListParams {
+    pub swarm_id: Str<SwarmId>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub state: Option<Str<IntentState>>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub member_id: Option<Str<MemberId>>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub cursor: Option<Cursor>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub limit: Option<u8>,
+}
+
+impl IntentListParams {
+    pub const DEFAULT_LIMIT: u8 = 50;
+    pub const MAX_LIMIT: u8 = 200;
+}
+
+impl Limits for IntentListParams {
+    fn within_limits(&self) -> bool {
+        self.limit
+            .is_none_or(|l| (1..=Self::MAX_LIMIT).contains(&l))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IntentListResult {
+    pub intents: Vec<IntentWire>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub next_cursor: Option<Cursor>,
+    pub as_of: AsOf,
+}
+
+// ------------------------------------------------------------------ Apply plan
+
+/// `plan`, `rebind` and the result `intents` caps (SPEC §14.13).
+pub const MAX_PLAN_ENTRIES: usize = 512;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlanAction {
+    Create,
+    Reset,
+    Archive,
+}
+
+/// `plan_entry` (SPEC §14.8).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlanEntryWire {
+    pub action: PlanAction,
+    pub member_id: Str<MemberId>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub expected_session: Option<SessionRef>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub launch_digest: Option<Digest>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub prompt_digest: Option<Digest>,
+    pub replay_key: Str<ReplayKey>,
+}
+
+impl PlanEntryWire {
+    /// The schema's `allOf`: `create` and `reset` need both digests, `archive` takes
+    /// none; `reset` and `archive` need `expected_session`, `create` takes none.
+    pub fn is_well_formed(&self) -> bool {
+        let digests = match (&self.launch_digest, &self.prompt_digest) {
+            (Some(_), Some(_)) => Some(true),
+            (None, None) => Some(false),
+            _ => None,
+        };
+        match self.action {
+            PlanAction::Create => digests == Some(true) && self.expected_session.is_none(),
+            PlanAction::Reset => digests == Some(true) && self.expected_session.is_some(),
+            PlanAction::Archive => digests == Some(false) && self.expected_session.is_some(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PublicationWire {
+    pub publication_digest: Digest,
+    pub replay_key: Str<ReplayKey>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkspaceWire {
+    pub project_ref: OpaqueRef,
+    pub replay_key: Str<ReplayKey>,
+}
+
+/// `{member_id, intent_id}` of the `policy.commit` and `placement.change` results.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MemberIntentWire {
+    pub member_id: Str<MemberId>,
+    pub intent_id: Str<IntentId>,
+}
+
+// ------------------------------------------------------------------ member.reset
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MemberResetParams {
+    pub swarm_id: Str<SwarmId>,
+    pub member_id: Str<MemberId>,
+    pub expected_session: SessionRef,
+    pub replay_key: Str<ReplayKey>,
+    pub operation_id: Str<OperationId>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MemberResetResult {
+    pub intent_id: Str<IntentId>,
+}
+
+// ------------------------------------------------------------------ placement.change
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RebindEntryWire {
+    pub member_id: Str<MemberId>,
+    pub expected_session: SessionRef,
+    pub replay_key: Str<ReplayKey>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlacementChangeParams {
+    pub swarm_id: Str<SwarmId>,
+    pub expected_placement_revision: Uint53,
+    pub placement: PlacementWire,
+    pub rebind: Vec<RebindEntryWire>,
+    pub operation_id: Str<OperationId>,
+}
+
+impl Limits for PlacementChangeParams {
+    fn within_limits(&self) -> bool {
+        self.rebind.len() <= MAX_PLAN_ENTRIES
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlacementChangeResult {
+    pub placement_revision: Uint53,
+    pub intents: Vec<MemberIntentWire>,
 }
 
 /// A session reference from a stored pin.

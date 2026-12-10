@@ -28,6 +28,8 @@ fn operation_id(params: &Params) -> Option<&OperationId> {
         Params::ShadowWindowDiscard(p) => Some(&p.operation_id.0),
         Params::MemberApprove(p) => Some(&p.operation_id.0),
         Params::MemberTerminate(p) => Some(&p.operation_id.0),
+        Params::PlacementChange(p) => Some(&p.operation_id.0),
+        Params::IntentResolve(p) => Some(&p.operation_id.0),
         _ => None,
     }
 }
@@ -47,7 +49,15 @@ impl<S: Store> Service<S> {
                 Some(window) => window.swarm,
                 None => return Ok(None),
             },
-            Named::None => return Ok(None),
+            // `intent.resolve` names its Swarm through the intent (§12.4: gated on
+            // `kernel` and managed `native` Swarms).
+            Named::None => match params {
+                Params::IntentResolve(p) => match self.store.intent(&p.intent_id.0)? {
+                    Some(intent) => intent.swarm,
+                    None => return Ok(None),
+                },
+                _ => return Ok(None),
+            },
         };
         match self.in_scope(caller, &swarm) {
             Ok(()) => Ok(Some((swarm, self.authority_of(&swarm)?))),

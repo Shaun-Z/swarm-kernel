@@ -1,0 +1,1643 @@
+{
+  "id": "plan-apply",
+  "spec_section": "14.8",
+  "applies_to": "kernel",
+  "description": "SPEC §14.8 and Lead Q1 — a kernel policy.commit requires plan; absent plan/plan_incomplete/plan_invalid checks, one atomic commit issuing publication, create, archive and reset intents; done/bind/refused settlement and lifecycle.available pacing. [ATK-016, ATK-034]",
+  "input": {
+    "fixture": {
+      "policy": {
+        "format": 1,
+        "orchestrator_member_id": "lead",
+        "roles": [
+          {
+            "role_id": "orchestrator",
+            "grants": [
+              {
+                "capability": "swarm.spawn"
+              },
+              {
+                "capability": "team.message",
+                "scope": "*"
+              }
+            ]
+          },
+          {
+            "role_id": "worker",
+            "grants": [
+              {
+                "capability": "team.message",
+                "scope": "*"
+              }
+            ]
+          }
+        ],
+        "members": [
+          {
+            "member_id": "lead",
+            "role_id": "orchestrator",
+            "provider": "claude"
+          },
+          {
+            "member_id": "alice",
+            "role_id": "worker",
+            "provider": "codex"
+          },
+          {
+            "member_id": "bob",
+            "role_id": "worker",
+            "provider": "codex"
+          }
+        ],
+        "concurrency": {
+          "per_provider": {
+            "claude": 1,
+            "codex": 4
+          },
+          "expiry_minutes": 30
+        },
+        "spawn_policy": {
+          "auto_approve": true,
+          "max_generated_members": 6,
+          "max_depth": 2,
+          "allowed_providers": [
+            "codex"
+          ]
+        }
+      },
+      "authority": {
+        "swarm_0123456789ABCDEFGHJKMNPQRS": {
+          "authority": "kernel",
+          "native_mode": "off",
+          "mode_revision": 1
+        }
+      },
+      "principals": {
+        "operator": {
+          "kind": "operator",
+          "id": "op_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ]
+        },
+        "driver_a": {
+          "kind": "driver",
+          "id": "drv_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ],
+          "capabilities": [
+            "ack",
+            "lifecycle"
+          ]
+        },
+        "driver_plain": {
+          "kind": "driver",
+          "id": "drv_1123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ],
+          "capabilities": [
+            "ack"
+          ]
+        }
+      },
+      "sessions": [
+        {
+          "session_id": "sess_0123456789ABCDEFGHJKMNPQRS",
+          "member_id": "alice",
+          "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS",
+          "epoch": 1
+        },
+        {
+          "session_id": "sess_1123456789ABCDEFGHJKMNPQRS",
+          "member_id": "bob",
+          "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS",
+          "epoch": 1
+        },
+        {
+          "session_id": "sess_2123456789ABCDEFGHJKMNPQRS",
+          "member_id": "lead",
+          "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS",
+          "epoch": 1
+        }
+      ],
+      "messages": [
+        {
+          "message_id": {
+            "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+            "origin_node": "node_0123456789ABCDEFGHJKMNPQRS",
+            "origin_seq": 1
+          },
+          "thread_id": "t1",
+          "summary": "s",
+          "body": "b",
+          "from_member_id": "alice",
+          "to_member_id": "bob",
+          "admitted_at_utc_ms": 1700000000000
+        }
+      ],
+      "deliveries": [
+        {
+          "delivery_id": "dlv_0123456789ABCDEFGHJKMNPQRS",
+          "message_id": {
+            "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+            "origin_node": "node_0123456789ABCDEFGHJKMNPQRS",
+            "origin_seq": 1
+          },
+          "state": "queued",
+          "outcome_unknown": false,
+          "lease_epoch": 0,
+          "lease_open": false,
+          "expires_at_utc_ms": 1700001800000
+        }
+      ],
+      "passphrases": [
+        "operator"
+      ],
+      "grants": [
+        {
+          "operator": "operator",
+          "kind": "operation",
+          "method": "policy.commit",
+          "operation_id": "op-1",
+          "request": {
+            "method": "policy.commit",
+            "params": {
+              "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+              "expected_revision": 1,
+              "digest": "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+              "policy": {
+                "format": 1,
+                "orchestrator_member_id": "lead",
+                "roles": [
+                  {
+                    "role_id": "orchestrator",
+                    "grants": [
+                      {
+                        "capability": "swarm.spawn"
+                      },
+                      {
+                        "capability": "team.message",
+                        "scope": "*"
+                      }
+                    ]
+                  },
+                  {
+                    "role_id": "worker",
+                    "grants": [
+                      {
+                        "capability": "team.message",
+                        "scope": "*"
+                      }
+                    ]
+                  }
+                ],
+                "members": [
+                  {
+                    "member_id": "lead",
+                    "role_id": "orchestrator",
+                    "provider": "claude"
+                  },
+                  {
+                    "member_id": "alice",
+                    "role_id": "worker",
+                    "provider": "codex"
+                  },
+                  {
+                    "member_id": "carol",
+                    "role_id": "worker",
+                    "provider": "codex"
+                  }
+                ],
+                "concurrency": {
+                  "per_provider": {
+                    "claude": 1,
+                    "codex": 4
+                  },
+                  "expiry_minutes": 30
+                },
+                "spawn_policy": {
+                  "auto_approve": true,
+                  "max_generated_members": 6,
+                  "max_depth": 2,
+                  "allowed_providers": [
+                    "codex"
+                  ]
+                }
+              },
+              "operation_id": "op-1"
+            }
+          },
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS"
+        },
+        {
+          "operator": "operator",
+          "kind": "operation",
+          "method": "policy.commit",
+          "operation_id": "op-2",
+          "request": {
+            "method": "policy.commit",
+            "params": {
+              "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+              "expected_revision": 1,
+              "digest": "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+              "policy": {
+                "format": 1,
+                "orchestrator_member_id": "lead",
+                "roles": [
+                  {
+                    "role_id": "orchestrator",
+                    "grants": [
+                      {
+                        "capability": "swarm.spawn"
+                      },
+                      {
+                        "capability": "team.message",
+                        "scope": "*"
+                      }
+                    ]
+                  },
+                  {
+                    "role_id": "worker",
+                    "grants": [
+                      {
+                        "capability": "team.message",
+                        "scope": "*"
+                      }
+                    ]
+                  }
+                ],
+                "members": [
+                  {
+                    "member_id": "lead",
+                    "role_id": "orchestrator",
+                    "provider": "claude"
+                  },
+                  {
+                    "member_id": "alice",
+                    "role_id": "worker",
+                    "provider": "codex"
+                  },
+                  {
+                    "member_id": "carol",
+                    "role_id": "worker",
+                    "provider": "codex"
+                  }
+                ],
+                "concurrency": {
+                  "per_provider": {
+                    "claude": 1,
+                    "codex": 4
+                  },
+                  "expiry_minutes": 30
+                },
+                "spawn_policy": {
+                  "auto_approve": true,
+                  "max_generated_members": 6,
+                  "max_depth": 2,
+                  "allowed_providers": [
+                    "codex"
+                  ]
+                }
+              },
+              "operation_id": "op-2",
+              "plan": [
+                {
+                  "action": "create",
+                  "member_id": "carol",
+                  "launch_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                  "prompt_digest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+                  "replay_key": "rk-c-carol"
+                }
+              ],
+              "publication": {
+                "publication_digest": "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+                "replay_key": "rk-pub"
+              }
+            }
+          },
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS"
+        },
+        {
+          "operator": "operator",
+          "kind": "operation",
+          "method": "policy.commit",
+          "operation_id": "op-3",
+          "request": {
+            "method": "policy.commit",
+            "params": {
+              "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+              "expected_revision": 1,
+              "digest": "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+              "policy": {
+                "format": 1,
+                "orchestrator_member_id": "lead",
+                "roles": [
+                  {
+                    "role_id": "orchestrator",
+                    "grants": [
+                      {
+                        "capability": "swarm.spawn"
+                      },
+                      {
+                        "capability": "team.message",
+                        "scope": "*"
+                      }
+                    ]
+                  },
+                  {
+                    "role_id": "worker",
+                    "grants": [
+                      {
+                        "capability": "team.message",
+                        "scope": "*"
+                      }
+                    ]
+                  }
+                ],
+                "members": [
+                  {
+                    "member_id": "lead",
+                    "role_id": "orchestrator",
+                    "provider": "claude"
+                  },
+                  {
+                    "member_id": "alice",
+                    "role_id": "worker",
+                    "provider": "codex"
+                  },
+                  {
+                    "member_id": "carol",
+                    "role_id": "worker",
+                    "provider": "codex"
+                  }
+                ],
+                "concurrency": {
+                  "per_provider": {
+                    "claude": 1,
+                    "codex": 4
+                  },
+                  "expiry_minutes": 30
+                },
+                "spawn_policy": {
+                  "auto_approve": true,
+                  "max_generated_members": 6,
+                  "max_depth": 2,
+                  "allowed_providers": [
+                    "codex"
+                  ]
+                }
+              },
+              "operation_id": "op-3",
+              "plan": [
+                {
+                  "action": "create",
+                  "member_id": "carol",
+                  "launch_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                  "prompt_digest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+                  "replay_key": "rk-c-carol"
+                },
+                {
+                  "action": "archive",
+                  "member_id": "bob",
+                  "expected_session": {
+                    "session_id": "sess_1123456789ABCDEFGHJKMNPQRS",
+                    "epoch": 1
+                  },
+                  "replay_key": "rk-a-bob"
+                },
+                {
+                  "action": "create",
+                  "member_id": "alice",
+                  "launch_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                  "prompt_digest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+                  "replay_key": "rk-c-alice"
+                }
+              ],
+              "publication": {
+                "publication_digest": "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+                "replay_key": "rk-pub"
+              }
+            }
+          },
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS"
+        },
+        {
+          "operator": "operator",
+          "kind": "operation",
+          "method": "policy.commit",
+          "operation_id": "op-4",
+          "request": {
+            "method": "policy.commit",
+            "params": {
+              "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+              "expected_revision": 1,
+              "digest": "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+              "policy": {
+                "format": 1,
+                "orchestrator_member_id": "lead",
+                "roles": [
+                  {
+                    "role_id": "orchestrator",
+                    "grants": [
+                      {
+                        "capability": "swarm.spawn"
+                      },
+                      {
+                        "capability": "team.message",
+                        "scope": "*"
+                      }
+                    ]
+                  },
+                  {
+                    "role_id": "worker",
+                    "grants": [
+                      {
+                        "capability": "team.message",
+                        "scope": "*"
+                      }
+                    ]
+                  }
+                ],
+                "members": [
+                  {
+                    "member_id": "lead",
+                    "role_id": "orchestrator",
+                    "provider": "claude"
+                  },
+                  {
+                    "member_id": "alice",
+                    "role_id": "worker",
+                    "provider": "codex"
+                  },
+                  {
+                    "member_id": "carol",
+                    "role_id": "worker",
+                    "provider": "codex"
+                  }
+                ],
+                "concurrency": {
+                  "per_provider": {
+                    "claude": 1,
+                    "codex": 4
+                  },
+                  "expiry_minutes": 30
+                },
+                "spawn_policy": {
+                  "auto_approve": true,
+                  "max_generated_members": 6,
+                  "max_depth": 2,
+                  "allowed_providers": [
+                    "codex"
+                  ]
+                }
+              },
+              "operation_id": "op-4",
+              "plan": [
+                {
+                  "action": "create",
+                  "member_id": "carol",
+                  "launch_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                  "prompt_digest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+                  "replay_key": "rk-c-carol"
+                },
+                {
+                  "action": "archive",
+                  "member_id": "bob",
+                  "expected_session": {
+                    "session_id": "sess_1123456789ABCDEFGHJKMNPQRS",
+                    "epoch": 2
+                  },
+                  "replay_key": "rk-a-bob"
+                }
+              ],
+              "publication": {
+                "publication_digest": "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+                "replay_key": "rk-pub"
+              }
+            }
+          },
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS"
+        },
+        {
+          "operator": "operator",
+          "kind": "operation",
+          "method": "policy.commit",
+          "operation_id": "op-5",
+          "request": {
+            "method": "policy.commit",
+            "params": {
+              "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+              "expected_revision": 1,
+              "digest": "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+              "policy": {
+                "format": 1,
+                "orchestrator_member_id": "lead",
+                "roles": [
+                  {
+                    "role_id": "orchestrator",
+                    "grants": [
+                      {
+                        "capability": "swarm.spawn"
+                      },
+                      {
+                        "capability": "team.message",
+                        "scope": "*"
+                      }
+                    ]
+                  },
+                  {
+                    "role_id": "worker",
+                    "grants": [
+                      {
+                        "capability": "team.message",
+                        "scope": "*"
+                      }
+                    ]
+                  }
+                ],
+                "members": [
+                  {
+                    "member_id": "lead",
+                    "role_id": "orchestrator",
+                    "provider": "claude"
+                  },
+                  {
+                    "member_id": "alice",
+                    "role_id": "worker",
+                    "provider": "codex"
+                  },
+                  {
+                    "member_id": "carol",
+                    "role_id": "worker",
+                    "provider": "codex"
+                  }
+                ],
+                "concurrency": {
+                  "per_provider": {
+                    "claude": 1,
+                    "codex": 4
+                  },
+                  "expiry_minutes": 30
+                },
+                "spawn_policy": {
+                  "auto_approve": true,
+                  "max_generated_members": 6,
+                  "max_depth": 2,
+                  "allowed_providers": [
+                    "codex"
+                  ]
+                }
+              },
+              "operation_id": "op-5",
+              "plan": [
+                {
+                  "action": "create",
+                  "member_id": "carol",
+                  "launch_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                  "prompt_digest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+                  "replay_key": "rk-c-carol"
+                },
+                {
+                  "action": "create",
+                  "member_id": "carol",
+                  "launch_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                  "prompt_digest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+                  "replay_key": "rk-c-carol"
+                }
+              ],
+              "publication": {
+                "publication_digest": "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+                "replay_key": "rk-pub"
+              }
+            }
+          },
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS"
+        },
+        {
+          "operator": "operator",
+          "kind": "operation",
+          "method": "policy.commit",
+          "operation_id": "op-6",
+          "request": {
+            "method": "policy.commit",
+            "params": {
+              "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+              "expected_revision": 1,
+              "digest": "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+              "policy": {
+                "format": 1,
+                "orchestrator_member_id": "lead",
+                "roles": [
+                  {
+                    "role_id": "orchestrator",
+                    "grants": [
+                      {
+                        "capability": "swarm.spawn"
+                      },
+                      {
+                        "capability": "team.message",
+                        "scope": "*"
+                      }
+                    ]
+                  },
+                  {
+                    "role_id": "worker",
+                    "grants": [
+                      {
+                        "capability": "team.message",
+                        "scope": "*"
+                      }
+                    ]
+                  }
+                ],
+                "members": [
+                  {
+                    "member_id": "lead",
+                    "role_id": "orchestrator",
+                    "provider": "claude"
+                  },
+                  {
+                    "member_id": "alice",
+                    "role_id": "worker",
+                    "provider": "codex"
+                  },
+                  {
+                    "member_id": "carol",
+                    "role_id": "worker",
+                    "provider": "codex"
+                  }
+                ],
+                "concurrency": {
+                  "per_provider": {
+                    "claude": 1,
+                    "codex": 4
+                  },
+                  "expiry_minutes": 30
+                },
+                "spawn_policy": {
+                  "auto_approve": true,
+                  "max_generated_members": 6,
+                  "max_depth": 2,
+                  "allowed_providers": [
+                    "codex"
+                  ]
+                }
+              },
+              "operation_id": "op-6",
+              "plan": [
+                {
+                  "action": "create",
+                  "member_id": "carol",
+                  "launch_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                  "prompt_digest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+                  "replay_key": "rk-c-carol"
+                },
+                {
+                  "action": "archive",
+                  "member_id": "bob",
+                  "expected_session": {
+                    "session_id": "sess_1123456789ABCDEFGHJKMNPQRS",
+                    "epoch": 1
+                  },
+                  "replay_key": "rk-a-bob"
+                },
+                {
+                  "action": "reset",
+                  "member_id": "alice",
+                  "expected_session": {
+                    "session_id": "sess_0123456789ABCDEFGHJKMNPQRS",
+                    "epoch": 1
+                  },
+                  "launch_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                  "prompt_digest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+                  "replay_key": "rk-r-alice"
+                }
+              ],
+              "publication": {
+                "publication_digest": "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+                "replay_key": "rk-pub"
+              }
+            }
+          },
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS"
+        }
+      ]
+    },
+    "steps": [
+      {
+        "name": "no_plan",
+        "caller": "operator",
+        "method": "policy.commit",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "expected_revision": 1,
+          "digest": "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+          "policy": {
+            "format": 1,
+            "orchestrator_member_id": "lead",
+            "roles": [
+              {
+                "role_id": "orchestrator",
+                "grants": [
+                  {
+                    "capability": "swarm.spawn"
+                  },
+                  {
+                    "capability": "team.message",
+                    "scope": "*"
+                  }
+                ]
+              },
+              {
+                "role_id": "worker",
+                "grants": [
+                  {
+                    "capability": "team.message",
+                    "scope": "*"
+                  }
+                ]
+              }
+            ],
+            "members": [
+              {
+                "member_id": "lead",
+                "role_id": "orchestrator",
+                "provider": "claude"
+              },
+              {
+                "member_id": "alice",
+                "role_id": "worker",
+                "provider": "codex"
+              },
+              {
+                "member_id": "carol",
+                "role_id": "worker",
+                "provider": "codex"
+              }
+            ],
+            "concurrency": {
+              "per_provider": {
+                "claude": 1,
+                "codex": 4
+              },
+              "expiry_minutes": 30
+            },
+            "spawn_policy": {
+              "auto_approve": true,
+              "max_generated_members": 6,
+              "max_depth": 2,
+              "allowed_providers": [
+                "codex"
+              ]
+            }
+          },
+          "operation_id": "op-1"
+        }
+      },
+      {
+        "name": "incomplete",
+        "caller": "operator",
+        "method": "policy.commit",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "expected_revision": 1,
+          "digest": "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+          "policy": {
+            "format": 1,
+            "orchestrator_member_id": "lead",
+            "roles": [
+              {
+                "role_id": "orchestrator",
+                "grants": [
+                  {
+                    "capability": "swarm.spawn"
+                  },
+                  {
+                    "capability": "team.message",
+                    "scope": "*"
+                  }
+                ]
+              },
+              {
+                "role_id": "worker",
+                "grants": [
+                  {
+                    "capability": "team.message",
+                    "scope": "*"
+                  }
+                ]
+              }
+            ],
+            "members": [
+              {
+                "member_id": "lead",
+                "role_id": "orchestrator",
+                "provider": "claude"
+              },
+              {
+                "member_id": "alice",
+                "role_id": "worker",
+                "provider": "codex"
+              },
+              {
+                "member_id": "carol",
+                "role_id": "worker",
+                "provider": "codex"
+              }
+            ],
+            "concurrency": {
+              "per_provider": {
+                "claude": 1,
+                "codex": 4
+              },
+              "expiry_minutes": 30
+            },
+            "spawn_policy": {
+              "auto_approve": true,
+              "max_generated_members": 6,
+              "max_depth": 2,
+              "allowed_providers": [
+                "codex"
+              ]
+            }
+          },
+          "operation_id": "op-2",
+          "plan": [
+            {
+              "action": "create",
+              "member_id": "carol",
+              "launch_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+              "prompt_digest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+              "replay_key": "rk-c-carol"
+            }
+          ],
+          "publication": {
+            "publication_digest": "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+            "replay_key": "rk-pub"
+          }
+        }
+      },
+      {
+        "name": "over_session",
+        "caller": "operator",
+        "method": "policy.commit",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "expected_revision": 1,
+          "digest": "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+          "policy": {
+            "format": 1,
+            "orchestrator_member_id": "lead",
+            "roles": [
+              {
+                "role_id": "orchestrator",
+                "grants": [
+                  {
+                    "capability": "swarm.spawn"
+                  },
+                  {
+                    "capability": "team.message",
+                    "scope": "*"
+                  }
+                ]
+              },
+              {
+                "role_id": "worker",
+                "grants": [
+                  {
+                    "capability": "team.message",
+                    "scope": "*"
+                  }
+                ]
+              }
+            ],
+            "members": [
+              {
+                "member_id": "lead",
+                "role_id": "orchestrator",
+                "provider": "claude"
+              },
+              {
+                "member_id": "alice",
+                "role_id": "worker",
+                "provider": "codex"
+              },
+              {
+                "member_id": "carol",
+                "role_id": "worker",
+                "provider": "codex"
+              }
+            ],
+            "concurrency": {
+              "per_provider": {
+                "claude": 1,
+                "codex": 4
+              },
+              "expiry_minutes": 30
+            },
+            "spawn_policy": {
+              "auto_approve": true,
+              "max_generated_members": 6,
+              "max_depth": 2,
+              "allowed_providers": [
+                "codex"
+              ]
+            }
+          },
+          "operation_id": "op-3",
+          "plan": [
+            {
+              "action": "create",
+              "member_id": "carol",
+              "launch_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+              "prompt_digest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+              "replay_key": "rk-c-carol"
+            },
+            {
+              "action": "archive",
+              "member_id": "bob",
+              "expected_session": {
+                "session_id": "sess_1123456789ABCDEFGHJKMNPQRS",
+                "epoch": 1
+              },
+              "replay_key": "rk-a-bob"
+            },
+            {
+              "action": "create",
+              "member_id": "alice",
+              "launch_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+              "prompt_digest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+              "replay_key": "rk-c-alice"
+            }
+          ],
+          "publication": {
+            "publication_digest": "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+            "replay_key": "rk-pub"
+          }
+        }
+      },
+      {
+        "name": "stale_pin",
+        "caller": "operator",
+        "method": "policy.commit",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "expected_revision": 1,
+          "digest": "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+          "policy": {
+            "format": 1,
+            "orchestrator_member_id": "lead",
+            "roles": [
+              {
+                "role_id": "orchestrator",
+                "grants": [
+                  {
+                    "capability": "swarm.spawn"
+                  },
+                  {
+                    "capability": "team.message",
+                    "scope": "*"
+                  }
+                ]
+              },
+              {
+                "role_id": "worker",
+                "grants": [
+                  {
+                    "capability": "team.message",
+                    "scope": "*"
+                  }
+                ]
+              }
+            ],
+            "members": [
+              {
+                "member_id": "lead",
+                "role_id": "orchestrator",
+                "provider": "claude"
+              },
+              {
+                "member_id": "alice",
+                "role_id": "worker",
+                "provider": "codex"
+              },
+              {
+                "member_id": "carol",
+                "role_id": "worker",
+                "provider": "codex"
+              }
+            ],
+            "concurrency": {
+              "per_provider": {
+                "claude": 1,
+                "codex": 4
+              },
+              "expiry_minutes": 30
+            },
+            "spawn_policy": {
+              "auto_approve": true,
+              "max_generated_members": 6,
+              "max_depth": 2,
+              "allowed_providers": [
+                "codex"
+              ]
+            }
+          },
+          "operation_id": "op-4",
+          "plan": [
+            {
+              "action": "create",
+              "member_id": "carol",
+              "launch_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+              "prompt_digest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+              "replay_key": "rk-c-carol"
+            },
+            {
+              "action": "archive",
+              "member_id": "bob",
+              "expected_session": {
+                "session_id": "sess_1123456789ABCDEFGHJKMNPQRS",
+                "epoch": 2
+              },
+              "replay_key": "rk-a-bob"
+            }
+          ],
+          "publication": {
+            "publication_digest": "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+            "replay_key": "rk-pub"
+          }
+        }
+      },
+      {
+        "name": "twice",
+        "caller": "operator",
+        "method": "policy.commit",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "expected_revision": 1,
+          "digest": "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+          "policy": {
+            "format": 1,
+            "orchestrator_member_id": "lead",
+            "roles": [
+              {
+                "role_id": "orchestrator",
+                "grants": [
+                  {
+                    "capability": "swarm.spawn"
+                  },
+                  {
+                    "capability": "team.message",
+                    "scope": "*"
+                  }
+                ]
+              },
+              {
+                "role_id": "worker",
+                "grants": [
+                  {
+                    "capability": "team.message",
+                    "scope": "*"
+                  }
+                ]
+              }
+            ],
+            "members": [
+              {
+                "member_id": "lead",
+                "role_id": "orchestrator",
+                "provider": "claude"
+              },
+              {
+                "member_id": "alice",
+                "role_id": "worker",
+                "provider": "codex"
+              },
+              {
+                "member_id": "carol",
+                "role_id": "worker",
+                "provider": "codex"
+              }
+            ],
+            "concurrency": {
+              "per_provider": {
+                "claude": 1,
+                "codex": 4
+              },
+              "expiry_minutes": 30
+            },
+            "spawn_policy": {
+              "auto_approve": true,
+              "max_generated_members": 6,
+              "max_depth": 2,
+              "allowed_providers": [
+                "codex"
+              ]
+            }
+          },
+          "operation_id": "op-5",
+          "plan": [
+            {
+              "action": "create",
+              "member_id": "carol",
+              "launch_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+              "prompt_digest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+              "replay_key": "rk-c-carol"
+            },
+            {
+              "action": "create",
+              "member_id": "carol",
+              "launch_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+              "prompt_digest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+              "replay_key": "rk-c-carol"
+            }
+          ],
+          "publication": {
+            "publication_digest": "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+            "replay_key": "rk-pub"
+          }
+        }
+      },
+      {
+        "name": "ok",
+        "caller": "operator",
+        "method": "policy.commit",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "expected_revision": 1,
+          "digest": "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+          "policy": {
+            "format": 1,
+            "orchestrator_member_id": "lead",
+            "roles": [
+              {
+                "role_id": "orchestrator",
+                "grants": [
+                  {
+                    "capability": "swarm.spawn"
+                  },
+                  {
+                    "capability": "team.message",
+                    "scope": "*"
+                  }
+                ]
+              },
+              {
+                "role_id": "worker",
+                "grants": [
+                  {
+                    "capability": "team.message",
+                    "scope": "*"
+                  }
+                ]
+              }
+            ],
+            "members": [
+              {
+                "member_id": "lead",
+                "role_id": "orchestrator",
+                "provider": "claude"
+              },
+              {
+                "member_id": "alice",
+                "role_id": "worker",
+                "provider": "codex"
+              },
+              {
+                "member_id": "carol",
+                "role_id": "worker",
+                "provider": "codex"
+              }
+            ],
+            "concurrency": {
+              "per_provider": {
+                "claude": 1,
+                "codex": 4
+              },
+              "expiry_minutes": 30
+            },
+            "spawn_policy": {
+              "auto_approve": true,
+              "max_generated_members": 6,
+              "max_depth": 2,
+              "allowed_providers": [
+                "codex"
+              ]
+            }
+          },
+          "operation_id": "op-6",
+          "plan": [
+            {
+              "action": "create",
+              "member_id": "carol",
+              "launch_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+              "prompt_digest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+              "replay_key": "rk-c-carol"
+            },
+            {
+              "action": "archive",
+              "member_id": "bob",
+              "expected_session": {
+                "session_id": "sess_1123456789ABCDEFGHJKMNPQRS",
+                "epoch": 1
+              },
+              "replay_key": "rk-a-bob"
+            },
+            {
+              "action": "reset",
+              "member_id": "alice",
+              "expected_session": {
+                "session_id": "sess_0123456789ABCDEFGHJKMNPQRS",
+                "epoch": 1
+              },
+              "launch_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+              "prompt_digest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+              "replay_key": "rk-r-alice"
+            }
+          ],
+          "publication": {
+            "publication_digest": "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+            "replay_key": "rk-pub"
+          }
+        }
+      },
+      {
+        "name": "retry",
+        "caller": "operator",
+        "method": "policy.commit",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "expected_revision": 1,
+          "digest": "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+          "policy": {
+            "format": 1,
+            "orchestrator_member_id": "lead",
+            "roles": [
+              {
+                "role_id": "orchestrator",
+                "grants": [
+                  {
+                    "capability": "swarm.spawn"
+                  },
+                  {
+                    "capability": "team.message",
+                    "scope": "*"
+                  }
+                ]
+              },
+              {
+                "role_id": "worker",
+                "grants": [
+                  {
+                    "capability": "team.message",
+                    "scope": "*"
+                  }
+                ]
+              }
+            ],
+            "members": [
+              {
+                "member_id": "lead",
+                "role_id": "orchestrator",
+                "provider": "claude"
+              },
+              {
+                "member_id": "alice",
+                "role_id": "worker",
+                "provider": "codex"
+              },
+              {
+                "member_id": "carol",
+                "role_id": "worker",
+                "provider": "codex"
+              }
+            ],
+            "concurrency": {
+              "per_provider": {
+                "claude": 1,
+                "codex": 4
+              },
+              "expiry_minutes": 30
+            },
+            "spawn_policy": {
+              "auto_approve": true,
+              "max_generated_members": 6,
+              "max_depth": 2,
+              "allowed_providers": [
+                "codex"
+              ]
+            }
+          },
+          "operation_id": "op-6",
+          "plan": [
+            {
+              "action": "create",
+              "member_id": "carol",
+              "launch_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+              "prompt_digest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+              "replay_key": "rk-c-carol"
+            },
+            {
+              "action": "archive",
+              "member_id": "bob",
+              "expected_session": {
+                "session_id": "sess_1123456789ABCDEFGHJKMNPQRS",
+                "epoch": 1
+              },
+              "replay_key": "rk-a-bob"
+            },
+            {
+              "action": "reset",
+              "member_id": "alice",
+              "expected_session": {
+                "session_id": "sess_0123456789ABCDEFGHJKMNPQRS",
+                "epoch": 1
+              },
+              "launch_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+              "prompt_digest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+              "replay_key": "rk-r-alice"
+            }
+          ],
+          "publication": {
+            "publication_digest": "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+            "replay_key": "rk-pub"
+          }
+        }
+      },
+      {
+        "name": "attach",
+        "connection": "w",
+        "caller": "driver_a",
+        "method": "driver.attach",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "worker_generation": 1,
+          "expected_mode_revision": 1,
+          "operation_id": "op-attach"
+        }
+      },
+      {
+        "name": "l1",
+        "connection": "w",
+        "caller": "driver_a",
+        "method": "driver.intents",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS"
+        }
+      },
+      {
+        "name": "pub_done",
+        "connection": "w",
+        "caller": "driver_a",
+        "method": "driver.intent_report",
+        "params": {
+          "lease_epoch": 1,
+          "outcome": {
+            "kind": "done"
+          },
+          "use_results": {
+            "intent_id": "l1.intents.0.intent_id"
+          }
+        }
+      },
+      {
+        "name": "archive_placement",
+        "connection": "w",
+        "caller": "driver_a",
+        "method": "driver.intent_report",
+        "params": {
+          "lease_epoch": 1,
+          "outcome": {
+            "kind": "done",
+            "placement": {
+              "project_ref": "p",
+              "workspace_ref": "w"
+            }
+          },
+          "use_results": {
+            "intent_id": "l1.intents.1.intent_id"
+          }
+        }
+      },
+      {
+        "name": "archive_done",
+        "connection": "w",
+        "caller": "driver_a",
+        "method": "driver.intent_report",
+        "params": {
+          "lease_epoch": 1,
+          "outcome": {
+            "kind": "done"
+          },
+          "use_results": {
+            "intent_id": "l1.intents.1.intent_id"
+          }
+        }
+      },
+      {
+        "name": "archive_repeat",
+        "connection": "w",
+        "caller": "driver_a",
+        "method": "driver.intent_report",
+        "params": {
+          "lease_epoch": 1,
+          "outcome": {
+            "kind": "done"
+          },
+          "use_results": {
+            "intent_id": "l1.intents.1.intent_id"
+          }
+        }
+      },
+      {
+        "name": "l2",
+        "connection": "w",
+        "caller": "driver_a",
+        "method": "driver.intents",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS"
+        }
+      },
+      {
+        "name": "create_done",
+        "connection": "w",
+        "caller": "driver_a",
+        "method": "driver.intent_report",
+        "params": {
+          "lease_epoch": 1,
+          "outcome": {
+            "kind": "done"
+          },
+          "use_results": {
+            "intent_id": "l2.intents.0.intent_id"
+          }
+        }
+      },
+      {
+        "name": "carol_bind",
+        "connection": "w",
+        "caller": "driver_a",
+        "method": "session.bind",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "member_id": "carol",
+          "binding": {
+            "kind": "paseo",
+            "agent_id": "agent-carol"
+          },
+          "operation_id": "op-bind-carol",
+          "use_results": {
+            "intent_id": "l2.intents.0.intent_id"
+          }
+        }
+      },
+      {
+        "name": "reset_refused",
+        "connection": "w",
+        "caller": "driver_a",
+        "method": "driver.intent_report",
+        "params": {
+          "lease_epoch": 1,
+          "outcome": {
+            "kind": "refused",
+            "retryable": false,
+            "reason": "launch failed"
+          },
+          "use_results": {
+            "intent_id": "l2.intents.1.intent_id"
+          }
+        }
+      }
+    ]
+  },
+  "expected": {
+    "step_expectations": [
+      {
+        "name": "no_plan",
+        "error_code": "invalid_params",
+        "error_reason": "plan_invalid"
+      },
+      {
+        "name": "incomplete",
+        "error_code": "invalid_params",
+        "error_reason": "plan_incomplete"
+      },
+      {
+        "name": "over_session",
+        "error_code": "invalid_params",
+        "error_reason": "plan_invalid"
+      },
+      {
+        "name": "stale_pin",
+        "error_code": "invalid_params",
+        "error_reason": "plan_invalid"
+      },
+      {
+        "name": "twice",
+        "error_code": "invalid_params",
+        "error_reason": "plan_invalid"
+      },
+      {
+        "name": "ok",
+        "result_fields": {
+          "revision": 2,
+          "lineage_revision": 0
+        },
+        "result_has": [
+          "intents"
+        ]
+      },
+      {
+        "name": "retry",
+        "same_result_as": "ok"
+      },
+      {
+        "name": "pub_done",
+        "result": {
+          "state": "done"
+        },
+        "events": [
+          "lifecycle.available"
+        ]
+      },
+      {
+        "name": "archive_placement",
+        "error_code": "invalid_params"
+      },
+      {
+        "name": "archive_done",
+        "result": {
+          "state": "done"
+        },
+        "events": []
+      },
+      {
+        "name": "archive_repeat",
+        "result": {
+          "state": "done"
+        }
+      },
+      {
+        "name": "create_done",
+        "error_code": "conflict",
+        "error_reason": "bind_required"
+      },
+      {
+        "name": "carol_bind",
+        "result_has": [
+          "session"
+        ],
+        "result_absent": [
+          "revoked"
+        ]
+      },
+      {
+        "name": "reset_refused",
+        "result": {
+          "state": "failed"
+        }
+      }
+    ],
+    "intents_of": {
+      "carol": [
+        {
+          "kind": "create",
+          "state": "done",
+          "origin": "apply"
+        }
+      ],
+      "bob": [
+        {
+          "kind": "archive",
+          "state": "done",
+          "origin": "apply"
+        }
+      ],
+      "alice": [
+        {
+          "kind": "reset",
+          "state": "failed",
+          "origin": "apply"
+        }
+      ]
+    },
+    "intent_counts": {
+      "done": 3,
+      "failed": 1,
+      "pending": 0
+    },
+    "approved_launch": {
+      "carol": {
+        "generation": 0,
+        "launch_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "prompt_digest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+      }
+    },
+    "audit_counts": {
+      "policy.plan": 1,
+      "intent.done": 3,
+      "intent.refused": 1
+    }
+  }
+}

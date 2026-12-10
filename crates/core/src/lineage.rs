@@ -589,6 +589,15 @@ pub struct ApprovedLaunch {
     pub launch: LaunchDigests,
 }
 
+/// A placement change inside a lifecycle transaction (§14.7 `workspace` done,
+/// §14.8 `placement.change`): the stored `placement_revision` must equal `expected`;
+/// it becomes `expected + 1` with `placement`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlacementWrite {
+    pub expected: u64,
+    pub placement: Placement,
+}
+
 /// One lifecycle transaction (§14.4–§14.7). Everything commits together or not at
 /// all; the stored `lineage_revision` must equal `expected_lineage_revision`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -612,6 +621,7 @@ pub struct LifecycleWrite {
     /// A policy revision (`stop_all`): must be the current revision + 1.
     pub policy: Option<crate::traits::PolicyRecord>,
     pub launch: Option<ApprovedLaunch>,
+    pub placement: Option<PlacementWrite>,
     pub audit: Vec<crate::traits::AuditEvent>,
     pub operation: Option<crate::traits::OperationRecord>,
 }
@@ -631,6 +641,7 @@ impl LifecycleWrite {
             session: None,
             policy: None,
             launch: None,
+            placement: None,
             audit: Vec::new(),
             operation: None,
         }
@@ -656,6 +667,7 @@ impl LifecycleWrite {
             && self.session.is_none()
             && self.policy.is_none()
             && self.launch.is_none()
+            && self.placement.is_none()
             && self.audit.is_empty()
             && self.operation.is_none()
     }

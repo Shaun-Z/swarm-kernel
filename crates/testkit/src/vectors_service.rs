@@ -1039,7 +1039,7 @@ fn events_scoping<S: FixtureStore>(v: &Vector) -> R {
         .iter()
         .filter_map(|e| match e {
             Event::MessageState { driver, .. } => Some(*driver),
-            Event::DeliveryAvailable { .. } => None,
+            Event::DeliveryAvailable { .. } | Event::LifecycleAvailable { .. } => None,
         })
         .collect();
     let scoped = targets.len() == 1 && targets.iter().all(|d| Some(*d) == sender.driver_id());

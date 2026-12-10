@@ -58,10 +58,15 @@ pub enum Method {
     LineageGet,
     MemberProposals,
     DriverIntents,
+    DriverIntentReport,
+    IntentResolve,
+    IntentList,
+    MemberReset,
+    PlacementChange,
 }
 
 impl Method {
-    pub const ALL: [Method; 33] = [
+    pub const ALL: [Method; 38] = [
         Method::Hello,
         Method::Auth,
         Method::PolicyCommit,
@@ -95,6 +100,11 @@ impl Method {
         Method::LineageGet,
         Method::MemberProposals,
         Method::DriverIntents,
+        Method::DriverIntentReport,
+        Method::IntentResolve,
+        Method::IntentList,
+        Method::MemberReset,
+        Method::PlacementChange,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -132,6 +142,11 @@ impl Method {
             Method::LineageGet => "lineage.get",
             Method::MemberProposals => "member.proposals",
             Method::DriverIntents => "driver.intents",
+            Method::DriverIntentReport => "driver.intent_report",
+            Method::IntentResolve => "intent.resolve",
+            Method::IntentList => "intent.list",
+            Method::MemberReset => "member.reset",
+            Method::PlacementChange => "placement.change",
         }
     }
 
@@ -157,7 +172,12 @@ impl Method {
             | Method::MemberTerminate
             | Method::LineageGet
             | Method::MemberProposals
-            | Method::DriverIntents => Version::V0_3,
+            | Method::DriverIntents
+            | Method::DriverIntentReport
+            | Method::IntentResolve
+            | Method::IntentList
+            | Method::MemberReset
+            | Method::PlacementChange => Version::V0_3,
             _ => Version::V0_1,
         }
     }
@@ -205,11 +225,18 @@ impl Method {
             Method::SwarmList => role == ClientRole::Operator,
             Method::DriverAttach => role == ClientRole::Driver,
             // SPEC §14.6–§14.7, `lifecycle.json` `x-methods`.
-            Method::MemberSpawn | Method::DriverIntents => role == ClientRole::Driver,
-            Method::MemberApprove | Method::MemberReject => role == ClientRole::Operator,
-            Method::MemberTerminate | Method::LineageGet | Method::MemberProposals => {
-                matches!(role, ClientRole::Operator | ClientRole::Driver)
+            Method::MemberSpawn | Method::DriverIntents | Method::DriverIntentReport => {
+                role == ClientRole::Driver
             }
+            Method::MemberApprove
+            | Method::MemberReject
+            | Method::IntentResolve
+            | Method::MemberReset
+            | Method::PlacementChange => role == ClientRole::Operator,
+            Method::MemberTerminate
+            | Method::LineageGet
+            | Method::MemberProposals
+            | Method::IntentList => matches!(role, ClientRole::Operator | ClientRole::Driver),
         }
     }
 }
@@ -218,6 +245,8 @@ impl Method {
 pub enum EventName {
     DeliveryAvailable,
     MessageState,
+    /// 0.3: `driver.intents` has work (SPEC §14.7).
+    LifecycleAvailable,
 }
 
 impl EventName {
@@ -225,13 +254,18 @@ impl EventName {
         match self {
             EventName::DeliveryAvailable => "delivery.available",
             EventName::MessageState => "message.state",
+            EventName::LifecycleAvailable => "lifecycle.available",
         }
     }
 
     pub fn parse(text: &str) -> Option<Self> {
-        [EventName::DeliveryAvailable, EventName::MessageState]
-            .into_iter()
-            .find(|e| e.as_str() == text)
+        [
+            EventName::DeliveryAvailable,
+            EventName::MessageState,
+            EventName::LifecycleAvailable,
+        ]
+        .into_iter()
+        .find(|e| e.as_str() == text)
     }
 }
 
@@ -545,6 +579,11 @@ pub enum Params {
     LineageGet(lifecycle::LineageGetParams),
     MemberProposals(lifecycle::MemberProposalsParams),
     DriverIntents(lifecycle::DriverIntentsParams),
+    DriverIntentReport(lifecycle::DriverIntentReportParams),
+    IntentResolve(lifecycle::IntentResolveParams),
+    IntentList(lifecycle::IntentListParams),
+    MemberReset(lifecycle::MemberResetParams),
+    PlacementChange(Box<lifecycle::PlacementChangeParams>),
 }
 
 /// The Swarm a request names directly, or through the message or window it names.
@@ -581,6 +620,9 @@ impl Params {
             Params::LineageGet(p) => Named::Swarm(p.swarm_id.0),
             Params::MemberProposals(p) => Named::Swarm(p.swarm_id.0),
             Params::DriverIntents(p) => Named::Swarm(p.swarm_id.0),
+            Params::IntentList(p) => Named::Swarm(p.swarm_id.0),
+            Params::MemberReset(p) => Named::Swarm(p.swarm_id.0),
+            Params::PlacementChange(p) => Named::Swarm(p.swarm_id.0),
             Params::ShadowWindowClose(p) => Named::Window(p.window_id.0),
             Params::ShadowWindowDiscard(p) => Named::Window(p.window_id.0),
             Params::ShadowSubmit(p) => Named::Window(p.window_id.0),
@@ -591,7 +633,9 @@ impl Params {
             | Params::DriverReconcile(_)
             | Params::DriverOccupancy(_)
             | Params::SwarmList(_)
-            | Params::OperationLookup(_) => Named::None,
+            | Params::OperationLookup(_)
+            | Params::DriverIntentReport(_)
+            | Params::IntentResolve(_) => Named::None,
         }
     }
 
@@ -602,6 +646,8 @@ impl Params {
         match self {
             Params::SwarmRegister(p) if p.registration.is_some() => Version::V0_3,
             Params::SessionBind(p) if p.intent_id.is_some() => Version::V0_3,
+            Params::PolicyCommit(p) if p.has_plan_fields() => Version::V0_3,
+            Params::DriverReconcile(p) if p.intents.is_some() => Version::V0_3,
             _ => Version::V0_1,
         }
     }
@@ -616,7 +662,7 @@ pub fn parse_params(method: Method, params: Object) -> Result<Params, KernelErro
             return Err(protocol("handshake method after authentication"));
         }
         Method::SwarmRegister => Params::SwarmRegister(typed(params)?),
-        Method::PolicyCommit => Params::PolicyCommit(Box::new(typed(params)?)),
+        Method::PolicyCommit => Params::PolicyCommit(Box::new(typed_checked(params)?)),
         Method::PolicyGet => Params::PolicyGet(typed(params)?),
         Method::SessionBind => Params::SessionBind(typed(params)?),
         Method::MessageSend => Params::MessageSend(Box::new(typed(params)?)),
@@ -646,6 +692,11 @@ pub fn parse_params(method: Method, params: Object) -> Result<Params, KernelErro
         Method::LineageGet => Params::LineageGet(typed(params)?),
         Method::MemberProposals => Params::MemberProposals(typed_checked(params)?),
         Method::DriverIntents => Params::DriverIntents(typed_checked(params)?),
+        Method::DriverIntentReport => Params::DriverIntentReport(typed(params)?),
+        Method::IntentResolve => Params::IntentResolve(typed(params)?),
+        Method::IntentList => Params::IntentList(typed_checked(params)?),
+        Method::MemberReset => Params::MemberReset(typed(params)?),
+        Method::PlacementChange => Params::PlacementChange(Box::new(typed_checked(params)?)),
     })
 }
 

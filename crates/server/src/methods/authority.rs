@@ -59,11 +59,16 @@ fn uint(value: u64) -> Result<Uint53, KernelError> {
 }
 
 /// Methods that admit new work: refused while a switch is open (SPEC §14.2
-/// admission gate; `member.reset` and `placement.change` join in P3-9b).
+/// admission gate).
 fn is_admission(method: Method) -> bool {
     matches!(
         method,
-        Method::MessageSend | Method::PolicyCommit | Method::MemberSpawn | Method::MemberApprove
+        Method::MessageSend
+            | Method::PolicyCommit
+            | Method::MemberSpawn
+            | Method::MemberApprove
+            | Method::MemberReset
+            | Method::PlacementChange
     )
 }
 
@@ -80,6 +85,11 @@ fn is_kernel_only(method: Method) -> bool {
             | Method::LineageGet
             | Method::MemberProposals
             | Method::DriverIntents
+            | Method::DriverIntentReport
+            | Method::IntentResolve
+            | Method::IntentList
+            | Method::MemberReset
+            | Method::PlacementChange
     )
 }
 
@@ -312,6 +322,10 @@ impl<S: Store> Service<S> {
     /// `queued` with `outcome_unknown`, by the lease's recorded capability. Nothing is
     /// re-issued without that flag and no lease is ever revived.
     pub(crate) fn revoke_leases(&mut self, swarm: &SwarmId) -> Result<Vec<Event>, KernelError> {
+        // Intent leases follow the same rule (§14.7).
+        if self.authority_of(swarm)?.is_kernel() {
+            self.revoke_intent_leases(swarm)?;
+        }
         let current = self.attachments.by_swarm.get(swarm).map(|a| a.epoch);
         let mut writes = Vec::new();
         for d in self
