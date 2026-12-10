@@ -5,10 +5,10 @@
 
 /// The schema version this build writes. A database with a higher version was
 /// written by a newer kernel and is refused (no downgrade).
-pub const VERSION: u32 = 6;
+pub const VERSION: u32 = 7;
 
 /// Migration `n` (index `n - 1`) moves the schema from version `n - 1` to `n`.
-pub const MIGRATIONS: [&str; 6] = [V1, V2, V3, V4, V5, V6];
+pub const MIGRATIONS: [&str; 7] = [V1, V2, V3, V4, V5, V6, V7];
 
 const V1: &str = r"
 CREATE TABLE counters (
@@ -414,4 +414,45 @@ CREATE INDEX swarm_transitions_committed ON swarm_transitions (swarm_id, committ
 
 ALTER TABLE deliveries ADD COLUMN holder_driver_epoch INTEGER;
 ALTER TABLE operations ADD COLUMN request_digest BLOB;
+";
+
+/// Version 7 (SPEC §12.4): operator passphrases, the kernel-wide attempt counter,
+/// grants, and how each gated operation was authorized.
+const V7: &str = r"
+CREATE TABLE operator_passphrase (
+    principal_id TEXT PRIMARY KEY REFERENCES principals (principal_id),
+    phc TEXT NOT NULL,
+    recovery_phc TEXT NOT NULL,
+    format INTEGER NOT NULL,
+    set_at INTEGER NOT NULL,
+    changed_at INTEGER NOT NULL
+) STRICT;
+
+-- One kernel-wide row: guesses cannot be spread across operators.
+CREATE TABLE operator_attempts (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    failures INTEGER NOT NULL,
+    next_attempt_at INTEGER
+) STRICT;
+
+CREATE TABLE operator_grants (
+    grant_id BLOB PRIMARY KEY,
+    principal_id TEXT NOT NULL,
+    node_id TEXT NOT NULL,
+    instance_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    method TEXT NOT NULL,
+    swarm_id TEXT,
+    operation_id TEXT,
+    request_digest BLOB,
+    issued_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    consumed_at INTEGER
+) STRICT;
+
+CREATE INDEX operator_grants_open ON operator_grants (principal_id, kind)
+    WHERE consumed_at IS NULL;
+
+ALTER TABLE operations ADD COLUMN auth_method TEXT;
+ALTER TABLE operations ADD COLUMN grant_id TEXT;
 ";

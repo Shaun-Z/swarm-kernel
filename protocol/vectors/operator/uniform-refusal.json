@@ -1,0 +1,599 @@
+{
+  "id": "operator-uniform-refusal",
+  "spec_section": "12.4",
+  "applies_to": "kernel",
+  "description": "SPEC \u00a712.4 \u2014 every unusable grant (expired, future, over-900 s, consumed, foreign node/instance, wrong digest/method/operator/kind) gets the same approval_required and stays unconsumed. [ATK-021, ATK-023, ATK-025]",
+  "input": {
+    "fixture": {
+      "clock": {
+        "now_utc_ms": 1700000000000
+      },
+      "policy": {
+        "format": 1,
+        "orchestrator_member_id": "lead",
+        "roles": [
+          {
+            "role_id": "orchestrator"
+          },
+          {
+            "role_id": "worker",
+            "grants": [
+              {
+                "capability": "team.message",
+                "scope": "*"
+              }
+            ]
+          }
+        ],
+        "members": [
+          {
+            "member_id": "lead",
+            "role_id": "orchestrator",
+            "provider": "claude"
+          },
+          {
+            "member_id": "alice",
+            "role_id": "worker",
+            "provider": "codex"
+          },
+          {
+            "member_id": "bob",
+            "role_id": "worker",
+            "provider": "codex"
+          }
+        ],
+        "concurrency": {
+          "per_provider": {
+            "claude": 1,
+            "codex": 4
+          },
+          "expiry_minutes": 30
+        }
+      },
+      "principals": {
+        "operator": {
+          "kind": "operator",
+          "id": "op_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS",
+            "swarm_1123456789ABCDEFGHJKMNPQRS"
+          ]
+        },
+        "operator_b": {
+          "kind": "operator",
+          "id": "op_1123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ]
+        },
+        "driver": {
+          "kind": "driver",
+          "id": "drv_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ]
+        }
+      },
+      "messages": [
+        {
+          "message_id": {
+            "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+            "origin_node": "node_0123456789ABCDEFGHJKMNPQRS",
+            "origin_seq": 1
+          },
+          "thread_id": "t1",
+          "summary": "s",
+          "body": "b",
+          "from_member_id": "alice",
+          "to_member_id": "bob",
+          "admitted_at_utc_ms": 1700000000000
+        }
+      ],
+      "deliveries": [
+        {
+          "delivery_id": "dlv_0123456789ABCDEFGHJKMNPQRS",
+          "message_id": {
+            "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+            "origin_node": "node_0123456789ABCDEFGHJKMNPQRS",
+            "origin_seq": 1
+          },
+          "state": "uncertain",
+          "outcome_unknown": false,
+          "lease_epoch": 1,
+          "lease_open": false,
+          "expires_at_utc_ms": 1700001800000
+        }
+      ]
+    },
+    "cases": [
+      {
+        "name": "expired",
+        "fixture": {
+          "passphrases": [
+            "operator",
+            "operator_b"
+          ],
+          "grants": [
+            {
+              "operator": "operator",
+              "kind": "operation",
+              "method": "delivery.resolve",
+              "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+              "operation_id": "res-1",
+              "request": {
+                "method": "delivery.resolve",
+                "params": {
+                  "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+                  "delivery_id": "dlv_0123456789ABCDEFGHJKMNPQRS",
+                  "action": "abandon",
+                  "operation_id": "res-1"
+                }
+              },
+              "issued_at_ms": 1699999600000,
+              "expires_at_ms": 1699999900000
+            }
+          ]
+        },
+        "steps": [
+          {
+            "name": "r",
+            "caller": "operator",
+            "method": "delivery.resolve",
+            "params": {
+              "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+              "delivery_id": "dlv_0123456789ABCDEFGHJKMNPQRS",
+              "action": "abandon",
+              "operation_id": "res-1"
+            }
+          }
+        ],
+        "expected": {
+          "step_expectations": [
+            {
+              "name": "r",
+              "error_code": "forbidden",
+              "error_reason": "approval_required"
+            }
+          ],
+          "delivery_states": {
+            "dlv_0123456789ABCDEFGHJKMNPQRS": {
+              "state": "uncertain"
+            }
+          }
+        }
+      },
+      {
+        "name": "future_issued",
+        "fixture": {
+          "passphrases": [
+            "operator",
+            "operator_b"
+          ],
+          "grants": [
+            {
+              "operator": "operator",
+              "kind": "operation",
+              "method": "delivery.resolve",
+              "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+              "operation_id": "res-1",
+              "request": {
+                "method": "delivery.resolve",
+                "params": {
+                  "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+                  "delivery_id": "dlv_0123456789ABCDEFGHJKMNPQRS",
+                  "action": "abandon",
+                  "operation_id": "res-1"
+                }
+              },
+              "issued_at_ms": 1700000001000,
+              "expires_at_ms": 1700000002000
+            }
+          ]
+        },
+        "steps": [
+          {
+            "name": "r",
+            "caller": "operator",
+            "method": "delivery.resolve",
+            "params": {
+              "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+              "delivery_id": "dlv_0123456789ABCDEFGHJKMNPQRS",
+              "action": "abandon",
+              "operation_id": "res-1"
+            }
+          }
+        ],
+        "expected": {
+          "step_expectations": [
+            {
+              "name": "r",
+              "error_code": "forbidden",
+              "error_reason": "approval_required"
+            }
+          ],
+          "delivery_states": {
+            "dlv_0123456789ABCDEFGHJKMNPQRS": {
+              "state": "uncertain"
+            }
+          }
+        }
+      },
+      {
+        "name": "over_long",
+        "fixture": {
+          "passphrases": [
+            "operator",
+            "operator_b"
+          ],
+          "grants": [
+            {
+              "operator": "operator",
+              "kind": "operation",
+              "method": "delivery.resolve",
+              "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+              "operation_id": "res-1",
+              "request": {
+                "method": "delivery.resolve",
+                "params": {
+                  "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+                  "delivery_id": "dlv_0123456789ABCDEFGHJKMNPQRS",
+                  "action": "abandon",
+                  "operation_id": "res-1"
+                }
+              },
+              "issued_at_ms": 1699999999000,
+              "expires_at_ms": 1700000899001
+            }
+          ]
+        },
+        "steps": [
+          {
+            "name": "r",
+            "caller": "operator",
+            "method": "delivery.resolve",
+            "params": {
+              "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+              "delivery_id": "dlv_0123456789ABCDEFGHJKMNPQRS",
+              "action": "abandon",
+              "operation_id": "res-1"
+            }
+          }
+        ],
+        "expected": {
+          "step_expectations": [
+            {
+              "name": "r",
+              "error_code": "forbidden",
+              "error_reason": "approval_required"
+            }
+          ],
+          "delivery_states": {
+            "dlv_0123456789ABCDEFGHJKMNPQRS": {
+              "state": "uncertain"
+            }
+          }
+        }
+      },
+      {
+        "name": "consumed",
+        "fixture": {
+          "passphrases": [
+            "operator",
+            "operator_b"
+          ],
+          "grants": [
+            {
+              "operator": "operator",
+              "kind": "operation",
+              "method": "delivery.resolve",
+              "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+              "operation_id": "res-1",
+              "request": {
+                "method": "delivery.resolve",
+                "params": {
+                  "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+                  "delivery_id": "dlv_0123456789ABCDEFGHJKMNPQRS",
+                  "action": "abandon",
+                  "operation_id": "res-1"
+                }
+              },
+              "consumed_at_ms": 1699999999999
+            }
+          ]
+        },
+        "steps": [
+          {
+            "name": "r",
+            "caller": "operator",
+            "method": "delivery.resolve",
+            "params": {
+              "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+              "delivery_id": "dlv_0123456789ABCDEFGHJKMNPQRS",
+              "action": "abandon",
+              "operation_id": "res-1"
+            }
+          }
+        ],
+        "expected": {
+          "step_expectations": [
+            {
+              "name": "r",
+              "error_code": "forbidden",
+              "error_reason": "approval_required"
+            }
+          ],
+          "delivery_states": {
+            "dlv_0123456789ABCDEFGHJKMNPQRS": {
+              "state": "uncertain"
+            }
+          }
+        }
+      },
+      {
+        "name": "foreign_instance",
+        "fixture": {
+          "passphrases": [
+            "operator",
+            "operator_b"
+          ],
+          "grants": [
+            {
+              "operator": "operator",
+              "kind": "operation",
+              "method": "delivery.resolve",
+              "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+              "operation_id": "res-1",
+              "request": {
+                "method": "delivery.resolve",
+                "params": {
+                  "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+                  "delivery_id": "dlv_0123456789ABCDEFGHJKMNPQRS",
+                  "action": "abandon",
+                  "operation_id": "res-1"
+                }
+              },
+              "kernel_instance_id": "inst_1123456789ABCDEFGHJKMNPQRS"
+            }
+          ]
+        },
+        "steps": [
+          {
+            "name": "r",
+            "caller": "operator",
+            "method": "delivery.resolve",
+            "params": {
+              "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+              "delivery_id": "dlv_0123456789ABCDEFGHJKMNPQRS",
+              "action": "abandon",
+              "operation_id": "res-1"
+            }
+          }
+        ],
+        "expected": {
+          "step_expectations": [
+            {
+              "name": "r",
+              "error_code": "forbidden",
+              "error_reason": "approval_required"
+            }
+          ],
+          "delivery_states": {
+            "dlv_0123456789ABCDEFGHJKMNPQRS": {
+              "state": "uncertain"
+            }
+          }
+        }
+      },
+      {
+        "name": "foreign_node",
+        "fixture": {
+          "passphrases": [
+            "operator",
+            "operator_b"
+          ],
+          "grants": [
+            {
+              "operator": "operator",
+              "kind": "operation",
+              "method": "delivery.resolve",
+              "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+              "operation_id": "res-1",
+              "request": {
+                "method": "delivery.resolve",
+                "params": {
+                  "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+                  "delivery_id": "dlv_0123456789ABCDEFGHJKMNPQRS",
+                  "action": "abandon",
+                  "operation_id": "res-1"
+                }
+              },
+              "node_id": "node_1123456789ABCDEFGHJKMNPQRS"
+            }
+          ]
+        },
+        "steps": [
+          {
+            "name": "r",
+            "caller": "operator",
+            "method": "delivery.resolve",
+            "params": {
+              "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+              "delivery_id": "dlv_0123456789ABCDEFGHJKMNPQRS",
+              "action": "abandon",
+              "operation_id": "res-1"
+            }
+          }
+        ],
+        "expected": {
+          "step_expectations": [
+            {
+              "name": "r",
+              "error_code": "forbidden",
+              "error_reason": "approval_required"
+            }
+          ],
+          "delivery_states": {
+            "dlv_0123456789ABCDEFGHJKMNPQRS": {
+              "state": "uncertain"
+            }
+          }
+        }
+      },
+      {
+        "name": "other_request",
+        "fixture": {
+          "passphrases": [
+            "operator",
+            "operator_b"
+          ],
+          "grants": [
+            {
+              "operator": "operator",
+              "kind": "operation",
+              "method": "delivery.resolve",
+              "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+              "operation_id": "res-1",
+              "request": {
+                "method": "delivery.resolve",
+                "params": {
+                  "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+                  "delivery_id": "dlv_0123456789ABCDEFGHJKMNPQRS",
+                  "action": "requeue",
+                  "operation_id": "res-1"
+                }
+              }
+            }
+          ]
+        },
+        "steps": [
+          {
+            "name": "r",
+            "caller": "operator",
+            "method": "delivery.resolve",
+            "params": {
+              "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+              "delivery_id": "dlv_0123456789ABCDEFGHJKMNPQRS",
+              "action": "abandon",
+              "operation_id": "res-1"
+            }
+          }
+        ],
+        "expected": {
+          "step_expectations": [
+            {
+              "name": "r",
+              "error_code": "forbidden",
+              "error_reason": "approval_required"
+            }
+          ],
+          "delivery_states": {
+            "dlv_0123456789ABCDEFGHJKMNPQRS": {
+              "state": "uncertain"
+            }
+          }
+        }
+      },
+      {
+        "name": "other_operator",
+        "fixture": {
+          "passphrases": [
+            "operator",
+            "operator_b"
+          ],
+          "grants": [
+            {
+              "operator": "operator_b",
+              "kind": "operation",
+              "method": "delivery.resolve",
+              "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+              "operation_id": "res-1",
+              "request": {
+                "method": "delivery.resolve",
+                "params": {
+                  "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+                  "delivery_id": "dlv_0123456789ABCDEFGHJKMNPQRS",
+                  "action": "abandon",
+                  "operation_id": "res-1"
+                }
+              }
+            }
+          ]
+        },
+        "steps": [
+          {
+            "name": "r",
+            "caller": "operator",
+            "method": "delivery.resolve",
+            "params": {
+              "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+              "delivery_id": "dlv_0123456789ABCDEFGHJKMNPQRS",
+              "action": "abandon",
+              "operation_id": "res-1"
+            }
+          }
+        ],
+        "expected": {
+          "step_expectations": [
+            {
+              "name": "r",
+              "error_code": "forbidden",
+              "error_reason": "approval_required"
+            }
+          ],
+          "delivery_states": {
+            "dlv_0123456789ABCDEFGHJKMNPQRS": {
+              "state": "uncertain"
+            }
+          }
+        }
+      },
+      {
+        "name": "read_kind",
+        "fixture": {
+          "passphrases": [
+            "operator",
+            "operator_b"
+          ],
+          "grants": [
+            {
+              "operator": "operator",
+              "kind": "read",
+              "method": "delivery.resolve",
+              "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS"
+            }
+          ]
+        },
+        "steps": [
+          {
+            "name": "r",
+            "caller": "operator",
+            "method": "delivery.resolve",
+            "params": {
+              "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+              "delivery_id": "dlv_0123456789ABCDEFGHJKMNPQRS",
+              "action": "abandon",
+              "operation_id": "res-1"
+            }
+          }
+        ],
+        "expected": {
+          "step_expectations": [
+            {
+              "name": "r",
+              "error_code": "forbidden",
+              "error_reason": "approval_required"
+            }
+          ],
+          "delivery_states": {
+            "dlv_0123456789ABCDEFGHJKMNPQRS": {
+              "state": "uncertain"
+            }
+          }
+        }
+      }
+    ]
+  },
+  "expected": {
+    "all_cases_match": true
+  }
+}

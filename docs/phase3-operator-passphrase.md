@@ -321,7 +321,7 @@ Crates new to `kernel/Cargo.lock`:
 - `rustix` contains a large amount of internal `unsafe`, as expected for a syscall layer (raw syscalls on Linux, `libc` elsewhere). It is maintained by the Bytecode Alliance and used by `std`-adjacent crates such as `tempfile`. Our crates keep `#![forbid(unsafe_code)]`.
 - Optional: enabling `argon2`'s `zeroize` feature would also zero argon2's internal memory blocks after hashing. It adds no crate beyond `zeroize` itself. This changes the approved `argon2` feature set, so it is the Lead's call.
 
-Echo handling: the reader turns `ECHO` off with `tcsetattr` on `/dev/tty`. It restores the saved attributes on every exit path through a drop guard. SIGINT is handled by restoring the attributes and then exiting non-zero. A kill by SIGKILL can leave echo off; `stty sane` recovers the terminal, and this is documented.
+Echo handling (as implemented, Lead ruling #1067 item 4): the reader turns `ECHO`, `ICANON` and `ISIG` off with `tcsetattr` on `/dev/tty` and reads bytes itself. Ctrl-C (0x03) and Ctrl-D arrive as input and cancel; there is no signal handler. A drop guard restores the saved attributes on every exit path, including cancel and errors. A kill by SIGKILL, or a SIGTERM/SIGHUP sent by another process while the prompt is open, can leave echo off; `stty sane` recovers the terminal, as documented in `crates/kernel/src/terminal.rs`.
 
 ## 5. Multi-device implications
 

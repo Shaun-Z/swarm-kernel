@@ -5,6 +5,7 @@ pub(crate) mod authority;
 mod control;
 mod driver;
 mod messages;
+pub(crate) mod operator;
 pub(crate) mod shadow;
 
 use serde_json::{Map, Value};

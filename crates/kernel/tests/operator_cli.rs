@@ -1,0 +1,362 @@
+//! `swarm-kernel operator …` command logic (SPEC §12.4) against a real SQLite store,
+//! with a scripted terminal in place of `/dev/tty`.
+
+#[cfg(test)]
+mod tests {
+    use std::collections::VecDeque;
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+
+    use serde_json::{Value, json};
+    use swarm_kernel::operator::{self, Kernel, VERIFICATION_FAILED};
+    use swarm_kernel::terminal::{Secret, Terminal, TerminalError, read_line};
+    use swarm_kernel_core::ids::{KernelInstanceId, NodeId, OperatorId};
+    use swarm_kernel_core::operator::OperatorStore;
+    use swarm_kernel_core::traits::{
+        NoFaults, PrincipalRef, PrincipalStore, RandomError, RandomSource, WallMs,
+    };
+    use swarm_kernel_store::SqliteStore;
+
+    const OP: &str = "op_0123456789ABCDEFGHJKMNPQRS";
+    const SWARM: &str = "swarm_0123456789ABCDEFGHJKMNPQRS";
+    const PASS: &str = "correct horse battery staple";
+    const NOW: u64 = 1_700_000_000_000;
+
+    /// Typed lines in order; records everything shown and how many secrets were read.
+    struct Script {
+        lines: VecDeque<Vec<u8>>,
+        shown: String,
+        reads: usize,
+    }
+
+    impl Script {
+        fn new(lines: &[&str]) -> Self {
+            Self {
+                lines: lines
+                    .iter()
+                    .map(|l| format!("{l}\n").into_bytes())
+                    .collect(),
+                shown: String::new(),
+                reads: 0,
+            }
+        }
+
+        /// The recovery code shown by the last `set`/`recover`.
+        fn recovery_code(&self) -> String {
+            self.shown
+                .lines()
+                .rfind(|l| l.trim().len() == 39 && l.trim().matches('-').count() == 7)
+                .unwrap()
+                .trim()
+                .to_owned()
+        }
+    }
+
+    impl Terminal for Script {
+        fn show(&mut self, text: &str) -> Result<(), TerminalError> {
+            self.shown.push_str(text);
+            Ok(())
+        }
+
+        fn secret(&mut self, _prompt: &str) -> Result<Secret, TerminalError> {
+            self.reads = self.reads.saturating_add(1);
+            let line = self.lines.pop_front().ok_or(TerminalError::Cancelled)?;
+            let mut it = line.into_iter();
+            read_line(|| Ok(it.next()))
+        }
+    }
+
+    struct Seq(std::sync::atomic::AtomicU8);
+
+    impl RandomSource for Seq {
+        fn fill(&self, buf: &mut [u8]) -> Result<(), RandomError> {
+            let n = self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            buf.fill(n);
+            Ok(())
+        }
+    }
+
+    fn random() -> Seq {
+        Seq(std::sync::atomic::AtomicU8::new(1))
+    }
+
+    struct Home(PathBuf);
+
+    impl Drop for Home {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn store(tag: &str) -> (SqliteStore, Home) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("sk-op-{}-{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut s = SqliteStore::open(&dir, Arc::new(NoFaults)).unwrap();
+        s.create_principal(PrincipalRef::Operator(op()), None, [7; 32], WallMs(NOW))
+            .unwrap();
+        (s, Home(dir))
+    }
+
+    fn op() -> OperatorId {
+        OP.parse().unwrap()
+    }
+
+    fn kernel() -> Kernel {
+        Kernel {
+            node: NodeId::from_u128(5),
+            instance: KernelInstanceId::from_u128(6),
+        }
+    }
+
+    fn request(params: Value) -> operator::Request {
+        let file = json!({"format": 1, "operator": OP, "kind": "operation",
+        "method": "policy.commit", "params": params});
+        operator::parse_request(file.to_string().as_bytes()).unwrap()
+    }
+
+    fn commit_params() -> Value {
+        json!({"swarm_id": SWARM, "expected_revision": 1,
+        "digest": format!("sha256:{}", "a".repeat(64)),
+        "policy": {"format": 1, "orchestrator_member_id": "lead",
+            "roles": [{"role_id": "orchestrator"}],
+            "members": [{"member_id": "lead", "role_id": "orchestrator", "provider": "claude"}],
+            "concurrency": {"per_provider": {}, "expiry_minutes": 30}},
+        "operation_id": "pc-1"})
+    }
+
+    fn set(s: &mut SqliteStore) -> String {
+        let mut t = Script::new(&[PASS, PASS]);
+        let out = operator::set(s, &mut t, &random(), &op(), WallMs(NOW)).unwrap();
+        assert_eq!(out, json!({"principal_id": OP, "passphrase_set": true}));
+        t.recovery_code()
+    }
+
+    fn approve(
+        s: &mut SqliteStore,
+        t: &mut Script,
+        r: &operator::Request,
+        at: u64,
+        receipts: &mut Vec<String>,
+    ) -> Result<Value, String> {
+        operator::approve(
+            s,
+            t,
+            &random(),
+            r,
+            Path::new("/receipt"),
+            300_000,
+            kernel(),
+            WallMs(at),
+            &mut |_, body| {
+                receipts.push(body.to_owned());
+                Ok(())
+            },
+        )
+    }
+
+    #[test]
+    fn set_stores_hashes_only_and_shows_the_recovery_code_on_the_terminal_once() {
+        let (mut s, _h) = store("set");
+        let code = set(&mut s);
+        let r = s.passphrase(&op()).unwrap().unwrap();
+        assert!(r.phc.starts_with("$argon2id$v=19$m=131072,t=3,p=1$"));
+        assert!(!r.phc.contains(PASS) && !r.recovery_phc.contains(&code));
+        // A second set is refused; so are mismatched and short passphrases.
+        let mut t = Script::new(&[PASS, PASS]);
+        assert!(operator::set(&mut s, &mut t, &random(), &op(), WallMs(NOW)).is_err());
+        let (mut s2, _h2) = store("set2");
+        for lines in [&[PASS, "something else entirely"][..], &["short", "short"]] {
+            let mut t = Script::new(lines);
+            assert!(operator::set(&mut s2, &mut t, &random(), &op(), WallMs(NOW)).is_err());
+        }
+        assert!(!s2.has_passphrase(&op()).unwrap());
+        let st = operator::status(&s, &op(), WallMs(NOW)).unwrap();
+        assert_eq!(
+            st,
+            json!({"principal_id": OP, "passphrase_set": true, "failures": 0})
+        );
+    }
+
+    #[test]
+    fn approve_issues_one_grant_bound_to_the_request_and_writes_the_receipt() {
+        let (mut s, _h) = store("approve");
+        set(&mut s);
+        let r = request(commit_params());
+        let mut t = Script::new(&[PASS]);
+        let mut receipts = Vec::new();
+        let out = approve(&mut s, &mut t, &r, NOW, &mut receipts).unwrap();
+        let gid = out["grant_id"].as_str().unwrap().to_owned();
+        assert_eq!(out["expires_at_ms"], json!(NOW + 300_000));
+        // The summary came from the params, before the passphrase was read.
+        assert!(t.shown.contains("policy.commit") && t.shown.contains("pc-1"));
+        assert!(t.shown.contains("<"), "objects are summarized");
+        let grants = s.operation_grants(&op(), &r.digest).unwrap();
+        assert_eq!(grants.len(), 1);
+        let g = &grants[0];
+        assert_eq!(g.grant_id.to_string(), gid);
+        assert_eq!((g.node, g.instance), (kernel().node, kernel().instance));
+        assert_eq!(g.swarm, Some(SWARM.parse().unwrap()));
+        assert_eq!(g.operation_id.as_ref().map(|o| o.as_str()), Some("pc-1"));
+        let receipt: Value = serde_json::from_str(&receipts[0]).unwrap();
+        assert_eq!(receipt["operationId"], json!("pc-1"));
+        assert_eq!(receipt["grantId"], json!(gid));
+        assert!(receipt["digest"].as_str().unwrap().starts_with("sha256:"));
+    }
+
+    #[test]
+    fn a_receipt_that_cannot_be_written_withdraws_the_grant() {
+        let (mut s, _h) = store("receipt");
+        set(&mut s);
+        let r = request(commit_params());
+        let mut t = Script::new(&[PASS]);
+        let err = operator::approve(
+            &mut s,
+            &mut t,
+            &random(),
+            &r,
+            Path::new("/receipt"),
+            300_000,
+            kernel(),
+            WallMs(NOW),
+            &mut |_, _| Err("cannot create the receipt".into()),
+        )
+        .unwrap_err();
+        assert!(err.contains("withdrawn"), "{err}");
+        assert!(s.operation_grants(&op(), &r.digest).unwrap().is_empty());
+    }
+
+    #[test]
+    fn failures_are_uniform_counted_and_backed_off_without_reading_a_secret() {
+        let (mut s, _h) = store("backoff");
+        set(&mut s);
+        let r = request(commit_params());
+        let mut receipts = Vec::new();
+        let mut at = NOW;
+        for n in 1..=4u32 {
+            let mut t = Script::new(&["wrong passphrase!"]);
+            let e = approve(&mut s, &mut t, &r, at, &mut receipts).unwrap_err();
+            assert_eq!(e, VERIFICATION_FAILED);
+            assert_eq!(s.attempts().unwrap().failures, n);
+            at += 1;
+        }
+        // After the 4th failure: 2 s. An attempt before then reads nothing.
+        let mut t = Script::new(&[PASS]);
+        let e = approve(&mut s, &mut t, &r, at, &mut receipts).unwrap_err();
+        assert!(e.starts_with("backoff"), "{e}");
+        assert_eq!(t.reads, 0);
+        let st = operator::status(&s, &op(), WallMs(at)).unwrap();
+        assert_eq!(st["failures"], json!(4));
+        assert!(st.get("next_attempt_at_ms").is_some());
+        // Once it passes, a success resets the counter.
+        let mut t = Script::new(&[PASS]);
+        approve(&mut s, &mut t, &r, at + 2_000, &mut receipts).unwrap();
+        assert_eq!(s.attempts().unwrap().failures, 0);
+    }
+
+    #[test]
+    fn an_operator_without_a_passphrase_fails_like_a_wrong_one() {
+        let (mut s, _h) = store("missing");
+        let r = request(commit_params());
+        let mut t = Script::new(&[PASS]);
+        let e = approve(&mut s, &mut t, &r, NOW, &mut Vec::new()).unwrap_err();
+        assert_eq!(e, VERIFICATION_FAILED);
+        assert_eq!(s.attempts().unwrap().failures, 1);
+    }
+
+    #[test]
+    fn change_needs_the_current_passphrase_and_recover_the_recovery_code() {
+        let (mut s, _h) = store("change");
+        let code = set(&mut s);
+        let new = "a completely new passphrase";
+        let mut t = Script::new(&["not the current one", new, new]);
+        assert_eq!(
+            operator::change(&mut s, &mut t, &random(), &op(), false, WallMs(NOW)).unwrap_err(),
+            VERIFICATION_FAILED
+        );
+        let mut t = Script::new(&[PASS, new, new]);
+        operator::change(&mut s, &mut t, &random(), &op(), false, WallMs(NOW)).unwrap();
+        // An outstanding grant survives a change but not a recovery.
+        let r = request(commit_params());
+        let mut t = Script::new(&[new]);
+        approve(&mut s, &mut t, &r, NOW, &mut Vec::new()).unwrap();
+        let newer = "the passphrase after recovery";
+        let typed = code.to_lowercase().replace('-', " ");
+        let mut t = Script::new(&[typed.as_str(), newer, newer]);
+        let later = Seq(std::sync::atomic::AtomicU8::new(100));
+        operator::recover(&mut s, &mut t, &later, &op(), WallMs(NOW)).unwrap();
+        assert!(s.operation_grants(&op(), &r.digest).unwrap().is_empty());
+        let rotated = t.recovery_code();
+        assert_ne!(rotated, code);
+        // The old recovery code no longer works.
+        let mut t = Script::new(&[code.as_str(), newer, newer]);
+        assert_eq!(
+            operator::recover(&mut s, &mut t, &random(), &op(), WallMs(NOW)).unwrap_err(),
+            VERIFICATION_FAILED
+        );
+    }
+
+    #[test]
+    fn rotating_or_revoking_the_operator_forgets_its_passphrase_and_grants() {
+        let (mut s, _h) = store("revoke");
+        set(&mut s);
+        let r = request(commit_params());
+        approve(&mut s, &mut Script::new(&[PASS]), &r, NOW, &mut Vec::new()).unwrap();
+        s.rotate_principal(&PrincipalRef::Operator(op()), [8; 32], WallMs(NOW))
+            .unwrap();
+        assert!(!s.has_passphrase(&op()).unwrap());
+        assert!(s.operation_grants(&op(), &r.digest).unwrap().is_empty());
+        set(&mut s);
+        s.revoke_principal(&PrincipalRef::Operator(op()), WallMs(NOW))
+            .unwrap();
+        assert!(!s.has_passphrase(&op()).unwrap());
+        assert!(operator::status(&s, &op(), WallMs(NOW)).is_err());
+    }
+
+    #[test]
+    fn request_files_are_strict() {
+        let ok = json!({"format": 1, "operator": OP, "kind": "read", "method": "shadow.report",
+        "params": {"swarm_id": SWARM}, "receipt": "/tmp/r"});
+        let r = operator::parse_request(ok.to_string().as_bytes()).unwrap();
+        assert_eq!(r.receipt.as_deref(), Some(Path::new("/tmp/r")));
+        let bad: Vec<Value> = vec![
+            json!({"format": 2, "operator": OP, "kind": "read", "method": "shadow.report", "params": {"swarm_id": SWARM}}),
+            json!({"format": 1, "operator": OP, "kind": "read", "method": "shadow.report", "params": {"swarm_id": SWARM}, "extra": 1}),
+            json!({"format": 1, "operator": OP, "kind": "read", "method": "policy.commit", "params": {"swarm_id": SWARM}}),
+            json!({"format": 1, "operator": OP, "kind": "operation", "method": "shadow.report", "params": {"swarm_id": SWARM}}),
+            json!({"format": 1, "operator": OP, "kind": "read", "method": "shadow.report", "params": {"swarm_id": SWARM, "x": 1}}),
+            json!({"format": 1, "operator": OP, "kind": "read", "method": "message.list", "params": {"swarm_id": SWARM}}),
+            json!({"format": 1, "operator": OP, "kind": "operation", "method": "policy.commit",
+            "params": {"swarm_id": SWARM, "expected_revision": 1}}),
+            json!({"format": 1, "operator": "drv_0123456789ABCDEFGHJKMNPQRS", "kind": "read",
+            "method": "shadow.report", "params": {"swarm_id": SWARM}}),
+        ];
+        for b in bad {
+            assert!(
+                operator::parse_request(b.to_string().as_bytes()).is_err(),
+                "{b}"
+            );
+        }
+        let dup = format!(
+            r#"{{"format":1,"format":1,"operator":"{OP}","kind":"read","method":"shadow.report","params":{{"swarm_id":"{SWARM}"}}}}"#
+        );
+        assert!(operator::parse_request(dup.as_bytes()).is_err());
+        // Values reach the terminal JSON-encoded: no raw control characters.
+        let mut r = request(commit_params());
+        r.params
+            .insert("operation_id".into(), json!("pc-\u{1b}[2J"));
+        let shown = operator::summary(&r);
+        assert!(!shown.contains('\u{1b}'), "{shown}");
+    }
+
+    #[test]
+    fn ttl_is_one_to_nine_hundred_seconds() {
+        assert_eq!(operator::ttl_ms(None), Ok(300_000));
+        assert_eq!(operator::ttl_ms(Some("900")), Ok(900_000));
+        for bad in ["0", "901", "-1", "x"] {
+            assert!(operator::ttl_ms(Some(bad)).is_err());
+        }
+    }
+}

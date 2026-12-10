@@ -12,6 +12,7 @@ pub mod error;
 pub mod fifo;
 pub mod fingerprint;
 pub mod ids;
+pub mod operator;
 pub mod policy;
 pub mod shadow;
 pub mod traits;

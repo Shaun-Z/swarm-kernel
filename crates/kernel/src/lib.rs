@@ -1,0 +1,12 @@
+//! The `swarm-kernel` binary's modules (SPEC §12), as a library so the command
+//! logic can be tested without a process or a real terminal. Only `main.rs` and
+//! the crate's own tests use it.
+
+pub mod cli;
+pub mod config;
+pub mod home;
+pub mod log;
+pub mod operator;
+pub mod os;
+pub mod passphrase;
+pub mod terminal;

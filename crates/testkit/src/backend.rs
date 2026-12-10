@@ -64,6 +64,15 @@ pub trait FixtureStore: Store + Sized {
     fn remove_authority(&mut self, swarm: &SwarmId) -> Result<(), String>;
     /// Makes a registered Swarm's authority record unreadable (fail-closed fixtures).
     fn corrupt_authority(&mut self, swarm: &SwarmId) -> Result<(), String>;
+    /// Inserts a grant exactly as given (SPEC §12.4 fixtures).
+    fn seed_grant(&mut self, g: &swarm_kernel_core::operator::Grant) -> Result<(), String>;
+    /// Stores a passphrase record without checks (gating fixtures).
+    fn seed_passphrase(
+        &mut self,
+        r: &swarm_kernel_core::operator::PassphraseRecord,
+    ) -> Result<(), String>;
+    /// Every grant, consumed or not, in issue order.
+    fn all_grants(&self) -> Result<Vec<swarm_kernel_core::operator::Grant>, String>;
     /// The backend's failpoint for a SQLite write point name: the point itself, or
     /// for the memory store the write method it belongs to (any fault inside a
     /// memory transaction rolls all of it back). `None` for unknown names.
@@ -102,11 +111,24 @@ fn sql_point(name: &str) -> Option<&'static str> {
         .iter()
         .chain(sql_points::SHADOW_WRITE_POINTS.iter())
         .chain(sql_points::AUTHORITY_WRITE_POINTS.iter())
+        .chain(sql_points::OPERATOR_WRITE_POINTS.iter())
         .copied()
         .find(|p| *p == name)
 }
 
 impl FixtureStore for MemoryStore {
+    fn seed_grant(&mut self, g: &swarm_kernel_core::operator::Grant) -> Result<(), String> {
+        MemoryStore::seed_grant(self, g).map_err(|e| e.to_string())
+    }
+    fn seed_passphrase(
+        &mut self,
+        r: &swarm_kernel_core::operator::PassphraseRecord,
+    ) -> Result<(), String> {
+        MemoryStore::seed_passphrase(self, r).map_err(|e| e.to_string())
+    }
+    fn all_grants(&self) -> Result<Vec<swarm_kernel_core::operator::Grant>, String> {
+        MemoryStore::all_grants(self).map_err(|e| e.to_string())
+    }
     fn seed_authority(&mut self, r: AuthorityRecord) -> Result<(), String> {
         MemoryStore::seed_authority(self, r);
         Ok(())
@@ -129,6 +151,7 @@ impl FixtureStore for MemoryStore {
             .iter()
             .chain(crate::store::points::SHADOW.iter())
             .chain(crate::store::points::AUTHORITY.iter())
+            .chain(crate::store::points::OPERATOR.iter())
             .copied()
             .filter(|p| {
                 sql == *p
@@ -257,6 +280,18 @@ fn err(e: impl std::fmt::Display) -> String {
 }
 
 impl FixtureStore for SqliteStore {
+    fn seed_grant(&mut self, g: &swarm_kernel_core::operator::Grant) -> Result<(), String> {
+        SqliteStore::seed_grant(self, g).map_err(err)
+    }
+    fn seed_passphrase(
+        &mut self,
+        r: &swarm_kernel_core::operator::PassphraseRecord,
+    ) -> Result<(), String> {
+        SqliteStore::seed_passphrase(self, r).map_err(err)
+    }
+    fn all_grants(&self) -> Result<Vec<swarm_kernel_core::operator::Grant>, String> {
+        SqliteStore::all_grants(self).map_err(err)
+    }
     fn create(faults: Arc<Failpoints>) -> Result<Self, String> {
         let dir = temp_store_dir()?;
         SqliteStore::open(&dir, faults as Arc<dyn FaultInjector>).map_err(err)

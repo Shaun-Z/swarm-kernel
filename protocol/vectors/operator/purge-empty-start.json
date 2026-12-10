@@ -1,0 +1,53 @@
+{
+  "id": "operator-purge-empty-start",
+  "spec_section": "12.4",
+  "applies_to": "kernel",
+  "description": "SPEC \u00a712.4 \u2014 every serve start writes one operator.grant.purged event carrying the count, including count 0. [ATK-025]",
+  "input": {
+    "fixture": {
+      "clock": {
+        "now_utc_ms": 1700000000000
+      },
+      "passphrases": [
+        "operator"
+      ],
+      "principals": {
+        "operator": {
+          "kind": "operator",
+          "id": "op_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ]
+        }
+      }
+    },
+    "steps": [
+      {
+        "name": "restart",
+        "restart": true
+      },
+      {
+        "name": "get",
+        "method": "swarm.mode.get",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS"
+        },
+        "caller": "operator"
+      }
+    ]
+  },
+  "expected": {
+    "step_expectations": [
+      {
+        "name": "get",
+        "result_has": [
+          "record",
+          "policy_revision"
+        ]
+      }
+    ],
+    "audit_counts": {
+      "operator.grant.purged": 1
+    }
+  }
+}

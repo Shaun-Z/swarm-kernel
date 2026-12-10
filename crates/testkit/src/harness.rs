@@ -12,6 +12,7 @@ use swarm_kernel_core::ids::{
     DeliveryId, DriverId, Epoch, MessageId, NodeId, ObserverId, OperatorId, ProjectId, Seq,
     SessionId, SwarmId,
 };
+use swarm_kernel_core::operator::{Grant, GrantId, GrantKind, OperatorStore, PassphraseRecord};
 use swarm_kernel_core::traits::{
     DeliveryRecord, DriverRef, OperationKey, OperationRecord, PolicyRecord, PrincipalRef,
     PrincipalStore, SessionRecord, SwarmRecord, WallMs,
@@ -49,6 +50,8 @@ fn next_seed() -> u64 {
 
 pub const SWARM: &str = "swarm_0123456789ABCDEFGHJKMNPQRS";
 pub const NODE: &str = "node_0123456789ABCDEFGHJKMNPQRS";
+/// The fixture kernel's `kernel_instance_id`; a restart moves to the next one.
+pub const INSTANCE: &str = "inst_0123456789ABCDEFGHJKMNPQRS";
 
 /// A decoded response.
 #[derive(Clone, Debug)]
@@ -286,7 +289,14 @@ impl<S: FixtureStore> Harness<S> {
                 config.idempotency_window_ms = days.saturating_mul(86_400_000);
             }
         }
+        config.kernel_instance = match fixture.get("config").and_then(|c| c.get("kernel_instance"))
+        {
+            None => Some(parse(INSTANCE)?),
+            Some(Value::Null) => None,
+            Some(v) => Some(parse(v.as_str().ok_or("config.kernel_instance")?)?),
+        };
         adjust(&mut config);
+        seed_operator_fixtures(&mut store, fixture, &principals, &config, now)?;
 
         if let Some(policy) = fixture.get("policy").filter(|p| !p.is_null()) {
             let revision = fixture
@@ -339,6 +349,7 @@ impl<S: FixtureStore> Harness<S> {
                 },
                 result: serde_json::to_vec(field(op, "result")?).map_err(|e| e.to_string())?,
                 at: WallMs(now),
+                auth: None,
             })?;
         }
 
@@ -641,8 +652,21 @@ impl<S: FixtureStore> Harness<S> {
             _dir,
         } = self;
         let mut config = *service.config();
+        // A restart is a new kernel instance: grants of earlier ones are purged at
+        // start (SPEC §12.4), as `serve` does.
+        config.kernel_instance = config.kernel_instance.map(|i| {
+            swarm_kernel_core::ids::KernelInstanceId::from_u128(i.as_u128().wrapping_add(1))
+        });
         adjust(&mut config);
-        let store = service.into_store().reopen(faults.clone())?;
+        let mut store = service.into_store().reopen(faults.clone())?;
+        if let Some(instance) = config.kernel_instance {
+            OperatorStore::purge_grants(
+                &mut store,
+                instance,
+                swarm_kernel_core::traits::Clock::wall(clock.as_ref()),
+            )
+            .map_err(|e| format!("purge grants: {e}"))?;
+        }
         let service = Service::new(
             store,
             clock.clone(),
@@ -682,4 +706,117 @@ fn decode_response(raw: Vec<u8>, events: Vec<Event>, closed: bool) -> Response {
         events,
         closed,
     }
+}
+
+/// Seeds `fixture.passphrases` (operator labels that have a passphrase) and
+/// `fixture.grants` (SPEC §12.4 rows, any of them unusable on purpose):
+/// `{grant_id?, operator, kind, method, swarm_id?, operation_id?, request?:
+/// {method, params} | request_digest?, issued_at_ms?, expires_at_ms?,
+/// consumed_at_ms?, node_id?, kernel_instance_id?}`. Defaults: issued now, expiring
+/// 300 s later, on the fixture node and instance; `grant_id` `grt_` + 64 hex of byte
+/// `index + 1`. Every label (in `passphrases` and each grant's `operator`) must name
+/// a fixture principal of kind `operator`; its store row is written when missing.
+fn seed_operator_fixtures<S: FixtureStore>(
+    store: &mut S,
+    fixture: &Value,
+    principals: &BTreeMap<String, Caller>,
+    config: &Config,
+    now: u64,
+) -> Result<(), String> {
+    let operator = |label: &str| -> Result<OperatorId, String> {
+        match principals.get(label).map(|c| c.principal) {
+            Some(PrincipalRef::Operator(op)) => Ok(op),
+            _ => Err(format!("fixture: `{label}` is not an operator principal")),
+        }
+    };
+    for label in fixture
+        .get("passphrases")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let op = operator(label.as_str().ok_or("fixture passphrases: labels")?)?;
+        let id = PrincipalRef::Operator(op);
+        if PrincipalStore::principal(store, &id)
+            .map_err(|e| e.to_string())?
+            .is_none()
+        {
+            PrincipalStore::create_principal(store, id, None, sha_placeholder(&id), WallMs(now))
+                .map_err(|e| format!("fixture operator: {e}"))?;
+        }
+        store.seed_passphrase(&PassphraseRecord {
+            principal: op,
+            // Never verified by the service: only its presence gates.
+            phc: "$argon2id$v=19$m=131072,t=3,p=1$fixture$fixture".into(),
+            recovery_phc: "$argon2id$v=19$m=131072,t=3,p=1$fixture$recovery".into(),
+            format: swarm_kernel_core::operator::PASSPHRASE_FORMAT,
+            set_at: WallMs(now),
+            changed_at: WallMs(now),
+        })?;
+    }
+    for (i, g) in list(fixture, "grants").iter().enumerate() {
+        let grant_id = match g.get("grant_id").and_then(Value::as_str) {
+            Some(t) => GrantId::parse(t).ok_or("fixture grant_id")?,
+            None => GrantId::from_bytes(
+                [u8::try_from(i.saturating_add(1)).map_err(|_| "too many grants")?; 32],
+            ),
+        };
+        let kind = GrantKind::parse(text(g, "kind")?).ok_or("fixture grant kind")?;
+        let request_digest = match (g.get("request"), g.get("request_digest")) {
+            (Some(r), None) => {
+                let method = text(r, "method")?;
+                let params = field(r, "params")?
+                    .as_object()
+                    .ok_or("fixture grant request params")?;
+                Some(
+                    swarm_kernel_proto::canonical::request_digest_bytes(method, params)
+                        .map_err(|e| format!("fixture grant request: {e:?}"))?,
+                )
+            }
+            (None, Some(d)) => {
+                let hex = d
+                    .as_str()
+                    .and_then(|t| t.strip_prefix("sha256:"))
+                    .ok_or("fixture request_digest")?;
+                let id = GrantId::parse(&format!("grt_{hex}")).ok_or("fixture request_digest")?;
+                Some(*id.as_bytes())
+            }
+            (None, None) => None,
+            (Some(_), Some(_)) => return Err("fixture grant: request or request_digest".into()),
+        };
+        let issued = g.get("issued_at_ms").and_then(Value::as_u64).unwrap_or(now);
+        store.seed_grant(&Grant {
+            grant_id,
+            principal: operator(text(g, "operator")?)?,
+            node: match g.get("node_id").and_then(Value::as_str) {
+                Some(n) => parse(n)?,
+                None => config.node_id,
+            },
+            instance: match g.get("kernel_instance_id").and_then(Value::as_str) {
+                Some(n) => parse(n)?,
+                None => parse(INSTANCE)?,
+            },
+            kind,
+            method: text(g, "method")?.to_owned(),
+            swarm: g
+                .get("swarm_id")
+                .and_then(Value::as_str)
+                .map(parse)
+                .transpose()?,
+            operation_id: g
+                .get("operation_id")
+                .and_then(Value::as_str)
+                .map(parse)
+                .transpose()?,
+            request_digest,
+            issued_at: WallMs(issued),
+            expires_at: WallMs(
+                g.get("expires_at_ms")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(issued.saturating_add(300_000)),
+            ),
+            consumed_at: g.get("consumed_at_ms").and_then(Value::as_u64).map(WallMs),
+        })?;
+    }
+    Ok(())
 }

@@ -1,6 +1,6 @@
 //! Service settings (SPEC §8 defaults). Every value is configurable per kernel home.
 
-use swarm_kernel_core::ids::NodeId;
+use swarm_kernel_core::ids::{KernelInstanceId, NodeId};
 use swarm_kernel_core::traits::QueueLimits;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -30,6 +30,9 @@ pub struct Config {
     pub max_frame: usize,
     /// Shadow comparison limits (SPEC §13.7).
     pub shadow: ShadowLimits,
+    /// This start's `kernel_instance_id`: grants of other instances never authorize
+    /// (SPEC §12.4). `None` refuses every request that needs a grant.
+    pub kernel_instance: Option<KernelInstanceId>,
 }
 
 /// Shadow comparison defaults (SPEC §13.7), configurable per kernel home.
@@ -84,6 +87,7 @@ impl Config {
             retention_batch: 1_000,
             max_frame: 1_048_576,
             shadow: ShadowLimits::DEFAULT,
+            kernel_instance: None,
         }
     }
 }

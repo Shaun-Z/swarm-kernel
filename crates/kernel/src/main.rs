@@ -2,12 +2,6 @@
 //! administers principals. Output is one JSON object on stdout; diagnostics go to
 //! stderr; the exit status is 0 on success.
 
-mod cli;
-mod config;
-mod home;
-mod log;
-mod os;
-
 use std::io::Write;
 use std::path::Path;
 use std::process::ExitCode;
@@ -18,8 +12,12 @@ use swarm_kernel_core::traits::{FaultInjector, NoFaults, PrincipalRef};
 use swarm_kernel_server::auth::{self, AdminError};
 use swarm_kernel_store::{OpenError, SqliteStore};
 
-use crate::cli::{Command, Invocation};
-use crate::home::LockState;
+use swarm_kernel::cli::{self, Command, Invocation, PassphraseAction};
+use swarm_kernel::home::{self, LockState};
+use swarm_kernel::{config, log, os};
+use swarm_kernel::{operator, terminal};
+use swarm_kernel_core::ids::{NodeId, OperatorId};
+use swarm_kernel_core::traits::PrincipalStore;
 
 const PROTOCOL_VERSIONS: [&str; 3] = ["0.1", "0.2", "0.3"];
 
@@ -114,6 +112,48 @@ fn run(inv: Invocation) -> Result<(), String> {
                 e
             })
         }
+        Command::Passphrase { action, id } => {
+            let home = home::resolve(inv.home.as_deref())?;
+            home::check_home(&home)?;
+            let op: OperatorId = id
+                .parse()
+                .map_err(|_| "--id is not an operator ID".to_owned())?;
+            if action == PassphraseAction::Status {
+                let (store, _lock) = open_store(&home)?;
+                return emit(&operator::status(&store, &op, os::now())?);
+            }
+            // The terminal first: no secret input means nothing else happens.
+            let mut tty = terminal::open().map_err(|e| e.to_string())?;
+            let (mut store, _lock) = open_store(&home)?;
+            let out = match action {
+                PassphraseAction::Set => {
+                    operator::set(&mut store, &mut tty, &os::OsRandom, &op, os::now())
+                }
+                PassphraseAction::Change { new_recovery_code } => operator::change(
+                    &mut store,
+                    &mut tty,
+                    &os::OsRandom,
+                    &op,
+                    new_recovery_code,
+                    os::now(),
+                ),
+                PassphraseAction::Recover => {
+                    operator::recover(&mut store, &mut tty, &os::OsRandom, &op, os::now())
+                }
+                PassphraseAction::Status => return Err("unreachable".into()),
+            }?;
+            emit(&out)
+        }
+        Command::Approve {
+            request,
+            receipt,
+            ttl_seconds,
+        } => approve(
+            &home::resolve(inv.home.as_deref())?,
+            &request,
+            receipt,
+            ttl_seconds,
+        ),
         Command::Rotate { id, token_file } => {
             let home = home::resolve(inv.home.as_deref())?;
             home::ensure_dir(&home)?;
@@ -126,6 +166,59 @@ fn run(inv: Invocation) -> Result<(), String> {
             })
         }
     }
+}
+
+/// `operator approve` (SPEC §12.4): steps 1–2 here, 3–7 in [`operator::approve`].
+fn approve(
+    home: &Path,
+    request_path: &Path,
+    receipt: Option<std::path::PathBuf>,
+    ttl_seconds: Option<String>,
+) -> Result<(), String> {
+    home::check_home(home)?;
+    let bytes = home::read_private_file(request_path, operator::MAX_REQUEST_BYTES)?;
+    let request = operator::parse_request(&bytes)?;
+    let receipt = match (receipt, &request.receipt) {
+        (Some(flag), Some(file)) if flag != *file => {
+            return Err("--receipt differs from the request file's receipt".into());
+        }
+        (Some(p), _) => p,
+        (None, Some(p)) => p.clone(),
+        (None, None) => return Err("no receipt path: give --receipt or `receipt`".into()),
+    };
+    let receipt = std::path::absolute(&receipt).map_err(|_| "cannot resolve the receipt path")?;
+    let ttl = operator::ttl_ms(ttl_seconds.as_deref())?;
+    // Step 2: a running kernel, whose instance the grant is bound to.
+    if !home::running(home)? {
+        return Err("kernel_not_running: start `swarm-kernel serve` first".into());
+    }
+    let instance = home::read_discovery(home)
+        .filter(|d| d.get("format").and_then(Value::as_u64) == Some(1))
+        .and_then(|d| {
+            d.get("kernel_instance_id")
+                .and_then(Value::as_str)
+                .and_then(|s| s.parse().ok())
+        })
+        .ok_or("kernel_not_running: no valid discovery file")?;
+    let mut tty = terminal::open().map_err(|e| e.to_string())?;
+    let (mut store, _lock) = open_store(home)?;
+    let fresh = NodeId::generate(&os::OsRandom).map_err(|_| "the randomness source failed")?;
+    let node = store
+        .node_id(fresh)
+        .map_err(|_| "cannot read the node identity")?;
+    let kernel = operator::Kernel { node, instance };
+    let out = operator::approve(
+        &mut store,
+        &mut tty,
+        &os::OsRandom,
+        &request,
+        &receipt,
+        ttl,
+        kernel,
+        os::now(),
+        &mut |path, body| home::write_token_file(path, body).map(drop),
+    )?;
+    emit(&out)
 }
 
 const STDOUT_FAILED: &str = "cannot write the token to stdout";
@@ -237,8 +330,8 @@ fn serve(_home: &Path) -> Result<(), String> {
 
 #[cfg(unix)]
 fn serve(home: &Path) -> Result<(), String> {
-    use swarm_kernel_core::ids::{KernelInstanceId, NodeId};
-    use swarm_kernel_core::traits::{PrincipalStore, RandomSource};
+    use swarm_kernel_core::ids::KernelInstanceId;
+    use swarm_kernel_core::traits::RandomSource;
     use swarm_kernel_proto::preauth::KernelHello;
     use swarm_kernel_server::{Config, Service};
     use swarm_kernel_transport::Log;
@@ -266,6 +359,10 @@ fn serve(home: &Path) -> Result<(), String> {
     let socket = home::socket_path(home, owner)?;
     home::clear_stale_socket(&socket)?;
     let instance = KernelInstanceId::generate(&rng).map_err(|_| "the randomness source failed")?;
+    // Grants of earlier instances never authorize (SPEC §12.4): purged at start.
+    swarm_kernel_core::operator::OperatorStore::purge_grants(&mut store, instance, os::now())
+        .map_err(|_| "cannot purge earlier grants")?;
+    settings.config.kernel_instance = Some(instance);
     let mut secret = [0u8; 32];
     rng.fill(&mut secret)
         .map_err(|_| "the randomness source failed")?;

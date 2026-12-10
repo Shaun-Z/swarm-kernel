@@ -26,6 +26,25 @@ pub enum Command {
     List,
     Status,
     Version,
+    /// `operator passphrase set|change|recover|status` (SPEC §12.4).
+    Passphrase {
+        action: PassphraseAction,
+        id: String,
+    },
+    /// `operator approve` (SPEC §12.4).
+    Approve {
+        request: PathBuf,
+        receipt: Option<PathBuf>,
+        ttl_seconds: Option<String>,
+    },
+}
+
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub enum PassphraseAction {
+    Set,
+    Change { new_recovery_code: bool },
+    Recover,
+    Status,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -49,9 +68,34 @@ pub fn parse(args: &[String]) -> Result<Invocation, String> {
             let (sub, opts) = words.split_first().ok_or("missing principal subcommand")?;
             (Some(*sub), opts)
         }
+        "operator" => match words.split_first() {
+            Some((&"passphrase", rest)) => {
+                let (action, opts) = rest.split_first().ok_or("missing passphrase subcommand")?;
+                (Some(*action), opts)
+            }
+            Some((&"approve", opts)) => (Some("approve"), opts),
+            Some((other, _)) => return Err(format!("unknown operator subcommand {other}")),
+            None => return Err("missing operator subcommand".into()),
+        },
         _ => (None, words.as_slice()),
     };
-    let options = options(opts)?;
+    // The one option that takes no value (SPEC §12.3 `--new-recovery-code`).
+    let mut flags = Vec::new();
+    let opts: Vec<&str> = opts
+        .iter()
+        .copied()
+        .filter(|w| {
+            let flag = *w == "--new-recovery-code" && command == "operator";
+            if flag {
+                flags.push(*w);
+            }
+            !flag
+        })
+        .collect();
+    if flags.len() > 1 {
+        return Err("--new-recovery-code is repeated".into());
+    }
+    let options = options(&opts)?;
     let allow = |names: &[&str]| -> Result<(), String> {
         match options.keys().find(|k| !names.contains(k)) {
             Some(k) => Err(format!("unknown option {k}")),
@@ -112,6 +156,35 @@ pub fn parse(args: &[String]) -> Result<Invocation, String> {
             Command::List
         }
         ("principal", Some(other)) => return Err(format!("unknown principal subcommand {other}")),
+        ("operator", Some(action @ ("set" | "change" | "recover" | "status"))) => {
+            allow(&["--id"])?;
+            if !flags.is_empty() && action != "change" {
+                return Err("--new-recovery-code is only for passphrase change".into());
+            }
+            Command::Passphrase {
+                action: match action {
+                    "set" => PassphraseAction::Set,
+                    "change" => PassphraseAction::Change {
+                        new_recovery_code: !flags.is_empty(),
+                    },
+                    "recover" => PassphraseAction::Recover,
+                    _ => PassphraseAction::Status,
+                },
+                id: get("--id").ok_or("--id is required")?,
+            }
+        }
+        ("operator", Some("approve")) => {
+            allow(&["--request", "--receipt", "--ttl-seconds"])?;
+            if !flags.is_empty() {
+                return Err("--new-recovery-code is only for passphrase change".into());
+            }
+            Command::Approve {
+                request: get("--request").ok_or("--request is required")?.into(),
+                receipt: get("--receipt").map(PathBuf::from),
+                ttl_seconds: get("--ttl-seconds"),
+            }
+        }
+        ("operator", Some(other)) => return Err(format!("unknown passphrase subcommand {other}")),
         (other, _) => return Err(format!("unknown command {other}")),
     };
     Ok(Invocation { home, command })
@@ -166,6 +239,50 @@ mod tests {
             p(&["principal", "list"]).unwrap().command,
             Command::List
         ));
+        assert_eq!(
+            p(&[
+                "operator",
+                "passphrase",
+                "change",
+                "--new-recovery-code",
+                "--id",
+                "op_x"
+            ])
+            .unwrap()
+            .command,
+            Command::Passphrase {
+                action: PassphraseAction::Change {
+                    new_recovery_code: true
+                },
+                id: "op_x".into()
+            }
+        );
+        assert_eq!(
+            p(&["operator", "passphrase", "status", "--id", "op_x"])
+                .unwrap()
+                .command,
+            Command::Passphrase {
+                action: PassphraseAction::Status,
+                id: "op_x".into()
+            }
+        );
+        assert_eq!(
+            p(&[
+                "operator",
+                "approve",
+                "--request",
+                "/r",
+                "--ttl-seconds",
+                "60"
+            ])
+            .unwrap()
+            .command,
+            Command::Approve {
+                request: "/r".into(),
+                receipt: None,
+                ttl_seconds: Some("60".into())
+            }
+        );
     }
 
     #[test]
@@ -189,6 +306,44 @@ mod tests {
             &["principal", "list", "--x", "1"],
             &["status", "extra"],
             &[],
+            &["operator"],
+            &["operator", "passphrase"],
+            &["operator", "passphrase", "set"],
+            &[
+                "operator",
+                "passphrase",
+                "set",
+                "--id",
+                "op",
+                "--new-recovery-code",
+            ],
+            &[
+                "operator",
+                "passphrase",
+                "change",
+                "--id",
+                "op",
+                "--new-recovery-code",
+                "--new-recovery-code",
+            ],
+            &["operator", "passphrase", "remove", "--id", "op"],
+            &["operator", "approve"],
+            &[
+                "operator",
+                "approve",
+                "--request",
+                "/r",
+                "--new-recovery-code",
+            ],
+            &[
+                "operator",
+                "approve",
+                "--request",
+                "/r",
+                "--passphrase",
+                "x",
+            ],
+            &["principal", "list", "--new-recovery-code"],
         ] {
             assert!(p(bad).is_err(), "{bad:?}");
         }

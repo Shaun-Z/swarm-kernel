@@ -354,6 +354,9 @@ pub struct OperationRecord {
     pub result: Vec<u8>,
     /// Wall time of the operation; also the time of the audit event written with it.
     pub at: WallMs,
+    /// How a gated operation was authorized (SPEC §12.4 "Recording"); `None` for
+    /// methods that are never gated.
+    pub auth: Option<crate::operator::Auth>,
 }
 
 /// A registered swarm (SPEC §7.1 `swarm.register`). `locator` is opaque.

@@ -16,6 +16,9 @@ use swarm_kernel_core::ids::{
     DeliveryId, IdempotencyKey, MemberId, MessageId, NodeId, OperatorId, ProjectId, Seq, SessionId,
     SwarmId, TeamId,
 };
+use swarm_kernel_core::operator::{
+    Attempts, Grant, GrantId, GrantKind, OperatorStore, PassphraseRecord,
+};
 use swarm_kernel_core::traits::{
     Admission, AdmitOutcome, AttachWrite, AuditEvent, AuthorityStore, ControlStore, DeliveryRecord,
     FaultInjector, LedgerStore, MessageStore, NoFaults, OperationKey, OperationRecord, OutboxStore,
@@ -41,6 +44,11 @@ pub mod points {
     pub const SHADOW_PRUNE: &str = "store.shadow_prune";
     pub const ATTACH: &str = "store.attach";
     pub const AUTHORITY_AUDIT: &str = "store.authority_audit";
+    pub const PASSPHRASE: &str = "store.passphrase";
+    pub const GRANT: &str = "store.grant";
+    pub const GRANT_CONSUME: &str = "store.grant_consume";
+    /// The operator write points (SPEC §12.4, store v7).
+    pub const OPERATOR: [&str; 3] = [PASSPHRASE, GRANT, GRANT_CONSUME];
     /// The authority write points (SPEC §14.2, store v6).
     pub const AUTHORITY: [&str; 3] = [REGISTER_SWARM, ATTACH, AUTHORITY_AUDIT];
     /// The shadow write points (SPEC §13).
@@ -121,6 +129,10 @@ pub struct Tables {
     unreadable_authority: BTreeSet<SwarmId>,
     /// Closed switch records per Swarm, in insertion order.
     transitions: Vec<(SwarmId, TransitionRecord)>,
+    /// Operator passphrases, the attempt counter and grants (SPEC §12.4).
+    passphrases: BTreeMap<OperatorId, PassphraseRecord>,
+    attempts: Attempts,
+    operator_grants: BTreeMap<GrantId, Grant>,
 }
 
 /// The authority record of a registered Swarm; corrupt when it is missing, made
@@ -1002,6 +1014,7 @@ impl PrincipalStore for MemoryStore {
             p.epoch = p.epoch.checked_add(1).ok_or(StoreError::Exhausted)?;
             p.token_hash = Some(token_hash);
             let epoch = p.epoch;
+            forget_operator(t, id);
             t.audit
                 .push(row(at, None, None, "principal.rotated", principal_name(id)));
             Ok(Some(epoch))
@@ -1031,6 +1044,7 @@ impl PrincipalStore for MemoryStore {
                 p.revoked = true;
                 p.token_hash = None;
                 t.grants.retain(|(p, _)| *p != target);
+                forget_operator(t, &target);
                 t.audit.push(row(
                     at,
                     None,
@@ -1048,6 +1062,262 @@ impl PrincipalStore for MemoryStore {
             return Ok(id);
         }
         self.write(points::PRINCIPAL, |t| Ok(*t.node_id.get_or_insert(fresh)))
+    }
+}
+
+/// Deletes the passphrase and every grant of a rotated or revoked operator.
+fn forget_operator(t: &mut Tables, id: &PrincipalRef) {
+    if let PrincipalRef::Operator(op) = id {
+        t.passphrases.remove(op);
+        t.operator_grants.retain(|_, g| g.principal != *op);
+    }
+}
+
+/// The operator must exist, be live and still be at `epoch`.
+fn check_operator(t: &Tables, op: &OperatorId, epoch: u64) -> Result<(), StoreError> {
+    match t.principals.get(&PrincipalRef::Operator(*op)) {
+        Some(p) if !p.revoked && p.epoch == epoch => Ok(()),
+        _ => Err(StoreError::Conflict),
+    }
+}
+
+impl OperatorStore for MemoryStore {
+    fn has_passphrase(&self, operator: &OperatorId) -> Result<bool, StoreError> {
+        Ok(self.read()?.passphrases.contains_key(operator))
+    }
+
+    fn passphrase(&self, operator: &OperatorId) -> Result<Option<PassphraseRecord>, StoreError> {
+        Ok(self.read()?.passphrases.get(operator).cloned())
+    }
+
+    fn attempts(&self) -> Result<Attempts, StoreError> {
+        Ok(self.read()?.attempts)
+    }
+
+    fn set_passphrase(
+        &mut self,
+        record: PassphraseRecord,
+        expected_epoch: u64,
+        audit: AuditEvent,
+    ) -> Result<(), StoreError> {
+        self.write(points::PASSPHRASE, |t| {
+            check_operator(t, &record.principal, expected_epoch)?;
+            if t.passphrases.contains_key(&record.principal) {
+                return Err(StoreError::Conflict);
+            }
+            t.audit.push(AuditRow {
+                at: record.set_at,
+                swarm: None,
+                delivery: None,
+                event: audit,
+            });
+            t.passphrases.insert(record.principal, record);
+            Ok(())
+        })
+    }
+
+    fn replace_passphrase(
+        &mut self,
+        operator: &OperatorId,
+        phc: String,
+        recovery_phc: Option<String>,
+        drop_grants: bool,
+        expected_epoch: u64,
+        audit: AuditEvent,
+        at: WallMs,
+    ) -> Result<(), StoreError> {
+        self.write(points::PASSPHRASE, |t| {
+            check_operator(t, operator, expected_epoch)?;
+            let r = t
+                .passphrases
+                .get_mut(operator)
+                .ok_or(StoreError::Conflict)?;
+            r.phc = phc;
+            if let Some(rc) = recovery_phc {
+                r.recovery_phc = rc;
+            }
+            r.changed_at = at;
+            if drop_grants {
+                t.operator_grants
+                    .retain(|_, g| g.principal != *operator || g.consumed_at.is_some());
+            }
+            t.attempts = Attempts::default();
+            t.audit.push(AuditRow {
+                at,
+                swarm: None,
+                delivery: None,
+                event: audit,
+            });
+            Ok(())
+        })
+    }
+
+    fn record_failure(
+        &mut self,
+        attempts: Attempts,
+        audit: AuditEvent,
+        at: WallMs,
+    ) -> Result<(), StoreError> {
+        self.write(points::PASSPHRASE, |t| {
+            t.attempts = attempts;
+            t.audit.push(AuditRow {
+                at,
+                swarm: None,
+                delivery: None,
+                event: audit,
+            });
+            Ok(())
+        })
+    }
+
+    fn issue_grant(
+        &mut self,
+        grant: Grant,
+        expected_epoch: u64,
+        audit: AuditEvent,
+    ) -> Result<(), StoreError> {
+        self.write(points::GRANT, |t| {
+            check_operator(t, &grant.principal, expected_epoch)?;
+            if t.operator_grants.contains_key(&grant.grant_id) {
+                return Err(StoreError::Conflict);
+            }
+            t.attempts = Attempts::default();
+            t.audit.push(AuditRow {
+                at: grant.issued_at,
+                swarm: None,
+                delivery: None,
+                event: audit,
+            });
+            t.operator_grants.insert(grant.grant_id, grant);
+            Ok(())
+        })
+    }
+
+    fn delete_grant(
+        &mut self,
+        grant: &GrantId,
+        audit: AuditEvent,
+        at: WallMs,
+    ) -> Result<(), StoreError> {
+        self.write(points::GRANT, |t| {
+            t.operator_grants.remove(grant);
+            t.audit.push(AuditRow {
+                at,
+                swarm: None,
+                delivery: None,
+                event: audit,
+            });
+            Ok(())
+        })
+    }
+
+    fn purge_grants(
+        &mut self,
+        instance: swarm_kernel_core::ids::KernelInstanceId,
+        at: WallMs,
+    ) -> Result<u64, StoreError> {
+        self.write(points::GRANT, |t| {
+            let before = t.operator_grants.len();
+            t.operator_grants.retain(|_, g| g.instance == instance);
+            let removed = u64::try_from(before.saturating_sub(t.operator_grants.len()))
+                .map_err(|_| StoreError::Exhausted)?;
+            t.audit.push(row(
+                at,
+                None,
+                None,
+                "operator.grant.purged",
+                format!("kernel_instance_id {instance} count {removed}"),
+            ));
+            Ok(removed)
+        })
+    }
+
+    fn operation_grants(
+        &self,
+        operator: &OperatorId,
+        request_digest: &[u8; 32],
+    ) -> Result<Vec<Grant>, StoreError> {
+        Ok(open_grants(self.read()?, operator, |g| {
+            g.kind == GrantKind::Operation && g.request_digest.as_ref() == Some(request_digest)
+        }))
+    }
+
+    fn read_grants(
+        &self,
+        operator: &OperatorId,
+        swarm: &SwarmId,
+    ) -> Result<Vec<Grant>, StoreError> {
+        Ok(open_grants(self.read()?, operator, |g| {
+            g.kind == GrantKind::Read && g.swarm == Some(*swarm)
+        }))
+    }
+
+    fn consume_grant(
+        &mut self,
+        grant: &GrantId,
+        audit: AuditEvent,
+        at: WallMs,
+    ) -> Result<(), StoreError> {
+        self.write(points::GRANT_CONSUME, |t| {
+            let g = t
+                .operator_grants
+                .get_mut(grant)
+                .filter(|g| g.consumed_at.is_none() && g.kind == GrantKind::Operation)
+                .ok_or(StoreError::Conflict)?;
+            g.consumed_at = Some(at);
+            t.audit.push(AuditRow {
+                at,
+                swarm: None,
+                delivery: None,
+                event: audit,
+            });
+            Ok(())
+        })
+    }
+
+    fn operator_audit(&mut self, audit: AuditEvent, at: WallMs) -> Result<(), StoreError> {
+        self.write(points::AUDIT, |t| {
+            t.audit.push(AuditRow {
+                at,
+                swarm: None,
+                delivery: None,
+                event: audit,
+            });
+            Ok(())
+        })
+    }
+}
+
+/// Unconsumed grants of `operator` matching `keep`, oldest first (as SQLite).
+fn open_grants(t: &Tables, operator: &OperatorId, keep: impl Fn(&Grant) -> bool) -> Vec<Grant> {
+    let mut out: Vec<Grant> = t
+        .operator_grants
+        .values()
+        .filter(|g| g.principal == *operator && g.consumed_at.is_none() && keep(g))
+        .cloned()
+        .collect();
+    out.sort_by_key(|g| (g.issued_at, g.grant_id));
+    out
+}
+
+impl MemoryStore {
+    /// Inserts a grant exactly as given (test-only, as the SQLite fixture).
+    pub fn seed_grant(&mut self, g: &Grant) -> Result<(), StoreError> {
+        self.t.operator_grants.insert(g.grant_id, g.clone());
+        Ok(())
+    }
+
+    /// Stores a passphrase record without checks (test-only).
+    pub fn seed_passphrase(&mut self, r: &PassphraseRecord) -> Result<(), StoreError> {
+        self.t.passphrases.insert(r.principal, r.clone());
+        Ok(())
+    }
+
+    /// Every grant, consumed or not, in issue order.
+    pub fn all_grants(&self) -> Result<Vec<Grant>, StoreError> {
+        let mut out: Vec<Grant> = self.read()?.operator_grants.values().cloned().collect();
+        out.sort_by_key(|g| (g.issued_at, g.grant_id));
+        Ok(out)
     }
 }
 

@@ -28,6 +28,11 @@ tokio = { version = "~1.53", default-features = false }
 # P1-1 approval: OS randomness on every platform, without unsafe in our code.
 getrandom = { version = "0.4", default-features = false }
 swarm-kernel-transport = { path = "crates/transport" }
+# P3-0a rulings (docs/phase3-operator-passphrase.md §7, §9): the CLI's passphrase
+# hashing, no-echo terminal input and non-dumpable process, buffer zeroing.
+argon2 = { version = "0.6", default-features = false, features = ["alloc", "password-hash", "zeroize"] }
+rustix = { version = "1.1.6", default-features = false, features = ["std", "termios", "process"] }
+zeroize = { version = "1.9.2", default-features = false, features = ["alloc"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
@@ -39,3 +44,11 @@ expect_used = "deny"
 panic = "deny"
 indexing_slicing = "deny"
 arithmetic_side_effects = "deny"
+
+# Argon2id at m = 128 MiB, t = 3 (SPEC §12.4) takes seconds per hash unoptimized;
+# tests and debug builds optimize only the hashing crates.
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake2]
+opt-level = 3

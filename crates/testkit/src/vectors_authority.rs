@@ -61,7 +61,7 @@ use swarm_kernel_core::authority::{
 use swarm_kernel_core::ids::{OperationId, SwarmId, TransitionId};
 use swarm_kernel_core::traits::WallMs;
 use swarm_kernel_proto::authority::{AuthorityRecordWire, RegistrationWire};
-use swarm_kernel_proto::envelope::{self, Envelope, ErrorWire};
+use swarm_kernel_proto::envelope::{self, Envelope, ErrorWire, Method};
 use swarm_kernel_proto::handshake::Version;
 use swarm_kernel_server::Caller;
 use swarm_kernel_server::caller::ConnectionId;
@@ -513,6 +513,62 @@ fn check_final<S: FixtureStore>(h: &Harness<S>, e: &Expect<'_>) -> R {
     }
     if let Some(states) = e.get("delivery_states") {
         crate::vectors_service::check_states(h, states)?;
+    }
+    // SPEC §12.4: `grants: {grant_id: {"exists": bool, "consumed": bool}}`.
+    if let Some(want) = e.get("grants").and_then(Value::as_object) {
+        let all = h.service.store().all_grants()?;
+        for (id, w) in want {
+            let g = all.iter().find(|g| g.grant_id.to_string() == *id);
+            if let Some(exists) = w.get("exists").and_then(Value::as_bool) {
+                check(
+                    &format!("grant {id} exists"),
+                    Some(g.is_some()),
+                    Some(exists),
+                )?;
+            }
+            if let Some(consumed) = w.get("consumed").and_then(Value::as_bool) {
+                let g = g.ok_or(format!("grant {id} does not exist"))?;
+                check(
+                    &format!("grant {id} consumed"),
+                    Some(g.consumed_at.is_some()),
+                    Some(consumed),
+                )?;
+            }
+        }
+    }
+    // `operation_auth: [{caller, method, operation_id, auth_method, grant_id?}]`: how
+    // each committed operation was authorized (null when it was not gated).
+    if let Some(want) = e.get("operation_auth").and_then(Value::as_array) {
+        for w in want {
+            let method = Method::parse(text(w, "method")?).ok_or("operation_auth method")?;
+            let key = swarm_kernel_core::traits::OperationKey {
+                principal: h.principal_ref(text(w, "caller")?)?,
+                method: method.as_str(),
+                operation_id: parse(text(w, "operation_id")?)?,
+            };
+            let op = swarm_kernel_core::traits::ControlStore::operation(h.service.store(), &key)
+                .map_err(|e| e.to_string())?
+                .ok_or(format!(
+                    "operation {} not committed",
+                    key.operation_id.as_str()
+                ))?;
+            let label = format!("{} auth", key.operation_id.as_str());
+            check(
+                &format!("{label} method"),
+                op.auth.map(|a| json!(a.method.as_str())).as_ref(),
+                w.get("auth_method").filter(|v| !v.is_null()),
+            )?;
+            if let Some(g) = w.get("grant_id") {
+                check(
+                    &format!("{label} grant_id"),
+                    op.auth
+                        .and_then(|a| a.grant)
+                        .map(|g| json!(g.to_string()))
+                        .as_ref(),
+                    Some(g).filter(|v| !v.is_null()),
+                )?;
+            }
+        }
     }
     Ok(())
 }

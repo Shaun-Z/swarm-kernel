@@ -15,6 +15,7 @@
 
 mod authority;
 mod codec;
+mod operator;
 mod schema;
 mod shadow;
 
@@ -23,11 +24,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
-use swarm_kernel_core::authority::{AuthorityRecord, Registration};
+use swarm_kernel_core::authority::{AuthMethod, AuthorityRecord, Registration};
 use swarm_kernel_core::delivery::{DeliveryState, DeliveryStatus, lease_open_after};
 use swarm_kernel_core::ids::{
     DeliveryId, MemberId, MessageId, NodeId, ProjectId, Seq, SessionId, SwarmId, TeamId,
 };
+use swarm_kernel_core::operator::{Auth, GrantId};
 use swarm_kernel_core::traits::{
     Admission, AdmitOutcome, AuditEvent, ControlStore, DeliveryRecord, FaultInjector, LedgerStore,
     MessageStore, OperationKey, OperationRecord, OutboxStore, PolicyRecord, PrincipalRecord,
@@ -88,6 +90,14 @@ pub mod points {
     pub const ATTACH_COMMIT: &str = "store.attach.commit";
     pub const AUTHORITY_AUDIT: &str = "store.authority_audit";
     pub const AUTHORITY_AUDIT_COMMIT: &str = "store.authority_audit.commit";
+    pub const PASSPHRASE: &str = "store.passphrase";
+    pub const PASSPHRASE_COMMIT: &str = "store.passphrase.commit";
+    pub const GRANT: &str = "store.grant";
+    pub const GRANT_AFTER_ROW: &str = "store.grant.after_row";
+    pub const GRANT_COMMIT: &str = "store.grant.commit";
+    pub const GRANT_CONSUME: &str = "store.grant_consume";
+    pub const GRANT_CONSUME_AFTER_CAS: &str = "store.grant_consume.after_cas";
+    pub const GRANT_CONSUME_COMMIT: &str = "store.grant_consume.commit";
     /// Simulated integrity failure: when it fires, the call fails with `Corrupt`.
     pub const INTEGRITY: &str = "store.integrity";
 
@@ -131,6 +141,20 @@ pub mod points {
         ATTACH_COMMIT,
         AUTHORITY_AUDIT,
         AUTHORITY_AUDIT_COMMIT,
+    ];
+
+    /// Every point inside an operator write transaction (SPEC §12.4, V7), for crash
+    /// tests: passphrase records and the counter, grant issue/delete/purge, and
+    /// grant consumption.
+    pub const OPERATOR_WRITE_POINTS: [&str; 8] = [
+        PASSPHRASE,
+        PASSPHRASE_COMMIT,
+        GRANT,
+        GRANT_AFTER_ROW,
+        GRANT_COMMIT,
+        GRANT_CONSUME,
+        GRANT_CONSUME_AFTER_CAS,
+        GRANT_CONSUME_COMMIT,
     ];
 
     /// Every point inside a shadow write transaction (SPEC §13), for crash tests.
@@ -534,11 +558,12 @@ pub(crate) fn upsert_operation(
     let written = tx
         .execute(
             "INSERT INTO operations (principal, method, operation_id, params_digest, result, at,
-                request_digest)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                request_digest, auth_method, grant_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
              ON CONFLICT (principal, method, operation_id) DO UPDATE
                 SET result = excluded.result, at = excluded.at,
-                    request_digest = excluded.request_digest
+                    request_digest = excluded.request_digest,
+                    auth_method = excluded.auth_method, grant_id = excluded.grant_id
                 WHERE operations.params_digest = excluded.params_digest",
             params![
                 principal(&op.key.principal),
@@ -548,6 +573,8 @@ pub(crate) fn upsert_operation(
                 op.result,
                 int(op.at.0)?,
                 op.request_digest.as_ref().map(|d| &d[..]),
+                op.auth.map(|a| a.method.as_str()),
+                op.auth.and_then(|a| a.grant).map(|g| g.to_string()),
             ],
         )
         .map_err(|e| sql_err(&e))?;
@@ -562,8 +589,8 @@ fn record_operation(tx: &Transaction<'_>, op: &OperationRecord) -> Result<(), St
     let inserted = tx
         .execute(
             "INSERT INTO operations (principal, method, operation_id, params_digest, result, at,
-                request_digest)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) ON CONFLICT DO NOTHING",
+                request_digest, auth_method, grant_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) ON CONFLICT DO NOTHING",
             params![
                 principal(&op.key.principal),
                 op.key.method,
@@ -572,6 +599,8 @@ fn record_operation(tx: &Transaction<'_>, op: &OperationRecord) -> Result<(), St
                 op.result,
                 int(op.at.0)?,
                 op.request_digest.as_ref().map(|d| &d[..]),
+                op.auth.map(|a| a.method.as_str()),
+                op.auth.and_then(|a| a.grant).map(|g| g.to_string()),
             ],
         )
         .map_err(|e| sql_err(&e))?;
@@ -1183,21 +1212,48 @@ fn current_session_of(
 impl ControlStore for SqliteStore {
     fn operation(&self, key: &OperationKey) -> Result<Option<OperationRecord>, StoreError> {
         self.read(|c| {
-            type OpRow = (Vec<u8>, Vec<u8>, i64, Option<Vec<u8>>);
+            type OpRow = (
+                Vec<u8>,
+                Vec<u8>,
+                i64,
+                Option<Vec<u8>>,
+                Option<String>,
+                Option<String>,
+            );
             let row: Option<OpRow> = c
                 .query_row(
-                    "SELECT params_digest, result, at, request_digest FROM operations
+                    "SELECT params_digest, result, at, request_digest, auth_method, grant_id
+                     FROM operations
                      WHERE principal = ?1 AND method = ?2 AND operation_id = ?3",
                     params![
                         principal(&key.principal),
                         key.method,
                         key.operation_id.as_str()
                     ],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                    |r| {
+                        Ok((
+                            r.get(0)?,
+                            r.get(1)?,
+                            r.get(2)?,
+                            r.get(3)?,
+                            r.get(4)?,
+                            r.get(5)?,
+                        ))
+                    },
                 )
                 .optional()
                 .map_err(|e| sql_err(&e))?;
-            row.map(|(digest, result, at, request)| {
+            row.map(|(digest, result, at, request, method, grant)| {
+                let auth = match (method, grant) {
+                    (None, None) => None,
+                    (Some(m), g) => Some(Auth {
+                        method: AuthMethod::parse(&m).ok_or_else(corrupt)?,
+                        grant: g
+                            .map(|g| GrantId::parse(&g).ok_or_else(corrupt))
+                            .transpose()?,
+                    }),
+                    (None, Some(_)) => return Err(corrupt()),
+                };
                 Ok(OperationRecord {
                     key: key.clone(),
                     params_digest: <[u8; 32]>::try_from(digest.as_slice())
@@ -1207,6 +1263,7 @@ impl ControlStore for SqliteStore {
                         .transpose()?,
                     result,
                     at: WallMs(uint(at)?),
+                    auth,
                 })
             })
             .transpose()
@@ -1686,6 +1743,8 @@ impl PrincipalStore for SqliteStore {
             if changed != 1 {
                 return Ok(None);
             }
+            // A rotated operator must set its passphrase again (SPEC §12.4).
+            operator::forget_operator(tx, &principal(id))?;
             let epoch: i64 = tx
                 .query_row(
                     "SELECT epoch FROM principals WHERE principal_id = ?1",
@@ -1727,6 +1786,7 @@ impl PrincipalStore for SqliteStore {
                 }
                 tx.execute("DELETE FROM grants WHERE principal = ?1", [target])
                     .map_err(|e| sql_err(&e))?;
+                operator::forget_operator(tx, target)?;
                 principal_audit(tx, "principal.revoked", &parse_principal(target)?, at)?;
             }
             Ok(true)
@@ -1810,6 +1870,21 @@ pub fn create_v5_database(dir: &Path) -> Result<PathBuf, StoreError> {
         conn.execute_batch(migration).map_err(|e| sql_err(&e))?;
     }
     conn.execute_batch("PRAGMA user_version=5")
+        .map_err(|e| sql_err(&e))?;
+    Ok(path)
+}
+
+/// Creates `<dir>/ledger.sqlite3` with exactly the v6 schema (the last before
+/// operator passphrases and grants), for migration tests. Test fixtures only.
+#[cfg(feature = "test-fixtures")]
+pub fn create_v6_database(dir: &Path) -> Result<PathBuf, StoreError> {
+    let path = dir.join(DB_FILE);
+    create_owner_only(&path).map_err(|_| StoreError::Unavailable)?;
+    let conn = Connection::open(&path).map_err(|e| sql_err(&e))?;
+    for migration in schema::MIGRATIONS.get(..6).unwrap_or_default() {
+        conn.execute_batch(migration).map_err(|e| sql_err(&e))?;
+    }
+    conn.execute_batch("PRAGMA user_version=6")
         .map_err(|e| sql_err(&e))?;
     Ok(path)
 }
@@ -1997,6 +2072,9 @@ impl SqliteStore {
             "shadow_scope_changes",
             "shadow_lineage",
             "shadow_gaps",
+            "operator_passphrase",
+            "operator_attempts",
+            "operator_grants",
         ])?);
         Ok(out)
     }

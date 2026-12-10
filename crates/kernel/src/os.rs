@@ -21,6 +21,12 @@ pub struct SystemClock {
     start: Instant,
 }
 
+impl Default for SystemClock {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl SystemClock {
     pub fn new() -> Self {
         Self {

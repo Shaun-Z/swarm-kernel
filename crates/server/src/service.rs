@@ -22,6 +22,7 @@ use swarm_kernel_core::error::KernelError;
 use swarm_kernel_core::ids::{
     DeliveryId, DriverId, Epoch, MemberId, OperationId, SessionId, SwarmId,
 };
+use swarm_kernel_core::operator::OperatorStore;
 use swarm_kernel_core::policy::Policy;
 use swarm_kernel_core::shadow::ShadowStore;
 use swarm_kernel_core::traits::{
@@ -53,6 +54,7 @@ pub trait Store:
     + PrincipalStore
     + ShadowStore
     + AuthorityStore
+    + OperatorStore
 {
 }
 impl<
@@ -62,7 +64,8 @@ impl<
         + ControlStore
         + PrincipalStore
         + ShadowStore
-        + AuthorityStore,
+        + AuthorityStore
+        + OperatorStore,
 > Store for T
 {
 }
@@ -145,6 +148,9 @@ pub struct Service<S: Store> {
     /// The SPEC §12.4 request digest of the request being handled, recorded with its
     /// operation (`operation.lookup`).
     pub(crate) request_digest: Option<[u8; 32]>,
+    /// How the request being handled was authorized (SPEC §12.4), recorded with its
+    /// operation.
+    pub(crate) auth: Option<swarm_kernel_core::operator::Auth>,
 }
 
 impl<S: Store> std::fmt::Debug for Service<S> {
@@ -212,6 +218,7 @@ impl<S: Store> Service<S> {
             shadow: Default::default(),
             attachments: Default::default(),
             request_digest: None,
+            auth: None,
         };
         let mut pending = BTreeMap::new();
         for swarm in service.store.swarms()? {
@@ -332,6 +339,11 @@ impl<S: Store> Service<S> {
         // Observe the clock once, so every write of this request carries its time.
         self.now();
         if let Err(e) = self.authority_gate(caller, method, &params) {
+            return Reply::error(e);
+        }
+        // Role authorization is done; the grant comes before any resource check
+        // (SPEC §12.4 check order).
+        if let Err(e) = self.operator_gate(caller, method, &params) {
             return Reply::error(e);
         }
         let out = match params {
@@ -472,6 +484,7 @@ impl<S: Store> Service<S> {
             request_digest: self.request_digest,
             result: serde_json::to_vec(result).map_err(|_| KernelError::Internal)?,
             at: self.wall_now(),
+            auth: self.auth,
         })
     }
 

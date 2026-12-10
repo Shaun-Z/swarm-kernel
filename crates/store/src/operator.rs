@@ -1,0 +1,497 @@
+//! Operator passphrases, the attempt counter and grants (SPEC §12.4, store v7).
+//!
+//! Hashes are stored as PHC strings and never leave this module except to the CLI
+//! that verifies them. A row that does not decode is [`StoreError::Corrupt`].
+
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use swarm_kernel_core::ids::{KernelInstanceId, OperatorId, SwarmId};
+use swarm_kernel_core::operator::{
+    Attempts, Grant, GrantId, GrantKind, OperatorStore, PassphraseRecord,
+};
+use swarm_kernel_core::traits::{AuditEvent, StoreError, WallMs};
+
+use crate::codec::{corrupt, int, parse, sql_err, uint};
+use crate::{AuditCtx, SqliteStore, points, push_audit};
+
+fn audit(tx: &Transaction<'_>, at: WallMs, event: &AuditEvent) -> Result<(), StoreError> {
+    push_audit(
+        tx,
+        AuditCtx {
+            at,
+            swarm: None,
+            delivery: None,
+        },
+        event,
+    )
+}
+
+/// The operator must exist, be live and still be at `epoch`.
+fn check_operator(tx: &Transaction<'_>, op: &OperatorId, epoch: u64) -> Result<(), StoreError> {
+    let row: Option<(i64, bool)> = tx
+        .query_row(
+            "SELECT epoch, revoked FROM principals WHERE principal_id = ?1 AND kind = 'operator'",
+            [op.to_string()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(|e| sql_err(&e))?;
+    match row {
+        Some((e, false)) if uint(e)? == epoch => Ok(()),
+        _ => Err(StoreError::Conflict),
+    }
+}
+
+fn reset_attempts(tx: &Transaction<'_>) -> Result<(), StoreError> {
+    tx.execute("DELETE FROM operator_attempts", [])
+        .map_err(|e| sql_err(&e))
+        .map(drop)
+}
+
+/// Deletes the passphrase and every grant of `principal` (rotation and revocation,
+/// inside their transaction).
+pub(crate) fn forget_operator(tx: &Transaction<'_>, principal: &str) -> Result<(), StoreError> {
+    tx.execute(
+        "DELETE FROM operator_passphrase WHERE principal_id = ?1",
+        [principal],
+    )
+    .map_err(|e| sql_err(&e))?;
+    tx.execute(
+        "DELETE FROM operator_grants WHERE principal_id = ?1",
+        [principal],
+    )
+    .map_err(|e| sql_err(&e))
+    .map(drop)
+}
+
+const GRANT_COLUMNS: &str = "grant_id, principal_id, node_id, instance_id, kind, method, swarm_id,
+    operation_id, request_digest, issued_at, expires_at, consumed_at";
+
+type GrantRow = (
+    Vec<u8>,
+    String,
+    String,
+    String,
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+    Option<Vec<u8>>,
+    i64,
+    i64,
+    Option<i64>,
+);
+
+fn grant_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<GrantRow> {
+    Ok((
+        r.get(0)?,
+        r.get(1)?,
+        r.get(2)?,
+        r.get(3)?,
+        r.get(4)?,
+        r.get(5)?,
+        r.get(6)?,
+        r.get(7)?,
+        r.get(8)?,
+        r.get(9)?,
+        r.get(10)?,
+        r.get(11)?,
+    ))
+}
+
+fn digest(bytes: &[u8]) -> Result<[u8; 32], StoreError> {
+    <[u8; 32]>::try_from(bytes).map_err(|_| corrupt())
+}
+
+fn grant(row: GrantRow) -> Result<Grant, StoreError> {
+    let (id, principal, node, instance, kind, method, swarm, op, request, issued, expires, used) =
+        row;
+    let kind = GrantKind::parse(&kind).ok_or_else(corrupt)?;
+    let request_digest = request.as_deref().map(digest).transpose()?;
+    // An operation grant is bound to one request; a read grant to one Swarm.
+    let consistent = match kind {
+        GrantKind::Operation => request_digest.is_some(),
+        GrantKind::Read => swarm.is_some() && request_digest.is_none() && op.is_none(),
+    };
+    if !consistent {
+        return Err(corrupt());
+    }
+    Ok(Grant {
+        grant_id: GrantId::from_bytes(digest(&id)?),
+        principal: parse(&principal)?,
+        node: parse(&node)?,
+        instance: parse(&instance)?,
+        kind,
+        method,
+        swarm: swarm.as_deref().map(parse).transpose()?,
+        operation_id: op.as_deref().map(parse).transpose()?,
+        request_digest,
+        issued_at: WallMs(uint(issued)?),
+        expires_at: WallMs(uint(expires)?),
+        consumed_at: used.map(uint).transpose()?.map(WallMs),
+    })
+}
+
+fn grants(
+    c: &Connection,
+    filter: &str,
+    args: &[&dyn rusqlite::ToSql],
+) -> Result<Vec<Grant>, StoreError> {
+    let mut stmt = c
+        .prepare(&format!(
+            "SELECT {GRANT_COLUMNS} FROM operator_grants WHERE consumed_at IS NULL AND {filter}
+             ORDER BY issued_at, grant_id"
+        ))
+        .map_err(|e| sql_err(&e))?;
+    let rows = stmt
+        .query_map(args, grant_row)
+        .map_err(|e| sql_err(&e))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| sql_err(&e))?;
+    rows.into_iter().map(grant).collect()
+}
+
+impl OperatorStore for SqliteStore {
+    fn has_passphrase(&self, operator: &OperatorId) -> Result<bool, StoreError> {
+        self.read(|c| {
+            c.query_row(
+                "SELECT 1 FROM operator_passphrase WHERE principal_id = ?1",
+                [operator.to_string()],
+                |_| Ok(()),
+            )
+            .optional()
+            .map(|r| r.is_some())
+            .map_err(|e| sql_err(&e))
+        })
+    }
+
+    fn passphrase(&self, operator: &OperatorId) -> Result<Option<PassphraseRecord>, StoreError> {
+        self.read(|c| {
+            type Row = (String, String, i64, i64, i64);
+            let row: Option<Row> = c
+                .query_row(
+                    "SELECT phc, recovery_phc, format, set_at, changed_at
+                     FROM operator_passphrase WHERE principal_id = ?1",
+                    [operator.to_string()],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                )
+                .optional()
+                .map_err(|e| sql_err(&e))?;
+            row.map(|(phc, recovery_phc, format, set, changed)| {
+                Ok(PassphraseRecord {
+                    principal: *operator,
+                    phc,
+                    recovery_phc,
+                    format: u32::try_from(format).map_err(|_| corrupt())?,
+                    set_at: WallMs(uint(set)?),
+                    changed_at: WallMs(uint(changed)?),
+                })
+            })
+            .transpose()
+        })
+    }
+
+    fn attempts(&self) -> Result<Attempts, StoreError> {
+        self.read(|c| {
+            let row: Option<(i64, Option<i64>)> = c
+                .query_row(
+                    "SELECT failures, next_attempt_at FROM operator_attempts WHERE id = 1",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()
+                .map_err(|e| sql_err(&e))?;
+            match row {
+                None => Ok(Attempts::default()),
+                Some((f, next)) => Ok(Attempts {
+                    failures: u32::try_from(f).map_err(|_| corrupt())?,
+                    next_attempt_at: next.map(uint).transpose()?.map(WallMs),
+                }),
+            }
+        })
+    }
+
+    fn set_passphrase(
+        &mut self,
+        record: PassphraseRecord,
+        expected_epoch: u64,
+        event: AuditEvent,
+    ) -> Result<(), StoreError> {
+        self.write(points::PASSPHRASE, points::PASSPHRASE_COMMIT, |tx, _| {
+            check_operator(tx, &record.principal, expected_epoch)?;
+            let inserted = tx
+                .execute(
+                    "INSERT INTO operator_passphrase
+                        (principal_id, phc, recovery_phc, format, set_at, changed_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT DO NOTHING",
+                    params![
+                        record.principal.to_string(),
+                        record.phc,
+                        record.recovery_phc,
+                        record.format,
+                        int(record.set_at.0)?,
+                        int(record.changed_at.0)?,
+                    ],
+                )
+                .map_err(|e| sql_err(&e))?;
+            if inserted != 1 {
+                return Err(StoreError::Conflict);
+            }
+            audit(tx, record.set_at, &event)
+        })
+    }
+
+    fn replace_passphrase(
+        &mut self,
+        operator: &OperatorId,
+        phc: String,
+        recovery_phc: Option<String>,
+        drop_grants: bool,
+        expected_epoch: u64,
+        event: AuditEvent,
+        at: WallMs,
+    ) -> Result<(), StoreError> {
+        self.write(points::PASSPHRASE, points::PASSPHRASE_COMMIT, |tx, _| {
+            check_operator(tx, operator, expected_epoch)?;
+            let changed = tx
+                .execute(
+                    "UPDATE operator_passphrase
+                     SET phc = ?2, recovery_phc = COALESCE(?3, recovery_phc), changed_at = ?4
+                     WHERE principal_id = ?1",
+                    params![operator.to_string(), phc, recovery_phc, int(at.0)?],
+                )
+                .map_err(|e| sql_err(&e))?;
+            if changed != 1 {
+                return Err(StoreError::Conflict);
+            }
+            if drop_grants {
+                tx.execute(
+                    "DELETE FROM operator_grants WHERE principal_id = ?1 AND consumed_at IS NULL",
+                    [operator.to_string()],
+                )
+                .map_err(|e| sql_err(&e))?;
+            }
+            reset_attempts(tx)?;
+            audit(tx, at, &event)
+        })
+    }
+
+    fn record_failure(
+        &mut self,
+        attempts: Attempts,
+        event: AuditEvent,
+        at: WallMs,
+    ) -> Result<(), StoreError> {
+        self.write(points::PASSPHRASE, points::PASSPHRASE_COMMIT, |tx, _| {
+            tx.execute(
+                "INSERT INTO operator_attempts (id, failures, next_attempt_at) VALUES (1, ?1, ?2)
+                 ON CONFLICT (id) DO UPDATE SET failures = excluded.failures,
+                    next_attempt_at = excluded.next_attempt_at",
+                params![
+                    attempts.failures,
+                    attempts.next_attempt_at.map(|t| int(t.0)).transpose()?
+                ],
+            )
+            .map_err(|e| sql_err(&e))?;
+            audit(tx, at, &event)
+        })
+    }
+
+    fn issue_grant(
+        &mut self,
+        g: Grant,
+        expected_epoch: u64,
+        event: AuditEvent,
+    ) -> Result<(), StoreError> {
+        self.write(points::GRANT, points::GRANT_COMMIT, |tx, faults| {
+            check_operator(tx, &g.principal, expected_epoch)?;
+            tx.execute(
+                &format!(
+                    "INSERT INTO operator_grants ({GRANT_COLUMNS})
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, NULL)"
+                ),
+                params![
+                    &g.grant_id.as_bytes()[..],
+                    g.principal.to_string(),
+                    g.node.to_string(),
+                    g.instance.to_string(),
+                    g.kind.as_str(),
+                    g.method,
+                    g.swarm.map(|s| s.to_string()),
+                    g.operation_id.as_ref().map(|o| o.as_str().to_owned()),
+                    g.request_digest.as_ref().map(|d| d.to_vec()),
+                    int(g.issued_at.0)?,
+                    int(g.expires_at.0)?,
+                ],
+            )
+            .map_err(|e| sql_err(&e))?;
+            faults.check(points::GRANT_AFTER_ROW)?;
+            reset_attempts(tx)?;
+            audit(tx, g.issued_at, &event)
+        })
+    }
+
+    fn delete_grant(
+        &mut self,
+        id: &GrantId,
+        event: AuditEvent,
+        at: WallMs,
+    ) -> Result<(), StoreError> {
+        self.write(points::GRANT, points::GRANT_COMMIT, |tx, _| {
+            tx.execute(
+                "DELETE FROM operator_grants WHERE grant_id = ?1",
+                [&id.as_bytes()[..]],
+            )
+            .map_err(|e| sql_err(&e))?;
+            audit(tx, at, &event)
+        })
+    }
+
+    fn purge_grants(&mut self, instance: KernelInstanceId, at: WallMs) -> Result<u64, StoreError> {
+        self.write(points::GRANT, points::GRANT_COMMIT, |tx, _| {
+            let removed = tx
+                .execute(
+                    "DELETE FROM operator_grants WHERE instance_id <> ?1",
+                    [instance.to_string()],
+                )
+                .map_err(|e| sql_err(&e))?;
+            let removed = u64::try_from(removed).map_err(|_| StoreError::Exhausted)?;
+            // One event per start, carrying the count even when it is zero (SPEC §12.4).
+            audit(
+                tx,
+                at,
+                &AuditEvent {
+                    kind: "operator.grant.purged",
+                    detail: format!("kernel_instance_id {instance} count {removed}"),
+                },
+            )?;
+            Ok(removed)
+        })
+    }
+
+    fn operation_grants(
+        &self,
+        operator: &OperatorId,
+        request_digest: &[u8; 32],
+    ) -> Result<Vec<Grant>, StoreError> {
+        self.read(|c| {
+            grants(
+                c,
+                "principal_id = ?1 AND kind = 'operation' AND request_digest = ?2",
+                &[&operator.to_string(), &&request_digest[..]],
+            )
+        })
+    }
+
+    fn read_grants(
+        &self,
+        operator: &OperatorId,
+        swarm: &SwarmId,
+    ) -> Result<Vec<Grant>, StoreError> {
+        self.read(|c| {
+            grants(
+                c,
+                "principal_id = ?1 AND kind = 'read' AND swarm_id = ?2",
+                &[&operator.to_string(), &swarm.to_string()],
+            )
+        })
+    }
+
+    fn consume_grant(
+        &mut self,
+        id: &GrantId,
+        event: AuditEvent,
+        at: WallMs,
+    ) -> Result<(), StoreError> {
+        self.write(
+            points::GRANT_CONSUME,
+            points::GRANT_CONSUME_COMMIT,
+            |tx, faults| {
+                let changed = tx
+                    .execute(
+                        "UPDATE operator_grants SET consumed_at = ?2
+                         WHERE grant_id = ?1 AND consumed_at IS NULL AND kind = 'operation'",
+                        params![&id.as_bytes()[..], int(at.0)?],
+                    )
+                    .map_err(|e| sql_err(&e))?;
+                if changed != 1 {
+                    return Err(StoreError::Conflict);
+                }
+                faults.check(points::GRANT_CONSUME_AFTER_CAS)?;
+                audit(tx, at, &event)
+            },
+        )
+    }
+
+    fn operator_audit(&mut self, event: AuditEvent, at: WallMs) -> Result<(), StoreError> {
+        self.write(points::AUDIT, points::AUDIT_COMMIT, |tx, _| {
+            audit(tx, at, &event)
+        })
+    }
+}
+
+#[cfg(feature = "test-fixtures")]
+impl SqliteStore {
+    /// Inserts a grant exactly as given (test-only: any row, including expired,
+    /// future-issued, over-long or foreign ones).
+    pub fn seed_grant(&mut self, g: &Grant) -> Result<(), StoreError> {
+        let tx = self.conn.transaction().map_err(|e| sql_err(&e))?;
+        tx.execute(
+            &format!(
+                "INSERT INTO operator_grants ({GRANT_COLUMNS})
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)"
+            ),
+            params![
+                &g.grant_id.as_bytes()[..],
+                g.principal.to_string(),
+                g.node.to_string(),
+                g.instance.to_string(),
+                g.kind.as_str(),
+                g.method,
+                g.swarm.map(|s| s.to_string()),
+                g.operation_id.as_ref().map(|o| o.as_str().to_owned()),
+                g.request_digest.as_ref().map(|d| d.to_vec()),
+                int(g.issued_at.0)?,
+                int(g.expires_at.0)?,
+                g.consumed_at.map(|t| int(t.0)).transpose()?,
+            ],
+        )
+        .map_err(|e| sql_err(&e))?;
+        tx.commit().map_err(|e| sql_err(&e))
+    }
+
+    /// Stores a passphrase record without checks (test-only).
+    pub fn seed_passphrase(&mut self, r: &PassphraseRecord) -> Result<(), StoreError> {
+        self.conn
+            .execute(
+                "INSERT OR REPLACE INTO operator_passphrase
+                    (principal_id, phc, recovery_phc, format, set_at, changed_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    r.principal.to_string(),
+                    r.phc,
+                    r.recovery_phc,
+                    r.format,
+                    int(r.set_at.0)?,
+                    int(r.changed_at.0)?,
+                ],
+            )
+            .map_err(|e| sql_err(&e))
+            .map(drop)
+    }
+
+    /// Every grant, consumed or not (test-only inspection).
+    pub fn all_grants(&self) -> Result<Vec<Grant>, StoreError> {
+        let mut stmt = self
+            .conn
+            .prepare(&format!(
+                "SELECT {GRANT_COLUMNS} FROM operator_grants ORDER BY issued_at, grant_id"
+            ))
+            .map_err(|e| sql_err(&e))?;
+        let rows = stmt
+            .query_map([], grant_row)
+            .map_err(|e| sql_err(&e))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| sql_err(&e))?;
+        rows.into_iter().map(grant).collect()
+    }
+}

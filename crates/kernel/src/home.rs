@@ -215,6 +215,7 @@ pub struct Lock {
     file: File,
 }
 
+#[derive(Debug)]
 pub enum LockState {
     Held(Lock),
     /// Another process holds it.
@@ -375,6 +376,43 @@ pub fn read_discovery(home: &Path) -> Option<serde_json::Value> {
         return None;
     }
     serde_json::from_slice(&bytes).ok()
+}
+
+/// Reads a small owner-only regular file without following a symlink (SPEC §12
+/// preamble): the request file of `operator approve`. Refuses a symlink, another
+/// owner, group or other access, and anything longer than `max` bytes.
+pub fn read_private_file(path: &Path, max: u64) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let meta =
+        std::fs::symlink_metadata(path).map_err(|_| format!("cannot read {}", path.display()))?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(format!("{} is not a regular file", path.display()));
+    }
+    let file = OpenOptions::new()
+        .read(true)
+        .open(path)
+        .map_err(|_| format!("cannot read {}", path.display()))?;
+    same_file(&file, path)?;
+    private_file(&file, path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let owner = file
+            .metadata()
+            .map_err(|_| "cannot stat an open file")?
+            .uid();
+        if owner != rustix::process::geteuid().as_raw() {
+            return Err(format!("{} belongs to another user", path.display()));
+        }
+    }
+    let mut bytes = Vec::new();
+    file.take(max.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|_| format!("cannot read {}", path.display()))?;
+    if u64::try_from(bytes.len()).map_or(true, |n| n > max) {
+        return Err(format!("{} is larger than {max} bytes", path.display()));
+    }
+    Ok(bytes)
 }
 
 /// Writes a token to a new owner-only file (create-new, so an existing path or a

@@ -178,6 +178,13 @@ mod tests {
         }
     }
 
+    /// Restarts without a kernel instance, so no grant purge (and none of its audit
+    /// rows) runs: the snapshot then compares only what the failed write left behind.
+    /// The purge itself is covered in `testkit/tests/operator.rs`.
+    fn reopen(h: H) -> H {
+        h.restart_with(|c| c.kernel_instance = None).unwrap()
+    }
+
     fn db(h: &H) -> std::path::PathBuf {
         h.service.store().path().to_path_buf()
     }
@@ -414,7 +421,7 @@ mod tests {
             pragmas["user_version"],
             format!("Integer({SCHEMA_VERSION})")
         );
-        assert_eq!(SCHEMA_VERSION, 6);
+        assert_eq!(SCHEMA_VERSION, 7);
         use swarm_kernel_core::traits::{ControlStore, OutboxStore, PrincipalRef, PrincipalStore};
         assert!(store.swarm(&SWARM.parse().unwrap()).unwrap().is_some());
         assert!(store.delivery(&D1.parse().unwrap()).unwrap().is_some());
@@ -697,7 +704,7 @@ mod tests {
             // the refusal and must not be lost silently.
             assert_eq!(r.code(), Some("internal"), "{point}");
             assert_eq!(h.faults.hits(point), 1, "{point} was not reached");
-            let mut h = h.restart().unwrap();
+            let mut h = reopen(h);
             assert_eq!(
                 h.service.store().snapshot_text(),
                 before_rows,
@@ -716,6 +723,104 @@ mod tests {
             tested += 1;
         }
         assert_eq!(tested, points::WRITE_POINTS.len() - 1);
+    }
+
+    /// The operator write points (SPEC §12.4) the CLI reaches: a failure inside
+    /// setting a passphrase or issuing a grant leaves nothing behind after a reopen,
+    /// and the retry succeeds. Consumption faults run through the service in
+    /// `testkit/tests/operator.rs`.
+    #[test]
+    fn every_operator_crash_point_rolls_back_completely() {
+        use swarm_kernel_core::ids::KernelInstanceId;
+        use swarm_kernel_core::operator::{
+            Grant, GrantId, GrantKind, OperatorStore, PASSPHRASE_FORMAT, PassphraseRecord,
+        };
+        use swarm_kernel_core::traits::{AuditEvent, PrincipalRef, PrincipalStore};
+        use swarm_kernel_testkit::harness::INSTANCE;
+        const OP: &str = "op_0123456789ABCDEFGHJKMNPQRS";
+        let passphrase = |h: &mut H| {
+            h.service.store_mut().set_passphrase(
+                PassphraseRecord {
+                    principal: OP.parse().unwrap(),
+                    phc: "$argon2id$fixture".into(),
+                    recovery_phc: "$argon2id$fixture".into(),
+                    format: PASSPHRASE_FORMAT,
+                    set_at: WallMs(NOW),
+                    changed_at: WallMs(NOW),
+                },
+                1,
+                AuditEvent {
+                    kind: "operator.passphrase.set",
+                    detail: String::new(),
+                },
+            )
+        };
+        let grant = |h: &mut H| {
+            let instance: KernelInstanceId = INSTANCE.parse().unwrap();
+            h.service.store_mut().issue_grant(
+                Grant {
+                    grant_id: GrantId::from_bytes([7; 32]),
+                    principal: OP.parse().unwrap(),
+                    node: NODE.parse().unwrap(),
+                    instance,
+                    kind: GrantKind::Operation,
+                    method: "policy.commit".into(),
+                    swarm: Some(SWARM.parse().unwrap()),
+                    operation_id: Some("p1".parse().unwrap()),
+                    request_digest: Some([9; 32]),
+                    issued_at: WallMs(NOW),
+                    expires_at: WallMs(NOW + 300_000),
+                    consumed_at: None,
+                },
+                1,
+                AuditEvent {
+                    kind: "operator.grant.issued",
+                    detail: String::new(),
+                },
+            )
+        };
+        let mut tested = 0;
+        for point in [
+            points::PASSPHRASE,
+            points::PASSPHRASE_COMMIT,
+            points::GRANT,
+            points::GRANT_AFTER_ROW,
+            points::GRANT_COMMIT,
+        ] {
+            let op: &dyn Fn(&mut H) -> Result<(), swarm_kernel_core::traits::StoreError> =
+                if point.starts_with("store.passphrase") {
+                    &passphrase
+                } else {
+                    &grant
+                };
+            let mut h = harness();
+            // Passphrases and grants belong to a stored operator principal.
+            h.service
+                .store_mut()
+                .create_principal(
+                    PrincipalRef::Operator(OP.parse().unwrap()),
+                    None,
+                    [1; 32],
+                    WallMs(NOW),
+                )
+                .unwrap();
+            let before_rows = h.service.store().snapshot_text();
+            let before = states(&db(&h));
+            h.faults.arm(point, 1);
+            assert!(op(&mut h).is_err(), "{point}");
+            assert_eq!(h.faults.hits(point), 1, "{point} was not reached");
+            let mut h = reopen(h);
+            assert_eq!(
+                h.service.store().snapshot_text(),
+                before_rows,
+                "{point}: partial state"
+            );
+            check_invariants(&db(&h), Some(&before));
+            op(&mut h).unwrap_or_else(|e| panic!("{point}: retry failed: {e}"));
+            check_invariants(&db(&h), Some(&before));
+            tested += 1;
+        }
+        assert_eq!(tested, points::OPERATOR_WRITE_POINTS.len() - 3);
     }
 
     /// The shadow write points (SPEC §13.3): a failure inside each transaction leaves
@@ -793,7 +898,7 @@ mod tests {
             h.faults.arm(point, 1);
             assert_eq!(op(&mut h).code(), Some("internal"), "{point}");
             assert_eq!(h.faults.hits(point), 1, "{point} was not reached");
-            let mut h = h.restart().unwrap();
+            let mut h = reopen(h);
             assert_eq!(
                 h.service.store().snapshot_text(),
                 before_rows,
@@ -836,7 +941,7 @@ mod tests {
             h.clock.advance_monotonic(10);
             let _ = h.tick();
             assert_eq!(h.faults.hits(point), hits + 1, "{point} was not reached");
-            h = h.restart().unwrap();
+            h = reopen(h);
             h.clock.set_wall(WallMs(NOW + 10_000));
             assert_eq!(
                 h.service.store().snapshot_text(),
@@ -1278,7 +1383,10 @@ mod tests {
         );
         let store = SqliteStore::open(&dir, Arc::new(NoFaults)).unwrap();
         let pragmas: BTreeMap<String, String> = store.pragmas().unwrap().into_iter().collect();
-        assert_eq!(pragmas["user_version"], "Integer(6)");
+        assert_eq!(
+            pragmas["user_version"],
+            format!("Integer({SCHEMA_VERSION})")
+        );
         let a = store.authority(&SWARM.parse().unwrap()).unwrap().unwrap();
         assert_eq!(
             (a.authority, a.native_mode, a.mode_revision, a.driver_epoch),
@@ -1317,6 +1425,49 @@ mod tests {
                 .lease_holder,
             None
         );
+        drop(store);
+        check_invariants(&path, None);
+    }
+
+    /// A v6 database migrates to v7: earlier operations carry no authentication
+    /// method or grant, and the operator tables start empty (no passphrase, no
+    /// failures, no grants).
+    #[test]
+    fn a_v6_database_migrates_to_v7_with_empty_operator_tables() {
+        use swarm_kernel_core::operator::OperatorStore;
+        use swarm_kernel_core::traits::{ControlStore, OperationKey, PrincipalRef};
+        const OP: &str = "op_0123456789ABCDEFGHJKMNPQRS";
+        let dir = temp_store_dir().unwrap();
+        let _guard = DirGuard(dir.clone());
+        let path = swarm_kernel_store::create_v6_database(&dir).unwrap();
+        let c = Connection::open(&path).unwrap();
+        c.execute_batch(&format!(
+            "INSERT INTO operations (principal, method, operation_id, params_digest, result, at, request_digest)
+               VALUES ('{OP}', 'swarm.register', 'r1', X'{d}', X'7B7D', {NOW}, X'{d}');",
+            d = "CD".repeat(32)
+        ))
+        .unwrap();
+        drop(c);
+        assert_eq!(
+            SqliteStore::open_with(&dir, Arc::new(NoFaults), false).err(),
+            Some(OpenError::NeedsMigration(6))
+        );
+        let store = SqliteStore::open(&dir, Arc::new(NoFaults)).unwrap();
+        let pragmas: BTreeMap<String, String> = store.pragmas().unwrap().into_iter().collect();
+        assert_eq!(pragmas["user_version"], "Integer(7)");
+        let op = store
+            .operation(&OperationKey {
+                principal: PrincipalRef::Operator(OP.parse().unwrap()),
+                method: "swarm.register",
+                operation_id: "r1".parse().unwrap(),
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(op.request_digest, Some([0xCD; 32]));
+        assert!(op.auth.is_none());
+        assert!(!store.has_passphrase(&OP.parse().unwrap()).unwrap());
+        assert_eq!(store.attempts().unwrap().failures, 0);
+        assert!(store.all_grants().unwrap().is_empty());
         drop(store);
         check_invariants(&path, None);
     }
