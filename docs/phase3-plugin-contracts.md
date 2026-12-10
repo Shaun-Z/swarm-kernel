@@ -13,96 +13,112 @@ local states and records, rather than prescribing wire enum names.
 
 Everything new is design only. Existing plugin behavior and entry points are
 from code reading. In this document, **needs SPEC** identifies a dependency
-for P3-3. The 60-second drain budget and the kernel-held execution permit
-are accepted in #944. The permit protocol is independent of the host's
-filesystem locking facilities. The phase-2 protected control storage
-platform remains the starting assumption (Linux with procfs).
+for P3-3. The drain budget is 60 seconds (#944). The sole attached Driver
+connection per Swarm is the execution permit (#954). The phase-2 protected
+control storage platform remains the starting assumption (Linux with procfs).
 
 ## 1. Per-Swarm execution permit
 
-**State machine.** Resolve stable installation, Project and Swarm identity.
-Workspace binding is a checked revision under the Swarm. The kernel holds
-a shared effect permit for the exact authenticated Driver connection. The
-Driver acquires it before the final authority, scope and revision check,
-holds it across the external effect and result recording, then releases it
-on that connection. Shared permits fence transitions across workers. Existing
-per-target serialization and lease/intent checks still govern the effects
-allowed to run concurrently.
+**State machine.** A provisioned worker starts by claiming its host-local
+`worker_generation`. To drive a kernel-primary Swarm it calls
+`driver.attach` on its authenticated 0.3 connection with the Swarm,
+expected mode revision, generation and operation ID. The kernel binds the
+Swarm's sole attachment to that connection and returns its `attach_epoch`.
+The attachment is the cross-worker execution permit. New attachment, switch
+commit or offline downgrade advances `attach_epoch` and lapses the old leases.
+A lower generation gets `conflict / stale_worker`. A Workspace move
+changes a checked placement revision under the same stable Swarm identity.
 
-A transition requests exclusive access. Once pending, new ordinary shared
-acquisitions yield, while existing holders finish and record their outcomes.
-Drain-before-cutover admits only separately authorized settlement work from
-the frozen legacy inventory until its deadline. The exclusive phase waits for
-all ordinary and settlement permits to release or their connections to close.
-The kernel advances the Driver epoch before the new authority opens.
-A wedged worker that remains connected keeps the transition waiting.
-Keep accepting ordinary native work in stable Off and Shadow independently
-of kernel availability. At an explicit transition, close their legacy lane
-with the durable host barrier before issuing settlement permits. An older
-worker that cannot honor the barrier must stop with verifiable evidence.
-
-Use the permit for managed Paseo sends and Workspace/session mutations,
-authorized Project effects and settlement writes or notices. Immediate
-drains, callbacks, timers and open/turn/archive hooks cannot bypass it.
-Feed and status in primary project state without legacy wake side effects.
-A pre-open hook nested under its own create intent can read the published
-reservation, without acquiring the permit again or making a new bind.
-Read-only status can observe a pending transition without acquiring an effect
-permit. Order multi-Swarm scopes by stable key. Never hold the global
-control-index update lock while waiting for a kernel permit.
+Within an attached worker, serialize Swarm effects in one in-process gate.
+Claim work, enter the gate and recheck current mode, local fence, worker
+generation, attachment and exact claim/binding before crossing the native
+boundary. Hold the gate through the effect and durable result recording.
+Never move a claim to a new socket. The existing nested create hook can read
+its published reservation without reentering the gate or authorizing a bind.
+Direct send admission, timers, callbacks and open/turn/archive hooks may
+wake the Driver through this gate. Primary Feed and status are reads with
+no native queue wake. Read-only UI can observe a transition while the effect
+gate is occupied. Order multi-Swarm gates by stable key. Do not hold the
+global control-index update lock while waiting for an effect gate.
 [Current local locks](../../server/research-team.ts#L42) ·
 [Timer/cleanup](../../server/team-messenger.ts#L661) ·
 [Open-hook lock constraint](../../server/team-environment.ts#L91)
 
-**Durable records and connection scope.** Keep the local fence record
-outside every checkout. Journal the worker and Driver generation, mode
-and placement revisions, operation and claim or settlement-item identity,
-native handle, expected binding, request key and whether the external
-boundary may have been crossed. Write the conservative may-have-run
-marker before crossing it. Record positive receipts or definite refusals
-against the same key. Persist the fence and effect evidence for recovery.
-The permit itself is live connection authority. A stored permit ID, PID,
-heartbeat or deadline cannot stand in for a currently held permit.
+**Transitions.** Begin closes ordinary admission on the authority being
+fenced. While `draining_out`, the already attached Driver may keep leasing
+the previous kernel work under the bounded settlement lane. No new Driver
+attaches during the transition. Switch commit advances `attach_epoch`;
+an effect carrying the old attachment or generation is refused on re-entry.
+On promotion, stable Off/Shadow remain kernel-independent until the
+durable host barrier closes their admissions. The host then permits only
+enumerated old-path settlement within the accepted deadline. The new
+Driver attaches after commit. Yielding, quiescence and unresolved native
+effects are enforced by the host gate and journal. A live, unfenced old
+worker blocks readiness even if its lease has lapsed.
 
-**Failure and recovery.** When the authenticated socket closes, the
-kernel releases its permits and the plugin invalidates all associated
-operation contexts. Reconnect authenticates afresh and never resumes an
-old permit. Before making a native call, the worker must still have its
-current permit on the same live connection. A request already submitted
-to Paseo can outlive the connection or worker. A connection-close release
-does not settle a journal entry that may have run. Use native evidence and
-the original request ID, or preserve the uncertain outcome. Keep the
-transition blocked if an old worker can still start an effect or an
-unresolved placement mutation can reach a replacement binding. The same
-rule applies when transport loss interrupts the last-check/effect
-boundary. Never issue unknown work again under the new authority.
+**Durable worker counter.** Keep an owner-only generation namespace per
+Paseo daemon installation under the protected control root, outside
+checkouts and independent of a Workspace, credentials, or an individual
+kernel connection. Store the counter as an append-only sequence of claimed
+integer generation slots. The installed worker claims its generation once
+at startup, before any attach; a worker on a never-provisioned Off host
+does not create these files and claims its first slot if it provisions
+the host. Allocate the next generation by taking one greater than the
+largest committed or reserved slot and publishing the new numbered slot
+exclusively through the protected file adapter. On an existence collision,
+read the top again and retry allocation. Sync the record and its directory
+before using that number. A crash after reservation may leave a gap.
+Never reuse a slot, rewrite a counter downward or delete the high-water
+evidence during worker lifetime. A later compaction must explicitly
+preserve that invariant. Surface allocation/corruption failure as blocked;
+a lost or rolled-back counter never silently starts at 1 for an existing
+installation. The kernel's persisted highest accepted generation adds a
+second guard against rollback.
 
-With the kernel stopped, no Driver can acquire or still hold a valid
-permit. Refuse new Driver effects, keep the durable host barrier and
-reconcile already-submitted calls before opening the native lane. The
-kernel-home lock proves server exclusion for the offline transaction.
-It supplies no evidence about completion of native effects.
+A worker retains its startup generation in memory, including across
+reconnects. It cannot refresh the number by reading the counter or
+allocate a newer one to retry an attach. On live takeover, a newer
+generation becomes authoritative only after accepted attachment. Check
+the host journal for unresolved old work before allowing conflicting new
+effects. The counter is scoped to the single daemon installation in
+Phase 3. Handing the Swarm to another installation needs a separately
+authorized ownership transfer with monotonic continuity.
 
-**needs SPEC:** per-Swarm shared permit acquire/release and exact
-connection binding, exclusive transition request and priority, Driver
-epoch advance and stale rejection, allowed settlement-only acquisition
-from the frozen set, release on authenticated socket close, and recovery
-evidence for pending may-have-run operations. Specify how Driver result
-recording behaves when the connection closes before report or release.
+**Effect journal and recovery.** The host fence and effect journal remain
+durable. Record worker and Driver generation, attach epoch, mode/placement
+revisions, operation and claim identity, native handle, expected binding
+and request key. Persist a conservative may-have-run marker before crossing
+the boundary. Record positive evidence or definite refusals against the
+same key. A socket close invalidates local effect contexts. A reconnect
+must attach again where allowed and cannot revive an old lease. A request
+already submitted to Paseo may outlive the socket or worker. Use native
+evidence and the original request ID, or preserve the uncertain outcome.
+Do not start a new effect from a stale or disconnected context. If an
+unresolved native placement mutation could reach a replacement binding,
+remain blocked until the host can prove quiescence. When the kernel stops
+no Driver can obtain a valid attachment. Keep the host barrier and
+journal for offline settlement; kernel-home lock acquisition proves server
+exclusion and gives no proof of a native effect's outcome.
 
-**Tests:** Two independent workers connect as Drivers. Hold a permit
-across a paused effect and show that exclusive transition waits. After
-exclusive request, have a second worker repeatedly request a shared
-permit and assert that none overtakes the transition. Check successful
-release after result recording, kill/disconnect release with an in-flight
-Paseo request left uncertain, a wedged but connected holder, stale epoch
-after transition, and reconnect without reviving the old permit. Stop
-the kernel and assert zero new native Driver effects and safe handling
-of already-submitted work. Inject disconnect immediately after the final
-check to verify that an unresolved journal entry cannot certify settlement.
-Retain tests for reentrant open on create,
-stale tool closures and all wake sources. Verify settlement-only permits
-reject a new item and all ordinary wakes.
+**needs SPEC:** `driver.attach` request and result, persistent highest
+`worker_generation`, unsigned range, `stale_worker`, equal-generation
+reconnect/idempotency rules, connection binding and lease lapse,
+`draining_out` leasing restriction, and commit/downgrade epoch advance.
+The plugin must distinguish a replayed attach response from a valid binding
+on the current socket.
+
+**Tests:** Start two workers concurrently and show their allocated
+generations are distinct even with an exclusive-create collision. Kill
+during slot allocation and confirm the next worker never reuses a
+published generation. Attach both workers in order, verify old leases
+lapse and a late report or stale re-attach after reload fails. Test socket
+disconnect and worker kill with a previously submitted Paseo request,
+a re-attach at the current worker generation, normal leasing restricted
+to the attached Driver while draining out, and commit/downgrade revocation.
+Prove the in-process gate serializes effects and terminal journal writes.
+Stop the kernel and check zero new Driver effects. Retain checks for
+reentrant open on create, stale tool closures, legacy wake fences and
+unresolved receipt recovery.
 
 ## 2. Local fence record and recovery
 
@@ -205,9 +221,9 @@ admission and fences the Driver, then the pinned CLI takes the existing
 kernel-home lock. The CLI verifies the scoped Operator's terminal passphrase
 against the protected store, checks revisions, settles kernel deliveries and
 intents and commits downgrade, audit and receipt in one transaction. The
-lock proves that `serve` is excluded. No new Driver effect can acquire a
-permit while the kernel is stopped. Neither lock acquisition nor permit
-release settles an already-submitted Paseo effect. The CLI releases the
+lock proves that `serve` is excluded. No new Driver effect can proceed
+without a valid attachment while the kernel is stopped. Neither the home
+lock nor loss of attachment settles an already-submitted Paseo effect. The CLI releases the
 lock only after its durable result exists, and a restarted kernel honors
 the committed mode.
 [Offline contract](../../.forge/adr/261209-140000-kernel-phase3-kernel-primary.md#L185) ·
@@ -426,16 +442,16 @@ retains a prepared state that blocks execution/admission until the plan
 is durably recovered. A successful commit acknowledges authorization
 while the UI shows native effects in progress.
 
-Driver claims the appropriate work, then acquires the Swarm permit and
-verifies plan/claim epoch, current placement/member generation and expected
-native binding before every effect. Serialize Project writes under the
+The attached Driver claims the appropriate work, enters the in-process
+Swarm effect gate, and verifies plan/claim and attachment epochs, current
+placement/member generation and expected native binding before every effect. Serialize Project writes under the
 Project lock in the agreed order. Use the authorized content bundle,
 provider/Profile launch snapshot and capability requirements. Native
 session or Workspace create uses the original reservation and request key;
 reset retries do not generate another UUID. Archive addresses the exact
 approved generation, never a label match. Publish a binding only after
 native setup verification. Handle nested interactive open as the
-permit-free read of its current reservation described in §1.
+read of its current reservation through the nested hook path in §1.
 [Current Apply](../../server/research-team.ts#L474) ·
 [Native archive/create](../../server/research-team.ts#L421) ·
 [Generated startup](../../server/generated-members.ts#L132)
@@ -587,14 +603,14 @@ below is prospective.
 
 | Existing tests | Change or preserved coverage |
 | --- | --- |
-| `tests/shadow/native-equivalence.test.ts`, `tests/shadow/drain.test.ts`, `tests/task-051-queue.test.ts` | Preserve existing Off/Shadow results. Add assertions that primary Feed/status/hooks cannot wake the old queue without a settlement permit, and that direct and capped submits reach the same kernel admission seam. |
+| `tests/shadow/native-equivalence.test.ts`, `tests/shadow/drain.test.ts`, `tests/task-051-queue.test.ts` | Preserve existing Off/Shadow results. Add assertions that primary Feed/status/hooks cannot wake the old queue outside the bounded settlement lane, and that direct and capped submits reach the same kernel admission seam. |
 | `tests/shadow/control.test.ts`, `tests/shadow/operator.test.ts`, `tests/shadow/approvals.test.ts` | Add primary scope/receipt fixtures. Keep prior marker, path and mode behavior for genuinely unprovisioned Off. Verify that Shadow receipts cannot authorize primary actions. |
 | `tests/task-020-phase1-apply.test.ts`, `tests/task-037-spawn.test.ts`, `tests/task-046-workspace-rename.test.ts`, `tests/task-060-spawn-parent.test.ts` | Preserve native helpers and failure cases, add primary dispatch expectations at public RPC/tool boundary. Reuse native creation, grant and placement fixtures for operation identity checks. |
 | `tests/shadow/verifier-contracts.test.ts`, `tests/kernel-client/`, `tests/messages.test.ts` | Extend the opted-in 0.3 wire and translation checks once schemas land. Preserve 0.1/0.2 behavior. Check each translated key and placeholder set. |
 
 | Proposed new test file | Evidence |
 | --- | --- |
-| `tests/primary/fence.test.ts` | Two workers with distinct authenticated connections against a fake kernel, shared/exclusive priority, kill/disconnect release, stale epoch, all wake entry points and missing control state. Repeat connection-bound exclusion with the real kernel in E2E. |
+| `tests/primary/fence.test.ts` | Two workers, atomic generation allocation, stale re-attach after reload, kill/disconnect, attachment replacement, stale epoch, settlement-only leasing, all wake entry points and missing control state. Repeat the attachment checks with the real kernel in E2E. |
 | `tests/primary/settlement.test.ts` | Controlled clock, frozen old admissions, all item dispositions, bounded deadline and restart, explicit user-visible lists and counts. |
 | `tests/primary/downgrade.test.ts` | Fake pinned CLI/store contract, consume idempotency, crash points, stale/foreign receipt, fence and authoritative mirror recovery. |
 | `tests/primary/feed-proof.test.tsx` | RPC and UI proof expiry/revocation, cursor and export authorization, cache isolation, native timeline separation. |
