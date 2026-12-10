@@ -305,3 +305,54 @@ fenced placement and lifecycle intents with observable results;
 Stop All's auto-admission policy change; model-guide authority; scoped Feed
 viewer identity and status projection. The inventory assumes no mutating
 escape hatch while any of those contracts is missing.
+
+## First effect-gate and retention wiring acceptance draft
+
+Schedule after P3-9b and P3-10. The first integration must exercise the
+existing fence, effect journal, and retention through the same managed
+entry point while preserving the existing Off and Shadow paths.
+
+- **Read the current spawn policy.** Use `policy.get` and read its
+  `spawn_policy` when projecting or reconciling admission. Stop All can
+  advance the kernel policy revision while keeping the previous plugin
+  digest (#1189). Test that a Stop All revision with the same digest
+  disables automatic admission and that a cached pre-Stop All policy
+  cannot admit new work.
+- **Verify placement against the kernel.** Document why
+  `record.revisions.placement > claim.placementRevision` treats the
+  durable fence revision as a floor. The execution gate subsequently
+  checks the exact current kernel placement before invoking the native
+  adapter. In the wired path, test that a claim older than the floor is
+  refused before the native effect, and that a claim newer than the
+  floor proceeds only when the kernel confirms that exact revision.
+  [Effect gate](../../server/primary/effect-gate.ts)
+- **Keep pending release evidence through compaction.** Start with a
+  pending marker and its exact release receipt and owner claim. Inject
+  owner and receipt removal failures separately while compaction cleans
+  up eligible completed journals. Assert that compaction makes no unlink
+  attempt for the pending marker, its receipt, or its owner. After a fresh
+  restart, verify replay remains blocked and the pending evidence is
+  byte-identical. Exercise the supported release path, then confirm
+  compaction converges and the operation stays replay-blocked.
+  [P3-15c plan item 6](verification/P3-15c-plan.md)
+- **Resolve the platform support before enabling wiring.** For the
+  Linux-first rollout, verify availability of the required procfs
+  process identity and host-local protected storage before managed
+  admission. A Project on another device does not change where the
+  fence lives. Propose a typed unavailable state for unsupported hosts
+  or unavailable identity, with Off and Shadow retaining their existing
+  platform rules. Exercise one unsupported or unprovable identity case,
+  including a previously protected Swarm, to prove no native fallback
+  or managed effect occurs. Enabling non-Linux requires reviewed
+  equivalent host identity and quiescence proof.
+  [Release implementation](../../server/primary/effect-release.ts)
+
+Carry forward the P3-15b operational limits when deciding readiness.
+Migration must publish a ready tombstone index before an older fence
+admits effects. Recovery must receive the actual startup
+`WorkerGeneration` and use a trusted host-exclusive adapter for approved
+takeover. Record release owner-chain growth and orphan claim cleanup as
+operational limits until addressed. The synthetic 100,000-key test
+establishes bounded read I/O, while filesystem scale and platform claims
+need their own evidence.
+[P3-15b verification plan](verification/P3-15b-plan.md)
