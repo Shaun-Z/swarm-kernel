@@ -824,8 +824,7 @@ Interfaces reserved now (under `R1`–`R4`) so `v1` does not become multi-device
   `kernel_primary` (ADR §6); the switch is Operator-gated (ATK-036). Residual: native
   `send_agent_prompt` bypass (ATK-035) cannot be fenced; a same-UID process can still
   act outside the fence (`R1`).
-- **Human Decision**: Deliver in-flight items before the fence, or abandon them (with
-  a user-visible failure)? The choice sets the phase-3 acceptance test.
+- **Human Decision**: **Decided** (ADR 261209-140000, `ee08764`): human chose A — drain before cutover; after the fence, items that cannot be delivered within the timeout are explicitly abandoned and listed in the UI.
 - **Phase-3 Closing Evidence**: Fault-injection at the fence with an in-flight direct
   send and a capped queue item, before and after the commit; exactly-once or an
   audited abandonment; no post-fence native admission; rollback test with no replay.
@@ -910,8 +909,7 @@ Interfaces reserved now (under `R1`–`R4`) so `v1` does not become multi-device
   The audit records the Driver report separately from independent evidence. Residual:
   a compromised Driver cannot be proven wrong without the harness; phase-3 evidence
   relies on the Driver and must say so.
-- **Human Decision**: Whether phase 3 accepts Driver-attested delivery as the closing
-  evidence, or requires an independent harness signal.
+- **Human Decision**: **Decided** by ADR §5/§9: Driver-attested delivery is the phase-3 evidence, with the unverified-read limitation; no independent harness signal is required.
 - **Phase-3 Closing Evidence**: Forged handoff/occupancy with epoch mismatch; reconcile
   mismatch; report provenance shows the source.
 
@@ -972,8 +970,7 @@ Interfaces reserved now (under `R1`–`R4`) so `v1` does not become multi-device
   never automatic. DoS remains an availability risk by design; OS-level protection is
   outside the kernel. Residual: same-UID can kill the process; a user can choose to
   downgrade.
-- **Human Decision**: Hard reject (proposed) versus a bounded local queue while the
-  kernel is down; the queue would be a fallback path and needs explicit acceptance.
+- **Human Decision**: **Decided** by ADR §7: hard reject, no local queue; a rollback exists only through the gated Operator switch.
 - **Phase-3 Closing Evidence**: Outage matrix (kill/block/slow/version) → no native
   effect, no ledger change; forced-fallback attempt rejected; UI/operator downgrade
   path audited.
@@ -1019,8 +1016,7 @@ Interfaces reserved now (under `R1`–`R4`) so `v1` does not become multi-device
   the bypass volume separately. Request that Paseo hide or mediate the native route
   (phase 4 / kernel-only). Residual: sends that leave no timeline trace are
   undetectable; the plugin cannot enforce.
-- **Human Decision**: Require Paseo mediation for phase 3, or accept detection-only
-  with the limitation.
+- **Human Decision**: **Decided** (ADR 261209-140000, `ee08764`): A — detection only in phase 3; Paseo mediation is deferred.
 - **Phase-3 Closing Evidence**: Bypass detection/provenance, report flag, evidence
   denominator; no claim that the kernel saw all traffic.
 
@@ -1043,8 +1039,7 @@ Interfaces reserved now (under `R1`–`R4`) so `v1` does not become multi-device
   is refused; a downgrade is visible and revokes the kernel-primary evidence.
   Residual: a same-UID process can replace the binary or insert a grant row (`R1`,
   ATK-019/020–025); OS isolation closes the rest.
-- **Human Decision**: Confirm the passphrase gate applies to both directions
-  (enter and leave kernel-primary) and to every mode switch.
+- **Human Decision**: **Decided** (ADR 261209-140000, `ee08764`): A — both directions are passphrase-gated, including the offline rollback escape hatch.
 - **Phase-3 Closing Evidence**: Token-only switch refused; grant bound to the switch
   action; replay/other-action refused; audit method; downgrade evidence excluded.
 
@@ -1099,8 +1094,7 @@ Interfaces reserved now (under `R1`–`R4`) so `v1` does not become multi-device
   `request_digest` binds the human to what the plugin says it will launch, so a
   compromised Driver could launch differently after approval — the kernel record wins
   and the divergence is visible; a Driver token is same-UID readable.
-- **Human Decision**: Gate `member.approve` with a passphrase grant? (Lead recommends
-  yes.)
+- **Human Decision**: **Decided** (ADR 261209-140000, `ee08764`): A — every `member.approve` needs an action-bound passphrase grant.
 - **Phase-3 Closing Evidence**: Digest mismatch, stale/closed, parent changed/died,
   `member_id` taken, gated without grant, reject flood/audit, `off`/`shadow` refusal.
 
@@ -1176,8 +1170,7 @@ Interfaces reserved now (under `R1`–`R4`) so `v1` does not become multi-device
   baseline re-projects them. Residual: a non-live parentless member is not imported
   and reads `lineage_unknown` if it later appears; a Driver-attested live state can be
   wrong (ATK-030); whether rollback exists is a human decision.
-- **Human Decision**: Whether `kernel_primary` → `shadow` rollback exists (ATK-036 /
-  §8.6), and the disposition of live parentless members.
+- **Human Decision**: **Decided** (ADR 261209-140000, `ee08764`): A — a gated rollback exists (including offline); live parentless members block the switch until terminated or re-approved with a recorded parent.
 - **Phase-3 Closing Evidence**: Parentless block, live import `active`/`admitted`,
   policy revision/digest, gated switch, partial-failure rollback, rollback test.
 
