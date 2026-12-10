@@ -1,0 +1,496 @@
+//! The downgrade's hand-back record (SPEC §14.10, `schema/authority.json`): the
+//! record the kernel stores as canonical JSON, and `swarm.handback.get` /
+//! `swarm.handback.consume`.
+//!
+//! The stored canonical form is [`HandbackRecordWire`]: the header without
+//! `handback_digest` and `consumed`, and the four parts. `handback_digest` is
+//! `"sha256:"` + hex(SHA-256) over exactly those bytes, so consumption never changes it.
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
+use swarm_kernel_core::ids::{
+    DeliveryId, HandbackId, IntentId, MemberId, NodeId, OperationId, ProviderId, ReplayKey,
+    SwarmId, TransitionId,
+};
+use swarm_kernel_core::lineage::{
+    IntentKind, IntentState, LineageState, SettlementReason, TerminationReason,
+};
+
+use crate::authority::SettledCount;
+use crate::canonical::CanonicalError;
+use crate::text::{Cursor, Digest, Positive, Str, Uint53, present};
+use crate::wire::{DriverBinding, GrantWire, MessageIdWire, PolicyWire, SessionRef, StateWire};
+
+/// At most this many `intents` in one record: the §14.7 Swarm cap of 1,024
+/// non-terminal intents frozen at begin, plus 256 live lineage members times the two
+/// termination intents (archive and cleanup) each can gain during a drain, which no
+/// cap may refuse (Lead ruling #1424).
+pub const MAX_HANDBACK_INTENTS: usize = 1_536;
+/// At most this many `deliveries`: the per-Swarm queue limit.
+pub const MAX_HANDBACK_DELIVERIES: usize = 4_096;
+/// At most this many `lineage` records: 256 live members plus the generations the
+/// 1,024 frozen intents reference (termination intents reference live members).
+pub const MAX_HANDBACK_LINEAGE: usize = 1_280;
+
+/// A value before and after the downgrade.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BeforeAfter<T> {
+    pub before: T,
+    pub after: T,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HandbackRevisions {
+    pub mode_revision: BeforeAfter<Uint53>,
+    pub policy_revision: BeforeAfter<Uint53>,
+    pub lineage_revision: BeforeAfter<Uint53>,
+    pub placement_revision: BeforeAfter<Uint53>,
+    pub driver_epoch: BeforeAfter<Uint53>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HandbackConsumedWire {
+    pub consumed_at_ms: Uint53,
+    pub consumer_operation_id: Str<OperationId>,
+}
+
+/// `handback_header`. `handback_digest` and `consumed` are absent from the stored
+/// canonical form and added when a page is served.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HandbackHeaderWire {
+    pub handback_id: Str<HandbackId>,
+    pub node_id: Str<NodeId>,
+    pub kernel_version: String,
+    pub swarm_id: Str<SwarmId>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub transition_id: Option<Str<TransitionId>>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub operation_id: Option<Str<OperationId>>,
+    pub offline: bool,
+    pub committed_at_ms: Uint53,
+    pub revisions: HandbackRevisions,
+    pub settled: Vec<SettledCount>,
+    pub policy_digest: Digest,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub handback_digest: Option<Digest>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub consumed: Option<HandbackConsumedWire>,
+}
+
+/// `lineage_record`: a lineage generation including its termination.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LineageRecordWire {
+    pub member_id: Str<MemberId>,
+    pub generation: Positive,
+    pub parent_member_id: Str<MemberId>,
+    pub provider: Str<ProviderId>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub grants: Option<Vec<GrantWire>>,
+    pub depth: u32,
+    pub state: Str<LineageState>,
+    pub origin_node: Str<NodeId>,
+    pub admitted_at_ms: Uint53,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub activated_at_ms: Option<Uint53>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub terminated_at_ms: Option<Uint53>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub terminated_reason: Option<Str<TerminationReason>>,
+}
+
+/// `handback_intent`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HandbackIntentWire {
+    pub intent_id: Str<IntentId>,
+    pub kind: Str<IntentKind>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub member_id: Option<Str<MemberId>>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub generation: Option<Positive>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub expected_session: Option<SessionRef>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub binding: Option<DriverBinding>,
+    pub replay_key: Str<ReplayKey>,
+    pub state: BeforeAfter<Str<IntentState>>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub reason: Option<Str<SettlementReason>>,
+    pub outcome_unknown: bool,
+}
+
+/// `handback_delivery`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HandbackDeliveryWire {
+    pub delivery_id: Str<DeliveryId>,
+    pub message_id: MessageIdWire,
+    pub from_member_id: Str<MemberId>,
+    pub to_member_id: Str<MemberId>,
+    pub state: BeforeAfter<StateWire>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub reason: Option<Str<SettlementReason>>,
+    pub outcome_unknown: bool,
+}
+
+/// The stored record: what `handback_digest` covers.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HandbackRecordWire {
+    pub header: HandbackHeaderWire,
+    pub policy: PolicyWire,
+    pub lineage: Vec<LineageRecordWire>,
+    pub intents: Vec<HandbackIntentWire>,
+    pub deliveries: Vec<HandbackDeliveryWire>,
+}
+
+// ------------------------------------------------------------------ digest
+
+/// The canonical JSON (§12.4 `C`) of one hand-back item.
+pub fn item_canonical<T: Serialize>(item: &T) -> Result<Vec<u8>, CanonicalError> {
+    let value = serde_json::to_value(item).map_err(|_| CanonicalError)?;
+    crate::canonical::to_vec(&value)
+}
+
+/// `handback_digest` = `"sha256:"` + hex(SHA-256(C(r))), streamed over the canonical
+/// items of `r` = {`deliveries`, `header`, `intents`, `lineage`, `policy`} (members in
+/// `C` order) without materialising `C(r)`: an object's `C` is its sorted members
+/// joined by `,` and an array's its items' `C` joined by `,`, so the bytes hashed are
+/// exactly `C(r)` (Lead ruling #1438; a test compares both).
+pub fn handback_digest<'a>(
+    header: &[u8],
+    policy: &[u8],
+    lineage: impl IntoIterator<Item = &'a [u8]>,
+    intents: impl IntoIterator<Item = &'a [u8]>,
+    deliveries: impl IntoIterator<Item = &'a [u8]>,
+) -> Digest {
+    fn list<'a>(h: &mut Sha256, items: impl IntoIterator<Item = &'a [u8]>) {
+        for (i, item) in items.into_iter().enumerate() {
+            if i > 0 {
+                h.update(b",");
+            }
+            h.update(item);
+        }
+    }
+    let mut h = Sha256::new();
+    h.update(b"{\"deliveries\":[");
+    list(&mut h, deliveries);
+    h.update(b"],\"header\":");
+    h.update(header);
+    h.update(b",\"intents\":[");
+    list(&mut h, intents);
+    h.update(b"],\"lineage\":[");
+    list(&mut h, lineage);
+    h.update(b"],\"policy\":");
+    h.update(policy);
+    h.update(b"}");
+    let hash: [u8; 32] = h.finalize().into();
+    Digest::sha256(&hash)
+}
+
+// ---------------------------------------------------------------- swarm.handback.get
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HandbackPart {
+    Header,
+    Policy,
+    Lineage,
+    Intents,
+    Deliveries,
+}
+
+impl HandbackPart {
+    pub const fn to_core(self) -> swarm_kernel_core::authority::HandbackPart {
+        use swarm_kernel_core::authority::HandbackPart as P;
+        match self {
+            Self::Header => P::Header,
+            Self::Policy => P::Policy,
+            Self::Lineage => P::Lineage,
+            Self::Intents => P::Intents,
+            Self::Deliveries => P::Deliveries,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SwarmHandbackGetParams {
+    pub swarm_id: Str<SwarmId>,
+    pub handback_id: Str<HandbackId>,
+    pub part: HandbackPart,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub cursor: Option<Cursor>,
+}
+
+/// One page: `handback_digest` and exactly the named part (a `oneOf` per part).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(untagged)]
+pub enum SwarmHandbackGetResult {
+    Header {
+        handback_digest: Digest,
+        header: Box<HandbackHeaderWire>,
+    },
+    Policy {
+        handback_digest: Digest,
+        policy: Box<PolicyWire>,
+    },
+    Lineage {
+        handback_digest: Digest,
+        lineage: Vec<LineageRecordWire>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        next_cursor: Option<Cursor>,
+    },
+    Intents {
+        handback_digest: Digest,
+        intents: Vec<HandbackIntentWire>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        next_cursor: Option<Cursor>,
+    },
+    Deliveries {
+        handback_digest: Digest,
+        deliveries: Vec<HandbackDeliveryWire>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        next_cursor: Option<Cursor>,
+    },
+}
+
+// ------------------------------------------------------------ swarm.handback.consume
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SwarmHandbackConsumeParams {
+    pub swarm_id: Str<SwarmId>,
+    pub handback_id: Str<HandbackId>,
+    pub handback_digest: Digest,
+    pub consumer_operation_id: Str<OperationId>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SwarmHandbackConsumeResult {
+    pub handback_id: Str<HandbackId>,
+    pub handback_digest: Digest,
+    pub consumed_at_ms: Uint53,
+    pub consumer_operation_id: Str<OperationId>,
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    const SWARM: &str = "swarm_0123456789ABCDEFGHJKMNPQRS";
+    const NODE: &str = "node_0123456789ABCDEFGHJKMNPQRS";
+
+    /// A small record with every part non-empty and two items per list, so the
+    /// separators between items are exercised too.
+    fn record() -> HandbackRecordWire {
+        let state = |before: &str, after: &str| json!({"before": before, "after": after});
+        let rev = |b: u64, a: u64| json!({"before": b, "after": a});
+        serde_json::from_value(json!({
+            "header": {
+                "handback_id": "hbk_0123456789ABCDEFGHJKMNPQRS", "node_id": NODE,
+                "kernel_version": "0.1.0", "swarm_id": SWARM,
+                "transition_id": "trn_0123456789ABCDEFGHJKMNPQRS", "offline": false,
+                "committed_at_ms": 1_700_000_060_001_u64,
+                "revisions": {"mode_revision": rev(1, 2), "policy_revision": rev(1, 1),
+                    "lineage_revision": rev(1, 1), "placement_revision": rev(0, 0),
+                    "driver_epoch": rev(1, 2)},
+                "settled": [{"kind": "delivery", "state": "expired",
+                    "reason": "switch_abandoned", "count": 2}],
+                "policy_digest": format!("sha256:{}", "ab".repeat(32))
+            },
+            "policy": {"format": 1, "orchestrator_member_id": "lead",
+                "roles": [{"role_id": "orchestrator", "grants": [{"capability": "shell"}]}],
+                "members": [{"member_id": "lead", "role_id": "orchestrator", "provider": "claude"}],
+                "concurrency": {"per_provider": {"claude": 1}, "expiry_minutes": 30}},
+            "lineage": [
+                {"member_id": "kid", "generation": 1, "parent_member_id": "lead",
+                    "provider": "codex", "grants": [{"capability": "team.message", "scope": "*"}],
+                    "depth": 1, "state": "active", "origin_node": NODE,
+                    "admitted_at_ms": 1, "activated_at_ms": 2},
+                {"member_id": "kid2", "generation": 1, "parent_member_id": "lead",
+                    "provider": "codex", "depth": 1, "state": "admitted", "origin_node": NODE,
+                    "admitted_at_ms": 3}
+            ],
+            "intents": [
+                {"intent_id": "int_0123456789ABCDEFGHJKMNPQRS", "kind": "create",
+                    "member_id": "kid2", "generation": 1, "replay_key": "rk-1",
+                    "state": state("pending", "failed"), "reason": "switch_abandoned",
+                    "outcome_unknown": false},
+                {"intent_id": "int_1123456789ABCDEFGHJKMNPQRS", "kind": "archive",
+                    "member_id": "kid", "generation": 1, "replay_key": "rk-2",
+                    "state": state("dispatching", "uncertain"), "reason": "switch_abandoned",
+                    "outcome_unknown": true}
+            ],
+            "deliveries": [
+                {"delivery_id": "dlv_0123456789ABCDEFGHJKMNPQRS",
+                    "message_id": {"swarm_id": SWARM, "origin_node": NODE, "origin_seq": 1},
+                    "from_member_id": "lead", "to_member_id": "kid",
+                    "state": state("queued", "expired"), "reason": "switch_abandoned",
+                    "outcome_unknown": false},
+                {"delivery_id": "dlv_1123456789ABCDEFGHJKMNPQRS",
+                    "message_id": {"swarm_id": SWARM, "origin_node": NODE, "origin_seq": 2},
+                    "from_member_id": "kid", "to_member_id": "lead",
+                    "state": state("queued", "handed_off"), "outcome_unknown": false}
+            ]
+        }))
+        .unwrap()
+    }
+
+    /// The streamed digest equals SHA-256 over the fully materialised `C(r)`, so the
+    /// two code paths cannot drift (Lead ruling #1438).
+    #[test]
+    fn streamed_digest_equals_the_materialised_one() {
+        let r = record();
+        let whole = crate::canonical::to_vec(&serde_json::to_value(&r).unwrap()).unwrap();
+        let hash: [u8; 32] = Sha256::digest(&whole).into();
+        let materialised = Digest::sha256(&hash);
+        let items = |list: &[Vec<u8>]| list.to_vec();
+        let lineage: Vec<Vec<u8>> = r
+            .lineage
+            .iter()
+            .map(|i| item_canonical(i).unwrap())
+            .collect();
+        let intents: Vec<Vec<u8>> = r
+            .intents
+            .iter()
+            .map(|i| item_canonical(i).unwrap())
+            .collect();
+        let deliveries: Vec<Vec<u8>> = r
+            .deliveries
+            .iter()
+            .map(|i| item_canonical(i).unwrap())
+            .collect();
+        let streamed = handback_digest(
+            &item_canonical(&r.header).unwrap(),
+            &item_canonical(&r.policy).unwrap(),
+            items(&lineage).iter().map(Vec::as_slice),
+            intents.iter().map(Vec::as_slice),
+            deliveries.iter().map(Vec::as_slice),
+        );
+        assert_eq!(streamed, materialised);
+        // Empty lists stream as `[]` too.
+        let mut empty = r.clone();
+        empty.lineage.clear();
+        empty.intents.clear();
+        empty.deliveries.clear();
+        let whole = crate::canonical::to_vec(&serde_json::to_value(&empty).unwrap()).unwrap();
+        let hash: [u8; 32] = Sha256::digest(&whole).into();
+        let none: [&[u8]; 0] = [];
+        assert_eq!(
+            handback_digest(
+                &item_canonical(&empty.header).unwrap(),
+                &item_canonical(&empty.policy).unwrap(),
+                none,
+                none,
+                none,
+            ),
+            Digest::sha256(&hash)
+        );
+    }
+
+    /// The largest lineage item fits one page at the minimum `max_frame` (16 KiB)
+    /// with room for the envelope and `handback_digest` (Lead ruling #1438): grants
+    /// at the 8 KiB cap, every name at its longest, every number at its largest.
+    #[test]
+    fn the_largest_lineage_item_fits_the_minimum_frame() {
+        let name = |c: char| {
+            std::iter::once('a')
+                .chain(std::iter::repeat_n(c, 63))
+                .collect::<String>()
+        };
+        let mut scope: Vec<String> = Vec::new();
+        let grants_at = |scope: &[String]| -> Vec<GrantWire> {
+            serde_json::from_value(json!([{"capability": "files.read", "scope": scope}])).unwrap()
+        };
+        loop {
+            scope.push(format!("{:0>100}", scope.len()));
+            if !crate::lifecycle::grants_within_bytes(&grants_at(&scope)) {
+                scope.pop();
+                break;
+            }
+        }
+        let grants = grants_at(&scope);
+        let grants_len = item_canonical(&grants).unwrap().len();
+        assert!(grants_len > 8_000 && grants_len <= 8_192, "{grants_len}");
+        let max = swarm_kernel_core::ids::MAX_SAFE_INTEGER;
+        let item: LineageRecordWire = serde_json::from_value(json!({
+            "member_id": name('m'), "generation": max, "parent_member_id": name('p'),
+            "provider": name('v'), "grants": grants, "depth": 16, "state": "terminated",
+            "origin_node": NODE, "admitted_at_ms": max, "activated_at_ms": max,
+            "terminated_at_ms": max, "terminated_reason": "ancestor_terminated"
+        }))
+        .unwrap();
+        let bytes = item_canonical(&item).unwrap().len();
+        // RESPONSE_OVERHEAD (512) plus `handback_digest` and the part's key.
+        assert!(bytes + 1_024 <= 16_384, "{bytes}");
+    }
+}

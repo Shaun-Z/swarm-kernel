@@ -677,7 +677,8 @@
             "spawn_reservation",
             "archive_batch",
             "session_reservation",
-            "other"
+            "other",
+            "intent"
           ]
         },
         "disposition": {
@@ -1261,7 +1262,8 @@
               "items": {
                 "$ref": "#/$defs/handback_intent"
               },
-              "maxItems": 1024
+              "maxItems": 1536,
+              "description": "At most 1,536 in the whole record: the 1,024 intents frozen at begin plus up to 2 termination intents (archive, cleanup) for each of at most 256 lineage members terminated during the drain (SPEC §14.10, Lead ruling #1424)."
             },
             "next_cursor": {
               "$ref": "urn:swarm-kernel:0.1:common#/$defs/cursor"

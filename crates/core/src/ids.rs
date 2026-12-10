@@ -117,6 +117,11 @@ random_id!(
     IntentId,
     "int_"
 );
+random_id!(
+    /// A downgrade's hand-back record (SPEC §14.10); offline, the receipt ID.
+    HandbackId,
+    "hbk_"
+);
 
 /// `^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$` — the plugin's `TEAM_ID_PATTERN` capped at 64.
 pub fn is_valid_name(text: &str) -> bool {

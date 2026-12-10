@@ -16,7 +16,7 @@ use sha2::{Digest, Sha256};
 use swarm_kernel_core::authz::Liveness;
 use swarm_kernel_core::deadline::{EffectiveWall, passed};
 use swarm_kernel_core::delivery::{
-    DeliveryEvent, DeliveryState, DeliveryStatus, DriverTraits, transition,
+    DeliveryEvent, DeliveryState, DeliveryStatus, DriverTraits, LossReason, transition,
 };
 use swarm_kernel_core::error::KernelError;
 use swarm_kernel_core::ids::{
@@ -412,6 +412,8 @@ impl<S: Store> Service<S> {
             Params::SwarmModeSettle(p) => self.swarm_mode_settle(caller, p),
             Params::SwarmModeCommit(p) => self.swarm_mode_commit(caller, p),
             Params::SwarmModeAbort(p) => self.swarm_mode_abort(caller, p),
+            Params::SwarmHandbackGet(p) => self.swarm_handback_get(caller, p),
+            Params::SwarmHandbackConsume(p) => self.swarm_handback_consume(caller, p),
         };
         let mut reply = match out {
             Ok((result, events)) => Reply {
@@ -623,6 +625,24 @@ impl<S: Store> Service<S> {
             audit: audit_event,
             at: self.wall.now(),
         }))
+    }
+
+    /// Plans authorization loss (SPEC §8) for `record`, the one settlement every
+    /// caller uses (member termination, the switch commits, the offline downgrade):
+    /// `None` when it changes nothing. An `uncertain` delivery waits for evidence and
+    /// stays as it is (SPEC §14.9; verifier BUG_REPORT #1463), so it is skipped here
+    /// rather than refused by the state machine.
+    pub(crate) fn plan_loss(
+        &self,
+        record: &DeliveryRecord,
+        reason: LossReason,
+        audit_event: AuditEvent,
+    ) -> Result<Option<TransitionWrite>, KernelError> {
+        if record.status.state == DeliveryState::Uncertain {
+            return Ok(None);
+        }
+        let event = DeliveryEvent::AuthorizationLoss { reason };
+        self.plan(record, event, holder_traits(record), audit_event)
     }
 
     /// `message.state` for a delivery whose stored record is now `delivery`, sent to

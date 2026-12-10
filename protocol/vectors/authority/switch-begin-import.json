@@ -2,7 +2,7 @@
   "id": "switch-begin-import",
   "spec_section": "14.9",
   "applies_to": "kernel",
-  "description": "SPEC §14.9 and Lead #1393 D — to:native is not available in 10a: a gated begin toward native on a kernel Swarm is invalid_params and writes no transition or audit.",
+  "description": "SPEC §14.9 and Lead #1393 D/#1424 — to:native is accepted from P3-10b onward: a gated begin on a kernel Swarm succeeds with phase draining_out and an empty manifest (the 10a invalid_params rule is retired).",
   "input": {
     "fixture": {
       "policy": {
@@ -174,7 +174,10 @@
     "step_expectations": [
       {
         "name": "n",
-        "error_code": "invalid_params"
+        "result_fields": {
+          "phase": "draining_out",
+          "manifest_count": 0
+        }
       }
     ],
     "authority": {
@@ -184,7 +187,7 @@
       }
     },
     "audit_counts": {
-      "swarm.mode.begin": 0
+      "swarm.mode.begin": 1
     }
   }
 }

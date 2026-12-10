@@ -410,32 +410,6 @@ mod tests {
         );
     }
 
-    /// `to: native` is not available in P3-10a: a begin toward `native` on a `kernel`
-    /// Swarm is `invalid_params` after the grant (#1393 D).
-    #[test]
-    fn begin_to_native_is_not_available_yet() {
-        let mut f = fixture();
-        f["authority"] = json!({SWARM: {"authority": "kernel", "native_mode": "off",
-            "mode_revision": 1, "driver_epoch": 1}});
-        let native = json!({"swarm_id": SWARM, "operation_id": "op-native", "to": "native",
-            "native_mode": "off", "expected_mode_revision": 1, "expected_policy_revision": 1,
-            "expected_lineage_revision": 0, "expected_placement_revision": 0,
-            "expected_driver_epoch": 1, "drain_timeout_ms": 60_000,
-            "host": {"control_revision": 7, "worker_ref": "worker-1",
-                "barrier": {"closed_at_ms": 1, "workers_quiesced": true}}});
-        grant(&mut f, "operator", &native);
-        run(
-            json!({"fixture": f, "steps": [
-                step("n", "operator", "swarm.mode.begin", native)
-            ]}),
-            json!({
-                "step_expectations": [{"name": "n", "error_code": "invalid_params"}],
-                "authority": {SWARM: {"authority": "kernel", "mode_revision": 1}},
-                "audit_counts": {"swarm.mode.begin": 0}
-            }),
-        );
-    }
-
     /// A re-switch over an earlier kernel period: every earlier generation is
     /// retired (`switch_retired`), imported members get the next generation, and a
     /// member that is neither kept nor imported stays terminated (ruling #1387 Q4).

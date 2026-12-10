@@ -34,10 +34,14 @@
 //!   store write point (SQLite names; the memory store maps them to its own).
 //! - `{name, close: "<connection>"}`: the connection closes (its attachment ends).
 //! - `{name, tick: true, advance_ms?}`: the clock advances, then one service tick.
-//! - `{name, restart: true}`: the service restarts on the same store; all
-//!   attachments and connections are gone.
+//! - `{name, restart: true, max_frame?}`: the service restarts on the same store; all
+//!   attachments and connections are gone. `max_frame` restarts with that frame limit
+//!   (configuration lowered after data was stored).
 //! - `{name, revoke: "<principal label>"}`: the stored principal is revoked in the
 //!   store, as the offline CLI does (it must have been stored by the fixture).
+//! - `{name, policy_tamper: true}`: a fault outside every kernel path rewrites the
+//!   harness Swarm's stored policy with the next revision and the plugin definition
+//!   digest `sha256:ee…ee`.
 //!
 //! `input.cases` (optional) runs each `{name, fixture, steps, expected}` with its
 //! fixture merged over the top-level one; the top-level `expected` is then
@@ -651,6 +655,21 @@ fn run_one<S: FixtureStore>(
             runner.h.tick()?;
             continue;
         }
+        if step.get("policy_tamper").and_then(Value::as_bool) == Some(true) {
+            // A fault outside every kernel path: the stored policy gets the next
+            // revision and another plugin definition digest (Lead ruling #1434).
+            let swarm = runner.h.swarm;
+            let store = runner.h.service.store_mut();
+            let mut p = swarm_kernel_core::traits::ControlStore::policy(&*store, &swarm)
+                .map_err(|e| format!("{name}: policy_tamper: {e}"))?
+                .ok_or(format!("{name}: policy_tamper: no policy"))?;
+            p.revision = p.revision.saturating_add(1);
+            p.digest = format!("sha256:{}", "ee".repeat(32));
+            store
+                .seed_policy(p)
+                .map_err(|e| format!("{name}: policy_tamper: {e}"))?;
+            continue;
+        }
         if let Some(label) = step.get("revoke").and_then(Value::as_str) {
             let id = runner
                 .h
@@ -676,7 +695,13 @@ fn run_one<S: FixtureStore>(
                 c.open = false;
             }
             let Runner { h, .. } = runner;
-            let h = h.restart()?;
+            let h = match step.get("max_frame").and_then(Value::as_u64) {
+                Some(m) => {
+                    let m = usize::try_from(m).map_err(|_| format!("{name}: max_frame"))?;
+                    h.restart_with(|c| c.max_frame = m)?
+                }
+                None => h.restart()?,
+            };
             runner = Runner {
                 h,
                 default_version,

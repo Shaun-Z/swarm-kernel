@@ -494,6 +494,31 @@ pub trait AuthorityStore {
     /// Writes one switch step in one transaction; [`StoreError::Conflict`] when a
     /// compared value changed or the transition is not open.
     fn switch(&mut self, write: crate::authority::SwitchWrite) -> Result<(), StoreError>;
+    /// The manifest a `to: native` switch froze at begin, by `item_ref`.
+    fn manifest(
+        &self,
+        id: &TransitionId,
+    ) -> Result<Vec<crate::authority::ManifestItem>, StoreError>;
+    /// A hand-back record of `swarm` without its items; `None` if unknown there.
+    fn handback(
+        &self,
+        swarm: &SwarmId,
+        id: &crate::ids::HandbackId,
+    ) -> Result<Option<crate::authority::HandbackMeta>, StoreError>;
+    /// Up to `limit` canonical items of `part` of record `id` from position `from`,
+    /// in order (`header` and `policy` have exactly one, at 0).
+    fn handback_items(
+        &self,
+        id: &crate::ids::HandbackId,
+        part: crate::authority::HandbackPart,
+        from: u64,
+        limit: usize,
+    ) -> Result<Vec<Vec<u8>>, StoreError>;
+    /// Marks a hand-back record consumed in one transaction with its audit.
+    fn consume_handback(
+        &mut self,
+        consume: crate::authority::HandbackConsume,
+    ) -> Result<(), StoreError>;
 }
 
 /// A principal of SPEC §12.2: an operator, or a driver created under one operator.

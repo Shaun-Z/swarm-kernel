@@ -8,9 +8,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use swarm_kernel_core::authority::{AuthorityRecord, TransitionPhase};
+use swarm_kernel_core::authority::AuthorityRecord;
 use swarm_kernel_core::authz::{Action, Decision, DenyReason, authorize};
-use swarm_kernel_core::delivery::{DeliveryEvent, DeliveryState, LossReason};
+use swarm_kernel_core::delivery::{DeliveryState, LossReason};
 use swarm_kernel_core::error::{KernelError, Reason};
 use swarm_kernel_core::ids::{
     Epoch, IntentId, MemberId, ProposalId, ReplayKey, SessionId, SwarmId,
@@ -20,9 +20,9 @@ use swarm_kernel_core::lineage::{
     IntentLease, IntentOrigin, IntentState, IntentUpsert, LINEAGE_RETENTION_MS, LaunchDigests,
     LifecycleWrite, LineageMember, LineageState, MAX_EFFECTIVE, MAX_INTENT_BATCH,
     MAX_INTENTS_PER_MEMBER, MAX_INTENTS_PER_SWARM, MAX_LINEAGE, MAX_LINEAGE_DEPTH,
-    MAX_PENDING_PER_PARENT, MAX_PENDING_PROPOSALS, PROPOSAL_LIFETIME_MS, Proposal, ProposalState,
-    SPAWN_HISTORY_MS, SessionPin, SettlementReason, SpawnHistoryRow, TerminateScope,
-    TerminationReason,
+    MAX_LINEAGE_GRANTS_BYTES, MAX_PENDING_PER_PARENT, MAX_PENDING_PROPOSALS, PROPOSAL_LIFETIME_MS,
+    Proposal, ProposalState, SPAWN_HISTORY_MS, SessionPin, SettlementReason, SpawnHistoryRow,
+    TerminateScope, TerminationReason,
 };
 use swarm_kernel_core::policy::{Grant, Policy};
 use swarm_kernel_core::traits::{PolicyRecord, SessionRecord, WallMs};
@@ -47,7 +47,7 @@ use crate::cursor;
 use crate::event::Event;
 use crate::members::{Members, lineage_grants};
 use crate::methods::driver::RESPONSE_OVERHEAD;
-use crate::service::{Service, Store, audit, holder_traits, invalid, not_found, to_object};
+use crate::service::{Service, Store, audit, invalid, not_found, to_object};
 
 // ------------------------------------------------------------------ helpers
 
@@ -104,7 +104,7 @@ fn grants_json(grants: &[GrantWire]) -> Result<Vec<u8>, KernelError> {
     canonical::to_vec(&value).map_err(internal)
 }
 
-fn grants_wire(json: &[u8]) -> Result<Vec<GrantWire>, KernelError> {
+pub(super) fn grants_wire(json: &[u8]) -> Result<Vec<GrantWire>, KernelError> {
     serde_json::from_slice(json).map_err(corrupt)
 }
 
@@ -631,6 +631,13 @@ impl<S: Store> Service<S> {
         if !is_pending(&proposal, now) {
             return Err(refused(Reason::ProposalClosed));
         }
+        // Proposals admitted before the cap (unreleased stores only) are refused.
+        if proposal.grants_json.len() > MAX_LINEAGE_GRANTS_BYTES {
+            return Err(KernelError::InvalidParams(format!(
+                "proposal {} grants exceed {MAX_LINEAGE_GRANTS_BYTES} bytes",
+                proposal.proposal_id
+            )));
+        }
         // 2. The digest the operator reviewed.
         if p.proposal_digest.to_bytes() != Some(proposal.proposal_digest) {
             return Err(refused(Reason::DigestDiffers));
@@ -917,15 +924,7 @@ impl<S: Store> Service<S> {
                 "delivery.member_terminated",
                 format!("{} reason member_terminated", d.delivery_id),
             );
-            let Some(w) = self.plan(
-                &d,
-                DeliveryEvent::AuthorizationLoss {
-                    reason: LossReason::MemberTerminated,
-                },
-                holder_traits(&d),
-                note,
-            )?
-            else {
+            let Some(w) = self.plan_loss(&d, LossReason::MemberTerminated, note)? else {
                 continue;
             };
             for member in [&d.sender, &d.recipient] {
@@ -1301,13 +1300,9 @@ impl<S: Store> Service<S> {
             return Err(invalid("max must be 1-64"));
         }
         let mut leased: Vec<IntentWire> = Vec::new();
-        // A draining_out transition leases only its frozen manifest (P3-10): none yet.
-        if record.open_phase() == Some(TransitionPhase::DrainingOut) {
-            return Ok((
-                to_object(&DriverIntentsResult { intents: leased })?,
-                Vec::new(),
-            ));
-        }
+        // A draining_out transition leases only its frozen manifest (SPEC §14.9):
+        // termination intents issued during the drain wait for the commit.
+        let frozen = self.drain_manifest(&record)?;
         let intents = self.store.intents(&swarm)?;
         let done: BTreeSet<IntentId> = intents
             .iter()
@@ -1327,6 +1322,12 @@ impl<S: Store> Service<S> {
                 break;
             }
             if i.state != IntentState::Pending || now.0 >= i.expires_at.0 {
+                continue;
+            }
+            if frozen
+                .as_ref()
+                .is_some_and(|f| !f.contains(&i.intent_id.to_string()))
+            {
                 continue;
             }
             if i.depends_on.iter().any(|d| !done.contains(d)) {
@@ -1431,6 +1432,13 @@ impl<S: Store> Service<S> {
             .intent(&intent_id)?
             .filter(|i| i.swarm == swarm)
             .ok_or_else(|| refused(Reason::IntentStale))?;
+        // During a drain only a manifest intent may complete (ruling #1387 Q5).
+        if self
+            .drain_manifest(&record)?
+            .is_some_and(|f| !f.contains(&intent_id.to_string()))
+        {
+            return Err(refused(Reason::TransitionInProgress));
+        }
         let previous = self.store.current_session(&swarm, &member)?;
         let pinned = match intent.expected_session {
             None => true,

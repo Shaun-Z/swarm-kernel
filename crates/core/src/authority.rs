@@ -158,6 +158,7 @@ closed_enum!(
         ArchiveBatch => "archive_batch",
         SessionReservation => "session_reservation",
         Other => "other",
+        Intent => "intent",
     }
 );
 
@@ -207,6 +208,9 @@ pub struct TransitionDetail {
     pub begin_params: Vec<u8>,
     /// The revisions at begin; commit requires them unchanged.
     pub revisions: Revisions,
+    /// The plugin definition digest of the committed policy at a `to: native` begin;
+    /// that commit requires it unchanged (Lead ruling #1434). `None` toward `kernel`.
+    pub policy_digest: Option<String>,
     pub closed_at: Option<WallMs>,
     pub abort_reason: Option<String>,
 }
@@ -218,6 +222,89 @@ pub struct SettlementRecord {
     pub kind: SettlementKind,
     pub disposition: Disposition,
     pub recorded_at: WallMs,
+}
+
+/// One item of the manifest the kernel froze when a `to: native` switch began
+/// (SPEC §14.9): a non-terminal delivery (`message`) or intent (`intent`), with its
+/// state then, which the hand-back record reports as `before`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ManifestItem {
+    pub item_ref: String,
+    pub kind: SettlementKind,
+    pub state: String,
+    pub outcome_unknown: bool,
+}
+
+/// A part of a hand-back record (SPEC §14.10 `swarm.handback.get` `part`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum HandbackPart {
+    Header,
+    Policy,
+    Lineage,
+    Intents,
+    Deliveries,
+}
+
+impl HandbackPart {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Header => "header",
+            Self::Policy => "policy",
+            Self::Lineage => "lineage",
+            Self::Intents => "intents",
+            Self::Deliveries => "deliveries",
+        }
+    }
+}
+
+/// A downgrade's immutable hand-back record as written once (SPEC §14.10): the
+/// canonical JSON of every item, one row each, and the digest over the canonical
+/// record they make up (Lead ruling #1438). Consumption is kept apart.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HandbackRecord {
+    pub meta: HandbackMeta,
+    /// The header without `handback_digest` and `consumed`.
+    pub header: Vec<u8>,
+    pub policy: Vec<u8>,
+    pub lineage: Vec<Vec<u8>>,
+    pub intents: Vec<Vec<u8>>,
+    pub deliveries: Vec<Vec<u8>>,
+}
+
+/// A stored hand-back record without its items.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HandbackMeta {
+    pub handback_id: crate::ids::HandbackId,
+    pub swarm: SwarmId,
+    pub transition: Option<TransitionId>,
+    /// `"sha256:"` + hex of SHA-256 over the canonical record.
+    pub digest: String,
+    pub created_at: WallMs,
+    pub consumed: Option<HandbackConsumption>,
+    /// Item counts of the paged parts.
+    pub lineage: u64,
+    pub intents: u64,
+    pub deliveries: u64,
+}
+
+/// Who consumed a hand-back record, once (SPEC §14.10 `swarm.handback.consume`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HandbackConsumption {
+    pub at: WallMs,
+    pub consumer_operation_id: String,
+    /// The consuming principal, as audited.
+    pub principal: String,
+}
+
+/// Marks a hand-back record consumed, with its audit event; [`StoreError::Conflict`]
+/// if it is already consumed or its digest differs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HandbackConsume {
+    pub swarm: SwarmId,
+    pub handback_id: crate::ids::HandbackId,
+    pub digest: String,
+    pub consumption: HandbackConsumption,
+    pub audit: Vec<crate::traits::AuditEvent>,
 }
 
 /// The authority change of a switch commit (SPEC §14.9).
@@ -236,10 +323,14 @@ pub struct ModeChange {
 pub enum SwitchStep {
     /// Inserts the open transition. The Swarm's stored revisions and `driver_epoch`
     /// must equal `detail.revisions` and `expected_driver_epoch`, its authority
-    /// `detail.record.from`, and no transition may be open.
+    /// `detail.record.from`, and no transition may be open. With `to: native` it also
+    /// stores the frozen `manifest` and commits `lifecycle` (pending proposals
+    /// superseded; no operation record of its own).
     Begin {
         detail: Box<TransitionDetail>,
         expected_driver_epoch: u64,
+        manifest: Vec<ManifestItem>,
+        lifecycle: Option<Box<crate::lineage::LifecycleWrite>>,
     },
     /// Inserts settlement rows; none may exist yet for the same `item_ref`.
     Settle {
@@ -268,6 +359,8 @@ pub struct SwitchCommit {
     pub sessions: Vec<crate::traits::SessionRecord>,
     /// Closes the Swarm's open shadow window, recording this operation ID.
     pub close_window: Option<String>,
+    /// `to: native`: the hand-back record, inserted unconsumed.
+    pub handback: Option<HandbackRecord>,
 }
 
 /// A switch step for `swarm` at `at`. `operation` is `None` only for a commit,

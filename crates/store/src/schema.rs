@@ -5,10 +5,10 @@
 
 /// The schema version this build writes. A database with a higher version was
 /// written by a newer kernel and is refused (no downgrade).
-pub const VERSION: u32 = 9;
+pub const VERSION: u32 = 10;
 
 /// Migration `n` (index `n - 1`) moves the schema from version `n - 1` to `n`.
-pub const MIGRATIONS: [&str; 9] = [V1, V2, V3, V4, V5, V6, V7, V8, V9];
+pub const MIGRATIONS: [&str; 10] = [V1, V2, V3, V4, V5, V6, V7, V8, V9, V10];
 
 const V1: &str = r"
 CREATE TABLE counters (
@@ -603,4 +603,48 @@ CREATE TABLE switch_settlements (
     recorded_at INTEGER NOT NULL,
     PRIMARY KEY (transition_id, item_ref)
 ) STRICT;
+";
+
+/// The downgrade (SPEC §14.9–§14.10): the plugin definition digest a `to: native`
+/// begin requires unchanged at commit (Lead ruling #1434), the manifest it freezes
+/// (non-terminal deliveries and intents with their state then), and the immutable
+/// hand-back records, one row per canonical item (Lead ruling #1438): no read or
+/// write needs the whole record at once. An item is at most about 9 KiB except the
+/// single policy item, which `max_frame` bounds. Consumption columns stay outside the
+/// digest.
+const V10: &str = r"
+ALTER TABLE swarm_transitions ADD COLUMN begin_policy_digest TEXT;
+
+CREATE TABLE switch_manifest (
+    transition_id TEXT NOT NULL REFERENCES swarm_transitions (transition_id),
+    item_ref TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    state TEXT NOT NULL,
+    outcome_unknown INTEGER NOT NULL,
+    PRIMARY KEY (transition_id, item_ref)
+) STRICT;
+
+CREATE TABLE handbacks (
+    handback_id TEXT PRIMARY KEY,
+    swarm_id TEXT NOT NULL,
+    transition_id TEXT,
+    digest TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    lineage_count INTEGER NOT NULL,
+    intents_count INTEGER NOT NULL,
+    deliveries_count INTEGER NOT NULL,
+    consumed_at INTEGER,
+    consumer_operation_id TEXT,
+    consumer TEXT
+) STRICT;
+
+CREATE INDEX handbacks_swarm ON handbacks (swarm_id);
+
+CREATE TABLE handback_items (
+    handback_id TEXT NOT NULL REFERENCES handbacks (handback_id),
+    part TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    canonical BLOB NOT NULL,
+    PRIMARY KEY (handback_id, part, seq)
+) STRICT, WITHOUT ROWID;
 ";

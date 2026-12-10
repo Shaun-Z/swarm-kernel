@@ -472,6 +472,19 @@ impl<S: Store> Service<S> {
             let order = self.store.lane_order(&swarm, &recipient)?;
             lanes.insert(recipient, order);
         }
+        // A `draining_out` switch leases only its frozen manifest (SPEC §14.9). Items
+        // outside it stay in `pending`, skipped, so their pair's later messages stay
+        // behind them; admission is closed, so none is expected.
+        let mut skipped = BTreeSet::new();
+        if let Some(record) = self.store.authority(&swarm)?
+            && let Some(frozen) = self.drain_manifest(&record)?
+        {
+            for (i, d) in pending.iter().enumerate() {
+                if !frozen.contains(&d.delivery_id.to_string()) {
+                    skipped.insert(i);
+                }
+            }
+        }
         Ok(Some(SwarmView {
             members,
             sessions,
@@ -480,7 +493,7 @@ impl<S: Store> Service<S> {
             occupied,
             in_run,
             lanes,
-            skipped: BTreeSet::new(),
+            skipped,
         }))
     }
 

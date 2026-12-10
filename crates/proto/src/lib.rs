@@ -7,6 +7,7 @@ pub mod b64;
 pub mod canonical;
 pub mod envelope;
 pub mod frame;
+pub mod handback;
 pub mod handshake;
 pub mod lifecycle;
 pub mod preauth;

@@ -1,0 +1,925 @@
+//! The online downgrade (SPEC §14.9–§14.10): `swarm.mode.begin` and
+//! `swarm.mode.commit` with `to: native`, and the hand-back record they leave
+//! (`swarm.handback.get`, `swarm.handback.consume`).
+//!
+//! Begin freezes the Swarm's non-terminal deliveries and intents as the manifest
+//! (phase `draining_out`): admission closes, pending proposals are superseded and the
+//! attached Driver keeps leasing manifest items only. Commit waits for the drain
+//! until `drain_deadline_ms`, then settles what remains without replay
+//! (`switch_abandoned`), writes the immutable hand-back record, sets `native`
+//! authority and advances `driver_epoch`, all in one transaction. Lineage stays
+//! recorded; nothing is handed to the native path by the kernel.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use swarm_kernel_core::authority::{
+    Authority, AuthorityRecord, HandbackConsume, HandbackConsumption, HandbackMeta,
+    HandbackPart as StorePart, HandbackRecord, ManifestItem, ModeChange, Revisions, SettlementKind,
+    SwitchCommit, SwitchStep, SwitchWrite, TransitionDetail, TransitionPhase, TransitionRecord,
+};
+use swarm_kernel_core::delivery::{DeliveryState, LossReason};
+use swarm_kernel_core::error::{KernelError, Reason};
+use swarm_kernel_core::ids::{
+    DeliveryId, HandbackId, IntentId, MemberId, OperatorId, TransitionId,
+};
+use swarm_kernel_core::lineage::{
+    Intent, IntentState, IntentUpsert, LifecycleWrite, LineageMember, MAX_LINEAGE_GRANTS_BYTES,
+    ProposalState, SettlementReason,
+};
+use swarm_kernel_core::traits::{DeliveryRecord, OperationKey, WallMs};
+use swarm_kernel_proto::authority::{
+    SettledCount, SettledKind, SwarmModeBeginParams, SwarmModeBeginResult, SwarmModeCommitParams,
+    SwarmModeCommitResult, manifest_digest,
+};
+use swarm_kernel_proto::handback::{
+    BeforeAfter, HandbackConsumedWire, HandbackDeliveryWire, HandbackHeaderWire,
+    HandbackIntentWire, HandbackPart, HandbackRevisions, LineageRecordWire,
+    MAX_HANDBACK_DELIVERIES, MAX_HANDBACK_INTENTS, MAX_HANDBACK_LINEAGE,
+    SwarmHandbackConsumeParams, SwarmHandbackConsumeResult, SwarmHandbackGetParams,
+    SwarmHandbackGetResult, handback_digest, item_canonical,
+};
+use swarm_kernel_proto::text::{Digest, Str, Uint53};
+use swarm_kernel_proto::wire::{MessageIdWire, PolicyWire, SessionRef, StateWire};
+
+use super::Outcome;
+use super::lifecycle::{grants_wire, positive};
+use crate::caller::Caller;
+use crate::cursor;
+use crate::service::{Service, Store, audit, invalid, not_found, to_object};
+
+/// The most items a `to: native` manifest may hold (SPEC §14.9, 0–16,384). The
+/// per-Swarm queue limit (4,096 deliveries) and intent cap (1,024) keep it far below.
+const MAX_NATIVE_MANIFEST: usize = 16_384;
+
+/// The kernel version recorded in hand-back records.
+const KERNEL_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+fn refused(reason: Reason) -> KernelError {
+    KernelError::Refused(reason)
+}
+
+fn uint(value: u64) -> Result<Uint53, KernelError> {
+    Uint53::try_from(value).map_err(|_| KernelError::Internal)
+}
+
+fn before_after(before: u64, after: u64) -> Result<BeforeAfter<Uint53>, KernelError> {
+    Ok(BeforeAfter {
+        before: uint(before)?,
+        after: uint(after)?,
+    })
+}
+
+/// Non-terminal deliveries: everything a downgrade freezes, settles or reports. The
+/// store's open set (`state IN ('queued', 'dispatching', 'uncertain')`): `admitted`
+/// never outlives the admission transaction (Lead ruling #1480).
+const OPEN_DELIVERY: [DeliveryState; 3] = [
+    DeliveryState::Queued,
+    DeliveryState::Dispatching,
+    DeliveryState::Uncertain,
+];
+
+/// A manifest item the drain still waits for: `queued`, `pending` or `dispatching`
+/// (`uncertain` waits for evidence, not for the drain; ruling #1387 Q7).
+fn draining(state: &str) -> bool {
+    matches!(state, "queued" | "pending" | "dispatching")
+}
+
+fn delivery_state(state: &str) -> Option<StateWire> {
+    serde_json::from_value(serde_json::Value::String(state.to_owned())).ok()
+}
+
+/// The canonical JSON of one hand-back item.
+fn canon<T: serde::Serialize>(item: &T) -> Result<Vec<u8>, KernelError> {
+    item_canonical(item).map_err(|_| KernelError::Internal)
+}
+
+fn count_of(items: &[Vec<u8>]) -> Result<u64, KernelError> {
+    u64::try_from(items.len()).map_err(|_| KernelError::Internal)
+}
+
+/// The lineage record of a generation, with its termination.
+fn lineage_record(m: &LineageMember) -> Result<LineageRecordWire, KernelError> {
+    Ok(LineageRecordWire {
+        member_id: Str(m.member_id.clone()),
+        generation: positive(m.generation)?,
+        parent_member_id: Str(m.parent.clone()),
+        provider: Str(m.provider.clone()),
+        grants: m.grants_json.as_deref().map(grants_wire).transpose()?,
+        depth: m.depth,
+        state: Str(m.state),
+        origin_node: Str(m.origin_node),
+        admitted_at_ms: uint(m.admitted_at.0)?,
+        activated_at_ms: m.activated_at.map(|t| uint(t.0)).transpose()?,
+        terminated_at_ms: m.terminated_at.map(|t| uint(t.0)).transpose()?,
+        terminated_reason: m.terminated_reason.map(Str),
+    })
+}
+
+impl<S: Store> Service<S> {
+    /// `swarm.mode.begin` with `to: native` (SPEC §14.9), after the shared checks:
+    /// freezes the manifest and opens the `draining_out` transition.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn begin_native(
+        &mut self,
+        p: &SwarmModeBeginParams,
+        record: &AuthorityRecord,
+        revisions: Revisions,
+        operator: OperatorId,
+        key: OperationKey,
+        digest: [u8; 32],
+    ) -> Outcome {
+        let swarm = p.swarm_id.0;
+        let native_mode = p
+            .native_mode
+            .as_ref()
+            .ok_or_else(|| invalid("to: native needs native_mode"))?
+            .0;
+        // A `kernel` Swarm always has a committed policy; the hand-back needs it.
+        let begin_policy = self
+            .store
+            .policy(&swarm)?
+            .ok_or(KernelError::CorruptStore)?;
+        // Lineage rows above the grants cap exist only in unreleased stores; the
+        // hand-back could not page them (Lead ruling #1438).
+        for m in self.store.lineage(&swarm)? {
+            if m.grants_json
+                .as_ref()
+                .is_some_and(|g| g.len() > MAX_LINEAGE_GRANTS_BYTES)
+            {
+                return Err(KernelError::InvalidParams(format!(
+                    "lineage member {} generation {} has grants above {MAX_LINEAGE_GRANTS_BYTES} \
+                     bytes; it cannot be handed back",
+                    m.member_id, m.generation
+                )));
+            }
+        }
+        // The frozen manifest: every non-terminal delivery and intent, with its state.
+        let mut manifest: Vec<ManifestItem> = Vec::new();
+        for d in self.store.deliveries_in(&swarm, &OPEN_DELIVERY)? {
+            manifest.push(ManifestItem {
+                item_ref: d.delivery_id.to_string(),
+                kind: SettlementKind::Message,
+                state: d.status.state.as_str().to_owned(),
+                outcome_unknown: d.status.outcome_unknown,
+            });
+        }
+        for i in self.store.intents(&swarm)? {
+            if i.state.is_terminal() {
+                continue;
+            }
+            manifest.push(ManifestItem {
+                item_ref: i.intent_id.to_string(),
+                kind: SettlementKind::Intent,
+                state: i.state.as_str().to_owned(),
+                outcome_unknown: i.outcome_unknown,
+            });
+        }
+        if manifest.len() > MAX_NATIVE_MANIFEST {
+            return Err(KernelError::CorruptStore);
+        }
+        manifest.sort_by(|a, b| a.item_ref.as_bytes().cmp(b.item_ref.as_bytes()));
+        let frozen_digest = manifest_digest(manifest.iter().map(|m| (m.item_ref.as_str(), m.kind)))
+            .map_err(|_| KernelError::Internal)?;
+        let count = u64::try_from(manifest.len()).map_err(|_| KernelError::Internal)?;
+        // Pending proposals are superseded: admission is closed for the drain.
+        let now = self.now();
+        let mut lifecycle = LifecycleWrite::new(swarm, now, record.lineage_revision);
+        for proposal in self.store.proposals(&swarm)? {
+            if proposal.state != ProposalState::Pending {
+                continue;
+            }
+            let mut closed = proposal.clone();
+            closed.state = ProposalState::Superseded;
+            closed.decided_at = Some(now);
+            lifecycle.audit.push(audit(
+                "member.proposal_superseded",
+                format!(
+                    "proposal {} member {} switch to native",
+                    proposal.proposal_id, proposal.member_id
+                ),
+            ));
+            lifecycle.proposals.push(closed);
+        }
+        let superseded = lifecycle.proposals.len();
+        let transition_id =
+            TransitionId::generate(self.random.as_ref()).map_err(|_| KernelError::Internal)?;
+        let deadline = now
+            .0
+            .checked_add(p.drain_timeout_ms.get())
+            .ok_or(KernelError::Internal)?;
+        let auth = self.auth;
+        let begin_params = swarm_kernel_proto::canonical::to_vec(
+            &serde_json::to_value(p).map_err(|_| KernelError::Internal)?,
+        )
+        .map_err(|_| KernelError::Internal)?;
+        let detail = TransitionDetail {
+            swarm,
+            record: TransitionRecord {
+                transition_id,
+                operation_id: p.operation_id.0.clone(),
+                from: record.authority,
+                to: Authority::Native,
+                phase: TransitionPhase::DrainingOut,
+                started_at: now,
+                drain_deadline: WallMs(deadline),
+                committed_at: None,
+                auth_method: auth.map(|a| a.method),
+            },
+            principal: operator,
+            grant: auth.and_then(|a| a.grant),
+            begin_params,
+            revisions,
+            policy_digest: Some(begin_policy.digest),
+            closed_at: None,
+            abort_reason: None,
+        };
+        let result = to_object(&SwarmModeBeginResult {
+            transition_id: Str(transition_id),
+            phase: Str(TransitionPhase::DrainingOut),
+            drain_deadline_ms: uint(deadline)?,
+            manifest_digest: frozen_digest.clone(),
+            manifest_count: uint(count)?,
+            driver_epoch: uint(record.driver_epoch)?,
+        })?;
+        let event = audit(
+            "swarm.mode.begin",
+            format!(
+                "transition {transition_id} to native native_mode {native_mode} by {operator} \
+                 auth_method {} grant {} mode_revision {} policy_revision {} \
+                 lineage_revision {} placement_revision {} driver_epoch {} manifest {} \
+                 count {count} superseded {superseded} control_revision {} worker {} \
+                 closed_at {} quiesced {}",
+                auth.map_or("-", |a| a.method.as_str()),
+                auth.and_then(|a| a.grant)
+                    .map_or_else(|| "-".to_owned(), |g| g.to_string()),
+                revisions.mode,
+                revisions.policy,
+                revisions.lineage,
+                revisions.placement,
+                record.driver_epoch,
+                frozen_digest.as_str(),
+                p.host.control_revision.get(),
+                p.host.worker_ref.as_str(),
+                p.host.barrier.closed_at_ms.get(),
+                p.host.barrier.workers_quiesced,
+            ),
+        );
+        let op = self.operation(key, digest, &result)?;
+        self.store.switch(SwitchWrite {
+            swarm,
+            at: now,
+            step: SwitchStep::Begin {
+                detail: Box::new(detail),
+                expected_driver_epoch: record.driver_epoch,
+                manifest,
+                lifecycle: (superseded > 0).then(|| Box::new(lifecycle)),
+            },
+            audit: vec![event],
+            operation: Some(op),
+        })?;
+        self.committed()?;
+        Ok((result, Vec::new()))
+    }
+
+    /// The frozen manifest of an open `draining_out` transition of `swarm`, as the
+    /// set of item references; `None` when no such transition is open. At most
+    /// 16,384 rows, bounded in practice by the queue and intent caps.
+    pub(crate) fn drain_manifest(
+        &self,
+        record: &AuthorityRecord,
+    ) -> Result<Option<BTreeSet<String>>, KernelError> {
+        match &record.transition {
+            Some(t) if t.phase == TransitionPhase::DrainingOut => Ok(Some(
+                self.store
+                    .manifest(&t.transition_id)?
+                    .into_iter()
+                    .map(|m| m.item_ref)
+                    .collect(),
+            )),
+            _ => Ok(None),
+        }
+    }
+
+    /// `swarm.mode.commit` with `to: native` (SPEC §14.9–§14.10), after replay and the
+    /// closed-transition check.
+    pub(crate) fn commit_native(
+        &mut self,
+        caller: &Caller,
+        p: &SwarmModeCommitParams,
+        detail: TransitionDetail,
+        key: OperationKey,
+        digest: [u8; 32],
+    ) -> Outcome {
+        if p.bindings.is_some() {
+            return Err(invalid("bindings apply to a commit toward kernel only"));
+        }
+        let swarm = detail.swarm;
+        let record = self.authority_of(&swarm)?;
+        let policy_record = self
+            .store
+            .policy(&swarm)?
+            .ok_or(KernelError::CorruptStore)?;
+        let current = Revisions {
+            mode: record.mode_revision,
+            policy: policy_record.revision,
+            lineage: record.lineage_revision,
+            placement: record.placement_revision,
+        };
+        // 1. Mode, placement and the plugin definition digest unchanged since begin.
+        // The policy and lineage revisions may have moved: during a drain only the
+        // kernel's own narrowing paths (terminate, stop_all, never_bound) change them,
+        // termination must always complete, and stop_all keeps the plugin digest
+        // (rulings #1387 Q5, #1434). The hand-back records their before and after.
+        let begin_digest = detail
+            .policy_digest
+            .as_deref()
+            .ok_or(KernelError::CorruptStore)?;
+        if current.mode != detail.revisions.mode
+            || current.placement != detail.revisions.placement
+            || policy_record.digest != begin_digest
+        {
+            return Err(refused(Reason::RevisionMismatch));
+        }
+        let begin: SwarmModeBeginParams =
+            serde_json::from_slice(&detail.begin_params).map_err(|_| KernelError::CorruptStore)?;
+        let native_mode = begin.native_mode.ok_or(KernelError::CorruptStore)?.0;
+        let manifest = self.store.manifest(&detail.record.transition_id)?;
+        let frozen: BTreeMap<&str, &ManifestItem> =
+            manifest.iter().map(|m| (m.item_ref.as_str(), m)).collect();
+        // Current state of every item the downgrade settles or reports.
+        let deliveries: Vec<DeliveryRecord> = self.store.deliveries_in(&swarm, &OPEN_DELIVERY)?;
+        let mut frozen_deliveries: Vec<DeliveryRecord> = Vec::new();
+        for m in manifest
+            .iter()
+            .filter(|m| m.kind == SettlementKind::Message)
+        {
+            let id: DeliveryId = m.item_ref.parse().map_err(|_| KernelError::CorruptStore)?;
+            frozen_deliveries.push(self.store.delivery(&id)?.ok_or(KernelError::CorruptStore)?);
+        }
+        let intents = self.store.intents(&swarm)?;
+        let now = self.now();
+        // 2. Before the deadline the drain must be complete.
+        if now.0 < detail.record.drain_deadline.0 {
+            let pending_delivery = frozen_deliveries
+                .iter()
+                .any(|d| draining(d.status.state.as_str()));
+            let pending_intent = intents.iter().any(|i| {
+                frozen.contains_key(i.intent_id.to_string().as_str()) && draining(i.state.as_str())
+            });
+            if pending_delivery || pending_intent {
+                return Err(refused(Reason::DrainPending));
+            }
+        }
+        // 3. Settle what remains, without replay (§8 authorization loss).
+        let mut write = LifecycleWrite::new(swarm, now, record.lineage_revision);
+        let mut settled: BTreeMap<(SettledKind, String, Option<String>), u64> = BTreeMap::new();
+        let mut abandoned: BTreeSet<DeliveryId> = BTreeSet::new();
+        let mut count = |kind: SettledKind, state: &str, reason: Option<&str>| {
+            let n = settled
+                .entry((kind, state.to_owned(), reason.map(str::to_owned)))
+                .or_insert(0);
+            *n = n.saturating_add(1);
+        };
+        for d in &deliveries {
+            // `uncertain` stays as it is (`plan_loss`); the hand-back reports it with
+            // `before` = `after`.
+            let note = audit(
+                "delivery.switch_abandoned",
+                format!("{} reason switch_abandoned", d.delivery_id),
+            );
+            if let Some(w) = self.plan_loss(d, LossReason::SwitchAbandoned, note)? {
+                count(
+                    SettledKind::Delivery,
+                    w.next.state.as_str(),
+                    Some(SettlementReason::SwitchAbandoned.as_str()),
+                );
+                abandoned.insert(d.delivery_id);
+                write.deliveries.push(w);
+            }
+        }
+        // Intents: the frozen ones and any termination intent issued during the drain.
+        let mut reported: Vec<(Intent, IntentState)> = Vec::new();
+        for i in &intents {
+            let in_manifest = frozen.contains_key(i.intent_id.to_string().as_str());
+            if !in_manifest && i.state.is_terminal() {
+                continue;
+            }
+            let mut next = i.clone();
+            match i.state {
+                IntentState::Pending => {
+                    next.state = IntentState::Failed;
+                    next.reason = Some(SettlementReason::SwitchAbandoned);
+                    next.settled_at = Some(now);
+                }
+                IntentState::Dispatching => {
+                    next.state = IntentState::Uncertain;
+                    next.outcome_unknown = true;
+                    next.reason = Some(SettlementReason::SwitchAbandoned);
+                    next.lease = None;
+                }
+                _ => {
+                    reported.push((i.clone(), i.state));
+                    continue;
+                }
+            }
+            count(
+                SettledKind::Intent,
+                next.state.as_str(),
+                Some(SettlementReason::SwitchAbandoned.as_str()),
+            );
+            write.intents.push(IntentUpsert {
+                intent: next.clone(),
+                expected: Some((i.state, i.lease_epoch)),
+            });
+            reported.push((next, i.state));
+        }
+        if reported.len() > MAX_HANDBACK_INTENTS {
+            return Err(KernelError::CorruptStore);
+        }
+        // 4. The hand-back record.
+        let handback_id =
+            HandbackId::generate(self.random.as_ref()).map_err(|_| KernelError::Internal)?;
+        let mode_revision = record
+            .mode_revision
+            .checked_add(1)
+            .ok_or(KernelError::Internal)?;
+        let driver_epoch = record
+            .driver_epoch
+            .checked_add(1)
+            .ok_or(KernelError::Internal)?;
+        let settled: Vec<SettledCount> = settled
+            .into_iter()
+            .map(|((kind, state, reason), n)| {
+                Ok(SettledCount {
+                    kind,
+                    state,
+                    reason,
+                    count: uint(n)?,
+                })
+            })
+            .collect::<Result<_, KernelError>>()?;
+        let policy: PolicyWire =
+            serde_json::from_slice(&policy_record.policy).map_err(|_| KernelError::CorruptStore)?;
+        let mut referenced: BTreeSet<(MemberId, u64)> = BTreeSet::new();
+        let mut intent_items: Vec<Vec<u8>> = Vec::with_capacity(reported.len());
+        reported.sort_by_key(|(i, _)| i.seq);
+        for (i, before) in &reported {
+            if let (Some(m), Some(g)) = (&i.member, i.generation) {
+                referenced.insert((m.clone(), g));
+            }
+            let before = frozen
+                .get(i.intent_id.to_string().as_str())
+                .map(|m| m.state.parse::<IntentState>())
+                .transpose()
+                .map_err(|_| KernelError::CorruptStore)?
+                .unwrap_or(*before);
+            intent_items.push(canon(&HandbackIntentWire {
+                intent_id: Str(i.intent_id),
+                kind: Str(i.kind),
+                member_id: i.member.clone().map(Str),
+                generation: i.generation.map(positive).transpose()?,
+                expected_session: i
+                    .expected_session
+                    .map(|pin| {
+                        Ok::<_, KernelError>(SessionRef {
+                            session_id: Str(pin.session_id),
+                            epoch: positive(pin.epoch)?,
+                        })
+                    })
+                    .transpose()?,
+                binding: i
+                    .binding
+                    .as_ref()
+                    .map(|b| serde_json::from_slice(b).map_err(|_| KernelError::CorruptStore))
+                    .transpose()?,
+                replay_key: Str(i.replay_key.clone()),
+                state: BeforeAfter {
+                    before: Str(before),
+                    after: Str(i.state),
+                },
+                reason: i.reason.map(Str),
+                outcome_unknown: i.outcome_unknown,
+            })?);
+        }
+        let settled_now: BTreeMap<DeliveryId, (StateWire, bool)> = write
+            .deliveries
+            .iter()
+            .map(|w| {
+                (
+                    w.delivery_id,
+                    (StateWire::from(w.next.state), w.next.outcome_unknown),
+                )
+            })
+            .collect();
+        let mut delivery_items: Vec<Vec<u8>> = Vec::with_capacity(frozen_deliveries.len());
+        for d in &frozen_deliveries {
+            let m = frozen
+                .get(d.delivery_id.to_string().as_str())
+                .ok_or(KernelError::Internal)?;
+            let (after, unknown) = settled_now
+                .get(&d.delivery_id)
+                .copied()
+                .unwrap_or((StateWire::from(d.status.state), d.status.outcome_unknown));
+            delivery_items.push(canon(&HandbackDeliveryWire {
+                delivery_id: Str(d.delivery_id),
+                message_id: MessageIdWire::from_core(d.message_id).ok_or(KernelError::Internal)?,
+                from_member_id: Str(d.sender.clone()),
+                to_member_id: Str(d.recipient.clone()),
+                state: BeforeAfter {
+                    before: delivery_state(&m.state).ok_or(KernelError::CorruptStore)?,
+                    after,
+                },
+                reason: abandoned
+                    .contains(&d.delivery_id)
+                    .then_some(Str(SettlementReason::SwitchAbandoned)),
+                outcome_unknown: unknown,
+            })?);
+        }
+        if delivery_items.len() > MAX_HANDBACK_DELIVERIES {
+            return Err(KernelError::CorruptStore);
+        }
+        let mut lineage_items: Vec<Vec<u8>> = Vec::new();
+        let mut lineage = self.store.lineage(&swarm)?;
+        lineage.sort_by(|a, b| {
+            a.member_id
+                .cmp(&b.member_id)
+                .then(a.generation.cmp(&b.generation))
+        });
+        for m in &lineage {
+            if !m.is_terminated() || referenced.contains(&(m.member_id.clone(), m.generation)) {
+                lineage_items.push(canon(&lineage_record(m)?)?);
+            }
+        }
+        if lineage_items.len() > MAX_HANDBACK_LINEAGE {
+            return Err(KernelError::CorruptStore);
+        }
+        let begin_epoch = begin.expected_driver_epoch.get();
+        let header = HandbackHeaderWire {
+            handback_id: Str(handback_id),
+            node_id: Str(self.config.node_id),
+            kernel_version: KERNEL_VERSION.to_owned(),
+            swarm_id: Str(swarm),
+            transition_id: Some(Str(detail.record.transition_id)),
+            operation_id: None,
+            offline: false,
+            committed_at_ms: uint(now.0)?,
+            revisions: HandbackRevisions {
+                mode_revision: before_after(detail.revisions.mode, mode_revision)?,
+                policy_revision: before_after(detail.revisions.policy, current.policy)?,
+                lineage_revision: before_after(detail.revisions.lineage, current.lineage)?,
+                placement_revision: before_after(detail.revisions.placement, current.placement)?,
+                driver_epoch: before_after(begin_epoch, driver_epoch)?,
+            },
+            settled: settled.clone(),
+            policy_digest: Digest::try_from(policy_record.policy_digest.clone())
+                .map_err(|_| KernelError::CorruptStore)?,
+            handback_digest: None,
+            consumed: None,
+        };
+        let header = canon(&header)?;
+        let policy = canon(&policy)?;
+        let handback_digest = handback_digest(
+            &header,
+            &policy,
+            lineage_items.iter().map(Vec::as_slice),
+            intent_items.iter().map(Vec::as_slice),
+            delivery_items.iter().map(Vec::as_slice),
+        );
+        let result = to_object(&SwarmModeCommitResult {
+            mode_revision: uint(mode_revision)?,
+            policy_revision: uint(current.policy)?,
+            lineage_revision: uint(current.lineage)?,
+            driver_epoch: uint(driver_epoch)?,
+            sessions: Vec::new(),
+            settled,
+            handback_id: Some(handback_id.to_string()),
+            handback_digest: Some(handback_digest.clone()),
+        })?;
+        let by = Self::who(caller);
+        write.audit.push(audit(
+            "swarm.mode.commit",
+            format!(
+                "transition {} to native native_mode {native_mode} by {by} auth_method {} \
+                 grant {} mode_revision {mode_revision} driver_epoch {driver_epoch} \
+                 manifest {} intents {} deliveries {} handback {handback_id} digest {}",
+                detail.record.transition_id,
+                detail.record.auth_method.map_or("-", |a| a.as_str()),
+                detail
+                    .grant
+                    .map_or_else(|| "-".to_owned(), |g| g.to_string()),
+                manifest.len(),
+                intent_items.len(),
+                delivery_items.len(),
+                handback_digest.as_str(),
+            ),
+        ));
+        write.operation = Some(self.operation(key, digest, &result)?);
+        let delivery_writes = write.deliveries.clone();
+        let settled_intents: Vec<IntentId> =
+            write.intents.iter().map(|u| u.intent.intent_id).collect();
+        self.store.switch(SwitchWrite {
+            swarm,
+            at: now,
+            step: SwitchStep::Commit(Box::new(SwitchCommit {
+                transition: detail.record.transition_id,
+                expected: current,
+                change: ModeChange {
+                    authority: Authority::Native,
+                    native_mode,
+                    mode_revision,
+                    driver_epoch,
+                },
+                lifecycle: write,
+                sessions: Vec::new(),
+                close_window: None,
+                handback: Some(HandbackRecord {
+                    meta: HandbackMeta {
+                        handback_id,
+                        swarm,
+                        transition: Some(detail.record.transition_id),
+                        digest: handback_digest.as_str().to_owned(),
+                        created_at: now,
+                        consumed: None,
+                        lineage: count_of(&lineage_items)?,
+                        intents: count_of(&intent_items)?,
+                        deliveries: count_of(&delivery_items)?,
+                    },
+                    header,
+                    policy,
+                    lineage: lineage_items,
+                    intents: intent_items,
+                    deliveries: delivery_items,
+                }),
+            })),
+            audit: Vec::new(),
+            operation: None,
+        })?;
+        // The epoch advanced: no attachment and no intent lease survives.
+        if let Some(prev) = self.attachments.by_swarm.remove(&swarm) {
+            self.attachments.revoked.insert((prev.connection, swarm));
+        }
+        for id in settled_intents {
+            self.intent_leases.remove(&id);
+        }
+        self.committed()?;
+        let events = self.committed_events(&delivery_writes)?;
+        Ok((result, events))
+    }
+
+    // ------------------------------------------------------------ hand-back reads
+
+    /// The stored record `id` of `swarm`; `not_found` when unknown there or the Swarm
+    /// is outside the caller's scopes.
+    fn read_handback(
+        &self,
+        caller: &Caller,
+        swarm: &swarm_kernel_core::ids::SwarmId,
+        id: &HandbackId,
+    ) -> Result<HandbackMeta, KernelError> {
+        self.in_scope(caller, swarm)?;
+        self.store.handback(swarm, id)?.ok_or_else(not_found)
+    }
+
+    /// The single item of `part` (`header` or `policy`).
+    fn handback_single<T: serde::de::DeserializeOwned>(
+        &self,
+        id: &HandbackId,
+        part: StorePart,
+    ) -> Result<T, KernelError> {
+        let item = self
+            .store
+            .handback_items(id, part, 0, 1)?
+            .into_iter()
+            .next()
+            .ok_or(KernelError::CorruptStore)?;
+        serde_json::from_slice(&item).map_err(|_| KernelError::CorruptStore)
+    }
+
+    /// `swarm.handback.get` (SPEC §14.10; operator, not gated): one part per page,
+    /// read from the item rows (Lead ruling #1438).
+    pub(crate) fn swarm_handback_get(
+        &mut self,
+        caller: &Caller,
+        p: SwarmHandbackGetParams,
+    ) -> Outcome {
+        caller.operator_id().ok_or(KernelError::Forbidden)?;
+        let swarm = p.swarm_id.0;
+        let id = p.handback_id.0;
+        let meta = self.read_handback(caller, &swarm, &id)?;
+        let handback_digest =
+            Digest::try_from(meta.digest.clone()).map_err(|_| KernelError::CorruptStore)?;
+        let mut unbound = p.clone();
+        unbound.cursor = None;
+        let tag = cursor::params_tag(
+            b"swarm-kernel/handback-cursor/1",
+            &(&unbound, Self::who(caller)),
+        )?;
+        let start: u64 = match &p.cursor {
+            None => 0,
+            Some(c) => {
+                if matches!(p.part, HandbackPart::Header | HandbackPart::Policy) {
+                    return Err(invalid("header and policy are single-page"));
+                }
+                let position = cursor::decode_position(c, tag)?;
+                let at = <[u8; 8]>::try_from(position.as_slice())
+                    .map_err(|_| invalid("cursor is not valid for these params"))?;
+                u64::from_be_bytes(at)
+            }
+        };
+        let result = match p.part {
+            HandbackPart::Header => {
+                let mut header: HandbackHeaderWire =
+                    self.handback_single(&id, StorePart::Header)?;
+                header.handback_digest = Some(handback_digest.clone());
+                header.consumed = meta
+                    .consumed
+                    .as_ref()
+                    .map(|c| {
+                        Ok::<_, KernelError>(HandbackConsumedWire {
+                            consumed_at_ms: uint(c.at.0)?,
+                            consumer_operation_id: Str(c
+                                .consumer_operation_id
+                                .parse()
+                                .map_err(|_| KernelError::CorruptStore)?),
+                        })
+                    })
+                    .transpose()?;
+                SwarmHandbackGetResult::Header {
+                    handback_digest,
+                    header: Box::new(header),
+                }
+            }
+            HandbackPart::Policy => {
+                let policy: PolicyWire = self.handback_single(&id, StorePart::Policy)?;
+                SwarmHandbackGetResult::Policy {
+                    handback_digest,
+                    policy: Box::new(policy),
+                }
+            }
+            HandbackPart::Lineage => {
+                let (items, next) = self.page(&id, StorePart::Lineage, meta.lineage, start, tag)?;
+                SwarmHandbackGetResult::Lineage {
+                    handback_digest,
+                    lineage: items,
+                    next_cursor: next,
+                }
+            }
+            HandbackPart::Intents => {
+                let (items, next) = self.page(&id, StorePart::Intents, meta.intents, start, tag)?;
+                SwarmHandbackGetResult::Intents {
+                    handback_digest,
+                    intents: items,
+                    next_cursor: next,
+                }
+            }
+            HandbackPart::Deliveries => {
+                let (items, next) =
+                    self.page(&id, StorePart::Deliveries, meta.deliveries, start, tag)?;
+                SwarmHandbackGetResult::Deliveries {
+                    handback_digest,
+                    deliveries: items,
+                    next_cursor: next,
+                }
+            }
+        };
+        let result = to_object(&result)?;
+        // A policy fits one frame at commit time; it can fail to only after
+        // `max_frame` was lowered by configuration: `internal` with an operational
+        // note, as `message.get` (SPEC §7.1); the other parts stay readable.
+        let size = serde_json::to_vec(&result)
+            .map_err(|_| KernelError::Internal)?
+            .len();
+        if size.saturating_add(super::driver::RESPONSE_OVERHEAD) > self.config.max_frame {
+            self.notes.push(format!(
+                "handback {id} part {} encodes to {size} bytes, above max_frame {}",
+                p.part.to_core().as_str(),
+                self.config.max_frame
+            ));
+            return Err(KernelError::Internal);
+        }
+        Ok((result, Vec::new()))
+    }
+
+    /// The items of `part` from `start` that fit in `max_frame` (at least one when any
+    /// remain), read from the store in batches, and a cursor when more remain.
+    fn page<T: serde::de::DeserializeOwned>(
+        &self,
+        id: &HandbackId,
+        part: StorePart,
+        total: u64,
+        start: u64,
+        tag: [u8; 8],
+    ) -> Result<(Vec<T>, Option<swarm_kernel_proto::text::Cursor>), KernelError> {
+        const BATCH: usize = 64;
+        if start > total {
+            return Err(invalid("cursor is not valid for these params"));
+        }
+        let mut used = super::driver::RESPONSE_OVERHEAD;
+        let mut items = Vec::new();
+        let mut next = start;
+        'fill: while next < total {
+            let batch = self.store.handback_items(id, part, next, BATCH)?;
+            if batch.is_empty() {
+                // The stored count promised more rows.
+                return Err(KernelError::CorruptStore);
+            }
+            for bytes in batch {
+                let size = bytes.len().saturating_add(1);
+                if !items.is_empty() && used.saturating_add(size) > self.config.max_frame {
+                    break 'fill;
+                }
+                used = used.saturating_add(size);
+                items.push(serde_json::from_slice(&bytes).map_err(|_| KernelError::CorruptStore)?);
+                next = next.saturating_add(1);
+            }
+        }
+        let cursor = if next < total {
+            Some(cursor::encode_position(tag, &next.to_be_bytes())?)
+        } else {
+            None
+        };
+        Ok((items, cursor))
+    }
+
+    /// Recomputes `handback_digest` from the stored items, part by part.
+    fn stored_digest(&self, meta: &HandbackMeta) -> Result<Digest, KernelError> {
+        let id = &meta.handback_id;
+        let all = |part: StorePart, n: u64| -> Result<Vec<Vec<u8>>, KernelError> {
+            let n = usize::try_from(n).map_err(|_| KernelError::CorruptStore)?;
+            let items = self.store.handback_items(id, part, 0, n)?;
+            if items.len() != n {
+                return Err(KernelError::CorruptStore);
+            }
+            Ok(items)
+        };
+        let header = all(StorePart::Header, 1)?;
+        let policy = all(StorePart::Policy, 1)?;
+        let lineage = all(StorePart::Lineage, meta.lineage)?;
+        let intents = all(StorePart::Intents, meta.intents)?;
+        let deliveries = all(StorePart::Deliveries, meta.deliveries)?;
+        let single = |v: &[Vec<u8>]| v.first().cloned().ok_or(KernelError::CorruptStore);
+        Ok(handback_digest(
+            &single(&header)?,
+            &single(&policy)?,
+            lineage.iter().map(Vec::as_slice),
+            intents.iter().map(Vec::as_slice),
+            deliveries.iter().map(Vec::as_slice),
+        ))
+    }
+
+    /// `swarm.handback.consume` (SPEC §14.10; operator, not gated): single use. The
+    /// first consumer wins; the same `consumer_operation_id` replays the stored result;
+    /// another gets `already_consumed`; a different digest `digest_differs`.
+    pub(crate) fn swarm_handback_consume(
+        &mut self,
+        caller: &Caller,
+        p: SwarmHandbackConsumeParams,
+    ) -> Outcome {
+        caller.operator_id().ok_or(KernelError::Forbidden)?;
+        let swarm = p.swarm_id.0;
+        let h = self.read_handback(caller, &swarm, &p.handback_id.0)?;
+        if p.handback_digest.as_str() != h.digest {
+            return Err(refused(Reason::DigestDiffers));
+        }
+        let consumption = match &h.consumed {
+            Some(c) if c.consumer_operation_id == p.consumer_operation_id.0.as_str() => c.clone(),
+            Some(_) => return Err(refused(Reason::AlreadyConsumed)),
+            None => {
+                // The record is verified once, when it is consumed: the stored items
+                // must still hash to the digest the consumer names.
+                if self.stored_digest(&h)?.as_str() != h.digest {
+                    return Err(KernelError::CorruptStore);
+                }
+                let consumption = HandbackConsumption {
+                    at: self.now(),
+                    consumer_operation_id: p.consumer_operation_id.0.as_str().to_owned(),
+                    principal: Self::who(caller),
+                };
+                self.store.consume_handback(HandbackConsume {
+                    swarm,
+                    handback_id: p.handback_id.0,
+                    digest: h.digest.clone(),
+                    consumption: consumption.clone(),
+                    audit: vec![audit(
+                        "swarm.handback.consumed",
+                        format!(
+                            "handback {} by {} consumer_operation_id {}",
+                            p.handback_id.0,
+                            consumption.principal,
+                            consumption.consumer_operation_id
+                        ),
+                    )],
+                })?;
+                self.committed()?;
+                consumption
+            }
+        };
+        let result = to_object(&SwarmHandbackConsumeResult {
+            handback_id: p.handback_id,
+            handback_digest: p.handback_digest,
+            consumed_at_ms: uint(consumption.at.0)?,
+            consumer_operation_id: p.consumer_operation_id,
+        })?;
+        Ok((result, Vec::new()))
+    }
+}

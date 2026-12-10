@@ -7,9 +7,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use swarm_kernel_core::authority::{
-    AttachRefusal, AuthorityRecord, TransitionPhase, decide_attach,
-};
+use swarm_kernel_core::authority::{AttachRefusal, AuthorityRecord, decide_attach};
 use swarm_kernel_core::delivery::{DeliveryEvent, DeliveryState};
 use swarm_kernel_core::error::{KernelError, Reason};
 use swarm_kernel_core::ids::SwarmId;
@@ -181,13 +179,13 @@ impl<S: Store> Service<S> {
 
     /// How `caller` (a Driver) may act on `swarm`'s deliveries and sessions: leases,
     /// reports and reconcile/occupancy entries (SPEC §14.1, §14.2). A `draining_out`
-    /// switch leases only its frozen manifest, which arrives with P3-10: until then
-    /// such a Swarm leases nothing (`lease_only` asks for leasing).
+    /// switch leases only its frozen manifest; `driver.lease` filters by it
+    /// (`_lease_only` asks for leasing and is kept for that call site's clarity).
     pub(crate) fn driver_access(
         &self,
         caller: &Caller,
         swarm: &SwarmId,
-        lease_only: bool,
+        _lease_only: bool,
     ) -> DriverAccess {
         let record = match self.store.authority(swarm) {
             Ok(Some(r)) => r,
@@ -206,9 +204,6 @@ impl<S: Store> Service<S> {
         }
         if !record.is_kernel() {
             return DriverAccess::Native;
-        }
-        if lease_only && record.open_phase() == Some(TransitionPhase::DrainingOut) {
-            return DriverAccess::Refused(DriverRefusal::Error(Reason::TransitionInProgress));
         }
         match self.check_attached(caller, &record) {
             Ok(epoch) => DriverAccess::Attached(epoch),

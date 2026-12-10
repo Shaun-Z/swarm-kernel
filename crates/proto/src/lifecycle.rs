@@ -223,7 +223,17 @@ pub struct MemberSpawnParams {
 impl Limits for MemberSpawnParams {
     fn within_limits(&self) -> bool {
         self.grants.len() <= swarm_kernel_core::lineage::MAX_LINEAGE_GRANTS
+            && grants_within_bytes(&self.grants)
     }
+}
+
+/// Whether the canonical JSON (§12.4 `C`) of `grants` is at most
+/// [`MAX_LINEAGE_GRANTS_BYTES`](swarm_kernel_core::lineage::MAX_LINEAGE_GRANTS_BYTES).
+pub fn grants_within_bytes(grants: &[GrantWire]) -> bool {
+    serde_json::to_value(grants)
+        .ok()
+        .and_then(|v| crate::canonical::to_vec(&v).ok())
+        .is_some_and(|c| c.len() <= swarm_kernel_core::lineage::MAX_LINEAGE_GRANTS_BYTES)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

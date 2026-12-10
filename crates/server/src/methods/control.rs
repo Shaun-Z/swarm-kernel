@@ -1,5 +1,6 @@
 //! `swarm.register`, `policy.commit`, `policy.get`, `session.bind` (SPEC §7.1).
 
+use serde_json::{Map, Value};
 use swarm_kernel_core::error::KernelError;
 use swarm_kernel_core::ids::{Epoch, ProjectId, SessionId, SwarmId};
 use swarm_kernel_core::traits::{PolicyRecord, SessionRecord, SwarmRecord};
@@ -111,6 +112,14 @@ impl<S: Store> Service<S> {
             policy: canonical,
             committed_at: self.now(),
         };
+        // Every committed policy must be readable (SPEC §7.1, Lead ruling #1441): its
+        // `policy.get` result, encoded as it will be served, must fit `max_frame`.
+        let (_, size) = policy_get_result(record.clone())?;
+        if size.saturating_add(super::driver::RESPONSE_OVERHEAD) > self.config.max_frame {
+            return Err(invalid(
+                "the policy.get result of this policy would exceed max_frame",
+            ));
+        }
         let op = self.operation(key, digest, &result)?;
         if let Some(kernel) = lifecycle {
             let mut write = kernel.write;
@@ -129,17 +138,17 @@ impl<S: Store> Service<S> {
         let swarm = p.swarm_id.0;
         self.in_scope(caller, &swarm)?;
         let record = self.store.policy(&swarm)?.ok_or_else(not_found)?;
-        let corrupt = |_| KernelError::CorruptStore;
-        let policy: PolicyWire =
-            serde_json::from_slice(&record.policy).map_err(|_| KernelError::CorruptStore)?;
-        let result = to_object(&PolicyGetResult {
-            revision: Positive::try_from(record.revision).map_err(corrupt)?,
-            digest: Digest::try_from(record.digest).map_err(|_| KernelError::CorruptStore)?,
-            policy_digest: Digest::try_from(record.policy_digest)
-                .map_err(|_| KernelError::CorruptStore)?,
-            policy,
-            committed_at_ms: Uint53::try_from(record.committed_at.0).map_err(corrupt)?,
-        })?;
+        let revision = record.revision;
+        let (result, size) = policy_get_result(record)?;
+        // Only possible after max_frame was lowered by configuration (SPEC §7.1):
+        // `internal` with an operational note, as `message.get`.
+        if size.saturating_add(super::driver::RESPONSE_OVERHEAD) > self.config.max_frame {
+            self.notes.push(format!(
+                "policy of {swarm} revision {revision} encodes to {size} bytes, above max_frame {}",
+                self.config.max_frame
+            ));
+            return Err(KernelError::Internal);
+        }
         Ok((result, Vec::new()))
     }
 
@@ -199,4 +208,23 @@ impl<S: Store> Service<S> {
         self.mark_available_for(driver);
         Ok((result, Vec::new()))
     }
+}
+
+/// The `policy.get` result for `record` and the length of its encoding.
+fn policy_get_result(record: PolicyRecord) -> Result<(Map<String, Value>, usize), KernelError> {
+    let corrupt = |_| KernelError::CorruptStore;
+    let policy: PolicyWire =
+        serde_json::from_slice(&record.policy).map_err(|_| KernelError::CorruptStore)?;
+    let result = to_object(&PolicyGetResult {
+        revision: Positive::try_from(record.revision).map_err(corrupt)?,
+        digest: Digest::try_from(record.digest).map_err(|_| KernelError::CorruptStore)?,
+        policy_digest: Digest::try_from(record.policy_digest)
+            .map_err(|_| KernelError::CorruptStore)?,
+        policy,
+        committed_at_ms: Uint53::try_from(record.committed_at.0).map_err(corrupt)?,
+    })?;
+    let size = serde_json::to_vec(&result)
+        .map_err(|_| KernelError::Internal)?
+        .len();
+    Ok((result, size))
 }

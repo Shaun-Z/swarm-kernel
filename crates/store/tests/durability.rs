@@ -421,7 +421,7 @@ mod tests {
             pragmas["user_version"],
             format!("Integer({SCHEMA_VERSION})")
         );
-        assert_eq!(SCHEMA_VERSION, 9);
+        assert_eq!(SCHEMA_VERSION, 10);
         use swarm_kernel_core::traits::{ControlStore, OutboxStore, PrincipalRef, PrincipalStore};
         assert!(store.swarm(&SWARM.parse().unwrap()).unwrap().is_some());
         assert!(store.delivery(&D1.parse().unwrap()).unwrap().is_some());
@@ -1582,6 +1582,35 @@ mod tests {
         assert_eq!(store.attempts().unwrap().failures, 0);
         assert!(store.all_grants().unwrap().is_empty());
         drop(store);
+        check_invariants(&path, None);
+    }
+
+    /// A v9 database migrates to v10: the downgrade manifest and hand-back tables
+    /// start empty and nothing earlier changes.
+    #[test]
+    fn a_v9_database_migrates_to_v10_with_empty_handback_tables() {
+        let dir = temp_store_dir().unwrap();
+        let _guard = DirGuard(dir.clone());
+        let path = swarm_kernel_store::create_v9_database(&dir).unwrap();
+        assert_eq!(
+            SqliteStore::open_with(&dir, Arc::new(NoFaults), false).err(),
+            Some(OpenError::NeedsMigration(9))
+        );
+        let store = SqliteStore::open(&dir, Arc::new(NoFaults)).unwrap();
+        let pragmas: BTreeMap<String, String> = store.pragmas().unwrap().into_iter().collect();
+        assert_eq!(
+            pragmas["user_version"],
+            format!("Integer({SCHEMA_VERSION})")
+        );
+        drop(store);
+        let c = Connection::open(&path).unwrap();
+        for table in ["switch_manifest", "handbacks"] {
+            let n: i64 = c
+                .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(n, 0, "{table}");
+        }
+        drop(c);
         check_invariants(&path, None);
     }
 }

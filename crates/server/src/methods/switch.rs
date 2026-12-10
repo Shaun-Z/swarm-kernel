@@ -4,8 +4,8 @@
 //! transition may settle, commit or abort it; begin is gated (§12.4), and its grant
 //! binds the canonical params the commit later relies on.
 //!
-//! `to: native` (the drain, the frozen manifest and the hand-back record) is not
-//! available yet: begin refuses it with `invalid_params`.
+//! `to: native` (the drain, the frozen manifest and the hand-back record) lives in
+//! `downgrade.rs`.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -13,7 +13,7 @@ use swarm_kernel_core::authority::{
     Authority, ModeChange, Revisions, SettlementRecord, SwitchCommit, SwitchStep, SwitchWrite,
     TransitionDetail, TransitionPhase, TransitionRecord,
 };
-use swarm_kernel_core::delivery::{DeliveryEvent, DeliveryState, LossReason};
+use swarm_kernel_core::delivery::{DeliveryState, LossReason};
 use swarm_kernel_core::error::{KernelError, Reason};
 use swarm_kernel_core::ids::{
     DriverId, Epoch, MemberId, OperatorId, RoleId, SessionId, SwarmId, TransitionId,
@@ -21,7 +21,9 @@ use swarm_kernel_core::ids::{
 use swarm_kernel_core::lineage::{
     LifecycleWrite, LineageMember, LineageState, PlacementWrite, TerminationReason,
 };
-use swarm_kernel_core::lineage::{MAX_EFFECTIVE, MAX_LINEAGE, MAX_LINEAGE_DEPTH};
+use swarm_kernel_core::lineage::{
+    MAX_EFFECTIVE, MAX_LINEAGE, MAX_LINEAGE_DEPTH, MAX_LINEAGE_GRANTS_BYTES,
+};
 use swarm_kernel_core::traits::{PolicyRecord, PrincipalRef, SessionRecord, WallMs};
 use swarm_kernel_proto::authority::{
     CommitBindingWire, CommitSessionWire, SettledCount, SettledKind, SwarmModeAbortParams,
@@ -35,7 +37,7 @@ use swarm_kernel_proto::wire::{MemberWire, PolicyWire};
 use super::Outcome;
 use super::lifecycle::session_wire;
 use crate::caller::Caller;
-use crate::service::{Service, Store, audit, holder_traits, invalid, not_found, to_object};
+use crate::service::{Service, Store, audit, invalid, not_found, to_object};
 
 /// The most settlement rows one transition may hold (SPEC §14.9; `busy` beyond).
 pub(crate) const MAX_SETTLEMENTS: usize = 16_384;
@@ -131,7 +133,7 @@ impl<S: Store> Service<S> {
             return Err(refused(Reason::AlreadyInMode));
         }
         if p.to.0 == Authority::Native {
-            return Err(invalid("to: native is not available yet"));
+            return self.begin_native(&p, &record, revisions, operator, key, digest);
         }
         let k = p
             .kernel_fields()
@@ -163,6 +165,20 @@ impl<S: Store> Service<S> {
         let depths = import_depths(&policy).ok_or(KernelError::CorruptStore)?;
         if depths.values().any(|d| *d > MAX_LINEAGE_DEPTH) {
             return Err(refused(Reason::DepthExceeded));
+        }
+        // Every imported member's grants fit the lineage cap (Lead ruling #1438).
+        for m in policy
+            .members
+            .iter()
+            .filter(|m| import.contains(&m.member_id.0))
+        {
+            let bytes = role_grants_json(&policy, &m.role_id.0)?.map_or(0, |g| g.len());
+            if bytes > MAX_LINEAGE_GRANTS_BYTES {
+                return Err(KernelError::InvalidParams(format!(
+                    "imported member {} grants exceed {MAX_LINEAGE_GRANTS_BYTES} bytes",
+                    m.member_id.0
+                )));
+            }
         }
         let mut resulting = policy.clone();
         resulting.members.retain(|m| m.parent_member_id.is_none());
@@ -207,6 +223,7 @@ impl<S: Store> Service<S> {
             grant: auth.and_then(|a| a.grant),
             begin_params,
             revisions,
+            policy_digest: None,
             closed_at: None,
             abort_reason: None,
         };
@@ -256,6 +273,8 @@ impl<S: Store> Service<S> {
             step: SwitchStep::Begin {
                 detail: Box::new(detail),
                 expected_driver_epoch: record.driver_epoch,
+                manifest: Vec::new(),
+                lifecycle: None,
             },
             audit: vec![event],
             operation: Some(op),
@@ -433,8 +452,8 @@ impl<S: Store> Service<S> {
         if !detail.record.phase.is_open() {
             return Err(refused(Reason::TransitionClosed));
         }
-        if detail.record.to != Authority::Kernel {
-            return Err(invalid("to: native is not available yet"));
+        if detail.record.to == Authority::Native {
+            return self.commit_native(caller, &p, detail, key, digest);
         }
         let swarm = detail.swarm;
         let record = self.authority_of(&swarm)?;
@@ -542,10 +561,7 @@ impl<S: Store> Service<S> {
                     "delivery.member_terminated",
                     format!("{} reason member_terminated", d.delivery_id),
                 );
-                let event = DeliveryEvent::AuthorizationLoss {
-                    reason: LossReason::MemberTerminated,
-                };
-                if let Some(w) = self.plan(&d, event, holder_traits(&d), note)? {
+                if let Some(w) = self.plan_loss(&d, LossReason::MemberTerminated, note)? {
                     let key = (
                         SettledKind::Delivery,
                         w.next.state.as_str().to_owned(),
@@ -730,6 +746,7 @@ impl<S: Store> Service<S> {
                 lifecycle: write,
                 sessions,
                 close_window: window.map(|_| p.operation_id.0.as_str().to_owned()),
+                handback: None,
             })),
             audit: events,
             operation: None,

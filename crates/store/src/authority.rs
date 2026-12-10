@@ -6,11 +6,14 @@
 
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use swarm_kernel_core::authority::{
-    AuthMethod, Authority, AuthorityRecord, Disposition, NativeMode, Placement, Registration,
+    AuthMethod, Authority, AuthorityRecord, Disposition, HandbackConsume, HandbackConsumption,
+    HandbackMeta, HandbackPart, HandbackRecord, ManifestItem, NativeMode, Placement, Registration,
     Revisions, SettlementKind, SettlementRecord, SwitchCommit, SwitchStep, SwitchWrite,
     TransitionDetail, TransitionPhase, TransitionRecord,
 };
-use swarm_kernel_core::ids::{MAX_SAFE_INTEGER, OperationId, OperatorId, SwarmId, TransitionId};
+use swarm_kernel_core::ids::{
+    HandbackId, MAX_SAFE_INTEGER, OperationId, OperatorId, SwarmId, TransitionId,
+};
 use swarm_kernel_core::operator::GrantId;
 use swarm_kernel_core::traits::{
     AttachWrite, AuditEvent, AuthorityStore, FaultInjector, StoreError, WallMs,
@@ -366,6 +369,238 @@ impl AuthorityStore for SqliteStore {
             switch_in(tx, faults, &write)
         })
     }
+
+    fn manifest(&self, id: &TransitionId) -> Result<Vec<ManifestItem>, StoreError> {
+        self.read(|c| {
+            let mut stmt = c
+                .prepare(
+                    "SELECT item_ref, kind, state, outcome_unknown FROM switch_manifest
+                     WHERE transition_id = ?1 ORDER BY item_ref",
+                )
+                .map_err(|e| sql_err(&e))?;
+            let rows = stmt
+                .query_map([id.to_string()], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, i64>(3)?,
+                    ))
+                })
+                .map_err(|e| sql_err(&e))?;
+            let mut out = Vec::new();
+            for row in rows {
+                let (item_ref, kind, state, unknown) = row.map_err(|e| sql_err(&e))?;
+                out.push(ManifestItem {
+                    item_ref,
+                    kind: SettlementKind::parse(&kind).ok_or_else(corrupt)?,
+                    state,
+                    outcome_unknown: match unknown {
+                        0 => false,
+                        1 => true,
+                        _ => return Err(corrupt()),
+                    },
+                });
+            }
+            Ok(out)
+        })
+    }
+
+    fn handback(
+        &self,
+        swarm: &SwarmId,
+        id: &HandbackId,
+    ) -> Result<Option<HandbackMeta>, StoreError> {
+        self.read(|c| handback_in(c, swarm, id))
+    }
+
+    fn handback_items(
+        &self,
+        id: &HandbackId,
+        part: HandbackPart,
+        from: u64,
+        limit: usize,
+    ) -> Result<Vec<Vec<u8>>, StoreError> {
+        let limit = i64::try_from(limit).map_err(|_| corrupt())?;
+        self.read(|c| {
+            let mut stmt = c
+                .prepare(
+                    "SELECT canonical FROM handback_items
+                     WHERE handback_id = ?1 AND part = ?2 AND seq >= ?3
+                     ORDER BY seq LIMIT ?4",
+                )
+                .map_err(|e| sql_err(&e))?;
+            let rows = stmt
+                .query_map(
+                    params![id.to_string(), part.as_str(), int(from)?, limit],
+                    |r| r.get::<_, Vec<u8>>(0),
+                )
+                .map_err(|e| sql_err(&e))?;
+            rows.map(|r| r.map_err(|e| sql_err(&e))).collect()
+        })
+    }
+
+    fn consume_handback(&mut self, w: HandbackConsume) -> Result<(), StoreError> {
+        self.write(
+            points::HANDBACK_CONSUME,
+            points::HANDBACK_CONSUME_COMMIT,
+            |tx, _| {
+                let changed = tx
+                    .execute(
+                        "UPDATE handbacks SET consumed_at = ?4, consumer_operation_id = ?5,
+                           consumer = ?6
+                         WHERE handback_id = ?1 AND swarm_id = ?2 AND digest = ?3
+                           AND consumed_at IS NULL",
+                        params![
+                            w.handback_id.to_string(),
+                            w.swarm.to_string(),
+                            w.digest,
+                            int(w.consumption.at.0)?,
+                            w.consumption.consumer_operation_id,
+                            w.consumption.principal
+                        ],
+                    )
+                    .map_err(|e| sql_err(&e))?;
+                if changed != 1 {
+                    return Err(StoreError::Conflict);
+                }
+                for event in &w.audit {
+                    let ctx = AuditCtx {
+                        at: w.consumption.at,
+                        swarm: Some(&w.swarm),
+                        delivery: None,
+                    };
+                    push_audit(tx, ctx, event)?;
+                }
+                Ok(())
+            },
+        )
+    }
+}
+
+type HandbackRow = (
+    String,
+    Option<String>,
+    String,
+    i64,
+    [i64; 3],
+    Option<i64>,
+    Option<String>,
+    Option<String>,
+);
+
+fn handback_in(
+    c: &Connection,
+    swarm: &SwarmId,
+    id: &HandbackId,
+) -> Result<Option<HandbackMeta>, StoreError> {
+    let row: Option<HandbackRow> = c
+        .query_row(
+            "SELECT swarm_id, transition_id, digest, created_at, lineage_count, intents_count,
+               deliveries_count, consumed_at, consumer_operation_id, consumer
+             FROM handbacks WHERE handback_id = ?1",
+            [id.to_string()],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    [r.get(4)?, r.get(5)?, r.get(6)?],
+                    r.get(7)?,
+                    r.get(8)?,
+                    r.get(9)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(|e| sql_err(&e))?;
+    let Some((owner, transition, digest, created, counts, at, op, consumer)) = row else {
+        return Ok(None);
+    };
+    if parse::<SwarmId>(&owner)? != *swarm {
+        return Ok(None);
+    }
+    let consumed = match (at, op, consumer) {
+        (None, None, None) => None,
+        (Some(at), Some(consumer_operation_id), Some(principal)) => Some(HandbackConsumption {
+            at: WallMs(ranged(at)?),
+            consumer_operation_id,
+            principal,
+        }),
+        _ => return Err(corrupt()),
+    };
+    let [lineage, intents, deliveries] = counts;
+    Ok(Some(HandbackMeta {
+        handback_id: *id,
+        swarm: *swarm,
+        transition: transition
+            .as_deref()
+            .map(parse::<TransitionId>)
+            .transpose()?,
+        digest,
+        created_at: WallMs(ranged(created)?),
+        consumed,
+        lineage: ranged(lineage)?,
+        intents: ranged(intents)?,
+        deliveries: ranged(deliveries)?,
+    }))
+}
+
+/// Writes a hand-back record, one row per item, inside the commit transaction.
+fn insert_handback(tx: &Transaction<'_>, h: &HandbackRecord) -> Result<(), StoreError> {
+    let m = &h.meta;
+    let count = |items: &[Vec<u8>]| u64::try_from(items.len()).map_err(|_| corrupt());
+    if m.consumed.is_some()
+        || m.lineage != count(&h.lineage)?
+        || m.intents != count(&h.intents)?
+        || m.deliveries != count(&h.deliveries)?
+    {
+        return Err(StoreError::Conflict);
+    }
+    tx.execute(
+        "INSERT INTO handbacks (handback_id, swarm_id, transition_id, digest, created_at,
+           lineage_count, intents_count, deliveries_count)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![
+            m.handback_id.to_string(),
+            m.swarm.to_string(),
+            m.transition.map(|t| t.to_string()),
+            m.digest,
+            int(m.created_at.0)?,
+            int(m.lineage)?,
+            int(m.intents)?,
+            int(m.deliveries)?
+        ],
+    )
+    .map_err(|e| sql_err(&e))?;
+    let mut stmt = tx
+        .prepare(
+            "INSERT INTO handback_items (handback_id, part, seq, canonical)
+             VALUES (?1, ?2, ?3, ?4)",
+        )
+        .map_err(|e| sql_err(&e))?;
+    let id = m.handback_id.to_string();
+    let single = [
+        (HandbackPart::Header, &h.header),
+        (HandbackPart::Policy, &h.policy),
+    ];
+    for (part, item) in single {
+        stmt.execute(params![id, part.as_str(), 0_i64, item])
+            .map_err(|e| sql_err(&e))?;
+    }
+    for (part, items) in [
+        (HandbackPart::Lineage, &h.lineage),
+        (HandbackPart::Intents, &h.intents),
+        (HandbackPart::Deliveries, &h.deliveries),
+    ] {
+        for (seq, item) in items.iter().enumerate() {
+            let seq = i64::try_from(seq).map_err(|_| corrupt())?;
+            stmt.execute(params![id, part.as_str(), seq, item])
+                .map_err(|e| sql_err(&e))?;
+        }
+    }
+    Ok(())
 }
 
 /// The detail of a switch; `None` if unknown, corrupt if it lacks the V9 columns.
@@ -378,13 +613,14 @@ fn detail(c: &Connection, id: &TransitionId) -> Result<Option<TransitionDetail>,
         [Option<i64>; 4],
         Option<i64>,
         Option<String>,
+        Option<String>,
     );
     let row: Option<(TransitionRow, DetailRow)> = c
         .query_row(
             &format!(
                 "SELECT {TRANSITION_COLUMNS}, swarm_id, principal, grant_id, begin_params,
                     mode_revision, policy_revision, lineage_revision, placement_revision,
-                    closed_at, abort_reason
+                    closed_at, abort_reason, begin_policy_digest
                  FROM swarm_transitions WHERE transition_id = ?1"
             ),
             [id.to_string()],
@@ -399,13 +635,16 @@ fn detail(c: &Connection, id: &TransitionId) -> Result<Option<TransitionDetail>,
                         [r.get(13)?, r.get(14)?, r.get(15)?, r.get(16)?],
                         r.get(17)?,
                         r.get(18)?,
+                        r.get(19)?,
                     ),
                 ))
             },
         )
         .optional()
         .map_err(|e| sql_err(&e))?;
-    let Some((t, (swarm, principal, grant, params, revisions, closed, reason))) = row else {
+    let Some((t, (swarm, principal, grant, params, revisions, closed, reason, policy_digest))) =
+        row
+    else {
         return Ok(None);
     };
     let [mode, policy, lineage, placement] = revisions;
@@ -424,6 +663,7 @@ fn detail(c: &Connection, id: &TransitionId) -> Result<Option<TransitionDetail>,
             lineage: rev(lineage)?,
             placement: rev(placement)?,
         },
+        policy_digest,
         closed_at: closed.map(ranged).transpose()?.map(WallMs),
         abort_reason: reason,
     }))
@@ -465,8 +705,9 @@ fn insert_detail(tx: &Transaction<'_>, d: &TransitionDetail) -> Result<(), Store
         &format!(
             "INSERT INTO swarm_transitions (swarm_id, {TRANSITION_COLUMNS}, principal, grant_id,
                begin_params, mode_revision, policy_revision, lineage_revision,
-               placement_revision)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)"
+               placement_revision, begin_policy_digest)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
+               ?18)"
         ),
         params![
             d.swarm.to_string(),
@@ -486,6 +727,7 @@ fn insert_detail(tx: &Transaction<'_>, d: &TransitionDetail) -> Result<(), Store
             int(d.revisions.policy)?,
             int(d.revisions.lineage)?,
             int(d.revisions.placement)?,
+            d.policy_digest,
         ],
     )
     .map_err(|e| sql_err(&e))
@@ -564,6 +806,12 @@ fn commit_in(
         )
         .map_err(|e| sql_err(&e))?;
     }
+    if let Some(h) = &c.handback {
+        if h.meta.swarm != w.swarm || h.meta.transition != Some(c.transition) {
+            return Err(StoreError::Conflict);
+        }
+        insert_handback(tx, h)?;
+    }
     close_transition(tx, &c.transition, TransitionPhase::Committed, w.at, None)?;
     // The stored record must still be one the kernel can act on.
     if read(tx, &w.swarm)?.is_none() {
@@ -581,6 +829,8 @@ fn switch_in(
         SwitchStep::Begin {
             detail: d,
             expected_driver_epoch,
+            manifest,
+            lifecycle,
         } => {
             let current = read(tx, &w.swarm)?.ok_or(StoreError::Conflict)?;
             if d.swarm != w.swarm
@@ -595,6 +845,23 @@ fn switch_in(
             }
             faults.check(points::SWITCH_AFTER_CAS)?;
             insert_detail(tx, d)?;
+            for item in manifest {
+                tx.execute(
+                    "INSERT INTO switch_manifest (transition_id, item_ref, kind, state,
+                       outcome_unknown) VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![
+                        d.record.transition_id.to_string(),
+                        item.item_ref,
+                        item.kind.as_str(),
+                        item.state,
+                        i64::from(item.outcome_unknown)
+                    ],
+                )
+                .map_err(|e| sql_err(&e))?;
+            }
+            if let Some(lw) = lifecycle {
+                crate::lifecycle::commit_in(tx, faults, lw)?;
+            }
         }
         SwitchStep::Settle { transition, items } => {
             let d = open_detail(tx, &w.swarm, transition)?;

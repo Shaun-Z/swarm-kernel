@@ -38,6 +38,9 @@ pub const SPAWN_HISTORY_MS: u64 = 86_400_000;
 pub const LINEAGE_RETENTION_MS: u64 = 2_592_000_000;
 /// Grants of one lineage member.
 pub const MAX_LINEAGE_GRANTS: usize = 32;
+/// Canonical JSON bytes of one lineage member's grants (Lead ruling #1438): every
+/// hand-back lineage record must fit one page at the minimum 16 KiB `max_frame`.
+pub const MAX_LINEAGE_GRANTS_BYTES: usize = 8_192;
 /// The deepest lineage member (§14.4 hard cap, approvals included; the schema
 /// maximum of `spawn_policy.max_depth`). Deeper gets `conflict` / `depth_exceeded`.
 pub const MAX_LINEAGE_DEPTH: u32 = 16;

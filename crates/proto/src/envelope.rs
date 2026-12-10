@@ -12,6 +12,7 @@ use swarm_kernel_core::error::{ErrorCode, KernelError};
 use swarm_kernel_core::ids::MAX_SAFE_INTEGER;
 
 use crate::authority;
+use crate::handback;
 use crate::handshake::{ClientRole, Version};
 use crate::lifecycle;
 use crate::shadow;
@@ -67,10 +68,12 @@ pub enum Method {
     SwarmModeSettle,
     SwarmModeCommit,
     SwarmModeAbort,
+    SwarmHandbackGet,
+    SwarmHandbackConsume,
 }
 
 impl Method {
-    pub const ALL: [Method; 42] = [
+    pub const ALL: [Method; 44] = [
         Method::Hello,
         Method::Auth,
         Method::PolicyCommit,
@@ -113,6 +116,8 @@ impl Method {
         Method::SwarmModeSettle,
         Method::SwarmModeCommit,
         Method::SwarmModeAbort,
+        Method::SwarmHandbackGet,
+        Method::SwarmHandbackConsume,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -159,6 +164,8 @@ impl Method {
             Method::SwarmModeSettle => "swarm.mode.settle",
             Method::SwarmModeCommit => "swarm.mode.commit",
             Method::SwarmModeAbort => "swarm.mode.abort",
+            Method::SwarmHandbackGet => "swarm.handback.get",
+            Method::SwarmHandbackConsume => "swarm.handback.consume",
         }
     }
 
@@ -193,7 +200,9 @@ impl Method {
             | Method::SwarmModeBegin
             | Method::SwarmModeSettle
             | Method::SwarmModeCommit
-            | Method::SwarmModeAbort => Version::V0_3,
+            | Method::SwarmModeAbort
+            | Method::SwarmHandbackGet
+            | Method::SwarmHandbackConsume => Version::V0_3,
             _ => Version::V0_1,
         }
     }
@@ -253,7 +262,9 @@ impl Method {
             Method::SwarmModeBegin
             | Method::SwarmModeSettle
             | Method::SwarmModeCommit
-            | Method::SwarmModeAbort => role == ClientRole::Operator,
+            | Method::SwarmModeAbort
+            | Method::SwarmHandbackGet
+            | Method::SwarmHandbackConsume => role == ClientRole::Operator,
             Method::MemberTerminate
             | Method::LineageGet
             | Method::MemberProposals
@@ -609,6 +620,8 @@ pub enum Params {
     SwarmModeSettle(authority::SwarmModeSettleParams),
     SwarmModeCommit(authority::SwarmModeCommitParams),
     SwarmModeAbort(authority::SwarmModeAbortParams),
+    SwarmHandbackGet(handback::SwarmHandbackGetParams),
+    SwarmHandbackConsume(handback::SwarmHandbackConsumeParams),
 }
 
 /// The Swarm a request names directly, or through the message or window it names.
@@ -649,6 +662,8 @@ impl Params {
             Params::MemberReset(p) => Named::Swarm(p.swarm_id.0),
             Params::PlacementChange(p) => Named::Swarm(p.swarm_id.0),
             Params::SwarmModeBegin(p) => Named::Swarm(p.swarm_id.0),
+            Params::SwarmHandbackGet(p) => Named::Swarm(p.swarm_id.0),
+            Params::SwarmHandbackConsume(p) => Named::Swarm(p.swarm_id.0),
             Params::ShadowWindowClose(p) => Named::Window(p.window_id.0),
             Params::ShadowWindowDiscard(p) => Named::Window(p.window_id.0),
             Params::ShadowSubmit(p) => Named::Window(p.window_id.0),
@@ -731,6 +746,8 @@ pub fn parse_params(method: Method, params: Object) -> Result<Params, KernelErro
         Method::SwarmModeSettle => Params::SwarmModeSettle(typed_checked(params)?),
         Method::SwarmModeCommit => Params::SwarmModeCommit(typed_checked(params)?),
         Method::SwarmModeAbort => Params::SwarmModeAbort(typed(params)?),
+        Method::SwarmHandbackGet => Params::SwarmHandbackGet(typed(params)?),
+        Method::SwarmHandbackConsume => Params::SwarmHandbackConsume(typed(params)?),
     })
 }
 

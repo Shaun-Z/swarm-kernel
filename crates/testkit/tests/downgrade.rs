@@ -1,0 +1,895 @@
+//! The online downgrade toward `native` (SPEC §14.9–§14.10, P3-10b) through the
+//! phase-3 step runner, on both store backends: begin freezes the manifest (kind
+//! `message` and `intent`) and opens `draining_out`; the attached Driver drains
+//! manifest items only; commit waits for the drain until the deadline, then settles
+//! what remains (`switch_abandoned`) and writes the hand-back record;
+//! `swarm.handback.get` reads it and `swarm.handback.consume` consumes it once.
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Value, json};
+    use swarm_kernel_core::authority::SettlementKind;
+    use swarm_kernel_proto::authority::manifest_digest;
+    use swarm_kernel_store::SqliteStore;
+    use swarm_kernel_testkit::store::MemoryStore;
+    use swarm_kernel_testkit::vectors::{Vector, Verdict, run_with};
+
+    const SWARM: &str = "swarm_0123456789ABCDEFGHJKMNPQRS";
+    const OTHER_SWARM: &str = "swarm_1123456789ABCDEFGHJKMNPQRS";
+    const NODE: &str = "node_0123456789ABCDEFGHJKMNPQRS";
+    const OP: &str = "op_0123456789ABCDEFGHJKMNPQRS";
+    const OP2: &str = "op_1123456789ABCDEFGHJKMNPQRS";
+    const OP3: &str = "op_2123456789ABCDEFGHJKMNPQRS";
+    const DRV: &str = "drv_0123456789ABCDEFGHJKMNPQRS";
+    const DLV: &str = "dlv_0123456789ABCDEFGHJKMNPQRS";
+    const DLV2: &str = "dlv_1123456789ABCDEFGHJKMNPQRS";
+    const ALICE: &str = "sess_0123456789ABCDEFGHJKMNPQRS";
+    const LEAD: &str = "sess_2123456789ABCDEFGHJKMNPQRS";
+    const KID: &str = "sess_3123456789ABCDEFGHJKMNPQRS";
+    const PROP: &str = "prop_0123456789ABCDEFGHJKMNPQRS";
+    const INTENT: &str = "int_0123456789ABCDEFGHJKMNPQRS";
+    const HBK_UNKNOWN: &str = "hbk_0123456789ABCDEFGHJKMNPQRS";
+    const NOW: u64 = 1_700_000_000_000;
+    const DRAIN_MS: u64 = 60_000;
+
+    fn run(input: Value, expected: Value) {
+        let v = Vector {
+            path: "inline.json".into(),
+            id: "inline".into(),
+            applies_to: "kernel".into(),
+            area: "authority".into(),
+            input,
+            expected,
+        };
+        for (store, verdict) in [
+            ("memory", run_with::<MemoryStore>(&v)),
+            ("sqlite", run_with::<SqliteStore>(&v)),
+        ] {
+            assert_eq!(verdict, Verdict::Passed, "{store}");
+        }
+    }
+
+    fn d(byte: &str) -> String {
+        format!("sha256:{}", byte.repeat(32))
+    }
+
+    fn message(seq: u64, from: &str, to: &str) -> Value {
+        json!({"message_id": {"swarm_id": SWARM, "origin_node": NODE, "origin_seq": seq},
+            "thread_id": "t1", "summary": "s", "body": "b",
+            "from_member_id": from, "to_member_id": to, "admitted_at_utc_ms": NOW})
+    }
+
+    fn delivery(id: &str, seq: u64) -> Value {
+        json!({"delivery_id": id,
+            "message_id": {"swarm_id": SWARM, "origin_node": NODE, "origin_seq": seq},
+            "state": "queued", "outcome_unknown": false, "lease_epoch": 0, "lease_open": false,
+            "expires_at_utc_ms": NOW + 1_800_000})
+    }
+
+    /// A `kernel` Swarm (mode revision 1, policy revision 1) with `lead`, `alice` and
+    /// `bob` bound by `driver_a`, one queued message alice → bob, a gated `operator`
+    /// and a second in-scope operator `other`; `stranger` has no scope here.
+    fn fixture() -> Value {
+        json!({
+            "policy": {
+                "format": 1,
+                "orchestrator_member_id": "lead",
+                "roles": [
+                    {"role_id": "orchestrator", "grants": [
+                        {"capability": "swarm.spawn"}, {"capability": "team.message", "scope": "*"}]},
+                    {"role_id": "worker", "grants": [{"capability": "team.message", "scope": "*"}]}
+                ],
+                "members": [
+                    {"member_id": "lead", "role_id": "orchestrator", "provider": "claude"},
+                    {"member_id": "alice", "role_id": "worker", "provider": "codex"},
+                    {"member_id": "bob", "role_id": "worker", "provider": "codex"}
+                ],
+                "concurrency": {"per_provider": {"claude": 1, "codex": 4}, "expiry_minutes": 30},
+                "spawn_policy": {"auto_approve": true, "max_generated_members": 6, "max_depth": 2,
+                    "allowed_providers": ["codex"]}
+            },
+            "authority": {SWARM: {"authority": "kernel", "native_mode": "off", "mode_revision": 1}},
+            "principals": {
+                "operator": {"kind": "operator", "id": OP, "scopes": [SWARM]},
+                "other": {"kind": "operator", "id": OP2, "scopes": [SWARM]},
+                "stranger": {"kind": "operator", "id": OP3, "scopes": [OTHER_SWARM]},
+                "driver_a": {"kind": "driver", "id": DRV, "scopes": [SWARM], "operator": OP,
+                    "capabilities": ["ack", "lifecycle"]}
+            },
+            "passphrases": ["operator"],
+            "sessions": [
+                {"session_id": ALICE, "member_id": "alice", "driver_id": DRV, "epoch": 1},
+                {"session_id": "sess_1123456789ABCDEFGHJKMNPQRS", "member_id": "bob",
+                    "driver_id": DRV, "epoch": 1},
+                {"session_id": LEAD, "member_id": "lead", "driver_id": DRV, "epoch": 1}
+            ],
+            "messages": [message(1, "alice", "bob")],
+            "deliveries": [delivery(DLV, 1)]
+        })
+    }
+
+    /// Adds an `active` generated `kid` (bound at epoch 1) with an `admitted` child
+    /// `grandkid` whose `create` intent is pending, and a pending proposal by `kid`.
+    /// The lineage revision becomes 1.
+    fn with_lineage(base: Value) -> Value {
+        let mut f = base;
+        f["sessions"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"session_id": KID, "member_id": "kid", "driver_id": DRV, "epoch": 1}));
+        f["lineage"] = json!([
+            {"member_id": "kid", "parent_member_id": "lead", "provider": "codex", "depth": 1,
+                "state": "active", "activated_epoch": 1,
+                "grants": [{"capability": "swarm.spawn"}, {"capability": "team.message", "scope": "*"}]},
+            {"member_id": "grandkid", "parent_member_id": "kid", "provider": "codex", "depth": 2,
+                "state": "admitted", "grants": [{"capability": "team.message", "scope": "*"}]}
+        ]);
+        f["intents"] = json!([
+            {"intent_id": INTENT, "kind": "create", "member_id": "grandkid", "generation": 1,
+                "origin": "spawn", "replay_key": "rk-grandkid", "state": "pending",
+                "launch_digest": d("bb"), "prompt_digest": d("cc"),
+                "expires_at_ms": NOW + 900_000}
+        ]);
+        f["proposals"] = json!([
+            {"proposal_id": PROP, "parent_member_id": "kid", "member_id": "p1",
+                "provider": "claude", "grants": [], "depth": 2,
+                "request_digest": d("aa"), "launch_digest": d("bb"), "prompt_digest": d("cc"),
+                "replay_key": "rk-p1", "reasons": ["provider"], "state": "pending",
+                "created_at_ms": NOW}
+        ]);
+        f
+    }
+
+    fn manifest_of(items: &[(&str, SettlementKind)]) -> String {
+        manifest_digest(items.iter().copied())
+            .unwrap()
+            .as_str()
+            .to_owned()
+    }
+
+    /// `swarm.mode.begin` toward `native` at driver epoch 1 (after `attach`).
+    fn begin_params(op: &str, lineage_revision: u64) -> Value {
+        json!({"swarm_id": SWARM, "operation_id": op, "to": "native", "native_mode": "off",
+            "expected_mode_revision": 1, "expected_policy_revision": 1,
+            "expected_lineage_revision": lineage_revision, "expected_placement_revision": 0,
+            "expected_driver_epoch": 1, "drain_timeout_ms": DRAIN_MS,
+            "host": {"control_revision": 7, "worker_ref": "worker-1",
+                "barrier": {"closed_at_ms": NOW, "workers_quiesced": true}}})
+    }
+
+    /// Adds a single-use `swarm.mode.begin` grant for `params` to `f`.
+    fn grant(f: &mut Value, params: &Value) {
+        let g = json!({"operator": "operator", "kind": "operation", "method": "swarm.mode.begin",
+            "operation_id": params["operation_id"].clone(), "swarm_id": SWARM,
+            "request": {"method": "swarm.mode.begin", "params": params}});
+        match f.get_mut("grants").and_then(Value::as_array_mut) {
+            Some(list) => list.push(g),
+            None => f["grants"] = json!([g]),
+        }
+    }
+
+    fn step(name: &str, caller: &str, method: &str, params: Value) -> Value {
+        json!({"name": name, "caller": caller, "method": method, "params": params})
+    }
+
+    fn attach() -> Value {
+        json!({"name": "attach", "connection": "w", "caller": "driver_a", "method": "driver.attach",
+            "params": {"swarm_id": SWARM, "worker_generation": 1, "expected_mode_revision": 1,
+                "operation_id": "op-attach"}})
+    }
+
+    fn driver(name: &str, method: &str, params: Value) -> Value {
+        json!({"name": name, "connection": "w", "caller": "driver_a", "method": method,
+            "params": params})
+    }
+
+    fn commit(name: &str, op: &str) -> Value {
+        json!({"name": name, "caller": "operator", "method": "swarm.mode.commit",
+            "params": {"operation_id": op, "use_results": {"transition_id": "b.transition_id"}}})
+    }
+
+    fn tick_past_deadline() -> Value {
+        json!({"name": "deadline", "tick": true, "advance_ms": DRAIN_MS + 1})
+    }
+
+    fn get(name: &str, caller: &str, part: &str) -> Value {
+        json!({"name": name, "caller": caller, "method": "swarm.handback.get",
+            "params": {"swarm_id": SWARM, "part": part,
+                "use_results": {"handback_id": "c.handback_id"}}})
+    }
+
+    fn consume(name: &str, caller: &str, consumer_op: &str) -> Value {
+        json!({"name": name, "caller": caller, "method": "swarm.handback.consume",
+            "params": {"swarm_id": SWARM, "consumer_operation_id": consumer_op,
+                "use_results": {"handback_id": "c.handback_id",
+                    "handback_digest": "c.handback_digest"}}})
+    }
+
+    /// Begin freezes every non-terminal delivery and intent (kinds `message` and
+    /// `intent`), supersedes pending proposals and closes admission; a commit before
+    /// the deadline is `drain_pending` while a frozen item is still queued or pending.
+    /// After the deadline the commit settles both without replay: the queued delivery
+    /// expires, the pending intent fails, each with reason `switch_abandoned`; the
+    /// Swarm is `native`, the epoch advances and lineage stays recorded (ruling
+    /// #1424 Q6).
+    #[test]
+    fn begin_freezes_and_commit_after_deadline_settles() {
+        let b = begin_params("op-b", 1);
+        let mut f = with_lineage(fixture());
+        grant(&mut f, &b);
+        let digest = manifest_of(&[
+            (DLV, SettlementKind::Message),
+            (INTENT, SettlementKind::Intent),
+        ]);
+        run(
+            json!({"fixture": f, "steps": [
+                attach(),
+                step("b", "operator", "swarm.mode.begin", b.clone()),
+                step("b_again", "operator", "swarm.mode.begin", b),
+                commit("early", "op-c0"),
+                driver("spawn", "member.spawn", json!({"swarm_id": SWARM,
+                    "parent": {"session_id": LEAD, "epoch": 1}, "member_id": "late",
+                    "provider": "codex", "grants": [], "request_digest": d("aa"),
+                    "launch_digest": d("bb"), "prompt_digest": d("cc"),
+                    "replay_key": "rk-late", "operation_id": "op-spawn"})),
+                tick_past_deadline(),
+                commit("c", "op-c"),
+                commit("c_retry", "op-c"),
+                step("get", "operator", "swarm.mode.get", json!({"swarm_id": SWARM}))
+            ]}),
+            json!({
+                "step_expectations": [
+                    {"name": "attach", "result_fields": {"driver_epoch": 1}},
+                    {"name": "b", "result_fields": {"phase": "draining_out", "manifest_count": 2,
+                        "manifest_digest": digest, "driver_epoch": 1,
+                        "drain_deadline_ms": NOW + DRAIN_MS}},
+                    {"name": "b_again", "same_result_as": "b"},
+                    {"name": "early", "error_code": "conflict", "error_reason": "drain_pending"},
+                    {"name": "spawn", "error_code": "conflict", "error_reason": "transition_in_progress"},
+                    {"name": "c", "result_fields": {"mode_revision": 2, "driver_epoch": 2,
+                        "policy_revision": 1, "lineage_revision": 1, "sessions": [],
+                        "settled": [
+                            {"kind": "delivery", "state": "expired", "reason": "switch_abandoned", "count": 1},
+                            {"kind": "intent", "state": "failed", "reason": "switch_abandoned", "count": 1}]},
+                        "result_has": ["handback_id", "handback_digest"]},
+                    {"name": "c_retry", "same_result_as": "c"},
+                    {"name": "get", "result_has": ["last_transition"]}
+                ],
+                "authority": {SWARM: {"authority": "native", "native_mode": "off",
+                    "mode_revision": 2, "driver_epoch": 2, "lineage_revision": 1}},
+                "delivery_states": {DLV: {"state": "expired"}},
+                "intents_of": {"grandkid": [{"kind": "create", "state": "failed",
+                    "reason": "switch_abandoned"}]},
+                "proposals_by_member": {"p1": ["superseded"]},
+                "lineage": {"kid": {"state": "active", "generation": 1},
+                    "grandkid": {"state": "admitted", "generation": 1}},
+                "audit_counts": {"swarm.mode.begin": 1, "swarm.mode.commit": 1,
+                    "member.proposal_superseded": 1, "delivery.switch_abandoned": 1}
+            }),
+        );
+    }
+
+    /// The attached Driver keeps draining the manifest during `draining_out`: it
+    /// leases and reports the frozen delivery, after which a commit before the
+    /// deadline succeeds without settling anything, and the hand-back keeps the
+    /// frozen state as `before`.
+    #[test]
+    fn drained_manifest_commits_before_the_deadline() {
+        let b = begin_params("op-b", 0);
+        let mut f = fixture();
+        grant(&mut f, &b);
+        run(
+            json!({"fixture": f, "steps": [
+                attach(),
+                step("b", "operator", "swarm.mode.begin", b),
+                driver("lease", "driver.lease", json!({})),
+                driver("report", "driver.report", json!({"delivery_id": DLV, "lease_epoch": 1,
+                    "outcome": {"kind": "handed_off"}})),
+                commit("c", "op-c"),
+                get("deliveries", "operator", "deliveries")
+            ]}),
+            json!({
+                "step_expectations": [
+                    {"name": "b", "result_fields": {"manifest_count": 1}},
+                    {"name": "lease", "leases": [DLV]},
+                    {"name": "c", "result_fields": {"mode_revision": 2, "settled": []}},
+                    {"name": "deliveries", "result_has": ["deliveries", "handback_digest"],
+                        "result_absent": ["next_cursor"]}
+                ],
+                "authority": {SWARM: {"authority": "native", "mode_revision": 2}},
+                "delivery_states": {DLV: {"state": "handed_off"}},
+                "audit_counts": {"swarm.mode.commit": 1, "delivery.switch_abandoned": 0}
+            }),
+        );
+    }
+
+    /// Terminate is never refused during the drain (ruling #1424 Q4): it supersedes
+    /// the frozen `create` intent and issues a post-begin `archive` intent that is
+    /// never leased; the commit fails it with `switch_abandoned`. A `session.bind`
+    /// for a non-manifest intent is `transition_in_progress`.
+    #[test]
+    fn terminate_during_the_drain_is_settled_at_commit() {
+        let b = begin_params("op-b", 1);
+        let mut f = with_lineage(fixture());
+        grant(&mut f, &b);
+        run(
+            json!({"fixture": f, "steps": [
+                attach(),
+                step("b", "operator", "swarm.mode.begin", b),
+                driver("t", "member.terminate", json!({"swarm_id": SWARM, "scope": "one",
+                    "actor": {"session_id": LEAD, "epoch": 1}, "target_member_id": "kid",
+                    "operation_id": "op-t"})),
+                driver("intents", "driver.intents", json!({"swarm_id": SWARM})),
+                tick_past_deadline(),
+                commit("c", "op-c")
+            ]}),
+            json!({
+                "step_expectations": [
+                    {"name": "t", "result_has": ["terminated"]},
+                    {"name": "intents", "result_fields": {"intents": []}},
+                    {"name": "c", "result_fields": {"mode_revision": 2,
+                        "settled": [
+                            {"kind": "delivery", "state": "expired", "reason": "switch_abandoned", "count": 1},
+                            {"kind": "intent", "state": "failed", "reason": "switch_abandoned", "count": 1}]}}
+                ],
+                "authority": {SWARM: {"authority": "native", "mode_revision": 2}},
+                "intents_of": {
+                    "grandkid": [{"kind": "create", "state": "cancelled", "reason": "superseded"}],
+                    "kid": [{"kind": "archive", "state": "failed", "reason": "switch_abandoned"}]
+                },
+                "lineage": {"kid": {"state": "terminated"}},
+                "audit_counts": {"swarm.mode.commit": 1}
+            }),
+        );
+    }
+
+    /// `stop_all` during the drain is never refused (ruling #1424 Q4): it turns
+    /// automatic approval off as the next policy revision under the same plugin
+    /// digest, so the commit succeeds with policy and lineage revisions advanced
+    /// (ruling #1434).
+    #[test]
+    fn stop_all_during_the_drain_then_commit() {
+        let b = begin_params("op-b", 1);
+        let mut f = with_lineage(fixture());
+        grant(&mut f, &b);
+        let stop = json!({"swarm_id": SWARM, "scope": "stop_all", "operation_id": "op-stop"});
+        f["grants"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"operator": "operator",
+            "kind": "operation", "method": "member.terminate", "swarm_id": SWARM,
+            "operation_id": "op-stop",
+            "request": {"method": "member.terminate", "params": stop.clone()}}));
+        run(
+            json!({"fixture": f, "steps": [
+                attach(),
+                step("b", "operator", "swarm.mode.begin", b),
+                step("stop", "operator", "member.terminate", stop),
+                tick_past_deadline(),
+                commit("c", "op-c")
+            ]}),
+            json!({
+                "step_expectations": [
+                    {"name": "stop", "result_has": ["terminated"]},
+                    {"name": "c", "result_fields": {"mode_revision": 2, "policy_revision": 2,
+                        "lineage_revision": 2}}
+                ],
+                "authority": {SWARM: {"authority": "native", "mode_revision": 2}},
+                "lineage": {"kid": {"state": "terminated"}, "grandkid": {"state": "terminated"}},
+                "audit_counts": {"swarm.mode.commit": 1}
+            }),
+        );
+    }
+
+    /// A policy change with another plugin digest that slipped past the admission
+    /// gate is a defect: the commit is `revision_mismatch` and the transition stays
+    /// open (ruling #1434).
+    #[test]
+    fn a_changed_policy_digest_refuses_the_commit() {
+        let b = begin_params("op-b", 0);
+        let mut f = fixture();
+        grant(&mut f, &b);
+        run(
+            json!({"fixture": f, "steps": [
+                attach(),
+                step("b", "operator", "swarm.mode.begin", b),
+                tick_past_deadline(),
+                {"name": "tamper", "policy_tamper": true},
+                commit("c", "op-c"),
+                step("get", "operator", "swarm.mode.get", json!({"swarm_id": SWARM}))
+            ]}),
+            json!({
+                "step_expectations": [
+                    {"name": "c", "error_code": "conflict", "error_reason": "revision_mismatch"},
+                    {"name": "get", "result_absent": ["last_transition"]}
+                ],
+                "authority": {SWARM: {"authority": "kernel", "mode_revision": 1}},
+                "delivery_states": {DLV: {"state": "queued"}},
+                "audit_counts": {"swarm.mode.commit": 0}
+            }),
+        );
+    }
+
+    /// The hand-back record: every part reads under the same digest for any
+    /// in-scope operator; header and policy are single-page; out of scope or unknown
+    /// is `not_found`. Consume is single-use: the first consumer wins, its
+    /// `consumer_operation_id` replays the stored result, another is
+    /// `already_consumed`, and a wrong digest is `digest_differs`.
+    #[test]
+    fn handback_reads_and_single_use_consume() {
+        let b = begin_params("op-b", 1);
+        let mut f = with_lineage(fixture());
+        f["messages"]
+            .as_array_mut()
+            .unwrap()
+            .push(message(2, "kid", "alice"));
+        f["deliveries"]
+            .as_array_mut()
+            .unwrap()
+            .push(delivery(DLV2, 2));
+        grant(&mut f, &b);
+        let mut header_cursor = get("header_cursor", "operator", "header");
+        header_cursor["params"]["cursor"] = json!("AAAAAAAAAAAAAAAA");
+        let mut unknown = get("unknown", "operator", "header");
+        unknown["params"] =
+            json!({"swarm_id": SWARM, "part": "header", "handback_id": HBK_UNKNOWN});
+        let mut wrong_digest = consume("wrong_digest", "operator", "op-consume-x");
+        wrong_digest["params"]["use_results"] = json!({"handback_id": "c.handback_id"});
+        wrong_digest["params"]["handback_digest"] = json!(d("ab"));
+        run(
+            json!({"fixture": f, "steps": [
+                attach(),
+                step("b", "operator", "swarm.mode.begin", b),
+                tick_past_deadline(),
+                commit("c", "op-c"),
+                get("header", "operator", "header"),
+                get("policy", "other", "policy"),
+                get("lineage", "operator", "lineage"),
+                get("intents", "operator", "intents"),
+                get("deliveries", "operator", "deliveries"),
+                header_cursor,
+                get("stranger", "stranger", "header"),
+                unknown,
+                wrong_digest,
+                consume("consume", "other", "op-consume-1"),
+                consume("consume_replay", "other", "op-consume-1"),
+                consume("consume_other", "operator", "op-consume-2"),
+                get("header_after", "operator", "header")
+            ]}),
+            json!({
+                "step_expectations": [
+                    {"name": "c", "result_fields": {"mode_revision": 2}},
+                    {"name": "header", "result_has": ["header", "handback_digest"]},
+                    {"name": "policy", "result_has": ["policy", "handback_digest"]},
+                    {"name": "lineage", "result_has": ["lineage"], "result_absent": ["next_cursor"]},
+                    {"name": "intents", "result_has": ["intents"], "result_absent": ["next_cursor"]},
+                    {"name": "deliveries", "result_has": ["deliveries"],
+                        "result_absent": ["next_cursor"]},
+                    {"name": "header_cursor", "error_code": "invalid_params"},
+                    {"name": "stranger", "error_code": "not_found"},
+                    {"name": "unknown", "error_code": "not_found"},
+                    {"name": "wrong_digest", "error_code": "conflict", "error_reason": "digest_differs"},
+                    {"name": "consume", "result_fields": {"consumer_operation_id": "op-consume-1"},
+                        "result_has": ["consumed_at_ms", "handback_digest"]},
+                    {"name": "consume_replay", "same_result_as": "consume"},
+                    {"name": "consume_other", "error_code": "conflict", "error_reason": "already_consumed"},
+                    {"name": "header_after", "result_has": ["header"]}
+                ],
+                "authority": {SWARM: {"authority": "native", "mode_revision": 2}},
+                "audit_counts": {"swarm.handback.consumed": 1}
+            }),
+        );
+    }
+
+    /// Abort during the drain reopens admission and keeps `kernel` authority; the
+    /// frozen items are untouched.
+    #[test]
+    fn abort_reopens_admission() {
+        let b = begin_params("op-b", 0);
+        let mut f = fixture();
+        grant(&mut f, &b);
+        let send = |name: &str, key: &str| {
+            driver(
+                name,
+                "message.send",
+                json!({"swarm_id": SWARM,
+                "from": {"session_id": ALICE, "epoch": 1}, "to": "bob", "thread_id": "t1",
+                "summary": "s", "body": "b", "idempotency_key": key}),
+            )
+        };
+        run(
+            json!({"fixture": f, "steps": [
+                attach(),
+                step("b", "operator", "swarm.mode.begin", b),
+                send("closed", "k1"),
+                {"name": "abort", "caller": "operator", "method": "swarm.mode.abort",
+                    "params": {"operation_id": "op-a", "reason": "human cancelled",
+                        "use_results": {"transition_id": "b.transition_id"}}},
+                send("open", "k2"),
+                step("get", "operator", "swarm.mode.get", json!({"swarm_id": SWARM}))
+            ]}),
+            json!({
+                "step_expectations": [
+                    {"name": "closed", "error_code": "conflict", "error_reason": "transition_in_progress"},
+                    {"name": "abort", "result_fields": {"mode_revision": 1}},
+                    {"name": "open", "result_has": ["delivery_id"]},
+                    {"name": "get", "result_absent": ["last_transition"]}
+                ],
+                "authority": {SWARM: {"authority": "kernel", "mode_revision": 1}},
+                "delivery_states": {DLV: {"state": "queued"}},
+                "audit_counts": {"swarm.mode.abort": 1}
+            }),
+        );
+    }
+
+    /// A fault inside the to:native commit transaction leaves no trace (still
+    /// `kernel`, nothing settled, no hand-back); the retry commits once.
+    #[test]
+    fn native_commit_faults_leave_no_trace() {
+        for point in [
+            "store.switch",
+            "store.switch.after_cas",
+            "store.switch.after_rows",
+            "store.switch.commit",
+        ] {
+            let b = begin_params("op-b", 0);
+            let mut f = fixture();
+            grant(&mut f, &b);
+            let mut faulty = commit("c_fault", "op-c");
+            faulty["fail_point"] = json!(point);
+            run(
+                json!({"fixture": f, "steps": [
+                    attach(),
+                    step("b", "operator", "swarm.mode.begin", b),
+                    tick_past_deadline(),
+                    faulty,
+                    step("mid", "operator", "swarm.mode.get", json!({"swarm_id": SWARM})),
+                    commit("c", "op-c")
+                ]}),
+                json!({
+                    "step_expectations": [
+                        {"name": "c_fault", "error_code": "internal"},
+                        {"name": "mid", "result_absent": ["last_transition"]},
+                        {"name": "c", "result_fields": {"mode_revision": 2}}
+                    ],
+                    "authority": {SWARM: {"authority": "native", "mode_revision": 2}},
+                    "delivery_states": {DLV: {"state": "expired"}},
+                    "audit_counts": {"swarm.mode.commit": 1, "delivery.switch_abandoned": 1}
+                }),
+            );
+        }
+    }
+
+    /// A grant list whose canonical JSON is about 40 + 103 × `entries` bytes: 80
+    /// entries are over the 8,192-byte cap, 77 just under it.
+    fn grants(entries: usize) -> Value {
+        let scope: Vec<String> = (0..entries).map(|i| format!("{i:0>100}")).collect();
+        json!([{"capability": "files.read", "scope": scope}])
+    }
+
+    /// The 8 KiB lineage grants cap (Lead ruling #1438): `member.spawn` and
+    /// `member.approve` above it are `invalid_params`; so is a begin toward `kernel`
+    /// importing a member whose Role grants exceed it.
+    #[test]
+    fn lineage_grants_above_8_kib_are_refused() {
+        let mut f = with_lineage(fixture());
+        f["proposals"][0]["grants"] = grants(80);
+        let approve = json!({"swarm_id": SWARM, "proposal_id": PROP,
+            "proposal_digest": d("00"), "operation_id": "op-approve"});
+        f["grants"] = json!([{"operator": "operator", "kind": "operation",
+            "method": "member.approve", "swarm_id": SWARM, "operation_id": "op-approve",
+            "request": {"method": "member.approve", "params": approve.clone()}}]);
+        let spawn = |member: &str, entries: usize| {
+            driver(
+                &format!("spawn_{member}"),
+                "member.spawn",
+                json!({"swarm_id": SWARM,
+                "parent": {"session_id": LEAD, "epoch": 1}, "member_id": member,
+                "provider": "codex", "grants": grants(entries), "request_digest": d("aa"),
+                "launch_digest": d("bb"), "prompt_digest": d("cc"),
+                "replay_key": format!("rk-{member}"), "operation_id": format!("op-{member}")}),
+            )
+        };
+        run(
+            json!({"fixture": f, "steps": [
+                attach(),
+                spawn("big", 80),
+                spawn("fits", 77),
+                step("approve", "operator", "member.approve", approve)
+            ]}),
+            json!({
+                "step_expectations": [
+                    {"name": "spawn_big", "error_code": "invalid_params"},
+                    // Control: just under the cap the spawn reaches authorization.
+                    {"name": "spawn_fits", "error_code": "forbidden", "error_reason": "delegation_exceeds"},
+                    {"name": "approve", "error_code": "invalid_params"}
+                ],
+                "lineage": {"big": {"absent": true}},
+                "proposals_by_member": {"p1": ["pending"]}
+            }),
+        );
+        // The import of a generated member whose Role grants exceed the cap; just
+        // under it the begin succeeds (control).
+        for (entries, refused) in [(80, true), (77, false)] {
+            let mut f = fixture();
+            f["authority"] = json!({SWARM: {"authority": "native", "native_mode": "shadow",
+            "mode_revision": 0}});
+            f["policy"]["roles"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"role_id": "wide",
+            "grants": [{"capability": "files.read",
+                "scope": grants(entries)[0]["scope"].clone()}]}));
+            f["policy"]["members"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"member_id": "kid",
+            "role_id": "wide", "provider": "codex", "parent_member_id": "lead"}));
+            let mut resulting = f["policy"].clone();
+            resulting["members"]
+                .as_array_mut()
+                .unwrap()
+                .retain(|m| m.get("parent_member_id").is_none());
+            let wire: swarm_kernel_proto::wire::PolicyWire =
+                serde_json::from_value(resulting).unwrap();
+            let none: [(&str, SettlementKind); 0] = [];
+            let b = json!({"swarm_id": SWARM, "operation_id": "op-import", "to": "kernel",
+            "expected_mode_revision": 0, "expected_policy_revision": 1,
+            "expected_lineage_revision": 0, "expected_placement_revision": 0,
+            "expected_driver_epoch": 0, "drain_timeout_ms": DRAIN_MS,
+            "host": {"control_revision": 7, "worker_ref": "worker-1",
+                "barrier": {"closed_at_ms": NOW, "workers_quiesced": true}},
+            "manifest_digest": manifest_of(&none), "manifest_count": 0,
+            "placement": {"project_ref": "proj-1", "workspace_ref": "ws-1"},
+            "import": ["kid"], "parentless_generated": [],
+            "resulting_policy_digest": wire.digest().unwrap().as_str(),
+            "confirmed_differences": [], "drivers": [DRV]});
+            grant(&mut f, &b);
+            run(
+                json!({"fixture": f, "steps": [step("b", "operator", "swarm.mode.begin", b)]}),
+                json!({
+                    "step_expectations": [if refused {
+                        json!({"name": "b", "error_code": "invalid_params"})
+                    } else {
+                        json!({"name": "b", "result_fields": {"phase": "fencing_in"}})
+                    }],
+                    "authority": {SWARM: {"authority": "native", "mode_revision": 0}},
+                    "audit_counts": {"swarm.mode.begin": u64::from(!refused)}
+                }),
+            );
+        }
+    }
+
+    /// A lineage row above the cap (only in unreleased stores) refuses a begin
+    /// toward `native` with `invalid_params`; nothing is frozen (Lead ruling #1438).
+    #[test]
+    fn begin_to_native_refuses_an_over_cap_lineage_row() {
+        let b = begin_params("op-b", 1);
+        let mut f = with_lineage(fixture());
+        f["lineage"][1]["grants"] = grants(80);
+        grant(&mut f, &b);
+        run(
+            json!({"fixture": f, "steps": [
+                attach(),
+                step("b", "operator", "swarm.mode.begin", b),
+                step("get", "operator", "swarm.mode.get", json!({"swarm_id": SWARM}))
+            ]}),
+            json!({
+                "step_expectations": [
+                    {"name": "b", "error_code": "invalid_params"},
+                    {"name": "get", "result_absent": ["last_transition"]}
+                ],
+                "authority": {SWARM: {"authority": "kernel", "mode_revision": 1}},
+                "proposals_by_member": {"p1": ["pending"]},
+                "audit_counts": {"swarm.mode.begin": 0}
+            }),
+        );
+    }
+
+    /// At the minimum `max_frame` (16 KiB) lineage items near the grants cap page one
+    /// at a time; the cursor walks them in order and the last page has none; a cursor
+    /// from another part is `invalid_params`.
+    #[test]
+    fn handback_lineage_pages_within_the_minimum_frame() {
+        let b = begin_params("op-b", 1);
+        let mut f = fixture();
+        f["config"] = json!({"max_frame": 16_384});
+        let member = |id: &str| {
+            json!({"member_id": id, "parent_member_id": "lead", "provider": "codex",
+                "depth": 1, "state": "admitted", "grants": grants(77)})
+        };
+        f["lineage"] = json!([member("k1"), member("k2"), member("k3")]);
+        grant(&mut f, &b);
+        let page = |name: &str, part: &str, from: Option<&str>| {
+            let mut s = get(name, "operator", part);
+            if let Some(from) = from {
+                s["params"]["use_cursor_from"] = json!(from);
+            }
+            s
+        };
+        run(
+            json!({"fixture": f, "steps": [
+                attach(),
+                step("b", "operator", "swarm.mode.begin", b),
+                tick_past_deadline(),
+                commit("c", "op-c"),
+                page("p1", "lineage", None),
+                page("p2", "lineage", Some("p1")),
+                page("p3", "lineage", Some("p2")),
+                page("wrong_part", "intents", Some("p1"))
+            ]}),
+            json!({
+                "step_expectations": [
+                    {"name": "c", "result_fields": {"mode_revision": 2}},
+                    {"name": "p1", "result_has": ["lineage", "next_cursor"]},
+                    {"name": "p2", "result_has": ["lineage", "next_cursor"]},
+                    {"name": "p3", "result_has": ["lineage"], "result_absent": ["next_cursor"]},
+                    {"name": "wrong_part", "error_code": "invalid_params"}
+                ],
+                "authority": {SWARM: {"authority": "native", "mode_revision": 2}}
+            }),
+        );
+    }
+
+    /// A hand-back policy that no longer fits after `max_frame` was lowered by
+    /// configuration answers `internal` (as `message.get`, SPEC §7.1); the header and
+    /// the other parts stay readable.
+    #[test]
+    fn a_policy_above_a_lowered_frame_answers_internal() {
+        let b = begin_params("op-b", 0);
+        let mut f = fixture();
+        f["policy"]["roles"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"role_id": "wide",
+            "grants": [{"capability": "files.read", "scope": grants(200)[0]["scope"].clone()}]}));
+        grant(&mut f, &b);
+        run(
+            json!({"fixture": f, "steps": [
+                attach(),
+                step("b", "operator", "swarm.mode.begin", b),
+                tick_past_deadline(),
+                commit("c", "op-c"),
+                get("policy_before", "operator", "policy"),
+                {"name": "lower", "restart": true, "max_frame": 16_384},
+                get("policy", "operator", "policy"),
+                get("header", "operator", "header"),
+                get("deliveries", "operator", "deliveries")
+            ]}),
+            json!({
+                "step_expectations": [
+                    {"name": "policy_before", "result_has": ["policy"]},
+                    {"name": "policy", "error_code": "internal"},
+                    {"name": "header", "result_has": ["header"]},
+                    {"name": "deliveries", "result_has": ["deliveries"]}
+                ]
+            }),
+        );
+    }
+
+    /// A stored `uncertain` delivery is frozen at begin and stays as it is at the
+    /// commit: no settlement, no audit, the commit succeeds (SPEC §14.9; verifier
+    /// BUG_REPORT #1463). A queued one beside it is still abandoned.
+    #[test]
+    fn an_uncertain_delivery_stays_uncertain_at_commit() {
+        let b = begin_params("op-b", 0);
+        let mut f = fixture();
+        f["deliveries"][0]["state"] = json!("uncertain");
+        f["deliveries"][0]["outcome_unknown"] = json!(true);
+        f["deliveries"][0]["lease_epoch"] = json!(1);
+        f["deliveries"][0]["lease_open"] = json!(true);
+        f["deliveries"][0]["driver_epoch"] = json!(1);
+        f["messages"]
+            .as_array_mut()
+            .unwrap()
+            .push(message(2, "bob", "alice"));
+        f["deliveries"]
+            .as_array_mut()
+            .unwrap()
+            .push(delivery(DLV2, 2));
+        grant(&mut f, &b);
+        run(
+            json!({"fixture": f, "steps": [
+                attach(),
+                step("b", "operator", "swarm.mode.begin", b),
+                tick_past_deadline(),
+                commit("c", "op-c"),
+                commit("c_retry", "op-c"),
+                get("deliveries", "operator", "deliveries")
+            ]}),
+            json!({
+                "step_expectations": [
+                    {"name": "b", "result_fields": {"manifest_count": 2}},
+                    {"name": "c", "result_fields": {"mode_revision": 2, "settled": [
+                        {"kind": "delivery", "state": "expired", "reason": "switch_abandoned", "count": 1}]}},
+                    {"name": "c_retry", "same_result_as": "c"},
+                    {"name": "deliveries", "result_has": ["deliveries"]}
+                ],
+                "authority": {SWARM: {"authority": "native", "mode_revision": 2}},
+                "delivery_states": {DLV: {"state": "uncertain", "outcome_unknown": true},
+                    DLV2: {"state": "expired"}},
+                "audit_counts": {"swarm.mode.commit": 1, "delivery.switch_abandoned": 1}
+            }),
+        );
+    }
+
+    /// During the drain `session.bind` of an intent outside the frozen manifest (here
+    /// the archive intent a termination issued after begin, bound for the live policy
+    /// member `lead` so the member check passes) is `transition_in_progress`
+    /// (SPEC §14.9; verifier REPORT #1465 coverage gap).
+    #[test]
+    fn session_bind_of_a_non_manifest_intent_is_refused_during_the_drain() {
+        let b = begin_params("op-b", 1);
+        let mut f = with_lineage(fixture());
+        grant(&mut f, &b);
+        run(
+            json!({"fixture": f, "steps": [
+                attach(),
+                step("b", "operator", "swarm.mode.begin", b),
+                driver("t", "member.terminate", json!({"swarm_id": SWARM, "scope": "one",
+                    "actor": {"session_id": LEAD, "epoch": 1}, "target_member_id": "kid",
+                    "operation_id": "op-t"})),
+                driver("intents", "driver.intents", json!({"swarm_id": SWARM})),
+                step("list", "operator", "intent.list",
+                    json!({"swarm_id": SWARM, "member_id": "kid", "state": "pending"})),
+                driver("bind", "session.bind", json!({"swarm_id": SWARM, "member_id": "lead",
+                    "binding": {"kind": "paseo", "agent_id": "agent-lead"},
+                    "operation_id": "op-bind",
+                    "use_results": {"intent_id": "list.intents.0.intent_id"}}))
+            ]}),
+            json!({
+                "step_expectations": [
+                    {"name": "t", "result_has": ["terminated"]},
+                    // The post-begin archive intent is never leased.
+                    {"name": "intents", "result_fields": {"intents": []}},
+                    {"name": "list", "result_has": ["intents"]},
+                    {"name": "bind", "error_code": "conflict", "error_reason": "transition_in_progress"}
+                ],
+                "intents_of": {"kid": [{"kind": "archive", "state": "pending", "origin": "terminate",
+                    "lease_epoch": 0}]}
+            }),
+        );
+    }
+
+    /// A stored `uncertain` intent is frozen at begin and stays as it is at the
+    /// commit (no settlement; reported with `before` = `after`), beside a pending one
+    /// that fails (Lead audit request #1474).
+    #[test]
+    fn an_uncertain_intent_stays_uncertain_at_commit() {
+        let b = begin_params("op-b", 1);
+        let mut f = with_lineage(fixture());
+        f["intents"][0]["state"] = json!("uncertain");
+        f["intents"][0]["outcome_unknown"] = json!(true);
+        f["intents"][0]["lease_epoch"] = json!(1);
+        f["intents"].as_array_mut().unwrap().push(json!({
+            "intent_id": "int_1123456789ABCDEFGHJKMNPQRS", "kind": "archive",
+            "member_id": "kid", "generation": 1, "origin": "terminate",
+            "replay_key": "rk-arch-kid", "state": "pending",
+            "expected_session": {"session_id": KID, "epoch": 1},
+            "expires_at_ms": NOW + 900_000}));
+        grant(&mut f, &b);
+        run(
+            json!({"fixture": f, "steps": [
+                attach(),
+                step("b", "operator", "swarm.mode.begin", b),
+                tick_past_deadline(),
+                commit("c", "op-c"),
+                commit("c_retry", "op-c")
+            ]}),
+            json!({
+                "step_expectations": [
+                    {"name": "b", "result_fields": {"manifest_count": 3}},
+                    {"name": "c", "result_fields": {"mode_revision": 2, "settled": [
+                        {"kind": "delivery", "state": "expired", "reason": "switch_abandoned", "count": 1},
+                        {"kind": "intent", "state": "failed", "reason": "switch_abandoned", "count": 1}]}},
+                    {"name": "c_retry", "same_result_as": "c"}
+                ],
+                "authority": {SWARM: {"authority": "native", "mode_revision": 2}},
+                "intents_of": {
+                    "grandkid": [{"kind": "create", "state": "uncertain", "outcome_unknown": true}],
+                    "kid": [{"kind": "archive", "state": "failed", "reason": "switch_abandoned"}]
+                }
+            }),
+        );
+    }
+}

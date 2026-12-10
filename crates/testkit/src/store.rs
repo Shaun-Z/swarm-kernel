@@ -8,8 +8,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use swarm_kernel_core::authority::{
-    AuthorityRecord, Registration, Revisions, SettlementRecord, SwitchStep, SwitchWrite,
-    TransitionDetail, TransitionPhase, TransitionRecord,
+    AuthorityRecord, HandbackConsume, HandbackMeta, HandbackPart, HandbackRecord, ManifestItem,
+    Registration, Revisions, SettlementRecord, SwitchStep, SwitchWrite, TransitionDetail,
+    TransitionPhase, TransitionRecord,
 };
 use swarm_kernel_core::delivery::{DeliveryState, DeliveryStatus, lease_open_after};
 use swarm_kernel_core::fingerprint::Fingerprint;
@@ -17,7 +18,7 @@ use swarm_kernel_core::ids::{
     DeliveryId, IdempotencyKey, MemberId, MessageId, NodeId, OperatorId, ProjectId, Seq, SessionId,
     SwarmId, TeamId, TransitionId,
 };
-use swarm_kernel_core::ids::{IntentId, ProposalId};
+use swarm_kernel_core::ids::{HandbackId, IntentId, ProposalId};
 use swarm_kernel_core::lineage::{
     Intent, LaunchDigests, LifecycleStore, LifecycleWrite, LineageMember, LineageState, Proposal,
     ProposalState, SpawnHistoryRow,
@@ -56,10 +57,11 @@ pub mod points {
     pub const LIFECYCLE: &str = "store.lifecycle";
     pub const LIFECYCLE_PRUNE: &str = "store.lifecycle_prune";
     pub const SWITCH: &str = "store.switch";
+    pub const HANDBACK_CONSUME: &str = "store.handback_consume";
     /// The lifecycle write points (SPEC §14.4–§14.7).
     pub const LIFECYCLE_POINTS: [&str; 2] = [LIFECYCLE, LIFECYCLE_PRUNE];
     /// The switch write point (SPEC §14.9).
-    pub const SWITCH_POINTS: [&str; 1] = [SWITCH];
+    pub const SWITCH_POINTS: [&str; 2] = [SWITCH, HANDBACK_CONSUME];
     /// The operator write points (SPEC §12.4, store v7).
     pub const OPERATOR: [&str; 3] = [PASSPHRASE, GRANT, GRANT_CONSUME];
     /// The authority write points (SPEC §14.2, store v6).
@@ -156,6 +158,8 @@ pub struct Tables {
     /// Switch details (SPEC §14.9) and the host's settlement rows.
     switch_details: BTreeMap<TransitionId, TransitionDetail>,
     settlement_rows: BTreeMap<(TransitionId, String), SettlementRecord>,
+    manifest_rows: BTreeMap<(TransitionId, String), ManifestItem>,
+    handbacks: BTreeMap<HandbackId, HandbackRecord>,
 }
 
 /// The authority record of a registered Swarm; corrupt when it is missing, made
@@ -753,6 +757,74 @@ impl AuthorityStore for MemoryStore {
     fn switch(&mut self, w: SwitchWrite) -> Result<(), StoreError> {
         self.write(points::SWITCH, |t| switch_in(t, &w))
     }
+
+    fn manifest(&self, id: &TransitionId) -> Result<Vec<ManifestItem>, StoreError> {
+        Ok(self
+            .read()?
+            .manifest_rows
+            .range((*id, String::new())..)
+            .take_while(|((t, _), _)| t == id)
+            .map(|(_, r)| r.clone())
+            .collect())
+    }
+
+    fn handback(
+        &self,
+        swarm: &SwarmId,
+        id: &HandbackId,
+    ) -> Result<Option<HandbackMeta>, StoreError> {
+        Ok(self
+            .read()?
+            .handbacks
+            .get(id)
+            .filter(|h| h.meta.swarm == *swarm)
+            .map(|h| h.meta.clone()))
+    }
+
+    fn handback_items(
+        &self,
+        id: &HandbackId,
+        part: HandbackPart,
+        from: u64,
+        limit: usize,
+    ) -> Result<Vec<Vec<u8>>, StoreError> {
+        let t = self.read()?;
+        let Some(h) = t.handbacks.get(id) else {
+            return Ok(Vec::new());
+        };
+        let items: Vec<&Vec<u8>> = match part {
+            HandbackPart::Header => vec![&h.header],
+            HandbackPart::Policy => vec![&h.policy],
+            HandbackPart::Lineage => h.lineage.iter().collect(),
+            HandbackPart::Intents => h.intents.iter().collect(),
+            HandbackPart::Deliveries => h.deliveries.iter().collect(),
+        };
+        let from = usize::try_from(from).unwrap_or(usize::MAX);
+        Ok(items.into_iter().skip(from).take(limit).cloned().collect())
+    }
+
+    fn consume_handback(&mut self, w: HandbackConsume) -> Result<(), StoreError> {
+        self.write(points::HANDBACK_CONSUME, |t| {
+            let h = t
+                .handbacks
+                .get_mut(&w.handback_id)
+                .ok_or(StoreError::Conflict)?;
+            let m = &mut h.meta;
+            if m.swarm != w.swarm || m.digest != w.digest || m.consumed.is_some() {
+                return Err(StoreError::Conflict);
+            }
+            m.consumed = Some(w.consumption.clone());
+            for event in &w.audit {
+                t.audit.push(AuditRow {
+                    at: w.consumption.at,
+                    swarm: Some(w.swarm),
+                    delivery: None,
+                    event: event.clone(),
+                });
+            }
+            Ok(())
+        })
+    }
 }
 
 fn revisions_of(t: &Tables, record: &AuthorityRecord) -> Revisions {
@@ -801,6 +873,8 @@ fn switch_in(t: &mut Tables, w: &SwitchWrite) -> Result<(), StoreError> {
         SwitchStep::Begin {
             detail,
             expected_driver_epoch,
+            manifest,
+            lifecycle,
         } => {
             let current = authority_of(t, &w.swarm)?.ok_or(StoreError::Conflict)?;
             if detail.swarm != w.swarm
@@ -815,6 +889,15 @@ fn switch_in(t: &mut Tables, w: &SwitchWrite) -> Result<(), StoreError> {
             }
             t.switch_details
                 .insert(detail.record.transition_id, (**detail).clone());
+            for item in manifest {
+                let key = (detail.record.transition_id, item.item_ref.clone());
+                if t.manifest_rows.insert(key, item.clone()).is_some() {
+                    return Err(StoreError::Conflict);
+                }
+            }
+            if let Some(lw) = lifecycle {
+                commit_lifecycle_in(t, lw)?;
+            }
             let a = t.authority.get_mut(&w.swarm).ok_or(StoreError::Conflict)?;
             a.transition = Some(detail.record.clone());
         }
@@ -864,6 +947,16 @@ fn switch_in(t: &mut Tables, w: &SwitchWrite) -> Result<(), StoreError> {
             a.driver_epoch = c.change.driver_epoch;
             if let Some(operation_id) = &c.close_window {
                 t.shadow.close_open_window(&w.swarm, w.at, operation_id);
+            }
+            if let Some(h) = &c.handback {
+                let m = &h.meta;
+                if m.swarm != w.swarm
+                    || m.transition != Some(c.transition)
+                    || m.consumed.is_some()
+                    || t.handbacks.insert(m.handback_id, h.clone()).is_some()
+                {
+                    return Err(StoreError::Conflict);
+                }
             }
             close_switch(
                 t,
