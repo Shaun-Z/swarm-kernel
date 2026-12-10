@@ -126,6 +126,22 @@
             "additionalProperties": false
           },
           "maxItems": 1024
+        },
+        "intents": {
+          "x-since": "0.3",
+          "description": "Evidence per open lifecycle-intent lease (SPEC §14.7). done is allowed only for archive, cleanup and publish intents; the durability rules of deliveries apply. Entries for a kernel-authority Swarm are applied only from its attached connection at the current driver_epoch; others are ignored.",
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "intent_id": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/intent_id" },
+              "lease_epoch": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 },
+              "evidence": { "enum": ["done", "refused", "not_attempted", "unknown"] }
+            },
+            "required": ["intent_id", "lease_epoch", "evidence"],
+            "additionalProperties": false
+          },
+          "maxItems": 1024
         }
       },
       "required": ["sessions", "deliveries"],

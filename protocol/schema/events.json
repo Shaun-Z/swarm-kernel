@@ -7,6 +7,11 @@
       "description": "A hint that driver.lease has work. Carries no message data.",
       "$ref": "urn:swarm-kernel:0.1:common#/$defs/empty"
     },
+    "lifecycle.available.params": {
+      "x-since": "0.3",
+      "description": "A hint that driver.intents has work (SPEC §14.7). Carries no data; at most one per driver per 100 ms.",
+      "$ref": "urn:swarm-kernel:0.1:common#/$defs/empty"
+    },
     "message.state.params": {
       "type": "object",
       "properties": {

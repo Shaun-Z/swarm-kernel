@@ -53,7 +53,8 @@
     "message.get.result": {
       "type": "object",
       "properties": {
-        "message": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/message_record" }
+        "message": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/message_record" },
+        "as_of": { "x-since": "0.3", "description": "0.3 sessions only (SPEC §14.11).", "$ref": "urn:swarm-kernel:0.1:common#/$defs/as_of" }
       },
       "required": ["message"],
       "additionalProperties": false
@@ -79,7 +80,8 @@
           "items": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/message_record" },
           "maxItems": 200
         },
-        "next_cursor": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/cursor" }
+        "next_cursor": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/cursor" },
+        "as_of": { "x-since": "0.3", "description": "0.3 sessions only (SPEC §14.11).", "$ref": "urn:swarm-kernel:0.1:common#/$defs/as_of" }
       },
       "required": ["messages"],
       "additionalProperties": false

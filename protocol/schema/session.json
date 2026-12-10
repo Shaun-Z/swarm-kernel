@@ -9,7 +9,12 @@
         "swarm_id": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/swarm_id" },
         "member_id": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/member_id" },
         "binding": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/driver_binding" },
-        "operation_id": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/operation_id" }
+        "operation_id": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/operation_id" },
+        "intent_id": {
+          "x-since": "0.3",
+          "description": "Required on kernel-authority Swarms: the dispatching create, reset or rebind intent this bind completes (SPEC §14.3).",
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/intent_id"
+        }
       },
       "required": ["swarm_id", "member_id", "binding", "operation_id"],
       "additionalProperties": false

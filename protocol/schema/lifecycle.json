@@ -1,0 +1,1178 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:swarm-kernel:0.3:lifecycle",
+  "title": "Swarm Kernel Protocol 0.3 — lineage, member methods and lifecycle intents (SPEC §14.4–§14.8). DRAFT (P3-3); not normative until the Lead accepts it.",
+  "description": "No view carries prompt text or launch details, only digests. Every object denies unknown members. `x-methods` lists each method's first protocol version and the roles that may call it; SPEC §14 is normative. member.terminate: scope one is a driver call, remove and stop_all are operator calls.",
+  "$defs": {
+    "intent_kind": {
+      "enum": [
+        "create",
+        "reset",
+        "rebind",
+        "archive",
+        "cleanup",
+        "publish",
+        "workspace"
+      ]
+    },
+    "intent_state": {
+      "enum": [
+        "pending",
+        "dispatching",
+        "done",
+        "failed",
+        "uncertain",
+        "cancelled"
+      ]
+    },
+    "lineage_record": {
+      "description": "A lineage member including terminated generations (hand-back record, SPEC §14.10).",
+      "type": "object",
+      "properties": {
+        "member_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/member_id"
+        },
+        "generation": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "parent_member_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/member_id"
+        },
+        "provider": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/provider"
+        },
+        "grants": {
+          "type": "array",
+          "items": {
+            "$ref": "urn:swarm-kernel:0.1:policy#/$defs/grant"
+          },
+          "maxItems": 32
+        },
+        "depth": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 17
+        },
+        "state": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/lineage_state"
+        },
+        "origin_node": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/node_id"
+        },
+        "admitted_at_ms": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/timestamp_ms"
+        },
+        "activated_at_ms": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/timestamp_ms"
+        },
+        "terminated_at_ms": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/timestamp_ms"
+        },
+        "terminated_reason": {
+          "enum": [
+            "terminated",
+            "removed",
+            "stop_all",
+            "ancestor_terminated",
+            "parent_removed",
+            "never_bound"
+          ]
+        }
+      },
+      "required": [
+        "member_id",
+        "generation",
+        "parent_member_id",
+        "provider",
+        "grants",
+        "depth",
+        "state",
+        "origin_node",
+        "admitted_at_ms"
+      ],
+      "additionalProperties": false
+    },
+    "lineage_member": {
+      "type": "object",
+      "properties": {
+        "member_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/member_id"
+        },
+        "generation": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "parent_member_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/member_id"
+        },
+        "provider": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/provider"
+        },
+        "grants": {
+          "type": "array",
+          "items": {
+            "$ref": "urn:swarm-kernel:0.1:policy#/$defs/grant"
+          },
+          "maxItems": 32
+        },
+        "depth": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 17
+        },
+        "state": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/lineage_state"
+        },
+        "origin_node": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/node_id"
+        },
+        "admitted_at_ms": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/timestamp_ms"
+        },
+        "activated_at_ms": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/timestamp_ms"
+        }
+      },
+      "required": [
+        "member_id",
+        "generation",
+        "parent_member_id",
+        "provider",
+        "grants",
+        "depth",
+        "state",
+        "origin_node",
+        "admitted_at_ms"
+      ],
+      "additionalProperties": false
+    },
+    "proposal": {
+      "type": "object",
+      "properties": {
+        "proposal_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/proposal_id"
+        },
+        "parent_member_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/member_id"
+        },
+        "member_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/member_id"
+        },
+        "provider": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/provider"
+        },
+        "grants": {
+          "type": "array",
+          "items": {
+            "$ref": "urn:swarm-kernel:0.1:policy#/$defs/grant"
+          },
+          "maxItems": 32
+        },
+        "depth": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 17
+        },
+        "request_digest": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/digest"
+        },
+        "launch_digest": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/digest"
+        },
+        "prompt_digest": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/digest"
+        },
+        "replay_key": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/replay_key"
+        },
+        "reasons": {
+          "type": "array",
+          "items": {
+            "enum": [
+              "disabled",
+              "count",
+              "depth",
+              "provider",
+              "rate"
+            ]
+          },
+          "maxItems": 5,
+          "minItems": 1,
+          "uniqueItems": true
+        },
+        "proposal_digest": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/digest"
+        },
+        "state": {
+          "enum": [
+            "pending",
+            "approved",
+            "rejected",
+            "expired",
+            "superseded"
+          ]
+        },
+        "created_at_ms": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/timestamp_ms"
+        },
+        "expires_at_ms": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/timestamp_ms"
+        },
+        "decided_at_ms": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/timestamp_ms"
+        },
+        "decided_by": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/operator_id"
+        },
+        "decision_auth_method": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/auth_method"
+        }
+      },
+      "required": [
+        "proposal_id",
+        "parent_member_id",
+        "member_id",
+        "provider",
+        "grants",
+        "depth",
+        "request_digest",
+        "launch_digest",
+        "prompt_digest",
+        "replay_key",
+        "reasons",
+        "proposal_digest",
+        "state",
+        "created_at_ms",
+        "expires_at_ms"
+      ],
+      "additionalProperties": false
+    },
+    "intent": {
+      "type": "object",
+      "properties": {
+        "intent_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/intent_id"
+        },
+        "swarm_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/swarm_id"
+        },
+        "kind": {
+          "$ref": "#/$defs/intent_kind"
+        },
+        "member_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/member_id"
+        },
+        "generation": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "origin": {
+          "enum": [
+            "spawn",
+            "approve",
+            "apply",
+            "restore",
+            "reset",
+            "placement",
+            "terminate",
+            "remove",
+            "stop_all",
+            "parent_removed",
+            "never_bound",
+            "superseded"
+          ]
+        },
+        "expected_session": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/session_ref"
+        },
+        "binding": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/driver_binding"
+        },
+        "launch_digest": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/digest"
+        },
+        "prompt_digest": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/digest"
+        },
+        "placement": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/placement"
+        },
+        "project_ref": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/opaque_ref"
+        },
+        "publication_digest": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/digest"
+        },
+        "depends_on": {
+          "type": "array",
+          "items": {
+            "$ref": "urn:swarm-kernel:0.1:common#/$defs/intent_id"
+          },
+          "maxItems": 2,
+          "uniqueItems": true
+        },
+        "replay_key": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/replay_key"
+        },
+        "state": {
+          "$ref": "#/$defs/intent_state"
+        },
+        "lease_epoch": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+        },
+        "outcome_unknown": {
+          "type": "boolean"
+        },
+        "issued_at_ms": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/timestamp_ms"
+        },
+        "expires_at_ms": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/timestamp_ms"
+        },
+        "settled_at_ms": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/timestamp_ms"
+        },
+        "reason": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/settlement_reason"
+        }
+      },
+      "required": [
+        "intent_id",
+        "swarm_id",
+        "kind",
+        "origin",
+        "replay_key",
+        "state",
+        "lease_epoch",
+        "outcome_unknown",
+        "issued_at_ms",
+        "expires_at_ms"
+      ],
+      "additionalProperties": false
+    },
+    "member.spawn.params": {
+      "type": "object",
+      "properties": {
+        "swarm_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/swarm_id"
+        },
+        "parent": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/session_ref"
+        },
+        "member_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/member_id"
+        },
+        "provider": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/provider"
+        },
+        "grants": {
+          "type": "array",
+          "items": {
+            "$ref": "urn:swarm-kernel:0.1:policy#/$defs/grant"
+          },
+          "maxItems": 32
+        },
+        "request_digest": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/digest"
+        },
+        "launch_digest": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/digest"
+        },
+        "prompt_digest": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/digest"
+        },
+        "replay_key": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/replay_key"
+        },
+        "operation_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/operation_id"
+        }
+      },
+      "required": [
+        "swarm_id",
+        "parent",
+        "member_id",
+        "provider",
+        "grants",
+        "request_digest",
+        "launch_digest",
+        "prompt_digest",
+        "replay_key",
+        "operation_id"
+      ],
+      "additionalProperties": false
+    },
+    "member.spawn.result": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "outcome": {
+              "const": "admitted"
+            },
+            "member": {
+              "$ref": "#/$defs/lineage_member"
+            },
+            "intent_id": {
+              "$ref": "urn:swarm-kernel:0.1:common#/$defs/intent_id"
+            },
+            "lineage_revision": {
+              "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+            }
+          },
+          "required": [
+            "outcome",
+            "member",
+            "intent_id",
+            "lineage_revision"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "outcome": {
+              "const": "pending"
+            },
+            "proposal": {
+              "$ref": "#/$defs/proposal"
+            }
+          },
+          "required": [
+            "outcome",
+            "proposal"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "member.approve.params": {
+      "type": "object",
+      "properties": {
+        "swarm_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/swarm_id"
+        },
+        "proposal_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/proposal_id"
+        },
+        "proposal_digest": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/digest"
+        },
+        "operation_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/operation_id"
+        }
+      },
+      "required": [
+        "swarm_id",
+        "proposal_id",
+        "proposal_digest",
+        "operation_id"
+      ],
+      "additionalProperties": false
+    },
+    "member.approve.result": {
+      "type": "object",
+      "properties": {
+        "member": {
+          "$ref": "#/$defs/lineage_member"
+        },
+        "intent_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/intent_id"
+        },
+        "lineage_revision": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+        }
+      },
+      "required": [
+        "member",
+        "intent_id",
+        "lineage_revision"
+      ],
+      "additionalProperties": false
+    },
+    "member.reject.params": {
+      "type": "object",
+      "properties": {
+        "swarm_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/swarm_id"
+        },
+        "proposal_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/proposal_id"
+        },
+        "operation_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/operation_id"
+        }
+      },
+      "required": [
+        "swarm_id",
+        "proposal_id",
+        "operation_id"
+      ],
+      "additionalProperties": false
+    },
+    "member.reject.result": {
+      "type": "object",
+      "properties": {
+        "proposal": {
+          "$ref": "#/$defs/proposal"
+        }
+      },
+      "required": [
+        "proposal"
+      ],
+      "additionalProperties": false
+    },
+    "member.terminate.params": {
+      "type": "object",
+      "properties": {
+        "swarm_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/swarm_id"
+        },
+        "scope": {
+          "enum": [
+            "one",
+            "remove",
+            "stop_all"
+          ]
+        },
+        "actor": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/session_ref"
+        },
+        "target_member_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/member_id"
+        },
+        "operation_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/operation_id"
+        }
+      },
+      "required": [
+        "swarm_id",
+        "scope",
+        "operation_id"
+      ],
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "scope": {
+                "const": "one"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "actor",
+              "target_member_id"
+            ]
+          },
+          "else": {
+            "not": {
+              "required": [
+                "actor"
+              ]
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "scope": {
+                "const": "remove"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "target_member_id"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "scope": {
+                "const": "stop_all"
+              }
+            }
+          },
+          "then": {
+            "not": {
+              "required": [
+                "target_member_id"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    "member.terminate.result": {
+      "type": "object",
+      "properties": {
+        "terminated": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "member_id": {
+                "$ref": "urn:swarm-kernel:0.1:common#/$defs/member_id"
+              },
+              "generation": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991
+              },
+              "reason": {
+                "enum": [
+                  "terminated",
+                  "removed",
+                  "stop_all",
+                  "ancestor_terminated"
+                ]
+              }
+            },
+            "required": [
+              "member_id",
+              "generation",
+              "reason"
+            ],
+            "additionalProperties": false
+          },
+          "maxItems": 256
+        },
+        "intents": {
+          "type": "array",
+          "items": {
+            "$ref": "urn:swarm-kernel:0.1:common#/$defs/intent_id"
+          },
+          "maxItems": 512
+        },
+        "lineage_revision": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+        },
+        "policy_revision": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+        }
+      },
+      "required": [
+        "terminated",
+        "intents",
+        "lineage_revision",
+        "policy_revision"
+      ],
+      "additionalProperties": false
+    },
+    "lineage.get.params": {
+      "type": "object",
+      "properties": {
+        "swarm_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/swarm_id"
+        }
+      },
+      "required": [
+        "swarm_id"
+      ],
+      "additionalProperties": false
+    },
+    "lineage.get.result": {
+      "type": "object",
+      "properties": {
+        "policy_revision": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+        },
+        "lineage_revision": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+        },
+        "members": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/lineage_member"
+          },
+          "maxItems": 256
+        },
+        "as_of": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/as_of"
+        }
+      },
+      "required": [
+        "policy_revision",
+        "lineage_revision",
+        "members",
+        "as_of"
+      ],
+      "additionalProperties": false
+    },
+    "member.proposals.params": {
+      "type": "object",
+      "properties": {
+        "swarm_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/swarm_id"
+        },
+        "state": {
+          "enum": [
+            "pending",
+            "approved",
+            "rejected",
+            "expired",
+            "superseded"
+          ]
+        },
+        "cursor": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/cursor"
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 200
+        }
+      },
+      "required": [
+        "swarm_id"
+      ],
+      "additionalProperties": false
+    },
+    "member.proposals.result": {
+      "type": "object",
+      "properties": {
+        "proposals": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/proposal"
+          },
+          "maxItems": 200
+        },
+        "next_cursor": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/cursor"
+        }
+      },
+      "required": [
+        "proposals"
+      ],
+      "additionalProperties": false
+    },
+    "member.reset.params": {
+      "type": "object",
+      "properties": {
+        "swarm_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/swarm_id"
+        },
+        "member_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/member_id"
+        },
+        "expected_session": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/session_ref"
+        },
+        "replay_key": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/replay_key"
+        },
+        "operation_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/operation_id"
+        }
+      },
+      "required": [
+        "swarm_id",
+        "member_id",
+        "expected_session",
+        "replay_key",
+        "operation_id"
+      ],
+      "additionalProperties": false
+    },
+    "member.reset.result": {
+      "type": "object",
+      "properties": {
+        "intent_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/intent_id"
+        }
+      },
+      "required": [
+        "intent_id"
+      ],
+      "additionalProperties": false
+    },
+    "placement.change.params": {
+      "type": "object",
+      "properties": {
+        "swarm_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/swarm_id"
+        },
+        "expected_placement_revision": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+        },
+        "placement": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/placement"
+        },
+        "rebind": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "member_id": {
+                "$ref": "urn:swarm-kernel:0.1:common#/$defs/member_id"
+              },
+              "expected_session": {
+                "$ref": "urn:swarm-kernel:0.1:common#/$defs/session_ref"
+              },
+              "replay_key": {
+                "$ref": "urn:swarm-kernel:0.1:common#/$defs/replay_key"
+              }
+            },
+            "required": [
+              "member_id",
+              "expected_session",
+              "replay_key"
+            ],
+            "additionalProperties": false
+          },
+          "maxItems": 512
+        },
+        "operation_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/operation_id"
+        }
+      },
+      "required": [
+        "swarm_id",
+        "expected_placement_revision",
+        "placement",
+        "rebind",
+        "operation_id"
+      ],
+      "additionalProperties": false
+    },
+    "placement.change.result": {
+      "type": "object",
+      "properties": {
+        "placement_revision": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+        },
+        "intents": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "member_id": {
+                "$ref": "urn:swarm-kernel:0.1:common#/$defs/member_id"
+              },
+              "intent_id": {
+                "$ref": "urn:swarm-kernel:0.1:common#/$defs/intent_id"
+              }
+            },
+            "required": [
+              "member_id",
+              "intent_id"
+            ],
+            "additionalProperties": false
+          },
+          "maxItems": 512
+        }
+      },
+      "required": [
+        "placement_revision",
+        "intents"
+      ],
+      "additionalProperties": false
+    },
+    "driver.intents.params": {
+      "type": "object",
+      "properties": {
+        "swarm_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/swarm_id"
+        },
+        "max": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 64
+        }
+      },
+      "required": [
+        "swarm_id"
+      ],
+      "additionalProperties": false
+    },
+    "driver.intents.result": {
+      "type": "object",
+      "properties": {
+        "intents": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/intent"
+          },
+          "maxItems": 64
+        }
+      },
+      "required": [
+        "intents"
+      ],
+      "additionalProperties": false
+    },
+    "intent_outcome": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "done"
+            },
+            "placement": {
+              "$ref": "urn:swarm-kernel:0.1:common#/$defs/placement"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "refused"
+            },
+            "retryable": {
+              "type": "boolean"
+            },
+            "reason": {
+              "$ref": "urn:swarm-kernel:0.1:common#/$defs/reason"
+            }
+          },
+          "required": [
+            "kind",
+            "retryable",
+            "reason"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "uncertain"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "driver.intent_report.params": {
+      "type": "object",
+      "properties": {
+        "intent_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/intent_id"
+        },
+        "lease_epoch": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "outcome": {
+          "$ref": "#/$defs/intent_outcome"
+        }
+      },
+      "required": [
+        "intent_id",
+        "lease_epoch",
+        "outcome"
+      ],
+      "additionalProperties": false
+    },
+    "driver.intent_report.result": {
+      "type": "object",
+      "properties": {
+        "state": {
+          "enum": [
+            "pending",
+            "done",
+            "failed",
+            "uncertain"
+          ]
+        }
+      },
+      "required": [
+        "state"
+      ],
+      "additionalProperties": false
+    },
+    "intent.resolve.params": {
+      "type": "object",
+      "properties": {
+        "intent_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/intent_id"
+        },
+        "action": {
+          "enum": [
+            "abandon",
+            "retry"
+          ]
+        },
+        "accept_duplicate": {
+          "type": "boolean"
+        },
+        "operation_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/operation_id"
+        }
+      },
+      "required": [
+        "intent_id",
+        "action",
+        "operation_id"
+      ],
+      "additionalProperties": false
+    },
+    "intent.resolve.result": {
+      "type": "object",
+      "properties": {
+        "state": {
+          "enum": [
+            "failed",
+            "pending"
+          ]
+        }
+      },
+      "required": [
+        "state"
+      ],
+      "additionalProperties": false
+    },
+    "intent.list.params": {
+      "type": "object",
+      "properties": {
+        "swarm_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/swarm_id"
+        },
+        "state": {
+          "enum": [
+            "pending",
+            "dispatching",
+            "done",
+            "failed",
+            "uncertain",
+            "cancelled"
+          ]
+        },
+        "member_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/member_id"
+        },
+        "cursor": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/cursor"
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 200
+        }
+      },
+      "required": [
+        "swarm_id"
+      ],
+      "additionalProperties": false
+    },
+    "intent.list.result": {
+      "type": "object",
+      "properties": {
+        "intents": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/intent"
+          },
+          "maxItems": 200
+        },
+        "next_cursor": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/cursor"
+        },
+        "as_of": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/as_of"
+        }
+      },
+      "required": [
+        "intents",
+        "as_of"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "x-methods": {
+    "member.spawn": {
+      "since": "0.3",
+      "roles": [
+        "driver"
+      ]
+    },
+    "member.approve": {
+      "since": "0.3",
+      "roles": [
+        "operator"
+      ]
+    },
+    "member.reject": {
+      "since": "0.3",
+      "roles": [
+        "operator"
+      ]
+    },
+    "member.terminate": {
+      "since": "0.3",
+      "roles": [
+        "operator",
+        "driver"
+      ]
+    },
+    "lineage.get": {
+      "since": "0.3",
+      "roles": [
+        "operator",
+        "driver"
+      ]
+    },
+    "member.proposals": {
+      "since": "0.3",
+      "roles": [
+        "operator",
+        "driver"
+      ]
+    },
+    "member.reset": {
+      "since": "0.3",
+      "roles": [
+        "operator"
+      ]
+    },
+    "placement.change": {
+      "since": "0.3",
+      "roles": [
+        "operator"
+      ]
+    },
+    "driver.intents": {
+      "since": "0.3",
+      "roles": [
+        "driver"
+      ]
+    },
+    "driver.intent_report": {
+      "since": "0.3",
+      "roles": [
+        "driver"
+      ]
+    },
+    "intent.resolve": {
+      "since": "0.3",
+      "roles": [
+        "operator"
+      ]
+    },
+    "intent.list": {
+      "since": "0.3",
+      "roles": [
+        "operator",
+        "driver"
+      ]
+    }
+  }
+}

@@ -155,6 +155,62 @@
       "required": ["message_id", "from_member_id", "to_member_id", "thread_id", "summary", "body", "admitted_at_ms", "delivery"],
       "additionalProperties": false
     },
+    "proposal_id": { "x-since": "0.3", "type": "string", "pattern": "^prop_[0-7][0-9A-HJKMNP-TV-Z]{25}$" },
+    "intent_id": { "x-since": "0.3", "type": "string", "pattern": "^int_[0-7][0-9A-HJKMNP-TV-Z]{25}$" },
+    "transition_id": { "x-since": "0.3", "type": "string", "pattern": "^trn_[0-7][0-9A-HJKMNP-TV-Z]{25}$" },
+    "replay_key": {
+      "x-since": "0.3",
+      "description": "Stable native-effect key of a lifecycle intent (SPEC §14.7).",
+      "$ref": "#/$defs/idempotency_key"
+    },
+    "opaque_ref": {
+      "x-since": "0.3",
+      "description": "Opaque plugin-side reference (Project, Workspace, worker or settlement item); never a path or label. Same pattern as shadow.json opaque_ref.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9._:-]+$"
+    },
+    "placement": {
+      "x-since": "0.3",
+      "type": "object",
+      "properties": {
+        "project_ref": { "$ref": "#/$defs/opaque_ref" },
+        "workspace_ref": { "$ref": "#/$defs/opaque_ref" }
+      },
+      "required": ["project_ref", "workspace_ref"],
+      "additionalProperties": false
+    },
+    "authority": { "x-since": "0.3", "enum": ["native", "kernel"] },
+    "native_mode": { "x-since": "0.3", "enum": ["off", "shadow"] },
+    "auth_method": { "x-since": "0.3", "enum": ["token", "token+passphrase"] },
+    "lineage_state": { "x-since": "0.3", "enum": ["admitted", "active", "terminated"] },
+    "settlement_reason": {
+      "x-since": "0.3",
+      "description": "Reasons the kernel records when it settles deliveries or intents (SPEC §14.13).",
+      "enum": ["member_terminated", "switch_abandoned", "downgraded", "superseded", "expired", "never_bound", "dependency_failed"]
+    },
+    "handback_id": {
+      "x-since": "0.3",
+      "description": "Hand-back record ID; an offline downgrade's receipt ID is the same value (SPEC §12.5, §14.10).",
+      "type": "string",
+      "pattern": "^hbk_[0-7][0-9A-HJKMNP-TV-Z]{25}$"
+    },
+    "as_of": {
+      "x-since": "0.3",
+      "description": "Provenance of a 0.3 read result, read in the same transaction (SPEC §14.11).",
+      "type": "object",
+      "properties": {
+        "mode_revision": { "$ref": "#/$defs/uint53" },
+        "policy_revision": { "$ref": "#/$defs/uint53" },
+        "lineage_revision": { "$ref": "#/$defs/uint53" },
+        "placement_revision": { "$ref": "#/$defs/uint53" },
+        "driver_epoch": { "$ref": "#/$defs/uint53" },
+        "read_at_ms": { "$ref": "#/$defs/timestamp_ms" }
+      },
+      "required": ["mode_revision", "policy_revision", "lineage_revision", "placement_revision", "driver_epoch", "read_at_ms"],
+      "additionalProperties": false
+    },
     "empty": { "type": "object", "properties": {}, "additionalProperties": false }
   }
 }

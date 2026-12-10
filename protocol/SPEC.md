@@ -1,8 +1,8 @@
 # Swarm Kernel Protocol — Specification
 
-- Version: **0.1-draft** (`MAJOR.MINOR` = `0.1`); §13 drafts **0.2** (shadow comparison). Not yet stable: any change before 1.0 may break compatibility, but every change bumps MINOR and updates the vectors.
+- Version: **0.1-draft** (`MAJOR.MINOR` = `0.1`); §13 drafts **0.2** (shadow comparison); §12.4–§12.5 and §14 draft **0.3** (kernel-primary, ADR 261209-140000). Not yet stable: any change before 1.0 may break compatibility, but every change bumps MINOR and updates the vectors.
 - Owner: Kernel Lead. Changes go through a QUESTION or CHALLENGE to the Lead first (see `kernel/AGENTS.md`, "Protocol and interfaces").
-- Normative sources: ADR 261208-034149 (identity and authorization), 261208-034150 (transport and wire), 261208-034151 (delivery and ledger), 261208-034152 (driver and operations). If this file and an ADR disagree, the ADR wins; report the conflict to the Lead.
+- Normative sources: ADR 261208-034149 (identity and authorization), 261208-034150 (transport and wire), 261208-034151 (delivery and ledger), 261208-034152 (driver and operations); for 0.3 also 261208-201500 (Operator authentication) and 261209-140000 (phase 3, kernel-primary). If this file and an ADR disagree, the ADR wins; report the conflict to the Lead.
 - Layout: `SPEC.md` (this file), `schema/` (JSON Schema 2020-12, one file per message family), `vectors/` (conformance vectors; see §10).
 
 The keywords MUST, MUST NOT, SHOULD and MAY are used as in RFC 2119. Sections marked **TBD (owner)** are to be filled by the named owner through a reviewed change. Until then, implementations MUST treat the behaviour as unsupported and reject it.
@@ -18,6 +18,8 @@ Version 0.1 covers a single node with local IPC. It defines:
 - message admission and query;
 - the driver lease cycle;
 - events.
+
+Version 0.2 adds shadow comparison (§13). Version 0.3 adds the kernel-primary authority: Operator passphrase grants (§12.4–§12.5), the per-Swarm authority record and switch fence, kernel-owned member lifecycle, lifecycle intents and the authoritative reads (§14). Each version is the previous one plus its sections; §14.1 gives the negotiation rules.
 
 It reserves, without defining:
 
@@ -465,10 +467,107 @@ The form is `swarm-kernel [--home <absolute path>] <command> [<subcommand>] [opt
 | `swarm-kernel principal list` | Prints `{"principals": [{"principal_id", "kind", "operator"?, "scopes", "revoked"}]}` in creation order; never tokens or hashes |
 | `swarm-kernel status` | Prints `{"running": <bool>, "versions", "kernel_instance_id"?, "pid"?}`; see below |
 | `swarm-kernel version` | Prints `{"version", "protocol_versions"}` |
+| `swarm-kernel operator passphrase set --id <op_id>` | 0.3 (§12.4). Only when the operator has no passphrase. Reads the new passphrase twice, shows a new recovery code once on the terminal, writes both hashes and an audit event. Prints `{"principal_id", "passphrase_set": true}` |
+| `swarm-kernel operator passphrase change --id <op_id> [--new-recovery-code]` | 0.3. Reads the current passphrase (subject to backoff), then the new one twice. Keeps the recovery code unless `--new-recovery-code`. Audited |
+| `swarm-kernel operator passphrase recover --id <op_id>` | 0.3. Reads the recovery code (subject to backoff), then a new passphrase twice; replaces both hashes, shows a new recovery code, deletes the operator's unconsumed grants. Audited as `recovered` |
+| `swarm-kernel operator passphrase status --id <op_id>` | 0.3. Prints `{"principal_id", "passphrase_set", "failures", "next_attempt_at"?}`; never a hash |
+| `swarm-kernel operator approve --request <path> [--receipt <path>] [--ttl-seconds <n>]` | 0.3. Issues one grant for the request (§12.4). Needs a running kernel. Prints `{"grant_id", "expires_at"}` |
+| `swarm-kernel swarm downgrade --request <path> --receipt <path>` | 0.3. Offline downgrade (§12.5). Needs the kernel stopped. Prints the hand-back record (§14.10) |
+| `swarm-kernel swarm receipt show --receipt-id <id>` | 0.3. Prints a hand-back record (§14.10) and its consumption state without consuming it |
+| `swarm-kernel swarm receipt consume --receipt-id <id> --swarm <swarm_id> --operation-id <op> --digest <d> --consumer-operation-id <c>` | 0.3. Consumes a hand-back record once per consumer operation and prints it (§12.5) |
 
 - The `principal` commands work whether or not `serve` is running: they write through the store's own transactions. They never migrate the schema while another process holds the lock. If the store has an older schema, the command takes the lock, migrates and proceeds; if `serve` holds the lock, the command fails and says the kernel must be stopped to upgrade.
 - `status` creates nothing. `running` is true exactly when another process holds the instance lock, tested with a non-blocking lock attempt on an existing `lock` file; an absent home or lock file means `running: false`. `versions` comes from the binary. `kernel_instance_id` and `pid` are printed only when `running` is true and `discovery.json` passes the §11 checks. An invalid home exits non-zero. `status` connects to nothing and never prints the secret.
 - Windows: `serve` exits with an "unsupported platform" error until the platform crate provides named pipes and ACL checks. The other commands work.
+- The `operator passphrase`, `operator approve` and `swarm downgrade` commands are Unix-only and fail closed elsewhere (§12.4). There is no command that removes a passphrase or resets it with only the operator token: the only way out is `principal revoke` and `principal create`, which is audited and restarts phase-3 evidence under the new principal.
+
+### 12.4 Operator passphrase and grants (version 0.3, draft)
+
+Sources: `kernel/docs/phase3-operator-passphrase.md` (16c3ef1, revision 16fa6b7) with the Lead rulings in its §7 and §9, ruling #761, and ADR 261209-140000 §2. ADR 261208-201500 calls the grant an "operator session"; there is no session, only single-request grants.
+
+**Model.** The plugin writes the exact kernel request it will send into a request file. The human runs `operator approve` (§12.3) in a host terminal. The CLI verifies the passphrase and writes a **grant** bound to that request. The plugin then sends the unchanged request; the kernel matches the grant by digest and consumes it before executing. No secret crosses plugin RPC or the socket, and no wire method creates, reads or removes a passphrase or a grant.
+
+**Stored records** (in `ledger.sqlite3`; never returned by any method or command, never logged):
+
+- Per operator: the Argon2id PHC string of the passphrase, the Argon2id PHC string of the recovery code, a record `format` (1), and set/changed times.
+- One kernel-wide attempt counter: consecutive `failures` and `next_attempt_at` (wall-clock ms). One counter covers every operator.
+- Grants: `grant_id` (`grt_` + 64 hex chars of 256 random bits; not a bearer secret, nothing presents it), `principal_id`, `node_id`, `kernel_instance_id`, `kind` (`operation` or `read`), `method` (`operation`) or the read method set (`read`), `swarm_id`, `operation_id` and `request_digest` (`operation` only), `issued_at`, `expires_at`, `consumed_at`.
+- Revoking or rotating an operator deletes its passphrase record and all of its grants in the same transaction; a rotated operator must set a passphrase again.
+
+**Argon2id.** Parameters m = 131,072 KiB, t = 3, p = 1, a 16-byte random salt, constant-time verification. A stored hash whose parameters are below the floor (m ≥ 65,536 KiB, t ≥ 2) is treated as corrupt and never verifies. Verification runs only in the CLI process, never in `serve`.
+
+**Passphrase input.**
+
+- Read only from the controlling terminal with echo off, never from stdin, arguments or the environment; without a terminal the command fails with `no_terminal`. This is a guard against accidental scripting, not a security boundary.
+- Unix only. On other platforms every command that reads a passphrase or recovery code fails closed with `unsupported_platform`.
+- 12 to 1,024 bytes of UTF-8, not normalized; one trailing `\n` or `\r\n` is stripped. Buffers are zeroed after use (best effort).
+- On Linux the process marks itself non-dumpable before reading a secret.
+- Recovery code: 20 random bytes, base32 in groups, shown once on the terminal (never on stdout) when the passphrase is set, stored only as an Argon2id hash. The human keeps it off the host.
+
+**Backoff** (applies to `approve`, `change`, `recover` and `swarm downgrade`):
+
+- The first 3 consecutive failures have no delay. After failure n > 3, `next_attempt_at` = now + min(2^(n−3) s, 60 s). An attempt before then fails with `backoff` and the remaining time, without reading a secret. There is no permanent lockout; a success resets the counter.
+- A wrong passphrase, a wrong recovery code and a missing or corrupt hash produce the same message and the same audit event. One invocation is one attempt; the CLI never retries.
+
+**Request digest.** `request_digest` = `"sha256:"` + hex(SHA-256(C({"method": m, "params": p}))), where C is the canonical JSON of RFC 8785 restricted to I-JSON integers (the protocol has no floating-point values): object members sorted by UTF-16 code units, no insignificant whitespace, strings in the RFC 8785 escaping. `params` are exactly the params the plugin will send.
+
+**Grant rules.**
+
+- **Lifetime:** `--ttl-seconds` defaults to 300 and is at most 900. The kernel denies a grant when its clock is before `issued_at` (issued in the future) or when `expires_at − issued_at` exceeds 900 s, whatever wrote the row. Expiry uses the kernel's wall clock; a backward clock step can extend a grant by the size of the step (documented under R1).
+- **Consume first:** an `operation` grant is consumed in its own committed transaction before the operation executes, and stays consumed whatever the outcome (including `invalid_params` and `conflict`). A failed operation needs a new approval. A retry of an `operation_id` whose operation already committed returns the stored result (§7.1) and needs no grant.
+- **Read grants** are multi-use until expiry (at most 900 s) and cover a closed method set for one Swarm: `shadow.report`, `shadow.windows`, `shadow.stages` (ruling #761). A read grant never authorizes a write or any other method.
+- **Message reads are not gated** (Lead ruling #953). The Operator's `message.get` and `message.list` are token-only on every Swarm: the Feed is a continuously used view, and gating reads gives no confidentiality under R1, because a same-user process can read `ledger.sqlite3` directly. Member-level filtering (ATK-015) stays, through the Driver-attested `viewer` rule (§7.1, §14.11). Residual: any holder of the operator token reads every message of its Swarms.
+- **Binding:** a grant is valid only for its principal, on its `node_id`, under the current `kernel_instance_id`. `serve` deletes every grant of earlier instances at start, with one audit event carrying the count, so a restart always needs a fresh approval.
+- **Uniform deny:** a missing, mismatched, expired, consumed, future-issued, over-long or foreign-instance grant gets the same error: `forbidden` with `data.reason: "approval_required"` (0.3 sessions; bare `forbidden` in lower sessions). It never says which check failed.
+
+**When a request needs a grant** (the gated methods):
+
+| Swarm authority (§14.2) | Gated methods | Applies to |
+|---|---|---|
+| Any | `swarm.mode.begin` (both directions), `swarm.reconcile` | Every operator |
+| `kernel` | `policy.commit`, `member.approve`, `member.terminate` with scope `remove` or `stop_all`, `placement.change`, `delivery.resolve`, `intent.resolve` | Every operator, with or without a passphrase. An operator without a passphrase cannot perform them |
+| Managed `native` (`mode_revision` > 0, §14.2) | `policy.commit`, `delivery.resolve`, `intent.resolve`; the shadow methods as for never-switched `native` | Every operator, as for `kernel` |
+| Never-switched `native` | `swarm.register`, `policy.commit`, `delivery.resolve`, `shadow.window.open`, `shadow.window.close`, `shadow.window.discard`; reads `shadow.report`, `shadow.windows`, `shadow.stages` | Only operators that have a passphrase. Operators without one behave exactly as in 0.1 and 0.2 |
+
+`member.reject`, `swarm.mode.settle`, `swarm.mode.commit`, `swarm.mode.abort` (bound to a gated `swarm.mode.begin`, §14.9), `swarm.handback.consume` (bound by digest to a committed downgrade, §14.10), `member.reset` (Lead ruling #953: it only re-creates a session from an approved launch digest; token-only and audited, a same-user reset is a DoS residual under R1), `driver.attach`, the Operator's `message.get` and `message.list` (below) and the reads `swarm.mode.get`, `swarm.list`, `operation.lookup`, `swarm.handback.get`, `lineage.get`, `member.proposals`, `intent.list`, `capability.check` and `swarm.status` are not gated.
+
+**Check order** for a gated request: role authorization (§7.1), then the grant lookup and consumption, then resource checks. A missing grant reveals nothing about the resource.
+
+**Recording.** Every gated operation records `auth_method` (`token` or `token+passphrase`) and `grant_id` on the committed record (policy revision, window, transition, approval, resolution) and in its audit event. Only `token+passphrase` counts as phase-3 evidence. Window records and the phase-3 evidence views return `auth_method`.
+
+**Audit events** (identifiers only; never passphrases, recovery codes, hashes or salts): `operator.passphrase.set`, `.changed`, `.recovered` (with `recovery_code_rotated`); `operator.passphrase.failed` (`command`, `failures`); `operator.grant.issued` (`grant_id`, `principal_id`, `node_id`, `kind`, `method`, `swarm_id`, `operation_id`, `request_digest`, `expires_at`); `operator.grant.consumed` (`grant_id`, outcome); `operator.grant.purged` (new `kernel_instance_id`, count).
+
+**Request file** (read by `operator approve`): opened without following a symlink, owner-only, at most 64 KiB of I-JSON: `{"format": 1, "operator": <op_id>, "kind": "operation" | "read", "method": <string>, "params": <object>, "receipt": <absolute path>?}`. Unknown members are rejected. `method` must be a gated method of the kind. For `operation`, `params` must carry `operation_id`. For `read`, `method` is one method of the read set and `params` is `{"swarm_id"}`; the grant covers the read set for that Swarm and nothing else. The summary shown to the human is derived by the CLI from `method` and `params` only: operator, method, Swarm, operation ID, expected revisions, digests and, for `swarm.mode.begin`, the target authority, the import list and the confirmed expected-difference codes.
+
+**`operator approve` steps.** (1) Read and validate the request file. (2) Require a running kernel (`status` logic and discovery); otherwise fail with `kernel_not_running`; record its `node_id` and `kernel_instance_id`. (3) Show the summary. (4) Apply backoff, read and verify the passphrase. (5) In one transaction: check the operator is not revoked and its credential epoch is unchanged, insert the grant, reset the counter, append `operator.grant.issued`. (6) Write the receipt exclusively and owner-only: `{"operationId", "digest", "grantId"}` (the phase-2 receipt plus `grantId`); if that fails, delete the grant in a second transaction and exit non-zero. (7) Print `{"grant_id", "expires_at"}`.
+
+### 12.5 Offline downgrade (version 0.3, draft)
+
+ADR 261209-140000 §6.7 item 2 and §10 Q2-A. When the kernel cannot answer, the human stops `serve` and runs `swarm downgrade` (§12.3). The kernel-home lock proves only that `serve` is stopped, not that the Driver stopped, so the plugin must already have stopped and drained its own Driver path for the Swarm before using the receipt.
+
+**Transaction.** The command:
+
+1. Takes the instance lock (§12.1). If `serve` holds it, it fails with `kernel_running`: an online downgrade uses `swarm.mode.begin` instead.
+2. Reads the request file (as in §12.4, `kind: "operation"`, `method: "swarm.downgrade"`, params as below), shows the summary, applies backoff and verifies the passphrase of `operator` directly against the store. This is the offline counterpart of `operator approve`; no grant row is written, and the audit records `auth_method: "token+passphrase"` with `offline: true`. The operator must not be revoked. (The token is not needed: the request is not sent over a socket, and the passphrase is the stronger credential.)
+3. In one store transaction:
+   - compares and swaps: the Swarm's `authority` must be `kernel`, and `mode_revision`, `policy_revision`, `lineage_revision`, `placement_revision` and `driver_epoch` must equal the request's expected values; otherwise `conflict` and nothing changes;
+   - closes admission and leasing for the Swarm, revokes the attachment and advances `driver_epoch` (§14.2); every lease and report of the earlier epoch is invalid when `serve` restarts;
+   - settles every non-terminal delivery of the Swarm: `queued` → `failed` with reason `downgraded`; `dispatching` → `uncertain`; `uncertain` stays. No delivery is handed to the native path;
+   - settles every non-terminal lifecycle intent (§14.7): `pending` → `failed` `downgraded`; `dispatching` → `uncertain`; `uncertain` stays;
+   - closes pending spawn proposals as `superseded`;
+   - sets `authority: native` with the requested `native_mode` (`off` or `shadow`) and raises `mode_revision`;
+   - writes the audit events and the **hand-back record** of §14.10 (`offline: true`), whose `handback_id` is the receipt ID.
+4. Writes the receipt file exclusively, owner-only: `{"format": 1, "receipt_id", "swarm_id", "operation_id", "handback_digest"}`. If writing fails, the committed downgrade stands; `swarm receipt show` recovers it.
+
+**Request params** (`swarm.downgrade`): `swarm_id`, `operation_id`, `native_mode` (`off` | `shadow`), `expected_mode_revision`, `expected_policy_revision`, `expected_lineage_revision`, `expected_placement_revision`, `expected_driver_epoch`. The same `operation_id` re-run after a commit prints the stored record and changes nothing.
+
+**Consumption.** The plugin never trusts the receipt file alone. The pinned CLI needs no secret for these steps:
+
+- `swarm receipt show --receipt-id <id>` prints the whole hand-back record (§14.10) and its consumption state without changing anything.
+- `swarm receipt consume --receipt-id <id> --swarm <swarm_id> --operation-id <downgrade op> --digest <handback_digest> --consumer-operation-id <c>` runs the `swarm.handback.consume` transaction (§14.10) under the store's lock: the first consume records `c`; a retry with the same `c` prints the same result again, so a reply lost after the commit is recovered by retrying the same consume; another `c`, an unknown ID, or a mismatched Swarm, operation or digest fails non-zero and changes nothing. It works with `serve` stopped or running.
+- The plugin aligns its policy, lineage, pending archives and Stop All policy with the record before it re-enables any native path, so that a stale saved configuration cannot revive retired members. The offline transaction never starts a Driver effect.
+
+**After restart.** `serve` honours the committed authority record: the Swarm is `native`, every kernel-primary method for it is refused (§14.2), and nothing settled by the downgrade is replayed. A store whose integrity cannot be verified makes the command fail (`corrupt_store`) and changes nothing. Tampering with the store by a same-user process is the R1 residual.
 
 ## 13. Shadow comparison (version 0.2, draft)
 
@@ -571,3 +670,357 @@ Defaults, configurable per kernel home:
 ### 13.8 Stage flow
 
 The normative stage-flow table and its rules are in `stage-flow.md` beside this file. It defines, per operation: the allowed stages, the first stage, the next stage or `closed` for each (last stage, `native.outcome`), the deadline source of each implied stage, and how the kernel derives `stage_not_allowed`, `attempt_closed` and `missing`. In particular, every stage the table implies for an attempt is tracked on its own, including interior stages and stages before the first recorded row; each is `missing` after its own deadline plus the late threshold, and no later or terminal row suppresses it.
+
+## 14. Kernel-primary (version 0.3, draft)
+
+Status: draft for phase 3 (ADR 261209-140000, accepted ee08764; human decisions Q1–Q4 all A). Sources: the passphrase design (16c3ef1, 16fa6b7), the member-lifecycle design `kernel/docs/phase3-member-lifecycle.md` (a0a7113, rulings in its §8), the switch inventory `kernel/docs/phase3-switch-inventory.md` and threat-model entries ATK-019 to ATK-042. Schemas: `schema/authority.json` (§14.2, §14.9, §14.11), `schema/lifecycle.json` (§14.4–§14.8), and additions marked `x-since: "0.3"` in `common.json`, `policy.json` (`spawn_policy`, `plan`), `session.json` (`intent_id`), `driver.json` (reconcile `intents`), `events.json` (`lifecycle.available`), `message.json` (`as_of`) and `error.json` (`error_v0_3`). Gating is not expressed in schemas.
+
+In a `kernel`-authority Swarm the kernel decides and records; the plugin, as the authenticated Driver, performs the native effects (delivering prompts, creating and archiving sessions) only on kernel decisions. Where the two diverge, the kernel record wins and the divergence stays visible.
+
+### 14.1 Version 0.3
+
+- Version 0.3 is 0.2 plus §12.4, §12.5 and this section. A kernel that implements it offers `["0.1", "0.2", "0.3"]` and selects the highest common version (§5).
+- In a session negotiated at 0.1 or 0.2:
+  - the methods of this section are unknown methods (§4: `protocol_error`, then close);
+  - every request that names a Swarm whose authority is `kernel` gets `forbidden` (no `data`), whatever the method: a lower client cannot follow the 0.3 rules (intents, attachment, member state). This includes drivers and observers;
+  - Swarms whose authority is `native` behave exactly as in 0.1 and 0.2, except that operators that have a passphrase need grants for the methods in §12.4.
+- In a 0.3 session, every 0.1 and 0.2 rule applies unchanged to `native`-authority Swarms. For `kernel`-authority Swarms, the rules below replace or extend them where they say so.
+- A client that needs kernel-primary MUST offer only `["0.3"]` and treat any other outcome as "kernel-primary unavailable" for those Swarms.
+- The driver capability `lifecycle` (§5) is accepted in 0.3; `idempotent_lifecycle` is new in 0.3 (§14.7). `consumed` and `withdraw` stay unaccepted.
+- **Error data.** In 0.3 sessions, `forbidden`, `conflict` and `invalid_params` MAY carry `data: {"reason": <string>}`. Errors produced by the rules of this section MUST carry a reason from the closed enums of §14.13. Errors produced by 0.1/0.2 rules may omit it. Lower sessions never receive `data` on these codes. Schema: `error.json#/$defs/error_v0_3` for 0.3 sessions; the root of `error.json` stays the 0.1/0.2 error object.
+
+### 14.2 Swarm authority record, lookup and Driver attachment
+
+Each registered Swarm has one persisted authority record:
+
+| Field | Meaning |
+|---|---|
+| `authority` | `native` (Paseo decides; the plugin's `off` or `shadow`) or `kernel` (`kernel_primary`) |
+| `native_mode` | `off` or `shadow`, as last recorded by a switch; informational. The kernel does not track off↔shadow changes |
+| `mode_revision` | Unsigned; 0 for a Swarm that was never switched; +1 per committed switch or downgrade. A revision above 0 marks a **managed** Swarm (ADR §6.7 item 3) |
+| `transition` | Absent, or the open switch (§14.9) |
+| `driver_epoch` | Unsigned; advanced by every accepted `driver.attach`, every switch commit and every downgrade (online or offline) |
+| `worker_generation` | The highest `worker_generation` accepted by `driver.attach` for this Swarm |
+| `placement_revision`, `placement` | §14.8 |
+
+Newly registered Swarms start `native`, `off`, revision 0. Rows of Swarms registered before 0.3 are created on migration with the same values.
+
+**Managed native Swarms** (`authority: native`, `mode_revision` > 0, that is, after a downgrade): the native path decides, and the kernel refuses every Driver admission, binding, lease and report method for the Swarm (`session.bind`, `message.send`, `driver.lease`, `driver.report`, `driver.intents`, `driver.intent_report`, `driver.reconcile` and `driver.occupancy` entries, `member.*`) from every protocol version: `forbidden` in lower sessions, `conflict` / `not_kernel_primary` in 0.3. A retained Driver credential therefore cannot open a parallel kernel path after a rollback. Operator reads stay available (message reads token-only, shadow reads as §12.4), and so do `delivery.resolve` and `intent.resolve` for work the downgrade left `uncertain`. Never-switched Swarms (revision 0) keep the full 0.1/0.2 behaviour.
+
+**`swarm.mode.get`** (operator, driver). Params: `swarm_id`. Result: the record, plus `policy_revision`, `lineage_revision` and the last committed transition (`transition_id`, `operation_id`, `from`, `to`, `committed_at`, `auth_method`). Not gated; no message content.
+
+**Registration refs** (0.3). `swarm.register` takes an optional `registration`: `{project_ref, workspace_ref, team_title}` (opaque Paseo Project and Workspace references and the human-readable team title, 1–240 bytes as `thread_title`; no paths). They are recorded with the Swarm and never interpreted. Swarms registered without them, including every Swarm registered before 0.3, simply lack them. A natural-key hit does not change recorded refs.
+
+**`swarm.list`** (operator; read-only, never creates). Params: `team_id?`, `cursor?`, `limit?` (default 50, at most 200). Lists the Swarms in the caller's scopes, oldest first: `{swarm_id, project_id, team_id, registration?, registration_revision, registered_at, authority, native_mode, mode_revision, policy_revision, lineage_revision}`. It is the bootstrap view for a host that lost both local control records (ADR §6.7 item 3). The kernel never matches a host to a Swarm: neither a single result nor a matching title is proof, and `swarm.register` is never used for recovery. The human chooses, through `swarm.reconcile`.
+
+**`swarm.reconcile`** (operator; gated on every Swarm, whatever its authority). Params: `swarm_id`, `node_id` (must equal this kernel's node, else `conflict` / `revision_mismatch`), `installation_ref` (an opaque reference to the plugin installation and daemon home making the claim; recorded), `expected_registration_revision`, `expected_mode_revision`, `host_scope` (`{project_ref, workspace_ref, team_title?}`, the local Project and Workspace scope the plugin presents), `operation_id`. Being gated, the grant binds all of these canonical params to the human's choice. Records `host_scope` as the Swarm's `registration` and raises `registration_revision`, with an audit event naming the operator, the old and new refs and `auth_method`. It changes no authority, mode, policy, lineage, delivery or intent state. A stale expected revision gets `conflict` / `revision_mismatch`. The reconciliation is persisted as an audit record and its result is recoverable by `operation.lookup` with the original `operation_id`. Result: `{registration_revision, reconciled_at}`. Registration refs that were never recorded are returned as absent by `swarm.list` and must be shown as unknown, never inferred from the checkout. The plugin re-reads `swarm.mode.get` after reconciling and keeps the Swarm blocked until its own control records are restored from that state.
+
+**`operation.lookup`** (operator, driver). Params: `method`, `operation_id`. Result: `{"status": "committed", "params_digest", "result"}` or `{"status": "absent"}`, for the caller's own principal (§7.1 scope). `params_digest` is the request digest of §12.4 over the committed params. A host that lost a reply learns whether its original operation committed without re-sending it. Not gated; the stored result carries no message content beyond what the original result carried.
+
+**Driver attachment: the execution permit** (ADR §6.7 item 1; Lead rulings #953 and #969, which replace the shared/exclusive permits of #945). Each `kernel` Swarm has at most one attached Driver connection, and only that connection may perform or report native effects for it. The plugin serializes effects within its worker; the single attachment excludes other workers.
+
+- **`driver.attach`** (driver). Params: `swarm_id`, `worker_generation` (unsigned, at most 2^53−1), `expected_mode_revision`, `operation_id`. Result: `{driver_epoch, mode_revision}`.
+  - Only for a `kernel` Swarm without an open transition, except that during a `draining_out` transition (§14.9) a worker may reattach to settle the frozen manifest: otherwise `conflict` / `not_kernel_primary` or `transition_in_progress`. A different `mode_revision` gets `conflict` / `revision_mismatch`.
+  - **Worker generation.** The kernel persists the highest `worker_generation` it has accepted for the Swarm. A lower one gets `conflict` / `stale_worker` and an audit event. An equal one reattaches the same worker after a reconnect; a higher one is a new worker and is recorded as the new highest. The plugin derives it from a host-local counter it increments at every worker start (P3-4). A same-user process can forge a higher generation (R1); the target is workers lingering after a plugin reload.
+  - Each accepted attach advances `driver_epoch` and makes the calling connection the Swarm's only attached connection, revoking the previous one.
+- **Attached-only methods.** For a `kernel` Swarm, these are accepted only on the attached connection at the current `driver_epoch`: `session.bind`, `message.send`, `message.get` and `message.list` with `viewer`, `driver.lease`, `driver.intents`, `member.spawn`, `member.terminate` scope `one`, `capability.check`, and the per-claim reports `driver.report` and `driver.intent_report`. On any other connection they get `conflict` / `not_attached`, or `attachment_revoked` when this connection's attachment was superseded. Entries of `driver.reconcile` and `driver.occupancy` for a `kernel` Swarm from any other connection are ignored (reconcile lists them in `stale_sessions`).
+- **Revocation.** When the attached connection closes, or its attachment is superseded (a new attach, a switch commit, a downgrade), every delivery and intent lease issued to it is treated as lapsed at once: a may-have-run effect becomes `uncertain`, or returns to `queued`/`pending` with `outcome_unknown`, according to the lease's recorded capability (§7.1 lapse rule, §14.7). Nothing is re-issued without that flag. A reconnect never revives a lease.
+- **Old epochs.** A report or bind for a lease issued under an older `driver_epoch` gets `conflict` / `epoch_advanced`; the claim stays `uncertain` (or `queued`/`pending` with `outcome_unknown`) for the late evidence of `driver.reconcile` from the attached connection, or for `delivery.resolve` / `intent.resolve`.
+- A wedged but connected attached worker keeps its leases until the lease TTL or until a switch commit revokes it; it cannot block a switch, because commit revokes the attachment and lapses its leases.
+
+**Admission gate.** While `authority` is `native`, the methods of §14.6–§14.8 and `driver.attach` get `conflict` / `not_kernel_primary`. While a transition is open (§14.9), new admissions get `conflict` / `transition_in_progress`: `message.send`, `member.spawn`, `member.approve`, `policy.commit`, `member.reset`, `placement.change`.
+
+### 14.3 Effective membership and member state
+
+For a `kernel`-authority Swarm:
+
+- **Effective membership** is the committed policy together with the non-terminated lineage members (§14.4). Authorization (ADR 034149 §3) uses it as one snapshot: a lineage member is `MemberOrigin::Generated { parent, grants }`; its own grants are its stored `grants`, narrowed along its ancestor chain at each check (a configured link through its Role's grants, a generated link through its own grants). The committed policy never gains synthetic Roles.
+- **Member state comes only from** the kernel's policy, its lineage and `session.bind` by the attached Driver (§14.2). `driver.occupancy` and `driver.reconcile` occupancy are concurrency inputs only, never member state. Shadow facts and observations are never read (§14.12).
+- **Recipients and targets.** A `message.send` recipient must be a policy member or an `active` lineage member; an `admitted` or `terminated` lineage member, or an unknown ID, gets `not_found`. A recipient with no current session is queued as in 0.1 and waits for a lease. The same rule applies to the lease-time re-check (§7.1): a recipient or sender that is now `terminated` follows the authorization-loss rule of §8, with reason `member_terminated`.
+- **Senders.** The `from` session must be current and belong to a policy member or an `active` lineage member.
+
+**`session.bind` (0.3, `kernel` Swarms).** Replaces §7.1 rule 1:
+
+- `intent_id` is required: the bind must complete a `dispatching` `create`, `reset` or `rebind` intent leased to the attached connection at the current `driver_epoch` for that member and generation (§14.2, §14.7). Otherwise `conflict` / `intent_required` or `intent_stale`. A plain bind, a hook or a label never registers an epoch. (The switch imports existing sessions through `swarm.mode.commit` bindings instead, §14.9.)
+- The member must be a policy member or a non-terminated lineage member of the generation the intent names; otherwise `not_found`.
+- The first bind of an `admitted` member makes it `active` and raises `lineage_revision`, in the same transaction as the new epoch and the intent's `done`.
+- Binds and terminations are serialized by the store's single writer; each transaction re-reads the member state. A bind after a termination gets `not_found`; a termination after a bind revokes the new epoch.
+
+### 14.4 Lineage
+
+A lineage member is a generated member that is not in the committed policy. Fields: `member_id`, `generation` (1 for the first lineage record of that `member_id` in the Swarm, +1 for each reuse after termination), `parent_member_id`, `provider`, `grants` (at most 32, policy grant format), `depth` (1 + the parent's depth; configured members have depth 0; derived, never taken from the wire), `state`, `origin_node` (this node in 0.3; reserved for multi-device), `admitted_at`, `activated_at`, `terminated_at`, `terminated_reason`, `terminated_by`.
+
+States: `admitted` → `active` → `terminated`; `admitted` → `terminated`. `terminated` is final.
+
+- `admitted`: allowed by an automatic spawn or an approval. Counts toward caps. It cannot send or receive until `active`.
+- `active`: its first `session.bind` succeeded.
+- `terminated`: frees its cap slot; binds, sends and leases for it fail. A later spawn may reuse the `member_id` as a new generation.
+- **Admission deadline:** an `admitted` member not bound within 15 minutes of `admitted_at` (kernel wall clock) is terminated by the kernel tick with reason `never_bound`, an audit event and its open intents settled (§14.7). The tick resumes after a restart. A backward clock step can delay it (R1).
+
+**`lineage_revision`** is per (Swarm, `origin_node`), separate from `policy_revision`, and raised by every transaction that changes lineage state (admit, activate, terminate, expire, import). Automatic spawns never change the policy revision. Audit events carry both revisions.
+
+**Caps** (constants; SPEC §7.1 intent-table rule):
+
+| Limit | Value | Over the limit |
+|---|---|---|
+| Non-terminated lineage members per Swarm | 256 | `busy` |
+| Policy members + non-terminated lineage members per Swarm | 512 | `busy` |
+| Pending proposals per Swarm / per parent member | 64 / 8 | `busy` |
+| Proposal lifetime | 24 h | `expired` by the tick |
+| Admission deadline | 15 min | `never_bound` by the tick |
+| Spawn history | pruned when older than 1,440 min | — |
+
+Terminated lineage records and decided proposals are retained 30 days, then pruned in bounded passes (§8). Audit events are never pruned.
+
+### 14.5 `spawn_policy`
+
+`policy.spawn_policy` is optional in every version's schema; the kernel enforces it only for `kernel`-authority Swarms. It is part of the policy digest and changes only through the gated `policy.commit` (or the `stop_all` rule in §14.6).
+
+| Member | Type | Meaning |
+|---|---|---|
+| `auto_approve` | boolean | `false` routes every authorized spawn to a proposal (reason `disabled`) |
+| `max_generated_members` | integer 0–256 | Non-terminated lineage members; reaching it gives reason `count` |
+| `max_depth` | integer 0–16 | A child depth above it gives reason `depth` |
+| `allowed_providers` | array of providers, 0–64, unique | A provider outside it gives reason `provider` |
+| `rate` | optional `{window_minutes 1–1440, max_spawns 0–1000}` | Automatic admissions in the sliding window; reaching `max_spawns` gives reason `rate` |
+
+- Absent `spawn_policy` means `auto_approve: false`, 6, 2, `[]`, no rate: every spawn becomes a proposal.
+- Reasons only route between automatic admission and a proposal; they never deny, and an approval overrides them. The §14.4 hard caps refuse even approvals.
+- Counts, depth and rate come from kernel state and the kernel clock: non-terminated lineage members, the chain, and a persisted spawn history of automatic admissions only (manual approvals do not count, as in the plugin).
+- On a `kernel`-authority Swarm, `policy.commit` rejects a policy whose members carry `parent_member_id` (`invalid_params` / `generated_member_in_policy`): generated members live only in the lineage.
+
+### 14.6 Member methods
+
+All are 0.3 methods, refused on `native` Swarms (§14.2). Mutations take `operation_id` with §7.1 idempotency. `parent`/`actor` are `session_ref`s attested by the calling Driver (§7.1 `from` rule). Views: the **lineage member view** carries every §14.4 field except `terminated_*` (`terminated_at` and `terminated_reason` appear only in terminate results); the **proposal view** carries every proposal field. Neither carries prompt text or launch details, only digests.
+
+**Proposals.** Fields: `proposal_id` (`prop_` + base32 of 128 random bits, kernel-assigned), `parent_member_id`, `member_id`, `provider`, `grants`, `depth`, `request_digest`, `launch_digest`, `prompt_digest`, `replay_key`, `reasons` (non-empty subset of `disabled`, `count`, `depth`, `provider`, `rate`), `proposal_digest`, `state` (`pending` → `approved` | `rejected` | `expired` | `superseded`), `created_at`, `expires_at`, `decided_at?`, `decided_by?`, `decision_auth_method?`. `proposal_digest` = `"sha256:"` + hex(SHA-256(C(o))) with C as in §12.4 and o the object of `swarm_id` and every field above from `proposal_id` to `reasons`. A proposal is `superseded` when its `member_id` is admitted another way, its parent is terminated, or a switch closes it.
+
+**`member.spawn`** (driver). Params: `swarm_id`, `parent`, `member_id`, `provider`, `grants` (0–32), `request_digest` (SHA-256 of the plugin's full spawn request: prompt, Role display data, launch snapshot; never interpreted), `launch_digest`, `prompt_digest`, `replay_key`, `operation_id`. Checks, in one transaction and in this order:
+
+1. `parent` is current (§7.1) and belongs to a policy member or an `active` lineage member: otherwise `forbidden` / `not_live`.
+2. `member_id` is neither a policy member nor a non-terminated lineage member: otherwise `conflict` / `member_exists`.
+3. Authorization: every link of the parent's chain is live and grants `swarm.spawn`, and every requested grant is within every link's effective grants: otherwise `forbidden` / `not_granted`, `delegation_exceeds` or `invalid_chain`.
+4. A pending proposal with the same parent, `member_id`, `provider`, grants and digests is returned unchanged (`outcome: "pending"`, no new row). A pending proposal for the same `member_id` with any other content gets `conflict` / `proposal_exists`.
+5. Hard caps (§14.4): `busy`.
+6. Routing by §14.5. No reasons: the member is admitted (`admitted`, generation n), a spawn-history row and a `create` intent (§14.7) are written; result `{"outcome": "admitted", "member", "intent_id", "lineage_revision"}`. Otherwise a proposal is stored, subject to the proposal caps (`busy`); result `{"outcome": "pending", "proposal"}`.
+
+Every outcome writes an audit event (parent, `member_id`, outcome, reasons, `lineage_revision`).
+
+**`member.approve`** (operator; gated on every call, §12.4 and ADR §10 Q1-A). Params: `swarm_id`, `proposal_id`, `proposal_digest`, `operation_id`. Checks in order:
+
+1. The proposal exists in the Swarm (`not_found`) and is `pending` (`conflict` / `proposal_closed`).
+2. `proposal_digest` equals the stored digest: otherwise `conflict` / `digest_differs`.
+3. Re-authorization against current state: the parent is a policy member or an `active` lineage member with a live chain, and the stored grants are still delegable: otherwise `forbidden` with the reasons of `member.spawn` rule 3, or `not_live`.
+4. `member_id` is still free: otherwise the proposal becomes `superseded` and the call gets `conflict` / `member_exists`.
+5. Hard caps: `busy`. `spawn_policy` reasons do not apply.
+6. The member is admitted and a `create` intent written with the proposal's pinned digests and `replay_key`; the proposal becomes `approved` with `decided_by`, `auth_method` and `grant_id`. No spawn-history row (manual approvals do not count toward the rate). Result: `{"member", "intent_id", "lineage_revision"}`.
+
+Per-provider acknowledgements (Codex, Pi, agy) remain a plugin step before the approval request.
+
+**`member.reject`** (operator; not gated). Params: `swarm_id`, `proposal_id`, `operation_id`. `pending` → `rejected`; a closed proposal gets `conflict` / `proposal_closed`. Result: `{"proposal"}`. Audited.
+
+**`member.terminate`.** Params: `swarm_id`, `scope` (`one`, `remove`, `stop_all`), `actor` (scope `one` only, required), `target_member_id` (absent only for `stop_all`), `operation_id`. Scope `one` is a driver call attesting `actor`; `remove` and `stop_all` are operator calls and gated. A driver calling `remove`/`stop_all` or an operator calling `one` gets `forbidden`. Checks in order:
+
+1. Scope `one`: `actor` is current: otherwise `forbidden` / `not_live`.
+2. The target is a non-terminated lineage member. A configured member gets `forbidden` / `configured_target`; an unknown or terminated ID gets `not_found`; `actor`'s own member gets `invalid_params` / `self_target`.
+3. Scope `one`: the actor is the Orchestrator, or is an ancestor of the target whose chain grants `swarm.spawn`: otherwise `forbidden` / `not_granted` or `not_ancestor`.
+4. In one transaction:
+   - terminate the target and every non-terminated lineage descendant (`stop_all`: every non-terminated lineage member), with reason `terminated`, `removed` or `stop_all`, and `ancestor_terminated` for descendants; revoke their session epochs;
+   - settle deliveries (below) and intents (§14.7): archive intents for current sessions, cleanup intents for `dispatching` creates;
+   - supersede pending proposals whose parent is terminated;
+   - `stop_all` only: if `spawn_policy.auto_approve` is true, commit a new policy revision identical except `auto_approve: false` (the plugin's Stop All behaviour, ADR §6.4), recorded with the call's `auth_method`;
+   - one audit event per terminated member, with counts of changed deliveries per state, and one for the call.
+
+Result: `{"terminated": [{member_id, generation, reason}], "intents": [intent_id], "lineage_revision", "policy_revision"}`, deepest member first; at most 256 entries, never truncated.
+
+**Deliveries of a terminated member** (sender or recipient), in the termination's transaction: `queued` → `failed`, reason `member_terminated`; `dispatching` → `uncertain` (§8; a later report follows the terminal rule, the Operator settles it with `delivery.resolve`); `uncertain` and terminal states unchanged. Queue-limit counts are released accordingly.
+
+The plugin archives native sessions only by leasing the archive intents. An archive failure does not undo the termination: the kernel has already revoked the epochs, so a surviving native session can neither bind nor exchange kernel messages. Native `send_agent_prompt` remains a bypass (§14.12, ATK-035).
+
+**Reads** (operator and driver; not gated; no message content):
+
+- `lineage.get`: params `swarm_id`. Result: `{policy_revision, lineage_revision, members}` with the non-terminated lineage members (at most 256).
+- `member.proposals`: params `swarm_id`, `state?`, `cursor?`, `limit?` (default 50, at most 200). Result: proposals newest first, with `next_cursor` as for `message.list`.
+
+### 14.7 Lifecycle intents
+
+`member.*`, `policy.commit`, `member.reset` and `placement.change` decide; they never touch native sessions. Every native lifecycle effect on a `kernel` Swarm is a kernel-issued **intent** that the attached Driver leases, executes idempotently and settles (ADR §6.4, ATK-034).
+
+**Fields.** `intent_id` (`int_` + base32 of 128 random bits), `swarm_id`, `kind`, `member_id` (absent for `publish` and `workspace`), `generation` (lineage members; absent for configured members), `origin` (`spawn`, `approve`, `apply`, `restore`, `reset`, `placement`, `terminate`, `remove`, `stop_all`, `parent_removed`, `never_bound`, `superseded`), `expected_session` (the `session_ref` a `reset`, `archive` or `rebind` acts on), `binding` (`archive` and `cleanup`: the native handle to archive), `launch_digest` and `prompt_digest` (`create`, `reset`: what the Driver may launch), `placement` (`rebind`; `workspace`: the Project reference to create in), `publication_digest` (`publish`), `depends_on` (0–2 `intent_id`s of the same plan), `replay_key`, `state`, `lease_epoch`, `outcome_unknown`, `issued_at`, `expires_at`, `settled_at`, `reason`.
+
+**Kinds.** `create` (a new session for a policy member or an `admitted` lineage member), `reset` (replace `expected_session`), `rebind` (move a session's placement, §14.8), `archive` (archive `expected_session`'s native session), `cleanup` (archive whatever native object the Driver created under `replay_key` for a superseded intent), `publish` (write the Project configuration and prompt files whose canonical manifest has `publication_digest`; the Driver reads the authorized content from its own reviewed draft and refuses if the digest differs), `workspace` (create, replay-keyed, the native Workspace a Restore needs; its `done` report carries the resulting `placement`).
+
+**Dependencies.** An intent whose `depends_on` names unfinished intents is not leasable. When a dependency ends `failed` or `cancelled`, its dependents become `cancelled` with reason `dependency_failed`. A `workspace` intent's `done` sets the Swarm's `placement` and raises `placement_revision` in the same transaction; dependents then carry that placement.
+
+**`replay_key`.** 1–128 printable ASCII characters, unique among the Swarm's non-terminal intents (`conflict` / `replay_key_in_use`), supplied by the issuing request (the plugin's reserved native create key) and stable across leases. Before acting on an intent with `outcome_unknown`, the Driver MUST look up the native object by `replay_key` and act only on what it finds.
+
+**States.** `pending` → `dispatching` → `done` | `failed` | `uncertain`; `pending` → `cancelled`; `uncertain` → `done` | `failed` (evidence or operator) or → `pending` (operator retry). `done`, `failed` and `cancelled` are terminal.
+
+- `create`, `reset` and `rebind` become `done` only through the `session.bind` that names them (§14.3); the bind and the intent's completion are one transaction. `archive`, `cleanup`, `publish` and `workspace` become `done` through `driver.intent_report`.
+- **Revocation.** When the member is terminated, its generation changes, or `expected_session` stops being current: `pending` intents for the old state become `cancelled` with reason `superseded`; a `dispatching` `create`, `reset` or `rebind` becomes `failed` / `superseded` at once and the kernel issues a `cleanup` intent with the same `replay_key` (a later bind naming the old intent gets `conflict` / `intent_stale`); a `dispatching` `archive` continues (archiving a revoked session is still wanted).
+- **Expiry.** A `pending` intent past `expires_at` becomes `failed` / `expired`; `create` intents expire with the member's admission deadline, other kinds 15 minutes after issue. Expiring a lineage `create` terminates the member as `never_bound` (§14.4).
+- **Per member order.** At most one intent per member is `dispatching`; later ones wait. Caps: 8 non-terminal intents per member and 1,024 per Swarm, else `busy` for the request that would issue them. `cleanup` and `archive` intents issued by a termination are exempt from the caps so that termination always completes.
+
+**`driver.intents`** (driver; requires the `lifecycle` capability, else `forbidden`). Params: `swarm_id`, `max` (default 16, at most 64). Returns `pending` intents in issue order, subject to the per-member rule, each moved to `dispatching` with `lease_epoch` + 1 in the same transaction. The leasing attachment, the current `driver_epoch` and whether the connection declared `idempotent_lifecycle` are recorded with the lease. During a `draining_out` transition only intents in its frozen manifest are leased. A `lifecycle.available` event (like `delivery.available`, at most one per 100 ms) hints at new intents.
+
+**`driver.intent_report`** (driver; attached, §14.2). Params: `intent_id`, `lease_epoch`, `outcome`: `{"kind": "done", "placement"?}` (only `archive`, `cleanup`, `publish` and `workspace`, which requires `placement`; for the others `conflict` / `bind_required`), `{"kind": "refused", "retryable": bool, "reason"}` or `{"kind": "uncertain"}`. `not_found`, `stale_lease` and the terminal rule apply as for `driver.report` (§7.1). `refused` non-retryable → `failed`; `refused` retryable → `pending` (clears `outcome_unknown` only when the lease declared `idempotent_lifecycle`); `uncertain` and a lapsed lease (lease TTL as §8, or the attachment revoked) → `pending` with `outcome_unknown` when the lease declared `idempotent_lifecycle`, else `uncertain`. Result: the new state.
+
+**`driver.reconcile` (0.3).** Gains `intents`: evidence per open intent lease, as for deliveries: `done` (`archive`, `cleanup`, `publish` only; a `workspace` needs its report with `placement`), `refused`, `not_attempted`, `unknown`, with the same durability requirements (§7.1).
+
+**`intent.resolve`** (operator; gated on `kernel` Swarms). Params: `intent_id`, `action` (`abandon` → `failed`; `retry` → `pending` with `outcome_unknown` kept), `accept_duplicate?`, `operation_id`. Only for `uncertain` intents, else `conflict` / `intent_closed`. `retry` of an intent whose last lease did not declare `idempotent_lifecycle` requires `accept_duplicate: true`. Audited.
+
+**Reads.** `swarm.status` (§14.11) returns intent counts per state; `intent.list` (operator, driver; params `swarm_id`, `state?`, `member_id?`, `cursor?`, `limit?`) returns intent records (identifiers, digests, states and reasons; never prompt text or launch details), newest first, paginated as `message.list`.
+
+### 14.8 Apply plan, reset and placement
+
+**`policy.commit` with a plan** (0.3; required on `kernel` Swarms, where it is gated). Adds `plan`, an array of 0–512 entries, one per member at most: `{"action": "create" | "reset" | "archive", "member_id", "expected_session"?, "launch_digest"?, "prompt_digest"?, "replay_key"}`, and optionally:
+
+- `publication`: `{publication_digest, replay_key}`. Apply's write of the Project configuration and prompt files becomes a `publish` intent; every `create` and `reset` of the plan depends on it, so no session reads files that were not published under the approved digest. The digest is over the canonical manifest of `{path, sha256}` pairs the plugin will write (paths stay inside the plugin; the kernel sees only the digest).
+- `workspace`: `{project_ref, replay_key}` (Restore only). Creates a `workspace` intent; every member intent of the plan and the `publish` intent depend on it. The plan's intents then carry `origin: restore`, and such a plan may not contain `archive` or `reset` entries (`invalid_params` / `plan_invalid`).
+
+
+- `create`: the member is in the new policy and has no current session and no non-terminal intent; needs both digests.
+- `reset`: the member is in the new policy and `expected_session` is its current session; needs both digests.
+- `archive`: `expected_session` is the member's current session.
+- Every member that the new policy removes and that has a current session needs an `archive` entry (`invalid_params` / `plan_incomplete`). Lineage descendants of a removed configured member are terminated with reason `parent_removed`, and their archive and cleanup intents are issued by the kernel.
+- Any other inconsistency: `invalid_params` / `plan_invalid`; a member with a non-terminal intent: `conflict` / `member_busy`.
+- The policy revision, the terminations and every intent commit in one transaction; the result adds `intents` (`[{member_id, intent_id}]`) and `lineage_revision`. There is no prepared state: a crash leaves either the whole plan or nothing (ADR §6.7 item 6).
+- On `native` Swarms `plan` is refused (`invalid_params`), so 0.1 and 0.2 behaviour is unchanged.
+- Restore of a `kernel` Swarm is a `policy.commit` whose plan carries `workspace`, `publication` and `create` entries; a Restore the plugin cannot express this way is unavailable on a `kernel` Swarm. Load and Git import write only drafts and publish nothing until such a commit.
+
+**`member.reset`** (operator; not gated: token-only and audited, ruling #953). Params: `swarm_id`, `member_id`, `expected_session`, `replay_key`, `operation_id`. Issues one `reset` intent pinned to the member's **approved launch**: the `launch_digest` and `prompt_digest` of the last `create` or `reset` intent that completed for that member (and generation), persisted with the member when its bind completed. The request cannot supply digests, so a token-only reset cannot introduce a new launch; a member with no approved launch (for example a session imported by the switch) gets `conflict` / `launch_unknown`, and a reset with new or changed digests is a `reset` entry of a gated `policy.commit` plan. The member must be a policy member or an `active` lineage member whose current session is `expected_session` (`conflict` / `revision_mismatch` otherwise). Result: `{"intent_id"}`. Deliveries keep their 0.1 behaviour: `queued` ones wait for the new epoch.
+
+**Placement.** The authority record holds `placement` (`{project_ref, workspace_ref}`, opaque references as in §13.3 `scope`) and `placement_revision`, first set by the switch commit (§14.9). **`placement.change`** (operator; gated). Params: `swarm_id`, `expected_placement_revision`, `placement`, `rebind` (0–512 `{member_id, expected_session, replay_key}`), `operation_id`. Commits the new placement and revision and one `rebind` intent per entry; each completes through `session.bind` with a new epoch. Work leased to the old epochs follows §7.1; nothing is resent into the new placement by the kernel. Result: `{placement_revision, intents}`.
+
+### 14.9 Switch (online)
+
+The switch moves one Swarm between `native` and `kernel` authority. Every switch is a human decision, gated by a `token+passphrase` grant on `swarm.mode.begin` (both directions, ATK-036). One transition per Swarm may be open. The plugin's host-side steps (closing native admission, quiescing workers, the old-path drain and its journal; ADR §6.1, §6.7 item 1) are in the P3-4 integration contract; this section defines the kernel side.
+
+**Settlement manifest.** The set of old-path items to settle is frozen when the transition begins and is bound by digest:
+
+- `to: kernel`: the host's manifest of native old-path items (`{item_ref, kind}` entries, ADR §6.3), supplied at begin as `manifest_digest` and `manifest_count`. `manifest_digest` = `"sha256:"` + hex(SHA-256(C(list))) with C as in §12.4 and `list` the entries sorted by `item_ref` bytewise.
+- `to: native`: the kernel freezes, at begin, the Swarm's non-terminal deliveries and intents; that set is the manifest, and its digest and count are returned by begin. Only items in it can be leased during the drain.
+
+**`swarm.mode.begin`** (operator; gated). Params:
+
+- `swarm_id`, `operation_id`, `to` (`kernel` | `native`), `native_mode` (with `to: native`), `expected_mode_revision`, `expected_policy_revision`, `expected_lineage_revision`, `expected_placement_revision`, `expected_driver_epoch`, `drain_timeout_ms` (1,000–3,600,000; the plugin's default is 60,000);
+- `host`: `{control_revision, worker_ref, barrier}`, recorded as given: the plugin's control-record revision, an opaque reference to the worker performing the switch, and the barrier evidence `{closed_at_ms, last_admission_ms?, workers_quiesced}` (`workers_quiesced` a boolean; the kernel records but cannot verify it);
+- with `to: kernel` also: `manifest_digest`, `manifest_count` (0–16,384); `placement`; `import` (the `member_id`s of every policy member with `parent_member_id`; it must equal that set exactly, else `conflict` / `import_mismatch`); `parentless_generated` (the plugin's declaration of live generated members without a recorded parent; it must be empty, else `conflict` / `parentless_member`; the policy cannot express this, so the check rests on the plugin's declaration, R1/A4); `resulting_policy_digest` (the digest of the current policy with the imported members removed; recomputed by the kernel, `conflict` / `digest_differs`); `confirmed_differences` (0–64 expected-difference codes of §13.5 the human confirmed as behaviour changes; recorded and audited, never compared with shadow data);
+- the grant digest covers all of these, so the human's approval binds the manifest, revisions, barrier evidence, import and confirmations.
+
+Checks: no open transition (`conflict` / `transition_in_progress`), every expected revision equal (`conflict` / `revision_mismatch`), direction valid (`conflict` / `already_in_mode`). Effects, in one transaction:
+
+- `to: kernel`: phase `fencing_in`. The kernel changes nothing else; a `native` Swarm has no attachment.
+- `to: native`: phase `draining_out`. Admission closes (§14.2 gate), pending proposals become `superseded`, the manifest is frozen, and the attached Driver keeps leasing and settling manifest items until they are settled or `drain_deadline` passes (ADR §10 Q4-A).
+
+Result: `{transition_id, phase, drain_deadline, manifest_digest, manifest_count, driver_epoch}`, `transition_id` = `trn_` + base32 of 128 random bits.
+
+**`swarm.mode.settle`** (operator; the principal that began the transition; not gated; `fencing_in` only). Params: `transition_id`, `operation_id`, `items` (1–256): `{item_ref, kind, disposition}` with `item_ref` an opaque reference, `kind` (`message`, `spawn_proposal`, `spawn_reservation`, `archive_batch`, `session_reservation`, `other`) and `disposition` (`delivered`, `abandoned`, `left_native`, `uncertain`, `superseded`, `cleaned`). Records the host's settlement of old-path items (ADR §6.3; human decision Q4-A: deliver before cutover, abandon visibly what cannot be delivered by the deadline; only provably unattempted work may be retired, in-flight outcomes stay `uncertain`). Idempotent per (transition, `item_ref`): the same content is a duplicate, other content `conflict` / `operation_conflict`. At most 16,384 items per transition (`busy` beyond). Result: `{recorded, duplicates, total}`. Nothing recorded here is ever replayed by the kernel.
+
+**`swarm.mode.commit`** (operator; the principal that began; not gated). Params: `transition_id`, `operation_id`, and with `to: kernel` `bindings` (0–512 `{member_id, binding}`: the verified live native sessions to import). In one transaction:
+
+- re-check that `mode_revision`, `policy_revision`, `lineage_revision` and `placement_revision` are unchanged since begin (`conflict` / `revision_mismatch`; the transition stays open);
+- `to: kernel`:
+  - the recorded settlement must match the manifest: the digest over the recorded `{item_ref, kind}` entries equals `manifest_digest` and every entry has a disposition; otherwise `conflict` / `settlement_incomplete`;
+  - commit a new policy revision without the imported members; its digest must equal `resulting_policy_digest`; it records the begin grant's `auth_method` and `grant_id`;
+  - import each imported member into the lineage as the next generation: `grants` = its Role's grants (absent Role grants import as the default rules), `depth` from its chain, `provider` from the policy, `parent_member_id` as recorded;
+  - bind every `bindings` entry as a new session. An imported member with a binding is `active`; one without is `admitted` with its admission deadline counted from the commit. A binding for a member outside the new policy and the import gets `invalid_params` / `binding_unknown`;
+  - close any open shadow window of the Swarm (reason `switched`);
+- `to: native`:
+  - before `drain_deadline`, `conflict` / `drain_pending` while any manifest item is `queued`, `pending` or `dispatching`;
+  - otherwise: `queued` → `failed` / `switch_abandoned`; `dispatching` → `uncertain`; intents `pending` → `failed` / `switch_abandoned`, `dispatching` → `uncertain`; nothing is handed to the native path;
+  - write the hand-back record (§14.10);
+- set `authority` and `native_mode`, raise `mode_revision`, set `placement` (`to: kernel`; `placement_revision` + 1), revoke any attachment and advance `driver_epoch` (§14.2), close the transition, and write the audit events (mode, revisions, `transition_id`, manifest digest, barrier evidence, `confirmed_differences`, settlement counts, `auth_method`).
+
+Result: `{mode_revision, policy_revision, lineage_revision, driver_epoch, sessions: [{member_id, session}], settled: [{kind, state, reason, count}], handback_digest?}` (`handback_digest` with `to: native`).
+
+**`swarm.mode.abort`** (operator; the principal that began; not gated). Params: `transition_id`, `operation_id`, `reason`. Closes an open transition without changing authority; `draining_out` reopens admission. Audited. A committed or aborted transition gets `conflict` / `transition_closed`.
+
+**Recovery.** Every step is one transaction and idempotent per `operation_id`; `operation.lookup` (§14.2) tells a host whether a step committed. A transition stays open until committed or aborted: the kernel never times it out or completes it on its own, so a crash between the host fence and the kernel commit leaves admission closed until the host reconciles with the original `operation_id` (`swarm.mode.get` returns the open transition). The kernel never imports shadow tables, observations or simulated lineage.
+
+### 14.10 Downgrade and the hand-back record
+
+A downgrade is `swarm.mode.begin` with `to: native` followed by `swarm.mode.commit` when the kernel answers, or the offline transaction of §12.5 when it does not. Both settle kernel work without replay, advance `driver_epoch` and leave the lineage recorded. Kernel-primary evidence ends at the downgrade's `mode_revision`. The Swarm becomes a managed native Swarm (§14.2).
+
+**Hand-back record.** Each downgrade commits one immutable record the plugin uses to align its native mirror before it re-enables any native path (ADR §6.7 item 2). It carries no message content and no prompt text:
+
+- identity: `handback_id` (`hbk_` + base32 of 128 random bits), `node_id`, `kernel_version`, `swarm_id`, `transition_id` (online) or the offline `operation_id`, `offline` (boolean), the time;
+- revisions: `mode_revision`, `policy_revision`, `lineage_revision`, `placement_revision` and `driver_epoch`, before and after;
+- `policy`: the complete committed policy (including `concurrency` and `spawn_policy`, hence Stop All's auto-admission state) and its `policy_digest`;
+- `lineage`: every non-terminated lineage member, plus every generation that an `intents` entry references (with its state, so retired generations are explicit);
+- `intents`: every intent that was non-terminal when the downgrade began, with `intent_id`, `kind`, `member_id`, `generation?`, `expected_session?`, `binding?`, `replay_key`, the state before and after, `reason` and `outcome_unknown` (at most 1,024: the §14.7 Swarm cap);
+- `deliveries`: every delivery that was non-terminal when the downgrade began, with `delivery_id`, `message_id`, `from_member_id`, `to_member_id`, the state before and after, `reason` and `outcome_unknown` (at most 4,096: the per-Swarm queue limit);
+- `settled`: counts per (kind, state, reason);
+- `handback_digest` = `"sha256:"` + hex(SHA-256(C(r))) over every field above (C as in §12.4). Consumption fields are not part of it.
+
+**Reading and consuming.**
+
+- **`swarm.handback.get`** (operator; not gated). Params: `swarm_id`, `handback_id`, `part` (`header`, `policy`, `lineage`, `intents`, `deliveries`), `cursor?`. Returns that part, paginated within `max_frame` like `message.list`, plus `handback_digest` on every page. The offline CLI prints the same record (§12.5).
+- **`swarm.handback.consume`** (operator; not gated). Params: `swarm_id`, `handback_id`, `handback_digest`, `consumer_operation_id`. In one transaction: if the record is unconsumed, mark it consumed by `consumer_operation_id`; if it was consumed by the same `consumer_operation_id`, return the same result again (a lost reply is recovered by retrying the same consume); if it was consumed by another, `conflict` / `already_consumed`; a different digest gets `conflict` / `digest_differs`. Result: `{handback_id, handback_digest, consumed_at, consumer_operation_id}`. The CLI's `swarm receipt consume` has the same semantics.
+- A later switch back to `kernel` is a new gated transition. The lineage is not re-imported automatically: the plugin re-projects the hand-back lineage into the policy it submits, and the switch imports from the policy (§14.9).
+
+### 14.11 Capability checks, status, provenance and the Feed view proof
+
+**Provenance (`as_of`).** In 0.3 sessions, results of `message.get`, `message.list`, `swarm.status`, `lineage.get`, `intent.list` and `capability.check` for a Swarm carry `as_of`: `{mode_revision, policy_revision, lineage_revision, placement_revision, driver_epoch, read_at}`, all read in the same transaction as the result. Each page carries its own `as_of`; a client that caches pages keeps them per `as_of`. `as_of` is absent in lower sessions.
+
+**`capability.check`** (driver). Params: `swarm_id`, `actor` (`session_ref`), `capability` (a grant capability, `schema/policy.json`), `scope?` (one string, 1–1,024 bytes as `string_scope` items), `purpose` (`model_guide.read`, `model_guide.propose`, `other`; recorded only). The actor must be current and belong to a policy member or an `active` lineage member (`forbidden` / `not_live`). The kernel evaluates the actor's effective grants (§14.3) for the capability and scope under the current revisions. Result: `{allowed, actor_epoch, as_of}`. Read-only apart from one audit event per call (actor, capability, purpose, SHA-256 of `scope`, outcome). The plugin uses it for model-guide reads and proposals (ADR §6.5) and repeats it immediately before each effect it gates, comparing `as_of`; the human's guide review stays host-local (ADR §6.7 item 5).
+
+**`swarm.status`** (operator, driver; not gated; no message content). Params: `swarm_id`. Result: the authority record and revisions; per provider `{provider, cap?, occupied, dispatching, queued, uncertain}`, computed as for `driver.lease` from the kernel's queue and the Driver occupancy reports; per member (at most 512) `{member_id, origin (configured | generated), state, generation?, session?, occupancy?, queued_in, queued_out}`; intent counts per state; whether a Driver is attached, with `driver_epoch` and `worker_generation`; `as_of`. The plugin's Feed and status UI never substitute the legacy outbox for it.
+
+**Feed view proof** (ADR §6.7 item 4; ATK-015). On a `kernel` Swarm and on a managed `native` Swarm:
+
+- An operator's `message.get` and `message.list` are token-only (§12.4, ruling #953) and return every message of the Swarm; this is the Operator Feed. A cursor carries no authority and is valid only for the same params and the same principal. The plugin must not show this unfiltered view to a member; a member-scoped view uses the viewer proof below.
+- A driver reads with `viewer` (§7.1), which must be the current session of a policy member or an `active` lineage member of a `kernel` Swarm; the viewer sees exactly its own member's messages. On a managed `native` Swarm drivers cannot read.
+- No other proof of a member viewer is accepted: a member ID, native agent ID or plugin RPC field never stands in for one.
+
+### 14.12 Authority separation and fail-closed rules
+
+- **No shadow input.** No authoritative decision reads shadow windows, observations, comparisons, the simulated lineage or Observer facts, and no shadow evaluator code path decides for a `kernel` Swarm (ADR §4, ATK-042). An observer calling any method of this section gets `forbidden`. `shadow.window.open` on a `kernel` Swarm gets `conflict` / `not_native`.
+- **Drain** is `driver.lease` (§7.1) on kernel state only: the kernel's queue order, FIFO and round-robin, its own `dispatching` holds and the authenticated Driver's occupancy reports as the concurrency input. Plugin-reported `cap`, `running`, `position` or `reserved` values are never read.
+- **Expiry** uses the kernel's clock and `expires_at` set at admission. Plugin-reported times are never read.
+- **Fail closed.** Each shadow `incomplete` cause maps to a refusal, never to an allow:
+
+| Shadow cause | Authoritative counterpart |
+|---|---|
+| `facts_missing` | No current session: a sender or actor gets `forbidden` / `not_live` (or `conflict` for a stale epoch, §7.1); a recipient without a session is queued, never delivered without a lease |
+| `lineage_unknown` | A member in neither the policy nor the lineage: `not_found` (recipient, target, bind) or `forbidden` / `not_live` (sender, parent, actor) |
+| `proposal_missing` | `member.approve` of an unknown proposal: `not_found` |
+| `baseline_missing` | No committed policy: every method that needs one gets `not_found` |
+| `snapshot_drift`, `policy_stale` | Not applicable: authoritative decisions use the current revisions in the same transaction |
+| `scope_*` | Not applicable: placement comes from the authority record (§14.8) |
+| `evaluator_unavailable` | `internal`; nothing is committed |
+
+- **Driver trust (residual).** The kernel trusts the authenticated Driver's attestation of `from`, `parent` and `actor` sessions, its occupancy reports and its outcome reports (R1/A4, ATK-029 to ATK-031). `handed_off` means Paseo accepted the prompt; without a declared `consumed` the kernel never marks a message read.
+- **Native bypass (residual).** Native `send_agent_prompt` and native lifecycle tools stay outside the kernel (ADR §8, ATK-035; human decision Q3-A). Their detection is a plugin concern and never counts as kernel evidence.
+
+### 14.13 Errors, reasons and limits
+
+New `data.reason` values (0.3 sessions; closed enums in `schema/error.json`):
+
+| Code | Reasons |
+|---|---|
+| `forbidden` | `approval_required`, `not_live`, `not_granted`, `delegation_exceeds`, `invalid_chain`, `not_ancestor`, `configured_target` |
+| `conflict` | `not_kernel_primary`, `not_native`, `transition_in_progress`, `transition_closed`, `already_in_mode`, `revision_mismatch`, `not_attached`, `attachment_revoked`, `stale_worker`, `epoch_advanced`, `launch_unknown`, `member_exists`, `member_busy`, `proposal_exists`, `proposal_closed`, `digest_differs`, `import_mismatch`, `parentless_member`, `settlement_incomplete`, `drain_pending`, `intent_required`, `intent_stale`, `intent_closed`, `bind_required`, `replay_key_in_use`, `already_consumed`, `operation_conflict` |
+| `invalid_params` | `self_target`, `generated_member_in_policy`, `plan_incomplete`, `plan_invalid`, `binding_unknown` |
+
+`not_found` and `busy` keep their 0.1 shapes. A `forbidden` reason never reveals resources of another Swarm (§6).
+
+New delivery and intent `reason` values: `member_terminated`, `switch_abandoned`, `downgraded`, `superseded`, `expired`, `never_bound`, `dependency_failed`. They appear in audit events, `swarm.status` counts and the settlement results; delivery views (`message_record.delivery`) do not change shape in 0.3.
+
+Limits introduced by this section (all constants in 0.3): the §14.4 caps; 8 intents per member and 1,024 per Swarm (§14.7); `plan`, `bindings`, `rebind` at most 512 entries; `import` and `parentless_generated` at most 256; `confirmed_differences` at most 64; settlement items at most 256 per call and 16,384 per transition; `driver.intents` `max` at most 64; one attached Driver connection per Swarm; hand-back `intents` at most 1,024 and `deliveries` at most 4,096; `depends_on` at most 2; one open transition per Swarm; `drain_timeout_ms` 1,000–3,600,000; grants at most 900 s.
+
+### 14.14 Conformance vectors needed
+
+For the verifier to derive (areas under `vectors/`; this list is the obligation, not the vectors):
+
+1. **Version** (`version/`): 0.3 negotiation; a 0.2 session naming a `kernel` Swarm gets `forbidden` for every method; 0.3 methods in a 0.2 session are `protocol_error`; `native` Swarms unchanged under 0.3.
+2. **Grants** (`operator/`): pinned PHC for a fixed salt; request-digest canonicalization; grant consumed before execution and kept on failure; replay of a committed `operation_id` without a grant; future-issued and over-900 s rows denied; uniform `approval_required`; read-grant method set (a read grant authorizes no write and no other method; message reads need no grant); instance purge at start; gating table per authority, including passphrase-less operators on `native` Swarms unchanged.
+3. **Authority and attachment** (`authority/`): `swarm.mode.get` revision 0 vs above 0; `swarm.list` bootstrap by `team_id` (never creates); `operation.lookup` committed vs absent; `swarm.register` registration refs and `swarm.list` returning them; gated `swarm.reconcile` (no grant refused; revision CAS; no authority change); `driver.attach` CAS; `worker_generation` lower (`stale_worker`, audited), equal (reattach) and higher (supersedes); attached-only methods from another connection (`not_attached`, `attachment_revoked`); connection close lapsing open leases with no revival on reconnect; `epoch_advanced` for old-epoch reports; a managed `native` Swarm refusing a retained Driver credential's send, bind, lease and report at 0.2 and 0.3.
+4. **Switch** (`switch/`): begin both directions; import set mismatch; parentless block; resulting digest; manifest digest and count; settle idempotency and caps; commit with `settlement_incomplete` (missing item, extra item, digest mismatch), `revision_mismatch`; only manifest items leased in `draining_out`; commit revoking the attachment and lapsing its leases; import `active`/`admitted`; draining-out before and after the deadline; abort; replay of each step by `operation_id`; shadow window closed at commit.
+5. **Downgrade and hand-back** (CLI tests and `switch/`): `kernel_running` refusal; CAS; settlement; hand-back contents and digest (consumption fields excluded); `swarm.handback.get` paging; consume once, retry with the same consumer operation returns the same result, another consumer gets `already_consumed`; restart honours the record; `driver_epoch` advanced offline invalidates pre-downgrade reports.
+6. **Member methods** (`member/`): every check of §14.6 in order, each reason; identical and differing repeat spawns; caps and rate with a fake clock; approve re-authorization; reject; terminate scopes, cascade order and the policy revision written by `stop_all`.
+7. **Member state** (`member/`): sends to `admitted`, `terminated` and unbound `active` members; lease-time re-check after termination; bind/terminate interleavings; `never_bound` expiry.
+8. **Intents** (`intent/`): issue on spawn, approve, plan, reset, placement and terminate; `publish` and `workspace` dependencies and `dependency_failed`; `workspace` done setting placement; lease order and per-member rule; bind completing `create`/`reset`/`rebind`; `bind_required`; supersession with cleanup; lapse with and without `idempotent_lifecycle`; `intent.resolve`; reconcile evidence; expiry.
+9. **Apply plan** (`policy/`): `plan_incomplete`, `plan_invalid`, `member_busy`, `parent_removed` cascade, atomic result, `plan` refused on `native`, `generated_member_in_policy`.
+10. **Reads** (`authority/`): `capability.check` allow and deny with narrowing; `swarm.status` counts; Feed: operator reads token-only on `kernel` and managed `native` Swarms; viewer rules for drivers; cursor bound to params and principal.
+11. **Separation** (server tests): contrary observer facts and shadow stage data never change an authoritative decision; each row of the §14.12 fail-closed table.

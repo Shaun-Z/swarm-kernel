@@ -38,6 +38,88 @@
     }
   ],
   "$defs": {
+    "error_v0_3": {
+      "x-since": "0.3",
+      "description": "The error object in sessions negotiated at 0.3 (SPEC §14.1, §14.13). As the root schema, except that forbidden, conflict and invalid_params may carry data {reason} from the closed enums below; errors produced by 0.1/0.2 rules may omit data. Lower sessions use the root schema, which forbids data on these codes.",
+      "type": "object",
+      "properties": {
+        "code": { "$ref": "#/properties/code" },
+        "message": { "$ref": "#/properties/message" },
+        "data": { "type": "object" }
+      },
+      "required": ["code", "message"],
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": { "properties": { "code": { "const": "unsupported_version" } } },
+          "then": { "properties": { "data": { "$ref": "#/$defs/unsupported_version_data" } }, "required": ["data"] }
+        },
+        {
+          "if": { "properties": { "code": { "const": "busy" } } },
+          "then": { "properties": { "data": { "$ref": "#/$defs/busy_data" } }, "required": ["data"] }
+        },
+        {
+          "if": { "properties": { "code": { "const": "forbidden" } } },
+          "then": { "properties": { "data": { "$ref": "#/$defs/forbidden_data" } } }
+        },
+        {
+          "if": { "properties": { "code": { "const": "conflict" } } },
+          "then": { "properties": { "data": { "$ref": "#/$defs/conflict_data" } } }
+        },
+        {
+          "if": { "properties": { "code": { "const": "invalid_params" } } },
+          "then": { "properties": { "data": { "$ref": "#/$defs/invalid_params_data" } } }
+        },
+        {
+          "if": { "properties": { "code": { "enum": ["unsupported_version", "busy", "forbidden", "conflict", "invalid_params"] } } },
+          "else": { "not": { "required": ["data"] } }
+        }
+      ]
+    },
+    "forbidden_data": {
+      "x-since": "0.3",
+      "type": "object",
+      "properties": {
+        "reason": {
+          "enum": [
+            "approval_required", "not_live", "not_granted", "delegation_exceeds", "invalid_chain",
+            "not_ancestor", "configured_target"
+          ]
+        }
+      },
+      "required": ["reason"],
+      "additionalProperties": false
+    },
+    "conflict_data": {
+      "x-since": "0.3",
+      "type": "object",
+      "properties": {
+        "reason": {
+          "enum": [
+            "not_kernel_primary", "not_native", "transition_in_progress", "transition_closed",
+            "already_in_mode", "revision_mismatch", "not_attached", "attachment_revoked", "stale_worker",
+            "epoch_advanced", "launch_unknown", "already_consumed",
+            "member_exists", "member_busy", "proposal_exists", "proposal_closed", "digest_differs",
+            "import_mismatch", "parentless_member", "settlement_incomplete", "drain_pending",
+            "intent_required", "intent_stale", "intent_closed", "bind_required",
+            "replay_key_in_use", "operation_conflict"
+          ]
+        }
+      },
+      "required": ["reason"],
+      "additionalProperties": false
+    },
+    "invalid_params_data": {
+      "x-since": "0.3",
+      "type": "object",
+      "properties": {
+        "reason": {
+          "enum": ["self_target", "generated_member_in_policy", "plan_incomplete", "plan_invalid", "binding_unknown"]
+        }
+      },
+      "required": ["reason"],
+      "additionalProperties": false
+    },
     "unsupported_version_data": {
       "type": "object",
       "properties": {

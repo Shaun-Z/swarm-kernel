@@ -14,7 +14,7 @@ local states and records, rather than prescribing wire enum names.
 Everything new is design only. Existing plugin behavior and entry points are
 from code reading. In this document, **needs SPEC** identifies a dependency
 for P3-3. The drain budget is 60 seconds (#944). The sole attached Driver
-connection per Swarm is the execution permit (#954). The phase-2 protected
+connection per Swarm is the execution permit (#970). The phase-2 protected
 control storage platform remains the starting assumption (Linux with procfs).
 
 ## 1. Per-Swarm execution permit
@@ -22,12 +22,18 @@ control storage platform remains the starting assumption (Linux with procfs).
 **State machine.** A provisioned worker starts by claiming its host-local
 `worker_generation`. To drive a kernel-primary Swarm it calls
 `driver.attach` on its authenticated 0.3 connection with the Swarm,
-expected mode revision, generation and operation ID. The kernel binds the
-Swarm's sole attachment to that connection and returns its `attach_epoch`.
+`expected_mode_revision`, `worker_generation` and `operation_id`. The kernel
+binds the Swarm's sole attachment to that connection and returns
+`driver_epoch` and `mode_revision`.
 The attachment is the cross-worker execution permit. New attachment, switch
-commit or offline downgrade advances `attach_epoch` and lapses the old leases.
-A lower generation gets `conflict / stale_worker`. A Workspace move
-changes a checked placement revision under the same stable Swarm identity.
+commit or offline downgrade advances `driver_epoch` and lapses the old leases.
+A lower generation gets an audited `conflict / stale_worker`. The same
+generation may reattach on reconnect. A higher generation supersedes the
+current attachment. Leasing, reporting and completing a bind require the
+attached connection. Requests on another or superseded connection can get
+`not_attached` or `attachment_revoked`. Old-epoch reports get
+`epoch_advanced`. A Workspace move changes a checked placement revision
+under the same stable Swarm identity.
 
 Within an attached worker, serialize Swarm effects in one in-process gate.
 Claim work, enter the gate and recheck current mode, local fence, worker
@@ -45,10 +51,11 @@ global control-index update lock while waiting for an effect gate.
 [Open-hook lock constraint](../../server/team-environment.ts#L91)
 
 **Transitions.** Begin closes ordinary admission on the authority being
-fenced. While `draining_out`, the already attached Driver may keep leasing
-the previous kernel work under the bounded settlement lane. No new Driver
-attaches during the transition. Switch commit advances `attach_epoch`;
-an effect carrying the old attachment or generation is refused on re-entry.
+fenced. While `draining_out`, a Driver may reattach and lease only work
+in the frozen settlement manifest before its deadline. Switch commit
+revokes the attachment and advances `driver_epoch` even if the Driver
+connection remains open. Old contexts cannot start another effect. Carry
+any unresolved native call into settlement as may-have-run.
 On promotion, stable Off/Shadow remain kernel-independent until the
 durable host barrier closes their admissions. The host then permits only
 enumerated old-path settlement within the accepted deadline. The new
@@ -85,7 +92,7 @@ Phase 3. Handing the Swarm to another installation needs a separately
 authorized ownership transfer with monotonic continuity.
 
 **Effect journal and recovery.** The host fence and effect journal remain
-durable. Record worker and Driver generation, attach epoch, mode/placement
+durable. Record the worker generation, Driver epoch, mode/placement
 revisions, operation and claim identity, native handle, expected binding
 and request key. Persist a conservative may-have-run marker before crossing
 the boundary. Record positive evidence or definite refusals against the
@@ -100,12 +107,9 @@ no Driver can obtain a valid attachment. Keep the host barrier and
 journal for offline settlement; kernel-home lock acquisition proves server
 exclusion and gives no proof of a native effect's outcome.
 
-**needs SPEC:** `driver.attach` request and result, persistent highest
-`worker_generation`, unsigned range, `stale_worker`, equal-generation
-reconnect/idempotency rules, connection binding and lease lapse,
-`draining_out` leasing restriction, and commit/downgrade epoch advance.
-The plugin must distinguish a replayed attach response from a valid binding
-on the current socket.
+**needs SPEC:** Equal-generation reconnect and operation replay must let
+the plugin distinguish an earlier attach receipt from a valid binding on
+the current socket.
 
 **Tests:** Start two workers concurrently and show their allocated
 generations are distinct even with an exclusive-create collision. Kill
@@ -113,8 +117,10 @@ during slot allocation and confirm the next worker never reuses a
 published generation. Attach both workers in order, verify old leases
 lapse and a late report or stale re-attach after reload fails. Test socket
 disconnect and worker kill with a previously submitted Paseo request,
-a re-attach at the current worker generation, normal leasing restricted
-to the attached Driver while draining out, and commit/downgrade revocation.
+reattach at the current worker generation, settlement-only leases from
+the frozen manifest during `draining_out`, and commit/downgrade revocation
+with a wedged connection. Check `not_attached`, `attachment_revoked`,
+`stale_worker` and `epoch_advanced` at their respective boundaries.
 Prove the in-process gate serializes effects and terminal journal writes.
 Stop the kernel and check zero new Driver effects. Retain checks for
 reentrant open on create, stale tool closures, legacy wake fences and
@@ -149,19 +155,48 @@ Swarm identity even after a Workspace move.
 | Local fence closed, kernel reply lost | Look up original operation ID. If committed and digests/revisions match, record its receipt and finish reconciliation before reopening. If absent, keep blocked and resume that exact authorized plan only when the approval is still valid. Otherwise require fresh approval. If conflicting or unreachable, stay blocked. |
 | Kernel committed, local receipt or final mark missing | Reconcile the committed record and original dispositions. Never rerun an effect because its local receipt is absent. Republish the mode only after verified reconciliation. |
 | Corrupt or rolled-back control record | Reject cached mode and writes. Query the pinned kernel and repair from verified state, retaining a blocked phase when the fence proof is missing. No label, checkout or title-based recovery. |
-| Local marker and index both absent after restart | A provisioned host relies on the authenticated kernel mode for the stable scope. Keep a provisioning anchor independent of those two files, with pinned home/Node and locator inputs. Without enough trustworthy evidence to distinguish a lost control tree from a virgin scope, keep it unavailable. Show Off only for a verified never-enrolled scope or an explicitly verified Off mode. |
+| Local marker and index both absent after restart | On a provisioned host, block all kernel-authority scopes pending explicit Operator reconciliation. If recovery cannot tell whether a local scope is one of them, keep the scope unavailable as well. The absence of both files is not evidence of a virgin scope. There is no new bootstrap anchor. |
 
-**needs SPEC:** stable mode lookup and recovery locator, authoritative
-mode/operation receipt lookup with committed/absent/conflict outcomes, current
-revisions, bounded per-item disposition proof and pagination or digest
-verification. A raw Workspace path, title or mutable file ID never proves
-enrolment.
+**Lost-record reconciliation.** The plugin or CLI authenticates to the pinned
+kernel with an existing authorized Operator credential and lists the bounded
+read-only `swarm.list` candidates. Display the registered Paseo Project and
+Workspace refs, Team title, registration time, mode and revisions alongside
+the kernel `swarm_id`. Show any unavailable scope metadata as unknown,
+including for old enrolments, which retain their existing registration
+identifiers. These fields support human review. A title, checkout file ID
+or singleton result cannot select a mapping.
+
+The human chooses the candidate and reviews the explicit mapping between
+its kernel `swarm_id` and the local installation, Project, Workspace and
+Swarm scope. Use the existing terminal token+passphrase approval flow
+for `swarm.reconcile`. Submit `swarm_id`, the pinned kernel's `node_id`,
+the opaque daemon and plugin `installation_ref`,
+`expected_registration_revision`, `expected_mode_revision`, `host_scope`
+(opaque `project_ref`, `workspace_ref` and optional `team_title`) and
+`operation_id`. The grant binds all of these fields. The kernel checks
+the node and revisions before it
+audits the mapping, advances `registration_revision` and leaves authority
+unchanged. On a lost reply, look up the original operation and verify its
+parameter digest before using the receipt. Re-read `swarm.mode.get` and
+rebuild the local control record from the approved mapping, receipt and
+current authority. Keep the host blocked until
+the mapping and recreated record are verified. If no authorized Operator
+credential is available, the list is ambiguous to the human, or the
+approval/receipt disagrees with the live scope, remain blocked. Never
+fall back to `swarm.register` or automatically match a candidate.
+
+**needs SPEC:** Bounded per-item disposition proof with pagination or
+digest verification for transition recovery.
 
 **Tests:** Kill after the local barrier, after the kernel transaction, and
 after the local receipt before ready. Recover with the original ID and no
 extra effects. Exercise corrupt index, stale watermark, foreign scope and
-both local records missing with a fresh worker and a stopped kernel, then
-repeat with an authenticated kernel. Assert no fall-through to Off.
+both local records missing with a fresh worker and a stopped kernel. With
+an authenticated kernel, test a singleton and several list results without
+human approval, a candidate without legacy display metadata, a mismatched
+approved scope, node or installation, a stale revision, and a lost reconciliation reply after
+commit. Only audited token+passphrase reconciliation can restore a known
+mapping. Assert no fall-through to Off and no call to `swarm.register`.
 
 ## 3. Drain-before-cutover and item dispositions
 
@@ -288,26 +323,33 @@ kernel cannot admit under the old mode.
 
 ## 5. Feed view proof, pages, export and caches
 
-**State machine.** `no proof → approved view or current-member attestation
-→ filtered pages → expired/revoked/unavailable`. The Operator panel obtains
-an expiring, server-validated proof scoped to exactly one Swarm. Member
-viewing uses the authenticated Driver's attestation of that member's
-current epoch. Transport a continuation through the client path following
-the Diagnostics pattern. Keep it in memory, require it on each call and
-drop it on unmount, identity/scope change, expiry or revocation. The
-browser cannot choose a trusted viewer by supplying a Workspace ID,
-member ID or filters. Apply the proof before any privileged kernel query.
-An Operator client sees everything in its approved scope. A member path
-uses kernel viewer ACLs. The Operator credential cannot act as a member
-filtering deputy.
+**State machine.** `no proof → scoped Operator view or current-member
+attestation → filtered pages → expired/revoked/unavailable`. The kernel
+accepts the scoped Operator **token** for `message.get` and
+`message.list`. Feed does not require a kernel read grant or terminal
+passphrase approval. Kernel read grants retain only the
+`shadow_diagnostics` purpose. The plugin verifies the UI operator
+before using its token and binds an expiring view continuation to that
+operator and Swarm. Keep the continuation in memory, require it on each
+plugin Feed call, and drop it on unmount, identity/scope change, expiry
+or revocation. This is a plugin-side caller proof. A generic RPC cannot
+bootstrap it by supplying a Workspace ID or cursor.
+
+Member viewing uses the authenticated Driver's attestation of the
+current `viewer` session and epoch. The kernel filters to that member's
+messages. An Operator reads everything in the Operator's authorized
+Swarm, so the plugin never uses an Operator request as a substitute
+for a Driver-attested member query.
 [Existing Diagnostics proof](../../server/shadow/operator.ts#L291) ·
 [Kernel read ACL](../protocol/SPEC.md#L239)
 
 **Durable records and cache boundaries.** Kernel owns authoritative history
 and provenance. Do not persist proof material or client Feed pages to local
 drafts, export settings or query persistence. In-memory cache keys include
-authenticated viewer/grant generation, Swarm, mode revision, filters and
-cursor chain. Reset pages on change; a cursor cannot migrate between
+authenticated viewer/continuation and credential generation, Swarm, mode
+and view revisions, filters and cursor chain. Store the reported `as_of`
+provenance per page. Reset pages when their authorization scope changes;
+a cursor cannot migrate between
 viewers. Server authorizes every page, reread, and export, including resumed
 or paged export. Use the common protected-path guard and an approved
 access-controlled destination. Export only the filtered projection,
@@ -328,11 +370,12 @@ show unavailable and a last-confirmed status timestamp. Do not expose
 cached content when its proof cannot be revalidated. A lost page can be
 retried only in the same valid view. New proof starts a new page chain.
 
-**needs SPEC:** Operator view grant issue/verify/expiry, member attestation
-and invalidation, cursor binding, canonical message/ref and state/provenance
-projection, exact export view semantics, and authoritative status projection.
-Specify whether permission loss invalidates existing page cursors
-immediately and the error the UI should show.
+**needs SPEC:** §14.11 Operator token scope and Driver-attested member
+viewer validation, cursor binding, canonical message/ref and `as_of`
+provenance, and authoritative status projection. Specify the error for
+revoked or invalid viewers and the cursor behavior after member epoch
+changes. Export reuses the same page authorization; the plugin's
+continuation lifecycle is local.
 
 **Tests:** Agent invokes generic RPC with forged IDs; Operator proof from a
 different Swarm; member read of peer-only thread; scope/cursor substitution;
@@ -442,10 +485,21 @@ retains a prepared state that blocks execution/admission until the plan
 is durably recovered. A successful commit acknowledges authorization
 while the UI shows native effects in progress.
 
+Standalone Reset is a token-only, audited Operator action. Call
+`member.reset` with `swarm_id`, `member_id`, `expected_session`,
+`replay_key` and `operation_id`. The reset intent uses the launch and
+prompt digests from the last completed create or reset for that member
+generation, recorded when its bind completed. Keep the approved content
+bundle available by digest for Driver execution. Show Reset unavailable
+on `conflict / launch_unknown`, which includes imported sessions with
+no approved launch. Use a gated `policy.commit` plan with a reset entry
+for new or changed digests.
+
 The attached Driver claims the appropriate work, enters the in-process
-Swarm effect gate, and verifies plan/claim and attachment epochs, current
-placement/member generation and expected native binding before every effect. Serialize Project writes under the
-Project lock in the agreed order. Use the authorized content bundle,
+Swarm effect gate, and verifies the plan, claim and current Driver
+epoch, placement/member generation and expected native binding before
+every effect. Serialize Project writes under the Project lock in the
+agreed order. Use the authorized content bundle,
 provider/Profile launch snapshot and capability requirements. Native
 session or Workspace create uses the original reservation and request key;
 reset retries do not generate another UUID. Archive addresses the exact
@@ -485,7 +539,10 @@ Specify what prevents an intent claim or delayed binding after rollback.
 **Tests:** Kill the plugin before/after policy commit, plan publication,
 Project writes, native create, bind and report. Lose a create receipt and
 verify no duplicate session. Retry a reset with the stable key and verify
-the old archive does not target the new epoch. Test stale policy/launch
+the old archive does not target the new epoch. Check that Reset uses the
+last bound launch even after a draft edit, refuses an imported session with
+no approved launch, and requires gated Apply for changed digests.
+Test stale policy/launch
 digest, drifted preimage, lost report, revoked/expired claim, incomplete
 provider startup and Switch/Stop All while an Apply intent is in flight.
 

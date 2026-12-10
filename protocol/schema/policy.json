@@ -138,10 +138,66 @@
           },
           "required": ["per_provider", "expiry_minutes"],
           "additionalProperties": false
-        }
+        },
+        "spawn_policy": { "$ref": "#/$defs/spawn_policy" }
       },
       "required": ["format", "orchestrator_member_id", "roles", "members", "concurrency"],
       "additionalProperties": false
+    },
+
+    "spawn_policy": {
+      "x-since": "0.3",
+      "description": "Optional in every version; enforced only for kernel-authority Swarms (SPEC §14.5). Part of the policy digest. Absent = auto_approve false, 6, 2, [], no rate.",
+      "type": "object",
+      "properties": {
+        "auto_approve": { "type": "boolean" },
+        "max_generated_members": { "type": "integer", "minimum": 0, "maximum": 256 },
+        "max_depth": { "type": "integer", "minimum": 0, "maximum": 16 },
+        "allowed_providers": {
+          "type": "array",
+          "items": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/provider" },
+          "maxItems": 64,
+          "uniqueItems": true
+        },
+        "rate": {
+          "type": "object",
+          "properties": {
+            "window_minutes": { "type": "integer", "minimum": 1, "maximum": 1440 },
+            "max_spawns": { "type": "integer", "minimum": 0, "maximum": 1000 }
+          },
+          "required": ["window_minutes", "max_spawns"],
+          "additionalProperties": false
+        }
+      },
+      "required": ["auto_approve", "max_generated_members", "max_depth", "allowed_providers"],
+      "additionalProperties": false
+    },
+    "plan_entry": {
+      "x-since": "0.3",
+      "description": "One Apply plan entry (SPEC §14.8). create and reset need both digests; reset and archive need expected_session.",
+      "type": "object",
+      "properties": {
+        "action": { "enum": ["create", "reset", "archive"] },
+        "member_id": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/member_id" },
+        "expected_session": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/session_ref" },
+        "launch_digest": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/digest" },
+        "prompt_digest": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/digest" },
+        "replay_key": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/replay_key" }
+      },
+      "required": ["action", "member_id", "replay_key"],
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": { "properties": { "action": { "enum": ["create", "reset"] } } },
+          "then": { "required": ["launch_digest", "prompt_digest"] },
+          "else": { "not": { "anyOf": [{ "required": ["launch_digest"] }, { "required": ["prompt_digest"] }] } }
+        },
+        {
+          "if": { "properties": { "action": { "enum": ["reset", "archive"] } } },
+          "then": { "required": ["expected_session"] },
+          "else": { "not": { "required": ["expected_session"] } }
+        }
+      ]
     },
 
     "swarm.register.params": {
@@ -149,7 +205,12 @@
       "properties": {
         "locator": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/locator" },
         "team_id": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/team_id" },
-        "operation_id": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/operation_id" }
+        "operation_id": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/operation_id" },
+        "registration": {
+          "x-since": "0.3",
+          "description": "Optional non-secret registration refs, recorded and never interpreted (SPEC §14.2).",
+          "$ref": "urn:swarm-kernel:0.3:authority#/$defs/registration"
+        }
       },
       "required": ["locator", "team_id", "operation_id"],
       "additionalProperties": false
@@ -175,8 +236,38 @@
           "$ref": "urn:swarm-kernel:0.1:common#/$defs/digest"
         },
         "policy": { "$ref": "#/$defs/policy" },
-        "operation_id": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/operation_id" }
+        "operation_id": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/operation_id" },
+        "plan": {
+          "x-since": "0.3",
+          "description": "Required on kernel-authority Swarms (may be empty); refused on native Swarms (SPEC §14.8). At most one entry per member.",
+          "type": "array",
+          "items": { "$ref": "#/$defs/plan_entry" },
+          "maxItems": 512
+        },
+        "publication": {
+          "x-since": "0.3",
+          "description": "Apply's Project file publication as a publish intent; every create and reset of the plan depends on it (SPEC §14.8). Requires plan.",
+          "type": "object",
+          "properties": {
+            "publication_digest": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/digest" },
+            "replay_key": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/replay_key" }
+          },
+          "required": ["publication_digest", "replay_key"],
+          "additionalProperties": false
+        },
+        "workspace": {
+          "x-since": "0.3",
+          "description": "Restore only: a replay-keyed Workspace create that every other intent of the plan depends on (SPEC §14.8). Requires plan.",
+          "type": "object",
+          "properties": {
+            "project_ref": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/opaque_ref" },
+            "replay_key": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/replay_key" }
+          },
+          "required": ["project_ref", "replay_key"],
+          "additionalProperties": false
+        }
       },
+      "dependentRequired": { "publication": ["plan"], "workspace": ["plan"] },
       "required": ["swarm_id", "expected_revision", "digest", "policy", "operation_id"],
       "additionalProperties": false
     },
@@ -187,6 +278,22 @@
         "policy_digest": {
           "description": "Kernel-computed sha256 of its canonical encoding of the committed policy (SPEC §7.2).",
           "$ref": "urn:swarm-kernel:0.1:common#/$defs/digest"
+        },
+        "lineage_revision": { "x-since": "0.3", "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53" },
+        "intents": {
+          "x-since": "0.3",
+          "description": "Present when the request carried a plan: the intents issued, including those for parent_removed cascades.",
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "member_id": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/member_id" },
+              "intent_id": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/intent_id" }
+            },
+            "required": ["member_id", "intent_id"],
+            "additionalProperties": false
+          },
+          "maxItems": 1024
         }
       },
       "required": ["revision", "policy_digest"],

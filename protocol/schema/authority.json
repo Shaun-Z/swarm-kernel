@@ -1,0 +1,1570 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:swarm-kernel:0.3:authority",
+  "title": "Swarm Kernel Protocol 0.3 — authority record, lookup, Driver attachment, reconcile, switch, hand-back, capability check and status (SPEC §14.2, §14.9, §14.11). DRAFT (P3-3); not normative until the Lead accepts it.",
+  "description": "`x-methods` lists each method's first protocol version and the roles that may call it; SPEC §14 is normative and the registry must match it. Gating (passphrase grants) is in SPEC §12.4 and is not expressed here.",
+  "$defs": {
+    "authority_record": {
+      "type": "object",
+      "properties": {
+        "authority": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/authority"
+        },
+        "native_mode": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/native_mode"
+        },
+        "mode_revision": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+        },
+        "driver_epoch": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+        },
+        "worker_generation": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+        },
+        "placement_revision": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+        },
+        "placement": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/placement"
+        },
+        "transition": {
+          "$ref": "#/$defs/transition_view"
+        }
+      },
+      "required": [
+        "authority",
+        "native_mode",
+        "mode_revision",
+        "driver_epoch",
+        "worker_generation",
+        "placement_revision"
+      ],
+      "additionalProperties": false
+    },
+    "transition_view": {
+      "type": "object",
+      "properties": {
+        "transition_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/transition_id"
+        },
+        "operation_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/operation_id"
+        },
+        "from": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/authority"
+        },
+        "to": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/authority"
+        },
+        "phase": {
+          "enum": [
+            "fencing_in",
+            "draining_out",
+            "committed",
+            "aborted"
+          ]
+        },
+        "started_at_ms": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/timestamp_ms"
+        },
+        "drain_deadline_ms": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/timestamp_ms"
+        },
+        "committed_at_ms": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/timestamp_ms"
+        },
+        "auth_method": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/auth_method"
+        }
+      },
+      "required": [
+        "transition_id",
+        "operation_id",
+        "from",
+        "to",
+        "phase",
+        "started_at_ms",
+        "drain_deadline_ms"
+      ],
+      "additionalProperties": false
+    },
+    "swarm.mode.get.params": {
+      "type": "object",
+      "properties": {
+        "swarm_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/swarm_id"
+        }
+      },
+      "required": [
+        "swarm_id"
+      ],
+      "additionalProperties": false
+    },
+    "swarm.mode.get.result": {
+      "type": "object",
+      "properties": {
+        "record": {
+          "$ref": "#/$defs/authority_record"
+        },
+        "policy_revision": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+        },
+        "lineage_revision": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+        },
+        "last_transition": {
+          "$ref": "#/$defs/transition_view"
+        }
+      },
+      "required": [
+        "record",
+        "policy_revision",
+        "lineage_revision"
+      ],
+      "additionalProperties": false
+    },
+    "swarm.list.params": {
+      "type": "object",
+      "properties": {
+        "team_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/team_id"
+        },
+        "cursor": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/cursor"
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 200
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "swarm.list.result": {
+      "type": "object",
+      "properties": {
+        "swarms": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "swarm_id": {
+                "$ref": "urn:swarm-kernel:0.1:common#/$defs/swarm_id"
+              },
+              "project_id": {
+                "$ref": "urn:swarm-kernel:0.1:common#/$defs/project_id"
+              },
+              "team_id": {
+                "$ref": "urn:swarm-kernel:0.1:common#/$defs/team_id"
+              },
+              "registration": {
+                "$ref": "#/$defs/registration"
+              },
+              "registration_revision": {
+                "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+              },
+              "registered_at_ms": {
+                "$ref": "urn:swarm-kernel:0.1:common#/$defs/timestamp_ms"
+              },
+              "authority": {
+                "$ref": "urn:swarm-kernel:0.1:common#/$defs/authority"
+              },
+              "native_mode": {
+                "$ref": "urn:swarm-kernel:0.1:common#/$defs/native_mode"
+              },
+              "mode_revision": {
+                "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+              },
+              "policy_revision": {
+                "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+              },
+              "lineage_revision": {
+                "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+              }
+            },
+            "required": [
+              "swarm_id",
+              "project_id",
+              "team_id",
+              "registration_revision",
+              "registered_at_ms",
+              "authority",
+              "native_mode",
+              "mode_revision",
+              "policy_revision",
+              "lineage_revision"
+            ],
+            "additionalProperties": false
+          },
+          "maxItems": 200
+        },
+        "next_cursor": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/cursor"
+        }
+      },
+      "required": [
+        "swarms"
+      ],
+      "additionalProperties": false
+    },
+    "operation.lookup.params": {
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_.]{0,63}$"
+        },
+        "operation_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/operation_id"
+        }
+      },
+      "required": [
+        "method",
+        "operation_id"
+      ],
+      "additionalProperties": false
+    },
+    "operation.lookup.result": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "status": {
+              "const": "committed"
+            },
+            "params_digest": {
+              "$ref": "urn:swarm-kernel:0.1:common#/$defs/digest"
+            },
+            "result": {
+              "type": "object"
+            }
+          },
+          "required": [
+            "status",
+            "params_digest",
+            "result"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "status": {
+              "const": "absent"
+            }
+          },
+          "required": [
+            "status"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "driver.attach.params": {
+      "type": "object",
+      "properties": {
+        "swarm_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/swarm_id"
+        },
+        "worker_generation": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+        },
+        "expected_mode_revision": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+        },
+        "operation_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/operation_id"
+        }
+      },
+      "required": [
+        "swarm_id",
+        "worker_generation",
+        "expected_mode_revision",
+        "operation_id"
+      ],
+      "additionalProperties": false
+    },
+    "driver.attach.result": {
+      "type": "object",
+      "properties": {
+        "driver_epoch": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+        },
+        "mode_revision": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+        }
+      },
+      "required": [
+        "driver_epoch",
+        "mode_revision"
+      ],
+      "additionalProperties": false
+    },
+    "registration": {
+      "type": "object",
+      "properties": {
+        "project_ref": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/opaque_ref"
+        },
+        "workspace_ref": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/opaque_ref"
+        },
+        "team_title": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/thread_title"
+        }
+      },
+      "required": [
+        "project_ref",
+        "workspace_ref",
+        "team_title"
+      ],
+      "additionalProperties": false
+    },
+    "swarm.reconcile.params": {
+      "type": "object",
+      "properties": {
+        "swarm_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/swarm_id"
+        },
+        "node_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/node_id"
+        },
+        "installation_ref": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/opaque_ref"
+        },
+        "expected_registration_revision": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+        },
+        "expected_mode_revision": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+        },
+        "host_scope": {
+          "type": "object",
+          "properties": {
+            "project_ref": {
+              "$ref": "urn:swarm-kernel:0.1:common#/$defs/opaque_ref"
+            },
+            "workspace_ref": {
+              "$ref": "urn:swarm-kernel:0.1:common#/$defs/opaque_ref"
+            },
+            "team_title": {
+              "$ref": "urn:swarm-kernel:0.1:common#/$defs/thread_title"
+            }
+          },
+          "required": [
+            "project_ref",
+            "workspace_ref"
+          ],
+          "additionalProperties": false
+        },
+        "operation_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/operation_id"
+        }
+      },
+      "required": [
+        "swarm_id",
+        "node_id",
+        "installation_ref",
+        "expected_registration_revision",
+        "expected_mode_revision",
+        "host_scope",
+        "operation_id"
+      ],
+      "additionalProperties": false
+    },
+    "swarm.reconcile.result": {
+      "type": "object",
+      "properties": {
+        "registration_revision": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+        },
+        "reconciled_at_ms": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/timestamp_ms"
+        }
+      },
+      "required": [
+        "registration_revision",
+        "reconciled_at_ms"
+      ],
+      "additionalProperties": false
+    },
+    "swarm.mode.begin.params": {
+      "type": "object",
+      "properties": {
+        "swarm_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/swarm_id"
+        },
+        "operation_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/operation_id"
+        },
+        "to": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/authority"
+        },
+        "native_mode": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/native_mode"
+        },
+        "expected_mode_revision": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+        },
+        "expected_policy_revision": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+        },
+        "expected_lineage_revision": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+        },
+        "expected_placement_revision": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+        },
+        "expected_driver_epoch": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+        },
+        "drain_timeout_ms": {
+          "type": "integer",
+          "minimum": 1000,
+          "maximum": 3600000
+        },
+        "host": {
+          "type": "object",
+          "properties": {
+            "control_revision": {
+              "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+            },
+            "worker_ref": {
+              "$ref": "urn:swarm-kernel:0.1:common#/$defs/opaque_ref"
+            },
+            "barrier": {
+              "type": "object",
+              "properties": {
+                "closed_at_ms": {
+                  "$ref": "urn:swarm-kernel:0.1:common#/$defs/timestamp_ms"
+                },
+                "last_admission_ms": {
+                  "$ref": "urn:swarm-kernel:0.1:common#/$defs/timestamp_ms"
+                },
+                "workers_quiesced": {
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "closed_at_ms",
+                "workers_quiesced"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "required": [
+            "control_revision",
+            "worker_ref",
+            "barrier"
+          ],
+          "additionalProperties": false
+        },
+        "manifest_digest": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/digest"
+        },
+        "manifest_count": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 16384
+        },
+        "placement": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/placement"
+        },
+        "import": {
+          "type": "array",
+          "items": {
+            "$ref": "urn:swarm-kernel:0.1:common#/$defs/member_id"
+          },
+          "maxItems": 256,
+          "uniqueItems": true
+        },
+        "parentless_generated": {
+          "type": "array",
+          "items": {
+            "$ref": "urn:swarm-kernel:0.1:common#/$defs/member_id"
+          },
+          "maxItems": 256,
+          "uniqueItems": true
+        },
+        "resulting_policy_digest": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/digest"
+        },
+        "confirmed_differences": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9_]{0,63}$"
+          },
+          "maxItems": 64,
+          "uniqueItems": true
+        }
+      },
+      "required": [
+        "swarm_id",
+        "operation_id",
+        "to",
+        "expected_mode_revision",
+        "expected_policy_revision",
+        "expected_lineage_revision",
+        "expected_placement_revision",
+        "expected_driver_epoch",
+        "drain_timeout_ms",
+        "host"
+      ],
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "to": {
+                "const": "kernel"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "manifest_digest",
+              "manifest_count",
+              "placement",
+              "import",
+              "parentless_generated",
+              "resulting_policy_digest",
+              "confirmed_differences"
+            ],
+            "not": {
+              "required": [
+                "native_mode"
+              ]
+            }
+          },
+          "else": {
+            "required": [
+              "native_mode"
+            ],
+            "not": {
+              "anyOf": [
+                {
+                  "required": [
+                    "manifest_digest"
+                  ]
+                },
+                {
+                  "required": [
+                    "manifest_count"
+                  ]
+                },
+                {
+                  "required": [
+                    "placement"
+                  ]
+                },
+                {
+                  "required": [
+                    "import"
+                  ]
+                },
+                {
+                  "required": [
+                    "parentless_generated"
+                  ]
+                },
+                {
+                  "required": [
+                    "resulting_policy_digest"
+                  ]
+                },
+                {
+                  "required": [
+                    "confirmed_differences"
+                  ]
+                }
+              ]
+            }
+          }
+        }
+      ]
+    },
+    "swarm.mode.begin.result": {
+      "type": "object",
+      "properties": {
+        "transition_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/transition_id"
+        },
+        "phase": {
+          "enum": [
+            "fencing_in",
+            "draining_out"
+          ]
+        },
+        "drain_deadline_ms": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/timestamp_ms"
+        },
+        "manifest_digest": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/digest"
+        },
+        "manifest_count": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+        },
+        "driver_epoch": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+        }
+      },
+      "required": [
+        "transition_id",
+        "phase",
+        "drain_deadline_ms",
+        "manifest_digest",
+        "manifest_count",
+        "driver_epoch"
+      ],
+      "additionalProperties": false
+    },
+    "settlement_item": {
+      "type": "object",
+      "properties": {
+        "item_ref": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/opaque_ref"
+        },
+        "kind": {
+          "enum": [
+            "message",
+            "spawn_proposal",
+            "spawn_reservation",
+            "archive_batch",
+            "session_reservation",
+            "other"
+          ]
+        },
+        "disposition": {
+          "enum": [
+            "delivered",
+            "abandoned",
+            "left_native",
+            "uncertain",
+            "superseded",
+            "cleaned"
+          ]
+        }
+      },
+      "required": [
+        "item_ref",
+        "kind",
+        "disposition"
+      ],
+      "additionalProperties": false
+    },
+    "swarm.mode.settle.params": {
+      "type": "object",
+      "properties": {
+        "transition_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/transition_id"
+        },
+        "operation_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/operation_id"
+        },
+        "items": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/settlement_item"
+          },
+          "maxItems": 256,
+          "minItems": 1
+        }
+      },
+      "required": [
+        "transition_id",
+        "operation_id",
+        "items"
+      ],
+      "additionalProperties": false
+    },
+    "swarm.mode.settle.result": {
+      "type": "object",
+      "properties": {
+        "recorded": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+        },
+        "duplicates": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+        },
+        "total": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+        }
+      },
+      "required": [
+        "recorded",
+        "duplicates",
+        "total"
+      ],
+      "additionalProperties": false
+    },
+    "swarm.mode.commit.params": {
+      "type": "object",
+      "properties": {
+        "transition_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/transition_id"
+        },
+        "operation_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/operation_id"
+        },
+        "bindings": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "member_id": {
+                "$ref": "urn:swarm-kernel:0.1:common#/$defs/member_id"
+              },
+              "binding": {
+                "$ref": "urn:swarm-kernel:0.1:common#/$defs/driver_binding"
+              }
+            },
+            "required": [
+              "member_id",
+              "binding"
+            ],
+            "additionalProperties": false
+          },
+          "maxItems": 512
+        }
+      },
+      "required": [
+        "transition_id",
+        "operation_id"
+      ],
+      "additionalProperties": false
+    },
+    "swarm.mode.commit.result": {
+      "type": "object",
+      "properties": {
+        "mode_revision": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+        },
+        "policy_revision": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+        },
+        "lineage_revision": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+        },
+        "driver_epoch": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+        },
+        "sessions": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "member_id": {
+                "$ref": "urn:swarm-kernel:0.1:common#/$defs/member_id"
+              },
+              "session": {
+                "$ref": "urn:swarm-kernel:0.1:common#/$defs/session_ref"
+              }
+            },
+            "required": [
+              "member_id",
+              "session"
+            ],
+            "additionalProperties": false
+          },
+          "maxItems": 512
+        },
+        "settled": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "kind": {
+                "enum": [
+                  "delivery",
+                  "intent",
+                  "proposal"
+                ]
+              },
+              "state": {
+                "type": "string",
+                "pattern": "^[a-z_]{1,32}$"
+              },
+              "reason": {
+                "$ref": "urn:swarm-kernel:0.1:common#/$defs/settlement_reason"
+              },
+              "count": {
+                "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+              }
+            },
+            "required": [
+              "kind",
+              "state",
+              "count"
+            ],
+            "additionalProperties": false
+          },
+          "maxItems": 64
+        },
+        "handback_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/handback_id"
+        },
+        "handback_digest": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/digest"
+        }
+      },
+      "required": [
+        "mode_revision",
+        "policy_revision",
+        "lineage_revision",
+        "driver_epoch",
+        "sessions",
+        "settled"
+      ],
+      "additionalProperties": false
+    },
+    "handback_header": {
+      "type": "object",
+      "properties": {
+        "handback_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/handback_id"
+        },
+        "node_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/node_id"
+        },
+        "kernel_version": {
+          "type": "string",
+          "pattern": "^[0-9A-Za-z.+-]{1,64}$"
+        },
+        "swarm_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/swarm_id"
+        },
+        "transition_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/transition_id"
+        },
+        "operation_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/operation_id"
+        },
+        "offline": {
+          "type": "boolean"
+        },
+        "committed_at_ms": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/timestamp_ms"
+        },
+        "revisions": {
+          "type": "object",
+          "properties": {
+            "mode_revision": {
+              "type": "object",
+              "properties": {
+                "before": {
+                  "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+                },
+                "after": {
+                  "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+                }
+              },
+              "required": [
+                "before",
+                "after"
+              ],
+              "additionalProperties": false
+            },
+            "policy_revision": {
+              "type": "object",
+              "properties": {
+                "before": {
+                  "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+                },
+                "after": {
+                  "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+                }
+              },
+              "required": [
+                "before",
+                "after"
+              ],
+              "additionalProperties": false
+            },
+            "lineage_revision": {
+              "type": "object",
+              "properties": {
+                "before": {
+                  "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+                },
+                "after": {
+                  "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+                }
+              },
+              "required": [
+                "before",
+                "after"
+              ],
+              "additionalProperties": false
+            },
+            "placement_revision": {
+              "type": "object",
+              "properties": {
+                "before": {
+                  "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+                },
+                "after": {
+                  "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+                }
+              },
+              "required": [
+                "before",
+                "after"
+              ],
+              "additionalProperties": false
+            },
+            "driver_epoch": {
+              "type": "object",
+              "properties": {
+                "before": {
+                  "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+                },
+                "after": {
+                  "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+                }
+              },
+              "required": [
+                "before",
+                "after"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "required": [
+            "mode_revision",
+            "policy_revision",
+            "lineage_revision",
+            "placement_revision",
+            "driver_epoch"
+          ],
+          "additionalProperties": false
+        },
+        "settled": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "kind": {
+                "enum": [
+                  "delivery",
+                  "intent",
+                  "proposal"
+                ]
+              },
+              "state": {
+                "type": "string",
+                "pattern": "^[a-z_]{1,32}$"
+              },
+              "reason": {
+                "$ref": "urn:swarm-kernel:0.1:common#/$defs/settlement_reason"
+              },
+              "count": {
+                "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+              }
+            },
+            "required": [
+              "kind",
+              "state",
+              "count"
+            ],
+            "additionalProperties": false
+          },
+          "maxItems": 64
+        },
+        "policy_digest": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/digest"
+        },
+        "handback_digest": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/digest"
+        },
+        "consumed": {
+          "type": "object",
+          "properties": {
+            "consumed_at_ms": {
+              "$ref": "urn:swarm-kernel:0.1:common#/$defs/timestamp_ms"
+            },
+            "consumer_operation_id": {
+              "$ref": "urn:swarm-kernel:0.1:common#/$defs/operation_id"
+            }
+          },
+          "required": [
+            "consumed_at_ms",
+            "consumer_operation_id"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "handback_id",
+        "node_id",
+        "kernel_version",
+        "swarm_id",
+        "offline",
+        "committed_at_ms",
+        "revisions",
+        "settled",
+        "policy_digest",
+        "handback_digest"
+      ],
+      "additionalProperties": false
+    },
+    "handback_intent": {
+      "type": "object",
+      "properties": {
+        "intent_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/intent_id"
+        },
+        "kind": {
+          "$ref": "urn:swarm-kernel:0.3:lifecycle#/$defs/intent_kind"
+        },
+        "member_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/member_id"
+        },
+        "generation": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "expected_session": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/session_ref"
+        },
+        "binding": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/driver_binding"
+        },
+        "replay_key": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/replay_key"
+        },
+        "state": {
+          "type": "object",
+          "properties": {
+            "before": {
+              "$ref": "urn:swarm-kernel:0.3:lifecycle#/$defs/intent_state"
+            },
+            "after": {
+              "$ref": "urn:swarm-kernel:0.3:lifecycle#/$defs/intent_state"
+            }
+          },
+          "required": [
+            "before",
+            "after"
+          ],
+          "additionalProperties": false
+        },
+        "reason": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/settlement_reason"
+        },
+        "outcome_unknown": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "intent_id",
+        "kind",
+        "replay_key",
+        "state",
+        "outcome_unknown"
+      ],
+      "additionalProperties": false
+    },
+    "handback_delivery": {
+      "type": "object",
+      "properties": {
+        "delivery_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/delivery_id"
+        },
+        "message_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/message_id"
+        },
+        "from_member_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/member_id"
+        },
+        "to_member_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/member_id"
+        },
+        "state": {
+          "type": "object",
+          "properties": {
+            "before": {
+              "$ref": "urn:swarm-kernel:0.1:common#/$defs/delivery_state"
+            },
+            "after": {
+              "$ref": "urn:swarm-kernel:0.1:common#/$defs/delivery_state"
+            }
+          },
+          "required": [
+            "before",
+            "after"
+          ],
+          "additionalProperties": false
+        },
+        "reason": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/settlement_reason"
+        },
+        "outcome_unknown": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "delivery_id",
+        "message_id",
+        "from_member_id",
+        "to_member_id",
+        "state",
+        "outcome_unknown"
+      ],
+      "additionalProperties": false
+    },
+    "swarm.handback.get.params": {
+      "type": "object",
+      "properties": {
+        "swarm_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/swarm_id"
+        },
+        "handback_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/handback_id"
+        },
+        "part": {
+          "enum": [
+            "header",
+            "policy",
+            "lineage",
+            "intents",
+            "deliveries"
+          ]
+        },
+        "cursor": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/cursor"
+        }
+      },
+      "required": [
+        "swarm_id",
+        "handback_id",
+        "part"
+      ],
+      "additionalProperties": false
+    },
+    "swarm.handback.get.result": {
+      "type": "object",
+      "properties": {
+        "handback_digest": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/digest"
+        },
+        "header": {
+          "$ref": "#/$defs/handback_header"
+        },
+        "policy": {
+          "$ref": "urn:swarm-kernel:0.1:policy#/$defs/policy"
+        },
+        "lineage": {
+          "type": "array",
+          "items": {
+            "$ref": "urn:swarm-kernel:0.3:lifecycle#/$defs/lineage_record"
+          },
+          "maxItems": 1280
+        },
+        "intents": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/handback_intent"
+          },
+          "maxItems": 1024
+        },
+        "deliveries": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/handback_delivery"
+          },
+          "maxItems": 4096
+        },
+        "next_cursor": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/cursor"
+        }
+      },
+      "required": [
+        "handback_digest"
+      ],
+      "additionalProperties": false
+    },
+    "swarm.handback.consume.params": {
+      "type": "object",
+      "properties": {
+        "swarm_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/swarm_id"
+        },
+        "handback_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/handback_id"
+        },
+        "handback_digest": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/digest"
+        },
+        "consumer_operation_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/operation_id"
+        }
+      },
+      "required": [
+        "swarm_id",
+        "handback_id",
+        "handback_digest",
+        "consumer_operation_id"
+      ],
+      "additionalProperties": false
+    },
+    "swarm.handback.consume.result": {
+      "type": "object",
+      "properties": {
+        "handback_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/handback_id"
+        },
+        "handback_digest": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/digest"
+        },
+        "consumed_at_ms": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/timestamp_ms"
+        },
+        "consumer_operation_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/operation_id"
+        }
+      },
+      "required": [
+        "handback_id",
+        "handback_digest",
+        "consumed_at_ms",
+        "consumer_operation_id"
+      ],
+      "additionalProperties": false
+    },
+    "swarm.mode.abort.params": {
+      "type": "object",
+      "properties": {
+        "transition_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/transition_id"
+        },
+        "operation_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/operation_id"
+        },
+        "reason": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/reason"
+        }
+      },
+      "required": [
+        "transition_id",
+        "operation_id",
+        "reason"
+      ],
+      "additionalProperties": false
+    },
+    "swarm.mode.abort.result": {
+      "type": "object",
+      "properties": {
+        "mode_revision": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+        }
+      },
+      "required": [
+        "mode_revision"
+      ],
+      "additionalProperties": false
+    },
+    "capability.check.params": {
+      "type": "object",
+      "properties": {
+        "swarm_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/swarm_id"
+        },
+        "actor": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/session_ref"
+        },
+        "capability": {
+          "enum": [
+            "files.read",
+            "files.write",
+            "web.fetch",
+            "shell",
+            "web.search",
+            "swarm.propose",
+            "swarm.spawn",
+            "team.message",
+            "paseo.read"
+          ]
+        },
+        "scope": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024,
+          "x-maxUtf8Bytes": 1024,
+          "pattern": "^[^\\u0000-\\u001F\\u007F-\\u009F]+$"
+        },
+        "purpose": {
+          "enum": [
+            "model_guide.read",
+            "model_guide.propose",
+            "other"
+          ]
+        }
+      },
+      "required": [
+        "swarm_id",
+        "actor",
+        "capability",
+        "purpose"
+      ],
+      "additionalProperties": false
+    },
+    "capability.check.result": {
+      "type": "object",
+      "properties": {
+        "allowed": {
+          "type": "boolean"
+        },
+        "actor_epoch": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/epoch"
+        },
+        "as_of": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/as_of"
+        }
+      },
+      "required": [
+        "allowed",
+        "actor_epoch",
+        "as_of"
+      ],
+      "additionalProperties": false
+    },
+    "swarm.status.params": {
+      "type": "object",
+      "properties": {
+        "swarm_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/swarm_id"
+        }
+      },
+      "required": [
+        "swarm_id"
+      ],
+      "additionalProperties": false
+    },
+    "swarm.status.result": {
+      "type": "object",
+      "properties": {
+        "record": {
+          "$ref": "#/$defs/authority_record"
+        },
+        "policy_revision": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+        },
+        "lineage_revision": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+        },
+        "providers": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "provider": {
+                "$ref": "urn:swarm-kernel:0.1:common#/$defs/provider"
+              },
+              "cap": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 1024
+              },
+              "occupied": {
+                "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+              },
+              "dispatching": {
+                "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+              },
+              "queued": {
+                "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+              },
+              "uncertain": {
+                "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+              }
+            },
+            "required": [
+              "provider",
+              "occupied",
+              "dispatching",
+              "queued",
+              "uncertain"
+            ],
+            "additionalProperties": false
+          },
+          "maxItems": 64
+        },
+        "members": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "member_id": {
+                "$ref": "urn:swarm-kernel:0.1:common#/$defs/member_id"
+              },
+              "origin": {
+                "enum": [
+                  "configured",
+                  "generated"
+                ]
+              },
+              "state": {
+                "enum": [
+                  "configured",
+                  "admitted",
+                  "active",
+                  "terminated"
+                ]
+              },
+              "generation": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991
+              },
+              "session": {
+                "$ref": "urn:swarm-kernel:0.1:common#/$defs/session_ref"
+              },
+              "occupancy": {
+                "$ref": "urn:swarm-kernel:0.1:common#/$defs/occupancy_state"
+              },
+              "queued_in": {
+                "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+              },
+              "queued_out": {
+                "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+              }
+            },
+            "required": [
+              "member_id",
+              "origin",
+              "state",
+              "queued_in",
+              "queued_out"
+            ],
+            "additionalProperties": false
+          },
+          "maxItems": 512
+        },
+        "intents": {
+          "type": "object",
+          "properties": {
+            "pending": {
+              "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+            },
+            "dispatching": {
+              "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+            },
+            "uncertain": {
+              "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+            }
+          },
+          "required": [
+            "pending",
+            "dispatching",
+            "uncertain"
+          ],
+          "additionalProperties": false
+        },
+        "attached": {
+          "type": "boolean"
+        },
+        "as_of": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/as_of"
+        }
+      },
+      "required": [
+        "record",
+        "policy_revision",
+        "lineage_revision",
+        "providers",
+        "members",
+        "intents",
+        "attached",
+        "as_of"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "x-methods": {
+    "swarm.mode.get": {
+      "since": "0.3",
+      "roles": [
+        "operator",
+        "driver"
+      ]
+    },
+    "swarm.list": {
+      "since": "0.3",
+      "roles": [
+        "operator"
+      ]
+    },
+    "operation.lookup": {
+      "since": "0.3",
+      "roles": [
+        "operator",
+        "driver"
+      ]
+    },
+    "driver.attach": {
+      "since": "0.3",
+      "roles": [
+        "driver"
+      ]
+    },
+    "swarm.reconcile": {
+      "since": "0.3",
+      "roles": [
+        "operator"
+      ]
+    },
+    "swarm.handback.get": {
+      "since": "0.3",
+      "roles": [
+        "operator"
+      ]
+    },
+    "swarm.handback.consume": {
+      "since": "0.3",
+      "roles": [
+        "operator"
+      ]
+    },
+    "swarm.mode.begin": {
+      "since": "0.3",
+      "roles": [
+        "operator"
+      ]
+    },
+    "swarm.mode.settle": {
+      "since": "0.3",
+      "roles": [
+        "operator"
+      ]
+    },
+    "swarm.mode.commit": {
+      "since": "0.3",
+      "roles": [
+        "operator"
+      ]
+    },
+    "swarm.mode.abort": {
+      "since": "0.3",
+      "roles": [
+        "operator"
+      ]
+    },
+    "capability.check": {
+      "since": "0.3",
+      "roles": [
+        "driver"
+      ]
+    },
+    "swarm.status": {
+      "since": "0.3",
+      "roles": [
+        "operator",
+        "driver"
+      ]
+    }
+  }
+}
