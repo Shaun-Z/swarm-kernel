@@ -230,12 +230,22 @@ mod tests {
             self.stream.write_all(&frame(payload)).unwrap();
         }
 
-        fn read(&mut self) -> Option<Value> {
+        /// The next frame, or why there is none: the kernel closed the connection
+        /// (`closed`), nothing arrived within the read timeout (`read_timeout`), or
+        /// the frame was not JSON (`malformed`). A slow kernel and a disconnect are
+        /// different failures (Lead #1558).
+        fn read_frame(&mut self) -> Result<Value, &'static str> {
+            fn end(e: &std::io::Error) -> &'static str {
+                match e.kind() {
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut => "read_timeout",
+                    _ => "closed",
+                }
+            }
             let mut len = [0u8; 4];
-            self.stream.read_exact(&mut len).ok()?;
+            self.stream.read_exact(&mut len).map_err(|e| end(&e))?;
             let mut buf = vec![0u8; u32::from_be_bytes(len) as usize];
-            self.stream.read_exact(&mut buf).ok()?;
-            serde_json::from_slice(&buf).ok()
+            self.stream.read_exact(&mut buf).map_err(|e| end(&e))?;
+            serde_json::from_slice(&buf).map_err(|_| "malformed")
         }
 
         /// One request; events received meanwhile are kept. `Err` holds the error.
@@ -251,9 +261,14 @@ mod tests {
                     .to_string()
                     .as_bytes(),
             );
+            let started = Instant::now();
             loop {
-                let Some(v) = self.read() else {
-                    return Err(json!({"code": "closed"}));
+                let v = match self.read_frame() {
+                    Ok(v) => v,
+                    Err(code) => {
+                        return Err(json!({"code": code, "method": method,
+                            "waited_ms": u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)}));
+                    }
                 };
                 if v.get("event").is_some() {
                     self.events.push(v);
@@ -614,13 +629,19 @@ mod tests {
         }
         std::thread::sleep(Duration::from_millis(500));
         let mut responses = 0;
-        while op.read().is_some() {
-            responses += 1;
-        }
+        let end = loop {
+            match op.read_frame() {
+                Ok(_) => responses += 1,
+                Err(end) => break end,
+            }
+        };
         assert!(
             responses < 64,
             "the kernel should have disconnected the slow client"
         );
+        // The reads ended because the kernel closed the connection, not because the
+        // client stopped waiting.
+        assert_eq!(end, "closed", "after {responses} responses");
     }
 
     #[test]
