@@ -310,9 +310,12 @@ mod tests {
                         "purpose": "model_guide.propose"}}
             ]}),
             json!({
-                "step_expectations": [allowed("long", true)],
+                // The scope names no member (#1720): denied, with the longest
+                // reason in the detail.
+                "step_expectations": [allowed("long", false)],
                 "audit_details": {"capability.checked": {"count": 1,
-                    "includes": [long.as_str(), "purpose model_guide.propose"],
+                    "includes": [long.as_str(), "purpose model_guide.propose",
+                        "reason unknown_target"],
                     "excludes": ["xxxx"], "max_detail_bytes": 360}}
             }),
         );
@@ -860,6 +863,117 @@ mod tests {
                 {"name": "operator_viewer", "error_code": "conflict",
                     "error_reason": "not_attached"},
                 {"name": "extra_param", "error_code": "invalid_params"}
+            ]}),
+        );
+    }
+
+    /// Lead ruling #1720: `capability.check` `team.message` with a recipient scope
+    /// is `message.send`'s own decision (one function, the rule-4 topology
+    /// exception included), so the two never disagree in either direction. For
+    /// each (actor, recipient) the check's `allowed` equals the send's success;
+    /// a refused send keeps its own error (`not_found`, `invalid_params`,
+    /// `forbidden`).
+    #[test]
+    fn team_message_check_agrees_with_message_send() {
+        const MUTE: &str = "sess_6123456789ABCDEFGHJKMNPQRS";
+        let mut f = fixture();
+        // `mute`: generated under alice with no team.message grant of its own, so
+        // the topology exception does not apply to it.
+        if let Some(l) = f["lineage"].as_array_mut() {
+            l.push(json!({"member_id": "mute", "parent_member_id": "alice",
+                "provider": "codex",
+                "grants": [{"capability": "files.read", "scope": ["/repo/a.md"]}],
+                "state": "active", "admitted_at_ms": NOW}));
+        }
+        if let Some(ss) = f["sessions"].as_array_mut() {
+            ss.push(
+                json!({"session_id": MUTE, "member_id": "mute", "driver_id": DRV,
+                "epoch": 1}),
+            );
+        }
+        // (actor session, recipient, allowed, the send's error when refused)
+        let cases: [(&str, &str, &str, bool, Option<&str>); 11] = [
+            ("kid_parent", KID, "alice", true, None), // rule 4: direct parent
+            ("kid_lead", KID, "lead", true, None),    // rule 4 and its grant
+            ("kid_bob", KID, "bob", false, Some("forbidden")), // narrowed
+            ("mute_parent", MUTE, "alice", false, Some("forbidden")), // no explicit grant
+            ("mute_lead", MUTE, "lead", false, Some("forbidden")),
+            ("alice_bob", ALICE, "bob", true, None),
+            ("alice_kid", ALICE, "kid", false, Some("forbidden")),
+            ("bob_kid", BOB, "kid", true, None), // default grants, active lineage member
+            ("bob_self", BOB, "bob", false, Some("invalid_params")),
+            ("bob_nobody", BOB, "nobody", false, Some("not_found")),
+            ("bob_bad_id", BOB, "Not A Member!", false, None),
+        ];
+        let mut steps = vec![attach("w")];
+        let mut expect = Vec::new();
+        for (i, (name, actor, to, ok, send_error)) in cases.iter().enumerate() {
+            steps.push(check_step(
+                &format!("check_{name}"),
+                actor,
+                "team.message",
+                Some(to),
+            ));
+            expect.push(allowed(&format!("check_{name}"), *ok));
+            // An invalid member ID cannot be sent at all (schema refusal): the
+            // check answers false and there is no send to compare.
+            if *name == "bob_bad_id" {
+                continue;
+            }
+            steps.push(json!({"name": format!("send_{name}"), "connection": "w",
+                "caller": "driver_a", "method": "message.send", "params": {
+                    "swarm_id": SWARM, "from": {"session_id": actor, "epoch": 1},
+                    "to": to, "thread_id": "t9", "summary": "s", "body": "b",
+                    "idempotency_key": format!("agree-{i}")}}));
+            expect.push(match send_error {
+                None => json!({"name": format!("send_{name}"), "result_has": ["message_id"]}),
+                Some(code) => json!({"name": format!("send_{name}"), "error_code": code}),
+            });
+        }
+        run(
+            json!({"fixture": f, "steps": steps}),
+            json!({"step_expectations": expect,
+                "audit_counts": {"capability.checked": 11}}),
+        );
+    }
+
+    /// Lead ruling #1722: `files.*` and `web.fetch` scopes match by exact string
+    /// only; a pattern grant is not interpreted (the check answers false where the
+    /// harness might allow) and an unscoped grant covers any scope.
+    #[test]
+    fn file_scopes_match_exact_strings_only() {
+        let mut f = fixture();
+        if let Some(roles) = f["policy"]["roles"].as_array_mut() {
+            roles.push(json!({"role_id": "globber", "grants": [
+                {"capability": "files.read", "scope": ["/repo/*"]},
+                {"capability": "files.write"},
+                {"capability": "web.fetch", "scope": ["https://example.com/*"]}]}));
+        }
+        if let Some(ms) = f["policy"]["members"].as_array_mut() {
+            ms.push(json!({"member_id": "globber", "role_id": "globber", "provider": "codex"}));
+        }
+        const GLOB: &str = "sess_5223456789ABCDEFGHJKMNPQRS";
+        if let Some(ss) = f["sessions"].as_array_mut() {
+            ss.push(
+                json!({"session_id": GLOB, "member_id": "globber", "driver_id": DRV,
+                "epoch": 1}),
+            );
+        }
+        run(
+            json!({"fixture": f, "steps": [
+                attach("w"),
+                check_step("glob_vs_file", GLOB, "files.read", Some("/repo/a.md")),
+                check_step("glob_literal", GLOB, "files.read", Some("/repo/*")),
+                check_step("unscoped", GLOB, "files.write", Some("/repo/a.md")),
+                check_step("web_glob", GLOB, "web.fetch", Some("https://example.com/a")),
+                check_step("web_unscoped_kind", GLOB, "web.search", None)
+            ]}),
+            json!({"step_expectations": [
+                allowed("glob_vs_file", false),
+                allowed("glob_literal", true),
+                allowed("unscoped", true),
+                allowed("web_glob", false),
+                allowed("web_unscoped_kind", false)
             ]}),
         );
     }

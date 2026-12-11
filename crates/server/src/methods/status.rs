@@ -111,15 +111,32 @@ impl<S: Store> Service<S> {
         // Rules (a)–(c): the guide rules keep the plugin's Orchestrator/explicit-
         // grant semantics (`canProposeModelGuide`, `canReadModelGuide`); every other
         // question uses the generic grant rule.
-        let action = match (p.capability, &p.scope) {
-            (CheckedCapability::SwarmPropose, _) => Action::GuidePropose,
-            (CheckedCapability::PaseoRead, None) => Action::GuideRead,
-            (capability, scope) => Action::Capability {
-                kind: capability.as_str(),
-                scope: scope.as_ref().map(|s| s.as_str()),
-            },
+        // `team.message` with a recipient scope is `message.send`'s own decision
+        // (Lead ruling #1720): the same function, rule-4 topology exception
+        // included. A scope that is not a member ID names no recipient.
+        let decision = match (p.capability, &p.scope) {
+            (CheckedCapability::TeamMessage, Some(scope)) => {
+                match MemberId::parse(scope.as_str()) {
+                    Ok(to) => super::messages::send_decision(&members, &live, &member, &to),
+                    Err(_) => Decision::Deny(DenyReason::UnknownTarget),
+                }
+            }
+            (CheckedCapability::SwarmPropose, _) => {
+                authorize(&members.effective(), &live, &member, Action::GuidePropose)
+            }
+            (CheckedCapability::PaseoRead, None) => {
+                authorize(&members.effective(), &live, &member, Action::GuideRead)
+            }
+            (capability, scope) => authorize(
+                &members.effective(),
+                &live,
+                &member,
+                Action::Capability {
+                    kind: capability.as_str(),
+                    scope: scope.as_ref().map(|s| s.as_str()),
+                },
+            ),
         };
-        let decision = authorize(&members.effective(), &live, &member, action);
         let now = self.now();
         let policy_revision = self.store.policy(&swarm)?.map_or(0, |r| r.revision);
         let as_of = self.as_of(&record, policy_revision, now)?;

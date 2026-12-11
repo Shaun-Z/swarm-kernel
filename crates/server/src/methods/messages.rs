@@ -1,6 +1,6 @@
 //! `message.send`, `message.get`, `message.list` (SPEC §7.1, ADR 034151 §7).
 
-use swarm_kernel_core::authz::{Action, authorize};
+use swarm_kernel_core::authz::{Action, Decision, DenyReason, authorize};
 use swarm_kernel_core::error::KernelError;
 use swarm_kernel_core::fingerprint::{SendFields, send_fingerprint};
 use swarm_kernel_core::ids::{DeliveryId, MemberId, SwarmId};
@@ -19,7 +19,8 @@ const AS_OF_RESERVE: usize = 320;
 use crate::caller::Caller;
 use crate::content::{StoredContent, record};
 use crate::cursor;
-use crate::service::{Service, Store, invalid, not_found, to_object};
+use crate::members::Members;
+use crate::service::{Live, Service, Store, invalid, not_found, to_object};
 
 /// Who reads: an operator sees every message of its swarms; a member sees what it
 /// sent or received (ADR 034151 §7).
@@ -41,6 +42,31 @@ impl Viewer {
 
 const MS_PER_MINUTE: u64 = 60_000;
 
+/// Whether `sender` may message `to` (SPEC §7.1 `message.send` steps 2–3): `to`
+/// is a policy member or an `active` lineage member (§14.3), not the sender, and
+/// the policy allows the pair, including the rule-4 topology exception. The one
+/// code path for `message.send` and `capability.check` `team.message` with a
+/// recipient scope (Lead ruling #1720), so a check never disagrees with the send.
+pub(crate) fn send_decision(
+    members: &Members,
+    live: &Live,
+    sender: &MemberId,
+    to: &MemberId,
+) -> Decision {
+    if !members.reachable(to) {
+        return Decision::Deny(DenyReason::UnknownTarget);
+    }
+    if to == sender {
+        return Decision::Deny(DenyReason::SelfTarget);
+    }
+    authorize(
+        &members.effective(),
+        live,
+        sender,
+        Action::MessageSend { to },
+    )
+}
+
 impl<S: Store> Service<S> {
     pub(crate) fn message_send(&mut self, caller: &Caller, p: MessageSendParams) -> Outcome {
         let swarm = p.swarm_id.0;
@@ -52,24 +78,17 @@ impl<S: Store> Service<S> {
         let members = self.members(&swarm)?.ok_or_else(not_found)?;
         let policy = members.policy.clone();
         let to = p.to.0.clone();
-        // A policy member or an `active` lineage member (SPEC §14.3).
-        if !members.reachable(&to) {
-            return Err(not_found());
-        }
-        if to == sender {
-            return Err(invalid("a member cannot message itself"));
-        }
-        // 3. The policy allows sender → to.
+        // 2–3. One decision with `capability.check` (Lead ruling #1720): an
+        // unreachable recipient is `not_found`, the sender itself
+        // `invalid_params`, any other denial `forbidden`.
         let live = self.live(&swarm)?;
-        if !authorize(
-            &members.effective(),
-            &live,
-            &sender,
-            Action::MessageSend { to: &to },
-        )
-        .is_allowed()
-        {
-            return Err(KernelError::Forbidden);
+        match send_decision(&members, &live, &sender, &to) {
+            Decision::Allow => {}
+            Decision::Deny(DenyReason::UnknownTarget) => return Err(not_found()),
+            Decision::Deny(DenyReason::SelfTarget) => {
+                return Err(invalid("a member cannot message itself"));
+            }
+            Decision::Deny(_) => return Err(KernelError::Forbidden),
         }
         // 4. `reply_to` exists and is visible to the sender; any failure is not_found.
         let reply_to = match p.reply_to {
