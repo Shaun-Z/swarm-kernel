@@ -167,8 +167,19 @@ mod tests {
 
     /// A manifest page of the transition begun by step `b`.
     fn page(name: &str, caller: &str, from: Option<&str>, limit: Option<u64>) -> Value {
+        page_of(name, caller, "b", from, limit)
+    }
+
+    /// A manifest page of the transition begun by step `begin`.
+    fn page_of(
+        name: &str,
+        caller: &str,
+        begin: &str,
+        from: Option<&str>,
+        limit: Option<u64>,
+    ) -> Value {
         let mut params = json!({"swarm_id": SWARM,
-            "use_results": {"transition_id": "b.transition_id"}});
+            "use_results": {"transition_id": format!("{begin}.transition_id")}});
         if let Some(f) = from {
             params["use_cursor_from"] = json!(f);
         }
@@ -611,5 +622,265 @@ mod tests {
             schema["x-methods"]["swarm.mode.manifest"],
             json!({"since": "0.3", "roles": ["operator"]})
         );
+    }
+
+    /// P3-17b (Lead #1870 item 1): a cursor is bound to its transition, method and
+    /// principal. A cursor of an earlier (aborted) transition of the same Swarm, a
+    /// `message.list` cursor, and another operator's cursor each get
+    /// `invalid_params`, and a manifest cursor is refused by `message.list`. A
+    /// different `swarm_id` with this transition is `not_found` before any cursor
+    /// is read (the transition lookup is per Swarm), so a cross-Swarm cursor can
+    /// only reach the tag check with another transition as well, which the first
+    /// case covers: the tag covers `swarm_id` and `transition_id`.
+    #[test]
+    fn cursors_of_other_transitions_methods_and_principals_are_refused() {
+        let a = native_begin("op-a");
+        let b = native_begin("op-b");
+        let mut f = native_fixture(3, false, 0);
+        grant(&mut f, &a);
+        grant(&mut f, &b);
+        let mut cross_swarm = page("cross_swarm", "operator", Some("a1"), Some(1));
+        cross_swarm["params"]["swarm_id"] = json!(OTHER_SWARM);
+        let mut into_list = step(
+            "into_list",
+            "operator",
+            "message.list",
+            json!({"swarm_id": SWARM, "limit": 1}),
+        );
+        into_list["params"]["use_cursor_from"] = json!("b1");
+        let mut list_cursor = page("list_cursor", "operator", None, Some(1));
+        list_cursor["params"]["use_cursor_from"] = json!("list");
+        run(
+            json!({"fixture": f, "steps": [
+                attach(),
+                step("a", "operator", "swarm.mode.begin", a),
+                page_of("a1", "operator", "a", None, Some(1)),
+                step("abort", "operator", "swarm.mode.abort", json!({"operation_id": "op-ab",
+                    "reason": "test", "use_results": {"transition_id": "a.transition_id"}})),
+                step("b", "operator", "swarm.mode.begin", b),
+                page("b1", "operator", None, Some(1)),
+                page("cross_transition", "operator", Some("a1"), Some(1)),
+                cross_swarm,
+                step("list", "operator", "message.list", json!({"swarm_id": SWARM, "limit": 1})),
+                list_cursor,
+                into_list,
+                page("foreign_principal", "other", Some("b1"), Some(1)),
+                page("own", "operator", Some("b1"), Some(1))
+            ]}),
+            json!({"step_expectations": [
+                {"name": "a1", "result_has": ["next_cursor"]},
+                {"name": "b1", "result_has": ["next_cursor"],
+                    "result_fields": {"items.0.item_ref": dlv(1)}},
+                {"name": "cross_transition", "error_code": "invalid_params"},
+                {"name": "cross_swarm", "error_code": "not_found"},
+                {"name": "list", "result_has": ["next_cursor"]},
+                {"name": "list_cursor", "error_code": "invalid_params"},
+                {"name": "into_list", "error_code": "invalid_params"},
+                {"name": "foreign_principal", "error_code": "invalid_params"},
+                {"name": "own", "result_fields": {"items.0.item_ref": dlv(2)},
+                    "result_has": ["next_cursor"]}
+            ]}),
+        );
+    }
+
+    /// P3-17b (Lead #1870 item 2): a frozen intent that ends during the drain shows
+    /// its settlement `reason` with the terminal state, while `state_at_begin` stays
+    /// `pending`. Terminating `kid` supersedes the frozen `create` of `grandkid`
+    /// (`cancelled` / `superseded`); the `archive` intent the termination issues is
+    /// outside the manifest and never appears. Deliveries (`dlv_…`) sort before
+    /// intents (`int_…`) across the kind boundary.
+    #[test]
+    fn a_terminal_intent_shows_its_reason() {
+        const KID: &str = "sess_3123456789ABCDEFGHJKMNPQRS";
+        let create = iid(100);
+        let mut b = native_begin("op-b");
+        b["expected_lineage_revision"] = json!(1);
+        let mut f = native_fixture(1, false, 0);
+        f["sessions"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"session_id": KID, "member_id": "kid", "driver_id": DRV, "epoch": 1}));
+        f["lineage"] = json!([
+            {"member_id": "kid", "parent_member_id": "lead", "provider": "codex", "depth": 1,
+                "state": "active", "activated_epoch": 1,
+                "grants": [{"capability": "swarm.spawn"}, {"capability": "team.message", "scope": "*"}]},
+            {"member_id": "grandkid", "parent_member_id": "kid", "provider": "codex", "depth": 2,
+                "state": "admitted", "grants": [{"capability": "team.message", "scope": "*"}]}
+        ]);
+        f["intents"] = json!([
+            {"intent_id": create, "kind": "create", "member_id": "grandkid", "generation": 1,
+                "origin": "spawn", "replay_key": "rk-grandkid", "state": "pending",
+                "launch_digest": format!("sha256:{}", "bb".repeat(32)),
+                "prompt_digest": format!("sha256:{}", "cc".repeat(32)),
+                "expires_at_ms": NOW + 900_000}
+        ]);
+        grant(&mut f, &b);
+        let message = entry(&(dlv(1), SettlementKind::Message), "queued");
+        let before = json!({"item_ref": create, "kind": "intent",
+            "state_at_begin": "pending", "outcome_unknown_at_begin": false,
+            "state": "pending", "outcome_unknown": false});
+        let after = json!({"item_ref": create, "kind": "intent",
+            "state_at_begin": "pending", "outcome_unknown_at_begin": false,
+            "state": "cancelled", "outcome_unknown": false, "reason": "superseded"});
+        let d = digest(&sorted(vec![
+            (dlv(1), SettlementKind::Message),
+            (create.clone(), SettlementKind::Intent),
+        ]));
+        run(
+            json!({"fixture": f, "steps": [
+                attach(),
+                step("b", "operator", "swarm.mode.begin", b),
+                page("p_before", "operator", None, None),
+                {"name": "t", "connection": "w", "caller": "driver_a", "method": "member.terminate",
+                    "params": {"swarm_id": SWARM, "scope": "one",
+                        "actor": {"session_id": LEAD, "epoch": 1}, "target_member_id": "kid",
+                        "operation_id": "op-t"}},
+                page("p_after", "operator", None, None)
+            ]}),
+            json!({"step_expectations": [
+                {"name": "b", "result_fields": {"manifest_count": 2, "manifest_digest": d}},
+                {"name": "p_before", "rows_read_at_most": PAGE_ROWS,
+                    "result_fields": {"items": [message, before], "manifest_count": 2},
+                    "result_absent": ["next_cursor"]},
+                {"name": "t", "result_has": ["terminated"]},
+                {"name": "p_after", "rows_read_at_most": PAGE_ROWS,
+                    "result_fields": {"items": [message, after], "manifest_count": 2,
+                        "manifest_digest": d},
+                    "result_absent": ["next_cursor"]}
+            ]}),
+        );
+    }
+
+    /// A cursor with `b1`'s binding tag and the given position bytes.
+    fn forged(name: &str, position: &[u8]) -> Value {
+        let hex: String = position.iter().map(|b| format!("{b:02x}")).collect();
+        let mut s = page(name, "operator", None, Some(1));
+        s["params"]["forge_cursor_from"] = json!({"step": "b1", "position_hex": hex});
+        s
+    }
+
+    /// A position: the count returned so far (u32, big-endian) ‖ the last item_ref.
+    fn position(count: u32, last: &[u8]) -> Vec<u8> {
+        let mut p = count.to_be_bytes().to_vec();
+        p.extend_from_slice(last);
+        p
+    }
+
+    /// P3-17b (Lead ruling #1877, SPEC §7.1): the binding tag is an unkeyed hash,
+    /// so a client can construct a position for its own principal and params. The
+    /// kernel treats it as untrusted input: a well-formed forged position is
+    /// accepted and only moves the page start (or ends the listing early, with a
+    /// count past the total), and every malformed one is `invalid_params`: empty,
+    /// shorter than the 4-byte count, an empty or non-UTF-8 `item_ref`, longer than
+    /// `MAX_POSITION` (132 bytes).
+    #[test]
+    fn forged_positions_move_only_the_callers_start_and_malformed_ones_are_refused() {
+        let b = native_begin("op-b");
+        let mut f = native_fixture(4, false, 0);
+        grant(&mut f, &b);
+        let first = dlv(1);
+        let second = dlv(2);
+        run(
+            json!({"fixture": f, "steps": [
+                attach(),
+                step("b", "operator", "swarm.mode.begin", b),
+                page("b1", "operator", None, Some(1)),
+                forged("skip", &position(0, second.as_bytes())),
+                forged("empty_ref", &position(1, b"")),
+                forged("start", &position(0, b"a")),
+                forged("past_total", &position(u32::MAX, first.as_bytes())),
+                forged("empty", b""),
+                forged("short", &[0, 0, 1]),
+                forged("not_utf8", &position(1, &[0xff, 0xfe])),
+                forged("too_long", &position(1, &[b'z'; 129]))
+            ]}),
+            json!({"step_expectations": [
+                {"name": "b1", "result_fields": {"items.0.item_ref": first.clone()},
+                    "result_has": ["next_cursor"]},
+                {"name": "skip", "rows_read_at_most": PAGE_ROWS,
+                    "result_fields": {"items.0.item_ref": dlv(3)},
+                    "result_has": ["next_cursor"]},
+                {"name": "empty_ref", "error_code": "invalid_params"},
+                {"name": "start", "result_fields": {"items.0.item_ref": first},
+                    "result_has": ["next_cursor"]},
+                {"name": "past_total", "result_fields": {"items.0.item_ref": second},
+                    "result_absent": ["next_cursor"]},
+                {"name": "empty", "error_code": "invalid_params"},
+                {"name": "short", "error_code": "invalid_params"},
+                {"name": "not_utf8", "error_code": "invalid_params"},
+                {"name": "too_long", "error_code": "invalid_params"}
+            ]}),
+        );
+    }
+
+    /// The schema file `name` (`common`, `lifecycle`, `authority`).
+    fn schema(name: &str) -> Value {
+        let path = format!(
+            "{}/../../protocol/schema/{name}.json",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+    }
+
+    /// The enum a cross-file `$ref` (`urn:…:<file>#/$defs/<name>`) points at.
+    fn enum_of(reference: &Value) -> Vec<String> {
+        let r = reference["$ref"].as_str().unwrap();
+        let (file, def) = r.split_once("#/$defs/").unwrap();
+        let file = file.rsplit(':').next().unwrap();
+        schema(file)["$defs"][def]["enum"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    /// Lead #1891 (verifier #1890): `manifest_entry` conditions its states on
+    /// `kind`. A `message` row allows only delivery states and no `reason`; an
+    /// `intent` row allows only intent states. Both cross-kind negatives are pinned
+    /// with strings that belong to one enum only (`pending` is intent-only, `queued`
+    /// delivery-only), and every state the kernel writes is in its kind's enum.
+    #[test]
+    fn schema_entry_states_follow_the_kind() {
+        use swarm_kernel_core::delivery::DeliveryState;
+        use swarm_kernel_core::lineage::IntentState;
+        use swarm_kernel_proto::wire::StateWire;
+        let entry = &schema("authority")["$defs"]["manifest_entry"];
+        let branches = entry["allOf"].as_array().unwrap();
+        let branch = |kind: &str| {
+            branches
+                .iter()
+                .find(|b| b["if"]["properties"]["kind"]["const"] == kind)
+                .unwrap_or_else(|| panic!("no if/then for kind {kind}"))
+                .clone()
+        };
+        let message = branch("message");
+        let intent = branch("intent");
+        for b in [&message, &intent] {
+            assert_eq!(b["if"]["required"], json!(["kind"]));
+            let then = &b["then"]["properties"];
+            assert_eq!(then["state_at_begin"], then["state"]);
+        }
+        let delivery_states = enum_of(&message["then"]["properties"]["state"]);
+        let intent_states = enum_of(&intent["then"]["properties"]["state"]);
+        // Cross-kind negatives.
+        assert!(delivery_states.contains(&"queued".to_owned()));
+        assert!(!delivery_states.contains(&"pending".to_owned()));
+        assert!(intent_states.contains(&"pending".to_owned()));
+        assert!(!intent_states.contains(&"queued".to_owned()));
+        // Only intent rows may carry `reason`.
+        assert_eq!(message["then"]["not"], json!({"required": ["reason"]}));
+        assert!(intent["then"].get("not").is_none());
+        // Every state the kernel can write is valid for its kind.
+        for s in IntentState::ALL {
+            assert!(intent_states.contains(&s.as_str().to_owned()), "{s:?}");
+        }
+        for s in DeliveryState::ALL {
+            let text = serde_json::to_value(StateWire::from(s)).unwrap();
+            assert!(
+                delivery_states.contains(&text.as_str().unwrap().to_owned()),
+                "{s:?}"
+            );
+        }
     }
 }

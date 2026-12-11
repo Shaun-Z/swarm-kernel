@@ -1791,7 +1791,7 @@
       "additionalProperties": false
     },
     "manifest_entry": {
-      "description": "One item of a to: native manifest (SPEC §14.9). state_at_begin is the frozen state; state is the item's current state. kind message carries delivery states, kind intent intent states.",
+      "description": "One item of a to: native manifest (SPEC §14.9). state_at_begin is the frozen state; state is the item's current state. kind message carries delivery states and no reason; kind intent carries intent states and may carry reason.",
       "type": "object",
       "properties": {
         "item_ref": {
@@ -1842,7 +1842,58 @@
         "state",
         "outcome_unknown"
       ],
-      "additionalProperties": false
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "message"
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          "then": {
+            "properties": {
+              "state_at_begin": {
+                "$ref": "urn:swarm-kernel:0.1:common#/$defs/delivery_state"
+              },
+              "state": {
+                "$ref": "urn:swarm-kernel:0.1:common#/$defs/delivery_state"
+              }
+            },
+            "not": {
+              "required": [
+                "reason"
+              ]
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "intent"
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          "then": {
+            "properties": {
+              "state_at_begin": {
+                "$ref": "urn:swarm-kernel:0.3:lifecycle#/$defs/intent_state"
+              },
+              "state": {
+                "$ref": "urn:swarm-kernel:0.3:lifecycle#/$defs/intent_state"
+              }
+            }
+          }
+        }
+      ]
     },
     "recorded_settlement": {
       "description": "One settlement a to: kernel transition recorded with swarm.mode.settle (SPEC §14.9).",

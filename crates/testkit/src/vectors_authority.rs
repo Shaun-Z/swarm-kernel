@@ -28,7 +28,9 @@
 //!
 //! - a request `{name, method, params, caller | caller_role, connection?, version?,
 //!   fail_point?, advance_ms?}`. `params.use_cursor_from: "<step>"` takes `next_cursor` from that
-//!   step's result. A named `connection` keeps its principal and version across
+//!   step's result. `params.forge_cursor_from: {step, position_hex}` keeps the 8-byte
+//!   binding tag of that step's `next_cursor` and replaces everything after it with
+//!   the hex bytes (a client-constructed position, SPEC §7.1; may be empty). A named `connection` keeps its principal and version across
 //!   steps; after `close` the same name reopens as a new connection (a reconnect).
 //!   Without `connection` every request gets a fresh one. `fail_point` arms one
 //!   store write point (SQLite names; the memory store maps them to its own).
@@ -365,6 +367,30 @@ impl<S: FixtureStore> Runner<S> {
                 .cloned()
                 .ok_or(format!("no next_cursor from {from}"))?;
             p.insert("cursor".into(), cursor);
+        }
+        if let Some(p) = params.as_object_mut()
+            && let Some(forge) = p.remove("forge_cursor_from")
+        {
+            let from = forge
+                .get("step")
+                .and_then(Value::as_str)
+                .ok_or("forge step")?;
+            let hex = forge
+                .get("position_hex")
+                .and_then(Value::as_str)
+                .ok_or("forge position_hex")?;
+            let real = results
+                .get(from)
+                .and_then(|r| r.get("next_cursor"))
+                .and_then(Value::as_str)
+                .ok_or(format!("no next_cursor from {from}"))?;
+            let bytes = swarm_kernel_proto::b64::decode(real).map_err(|_| "forge cursor")?;
+            let mut forged = bytes.get(..8).ok_or("forge cursor tag")?.to_vec();
+            forged.extend(hex_bytes(hex)?);
+            p.insert(
+                "cursor".into(),
+                Value::String(swarm_kernel_proto::b64::encode(&forged)),
+            );
         }
         crate::vectors_lifecycle::substitute(&mut params, results)?;
         let point = match step.get("fail_point").and_then(Value::as_str) {
@@ -1027,4 +1053,19 @@ fn check_handback_counts<S: FixtureStore>(
         }
     }
     Ok(())
+}
+
+/// Lowercase or uppercase hex, two digits per byte (`forge_cursor_from`).
+fn hex_bytes(hex: &str) -> Result<Vec<u8>, String> {
+    if hex.len().checked_rem(2) != Some(0) {
+        return Err("position_hex has an odd length".into());
+    }
+    (0..hex.len())
+        .step_by(2)
+        .map(|i| {
+            hex.get(i..i.saturating_add(2))
+                .and_then(|d| u8::from_str_radix(d, 16).ok())
+                .ok_or_else(|| "position_hex is not hex".to_owned())
+        })
+        .collect()
 }
