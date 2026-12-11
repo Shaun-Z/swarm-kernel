@@ -346,6 +346,26 @@ entry point while preserving the existing Off and Shadow paths.
   or managed effect occurs. Enabling non-Linux requires reviewed
   equivalent host identity and quiescence proof.
   [Release implementation](../../server/primary/effect-release.ts)
+- **Validate offline downgrade at the CLI boundary.** Stop the plugin's
+  own Driver path and verify it is quiesced before invoking the offline
+  downgrade. If quiescence cannot be established, refuse the downgrade.
+  Validate the request written for `swarm downgrade` against
+  `downgrade_request`, the receipt file against `downgrade_receipt`, and
+  the record returned by `swarm downgrade` or `swarm receipt` against
+  `handback_record` before accepting it as hand-back evidence.
+  [CLI schemas](../protocol/schema/authority.json)
+- **Restart a listing after a stale cursor is refused.** Once the plugin
+  pins a kernel release, retry a page request once without the cursor
+  when it returns `invalid_params` and the request carried a non-empty
+  cursor. Keep the same scope and filters, replace the old page with the
+  restarted listing, and show a notice in English, Korean, Japanese,
+  and Simplified Chinese. A failure on the cursorless request remains
+  visible to the user.
+- **Treat capability rate limits as a refusal.** A `capability.check`
+  response of `busy` means the action is refused and the caller can try
+  later. Measure the real `capability.check` call rate in the live wiring
+  run before revisiting `capability_check_burst` and
+  `capability_check_per_minute`.
 
 Carry forward the P3-15b operational limits when deciding readiness.
 Migration must publish a ready tombstone index before an older fence
