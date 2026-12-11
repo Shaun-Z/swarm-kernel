@@ -376,3 +376,26 @@ operational limits until addressed. The synthetic 100,000-key test
 establishes bounded read I/O, while filesystem scale and platform claims
 need their own evidence.
 [P3-15b verification plan](verification/P3-15b-plan.md)
+
+### Slice C manual terminal check
+
+Use a disposable kernel home and a throwaway Project on the development
+daemon at `~/.paseo-dev`, loopback port 6768, only after the Lead grants a
+dev-daemon slot. Use the pinned executable and a fixture Operator. Keep the
+passphrase in the terminal.
+
+1. Prepare a gated transition for the fixture Swarm. In a real terminal,
+   check that a request before approval returns `approval_required`. Review
+   the CLI summary, enter the passphrase, and retry the exact request.
+2. For offline hand-back, close admission, stop the plugin's Driver and
+   verify its quiescence. Stop the temporary kernel server, then run the
+   pinned `swarm-kernel --home <temporary-home> swarm downgrade --request
+   <request-file> --receipt <receipt-file>` command in that terminal. Verify
+   that a kernel still holding the home lock refuses the offline command.
+3. Recover the same receipt through the pinned CLI. Verify that a retry
+   with the original consumer operation ID returns the original result and
+   a different consumer operation ID is refused. Keep native admission
+   closed until the host mirror has reconciled.
+
+The opt-in test uses a pseudo-terminal with synthetic credentials. Record
+the human terminal result separately. Leave the production daemon untouched.
