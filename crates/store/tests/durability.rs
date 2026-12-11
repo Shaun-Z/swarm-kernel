@@ -421,7 +421,7 @@ mod tests {
             pragmas["user_version"],
             format!("Integer({SCHEMA_VERSION})")
         );
-        assert_eq!(SCHEMA_VERSION, 11);
+        assert_eq!(SCHEMA_VERSION, 12);
         use swarm_kernel_core::traits::{ControlStore, OutboxStore, PrincipalRef, PrincipalStore};
         assert!(store.swarm(&SWARM.parse().unwrap()).unwrap().is_some());
         assert!(store.delivery(&D1.parse().unwrap()).unwrap().is_some());
@@ -1681,6 +1681,115 @@ mod tests {
                 .unwrap();
             assert!(plan.contains(index), "{plan}");
         }
+        drop(c);
+        check_invariants(&path, None);
+    }
+
+    /// V12 (P3-11a, Lead ruling #1647 R3) adds only the filtered intent indexes:
+    /// existing rows survive, and a page filtered by state, by member or by both
+    /// seeks an index whose leading columns are its equality filters followed by
+    /// `seq`, with no temporary sort, so non-matching retained rows are never read.
+    #[test]
+    fn a_v11_database_migrates_to_v12_with_filtered_intent_indexes() {
+        let dir = temp_store_dir().unwrap();
+        let _guard = DirGuard(dir.clone());
+        let path = swarm_kernel_store::create_v11_database(&dir).unwrap();
+        {
+            let c = Connection::open(&path).unwrap();
+            c.execute_batch(
+                "INSERT INTO intents (intent_id, swarm_id, seq, kind, member_id, origin, \
+                 depends_on, replay_key, state, lease_epoch, outcome_unknown, issued_at, \
+                 expires_at, exempt) VALUES \
+                 ('i1', 's', 1, 'create', 'm', 'spawn', '[]', 'r1', 'done', 0, 0, 1, 2, 0), \
+                 ('i2', 's', 2, 'create', 'm', 'spawn', '[]', 'r2', 'pending', 0, 0, 1, 2, 0);",
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            SqliteStore::open_with(&dir, Arc::new(NoFaults), false).err(),
+            Some(OpenError::NeedsMigration(11))
+        );
+        let store = SqliteStore::open(&dir, Arc::new(NoFaults)).unwrap();
+        let pragmas: BTreeMap<String, String> = store.pragmas().unwrap().into_iter().collect();
+        assert_eq!(
+            pragmas["user_version"],
+            format!("Integer({SCHEMA_VERSION})")
+        );
+        drop(store);
+        let c = Connection::open(&path).unwrap();
+        let rows: i64 = c
+            .query_row("SELECT COUNT(*) FROM intents", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rows, 2);
+        // The statements intents_page builds (SqliteStore::intents_page), with and
+        // without a cursor.
+        let columns = "SELECT intent_id FROM intents WHERE swarm_id = 's'";
+        for (filter, index) in [
+            ("AND state = 'done'", "intents_by_state"),
+            ("AND member_id = 'm'", "intents_by_member"),
+            (
+                "AND state = 'done' AND member_id = 'm'",
+                "intents_by_member_state",
+            ),
+        ] {
+            for cursor in ["", "AND seq < 10"] {
+                let sql = format!("{columns} {cursor} {filter} ORDER BY seq DESC LIMIT 5");
+                let mut stmt = c.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+                let plan: Vec<String> = stmt
+                    .query_map([], |r| r.get::<_, String>(3))
+                    .unwrap()
+                    .collect::<Result<_, _>>()
+                    .unwrap();
+                let plan = plan.join(" | ");
+                assert!(plan.contains(index), "{sql}: {plan}");
+                assert!(!plan.contains("TEMP B-TREE"), "{sql}: {plan}");
+                assert!(!plan.starts_with("SCAN"), "{sql}: {plan}");
+            }
+        }
+        // Work, not only the plan: behind 2,000 retained non-matching rows, each
+        // filtered page runs no full-scan step and a small number of VM steps. The
+        // control disables the index (`+state`) and must cost per retained row, so
+        // the measure does detect a scan.
+        c.execute_batch("BEGIN").unwrap();
+        for seq in 3..2003 {
+            c.execute(
+                "INSERT INTO intents (intent_id, swarm_id, seq, kind, member_id, origin, \
+                 depends_on, replay_key, state, lease_epoch, outcome_unknown, issued_at, \
+                 expires_at, exempt) VALUES (?1, 's', ?2, 'create', 'x', 'spawn', '[]', ?1, \
+                 'done', 0, 0, 1, 2, 0)",
+                rusqlite::params![format!("r{seq}"), seq],
+            )
+            .unwrap();
+        }
+        c.execute_batch("COMMIT").unwrap();
+        let steps = |filter: &str| {
+            let sql = format!("{columns} {filter} ORDER BY seq DESC LIMIT 5");
+            let mut stmt = c.prepare(&sql).unwrap();
+            let ids: Vec<String> = stmt
+                .query_map([], |r| r.get(0))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            let full = stmt.get_status(rusqlite::StatementStatus::FullscanStep);
+            let vm = stmt.get_status(rusqlite::StatementStatus::VmStep);
+            (ids, full, vm)
+        };
+        for filter in [
+            "AND state = 'pending'",
+            "AND member_id = 'm'",
+            "AND state = 'pending' AND member_id = 'm'",
+        ] {
+            let (ids, full, vm) = steps(filter);
+            assert!(!ids.is_empty(), "{filter}");
+            assert_eq!(full, 0, "{filter}");
+            assert!(vm < 200, "{filter}: {vm} VM steps");
+        }
+        let (ids, full, vm) = steps("AND +state = 'pending'");
+        assert_eq!(ids, ["i2"]);
+        assert!(
+            full >= 2000 || vm >= 2000,
+            "control: {full} full-scan, {vm} VM steps"
+        );
         drop(c);
         check_invariants(&path, None);
     }

@@ -7,17 +7,18 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
 use swarm_kernel_core::error::KernelError;
-use swarm_kernel_core::ids::{ObserverId, WindowId};
+use swarm_kernel_core::ids::{ObserverId, SwarmId, WindowId};
 use swarm_kernel_core::traits::PrincipalRef;
 use swarm_kernel_proto::envelope::{self, Envelope, EventName, Method, Params};
 use swarm_kernel_proto::frame::{self, FrameDecoder, MAX_FRAME, PRE_AUTH_MAX_FRAME, READ_CHUNK};
+use swarm_kernel_proto::handshake::Version;
 use swarm_kernel_proto::preauth::{KernelHello, PreAuth};
 use swarm_kernel_proto::shadow::{
     ResultReason, ShadowSubmitResult, SubmitItemResult, SubmitStatus,
 };
 use swarm_kernel_proto::wire::Empty;
 use swarm_kernel_server::auth::PrincipalVerifier;
-use swarm_kernel_server::caller::ConnectionId;
+use swarm_kernel_server::caller::{Caller, ConnectionId};
 use swarm_kernel_server::conn::{Connection, Step};
 use swarm_kernel_server::{Event, Service, Store};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -337,22 +338,32 @@ impl<S: Store> Engine<S> {
 
     /// Routes committed events (SPEC §7.1, §9): `delivery.available` to the driver's
     /// connections; `message.state` to operators scoped to the swarm and to the
-    /// driver that attested the sender. Events never displace responses.
+    /// driver that attested the sender. A connection negotiated below an event's
+    /// `min_version` (set by the service from the Swarm's authority) never receives
+    /// it (SPEC §14.1); no store is read here. Events never displace responses.
+    /// The authenticated connections that receive a `delivery.available` or
+    /// `message.state` event (see [`receives`]).
+    fn audience(&self, event: &Event) -> Vec<&ConnState> {
+        self.conns
+            .values()
+            .filter(|c| {
+                c.conn.caller().is_some_and(|k| {
+                    receives(c.conn.version(), k, event, |k, s| {
+                        self.service.caller_sees_swarm(k, s)
+                    })
+                })
+            })
+            .collect()
+    }
+
     fn route(&self, events: &[Event]) {
         let budget = self.budget();
         for event in events {
             let (payload, targets): (Vec<u8>, Vec<&ConnState>) = match event {
-                Event::DeliveryAvailable { driver } => (
+                Event::DeliveryAvailable { .. } => (
                     envelope::encode_event(EventName::DeliveryAvailable, &Empty {})
                         .unwrap_or_default(),
-                    self.conns
-                        .values()
-                        .filter(|c| {
-                            c.conn
-                                .caller()
-                                .is_some_and(|k| k.principal == PrincipalRef::Driver(*driver))
-                        })
-                        .collect(),
+                    self.audience(event),
                 ),
                 Event::LifecycleAvailable { connection } => (
                     envelope::encode_event(EventName::LifecycleAvailable, &Empty {})
@@ -363,25 +374,9 @@ impl<S: Store> Engine<S> {
                         .into_iter()
                         .collect(),
                 ),
-                Event::MessageState {
-                    swarm,
-                    driver,
-                    params,
-                } => (
+                Event::MessageState { params, .. } => (
                     envelope::encode_event(EventName::MessageState, params).unwrap_or_default(),
-                    self.conns
-                        .values()
-                        .filter(|c| {
-                            c.conn.caller().is_some_and(|k| match k.principal {
-                                PrincipalRef::Driver(d) => d == *driver,
-                                PrincipalRef::Operator(_) => {
-                                    self.service.caller_sees_swarm(k, swarm)
-                                }
-                                // Observers receive no events (SPEC §13.2).
-                                PrincipalRef::Observer(_) => false,
-                            })
-                        })
-                        .collect(),
+                    self.audience(event),
                 ),
             };
             let kind = match event {
@@ -867,6 +862,41 @@ async fn reader(
     log.info(&format!("conn {conn}: closed"));
 }
 
+/// Whether a connection negotiated at `version`, authenticated as `caller`,
+/// receives `event` (SPEC §7.1, §9, §14.1). A connection below the event's
+/// `min_version` (0.3 for an event about a `kernel` Swarm, set by the service)
+/// never does. Otherwise `delivery.available` goes to the driver's connections,
+/// and `message.state` to the driver that attested the sender and to operators
+/// that see the Swarm (`sees_swarm`); observers receive no events (SPEC §13.2).
+/// `lifecycle.available` names its one connection and is routed by the caller.
+fn receives(
+    version: Version,
+    caller: &Caller,
+    event: &Event,
+    sees_swarm: impl FnOnce(&Caller, &SwarmId) -> bool,
+) -> bool {
+    match event {
+        Event::DeliveryAvailable {
+            driver,
+            min_version,
+        } => version >= *min_version && caller.principal == PrincipalRef::Driver(*driver),
+        Event::MessageState {
+            swarm,
+            driver,
+            min_version,
+            ..
+        } => {
+            version >= *min_version
+                && match caller.principal {
+                    PrincipalRef::Driver(d) => d == *driver,
+                    PrincipalRef::Operator(_) => sees_swarm(caller, swarm),
+                    PrincipalRef::Observer(_) => false,
+                }
+        }
+        Event::LifecycleAvailable { .. } => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -935,5 +965,119 @@ mod tests {
         .unwrap();
         assert_eq!(conn_of(next_message(&rx, &g, wait)), Some(3));
         assert_eq!(conn_of(next_message(&rx, &g, wait)), Some(102));
+    }
+
+    // ------------------------------------------------ event audience (P3-11a)
+
+    mod audience {
+        use super::super::receives;
+        use swarm_kernel_core::ids::{DriverId, OperatorId, SwarmId};
+        use swarm_kernel_proto::handshake::Version;
+        use swarm_kernel_server::Event;
+        use swarm_kernel_server::caller::Caller;
+
+        const KERNEL: Version = Version::V0_3;
+        const NATIVE: Version = Version::V0_1;
+
+        fn swarm() -> SwarmId {
+            SwarmId::from_u128(1)
+        }
+
+        fn driver() -> DriverId {
+            DriverId::from_u128(2)
+        }
+
+        fn available(min_version: Version) -> Event {
+            Event::DeliveryAvailable {
+                driver: driver(),
+                min_version,
+            }
+        }
+
+        fn state(min_version: Version) -> Event {
+            Event::MessageState {
+                swarm: swarm(),
+                driver: driver(),
+                params: serde_json::from_value(serde_json::json!({
+                    "message_id": {"swarm_id": swarm().to_string(),
+                        "origin_node": "node_0123456789ABCDEFGHJKMNPQRS", "origin_seq": 1},
+                    "delivery_id": "dlv_0123456789ABCDEFGHJKMNPQRS",
+                    "state": "queued", "outcome_unknown": false}))
+                .unwrap(),
+                min_version,
+            }
+        }
+
+        fn operator() -> Caller {
+            Caller::operator(OperatorId::from_u128(3), [swarm()])
+        }
+
+        fn own_driver() -> Caller {
+            Caller::driver(driver(), [swarm()], false)
+        }
+
+        /// SPEC §14.1 (Lead ruling #1647 R2): an event about a `kernel` Swarm
+        /// (`min_version` 0.3) reaches 0.3 operators and drivers and never a 0.1 or
+        /// 0.2 one; an event about a `native` Swarm reaches every version as before.
+        #[test]
+        fn kernel_swarm_events_skip_lower_sessions() {
+            let sees = |_: &Caller, _: &SwarmId| true;
+            for (event, operator_receives) in [
+                (available(KERNEL), false),
+                (available(NATIVE), false),
+                (state(KERNEL), true),
+                (state(NATIVE), true),
+            ] {
+                let kernel = matches!(
+                    event,
+                    Event::DeliveryAvailable { min_version, .. }
+                        | Event::MessageState { min_version, .. } if min_version == KERNEL
+                );
+                for version in [Version::V0_1, Version::V0_2, Version::V0_3] {
+                    let allowed = !kernel || version >= Version::V0_3;
+                    assert_eq!(
+                        receives(version, &own_driver(), &event, sees),
+                        allowed,
+                        "driver {version:?} {event:?}"
+                    );
+                    assert_eq!(
+                        receives(version, &operator(), &event, sees),
+                        allowed && operator_receives,
+                        "operator {version:?} {event:?}"
+                    );
+                }
+            }
+        }
+
+        /// The version tag narrows, never widens, the 0.2 audience: another driver,
+        /// an operator that does not see the Swarm and observers receive nothing at
+        /// any version; `lifecycle.available` is routed by connection, not here.
+        #[test]
+        fn the_tag_never_widens_the_audience() {
+            let other = Caller::driver(DriverId::from_u128(9), [swarm()], false);
+            let observer =
+                Caller::observer(swarm_kernel_core::ids::ObserverId::from_u128(4), [swarm()]);
+            for event in [
+                available(NATIVE),
+                available(KERNEL),
+                state(NATIVE),
+                state(KERNEL),
+            ] {
+                for version in [Version::V0_2, Version::V0_3] {
+                    assert!(!receives(version, &other, &event, |_, _| true));
+                    assert!(!receives(version, &observer, &event, |_, _| true));
+                    assert!(!receives(version, &operator(), &event, |_, _| false));
+                }
+            }
+            let lifecycle = Event::LifecycleAvailable {
+                connection: swarm_kernel_server::caller::ConnectionId(1),
+            };
+            assert!(!receives(
+                Version::V0_3,
+                &own_driver(),
+                &lifecycle,
+                |_, _| true
+            ));
+        }
     }
 }

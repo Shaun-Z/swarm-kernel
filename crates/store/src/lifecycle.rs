@@ -846,7 +846,10 @@ impl LifecycleStore for SqliteStore {
         let state = filter.state.map(IntentState::as_str);
         let member = filter.member.as_ref().map(MemberId::as_str);
         let limit = i64::try_from(limit).map_err(|_| corrupt())?;
-        // `intents_seq (swarm_id, seq)` orders the walk and seeks to the cursor.
+        // The walk is ordered by `seq` and seeks to the cursor on `intents_seq`
+        // (no filter), `intents_by_state`, `intents_by_member` or
+        // `intents_by_member_state` (V12): every filter is an equality on the
+        // index's leading columns, so non-matching retained rows are never read.
         let swarm = swarm.to_string();
         let mut sql = format!("SELECT {INTENT_COLUMNS} FROM intents WHERE swarm_id = ?1");
         let mut args: Vec<&dyn rusqlite::ToSql> = vec![&swarm];

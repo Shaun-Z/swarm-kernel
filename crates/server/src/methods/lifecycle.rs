@@ -1547,7 +1547,7 @@ impl<S: Store> Service<S> {
         });
         write.operation = Some(self.operation(key, digest, &result)?);
         self.commit_lifecycle_write(write)?;
-        self.mark_available_for(driver);
+        self.mark_available_for(driver, &swarm);
         Ok((result, Vec::new()))
     }
 

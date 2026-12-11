@@ -775,13 +775,19 @@ impl<S: Store> Service<S> {
         // Entries for stale or unknown sessions are ignored (SPEC §7.1).
         // No store write: every read succeeded before anything is applied.
         let (occupancy, _stale) = self.plan_occupancy(caller, &p.sessions)?;
-        self.apply_occupancy(occupancy);
-        if p.sessions
+        // A session that became idle may take queued work: the hint is tagged by
+        // the Swarm of each current idle session (stale entries name no Swarm the
+        // caller may act in, so they raise none).
+        let idle: BTreeSet<SwarmId> = occupancy
             .iter()
-            .any(|s| s.state == swarm_kernel_proto::wire::OccupancyState::Idle)
-            && let Some(driver) = caller.driver_id()
-        {
-            self.mark_available_for(driver);
+            .filter(|(_, o)| o.state == swarm_kernel_proto::wire::OccupancyState::Idle)
+            .map(|(_, o)| o.swarm)
+            .collect();
+        self.apply_occupancy(occupancy);
+        if let Some(driver) = caller.driver_id() {
+            for swarm in &idle {
+                self.mark_available_for(driver, swarm);
+            }
         }
         Ok((to_object(&Empty {})?, Vec::new()))
     }

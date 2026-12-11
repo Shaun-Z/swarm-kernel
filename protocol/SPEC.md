@@ -689,6 +689,7 @@ In a `kernel`-authority Swarm the kernel decides and records; the plugin, as the
 - In a session negotiated at 0.1 or 0.2:
   - the methods of this section are unknown methods (§4: `protocol_error`, then close);
   - every request that names a Swarm whose authority is `kernel` gets `forbidden` (no `data`), whatever the method: a lower client cannot follow the 0.3 rules (intents, attachment, member state). This includes drivers and observers;
+  - no event about a `kernel` Swarm is sent: `message.state` for its messages and a `delivery.available` that covers only `kernel` work reach 0.3 sessions only. Events about `native` Swarms are unchanged, so a lower driver that also serves a `native` Swarm still receives the hints for that work (`delivery.available` stays at most one per driver per interval, §7.1). The kernel decides this when it emits the event, from the Swarm's authority; the transport compares it with the negotiated version only;
   - Swarms whose authority is `native` behave exactly as in 0.1 and 0.2, except that operators that have a passphrase need grants for the methods in §12.4.
 - In a 0.3 session, every 0.1 and 0.2 rule applies unchanged to `native`-authority Swarms. For `kernel`-authority Swarms, the rules below replace or extend them where they say so.
 - A client that needs kernel-primary MUST offer only `["0.3"]` and treat any other outcome as "kernel-primary unavailable" for those Swarms.
@@ -990,16 +991,16 @@ A downgrade is `swarm.mode.begin` with `to: native` followed by `swarm.mode.comm
 
 ### 14.12 Authority separation and fail-closed rules
 
-- **No shadow input.** No authoritative decision reads shadow windows, observations, comparisons, the simulated lineage or Observer facts, and no shadow evaluator code path decides for a `kernel` Swarm (ADR §4, ATK-042). An observer calling any method of this section gets `forbidden`. `shadow.window.open` on a `kernel` Swarm gets `conflict` / `not_native`.
+- **No shadow input.** No authoritative decision reads shadow windows, observations, comparisons, the simulated lineage or Observer facts, and no shadow evaluator code path decides for a `kernel` Swarm (ADR §4, ATK-042). An observer calling any method of this section gets `forbidden`. No contrary Observer fact can enter for a `kernel` Swarm: `shadow.window.open`, `shadow.submit` and `shadow.gap` on a `kernel` Swarm get `conflict` / `not_native` in a 0.3 session (lower sessions get `forbidden` without data, §14.1), also for a window still recorded as open. `shadow.window.close` adds no facts and stays allowed. Outside the shadow module, the only reads of shadow state are the window lookups that gate the switch itself (`swarm.mode.set`, `operator approve` and the switch's open-window check), never a decision for a `kernel` Swarm; a server test guards this list (Lead ruling #1661).
 - **Drain** is `driver.lease` (§7.1) on kernel state only: the kernel's queue order, FIFO and round-robin, its own `dispatching` holds and the authenticated Driver's occupancy reports as the concurrency input. Plugin-reported `cap`, `running`, `position` or `reserved` values are never read.
 - **Expiry** uses the kernel's clock and `expires_at_ms` set at admission. Plugin-reported times are never read.
 - **Fail closed.** Each shadow `incomplete` cause maps to a refusal, never to an allow:
 
 | Shadow cause | Authoritative counterpart |
 |---|---|
-| `facts_missing` | No current session: a sender or actor gets `forbidden` / `not_live` (or `conflict` for a stale epoch, §7.1); a recipient without a session is queued, never delivered without a lease |
-| `lineage_unknown` | A member in neither the policy nor the lineage: `not_found` (recipient, target, bind) or `forbidden` / `not_live` (sender, parent, actor) |
-| `proposal_missing` | `member.approve` of an unknown proposal: `not_found` |
+| `facts_missing` | A known session that is not current: a `parent` or `actor` gets `forbidden` / `not_live`; a sender gets `conflict` (stale epoch, §7.1). A session reference the kernel never bound gets `not_found` (§7.1). A recipient without a session is queued, never delivered without a lease |
+| `lineage_unknown` | A member in neither the policy nor the lineage: `not_found` (recipient, target, bind) or `forbidden` / `not_live` (sender, parent, actor; a sender's current session whose member is in neither gets `not_live`, not the stale-epoch `conflict`) |
+| `proposal_missing` | `member.approve` of an unknown proposal: `not_found`. The approval gate (§12.4) runs first: without a valid grant the call gets `forbidden` / `approval_required` before the proposal is looked up |
 | `baseline_missing` | No committed policy: every method that needs one gets `not_found` |
 | `snapshot_drift`, `policy_stale` | Not applicable: authoritative decisions use the current revisions in the same transaction |
 | `scope_*` | Not applicable: placement comes from the authority record (§14.8) |

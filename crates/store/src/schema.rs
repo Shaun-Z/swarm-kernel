@@ -5,10 +5,10 @@
 
 /// The schema version this build writes. A database with a higher version was
 /// written by a newer kernel and is refused (no downgrade).
-pub const VERSION: u32 = 11;
+pub const VERSION: u32 = 12;
 
 /// Migration `n` (index `n - 1`) moves the schema from version `n - 1` to `n`.
-pub const MIGRATIONS: [&str; 11] = [V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11];
+pub const MIGRATIONS: [&str; 12] = [V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12];
 
 const V1: &str = r"
 CREATE TABLE counters (
@@ -662,4 +662,14 @@ CREATE INDEX proposals_pending ON proposals (swarm_id, created_at, proposal_id)
     WHERE state = 'pending';
 CREATE INDEX intents_open ON intents (swarm_id, seq)
     WHERE state NOT IN ('done', 'failed', 'cancelled');
+";
+
+/// Filtered intent pages (P3-11a, Lead ruling #1647 R3): `intent.list` filtered by
+/// state, by member, or by both walks an index whose leading columns are exactly
+/// its equality filters followed by `seq`, so a page reads at most `limit` rows
+/// past the cursor however many retained rows do not match.
+const V12: &str = r"
+CREATE INDEX intents_by_state ON intents (swarm_id, state, seq);
+CREATE INDEX intents_by_member ON intents (swarm_id, member_id, seq);
+CREATE INDEX intents_by_member_state ON intents (swarm_id, member_id, state, seq);
 ";

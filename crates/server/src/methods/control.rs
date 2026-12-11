@@ -205,7 +205,7 @@ impl<S: Store> Service<S> {
         self.store.bind_session(record, op)?;
         self.committed()?;
         // The member's queued work is now leasable through this driver.
-        self.mark_available_for(driver);
+        self.mark_available_for(driver, &swarm);
         Ok((result, Vec::new()))
     }
 }

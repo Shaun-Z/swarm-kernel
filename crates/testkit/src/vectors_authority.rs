@@ -27,16 +27,21 @@
 //! `input.steps` run in order; each is one of:
 //!
 //! - a request `{name, method, params, caller | caller_role, connection?, version?,
-//!   fail_point?}`. `params.use_cursor_from: "<step>"` takes `next_cursor` from that
+//!   fail_point?, advance_ms?}`. `params.use_cursor_from: "<step>"` takes `next_cursor` from that
 //!   step's result. A named `connection` keeps its principal and version across
 //!   steps; after `close` the same name reopens as a new connection (a reconnect).
 //!   Without `connection` every request gets a fresh one. `fail_point` arms one
 //!   store write point (SQLite names; the memory store maps them to its own).
+//!   `advance_ms` advances the clock (without a tick) just before the request, so
+//!   `delivery.available` that came due is routed with its reply.
 //! - `{name, close: "<connection>"}`: the connection closes (its attachment ends).
 //! - `{name, tick: true, advance_ms?}`: the clock advances, then one service tick.
 //! - `{name, restart: true, max_frame?}`: the service restarts on the same store; all
 //!   attachments and connections are gone. `max_frame` restarts with that frame limit
 //!   (configuration lowered after data was stored).
+//! - `{name, seed_authority: {swarm_id: partial record}}`: authority records are
+//!   rewritten in the fixture `authority` form (test-only; reaches states the
+//!   protocol never leaves, e.g. an open window on a `kernel` Swarm).
 //! - `{name, revoke: "<principal label>"}`: the stored principal is revoked in the
 //!   store, as the offline CLI does (it must have been stored by the fixture).
 //! - `{name, policy_tamper: true}`: a fault outside every kernel path rewrites the
@@ -66,7 +71,8 @@
 //!   segment indexes an array, e.g. `handback.header.offline`), `result_has` /
 //!   `result_absent` (keys), `same_result_as` (another step's result), `swarm_ids` (`swarm.list` order), `leases` (leased
 //!   delivery IDs in order), `events` (the names of the events routed with a
-//!   successful reply, in order), `rows_read_at_most` (the lineage,
+//!   successful reply, in order), `event_versions` (the same events with their
+//!   internal routing tag, e.g. `message.state 0.3`; P3-11a), `rows_read_at_most` (the lineage,
 //!   proposal, intent and session rows the step's store reads returned; P3-10b3).
 //! - `authority: {swarm_id: partial record}` read back from the store at the end.
 //! - `audit_counts: {kind: n}` and `delivery_states: {delivery_id: partial state}`.
@@ -605,6 +611,26 @@ fn check_step(w: &Value, r: &Response, results: &BTreeMap<String, Map<String, Va
             .collect();
         check("events", &names, want)?;
     }
+    // Each event with its internal routing tag (P3-11a, Lead ruling #1647 R2):
+    // "message.state 0.3", "delivery.available 0.1", "lifecycle.available".
+    if let Some(want) = e.get("event_versions").and_then(Value::as_array) {
+        let tagged: Vec<Value> = r
+            .events
+            .iter()
+            .map(|ev| {
+                Value::from(match ev {
+                    Event::DeliveryAvailable { min_version, .. } => {
+                        format!("delivery.available {min_version}")
+                    }
+                    Event::LifecycleAvailable { .. } => "lifecycle.available".to_owned(),
+                    Event::MessageState { min_version, .. } => {
+                        format!("message.state {min_version}")
+                    }
+                })
+            })
+            .collect();
+        check("event_versions", &tagged, want)?;
+    }
     if let Some(ids) = e.get("leases").and_then(Value::as_array) {
         let leased: Vec<&Value> = got
             .get("leases")
@@ -812,6 +838,23 @@ fn run_one<S: FixtureStore>(
                 .map_err(|e| format!("{name}: policy_tamper: {e}"))?;
             continue;
         }
+        // `seed_authority: {swarm_id: partial record}` rewrites authority records
+        // mid-run, in the fixture `authority` form (test-only; P3-11a): it reaches
+        // states the protocol never leaves, such as an open window on a `kernel`
+        // Swarm.
+        if let Some(map) = step.get("seed_authority").and_then(Value::as_object) {
+            for (id, v) in map {
+                let swarm: SwarmId = parse(id)?;
+                let r = record(swarm, v).map_err(|e| format!("{name}: seed_authority: {e}"))?;
+                runner
+                    .h
+                    .service
+                    .store_mut()
+                    .seed_authority(r)
+                    .map_err(|e| format!("{name}: seed_authority: {e}"))?;
+            }
+            continue;
+        }
         if let Some(label) = step.get("revoke").and_then(Value::as_str) {
             let id = runner
                 .h
@@ -852,6 +895,11 @@ fn run_one<S: FixtureStore>(
                 next_request: 0,
             };
             continue;
+        }
+        // `advance_ms` on a request: the clock advances (no tick) just before it,
+        // so events that came due are routed with its reply (P3-11a).
+        if let Some(ms) = step.get("advance_ms").and_then(Value::as_u64) {
+            runner.h.clock.advance(ms);
         }
         let rows_before = runner.h.service.store().rows_read();
         let r = if let Some(spec) = step.get("offline_downgrade") {

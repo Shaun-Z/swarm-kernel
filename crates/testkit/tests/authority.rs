@@ -551,3 +551,75 @@ fn shadow_window_open_on_a_kernel_swarm_is_not_native() {
         ]}),
     );
 }
+
+// ------------------------------------------------ event routing tags (P3-11a)
+
+fn send_on(name: &str, conn: Option<&str>) -> Value {
+    let s = json!({"name": name, "caller": "driver_a", "method": "message.send", "params": {
+        "swarm_id": SWARM, "from": {"session_id": "sess_0123456789ABCDEFGHJKMNPQRS", "epoch": 1},
+        "to": "bob", "thread_id": "t1", "summary": "s", "body": "b",
+        "idempotency_key": format!("k-{name}")}});
+    match conn {
+        Some(conn) => with(s, "connection", json!(conn)),
+        None => s,
+    }
+}
+
+/// SPEC §14.1 (Lead ruling #1647 R2): the service tags each event with the lowest
+/// negotiated version that may receive it, from the authority of the Swarm it is
+/// about: 0.1 for a `native` Swarm, 0.3 for a `kernel` Swarm. (The transport
+/// filters on the tag alone; see `swarm-kernel-transport` `receives`.)
+#[test]
+fn events_are_tagged_by_the_swarms_authority() {
+    run(
+        json!({"fixture": fixture(), "steps": [send_on("native", None)]}),
+        json!({"step_expectations": [{"name": "native",
+            "event_versions": ["message.state 0.1", "delivery.available 0.1"]}]}),
+    );
+    run(
+        json!({"fixture": with(fixture(), "authority", kernel(1)), "steps": [
+            attach("a", "w", 1, 1),
+            send_on("kernel", Some("w"))
+        ]}),
+        json!({"step_expectations": [{"name": "kernel",
+            "event_versions": ["message.state 0.3", "delivery.available 0.3"]}]}),
+    );
+}
+
+/// `delivery.available` stays paced per driver (one per interval); a hint that
+/// covers work in a `native` Swarm reaches every version (tag 0.1), one that covers
+/// only `kernel` work reaches 0.3 connections only. Here `driver_a` serves the
+/// `kernel` Swarm and a `native` one (OTHER), where binding a session raises a
+/// native hint.
+#[test]
+fn delivery_available_tags_follow_the_pending_work() {
+    let mut f = with(fixture(), "authority", kernel(1));
+    f["principals"]["operator"]["scopes"] = json!([SWARM, OTHER]);
+    f["principals"]["driver_a"]["scopes"] = json!([SWARM, OTHER]);
+    let policy = f["policy"].clone();
+    run(
+        json!({"fixture": f, "steps": [
+            attach("a", "w", 1, 1),
+            send_on("k1", Some("w")),
+            send_on("k2", Some("w")),
+            {"name": "k3", "advance_ms": 100, "connection": "w", "caller": "driver_a",
+                "method": "message.send", "params": send_on("k3", None)["params"]},
+            {"name": "policy", "caller": "operator", "method": "policy.commit", "params": {
+                "swarm_id": OTHER, "expected_revision": 0,
+                "digest": format!("sha256:{}", "a".repeat(64)), "policy": policy,
+                "operation_id": "pc-other"}},
+            {"name": "bind", "caller": "driver_a", "method": "session.bind", "params": {
+                "swarm_id": OTHER, "member_id": "alice",
+                "binding": {"kind": "paseo", "agent_id": "agent-o"}, "operation_id": "b-other"}},
+            {"name": "k4", "advance_ms": 100, "connection": "w", "caller": "driver_a",
+                "method": "message.send", "params": send_on("k4", None)["params"]}
+        ]}),
+        json!({"step_expectations": [
+            {"name": "k1", "event_versions": ["message.state 0.3", "delivery.available 0.3"]},
+            {"name": "k2", "event_versions": ["message.state 0.3"]},
+            {"name": "k3", "event_versions": ["message.state 0.3", "delivery.available 0.3"]},
+            {"name": "bind", "event_versions": []},
+            {"name": "k4", "event_versions": ["message.state 0.3", "delivery.available 0.1"]}
+        ]}),
+    );
+}

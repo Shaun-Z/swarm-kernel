@@ -13,6 +13,7 @@ use std::sync::Arc;
 use serde::Serialize;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
+use swarm_kernel_core::authority::Authority;
 use swarm_kernel_core::authz::Liveness;
 use swarm_kernel_core::deadline::{EffectiveWall, passed};
 use swarm_kernel_core::delivery::{
@@ -32,6 +33,7 @@ use swarm_kernel_core::traits::{
     SessionRecord, TransitionWrite, WallMs,
 };
 use swarm_kernel_proto::envelope::{Method, Params};
+use swarm_kernel_proto::handshake::Version;
 use swarm_kernel_proto::wire::{OccupancyState, PolicyWire, SessionRef};
 
 use crate::caller::Caller;
@@ -44,6 +46,16 @@ pub(crate) fn holder_traits(d: &DeliveryRecord) -> DriverTraits {
     DriverTraits {
         idempotent_deliver: d.lease_holder.is_some_and(|h| h.idempotent_deliver),
     }
+}
+
+/// `delivery.available` pacing for one driver: when one was last sent, and whether
+/// work is pending in a `native` Swarm (every connection) or only in `kernel`
+/// Swarms (0.3 connections only).
+#[derive(Clone, Copy, Debug, Default)]
+struct Available {
+    last: Option<MonoMs>,
+    native: bool,
+    kernel: bool,
 }
 
 /// Every store trait the service needs.
@@ -151,8 +163,8 @@ pub struct Service<S: Store> {
     grace: Option<(MonoMs, BTreeMap<DeliveryId, u64>)>,
     pub(crate) occupancy: BTreeMap<SessionId, Occupancy>,
     policies: BTreeMap<SwarmId, (u64, Arc<Policy>)>,
-    /// `delivery.available` pacing per driver: last sent, and whether one is pending.
-    available: BTreeMap<DriverId, (Option<MonoMs>, bool)>,
+    /// `delivery.available` pacing per driver: last sent, and what is pending.
+    available: BTreeMap<DriverId, Available>,
     /// `lifecycle.available` pacing per `kernel` Swarm (SPEC §14.7).
     pub(crate) lifecycle_available: BTreeMap<SwarmId, (Option<MonoMs>, bool)>,
     /// Intent lease timers: intent → (lease epoch, monotonic deadline) (SPEC §14.7,
@@ -627,10 +639,19 @@ impl<S: Store> Service<S> {
         if !is_current || session.epoch.get() != reference.epoch.get() {
             return Err(KernelError::Conflict("the session epoch is not current"));
         }
-        // A terminated lineage member's epochs are revoked (SPEC §14.3, §14.6).
+        // A terminated lineage member's epochs are revoked (SPEC §14.3, §14.6): a
+        // stale epoch, `conflict`. A member in neither the policy nor the lineage
+        // (no generation at all) is `forbidden` / `not_live` (§14.12
+        // `lineage_unknown`, Lead ruling #1661). `owns` fails only on `kernel`
+        // Swarms; the extra read is one indexed point read.
         if let Some(members) = self.members(swarm)?
             && !members.owns(&session)
         {
+            if self.store.latest_lineage(swarm, &session.member)?.is_none() {
+                return Err(KernelError::Refused(
+                    swarm_kernel_core::error::Reason::NotLive,
+                ));
+            }
             return Err(KernelError::Conflict("the session epoch is not current"));
         }
         Ok(session)
@@ -693,6 +714,7 @@ impl<S: Store> Service<S> {
             swarm: delivery.message_id.swarm,
             driver: content.attested_by.0,
             params: state_params(delivery.message_id, delivery)?,
+            min_version: self.event_floor(&delivery.message_id.swarm),
         })
     }
 
@@ -721,20 +743,35 @@ impl<S: Store> Service<S> {
 
     // ------------------------------------------------------------ delivery.available
 
+    /// The lowest negotiated version that may receive an event about `swarm`
+    /// (P3-11a, Lead ruling #1647 R2): 0.3 for a `kernel` Swarm, 0.1 for a `native`
+    /// one. An unknown or unreadable authority fails closed to 0.3, so an event
+    /// raised after a commit never turns into an error.
+    pub(crate) fn event_floor(&self, swarm: &SwarmId) -> Version {
+        match self.store.authority(swarm) {
+            Ok(Some(r)) if r.authority == Authority::Native => Version::V0_1,
+            _ => Version::V0_3,
+        }
+    }
+
     /// Marks `delivery.available` pending for the driver of the recipient's session.
     pub(crate) fn mark_available(&mut self, delivery: &DeliveryRecord) -> Result<(), KernelError> {
         let swarm = delivery.message_id.swarm;
         if let Some(session) = self.store.current_session(&swarm, &delivery.recipient)? {
-            self.available
-                .entry(session.driver)
-                .or_insert((None, false))
-                .1 = true;
+            self.mark_available_for(session.driver, &swarm);
         }
         Ok(())
     }
 
-    pub(crate) fn mark_available_for(&mut self, driver: DriverId) {
-        self.available.entry(driver).or_insert((None, false)).1 = true;
+    /// Marks `delivery.available` pending for `driver` because of work in `swarm`.
+    pub(crate) fn mark_available_for(&mut self, driver: DriverId, swarm: &SwarmId) {
+        let kernel_only = self.event_floor(swarm) > Version::V0_1;
+        let entry = self.available.entry(driver).or_default();
+        if kernel_only {
+            entry.kernel = true;
+        } else {
+            entry.native = true;
+        }
     }
 
     /// Pending `delivery.available` events whose driver was not sent one in the last
@@ -743,12 +780,23 @@ impl<S: Store> Service<S> {
         let now = self.mono();
         let interval = self.config.available_interval_ms;
         let mut events = Vec::new();
-        for (driver, (last, pending)) in &mut self.available {
-            let due = last.is_none_or(|l| now.0 >= l.0.saturating_add(interval));
-            if *pending && due {
-                *pending = false;
-                *last = Some(now);
-                events.push(Event::DeliveryAvailable { driver: *driver });
+        for (driver, a) in &mut self.available {
+            let due = a.last.is_none_or(|l| now.0 >= l.0.saturating_add(interval));
+            if (a.native || a.kernel) && due {
+                // Native work reaches every connection (a 0.3 lease returns the
+                // kernel work too); kernel-only work reaches 0.3 connections only.
+                let min_version = if a.native {
+                    Version::V0_1
+                } else {
+                    Version::V0_3
+                };
+                a.native = false;
+                a.kernel = false;
+                a.last = Some(now);
+                events.push(Event::DeliveryAvailable {
+                    driver: *driver,
+                    min_version,
+                });
             }
         }
         // `lifecycle.available` goes to the Swarm's attached connection only; with

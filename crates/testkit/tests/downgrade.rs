@@ -688,12 +688,21 @@ mod tests {
 
     /// The begin grants check covers exactly the rows a hand-back can carry (P3-10b3,
     /// Lead ruling #1550; SPEC §14.10): a terminated over-cap generation that no open
-    /// intent names no longer refuses a begin toward `native`; one that an open
-    /// intent names still refuses with `invalid_params` and freezes nothing. (A live
-    /// over-cap row: `begin_to_native_refuses_an_over_cap_lineage_row`.)
+    /// intent names no longer refuses a begin toward `native`, including one that
+    /// only a `done`, `failed` or `cancelled` intent names (P3-11a item 1); one that
+    /// a `pending` intent names still refuses with `invalid_params` and freezes
+    /// nothing. (A live over-cap row:
+    /// `begin_to_native_refuses_an_over_cap_lineage_row`.)
     #[test]
     fn begin_grants_check_covers_only_handback_rows() {
-        for referenced in [false, true] {
+        for reference in [
+            None,
+            Some("pending"),
+            Some("done"),
+            Some("failed"),
+            Some("cancelled"),
+        ] {
+            let refused = reference == Some("pending");
             let b = begin_params("op-b", 1);
             let mut f = with_lineage(fixture());
             f["lineage"]
@@ -702,20 +711,20 @@ mod tests {
                 .push(json!({"member_id": "gone",
                 "parent_member_id": "lead", "provider": "codex", "state": "terminated",
                 "grants": grants(80)}));
-            if referenced {
+            if let Some(state) = reference {
                 f["intents"].as_array_mut().unwrap().push(json!({
                     "intent_id": rid("int_", 9), "kind": "cleanup", "member_id": "gone",
                     "generation": 1, "origin": "terminate", "replay_key": "rk-gone",
-                    "state": "pending", "expires_at_ms": NOW + 900_000}));
+                    "state": state, "expires_at_ms": NOW + 900_000}));
             }
             grant(&mut f, &b);
-            let begin = if referenced {
+            let begin = if refused {
                 json!({"name": "b", "error_code": "invalid_params"})
             } else {
                 json!({"name": "b", "result_fields": {"phase": "draining_out",
                     "manifest_count": 2}})
             };
-            let audits = if referenced { 0 } else { 1 };
+            let audits = if refused { 0 } else { 1 };
             run(
                 json!({"fixture": f, "steps": [
                     attach(),

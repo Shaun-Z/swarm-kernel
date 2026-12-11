@@ -297,7 +297,16 @@ impl<S: Store> Service<S> {
             if managed_write || (is_kernel_only(method) && !record.is_kernel()) {
                 return Err(refused(Reason::NotKernelPrimary));
             }
-            if record.is_kernel() && method == Method::ShadowWindowOpen {
+            // No contrary Observer facts can enter for a `kernel` Swarm (§14.12,
+            // Lead ruling #1661): opening a window and both submissions refuse,
+            // whatever the window's state. Closing or discarding an old window
+            // stays allowed: it adds nothing.
+            if record.is_kernel()
+                && matches!(
+                    method,
+                    Method::ShadowWindowOpen | Method::ShadowSubmit | Method::ShadowGap
+                )
+            {
                 return Err(refused(Reason::NotNative));
             }
             if record.is_kernel() && is_attached_only(params) {
