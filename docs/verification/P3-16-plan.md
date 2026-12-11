@@ -12,7 +12,11 @@ plan, not an implementation. It is aligned to the approved split (integration-de
 Status: slice A was verified Passed (#1841) and merged as `b6a44e8` with this
 plan. The slice B vectors below incorporate the Lead's #1849 rulings (worker
 slot after authority, cleared rejected promise, token-parent locality) and
-#1852 (Q3 scope and the child-process spy).
+#1852 (Q3 scope and the child-process spy); slice B was verified Passed (#1908)
+on the #1899 candidate, with the Lead's merge gate deciding the merge. The
+slice C/D vectors add the Lead's #1915 rulings: a strict fresh worker
+generation, named auth/malformed authority cases, and the superseded-worker
+fail-closed documentation.
 
 ## 0. Ground rules and the operational decisions
 
@@ -141,6 +145,20 @@ The first real operation: `member.reset` → `driver.intents` →
 - Outage and stale-worker cases (ATK-027/032/033): kill/block/slow/version
   against a real kernel; no native effect and no ledger change; a forced
   fallback attempt is rejected.
+- **Strict fresh worker generation (Lead #1915).** `decide_attach` treats an
+  equal `worker_generation` as a reattach, so a **fresh** allocation must be
+  strictly greater than the kernel's current generation: a fresh
+  `PrimaryRuntime` whose namespace's next slot equals the kernel's
+  `worker_generation` must refuse (`generation_mismatch`) and write no slot or
+  witness; the next slot (`worker_generation + 1`) proceeds. Equality is allowed
+  only for the worker this process already caches (a reconnect reuses it). Test
+  both fresh cases and the cached reconnect; snapshot names and bytes under
+  `worker-generations/` and `worker-generation-witness/` around the refusal.
+- **Named auth and malformed-authority refusals (Lead #1915).** Add distinct
+  cases for an authentication-refused `openV03` and an unreadable or malformed
+  `swarm.mode.get` authority response; each is a typed refusal with no native
+  fallback and leaves the generation namespace byte-identical (no slot and no
+  witness).
 - Import/switch with real sessions (ATK-041) and the operator passphrase gate
   (ATK-036) on a real terminal.
 - Level: **U** + opt-in **D** on a disposable fixture only.
@@ -164,6 +182,11 @@ The first real operation: `member.reset` → `driver.intents` →
   activation prerequisites are described, and test them: a provisioned host
   with an unavailable control snapshot refuses every Reset, and a tmpfs path
   for the control, kernel home or token parent is a typed refusal.
+- **Superseded worker (Lead #1915).** A kernel `worker_generation` above this
+  process's cached worker means another worker superseded it; the process stays
+  refused with `generation_mismatch` and keeps the cached generation until a
+  restart (the cache is not cleared). Document this with the activation
+  prerequisites and test the refusal.
 - The full plugin gate (tsc, the kernel-client suites, the full npm run and the
   wire check) is green on the frozen bytes.
 - Level: **U** + opt-in **D**; no activation without the human's approval.
