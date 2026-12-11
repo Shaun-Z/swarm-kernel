@@ -9,13 +9,21 @@ plan, not an implementation. It is aligned to the approved split (integration-de
 #1769): **A** routing, **B** one managed Reset, **C** transition/hand-back,
 **D** activation and reads.
 
+Status: slice A was verified Passed (#1841) and merged as `b6a44e8` with this
+plan. The slice B vectors below incorporate the Lead's #1849 rulings (worker
+slot after authority, cleared rejected promise, token-parent locality) and
+#1852 (Q3 scope and the child-process spy).
+
 ## 0. Ground rules and the operational decisions
 
 - **Test against the ADR's recommended options**: Q1 **A** (the operator provides
   the binary; the plugin pins its SHA-256), Q2 **A** (an explicit absolute kernel
   home per Paseo daemon; refuse when unconfigured), Q3 **A** (the human starts
-  `swarm-kernel serve`; the plugin only connects and shows status). A different
-  human choice changes the setup steps, not the slice semantics.
+  `swarm-kernel serve`; the plugin only connects and shows status). **Q3 covers
+  only the kernel-primary path**: Shadow's existing explicit prepare button keeps
+  its `startKernel` child process, unchanged since phase 2 (Lead #1852; ADR
+  `261211-040000` at `4e263a1`). A different human choice changes the setup
+  steps, not the slice semantics.
 - The ADR's decided points are verified too: kernel-primary requires a 0.3
   handshake; tokens are read only from explicit paths (no symlink, owner-only,
   0600, non-writable directory, outside any Project/Workspace) and the plugin
@@ -44,8 +52,12 @@ adapter or Project lock.
 - An **explicit kernel home is required**; no implicit default. With Q2 A, an
   unconfigured home refuses with the "kernel data directory not configured"
   state before any effect.
-- The plugin **never spawns `serve`** (Q3 A): a test asserts no child process is
-  created and the status is read-only.
+- The **kernel-primary path never spawns `serve`** (Q3 A): slice A's new path
+  has no `node:child_process` import or `spawn` call, and slice B adds a
+  child-process spy that asserts the primary Reset and a status read create no
+  child process (see §2). Shadow's explicit `prepare` remains the one allowed
+  `startKernel` caller (Lead #1852; ADR `4e263a1`), so the spy is scoped to the
+  primary path.
 - **Kernel-primary requires 0.3**: a lower negotiated version is a typed refusal,
   not a fallback.
 - Level: **U** only.
@@ -67,6 +79,41 @@ The first real operation: `member.reset` → `driver.intents` →
 - Spawn policy and Stop All: the projection reads `spawn_policy`; a Stop All
   revision with the same plugin digest disables automatic admission; a cached
   pre-Stop All policy cannot admit.
+- **Worker generation after authority (Lead #1849).** Allocate the
+  `WorkerGeneration` slot and witness only after a successful connect **and**
+  the `swarm.mode.get` authority check, never before the credentials or the
+  connection. A refusal before that check (outage, wrong node, version, auth,
+  unreadable authority) leaves the generation namespace byte-identical: no
+  `N+1` slot and no witness. A successful attempt allocates exactly one slot
+  and witness; a later reconnect in the same worker reuses that generation.
+  Test by snapshotting names and bytes under `worker-generations/` and
+  `worker-generation-witness/` across a failed attempt, then letting a healthy
+  attempt allocate `N+1`; the failed attempt must not have consumed `N+1`. A
+  generation or revision mismatch discovered **after** the allocation may
+  consume the slot; that is after the authority check and is recorded, not
+  counted as a pre-check refusal.
+- **A rejected worker promise is not cached (Lead #1849).** The current
+  `#worker ??= WorkerGeneration.start(...).catch(() => undefined)` caches a
+  failed allocation for the life of the process and later reports
+  `generation_mismatch` forever. The fix clears the cached promise when the
+  allocation rejects. Test: force the first allocation to fail (for example an
+  unsafe generation namespace), repair it, retry in the **same**
+  `PrimaryRuntime`; the second attempt must retry the allocation and reach the
+  authority check instead of returning a cached `generation_mismatch`.
+- **Token-parent locality (Lead #1849).** `statfs` the parent directory of both
+  the operator and driver token paths with the same local-filesystem allowlist
+  as the control and kernel storage (ext-family, XFS, Btrfs, F2FS; tmpfs is
+  excluded). A non-local or unsupported type is a typed refusal **before any
+  connection**, with no native fallback; the HANDOFF must state the exact code
+  (`unsupported_platform` if the storage check is reused, otherwise
+  `kernel_configuration_invalid`) and the test pins it; an untyped error or a
+  native fallback fails this vector. The driver-token case may be exercised
+  through the same helper even before the Driver is wired.
+- **No child process on the primary path (Lead #1852).** Spy on
+  `node:child_process.spawn` (or `startKernel`) and assert that a healthy
+  primary Reset, every typed refusal and a status read create no child process.
+  The spy is scoped to the primary path; Shadow's explicit `prepare` still
+  starts its `startKernel` child under Q3 (ADR `4e263a1`).
 - **The disposable real-kernel fixture** (Lead #1828) must switch a brand-new
   temp-home Swarm from native to kernel before the gated create plan. `begin` is
   always gated (ATK-036), and `policy.commit` on a kernel Swarm is gated too
@@ -111,6 +158,12 @@ The first real operation: `member.reset` → `driver.intents` →
 - The **0.2/0.3 separation** and **Off/Shadow parity** hold before any
   activation; the README/OVERVIEW describe the wiring, its defaults and the
   limitations.
+- **Fail-closed documentation (Lead #1849).** Provisioned settings plus an
+  unavailable control snapshot block every Reset on the host (no native
+  fallback), and the storage allowlist excludes tmpfs. Document both where the
+  activation prerequisites are described, and test them: a provisioned host
+  with an unavailable control snapshot refuses every Reset, and a tmpfs path
+  for the control, kernel home or token parent is a typed refusal.
 - The full plugin gate (tsc, the kernel-client suites, the full npm run and the
   wire check) is green on the frozen bytes.
 - Level: **U** + opt-in **D**; no activation without the human's approval.
