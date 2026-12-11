@@ -7,6 +7,7 @@ mod downgrade;
 pub(crate) mod driver;
 mod intents;
 mod lifecycle;
+mod manifest;
 mod messages;
 pub(crate) mod offline;
 pub(crate) mod operator;

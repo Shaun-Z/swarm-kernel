@@ -578,8 +578,9 @@ pub(crate) fn commit_in(
 }
 
 impl SqliteStore {
-    /// Lineage, proposal, intent and session rows returned by reads since the store
-    /// was opened (P3-10b3 bounded-read tests).
+    /// Rows returned by the counted reads since the store was opened: lineage,
+    /// proposal, intent and session reads (P3-10b3), and the delivery, operation and
+    /// transition point reads and manifest and settlement pages (P3-17).
     pub fn rows_read(&self) -> u64 {
         self.rows_counter.load(std::sync::atomic::Ordering::Relaxed)
     }

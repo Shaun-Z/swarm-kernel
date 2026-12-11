@@ -430,6 +430,7 @@ impl<S: Store> Service<S> {
             Params::SwarmModeCommit(p) => self.swarm_mode_commit(caller, p),
             Params::SwarmModeAbort(p) => self.swarm_mode_abort(caller, p),
             Params::SwarmHandbackGet(p) => self.swarm_handback_get(caller, p),
+            Params::SwarmModeManifest(p) => self.swarm_mode_manifest(caller, p),
             Params::SwarmHandbackConsume(p) => self.swarm_handback_consume(caller, p),
             Params::CapabilityCheck(p) => self.capability_check(caller, p),
             Params::SwarmStatus(p) => self.swarm_status(caller, p),

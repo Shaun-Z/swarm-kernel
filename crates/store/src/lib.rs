@@ -1058,7 +1058,9 @@ impl MessageStore for SqliteStore {
 
 impl OutboxStore for SqliteStore {
     fn delivery(&self, id: &DeliveryId) -> Result<Option<DeliveryRecord>, StoreError> {
-        self.read(|c| delivery_by_id(c, id))
+        let row = self.read(|c| delivery_by_id(c, id))?;
+        self.count_rows(usize::from(row.is_some()));
+        Ok(row)
     }
 
     fn deliveries_in(
@@ -1210,63 +1212,9 @@ fn current_session_of(
 
 impl ControlStore for SqliteStore {
     fn operation(&self, key: &OperationKey) -> Result<Option<OperationRecord>, StoreError> {
-        self.read(|c| {
-            type OpRow = (
-                Vec<u8>,
-                Vec<u8>,
-                i64,
-                Option<Vec<u8>>,
-                Option<String>,
-                Option<String>,
-            );
-            let row: Option<OpRow> = c
-                .query_row(
-                    "SELECT params_digest, result, at, request_digest, auth_method, grant_id
-                     FROM operations
-                     WHERE principal = ?1 AND method = ?2 AND operation_id = ?3",
-                    params![
-                        principal(&key.principal),
-                        key.method,
-                        key.operation_id.as_str()
-                    ],
-                    |r| {
-                        Ok((
-                            r.get(0)?,
-                            r.get(1)?,
-                            r.get(2)?,
-                            r.get(3)?,
-                            r.get(4)?,
-                            r.get(5)?,
-                        ))
-                    },
-                )
-                .optional()
-                .map_err(|e| sql_err(&e))?;
-            row.map(|(digest, result, at, request, method, grant)| {
-                let auth = match (method, grant) {
-                    (None, None) => None,
-                    (Some(m), g) => Some(Auth {
-                        method: AuthMethod::parse(&m).ok_or_else(corrupt)?,
-                        grant: g
-                            .map(|g| GrantId::parse(&g).ok_or_else(corrupt))
-                            .transpose()?,
-                    }),
-                    (None, Some(_)) => return Err(corrupt()),
-                };
-                Ok(OperationRecord {
-                    key: key.clone(),
-                    params_digest: <[u8; 32]>::try_from(digest.as_slice())
-                        .map_err(|_| corrupt())?,
-                    request_digest: request
-                        .map(|d| <[u8; 32]>::try_from(d.as_slice()).map_err(|_| corrupt()))
-                        .transpose()?,
-                    result,
-                    at: WallMs(uint(at)?),
-                    auth,
-                })
-            })
-            .transpose()
-        })
+        let row = self.operation_row(key)?;
+        self.count_rows(usize::from(row.is_some()));
+        Ok(row)
     }
 
     fn swarm(&self, id: &SwarmId) -> Result<Option<SwarmRecord>, StoreError> {
@@ -2318,5 +2266,68 @@ impl SqliteStore {
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
             .map_err(|e| sql_err(&e))?;
         rows.collect::<Result<Vec<_>, _>>().map_err(|e| sql_err(&e))
+    }
+}
+
+impl SqliteStore {
+    /// The `operations` row of `key`, uncounted ([`ControlStore::operation`] counts it).
+    fn operation_row(&self, key: &OperationKey) -> Result<Option<OperationRecord>, StoreError> {
+        self.read(|c| {
+            type OpRow = (
+                Vec<u8>,
+                Vec<u8>,
+                i64,
+                Option<Vec<u8>>,
+                Option<String>,
+                Option<String>,
+            );
+            let row: Option<OpRow> = c
+                .query_row(
+                    "SELECT params_digest, result, at, request_digest, auth_method, grant_id
+                     FROM operations
+                     WHERE principal = ?1 AND method = ?2 AND operation_id = ?3",
+                    params![
+                        principal(&key.principal),
+                        key.method,
+                        key.operation_id.as_str()
+                    ],
+                    |r| {
+                        Ok((
+                            r.get(0)?,
+                            r.get(1)?,
+                            r.get(2)?,
+                            r.get(3)?,
+                            r.get(4)?,
+                            r.get(5)?,
+                        ))
+                    },
+                )
+                .optional()
+                .map_err(|e| sql_err(&e))?;
+            row.map(|(digest, result, at, request, method, grant)| {
+                let auth = match (method, grant) {
+                    (None, None) => None,
+                    (Some(m), g) => Some(Auth {
+                        method: AuthMethod::parse(&m).ok_or_else(corrupt)?,
+                        grant: g
+                            .map(|g| GrantId::parse(&g).ok_or_else(corrupt))
+                            .transpose()?,
+                    }),
+                    (None, Some(_)) => return Err(corrupt()),
+                };
+                Ok(OperationRecord {
+                    key: key.clone(),
+                    params_digest: <[u8; 32]>::try_from(digest.as_slice())
+                        .map_err(|_| corrupt())?,
+                    request_digest: request
+                        .map(|d| <[u8; 32]>::try_from(d.as_slice()).map_err(|_| corrupt()))
+                        .transpose()?,
+                    result,
+                    at: WallMs(uint(at)?),
+                    auth,
+                })
+            })
+            .transpose()
+        })
     }
 }

@@ -145,10 +145,16 @@ pub fn params_tag<T: serde::Serialize>(
     bound_tag(label, principal, params)
 }
 
-/// Layout (base64url): 8-byte tag ‖ an opaque position of at most 64 bytes. A forged
-/// position only moves the page start; every row is still filtered by scope.
+/// The longest opaque position: `swarm.mode.manifest` stores a 4-byte count and an
+/// `item_ref` of up to 128 bytes (P3-17). 8 + 132 bytes encode to 187 base64url
+/// characters, within the 256 of the wire `cursor`.
+pub const MAX_POSITION: usize = 132;
+
+/// Layout (base64url): 8-byte tag ‖ an opaque position of at most
+/// [`MAX_POSITION`] bytes. A forged position only moves the page start; every row
+/// is still filtered by scope.
 pub fn encode_position(tag: [u8; 8], position: &[u8]) -> Result<Cursor, KernelError> {
-    if position.len() > 64 {
+    if position.len() > MAX_POSITION {
         return Err(KernelError::Internal);
     }
     let mut bytes = Vec::with_capacity(tag.len().saturating_add(position.len()));
@@ -162,7 +168,10 @@ pub fn encode_position(tag: [u8; 8], position: &[u8]) -> Result<Cursor, KernelEr
 pub fn decode_position(cursor: &Cursor, tag: [u8; 8]) -> Result<Vec<u8>, KernelError> {
     let text: String = cursor.clone().into();
     let bytes = b64::decode(&text).map_err(|_| invalid())?;
-    if bytes.len() < 8 || bytes.len() > 72 || bytes.get(..8) != Some(&tag[..]) {
+    if bytes.len() < 8
+        || bytes.len() > MAX_POSITION.saturating_add(8)
+        || bytes.get(..8) != Some(&tag[..])
+    {
         return Err(invalid());
     }
     Ok(bytes.get(8..).ok_or_else(invalid)?.to_vec())

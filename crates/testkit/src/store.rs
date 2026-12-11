@@ -605,7 +605,8 @@ impl MessageStore for MemoryStore {
 
 impl OutboxStore for MemoryStore {
     fn delivery(&self, id: &DeliveryId) -> Result<Option<DeliveryRecord>, StoreError> {
-        Ok(self.read()?.deliveries.get(id).cloned())
+        let row = self.read()?.deliveries.get(id).cloned();
+        Ok(self.counted(row.into_iter().collect()).pop())
     }
 
     fn deliveries_in(
@@ -745,7 +746,8 @@ impl AuthorityStore for MemoryStore {
     }
 
     fn transition_detail(&self, id: &TransitionId) -> Result<Option<TransitionDetail>, StoreError> {
-        Ok(self.read()?.switch_details.get(id).cloned())
+        let row = self.read()?.switch_details.get(id).cloned();
+        Ok(self.counted(row.into_iter().collect()).pop())
     }
 
     fn settlements(&self, id: &TransitionId) -> Result<Vec<SettlementRecord>, StoreError> {
@@ -760,6 +762,36 @@ impl AuthorityStore for MemoryStore {
 
     fn switch(&mut self, w: SwitchWrite) -> Result<(), StoreError> {
         self.write(points::SWITCH, |t| switch_in(t, &w))
+    }
+
+    fn manifest_page(
+        &self,
+        id: &TransitionId,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<ManifestItem>, StoreError> {
+        let rows = page_after(&self.read()?.manifest_rows, id, after, limit);
+        Ok(self.counted(rows))
+    }
+
+    fn settlements_page(
+        &self,
+        id: &TransitionId,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<SettlementRecord>, StoreError> {
+        let rows = page_after(&self.read()?.settlement_rows, id, after, limit);
+        Ok(self.counted(rows))
+    }
+
+    fn settlement_count(&self, id: &TransitionId) -> Result<u64, StoreError> {
+        let n = self
+            .read()?
+            .settlement_rows
+            .range((*id, String::new())..)
+            .take_while(|((t, _), _)| t == id)
+            .count();
+        Ok(u64::try_from(n).unwrap_or(u64::MAX))
     }
 
     fn manifest(&self, id: &TransitionId) -> Result<Vec<ManifestItem>, StoreError> {
@@ -1040,7 +1072,8 @@ fn switch_in(t: &mut Tables, w: &SwitchWrite) -> Result<(), StoreError> {
 
 impl ControlStore for MemoryStore {
     fn operation(&self, key: &OperationKey) -> Result<Option<OperationRecord>, StoreError> {
-        Ok(self.read()?.operations.get(key).cloned())
+        let row = self.read()?.operations.get(key).cloned();
+        Ok(self.counted(row.into_iter().collect()).pop())
     }
 
     fn swarm(&self, id: &SwarmId) -> Result<Option<SwarmRecord>, StoreError> {
@@ -1683,8 +1716,9 @@ fn principal_record(t: &Tables, id: PrincipalRef, p: &Principal) -> PrincipalRec
 }
 
 impl MemoryStore {
-    /// Lineage, proposal, intent and session rows returned by reads since the store
-    /// was created (P3-10b3 tests).
+    /// Rows returned by the counted reads since the store was created: lineage,
+    /// proposal, intent and session reads (P3-10b3), and the delivery, operation and
+    /// transition point reads and manifest and settlement pages (P3-17).
     pub fn rows_read(&self) -> u64 {
         self.rows_counter.load(std::sync::atomic::Ordering::Relaxed)
     }
@@ -2047,6 +2081,26 @@ fn commit_lifecycle_in(t: &mut Tables, w: &LifecycleWrite) -> Result<(), StoreEr
         record_operation(t, op.clone())?;
     }
     Ok(())
+}
+
+/// Rows of `id` whose key is bytewise after `after` (`String` order is bytewise, as
+/// SQLite's BINARY collation), at most `limit` (P3-17 pages).
+fn page_after<T: Clone>(
+    rows: &BTreeMap<(TransitionId, String), T>,
+    id: &TransitionId,
+    after: Option<&str>,
+    limit: usize,
+) -> Vec<T> {
+    use std::ops::Bound;
+    let lower = match after {
+        Some(a) => Bound::Excluded((*id, a.to_owned())),
+        None => Bound::Included((*id, String::new())),
+    };
+    rows.range((lower, Bound::Unbounded))
+        .take_while(|((t, _), _)| t == id)
+        .take(limit)
+        .map(|(_, r)| r.clone())
+        .collect()
 }
 
 #[cfg(test)]

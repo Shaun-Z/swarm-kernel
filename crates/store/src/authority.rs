@@ -329,39 +329,50 @@ impl AuthorityStore for SqliteStore {
     }
 
     fn transition_detail(&self, id: &TransitionId) -> Result<Option<TransitionDetail>, StoreError> {
-        self.read(|c| detail(c, id))
+        let row = self.read(|c| detail(c, id))?;
+        self.count_rows(usize::from(row.is_some()));
+        Ok(row)
     }
 
     fn settlements(&self, id: &TransitionId) -> Result<Vec<SettlementRecord>, StoreError> {
+        self.read(|c| settlement_rows(c, id, "", i64::MAX))
+    }
+
+    fn settlements_page(
+        &self,
+        id: &TransitionId,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<SettlementRecord>, StoreError> {
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let rows = self.read(|c| settlement_rows(c, id, after.unwrap_or(""), limit))?;
+        self.count_rows(rows.len());
+        Ok(rows)
+    }
+
+    fn settlement_count(&self, id: &TransitionId) -> Result<u64, StoreError> {
         self.read(|c| {
-            let mut stmt = c
-                .prepare(
-                    "SELECT item_ref, kind, disposition, recorded_at FROM switch_settlements
-                     WHERE transition_id = ?1 ORDER BY item_ref",
+            let n: i64 = c
+                .query_row(
+                    "SELECT count(*) FROM switch_settlements WHERE transition_id = ?1",
+                    [id.to_string()],
+                    |r| r.get(0),
                 )
                 .map_err(|e| sql_err(&e))?;
-            let rows = stmt
-                .query_map([id.to_string()], |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, i64>(3)?,
-                    ))
-                })
-                .map_err(|e| sql_err(&e))?;
-            let mut out = Vec::new();
-            for row in rows {
-                let (item_ref, kind, disposition, at) = row.map_err(|e| sql_err(&e))?;
-                out.push(SettlementRecord {
-                    item_ref,
-                    kind: SettlementKind::parse(&kind).ok_or_else(corrupt)?,
-                    disposition: Disposition::parse(&disposition).ok_or_else(corrupt)?,
-                    recorded_at: WallMs(ranged(at)?),
-                });
-            }
-            Ok(out)
+            u64::try_from(n).map_err(|_| corrupt())
         })
+    }
+
+    fn manifest_page(
+        &self,
+        id: &TransitionId,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<ManifestItem>, StoreError> {
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let rows = self.read(|c| manifest_rows(c, id, after.unwrap_or(""), limit))?;
+        self.count_rows(rows.len());
+        Ok(rows)
     }
 
     fn switch(&mut self, write: SwitchWrite) -> Result<(), StoreError> {
@@ -371,39 +382,7 @@ impl AuthorityStore for SqliteStore {
     }
 
     fn manifest(&self, id: &TransitionId) -> Result<Vec<ManifestItem>, StoreError> {
-        self.read(|c| {
-            let mut stmt = c
-                .prepare(
-                    "SELECT item_ref, kind, state, outcome_unknown FROM switch_manifest
-                     WHERE transition_id = ?1 ORDER BY item_ref",
-                )
-                .map_err(|e| sql_err(&e))?;
-            let rows = stmt
-                .query_map([id.to_string()], |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, i64>(3)?,
-                    ))
-                })
-                .map_err(|e| sql_err(&e))?;
-            let mut out = Vec::new();
-            for row in rows {
-                let (item_ref, kind, state, unknown) = row.map_err(|e| sql_err(&e))?;
-                out.push(ManifestItem {
-                    item_ref,
-                    kind: SettlementKind::parse(&kind).ok_or_else(corrupt)?,
-                    state,
-                    outcome_unknown: match unknown {
-                        0 => false,
-                        1 => true,
-                        _ => return Err(corrupt()),
-                    },
-                });
-            }
-            Ok(out)
-        })
+        self.read(|c| manifest_rows(c, id, "", i64::MAX))
     }
 
     fn handback(
@@ -1062,4 +1041,81 @@ fn insert_transition(
     )
     .map_err(|e| sql_err(&e))
     .map(drop)
+}
+
+/// Manifest rows of `id` after `after` (bytewise; `""` from the start), by
+/// `item_ref`, at most `limit`: a range on the primary key.
+fn manifest_rows(
+    c: &rusqlite::Connection,
+    id: &TransitionId,
+    after: &str,
+    limit: i64,
+) -> Result<Vec<ManifestItem>, StoreError> {
+    let mut stmt = c
+        .prepare(
+            "SELECT item_ref, kind, state, outcome_unknown FROM switch_manifest
+             WHERE transition_id = ?1 AND item_ref > ?2 ORDER BY item_ref LIMIT ?3",
+        )
+        .map_err(|e| sql_err(&e))?;
+    let rows = stmt
+        .query_map(rusqlite::params![id.to_string(), after, limit], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, i64>(3)?,
+            ))
+        })
+        .map_err(|e| sql_err(&e))?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (item_ref, kind, state, unknown) = row.map_err(|e| sql_err(&e))?;
+        out.push(ManifestItem {
+            item_ref,
+            kind: SettlementKind::parse(&kind).ok_or_else(corrupt)?,
+            state,
+            outcome_unknown: match unknown {
+                0 => false,
+                1 => true,
+                _ => return Err(corrupt()),
+            },
+        });
+    }
+    Ok(out)
+}
+
+/// Settlement rows of `id` after `after`, by `item_ref`, at most `limit`.
+fn settlement_rows(
+    c: &rusqlite::Connection,
+    id: &TransitionId,
+    after: &str,
+    limit: i64,
+) -> Result<Vec<SettlementRecord>, StoreError> {
+    let mut stmt = c
+        .prepare(
+            "SELECT item_ref, kind, disposition, recorded_at FROM switch_settlements
+             WHERE transition_id = ?1 AND item_ref > ?2 ORDER BY item_ref LIMIT ?3",
+        )
+        .map_err(|e| sql_err(&e))?;
+    let rows = stmt
+        .query_map(rusqlite::params![id.to_string(), after, limit], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, i64>(3)?,
+            ))
+        })
+        .map_err(|e| sql_err(&e))?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (item_ref, kind, disposition, at) = row.map_err(|e| sql_err(&e))?;
+        out.push(SettlementRecord {
+            item_ref,
+            kind: SettlementKind::parse(&kind).ok_or_else(corrupt)?,
+            disposition: Disposition::parse(&disposition).ok_or_else(corrupt)?,
+            recorded_at: WallMs(ranged(at)?),
+        });
+    }
+    Ok(out)
 }

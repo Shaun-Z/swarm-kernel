@@ -859,6 +859,116 @@ pub struct SwarmStatusResult {
     pub members_next_cursor: Option<Cursor>,
 }
 
+// ------------------------------------------------------------ swarm.mode.manifest
+
+/// `swarm.mode.manifest` (SPEC §14.9, P3-17): one page of an open transition's
+/// frozen manifest (`to: native`) or recorded settlements (`to: kernel`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SwarmModeManifestParams {
+    pub swarm_id: Str<SwarmId>,
+    pub transition_id: Str<TransitionId>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub cursor: Option<Cursor>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub limit: Option<u16>,
+}
+
+impl SwarmModeManifestParams {
+    pub const DEFAULT_LIMIT: u16 = 256;
+    pub const MAX_LIMIT: u16 = 256;
+
+    /// The page size asked for, or `None` when `limit` is outside 1–256.
+    pub fn page_size(&self) -> Option<usize> {
+        let limit = self.limit.unwrap_or(Self::DEFAULT_LIMIT);
+        (1..=Self::MAX_LIMIT)
+            .contains(&limit)
+            .then_some(usize::from(limit))
+    }
+}
+
+/// A frozen item's state: a delivery state for `kind: message`, an intent state for
+/// `kind: intent` (the strings overlap; `kind` says which).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum ItemStateWire {
+    Delivery(crate::wire::StateWire),
+    Intent(Str<swarm_kernel_core::lineage::IntentState>),
+}
+
+/// One item of a `to: native` manifest: its state when the transition began and
+/// now.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ManifestEntryWire {
+    pub item_ref: OpaqueRef,
+    pub kind: Str<SettlementKind>,
+    pub state_at_begin: ItemStateWire,
+    pub outcome_unknown_at_begin: bool,
+    pub state: ItemStateWire,
+    pub outcome_unknown: bool,
+    /// An intent's settlement reason, when it has one.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub reason: Option<Str<swarm_kernel_core::lineage::SettlementReason>>,
+}
+
+/// One settlement a `to: kernel` host recorded with `swarm.mode.settle`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecordedSettlementWire {
+    pub item_ref: OpaqueRef,
+    pub kind: Str<SettlementKind>,
+    pub disposition: Str<Disposition>,
+    pub recorded_at_ms: Uint53,
+}
+
+/// The page's items: manifest entries (`to: native`) or recorded settlements
+/// (`to: kernel`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum ManifestItemsWire {
+    Native(Vec<ManifestEntryWire>),
+    Kernel(Vec<RecordedSettlementWire>),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SwarmModeManifestResult {
+    pub transition_id: Str<TransitionId>,
+    pub to: Str<Authority>,
+    pub phase: Str<TransitionPhase>,
+    /// Begin's values, never recomputed per page.
+    pub manifest_digest: Digest,
+    pub manifest_count: Uint53,
+    /// `to: kernel` only: the settlement rows recorded so far.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub recorded: Option<Uint53>,
+    pub items: ManifestItemsWire,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub next_cursor: Option<Cursor>,
+    pub as_of: crate::lifecycle::AsOf,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

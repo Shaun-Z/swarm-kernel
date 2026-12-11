@@ -504,6 +504,25 @@ pub trait AuthorityStore {
         &self,
         id: &TransitionId,
     ) -> Result<Vec<crate::authority::ManifestItem>, StoreError>;
+    /// At most `limit` manifest rows of `id` whose `item_ref` is bytewise greater
+    /// than `after` (all from the start when `None`), by `item_ref` (SPEC §14.9
+    /// `swarm.mode.manifest`, P3-17): one range read on the primary key.
+    fn manifest_page(
+        &self,
+        id: &TransitionId,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<crate::authority::ManifestItem>, StoreError>;
+    /// As [`Self::manifest_page`], over the settlement rows a `to: kernel` host
+    /// recorded.
+    fn settlements_page(
+        &self,
+        id: &TransitionId,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<crate::authority::SettlementRecord>, StoreError>;
+    /// The number of settlement rows recorded for `id` (at most 16,384, §14.9).
+    fn settlement_count(&self, id: &TransitionId) -> Result<u64, StoreError>;
     /// A hand-back record of `swarm` without its items; `None` if unknown there.
     fn handback(
         &self,
