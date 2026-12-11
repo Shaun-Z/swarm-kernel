@@ -10,13 +10,14 @@ plan, not an implementation. It is aligned to the approved split (integration-de
 **D** activation and reads.
 
 Status: slice A was verified Passed (#1841) and merged as `b6a44e8` with this
-plan. The slice B vectors below incorporate the Lead's #1849 rulings (worker
-slot after authority, cleared rejected promise, token-parent locality) and
-#1852 (Q3 scope and the child-process spy); slice B was verified Passed (#1908)
-on the #1899 candidate, with the Lead's merge gate deciding the merge. The
-slice C/D vectors add the Lead's #1915 rulings: a strict fresh worker
-generation, named auth/malformed authority cases, and the superseded-worker
-fail-closed documentation.
+plan. Slice B was verified Passed (#1908) on the #1899 candidate and merged as
+`1255b68` after the Lead's gate. Slice C was verified Passed at handoff scope
+(#1967) and merged as `61aec4f`; the Lead accepted that scope (#1970) and made
+the uncovered items slice D1 activation prerequisites. The slice C/D vectors
+add the Lead's #1915 rulings: a strict fresh worker generation, named
+auth/malformed authority cases, and the superseded-worker fail-closed
+documentation. This revision adds the D1 vectors from #1970/#1975; the manual
+human terminal check and the live dev-daemon checks remain outside D1.
 
 ## 0. Ground rules and the operational decisions
 
@@ -165,6 +166,9 @@ The first real operation: `member.reset` → `driver.intents` →
 
 ## 4. Slice D — activation prerequisites, reads and UI
 
+- **D1 first.** The vectors in §4a are the activation prerequisites accepted
+  from slice C (#1970); they must be green or explicitly waived before the rest
+  of slice D.
 - Stale-cursor restart: on `invalid_params` with a non-empty cursor, retry once
   without the cursor with the same scope and filters, replace the page with the
   restarted listing, and show the notice in English, Korean, Japanese and
@@ -190,6 +194,137 @@ The first real operation: `member.reset` → `driver.intents` →
 - The full plugin gate (tsc, the kernel-client suites, the full npm run and the
   wire check) is green on the frozen bytes.
 - Level: **U** + opt-in **D**; no activation without the human's approval.
+
+## 4a. Slice D1 — activation prerequisites (TASK P3-16 D1)
+
+The Lead accepted slice C at its handoff scope and moved every item outside it
+to slice D1 (#1970, #1975). These are the vectors for that task; they are plan
+only here. D1 is green only when every vector below passes at its stated level.
+The **manual human terminal check** and the **live dev-daemon checks** remain
+outside D1 (see the boundaries at the end of this section); no Swarm is switched
+until each is verified or explicitly waived by the human.
+
+### D1.1 `readPendingNativeTransition` negative branches (U)
+
+Pin every binding check with a table-driven fake connection and a real
+`FenceStore` in a temp directory. Each case asserts the exact typed refusal, no
+partial items, no native create, and no fence write (the race cases inject their
+own revision change):
+
+- **Fence:** revision mismatch; phase other than `settling`/`awaiting_receipt`
+  (`stable`, `requested`, `blocking`, `reconciling`, `cancel_preflight`); mode
+  not `kernel_primary`; plan target `kernel_primary` -> `fence_changed`.
+- **Live transition:** `swarm.mode.get` authority `native` (the wire has no
+  `shadow` authority); expected mode revision mismatch; transition absent; phase
+  `fencing_in`, `committed` or `aborted`; operation id mismatch ->
+  `transition_changed`.
+- **Operation lookup:** status `absent`; a committed result that fails the
+  `swarm.mode.begin` result schema; transition id mismatch; drain deadline
+  mismatch; begin `manifest_digest` different from the fence settlement digest
+  -> `manifest_mismatch`. Assert the request used `swarm.mode.begin` and the
+  fence's operation id.
+- **Manifest:** begin phase not `draining_out`; `manifest_count` > 5,887
+  (`maximumNativeManifest`); page transition/direction/phase/digest/count/
+  `recorded` mismatch; duplicate or out-of-order `item_ref`; an empty page with
+  `next_cursor`; a repeated cursor -> `manifest_mismatch`, as in the slice C
+  manifest tests. A cursorless `invalid_params` and a second stale cursor
+  surface the client error unchanged.
+- **Race:** a fence revision change after any page -> `manifest_mismatch`; after
+  the last page -> `fence_changed`; never return a partial set. A connection
+  abort during a page surfaces the client error. An abort after the final
+  page's response is not observed (no further request); the complete set still
+  needs the final fence re-check.
+
+The fake connection must pass `pinnedOperator` (0.3 operator, same node and
+kernel home) so the tests exercise the intended branch, not the pin.
+
+### D1.2 Production offline adapter and the 20 MB record (U + opt-in D)
+
+The slice C boundary is verified; the production `OfflineDowngradeCli` is not.
+
+- **Worst-case record.** Build the documented 20,157,763-byte canonical record
+  bound (SPEC §14.10) and pass it through the production adapter for `downgrade`
+  and `consume`. The adapter must read the whole stdout (no `exec`
+  `maxBuffer: FRAME_MAX`; an explicit limit of at least 32 MiB or a stream),
+  validate with `downgradeCliV03`, and return the full bytes. Assert the exact
+  length and digest, not a prefix.
+- **Paths and permissions.** Exclusive request/receipt/output creation,
+  owner-only modes, no symlink following, and no reuse of an existing or
+  foreign path; a pre-existing path is a typed refusal. Cleanup leaves no
+  temporary file.
+- **Oversize.** A record over 32 MiB or a receipt over 4 KiB ->
+  `invalid_handback` before `consume`; a malformed or oversized CLI output is a
+  typed refusal; no consume call and no fence change.
+- **Peak.** Measure the adapter's and `consumeOfflineDowngrade`'s peak RSS for
+  the worst case; record the value and platform; the Lead accepts it. Streaming
+  remains a follow-up if too high; the 32 MiB bound stays fail-closed.
+- **Evidence.** The slice C e2e adapter with `maxBuffer: FRAME_MAX` and a small
+  record is not evidence for this bound. A synthetic worst-case file is
+  acceptable if real-kernel generation is too slow; name it as synthetic.
+
+### D1.3 Production switch and effect-gate orchestration (U + opt-in D)
+
+The slice C e2e advanced the `FenceStore` manually; D1 exercises the production
+planner and effect gate:
+
+- The production path, not test calls to `fence.advance`, drives `requested` ->
+  `blocking` -> `settling` -> `awaiting_receipt`; the barrier closes native
+  admission; the effect gate refuses new effects; the transition read runs
+  before hand-back; the fence stays closed until the native mirror reconciles.
+- A concurrent native admission after the fence is rejected; the audit fields
+  are present; a rollback is a new fenced transition with no replay
+  (ATK-026/028).
+- Failure injection: fence revision change, kernel outage, CLI failure, lost
+  consume reply. Each is a typed refusal with no native effect and no ledger
+  divergence; recovery uses the same consumer id and fence evidence.
+- No direct store mutation and no test-only `FenceStore` bridge in the opt-in
+  path; the real kernel and CLI are used. The public transition stays behind the
+  activation gate; Off and Shadow behavior is unchanged.
+
+### D1.4 ATK-041 import/switch with real sessions (U + opt-in D)
+
+- A kernel-primary switch with real sessions: generated members are imported
+  only through the gated path; a parentless generated member blocks the switch;
+  an unapproved import is refused; the import is audited; no duplicate or
+  orphan session; no native effect on refusal.
+- Exercise the real session binding and driver path in a temp kernel home. The
+  dev-daemon live variant remains outside D1 (manual/live).
+- The test names the temp home and the pinned binary; no production daemon.
+
+### D1.5 Outage kill/block/slow/version (U/T + opt-in D)
+
+- **Kill:** kill the kernel during a primary operation. Typed
+  `kernel_unavailable`; no slot before authority (a post-authority slot is
+  recorded, not hidden); no native create; no ledger change; a restart resolves
+  the fence; no replay.
+- **Block:** accept the socket and never reply. The client times out; no native
+  fallback; no slot; a retry is safe. A `read_timeout` under load is test-side;
+  an unexpected EOF or malformed frame is a defect.
+- **Slow:** the request may have committed; `operation.lookup` recovers the
+  result; no duplicate effect; no native fallback.
+- **Version:** 0.2 or lower is a typed refusal; no fallback; the generation
+  namespace is unchanged.
+- **Forced fallback:** a forced fallback attempt is rejected with no native
+  effect. Use deterministic faults (kill, fake peer, injected clock), not
+  sleeps.
+
+### D1.6 Delivery lease TTL (U + opt-in D)
+
+- A delivery lease lapses at 120 s (`DEFAULT_LEASE_TTL_MS`) with an injected
+  clock; a reconnect never revives it; the delivery/outcome state and audit
+  follow the expiry rules; no native effect.
+- Record the observed TTL and clock source. The intent lease TTL stays slice B;
+  check the plugin's outbox and queue parity.
+- The real-kernel variant uses an injected or shortened fixture; do not wait
+  120 s in CI.
+
+### D1 boundaries
+
+Outside D1 and still activation prerequisites: the manual human terminal check
+(real `kernel_running`, wrong-passphrase/backoff, receipt retry on a real
+terminal), the live dev-daemon Off/Shadow parity and activation, and the human
+approval. These need a human-granted dev-daemon slot or an explicit waiver.
+D1 does not activate the public transition; every Swarm stays native/default.
 
 ## 5. Residual mapping (where each becomes observable)
 
