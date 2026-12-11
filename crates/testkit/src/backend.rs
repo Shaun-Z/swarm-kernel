@@ -100,6 +100,8 @@ pub trait FixtureStore: Store + Sized {
     }
     /// Audit events `(at, swarm, delivery_id, kind)` in commit order.
     fn audit_view(&self) -> Vec<swarm_kernel_store::AuditView>;
+    /// Audit `(kind, detail)` in commit order.
+    fn audit_details(&self) -> Vec<(String, String)>;
     /// Simulates an integrity failure on every call while `on`.
     fn set_corrupt(&mut self, faults: &Failpoints, on: bool);
     /// A temporary directory holding the store's files, removed by the harness.
@@ -264,6 +266,13 @@ impl FixtureStore for MemoryStore {
     fn delivery_snapshot_text(&self) -> String {
         format!("{:?}", self.delivery_snapshot())
     }
+    fn audit_details(&self) -> Vec<(String, String)> {
+        self.audit()
+            .iter()
+            .map(|r| (r.event.kind.to_owned(), r.event.detail.clone()))
+            .collect()
+    }
+
     fn audit_view(&self) -> Vec<swarm_kernel_store::AuditView> {
         self.audit()
             .iter()
@@ -405,6 +414,10 @@ impl FixtureStore for SqliteStore {
         self.delivery_snapshot()
             .unwrap_or_else(|e| format!("snapshot failed: {e}"))
     }
+    fn audit_details(&self) -> Vec<(String, String)> {
+        SqliteStore::audit_details(self).unwrap_or_default()
+    }
+
     fn audit_view(&self) -> Vec<swarm_kernel_store::AuditView> {
         self.audit_rows().unwrap_or_default()
     }

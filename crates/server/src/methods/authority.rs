@@ -88,6 +88,9 @@ fn is_kernel_only(method: Method) -> bool {
             | Method::IntentList
             | Method::MemberReset
             | Method::PlacementChange
+            // SPEC §14.11 reads of kernel state (P3-11b: fail closed on `native`).
+            | Method::CapabilityCheck
+            | Method::SwarmStatus
     )
 }
 
@@ -96,6 +99,16 @@ fn is_kernel_only(method: Method) -> bool {
 /// reconcile/occupancy entries are gated per item.
 fn is_driver_write(method: Method) -> bool {
     matches!(method, Method::SessionBind | Method::MessageSend)
+}
+
+/// A driver's member-scoped Feed read: `message.get` / `message.list` with a
+/// `viewer` (SPEC §14.11). Refused on a managed `native` Swarm like a write.
+fn is_driver_feed_read(params: &Params) -> bool {
+    match params {
+        Params::MessageGet(p) => p.viewer.is_some(),
+        Params::MessageList(p) => p.viewer.is_some(),
+        _ => false,
+    }
 }
 
 /// Methods accepted on a `kernel` Swarm only from its attached connection, among
@@ -287,7 +300,10 @@ impl<S: Store> Service<S> {
             Err(e) => return Err(e),
         }
         let record = self.authority_of(&swarm)?;
-        let managed_write = record.is_managed_native() && is_driver_write(method);
+        // A driver's Feed read (a `viewer`) counts as a write here: on a managed
+        // `native` Swarm drivers cannot read (SPEC §14.11 Feed view proof).
+        let managed_write =
+            record.is_managed_native() && (is_driver_write(method) || is_driver_feed_read(params));
         if caller.version < Version::V0_3 {
             // A lower client cannot follow the 0.3 rules: `forbidden`, no `data`.
             if record.is_kernel() || managed_write {
@@ -449,7 +465,7 @@ impl<S: Store> Service<S> {
     /// `swarm_id`). Read-only: it never creates, matches or rebinds (SPEC §14.2).
     pub(crate) fn swarm_list(&mut self, caller: &Caller, p: SwarmListParams) -> Outcome {
         let limit = usize::from(p.limit.unwrap_or(SwarmListParams::DEFAULT_LIMIT));
-        let tag = crate::cursor::list_tag(&p)?;
+        let tag = crate::cursor::list_tag(&caller.principal, &p)?;
         let after = p
             .cursor
             .as_ref()

@@ -2306,4 +2306,17 @@ impl SqliteStore {
         }
         Ok(out)
     }
+
+    /// Audit `(kind, detail)` in commit order, for tests that check what a row holds
+    /// (P3-11b: `capability.check` stores the scope's SHA-256, never the scope).
+    pub fn audit_details(&self) -> Result<Vec<(String, String)>, StoreError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT kind, detail FROM audit ORDER BY id")
+            .map_err(|e| sql_err(&e))?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .map_err(|e| sql_err(&e))?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|e| sql_err(&e))
+    }
 }

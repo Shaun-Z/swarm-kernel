@@ -10,7 +10,7 @@ use swarm_kernel_core::delivery::{
 };
 use swarm_kernel_core::error::{ErrorCode, KernelError};
 use swarm_kernel_core::fifo::{FifoEntry, eligible};
-use swarm_kernel_core::ids::{LeaseEpoch, MemberId, SessionId, SwarmId};
+use swarm_kernel_core::ids::{LeaseEpoch, MemberId, ProviderId, SessionId, SwarmId};
 use swarm_kernel_core::traits::{DeliveryRecord, MonoMs, SessionRecord, TransitionWrite};
 use swarm_kernel_proto::envelope::Method;
 use swarm_kernel_proto::text::{Positive, Str, Uint53};
@@ -56,6 +56,15 @@ fn session_ref(s: &SessionRecord) -> Result<SessionRef, KernelError> {
 pub(crate) const RESPONSE_OVERHEAD: usize = 512;
 
 /// One swarm's lease state during a `driver.lease` call, updated after each selection.
+/// The lease view's counts for `swarm.status`.
+pub(crate) struct StatusView {
+    pub members: Members,
+    /// `queued` and `dispatching` deliveries.
+    pub pending: Vec<DeliveryRecord>,
+    /// Occupied current sessions per provider, as `driver.lease` counts them.
+    pub occupied: BTreeMap<ProviderId, u64>,
+}
+
 struct SwarmView {
     members: Members,
     /// Every current session, including a terminated lineage member's that still
@@ -426,6 +435,35 @@ impl<S: Store> Service<S> {
             grants.push(Grant { record: d, session });
         }
         Ok(())
+    }
+
+    /// What `swarm.status` reports from the lease view (SPEC §14.11: "computed as
+    /// for `driver.lease`"): the members, the `queued` and `dispatching` deliveries,
+    /// and the occupied current sessions per provider, exactly as a lease counts
+    /// them. `None` without a policy. Bounded like the lease view (P3-10b3).
+    pub(crate) fn status_view(
+        &mut self,
+        swarm: SwarmId,
+    ) -> Result<Option<StatusView>, KernelError> {
+        let Some(view) = self.swarm_view(swarm)? else {
+            return Ok(None);
+        };
+        let mut occupied: BTreeMap<ProviderId, u64> = BTreeMap::new();
+        for s in view
+            .sessions
+            .iter()
+            .filter(|s| view.occupied.contains(&s.session_id))
+        {
+            if let Some(p) = view.provider_of(s) {
+                let n = occupied.entry(p).or_default();
+                *n = n.saturating_add(1);
+            }
+        }
+        Ok(Some(StatusView {
+            members: view.members,
+            pending: view.pending,
+            occupied,
+        }))
     }
 
     /// The lease-relevant state of one swarm, or `None` without a policy.

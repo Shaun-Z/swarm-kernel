@@ -664,6 +664,201 @@ pub struct SwarmModeAbortResult {
     pub mode_revision: Uint53,
 }
 
+// ------------------------------------------------------------ capability.check
+
+/// The capability asked about (`authority.json` `capability.check.params`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum CheckedCapability {
+    #[serde(rename = "files.read")]
+    FilesRead,
+    #[serde(rename = "files.write")]
+    FilesWrite,
+    #[serde(rename = "web.fetch")]
+    WebFetch,
+    #[serde(rename = "shell")]
+    Shell,
+    #[serde(rename = "web.search")]
+    WebSearch,
+    #[serde(rename = "swarm.propose")]
+    SwarmPropose,
+    #[serde(rename = "swarm.spawn")]
+    SwarmSpawn,
+    #[serde(rename = "team.message")]
+    TeamMessage,
+    #[serde(rename = "paseo.read")]
+    PaseoRead,
+}
+
+impl CheckedCapability {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            CheckedCapability::FilesRead => "files.read",
+            CheckedCapability::FilesWrite => "files.write",
+            CheckedCapability::WebFetch => "web.fetch",
+            CheckedCapability::Shell => "shell",
+            CheckedCapability::WebSearch => "web.search",
+            CheckedCapability::SwarmPropose => "swarm.propose",
+            CheckedCapability::SwarmSpawn => "swarm.spawn",
+            CheckedCapability::TeamMessage => "team.message",
+            CheckedCapability::PaseoRead => "paseo.read",
+        }
+    }
+}
+
+/// Why the plugin asks; recorded only (SPEC §14.11).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CheckPurpose {
+    #[serde(rename = "model_guide.read")]
+    ModelGuideRead,
+    #[serde(rename = "model_guide.propose")]
+    ModelGuidePropose,
+    #[serde(rename = "other")]
+    Other,
+}
+
+impl CheckPurpose {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            CheckPurpose::ModelGuideRead => "model_guide.read",
+            CheckPurpose::ModelGuidePropose => "model_guide.propose",
+            CheckPurpose::Other => "other",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CapabilityCheckParams {
+    pub swarm_id: Str<SwarmId>,
+    pub actor: SessionRef,
+    pub capability: CheckedCapability,
+    /// 1–1,024 UTF-8 bytes without C0/C1 controls; never logged or audited in clear
+    /// (its `Debug` prints only the length).
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub scope: Option<crate::text::ScopeEntry>,
+    pub purpose: CheckPurpose,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CapabilityCheckResult {
+    pub allowed: bool,
+    pub actor_epoch: crate::text::Positive,
+    pub as_of: crate::lifecycle::AsOf,
+}
+
+// ------------------------------------------------------------ swarm.status
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SwarmStatusParams {
+    pub swarm_id: Str<SwarmId>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub member_cursor: Option<Cursor>,
+}
+
+impl SwarmStatusParams {
+    /// Members per page (`authority.json` `members.maxItems`).
+    pub const MEMBERS_PER_PAGE: usize = 512;
+    /// Provider rows (`authority.json` `providers.maxItems`).
+    pub const MAX_PROVIDERS: usize = 64;
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderStatus {
+    pub provider: Str<swarm_kernel_core::ids::ProviderId>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub cap: Option<u32>,
+    pub occupied: Uint53,
+    pub dispatching: Uint53,
+    pub queued: Uint53,
+    pub uncertain: Uint53,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemberOrigin {
+    Configured,
+    Generated,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemberStatusState {
+    Configured,
+    Admitted,
+    Active,
+    Terminated,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MemberStatus {
+    pub member_id: Str<MemberId>,
+    pub origin: MemberOrigin,
+    pub state: MemberStatusState,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub generation: Option<crate::text::Positive>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub session: Option<SessionRef>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub occupancy: Option<crate::wire::OccupancyState>,
+    pub queued_in: Uint53,
+    pub queued_out: Uint53,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IntentCounts {
+    pub pending: Uint53,
+    pub dispatching: Uint53,
+    pub uncertain: Uint53,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SwarmStatusResult {
+    pub record: AuthorityRecordWire,
+    pub policy_revision: Uint53,
+    pub lineage_revision: Uint53,
+    pub providers: Vec<ProviderStatus>,
+    pub members: Vec<MemberStatus>,
+    pub intents: IntentCounts,
+    pub attached: bool,
+    pub as_of: crate::lifecycle::AsOf,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub members_next_cursor: Option<Cursor>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

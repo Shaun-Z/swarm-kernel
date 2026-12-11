@@ -3363,6 +3363,11 @@
         },
         "captures_truncated": {
           "type": "boolean"
+        },
+        "auth_method": {
+          "x-since": "0.3",
+          "description": "0.3 sessions only, and only when the window's open operation recorded it (SPEC §12.4, §14.12). grant_id is never on the wire.",
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/auth_method"
         }
       },
       "additionalProperties": false,

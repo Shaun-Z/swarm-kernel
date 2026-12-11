@@ -76,6 +76,10 @@
 //!   proposal, intent and session rows the step's store reads returned; P3-10b3).
 //! - `authority: {swarm_id: partial record}` read back from the store at the end.
 //! - `audit_counts: {kind: n}` and `delivery_states: {delivery_id: partial state}`.
+//! - `audit_details: {kind: {count?, includes?: [..], excludes?: [..],
+//!   max_detail_bytes?}}`: every audit row of `kind` contains each `includes`
+//!   string, none of the `excludes` strings, and at most `max_detail_bytes` bytes
+//!   of detail (P3-11b).
 //! - `handback_counts: {step: {lineage?, intents?, deliveries?}}`: the stored item
 //!   counts of the hand-back record whose `handback_id` that step returned (or, for
 //!   the offline steps, whose `handback.header.handback_id` it printed).
@@ -693,6 +697,51 @@ fn check_final<S: FixtureStore>(h: &Harness<S>, e: &Expect<'_>) -> R {
                 u64::try_from(count).ok(),
                 n.as_u64(),
             )?;
+        }
+    }
+    // P3-11b: what audit rows of a kind hold. Every row of `kind` must contain each
+    // `includes` string and no `excludes` string, with at most `max_detail_bytes`
+    // bytes of detail; `count` (optional) is the number of such rows.
+    if let Some(want) = e.get("audit_details").and_then(Value::as_object) {
+        let rows = h.service.store().audit_details();
+        for (kind, w) in want {
+            let details: Vec<&String> = rows
+                .iter()
+                .filter(|(k, _)| k == kind)
+                .map(|(_, d)| d)
+                .collect();
+            if let Some(n) = w.get("count").and_then(Value::as_u64) {
+                check(
+                    &format!("audit_details {kind} count"),
+                    u64::try_from(details.len()).ok(),
+                    Some(n),
+                )?;
+            }
+            let strings = |key: &str| -> Vec<&str> {
+                w.get(key)
+                    .and_then(Value::as_array)
+                    .map(|a| a.iter().filter_map(Value::as_str).collect())
+                    .unwrap_or_default()
+            };
+            let max = w.get("max_detail_bytes").and_then(Value::as_u64);
+            for d in &details {
+                for inc in strings("includes") {
+                    if !d.contains(inc) {
+                        return Err(format!("audit_details {kind}: a row lacks {inc:?}"));
+                    }
+                }
+                for exc in strings("excludes") {
+                    if d.contains(exc) {
+                        return Err(format!("audit_details {kind}: a row holds {exc:?}"));
+                    }
+                }
+                if max.is_some_and(|m| u64::try_from(d.len()).unwrap_or(u64::MAX) > m) {
+                    return Err(format!(
+                        "audit_details {kind}: a detail of {} bytes exceeds {max:?}",
+                        d.len()
+                    ));
+                }
+            }
         }
     }
     crate::vectors_lifecycle::check_final(h, e)?;

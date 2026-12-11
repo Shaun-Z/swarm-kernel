@@ -674,7 +674,11 @@ impl<S: Store> Service<S> {
         }
         let mut unbound = p.clone();
         unbound.cursor = None;
-        let tag = cursor::params_tag(b"swarm-kernel/intent-list-cursor/1", &unbound)?;
+        let tag = cursor::params_tag(
+            b"swarm-kernel/intent-list-cursor/2",
+            &caller.principal,
+            &unbound,
+        )?;
         let before: Option<u64> = match &p.cursor {
             None => None,
             Some(c) => {

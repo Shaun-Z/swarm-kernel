@@ -1,12 +1,18 @@
-//! `message.list` cursors: opaque to clients, valid only for the same params.
+//! Paging cursors: opaque to clients, valid only for the principal they were issued
+//! to and the same params (SPEC §7.1, §14.11; Lead ruling #1693 D1, every version).
 //!
-//! Layout (base64url): 8-byte tag of the params ‖ 16-byte origin node ‖ 8-byte seq of
-//! the last message returned. A forged position only moves the page start; visibility
-//! is re-checked for every message, so a cursor never grants access.
+//! Every tag is SHA-256(label ‖ principal ID ‖ 0x00 ‖ params without the cursor),
+//! truncated to 8 bytes. A cursor presented by another principal or with other
+//! params gets `invalid_params`, the same as a malformed one, so it reveals nothing.
+//!
+//! `message.list` layout (base64url): 8-byte tag ‖ 16-byte origin node ‖ 8-byte seq
+//! of the last message returned. A forged position only moves the page start;
+//! visibility is re-checked for every message, so a cursor never grants access.
 
 use sha2::{Digest, Sha256};
 use swarm_kernel_core::error::KernelError;
 use swarm_kernel_core::ids::{MessageId, NodeId, Seq, SwarmId};
+use swarm_kernel_core::traits::PrincipalRef;
 use swarm_kernel_proto::authority::SwarmListParams;
 use swarm_kernel_proto::b64;
 use swarm_kernel_proto::text::Cursor;
@@ -14,18 +20,31 @@ use swarm_kernel_proto::wire::MessageListParams;
 
 const LEN: usize = 32;
 
-/// The tag binding a cursor to the params it was issued for (all but `cursor`).
-pub fn tag(params: &MessageListParams) -> Result<[u8; 8], KernelError> {
-    let mut unbound = params.clone();
-    unbound.cursor = None;
-    let bytes = serde_json::to_vec(&unbound).map_err(|_| KernelError::Internal)?;
+/// SHA-256(label ‖ principal ‖ 0x00 ‖ params), first 8 bytes. Principal IDs carry
+/// their kind prefix (`op_`, `drv_`, `obs_`), so the encoding is unambiguous.
+fn bound_tag<T: serde::Serialize>(
+    label: &[u8],
+    principal: &PrincipalRef,
+    params: &T,
+) -> Result<[u8; 8], KernelError> {
+    let bytes = serde_json::to_vec(params).map_err(|_| KernelError::Internal)?;
     let mut hash = Sha256::new();
-    hash.update(b"swarm-kernel/list-cursor/1");
+    hash.update(label);
+    hash.update(principal.to_string().as_bytes());
+    hash.update([0u8]);
     hash.update(&bytes);
     let digest: [u8; 32] = hash.finalize().into();
     let mut out = [0u8; 8];
     out.copy_from_slice(digest.get(..8).ok_or(KernelError::Internal)?);
     Ok(out)
+}
+
+/// The tag binding a `message.list` cursor to its principal and params (all but
+/// `cursor`).
+pub fn tag(principal: &PrincipalRef, params: &MessageListParams) -> Result<[u8; 8], KernelError> {
+    let mut unbound = params.clone();
+    unbound.cursor = None;
+    bound_tag(b"swarm-kernel/list-cursor/2", principal, &unbound)
 }
 
 pub fn encode(tag: [u8; 8], last: &MessageId) -> Result<Cursor, KernelError> {
@@ -70,18 +89,15 @@ pub fn decode(cursor: &Cursor, swarm: SwarmId, tag: [u8; 8]) -> Result<MessageId
 /// start; scopes are applied to every row.
 const SWARM_LEN: usize = 32;
 
-/// The tag binding a `swarm.list` cursor to its params (all but `cursor`).
-pub fn list_tag(params: &SwarmListParams) -> Result<[u8; 8], KernelError> {
+/// The tag binding a `swarm.list` cursor to its principal and params (all but
+/// `cursor`).
+pub fn list_tag(
+    principal: &PrincipalRef,
+    params: &SwarmListParams,
+) -> Result<[u8; 8], KernelError> {
     let mut unbound = params.clone();
     unbound.cursor = None;
-    let bytes = serde_json::to_vec(&unbound).map_err(|_| KernelError::Internal)?;
-    let mut hash = Sha256::new();
-    hash.update(b"swarm-kernel/swarm-list-cursor/1");
-    hash.update(&bytes);
-    let digest: [u8; 32] = hash.finalize().into();
-    let mut out = [0u8; 8];
-    out.copy_from_slice(digest.get(..8).ok_or(KernelError::Internal)?);
-    Ok(out)
+    bound_tag(b"swarm-kernel/swarm-list-cursor/2", principal, &unbound)
 }
 
 pub fn encode_swarm_position(
@@ -119,17 +135,14 @@ pub fn decode_swarm_position(cursor: &Cursor, tag: [u8; 8]) -> Result<(u64, Swar
 
 // ---------------------------------------------------------------- generic positions
 
-/// The tag binding a cursor to `params` (serialized without their cursor) under a
-/// per-method `label`.
-pub fn params_tag<T: serde::Serialize>(label: &[u8], params: &T) -> Result<[u8; 8], KernelError> {
-    let bytes = serde_json::to_vec(params).map_err(|_| KernelError::Internal)?;
-    let mut hash = Sha256::new();
-    hash.update(label);
-    hash.update(&bytes);
-    let digest: [u8; 32] = hash.finalize().into();
-    let mut out = [0u8; 8];
-    out.copy_from_slice(digest.get(..8).ok_or(KernelError::Internal)?);
-    Ok(out)
+/// The tag binding a cursor to `principal` and `params` (serialized without their
+/// cursor) under a per-method `label`.
+pub fn params_tag<T: serde::Serialize>(
+    label: &[u8],
+    principal: &PrincipalRef,
+    params: &T,
+) -> Result<[u8; 8], KernelError> {
+    bound_tag(label, principal, params)
 }
 
 /// Layout (base64url): 8-byte tag ‖ an opaque position of at most 64 bytes. A forged

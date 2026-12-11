@@ -187,6 +187,8 @@ pub struct Service<S: Store> {
     /// How the request being handled was authorized (SPEC §12.4), recorded with its
     /// operation.
     pub(crate) auth: Option<swarm_kernel_core::operator::Auth>,
+    /// `capability.check` budgets per (principal, Swarm) (SPEC §14.11).
+    pub(crate) check_budget: crate::rate::CheckBudget,
 }
 
 impl<S: Store> std::fmt::Debug for Service<S> {
@@ -258,6 +260,7 @@ impl<S: Store> Service<S> {
             attachments: Default::default(),
             request_digest: None,
             auth: None,
+            check_budget: Default::default(),
         };
         let mut pending = BTreeMap::new();
         for swarm in service.store.swarms()? {
@@ -428,6 +431,8 @@ impl<S: Store> Service<S> {
             Params::SwarmModeAbort(p) => self.swarm_mode_abort(caller, p),
             Params::SwarmHandbackGet(p) => self.swarm_handback_get(caller, p),
             Params::SwarmHandbackConsume(p) => self.swarm_handback_consume(caller, p),
+            Params::CapabilityCheck(p) => self.capability_check(caller, p),
+            Params::SwarmStatus(p) => self.swarm_status(caller, p),
         };
         let mut reply = match out {
             Ok((result, events)) => Reply {
@@ -895,6 +900,9 @@ impl<S: Store> Service<S> {
         self.intent_lease_tick(now, mono);
         events.extend(self.lifecycle_tick(now));
         self.retention(now, mono);
+        // Full capability.check buckets carry no debt (Lead ruling #1709).
+        self.check_budget
+            .evict_full(self.config.capability_check, mono);
         self.shadow_tick(now, mono);
         events.extend(self.flush_available());
         Ok(events)

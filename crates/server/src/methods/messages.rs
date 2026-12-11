@@ -12,6 +12,10 @@ use swarm_kernel_proto::wire::{
 };
 
 use super::Outcome;
+
+/// Bytes reserved for `"as_of":{…}` in a 0.3 `message.list` page: six uint53
+/// fields with their names encode in under 260 bytes.
+const AS_OF_RESERVE: usize = 320;
 use crate::caller::Caller;
 use crate::content::{StoredContent, record};
 use crate::cursor;
@@ -248,7 +252,9 @@ impl<S: Store> Service<S> {
             .filter(|m| viewer.sees(m))
             .ok_or_else(not_found)?;
         let (message, _) = record(&stored)?;
-        let result = to_object(&MessageGetResult { message })?;
+        let now = self.now();
+        let as_of = self.as_of_for(caller, &id.swarm, now)?;
+        let result = to_object(&MessageGetResult { message, as_of })?;
         // Only possible after max_frame was lowered by configuration (SPEC §7).
         let size = serde_json::to_vec(&result)
             .map_err(|_| KernelError::Internal)?
@@ -270,7 +276,7 @@ impl<S: Store> Service<S> {
             _ => {}
         }
         let swarm = p.swarm_id.0;
-        let tag = cursor::tag(&p)?;
+        let tag = cursor::tag(&caller.principal, &p)?;
         let after = p
             .cursor
             .as_ref()
@@ -279,9 +285,16 @@ impl<S: Store> Service<S> {
         self.in_scope(caller, &swarm)?;
         let viewer = self.viewer(caller, &swarm, p.viewer.as_ref())?;
         let limit = usize::from(p.limit.unwrap_or(MessageListParams::DEFAULT_LIMIT));
+        // Read before the page, in the same service step (SPEC §14.11).
+        let now = self.now();
+        let as_of = self.as_of_for(caller, &swarm, now)?;
         let mut page = Vec::new();
         let mut more = false;
-        let mut used = super::driver::RESPONSE_OVERHEAD;
+        let mut used = super::driver::RESPONSE_OVERHEAD.saturating_add(if as_of.is_some() {
+            AS_OF_RESERVE
+        } else {
+            0
+        });
         for m in self.store.messages_after(&swarm, after.as_ref())? {
             if !viewer.sees(&m) {
                 continue;
@@ -320,6 +333,7 @@ impl<S: Store> Service<S> {
         let result = MessageListResult {
             messages: page.into_iter().map(|(_, m)| m).collect(),
             next_cursor,
+            as_of,
         };
         Ok((to_object(&result)?, Vec::new()))
     }

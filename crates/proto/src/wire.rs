@@ -752,6 +752,13 @@ pub struct MessageGetParams {
 #[serde(deny_unknown_fields)]
 pub struct MessageGetResult {
     pub message: MessageRecord,
+    /// 0.3 sessions only (SPEC §14.11); absent, never null, in lower sessions.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub as_of: Option<crate::lifecycle::AsOf>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -804,6 +811,13 @@ pub struct MessageListResult {
         skip_serializing_if = "Option::is_none"
     )]
     pub next_cursor: Option<Cursor>,
+    /// 0.3 sessions only (SPEC §14.11): one per page.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub as_of: Option<crate::lifecycle::AsOf>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

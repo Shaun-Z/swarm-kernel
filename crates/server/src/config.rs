@@ -33,6 +33,8 @@ pub struct Config {
     /// This start's `kernel_instance_id`: grants of other instances never authorize
     /// (SPEC §12.4). `None` refuses every request that needs a grant.
     pub kernel_instance: Option<KernelInstanceId>,
+    /// `capability.check` budget per (principal, Swarm) (SPEC §14.11).
+    pub capability_check: crate::rate::CheckRate,
 }
 
 /// Shadow comparison defaults (SPEC §13.7), configurable per kernel home.
@@ -88,6 +90,7 @@ impl Config {
             max_frame: 1_048_576,
             shadow: ShadowLimits::DEFAULT,
             kernel_instance: None,
+            capability_check: crate::rate::CheckRate::DEFAULT,
         }
     }
 }

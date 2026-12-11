@@ -48,6 +48,7 @@ use crate::event::Event;
 use crate::members::{Members, lineage_grants};
 use crate::methods::driver::RESPONSE_OVERHEAD;
 use crate::service::{Service, Store, audit, invalid, not_found, to_object};
+use swarm_kernel_proto::handshake::Version;
 
 // ------------------------------------------------------------------ helpers
 
@@ -258,7 +259,7 @@ impl<S: Store> Service<S> {
     /// owned by a policy member or an `active` lineage member, else `forbidden` /
     /// `not_live`. A session the caller never bound in this Swarm stays `not_found`
     /// (§7.1: it is not revealed).
-    fn attest_live(
+    pub(super) fn attest_live(
         &mut self,
         caller: &Caller,
         swarm: &SwarmId,
@@ -1206,6 +1207,22 @@ impl<S: Store> Service<S> {
         })
     }
 
+    /// `as_of` for a read on any Swarm (SPEC §14.11), only for 0.3 sessions; lower
+    /// sessions get none, so their results keep the 0.1/0.2 shape byte for byte.
+    pub(super) fn as_of_for(
+        &self,
+        caller: &Caller,
+        swarm: &SwarmId,
+        now: WallMs,
+    ) -> Result<Option<AsOf>, KernelError> {
+        if caller.version < Version::V0_3 {
+            return Ok(None);
+        }
+        let record = self.authority_of(swarm)?;
+        let policy_revision = self.store.policy(swarm)?.map_or(0, |r| r.revision);
+        self.as_of(&record, policy_revision, now).map(Some)
+    }
+
     pub(crate) fn lineage_get(&mut self, caller: &Caller, p: LineageGetParams) -> Outcome {
         let swarm = p.swarm_id.0;
         self.in_scope(caller, &swarm)?;
@@ -1243,7 +1260,11 @@ impl<S: Store> Service<S> {
         }
         let mut unbound = p.clone();
         unbound.cursor = None;
-        let tag = cursor::params_tag(b"swarm-kernel/member-proposals-cursor/1", &unbound)?;
+        let tag = cursor::params_tag(
+            b"swarm-kernel/member-proposals-cursor/2",
+            &caller.principal,
+            &unbound,
+        )?;
         let start: Option<(u64, String)> = match &p.cursor {
             None => None,
             Some(c) => {

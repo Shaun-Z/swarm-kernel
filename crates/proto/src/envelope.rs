@@ -70,10 +70,12 @@ pub enum Method {
     SwarmModeAbort,
     SwarmHandbackGet,
     SwarmHandbackConsume,
+    CapabilityCheck,
+    SwarmStatus,
 }
 
 impl Method {
-    pub const ALL: [Method; 44] = [
+    pub const ALL: [Method; 46] = [
         Method::Hello,
         Method::Auth,
         Method::PolicyCommit,
@@ -118,6 +120,8 @@ impl Method {
         Method::SwarmModeAbort,
         Method::SwarmHandbackGet,
         Method::SwarmHandbackConsume,
+        Method::CapabilityCheck,
+        Method::SwarmStatus,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -166,6 +170,8 @@ impl Method {
             Method::SwarmModeAbort => "swarm.mode.abort",
             Method::SwarmHandbackGet => "swarm.handback.get",
             Method::SwarmHandbackConsume => "swarm.handback.consume",
+            Method::CapabilityCheck => "capability.check",
+            Method::SwarmStatus => "swarm.status",
         }
     }
 
@@ -202,7 +208,9 @@ impl Method {
             | Method::SwarmModeCommit
             | Method::SwarmModeAbort
             | Method::SwarmHandbackGet
-            | Method::SwarmHandbackConsume => Version::V0_3,
+            | Method::SwarmHandbackConsume
+            | Method::CapabilityCheck
+            | Method::SwarmStatus => Version::V0_3,
             _ => Version::V0_1,
         }
     }
@@ -265,6 +273,9 @@ impl Method {
             | Method::SwarmModeAbort
             | Method::SwarmHandbackGet
             | Method::SwarmHandbackConsume => role == ClientRole::Operator,
+            // SPEC §14.11, `authority.json` `x-methods`.
+            Method::CapabilityCheck => role == ClientRole::Driver,
+            Method::SwarmStatus => matches!(role, ClientRole::Operator | ClientRole::Driver),
             Method::MemberTerminate
             | Method::LineageGet
             | Method::MemberProposals
@@ -622,6 +633,8 @@ pub enum Params {
     SwarmModeAbort(authority::SwarmModeAbortParams),
     SwarmHandbackGet(handback::SwarmHandbackGetParams),
     SwarmHandbackConsume(handback::SwarmHandbackConsumeParams),
+    CapabilityCheck(authority::CapabilityCheckParams),
+    SwarmStatus(authority::SwarmStatusParams),
 }
 
 /// The Swarm a request names directly, or through the message or window it names.
@@ -664,6 +677,8 @@ impl Params {
             Params::SwarmModeBegin(p) => Named::Swarm(p.swarm_id.0),
             Params::SwarmHandbackGet(p) => Named::Swarm(p.swarm_id.0),
             Params::SwarmHandbackConsume(p) => Named::Swarm(p.swarm_id.0),
+            Params::CapabilityCheck(p) => Named::Swarm(p.swarm_id.0),
+            Params::SwarmStatus(p) => Named::Swarm(p.swarm_id.0),
             Params::ShadowWindowClose(p) => Named::Window(p.window_id.0),
             Params::ShadowWindowDiscard(p) => Named::Window(p.window_id.0),
             Params::ShadowSubmit(p) => Named::Window(p.window_id.0),
@@ -748,6 +763,8 @@ pub fn parse_params(method: Method, params: Object) -> Result<Params, KernelErro
         Method::SwarmModeAbort => Params::SwarmModeAbort(typed(params)?),
         Method::SwarmHandbackGet => Params::SwarmHandbackGet(typed(params)?),
         Method::SwarmHandbackConsume => Params::SwarmHandbackConsume(typed(params)?),
+        Method::CapabilityCheck => Params::CapabilityCheck(typed(params)?),
+        Method::SwarmStatus => Params::SwarmStatus(typed(params)?),
     })
 }
 

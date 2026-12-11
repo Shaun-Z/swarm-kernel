@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 
 use sha2::{Digest, Sha256};
 use swarm_kernel_core::error::KernelError;
-use swarm_kernel_core::ids::{ObserverId, WindowId};
+use swarm_kernel_core::ids::{ObserverId, OperationId, WindowId};
 use swarm_kernel_core::policy::Policy;
 use swarm_kernel_core::shadow::{
     AggregateKey, AliasRow, AttemptRow, CapturePoint, FactRow, GapRow, ObservationBody,
@@ -14,9 +14,10 @@ use swarm_kernel_core::shadow::{
     WindowState as StoredState,
 };
 use swarm_kernel_core::traits::{
-    AuditEvent, MonoMs, OperationRecord, PrincipalRef, StoreError, WallMs,
+    AuditEvent, MonoMs, OperationKey, OperationRecord, PrincipalRef, StoreError, WallMs,
 };
 use swarm_kernel_proto::envelope::Method;
+use swarm_kernel_proto::handshake::Version;
 use swarm_kernel_proto::shadow::{
     CaptureSummary, Classification, ComparatorVersion, FactData, FactKind, GapSource, GapStatus,
     KernelDecision, Observation, OpaqueRef, Operation, PlacementChangesScope, ReportCounts,
@@ -28,11 +29,12 @@ use swarm_kernel_proto::shadow::{
     StageRecord, SubmitItem, SubmitItemResult, SubmitStatus, Trust, WindowRecord as WireWindow,
     WindowScope as WireScope, WindowState as WireState,
 };
-use swarm_kernel_proto::text::{Cursor, Str, Uint53};
+use swarm_kernel_proto::text::{Str, Uint53};
 use swarm_kernel_proto::wire::{OccupancyState, PolicyWire};
 
 use super::Outcome;
 use crate::caller::Caller;
+use crate::cursor;
 use crate::service::{Service, Store, audit, invalid, not_found, to_object};
 use crate::shadow::compare::{self, COMPARATOR_VERSION, Facts, MemberFacts};
 use crate::shadow::flow::{self, Attempt, FlowRefusal, Recorded};
@@ -1151,7 +1153,31 @@ impl<S: Store> Service<S> {
 
     // ---------------------------------------------------------------- reports
 
-    fn wire_window(&self, w: &Window) -> Result<WireWindow, KernelError> {
+    /// How the window's opening was authorized, from its open operation's record
+    /// (SPEC §12.4 "Recording"); `None` for a lower session or an operation that
+    /// recorded none (before store V7, or an operator without a passphrase gate).
+    fn window_auth(
+        &self,
+        w: &Window,
+        version: Version,
+    ) -> Result<Option<Str<swarm_kernel_core::authority::AuthMethod>>, KernelError> {
+        if version < Version::V0_3 {
+            return Ok(None);
+        }
+        let key = OperationKey {
+            principal: PrincipalRef::Operator(w.operator),
+            method: Method::ShadowWindowOpen.as_str(),
+            operation_id: OperationId::parse(&w.open_operation).map_err(corrupt)?,
+        };
+        Ok(self
+            .store
+            .operation(&key)?
+            .and_then(|op| op.auth)
+            .map(|a| Str(a.method)))
+    }
+
+    fn wire_window(&self, w: &Window, version: Version) -> Result<WireWindow, KernelError> {
+        let auth_method = self.window_auth(w, version)?;
         let captures = self.store.shadow_captures(&w.window_id, REPORT_CAPTURES)?;
         let total = self.store.shadow_capture_count(&w.window_id)?;
         let trust: Trust = serde_json::from_slice(&w.trust).map_err(corrupt)?;
@@ -1209,6 +1235,7 @@ impl<S: Store> Service<S> {
                 })
                 .collect::<Result<_, KernelError>>()?,
             captures_truncated: total > u64::try_from(REPORT_CAPTURES).unwrap_or(u64::MAX),
+            auth_method,
         })
     }
 
@@ -1225,7 +1252,7 @@ impl<S: Store> Service<S> {
             }
             None => self.store.latest_window(&swarm)?.ok_or_else(not_found)?,
         };
-        let wire = self.wire_window(&window)?;
+        let wire = self.wire_window(&window, caller.version)?;
         let aggregates = self.store.shadow_aggregates(&window.window_id)?;
         let mut rows = Vec::new();
         for op in Operation::ALL {
@@ -1313,15 +1340,29 @@ impl<S: Store> Service<S> {
     pub(crate) fn shadow_windows(&mut self, caller: &Caller, p: ShadowWindowsParams) -> Outcome {
         let swarm = p.swarm_id.0;
         self.in_scope(caller, &swarm)?;
+        // Bound to the principal and params (SPEC §7.1; Lead ruling #1693 D1).
+        let mut unbound = p.clone();
+        unbound.cursor = None;
+        let tag = cursor::params_tag(
+            b"swarm-kernel/shadow-windows-cursor/2",
+            &caller.principal,
+            &unbound,
+        )?;
         let after = p
             .cursor
             .as_ref()
-            .map(|c| WindowId::parse(c.as_str()).map_err(|_| invalid("cursor is not valid")))
+            .map(|c| {
+                let position = cursor::decode_position(c, tag)?;
+                std::str::from_utf8(&position)
+                    .ok()
+                    .and_then(|t| WindowId::parse(t).ok())
+                    .ok_or_else(|| invalid("cursor is not valid for these params"))
+            })
             .transpose()?;
         if let Some(after) = &after {
             let known = self.store.shadow_window(after)?;
             if known.is_none_or(|w| w.swarm != swarm) {
-                return Err(invalid("cursor is not valid"));
+                return Err(invalid("cursor is not valid for these params"));
             }
         }
         let limit = p.limit.map_or(DEFAULT_LIMIT, |l| l as usize);
@@ -1332,13 +1373,11 @@ impl<S: Store> Service<S> {
         page.truncate(limit);
         let windows = page
             .iter()
-            .map(|w| self.wire_window(w))
+            .map(|w| self.wire_window(w, caller.version))
             .collect::<Result<Vec<_>, _>>()?;
         let next_cursor = if more {
             page.last()
-                .map(|w| {
-                    Cursor::try_from(w.window_id.to_string()).map_err(|_| KernelError::Internal)
-                })
+                .map(|w| cursor::encode_position(tag, w.window_id.to_string().as_bytes()))
                 .transpose()?
         } else {
             None
@@ -1370,13 +1409,21 @@ impl<S: Store> Service<S> {
                 .map(|w| w.window_id)
                 .collect(),
         };
+        let mut unbound = p.clone();
+        unbound.cursor = None;
+        let tag = cursor::params_tag(
+            b"swarm-kernel/shadow-stages-cursor/2",
+            &caller.principal,
+            &unbound,
+        )?;
         let after = p
             .cursor
             .as_ref()
             .map(|c| {
-                c.as_str()
-                    .parse::<u64>()
-                    .map_err(|_| invalid("cursor is not valid"))
+                let position = cursor::decode_position(c, tag)?;
+                <[u8; 8]>::try_from(position.as_slice())
+                    .map(u64::from_be_bytes)
+                    .map_err(|_| invalid("cursor is not valid for these params"))
             })
             .transpose()?;
         let filter = StageFilter {
@@ -1407,7 +1454,7 @@ impl<S: Store> Service<S> {
         }
         let truncated = stages.len() < rows.len().min(limit);
         let next_cursor = if more || truncated {
-            last.map(|s| Cursor::try_from(s.to_string()).map_err(|_| KernelError::Internal))
+            last.map(|s: u64| cursor::encode_position(tag, &s.to_be_bytes()))
                 .transpose()?
         } else {
             None

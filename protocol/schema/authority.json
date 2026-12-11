@@ -1608,6 +1608,10 @@
       "properties": {
         "swarm_id": {
           "$ref": "urn:swarm-kernel:0.1:common#/$defs/swarm_id"
+        },
+        "member_cursor": {
+          "description": "From a previous page's members_next_cursor; bound to the principal and swarm_id (SPEC §14.11, Lead ruling #1693 D3).",
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/cursor"
         }
       },
       "required": [
@@ -1742,6 +1746,10 @@
         },
         "as_of": {
           "$ref": "urn:swarm-kernel:0.1:common#/$defs/as_of"
+        },
+        "members_next_cursor": {
+          "description": "Present only when more members follow (members ordered by member_id, at most 512 per page). Every other field is whole-Swarm on every page.",
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/cursor"
         }
       },
       "required": [

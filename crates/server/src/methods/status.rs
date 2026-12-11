@@ -1,0 +1,400 @@
+//! `capability.check` and `swarm.status` (SPEC §14.11): the 0.3 reads of a
+//! `kernel` Swarm's authorization and state.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use sha2::{Digest, Sha256};
+use swarm_kernel_core::authz::{Action, Decision, DenyReason, authorize};
+use swarm_kernel_core::delivery::DeliveryState;
+use swarm_kernel_core::error::KernelError;
+use swarm_kernel_core::ids::{MemberId, ProviderId, SwarmId};
+use swarm_kernel_core::lineage::{IntentState, LineageState};
+use swarm_kernel_core::policy::MemberOrigin as PolicyOrigin;
+use swarm_kernel_core::traits::DeliveryRecord;
+use swarm_kernel_proto::authority::{
+    AuthorityRecordWire, CapabilityCheckParams, CapabilityCheckResult, CheckedCapability,
+    IntentCounts, MemberOrigin, MemberStatus, MemberStatusState, ProviderStatus, SwarmStatusParams,
+    SwarmStatusResult,
+};
+use swarm_kernel_proto::text::{Positive, Str, Uint53};
+use swarm_kernel_proto::wire::SessionRef;
+
+use super::Outcome;
+use crate::caller::Caller;
+use crate::cursor;
+use crate::service::{Service, Store, audit, invalid, not_found, to_object};
+
+fn uint(v: u64) -> Result<Uint53, KernelError> {
+    Uint53::try_from(v).map_err(|_| KernelError::Internal)
+}
+
+fn bump<K: Ord>(map: &mut BTreeMap<K, u64>, key: K) {
+    let n = map.entry(key).or_default();
+    *n = n.saturating_add(1);
+}
+
+/// The audit name of an internal deny reason (never on the wire, SPEC §6).
+fn deny_name(reason: &DenyReason) -> &'static str {
+    match reason {
+        DenyReason::UnknownPrincipal => "unknown_principal",
+        DenyReason::NotLive(_) => "not_live",
+        DenyReason::InvalidChain => "invalid_chain",
+        DenyReason::NotGranted => "not_granted",
+        DenyReason::SelfTarget => "self_target",
+        DenyReason::UnknownTarget => "unknown_target",
+        DenyReason::ConfiguredTarget => "configured_target",
+        DenyReason::NotAncestor => "not_ancestor",
+        DenyReason::DelegationExceeds => "delegation_exceeds",
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(bytes.len().saturating_mul(2));
+    for b in bytes {
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
+/// Non-terminal delivery counts (`queued`, `dispatching`, `uncertain`).
+#[derive(Default)]
+struct Counts {
+    queued: u64,
+    dispatching: u64,
+    uncertain: u64,
+}
+
+impl Counts {
+    fn add(&mut self, state: DeliveryState) {
+        match state {
+            DeliveryState::Queued => self.queued = self.queued.saturating_add(1),
+            DeliveryState::Dispatching => self.dispatching = self.dispatching.saturating_add(1),
+            DeliveryState::Uncertain => self.uncertain = self.uncertain.saturating_add(1),
+            _ => {}
+        }
+    }
+}
+
+impl<S: Store> Service<S> {
+    // ------------------------------------------------------------ capability.check
+
+    /// SPEC §14.11. Order: scope and attachment checks, the budget, the actor, the
+    /// evaluation, then exactly one audit row; the answer is returned only after the
+    /// row commits, so a failed write allows nothing. Errors before the evaluation
+    /// write no row.
+    pub(crate) fn capability_check(
+        &mut self,
+        caller: &Caller,
+        p: CapabilityCheckParams,
+    ) -> Outcome {
+        let swarm = p.swarm_id.0;
+        self.in_scope(caller, &swarm)?;
+        let record = self.kernel_record(&swarm)?;
+        self.check_attached(caller, &record)?;
+        // Rule (a): the guide-proposal capability takes no scope.
+        if p.capability == CheckedCapability::SwarmPropose && p.scope.is_some() {
+            return Err(invalid("swarm.propose takes no scope"));
+        }
+        let mono = self.mono();
+        if let Err(wait) =
+            self.check_budget
+                .take(self.config.capability_check, caller.principal, swarm, mono)
+        {
+            return Err(KernelError::Busy {
+                retry_after_ms: wait.max(1),
+            });
+        }
+        let members = self.members(&swarm)?.ok_or_else(not_found)?;
+        let member = self.attest_live(caller, &swarm, &p.actor, &members)?;
+        let live = self.live(&swarm)?;
+        // Rules (a)–(c): the guide rules keep the plugin's Orchestrator/explicit-
+        // grant semantics (`canProposeModelGuide`, `canReadModelGuide`); every other
+        // question uses the generic grant rule.
+        let action = match (p.capability, &p.scope) {
+            (CheckedCapability::SwarmPropose, _) => Action::GuidePropose,
+            (CheckedCapability::PaseoRead, None) => Action::GuideRead,
+            (capability, scope) => Action::Capability {
+                kind: capability.as_str(),
+                scope: scope.as_ref().map(|s| s.as_str()),
+            },
+        };
+        let decision = authorize(&members.effective(), &live, &member, action);
+        let now = self.now();
+        let policy_revision = self.store.policy(&swarm)?.map_or(0, |r| r.revision);
+        let as_of = self.as_of(&record, policy_revision, now)?;
+        let scope = p
+            .scope
+            .as_ref()
+            .map_or_else(|| "-".to_owned(), |s| hex(&Sha256::digest(s.as_str())));
+        let (allowed, reason) = match &decision {
+            Decision::Allow => (true, "-"),
+            Decision::Deny(r) => (false, deny_name(r)),
+        };
+        // Identifiers and the scope's SHA-256 only, never the scope itself.
+        let detail = format!(
+            "{} actor {}/{} member {} capability {} purpose {} scope_sha256 {} allowed {} reason {}",
+            Self::who(caller),
+            p.actor.session_id.0,
+            p.actor.epoch.get(),
+            member,
+            p.capability.as_str(),
+            p.purpose.as_str(),
+            scope,
+            allowed,
+            reason
+        );
+        let at = self.wall_now();
+        self.store
+            .authority_audit(&swarm, audit("capability.checked", detail), at)?;
+        let result = to_object(&CapabilityCheckResult {
+            allowed,
+            actor_epoch: p.actor.epoch,
+            as_of,
+        })?;
+        Ok((result, Vec::new()))
+    }
+
+    // ------------------------------------------------------------ swarm.status
+
+    /// SPEC §14.11 with member paging (Lead ruling #1693 D3): members ordered by
+    /// `member_id`, at most 512 per page and fewer when the page would not fit in
+    /// `max_frame`; every other field is whole-Swarm on every page.
+    ///
+    /// Bounded reads: the policy (cached); the live lineage (≤ `MAX_LINEAGE`); the
+    /// lease view (the `queued`/`dispatching` deliveries, ≤ `per_swarm`, and the
+    /// current sessions it consults); the `uncertain` deliveries (≤ `per_swarm`);
+    /// the open intents (≤ `MAX_OPEN_INTENTS`); one point read per distinct
+    /// recipient whose provider is not in the effective membership; one current-
+    /// session point read per member on the page (≤ 512).
+    pub(crate) fn swarm_status(&mut self, caller: &Caller, p: SwarmStatusParams) -> Outcome {
+        let swarm = p.swarm_id.0;
+        self.in_scope(caller, &swarm)?;
+        let record = self.kernel_record(&swarm)?;
+        let mut unbound = p.clone();
+        unbound.member_cursor = None;
+        let tag = cursor::params_tag(
+            b"swarm-kernel/status-members-cursor/2",
+            &caller.principal,
+            &unbound,
+        )?;
+        let after: Option<MemberId> = p
+            .member_cursor
+            .as_ref()
+            .map(|c| {
+                let position = cursor::decode_position(c, tag)?;
+                std::str::from_utf8(&position)
+                    .ok()
+                    .and_then(|t| MemberId::parse(t).ok())
+                    .ok_or_else(|| invalid("cursor is not valid for these params"))
+            })
+            .transpose()?;
+        let now = self.now();
+        let policy_revision = self.store.policy(&swarm)?.map_or(0, |r| r.revision);
+        let view = self.status_view(swarm)?.ok_or_else(not_found)?;
+        let members = view.members;
+        let uncertain = self
+            .store
+            .deliveries_in(&swarm, &[DeliveryState::Uncertain])?;
+        let open: Vec<&DeliveryRecord> = view.pending.iter().chain(uncertain.iter()).collect();
+
+        // Per member and per provider counts over the non-terminal deliveries.
+        let mut inbound: BTreeMap<MemberId, u64> = BTreeMap::new();
+        let mut outbound: BTreeMap<MemberId, u64> = BTreeMap::new();
+        let mut by_provider: BTreeMap<ProviderId, Counts> = BTreeMap::new();
+        let mut retired: BTreeMap<MemberId, Option<ProviderId>> = BTreeMap::new();
+        for d in &open {
+            bump(&mut inbound, d.recipient.clone());
+            bump(&mut outbound, d.sender.clone());
+            let provider = match members.provider(&d.recipient) {
+                Some(p) => Some(p),
+                None => match retired.get(&d.recipient) {
+                    Some(p) => p.clone(),
+                    None => {
+                        let p = self
+                            .latest_lineage(&swarm, &d.recipient)?
+                            .map(|m| m.provider);
+                        retired.insert(d.recipient.clone(), p.clone());
+                        p
+                    }
+                },
+            };
+            if let Some(provider) = provider {
+                by_provider.entry(provider).or_default().add(d.status.state);
+            }
+        }
+        let caps = &members.policy.concurrency().per_provider;
+        let names: BTreeSet<ProviderId> = caps
+            .keys()
+            .cloned()
+            .chain(by_provider.keys().cloned())
+            .chain(view.occupied.keys().cloned())
+            .collect();
+        if names.len() > SwarmStatusParams::MAX_PROVIDERS {
+            // Never truncated silently; unreachable while providers stay a handful.
+            self.notes.push(format!(
+                "swarm.status {swarm}: {} providers exceed the {} rows of the schema",
+                names.len(),
+                SwarmStatusParams::MAX_PROVIDERS
+            ));
+            return Err(KernelError::Internal);
+        }
+        let mut providers = Vec::with_capacity(names.len());
+        for name in names {
+            let counts = by_provider.remove(&name).unwrap_or_default();
+            providers.push(ProviderStatus {
+                cap: caps.get(&name).copied(),
+                occupied: uint(view.occupied.get(&name).copied().unwrap_or(0))?,
+                dispatching: uint(counts.dispatching)?,
+                queued: uint(counts.queued)?,
+                uncertain: uint(counts.uncertain)?,
+                provider: Str(name),
+            });
+        }
+
+        let mut intents = IntentCounts {
+            pending: uint(0)?,
+            dispatching: uint(0)?,
+            uncertain: uint(0)?,
+        };
+        let mut by_state: BTreeMap<&'static str, u64> = BTreeMap::new();
+        for i in self.store.open_intents(&swarm)? {
+            match i.state {
+                IntentState::Pending => bump(&mut by_state, "pending"),
+                IntentState::Dispatching => bump(&mut by_state, "dispatching"),
+                IntentState::Uncertain => bump(&mut by_state, "uncertain"),
+                _ => {}
+            }
+        }
+        intents.pending = uint(by_state.get("pending").copied().unwrap_or(0))?;
+        intents.dispatching = uint(by_state.get("dispatching").copied().unwrap_or(0))?;
+        intents.uncertain = uint(by_state.get("uncertain").copied().unwrap_or(0))?;
+
+        let attached = self
+            .attachments
+            .by_swarm
+            .get(&swarm)
+            .is_some_and(|a| a.epoch == record.driver_epoch);
+        let mut result = SwarmStatusResult {
+            record: AuthorityRecordWire::from_core(&record)
+                .map_err(|_| KernelError::CorruptStore)?,
+            policy_revision: uint(policy_revision)?,
+            lineage_revision: uint(record.lineage_revision)?,
+            providers,
+            members: Vec::new(),
+            intents,
+            attached,
+            as_of: self.as_of(&record, policy_revision, now)?,
+            members_next_cursor: None,
+        };
+
+        // The member page: policy members and live lineage members, by ID.
+        let ids: BTreeSet<&MemberId> = members
+            .policy
+            .members()
+            .map(|m| &m.id)
+            .chain(members.latest.keys())
+            .filter(|id| after.as_ref().is_none_or(|a| *id > a))
+            .collect();
+        // Room for the cursor that may follow (base64url of 8 + ≤ 64 bytes).
+        const CURSOR_RESERVE: usize = 128;
+        let mut used = serde_json::to_vec(&result)
+            .map_err(|_| KernelError::Internal)?
+            .len()
+            .saturating_add(super::driver::RESPONSE_OVERHEAD)
+            .saturating_add(CURSOR_RESERVE);
+        let mut more = false;
+        for id in ids {
+            if result.members.len() >= SwarmStatusParams::MEMBERS_PER_PAGE {
+                more = true;
+                break;
+            }
+            let row = self.member_status(&swarm, &members, id, &inbound, &outbound)?;
+            let size = serde_json::to_vec(&row)
+                .map_err(|_| KernelError::Internal)?
+                .len()
+                .saturating_add(1);
+            if !result.members.is_empty() && used.saturating_add(size) > self.config.max_frame {
+                more = true;
+                break;
+            }
+            used = used.saturating_add(size);
+            result.members.push(row);
+        }
+        // Unreachable at the smallest configurable frame (16,384 bytes holds the
+        // aggregates of 64 providers and one member); refuse rather than exceed it.
+        if used > self.config.max_frame {
+            self.notes.push(format!(
+                "swarm.status {swarm}: {used} bytes exceed max_frame {}",
+                self.config.max_frame
+            ));
+            return Err(KernelError::Internal);
+        }
+        if more && let Some(last) = result.members.last() {
+            result.members_next_cursor = Some(cursor::encode_position(
+                tag,
+                last.member_id.0.as_str().as_bytes(),
+            )?);
+        }
+        Ok((to_object(&result)?, Vec::new()))
+    }
+
+    fn member_status(
+        &self,
+        swarm: &SwarmId,
+        members: &crate::members::Members,
+        id: &MemberId,
+        inbound: &BTreeMap<MemberId, u64>,
+        outbound: &BTreeMap<MemberId, u64>,
+    ) -> Result<MemberStatus, KernelError> {
+        let (origin, state, generation) = match members.policy.member(id) {
+            Some(m) => (
+                match m.origin {
+                    PolicyOrigin::Configured => MemberOrigin::Configured,
+                    PolicyOrigin::Generated { .. } => MemberOrigin::Generated,
+                },
+                MemberStatusState::Configured,
+                None,
+            ),
+            None => {
+                let m = members.latest.get(id).ok_or(KernelError::Internal)?;
+                let state = match m.state {
+                    LineageState::Admitted => MemberStatusState::Admitted,
+                    LineageState::Active => MemberStatusState::Active,
+                    LineageState::Terminated => MemberStatusState::Terminated,
+                };
+                let generation =
+                    Positive::try_from(m.generation).map_err(|_| KernelError::CorruptStore)?;
+                (MemberOrigin::Generated, state, Some(generation))
+            }
+        };
+        let session = self
+            .store
+            .current_session(swarm, id)?
+            .filter(|s| members.owns(s));
+        let occupancy = session.as_ref().and_then(|s| {
+            self.occupancy
+                .get(&s.session_id)
+                .filter(|o| o.epoch == s.epoch)
+                .map(|o| o.state)
+        });
+        let session = session
+            .map(|s| {
+                Ok::<_, KernelError>(SessionRef {
+                    session_id: Str(s.session_id),
+                    epoch: Positive::try_from(s.epoch.get()).map_err(|_| KernelError::Internal)?,
+                })
+            })
+            .transpose()?;
+        Ok(MemberStatus {
+            member_id: Str(id.clone()),
+            origin,
+            state,
+            generation,
+            session,
+            occupancy,
+            queued_in: uint(inbound.get(id).copied().unwrap_or(0))?,
+            queued_out: uint(outbound.get(id).copied().unwrap_or(0))?,
+        })
+    }
+}

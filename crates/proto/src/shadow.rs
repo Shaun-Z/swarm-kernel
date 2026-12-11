@@ -1815,6 +1815,15 @@ pub struct WindowRecord {
     /// Kernel-computed from recorded rows only (cross-check against observer-declared gaps): per capture run, the observation count, lowest and highest ordinal, and the number of ordinal gaps seen. At most 16 runs, most recent first; captures_truncated when more.
     pub captures: Vec<CaptureSummary>,
     pub captures_truncated: bool,
+    /// How the window's opening was authorized (SPEC §12.4, §14.12; Lead ruling
+    /// #1647 R4): 0.3 sessions only, and only when the open operation recorded it.
+    /// `grant_id` is never on the wire.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub auth_method: Option<Str<swarm_kernel_core::authority::AuthMethod>>,
 }
 
 impl Bounded for WindowRecord {

@@ -623,3 +623,47 @@ fn delivery_available_tags_follow_the_pending_work() {
         ]}),
     );
 }
+
+/// P3-11b item 1 (pins the 11a change; Lead #1686): `driver.occupancy` raises a
+/// delivery hint only for the Swarms of current idle sessions. A stale entry (bob's
+/// session at an epoch that is not current) raises none; the current idle entry
+/// does; the queued delivery is leased either way (`driver.lease` is authoritative).
+#[test]
+fn only_a_current_idle_occupancy_entry_raises_a_delivery_hint() {
+    let f = with(fixture(), "authority", kernel(1));
+    let occupancy = |name: &str, epoch: u64| {
+        json!({"name": name, "advance_ms": 100, "connection": "w", "caller": "driver_a",
+            "method": "driver.occupancy", "params": {"sessions": [{"session":
+                {"session_id": "sess_1123456789ABCDEFGHJKMNPQRS", "epoch": epoch},
+                "state": "idle"}]}})
+    };
+    let lease = json!({"name": "lease", "connection": "w", "caller": "driver_a",
+        "method": "driver.lease", "params": {}});
+    run(
+        json!({"fixture": f.clone(), "steps": [
+            attach("a", "w", 1, 1),
+            occupancy("stale", 2),
+            occupancy("current", 1),
+            lease.clone()
+        ]}),
+        json!({"step_expectations": [
+            {"name": "stale", "event_versions": []},
+            {"name": "current", "event_versions": ["delivery.available 0.3"]},
+            {"name": "lease", "leases": [DLV]}
+        ]}),
+    );
+    // Only stale entries: still no hint, and the delivery is leased all the same.
+    run(
+        json!({"fixture": f, "steps": [
+            attach("a", "w", 1, 1),
+            occupancy("stale", 2),
+            occupancy("stale_again", 7),
+            lease
+        ]}),
+        json!({"step_expectations": [
+            {"name": "stale", "event_versions": []},
+            {"name": "stale_again", "event_versions": []},
+            {"name": "lease", "leases": [DLV]}
+        ]}),
+    );
+}

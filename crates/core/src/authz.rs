@@ -45,11 +45,26 @@ pub trait Liveness {
 /// An operation a member session attempts.
 #[derive(Clone, Copy, Debug)]
 pub enum Action<'a> {
-    MessageSend { to: &'a MemberId },
+    MessageSend {
+        to: &'a MemberId,
+    },
     GuideRead,
     GuidePropose,
-    MemberSpawn { grants: &'a [Grant] },
-    MemberTerminate { target: &'a MemberId },
+    MemberSpawn {
+        grants: &'a [Grant],
+    },
+    MemberTerminate {
+        target: &'a MemberId,
+    },
+    /// `capability.check`'s generic rule (SPEC §14.11): every link of the actor
+    /// chain allows the grant kind (`"files.read"`, …) with `scope`. A request
+    /// without a scope is allowed by any grant of the kind; with a scope, by an
+    /// unscoped grant or one whose scope contains it exactly (harness globs are not
+    /// interpreted: fail closed). Omitted grants allow every kind but `swarm.spawn`.
+    Capability {
+        kind: &'a str,
+        scope: Option<&'a str>,
+    },
 }
 
 /// Why an action was denied. Internal: the wire only ever says `forbidden` or
@@ -169,6 +184,13 @@ fn decide(
             });
             require(within, DenyReason::DelegationExceeds)
         }
+        Action::Capability { kind, scope } => {
+            let chain = actor_chain(policy, liveness, principal)?;
+            require(
+                chain.iter().all(|l| allows_kind(l.grants, kind, scope)),
+                DenyReason::NotGranted,
+            )
+        }
         Action::MemberTerminate { target } => {
             require(target != principal, DenyReason::SelfTarget)?;
             let target_member = policy.entry(target).ok_or(DenyReason::UnknownTarget)?;
@@ -259,6 +281,40 @@ fn allows_tool(
                     _ => true,
                 }
         }),
+    }
+}
+
+/// One link of [`Action::Capability`].
+fn allows_kind(grants: Option<&[Grant]>, kind: &str, scope: Option<&str>) -> bool {
+    match grants {
+        None => kind != "swarm.spawn",
+        Some(grants) => grants.iter().any(|grant| {
+            grant.kind() == kind
+                && match scope {
+                    None => true,
+                    Some(wanted) => match wire_scope_values(grant) {
+                        None => true,
+                        Some(values) => values.iter().any(|v| v == wanted),
+                    },
+                }
+        }),
+    }
+}
+
+/// A grant's scope as the wire writes it; `None` = unscoped (omitted or `"*"`).
+fn wire_scope_values(grant: &Grant) -> Option<Vec<String>> {
+    fn tool(t: &PaseoReadTool) -> &'static str {
+        match t {
+            PaseoReadTool::ListProviders => "list_providers",
+            PaseoReadTool::ListModels => "list_models",
+            PaseoReadTool::InspectProvider => "inspect_provider",
+        }
+    }
+    match grant {
+        Grant::PaseoRead { scope: Some(tools) } => {
+            Some(tools.iter().map(|t| tool(t).to_owned()).collect())
+        }
+        other => scope_values(other),
     }
 }
 
@@ -481,6 +537,58 @@ mod tests {
         assert!(!authorize(&p, &live, &id("reader"), Action::GuidePropose).is_allowed());
         assert!(authorize(&p, &live, &id("proposer"), Action::GuideRead).is_allowed());
         assert!(authorize(&p, &live, &id("proposer"), Action::GuidePropose).is_allowed());
+    }
+
+    /// `capability.check`'s generic rule (SPEC §14.11, P3-11b): omitted grants allow
+    /// every kind but `swarm.spawn`; explicit grants need the kind and, with a
+    /// scope, an unscoped grant or an exact entry; every chain link must allow.
+    #[test]
+    fn capability_rule_follows_kinds_scopes_and_the_chain() {
+        let p = sample();
+        let live = all_live(&p);
+        let can = |who: &str, kind: &str, scope: Option<&str>| {
+            authorize(&p, &live, &id(who), Action::Capability { kind, scope })
+        };
+        // Omitted grants: everything but swarm.spawn, any scope.
+        assert!(can("dev", "files.read", Some("/repo/a.md")).is_allowed());
+        assert!(can("dev", "shell", None).is_allowed());
+        assert_eq!(
+            can("dev", "swarm.spawn", None),
+            Decision::Deny(DenyReason::NotGranted)
+        );
+        // Empty grants: nothing.
+        assert!(!can("mute", "files.read", None).is_allowed());
+        // Scoped paseo.read: wire tool names, exact.
+        assert!(can("reader", "paseo.read", None).is_allowed());
+        assert!(can("reader", "paseo.read", Some("list_models")).is_allowed());
+        assert!(!can("reader", "paseo.read", Some("list_providers")).is_allowed());
+        assert!(!can("reader", "paseo.read", Some("ListModels")).is_allowed());
+        assert!(!can("reader", "files.read", None).is_allowed());
+        // team.message: member scope exact, `*` unscoped.
+        assert!(can("narrow", "team.message", Some("lead")).is_allowed());
+        assert!(!can("narrow", "team.message", Some("dev")).is_allowed());
+        assert!(can("spawner", "team.message", Some("anyone")).is_allowed());
+        assert!(can("spawner", "swarm.spawn", None).is_allowed());
+        // Narrowing: child (team.message to verifier) under spawner (any): the
+        // chain allows only what every link allows.
+        assert!(can("child", "team.message", Some("verifier")).is_allowed());
+        assert!(!can("child", "team.message", Some("lead")).is_allowed());
+        assert!(!can("child", "swarm.spawn", None).is_allowed());
+        // A dead link denies.
+        let mut dead = all_live(&p);
+        dead.0.remove(&id("spawner"));
+        assert_eq!(
+            authorize(
+                &p,
+                &dead,
+                &id("child"),
+                Action::Capability {
+                    kind: "team.message",
+                    scope: Some("verifier")
+                }
+            ),
+            Decision::Deny(DenyReason::NotLive(id("spawner")))
+        );
     }
 
     #[test]

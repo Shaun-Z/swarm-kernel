@@ -156,6 +156,95 @@ macro_rules! shadow_tests {
             .unwrap_or(Value::Null)
     }
 
+    /// Lead ruling #1693 D1 (P3-11b): `shadow.windows` and `shadow.stages` cursors
+    /// are opaque and bound to the principal and params at 0.2 and 0.3. Another
+    /// operator's cursor, other params, or a raw window ID / sequence number (the
+    /// pre-11b format) get `invalid_params`; the owner continues the listing.
+    #[test]
+    fn shadow_cursors_are_bound_to_the_principal_and_params() {
+        const OP2: &str = "op_1123456789ABCDEFGHJKMNPQRS";
+        let mut fx = fixture();
+        fx["principals"]["operator2"] = json!({"kind": "operator", "id": OP2, "scopes": [SWARM]});
+        let mut h = Harness::<S>::from_fixture(&fx).unwrap();
+        commit(&mut h);
+        let w1 = open(&mut h, "w1", 2);
+        let r = submit(&mut h, "observer", &w1, vec![
+            bound("b-0", 0, "alice"),
+            occupancy("f-1", 1),
+            send_submit("s-1", 2, "a-1"),
+            send_handoff("s-2", 3, "a-1", 1),
+        ]);
+        assert!(statuses(&r).iter().all(|(s, _)| s == "recorded"), "{:?}", statuses(&r));
+        let o = who(&h, "operator");
+        h.call(&o, "shadow.window.close",
+            &json!({"window_id": w1, "operation_id": "x1", "reason": "done"})).ok().unwrap();
+        let _w2 = open(&mut h, "w2", 2);
+        for version in [Version::V0_2, Version::V0_3] {
+            let mut o = who(&h, "operator");
+            o.version = version;
+            let mut o2 = who(&h, "operator2");
+            o2.version = version;
+            // shadow.windows
+            let first = h.call(&o, "shadow.windows", &json!({"swarm_id": SWARM, "limit": 1}));
+            let first = first.ok().unwrap().clone();
+            let cursor = first["next_cursor"].as_str().unwrap().to_owned();
+            assert_ne!(cursor, first["windows"][0]["window_id"].as_str().unwrap());
+            let next = json!({"swarm_id": SWARM, "limit": 1, "cursor": cursor});
+            let page = h.call(&o, "shadow.windows", &next).ok().unwrap().clone();
+            assert_eq!(page["windows"].as_array().unwrap().len(), 1);
+            assert_ne!(page["windows"][0]["window_id"], first["windows"][0]["window_id"]);
+            assert_eq!(h.call(&o2, "shadow.windows", &next).code(), Some("invalid_params"));
+            let other = json!({"swarm_id": SWARM, "limit": 2, "cursor": cursor});
+            assert_eq!(h.call(&o, "shadow.windows", &other).code(), Some("invalid_params"));
+            let raw = json!({"swarm_id": SWARM, "limit": 1,
+                "cursor": first["windows"][0]["window_id"]});
+            assert_eq!(h.call(&o, "shadow.windows", &raw).code(), Some("invalid_params"));
+            // shadow.stages
+            let params = json!({"swarm_id": SWARM, "window_id": w1, "limit": 1});
+            let first = h.call(&o, "shadow.stages", &params).ok().unwrap().clone();
+            let cursor = first["next_cursor"].as_str().unwrap().to_owned();
+            let mut next = params.clone();
+            next["cursor"] = json!(cursor);
+            let page = h.call(&o, "shadow.stages", &next).ok().unwrap().clone();
+            assert_ne!(page["stages"][0]["observation_id"], first["stages"][0]["observation_id"]);
+            assert_eq!(h.call(&o2, "shadow.stages", &next).code(), Some("invalid_params"));
+            let mut other = next.clone();
+            other["limit"] = json!(2);
+            assert_eq!(h.call(&o, "shadow.stages", &other).code(), Some("invalid_params"));
+            let mut raw = params.clone();
+            raw["cursor"] = json!("1");
+            assert_eq!(h.call(&o, "shadow.stages", &raw).code(), Some("invalid_params"));
+        }
+    }
+
+    /// SPEC §12.4 "Recording", Lead ruling #1647 R4 (P3-11b): window records carry
+    /// how the opening was authorized in 0.3 sessions only; 0.2 records keep their
+    /// exact shape and `grant_id` is never on the wire.
+    #[test]
+    fn window_records_carry_auth_method_only_at_0_3() {
+        let mut h = harness();
+        commit(&mut h);
+        let w = open(&mut h, "w1", 2);
+        let mut o3 = who(&h, "operator");
+        o3.version = Version::V0_3;
+        let o2 = who(&h, "operator");
+        assert_eq!(o2.version, Version::V0_2);
+        let list = h.call(&o3, "shadow.windows", &json!({"swarm_id": SWARM})).ok().unwrap().clone();
+        let rec = &list["windows"][0];
+        // An operator without a passphrase: the plain-token method (SPEC §12.4).
+        assert_eq!(rec["auth_method"], json!("token"), "{rec}");
+        assert!(rec.get("grant_id").is_none());
+        let rep = h.call(&o3, "shadow.report", &json!({"swarm_id": SWARM, "window_id": w}));
+        assert_eq!(rep.ok().unwrap()["window"]["auth_method"], json!("token"));
+        let low = h.call(&o2, "shadow.windows", &json!({"swarm_id": SWARM})).ok().unwrap().clone();
+        assert!(low["windows"][0].get("auth_method").is_none(), "{low:?}");
+        let mut without = rec.clone();
+        without.as_object_mut().unwrap().remove("auth_method");
+        assert_eq!(low["windows"][0], without);
+        let rep = h.call(&o2, "shadow.report", &json!({"swarm_id": SWARM, "window_id": w}));
+        assert!(rep.ok().unwrap()["window"].get("auth_method").is_none());
+    }
+
     #[test]
     fn windows_bind_one_observer_and_trust_follows_the_committer() {
         let mut h = harness();

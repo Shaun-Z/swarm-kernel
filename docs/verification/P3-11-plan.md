@@ -26,6 +26,16 @@ acceptance text for 11a; 11b's spec follows separately.
   per call, the scope stored only as its SHA-256, under the existing audit
   retention. If the ledger is unbounded, that is a Lead decision, not a silent
   acceptance.
+- D2 defaults (Lead #1699/#1701): 60 burst, 10/min refill. The SPEC formula is
+  rows/day per (principal, Swarm) = burst + per_minute × 1,440 = 60 + 14,400 at
+  the defaults, about 4.3 MB/day per pair at the ~300 B estimate; the figure is
+  checked against the measured audit-row size from the HANDOFF and stated as
+  scaling with the number of (principal, Swarm) pairs.
+- Accepted residuals (Lead #1687): a mixed pending hint is tagged 0.1 and
+  reaches lower drivers, but a lower driver's lease returns native work only, so
+  nothing about kernel Swarms leaks; an unreadable authority is tagged 0.3
+  (fail closed by design); `rows_read_at_most` is a runner capability only and
+  no vector needs it.
 
 ## 1. 11a — decisions, separation, events, indexes
 
@@ -139,35 +149,75 @@ acceptance text for 11a; 11b's spec follows separately.
 
 ## 2. 11b — the 0.3 read surface
 
-- **`capability.check`.** One audit row per call; the scope is stored only as
-  its SHA-256; the audit records actor, capability, purpose and outcome. The
-  ledger-growth bound is derived: row bytes × the call rate the connection
-  caps allow × the retention (audit rows are not pruned today), and the Lead
-  decides whether that is acceptable or needs a cap. The test also checks that
-  the raw scope never appears in the audit row or an error.
-- **`swarm.status`.** Member rows ≤ 512 with the schema's explicit overflow
-  behaviour; the response stays within `max_frame`; per-provider counts and
-  `as_of` are consistent in one transaction.
-- **`as_of` on `message.get` and `message.list`.** The six revision fields plus
-  `read_at_ms`, read in the same transaction; each page carries its own
-  `as_of`; absent in lower sessions; a cached page keeps its own `as_of`.
-- **Principal-bound cursors, every paged read** (Lead #1653; SPEC §7.1). A
-  cursor is valid only for its own principal and its exact params. The
-  cursor-bearing methods are `message.list`, `swarm.list`, `intent.list`,
-  `member.proposals`, `shadow.windows`, `shadow.stages` and
-  `swarm.handback.get`. Each gets a cross-principal refusal case with the
-  existing invalid-cursor error and a same-principal success case, and the
-  pages are not interchangeable. This is the kernel control behind the TS
-  audit (#1651): the client forwards caller-supplied cursors without a
-  provenance check, so the server must refuse a foreign one.
-- **`auth_method` (not `grant_id`)** on window records and the evidence views;
-  lower sessions keep the exact 0.2 shape (byte-identical).
+The baseline facts are from the code at `133ee58` plus 11a: `capability.check`
+and `swarm.status` are in the schema but not implemented; `message.get`/`list`
+do not emit `as_of` though the schema has it as 0.3; five paged reads tag the
+cursor with the params only, and `shadow.windows`/`shadow.stages` use raw IDs as
+cursors; `window_record` has no `auth_method` though the open operation row
+holds it (operations rows are never deleted).
+
+- **Stale-occupancy hint pin (item 1; 11a residual).** A vector on both stores
+  drives a stale idle occupancy entry and expects no `delivery.available`, then
+  a current idle one and expects `delivery.available` (`event_versions`), and a
+  lease of the queued delivery either way.
+- **`as_of` on `message.get` and `message.list` (0.3 only).** The six revision
+  fields plus `read_at_ms`, read in the same transaction as the result, one per
+  page; absent at 0.2, whose frames stay byte-identical.
+- **Principal-bound cursors on all eight paged reads** (`message.list`,
+  `swarm.list`, `intent.list`, `member.proposals`, `shadow.windows`,
+  `shadow.stages`, `swarm.handback.get`, and the new `swarm.status`
+  `member_cursor`). Tag =
+  SHA-256(label ‖ principal ID ‖ params without cursor); a foreign or
+  other-params cursor gets the existing `invalid_params` "cursor is not valid
+  for these params" and reveals nothing else; the shadow cursors become opaque
+  tagged positions. **Every protocol version** (D1, #1694/#1700): 0.1, 0.2 and
+  0.3, with the wire shape unchanged and the SPEC stating it as a correction.
+  Per method: same-principal success and cross-principal refusal at 0.2 and at
+  0.3 (0.3 only where the method is 0.3-only), non-interchangeable pages, and
+  the one-time `invalid_params` for a pre-upgrade raw shadow cursor.
+- **`auth_method` on `window_record` (0.3 only, never `grant_id`).** Read from
+  the open operation row in the same read; absent when that row has no auth
+  (pre-V7); no migration. Evidence views: `shadow.windows`, `shadow.report` and
+  `swarm.mode.get` (test only for the last). At 0.2 the frames stay
+  byte-identical.
+- **`capability.check` (driver, 0.3).** The actor must be current and in the
+  policy or an active lineage member (else `forbidden`/`not_live`); grants are
+  evaluated under the current revisions; result `{allowed, actor_epoch,
+  as_of}`; exactly one audit row per call (actor, capability, purpose,
+  `scope_sha256`, outcome), and the raw scope never appears in the audit, logs
+  or errors. **Rate bound** (D2, #1694/#1700/#1701): a token bucket per
+  (principal, Swarm), in memory only and never persisted; config
+  `capability_check_burst` 1–10,000 default **60** and
+  `capability_check_per_minute` 1–6,000 default **10**, out-of-range refused at
+  serve start; over budget it returns `busy`, writes no audit row and allows
+  nothing; one principal cannot drain another's budget. **Bucket lifetime**
+  (Lead #1709): a bucket is never dropped when a connection closes — a
+  close-and-reconnect loop must not refill the burst; only a bucket that has
+  refilled to full is evicted (a full bucket carries no debt); a revoked
+  principal's buckets may be dropped; the map is bounded by (principals that
+  exist) × (Swarms in their scope); a kernel restart refills every bucket and
+  stays a recorded residual. The plan checks the SPEC's worst-case figure
+  against the defaults and the **measured** audit-row size (not the ~300 B
+  estimate) and that the total is stated as scaling with the number of
+  (principal, Swarm) pairs, and tests bucket isolation between two drivers in
+  one Swarm, plus the bypass case: exhaust the bucket, close, reconnect as the
+  same principal, and the next `capability.check` is `busy` at once with no
+  audit row and nothing allowed.
+- **`swarm.status` (operator, driver; not gated; 0.3).** Contents per §14.11
+  with the provider counts as for `driver.lease`, in one transaction and within
+  `max_frame`. **Member paging** (D3, #1694): `member_cursor?` and
+  `members_next_cursor?`, ordered by `member_id`, at most 512 per page, the
+  cursor bound to the principal and params, aggregates always whole-Swarm. The
+  schema change goes to integration-dev to regenerate `wire-v03`.
 - **Feed proof.** Operator `message.get`/`list` are token-only on `kernel` and
-  managed `native` Swarms; a driver's `viewer` must be its current session of a
+  managed `native` Swarms; a driver's `viewer` must be the current session of a
   policy member or an `active` lineage member; no member ID, native agent ID or
   plugin field stands in for a viewer.
 - **Lower-version shapes.** Every touched method and event is compared between
   0.2 and 0.3: 0.2 frames are byte-identical; new fields are absent, not null.
+
+Residual outside 11b: `shadow.stages` without a `window_id` loads up to 10,000
+window IDs per call; recorded for P3-11 or later, not accepted silently.
 
 ## 3. Cases and vectors
 

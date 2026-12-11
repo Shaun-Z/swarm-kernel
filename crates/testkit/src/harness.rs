@@ -286,6 +286,13 @@ impl<S: FixtureStore> Harness<S> {
             config.queue.per_recipient = cap("per_recipient", config.queue.per_recipient);
             config.queue.per_swarm = cap("per_swarm", config.queue.per_swarm);
             config.queue.per_kernel = cap("per_kernel", config.queue.per_kernel);
+            // P3-11b: the capability.check budget (same names as config.json).
+            config.capability_check.burst =
+                cap("capability_check_burst", config.capability_check.burst);
+            config.capability_check.per_minute = cap(
+                "capability_check_per_minute",
+                config.capability_check.per_minute,
+            );
             let ms = |k: &str, d: u64| c.get(k).and_then(Value::as_u64).unwrap_or(d);
             config.busy_retry_after_ms = ms("retry_after_ms", config.busy_retry_after_ms);
             config.lease_ttl_ms = ms("lease_ttl_ms", config.lease_ttl_ms);

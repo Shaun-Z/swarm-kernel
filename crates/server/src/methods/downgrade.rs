@@ -849,8 +849,9 @@ impl<S: Store> Service<S> {
         let mut unbound = p.clone();
         unbound.cursor = None;
         let tag = cursor::params_tag(
-            b"swarm-kernel/handback-cursor/1",
-            &(&unbound, Self::who(caller)),
+            b"swarm-kernel/handback-cursor/2",
+            &caller.principal,
+            &unbound,
         )?;
         let start: u64 = match &p.cursor {
             None => 0,

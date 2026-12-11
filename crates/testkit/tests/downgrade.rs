@@ -752,7 +752,17 @@ mod tests {
                 "depth": 1, "state": "admitted", "grants": grants(77)})
         };
         f["lineage"] = json!([member("k1"), member("k2"), member("k3")]);
+        // P3-11b (Lead ruling #1693 D1): a second operator with the same scope.
+        f["principals"]["operator2"] = json!({"kind": "operator",
+            "id": "op_1123456789ABCDEFGHJKMNPQRS", "scopes": [SWARM]});
         grant(&mut f, &b);
+        let page_as = |name: &str, caller: &str, part: &str, from: Option<&str>| {
+            let mut s = get(name, caller, part);
+            if let Some(from) = from {
+                s["params"]["use_cursor_from"] = json!(from);
+            }
+            s
+        };
         let page = |name: &str, part: &str, from: Option<&str>| {
             let mut s = get(name, "operator", part);
             if let Some(from) = from {
@@ -769,7 +779,9 @@ mod tests {
                 page("p1", "lineage", None),
                 page("p2", "lineage", Some("p1")),
                 page("p3", "lineage", Some("p2")),
-                page("wrong_part", "intents", Some("p1"))
+                page("wrong_part", "intents", Some("p1")),
+                page_as("foreign_first", "operator2", "lineage", None),
+                page_as("foreign_cursor", "operator2", "lineage", Some("p1"))
             ]}),
             json!({
                 "step_expectations": [
@@ -777,7 +789,11 @@ mod tests {
                     {"name": "p1", "result_has": ["lineage", "next_cursor"]},
                     {"name": "p2", "result_has": ["lineage", "next_cursor"]},
                     {"name": "p3", "result_has": ["lineage"], "result_absent": ["next_cursor"]},
-                    {"name": "wrong_part", "error_code": "invalid_params"}
+                    {"name": "wrong_part", "error_code": "invalid_params"},
+                    // The cursor belongs to `operator`: another principal with the
+                    // same scope reads the first page but cannot continue p1's.
+                    {"name": "foreign_first", "result_has": ["lineage", "next_cursor"]},
+                    {"name": "foreign_cursor", "error_code": "invalid_params"}
                 ],
                 "authority": {SWARM: {"authority": "native", "mode_revision": 2}}
             }),

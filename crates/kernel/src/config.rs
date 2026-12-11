@@ -23,7 +23,7 @@ pub struct Settings {
     pub max_frame: u32,
 }
 
-const MEMBERS: [&str; 19] = [
+const MEMBERS: [&str; 21] = [
     "format",
     "per_sender",
     "per_recipient",
@@ -43,6 +43,8 @@ const MEMBERS: [&str; 19] = [
     "drain_deadline_ms",
     "max_frame",
     "retention_batch",
+    "capability_check_burst",
+    "capability_check_per_minute",
 ];
 
 /// Reads `<home>/config.json` if present.
@@ -128,6 +130,21 @@ fn parse(map: &Map<String, Value>, mut config: Config) -> Result<Settings, Strin
     }
     if let Some(v) = small("per_kernel")? {
         config.queue.per_kernel = v;
+    }
+    // SPEC §14.11 (Lead rulings #1693 D2, #1699): the capability.check budget per
+    // (principal, Swarm); out-of-range values refuse start.
+    if let Some(v) = small("capability_check_burst")? {
+        config.capability_check.burst = v;
+    }
+    if let Some(v) = small("capability_check_per_minute")? {
+        config.capability_check.per_minute = v;
+    }
+    if !config.capability_check.is_valid() {
+        return Err(format!(
+            "config.json: capability_check_burst must be 1-{} and capability_check_per_minute 1-{}",
+            swarm_kernel_server::rate::CheckRate::MAX_BURST,
+            swarm_kernel_server::rate::CheckRate::MAX_PER_MINUTE
+        ));
     }
     if let Some(v) = num("retry_after_ms")? {
         config.busy_retry_after_ms = v;
@@ -240,5 +257,26 @@ mod tests {
                 .per_swarm,
             4_096
         );
+        // capability.check budget (P3-11b): defaults 60 / 10, bounds 1-10,000 and
+        // 1-6,000; zero, out of range or too large refuses start.
+        let rate = |v: serde_json::Value| p(v).map(|s| s.config.capability_check);
+        let d = rate(serde_json::json!({"format": 1})).unwrap();
+        assert_eq!((d.burst, d.per_minute), (60, 10));
+        let set = rate(
+            serde_json::json!({"format": 1, "capability_check_burst": 10_000,
+            "capability_check_per_minute": 6_000}),
+        )
+        .unwrap();
+        assert_eq!((set.burst, set.per_minute), (10_000, 6_000));
+        for bad in [
+            serde_json::json!({"format": 1, "capability_check_burst": 0}),
+            serde_json::json!({"format": 1, "capability_check_burst": 10_001}),
+            serde_json::json!({"format": 1, "capability_check_per_minute": 0}),
+            serde_json::json!({"format": 1, "capability_check_per_minute": 6_001}),
+            serde_json::json!({"format": 1, "capability_check_per_minute": 4_294_967_296_u64}),
+            serde_json::json!({"format": 1, "capability_check_burst": "60"}),
+        ] {
+            assert!(rate(bad).is_err());
+        }
     }
 }
