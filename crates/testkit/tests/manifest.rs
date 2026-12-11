@@ -772,7 +772,9 @@ mod tests {
     /// accepted and only moves the page start (or ends the listing early, with a
     /// count past the total), and every malformed one is `invalid_params`: empty,
     /// shorter than the 4-byte count, an empty or non-UTF-8 `item_ref`, longer than
-    /// `MAX_POSITION` (132 bytes).
+    /// `MAX_POSITION` (132 bytes). A position of exactly 132 bytes (a 4-byte count
+    /// and a 128-byte `item_ref` sorting after every item) is accepted: an empty page
+    /// with no `next_cursor` (P3-18a).
     #[test]
     fn forged_positions_move_only_the_callers_start_and_malformed_ones_are_refused() {
         let b = native_begin("op-b");
@@ -792,6 +794,7 @@ mod tests {
                 forged("empty", b""),
                 forged("short", &[0, 0, 1]),
                 forged("not_utf8", &position(1, &[0xff, 0xfe])),
+                forged("at_max", &position(1, &[b'z'; 128])),
                 forged("too_long", &position(1, &[b'z'; 129]))
             ]}),
             json!({"step_expectations": [
@@ -808,6 +811,8 @@ mod tests {
                 {"name": "empty", "error_code": "invalid_params"},
                 {"name": "short", "error_code": "invalid_params"},
                 {"name": "not_utf8", "error_code": "invalid_params"},
+                {"name": "at_max", "rows_read_at_most": PAGE_ROWS,
+                    "result_fields": {"items": []}, "result_absent": ["next_cursor"]},
                 {"name": "too_long", "error_code": "invalid_params"}
             ]}),
         );
