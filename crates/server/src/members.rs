@@ -31,11 +31,16 @@ pub(crate) struct Members {
     pub policy: Arc<Policy>,
     /// `kernel`-authority Swarm: lineage rules apply.
     pub kernel: bool,
-    /// The latest generation of every lineage member whose ID is not a policy
-    /// member (empty on `native` Swarms).
+    /// The non-terminated generation of every lineage member whose ID is not a
+    /// policy member (empty on `native` Swarms). Terminated generations are not
+    /// read here (P3-10b3): a member absent from this map has no live generation;
+    /// [`Service::latest_lineage`] reads one member's latest generation.
     pub latest: BTreeMap<MemberId, LineageMember>,
-    /// The non-terminated ones, as authorization sees them.
+    /// The same members as authorization sees them.
     pub entries: BTreeMap<MemberId, LineageEntry>,
+    /// Providers of terminated lineage members whose session still occupies its
+    /// provider (filled by the lease view only; see [`Members::provider`]).
+    pub retired: BTreeMap<MemberId, ProviderId>,
 }
 
 impl Members {
@@ -66,6 +71,7 @@ impl Members {
             .member(member)
             .map(|m| m.provider.clone())
             .or_else(|| self.latest.get(member).map(|m| m.provider.clone()))
+            .or_else(|| self.retired.get(member).cloned())
     }
 }
 
@@ -82,7 +88,11 @@ impl<S: Store> Service<S> {
             .is_kernel();
         let mut latest: BTreeMap<MemberId, LineageMember> = BTreeMap::new();
         if kernel {
-            for m in self.store.lineage(swarm)? {
+            // At most one non-terminated generation per member, always its latest
+            // (a member is re-admitted only after its generation terminated), so
+            // this equals the latest generation of every member whose latest is
+            // not terminated. Bounded by `MAX_LINEAGE` (P3-10b3).
+            for m in self.store.live_lineage(swarm)? {
                 if policy.member(&m.member_id).is_some() {
                     continue;
                 }
@@ -96,9 +106,6 @@ impl<S: Store> Service<S> {
         }
         let mut entries = BTreeMap::new();
         for (id, m) in &latest {
-            if m.is_terminated() {
-                continue;
-            }
             entries.insert(
                 id.clone(),
                 LineageEntry {
@@ -115,6 +122,17 @@ impl<S: Store> Service<S> {
             kernel,
             latest,
             entries,
+            retired: BTreeMap::new(),
         }))
+    }
+
+    /// The latest generation of one lineage member, terminated or not: one indexed
+    /// point read.
+    pub(crate) fn latest_lineage(
+        &self,
+        swarm: &SwarmId,
+        member: &MemberId,
+    ) -> Result<Option<LineageMember>, KernelError> {
+        Ok(self.store.latest_lineage(swarm, member)?)
     }
 }

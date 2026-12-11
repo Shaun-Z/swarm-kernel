@@ -1300,4 +1300,151 @@ mod tests {
             Some(MAX_HANDBACK_DELIVERIES as u64)
         );
     }
+
+    /// A valid random ID `prefix` + 26 Crockford base32 characters for `n`, starting
+    /// with `7` so it never equals a fixed test ID.
+    fn rid(prefix: &str, n: u32) -> String {
+        const ALPHABET: &[u8] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+        let mut body = String::new();
+        let mut v = n;
+        for _ in 0..6 {
+            let digit = usize::try_from(v.checked_rem(32).unwrap_or(0)).unwrap();
+            body.insert(0, char::from(*ALPHABET.get(digit).unwrap()));
+            v = v.checked_div(32).unwrap_or(0);
+        }
+        format!("{prefix}7{}{body}", "0".repeat(19))
+    }
+
+    /// Bounded reads (P3-10b3, Lead tasks #1543 and #1546). The store retains
+    /// 50,000 terminated generations (49,000 members and 1,000 generations of
+    /// `ghost`), 1,000 old sessions of terminated members, 300 decided proposals
+    /// and 300 done intents. Each step reads a bounded number of lineage, proposal,
+    /// intent and session rows (a row counter, not timing): a spawn, both history
+    /// pages, `driver.intents`, delivery scheduling (`driver.lease`), the begin
+    /// toward `native` and its commit. Behaviour is unchanged: the re-spawned
+    /// `ghost` is generation 1,001 and the hand-back carries the live rows only.
+    #[test]
+    fn reads_stay_bounded_with_retained_history() {
+        let b = begin_params("op-b", 2);
+        let mut f = with_lineage(fixture());
+        grant(&mut f, &b);
+        let lineage = f["lineage"].as_array_mut().unwrap();
+        for i in 0..49_000u32 {
+            lineage.push(
+                json!({"member_id": format!("x{i}"), "parent_member_id": "lead",
+                "provider": "codex", "state": "terminated"}),
+            );
+        }
+        for g in 1..=1_000u32 {
+            lineage.push(json!({"member_id": "ghost", "generation": g,
+                "parent_member_id": "lead", "provider": "codex", "state": "terminated"}));
+        }
+        let sessions = f["sessions"].as_array_mut().unwrap();
+        for i in 0..1_000u32 {
+            sessions.push(
+                json!({"session_id": rid("sess_", i), "member_id": format!("x{i}"),
+                "driver_id": DRV, "epoch": 1}),
+            );
+        }
+        let proposals = f["proposals"].as_array_mut().unwrap();
+        for i in 0..300u32 {
+            proposals.push(
+                json!({"proposal_id": rid("prop_", i), "parent_member_id": "kid",
+                "member_id": format!("p{i}"), "provider": "claude", "grants": [], "depth": 2,
+                "request_digest": d("aa"), "launch_digest": d("bb"), "prompt_digest": d("cc"),
+                "replay_key": format!("rk-old-p{i}"), "reasons": ["provider"],
+                "state": "rejected", "created_at_ms": NOW - 1_000}),
+            );
+        }
+        let intents = f["intents"].as_array_mut().unwrap();
+        for i in 0..300u32 {
+            intents.push(json!({"intent_id": rid("int_", i), "kind": "create",
+                "member_id": format!("x{i}"), "generation": 1, "origin": "spawn",
+                "replay_key": format!("rk-old-x{i}"), "state": "done",
+                "launch_digest": d("bb"), "prompt_digest": d("cc"),
+                "expires_at_ms": NOW + 900_000}));
+        }
+        run(
+            json!({"fixture": f, "steps": [
+                attach(),
+                // Two retired members' sessions still occupy codex (2 of 4 slots).
+                driver("occ", "driver.occupancy", json!({"sessions": [
+                    {"session": {"session_id": rid("sess_", 0), "epoch": 1}, "state": "running"},
+                    {"session": {"session_id": rid("sess_", 1), "epoch": 1}, "state": "running"}]})),
+                driver("spawn", "member.spawn", json!({"swarm_id": SWARM,
+                    "parent": {"session_id": LEAD, "epoch": 1}, "member_id": "ghost",
+                    "provider": "codex", "grants": [], "request_digest": d("aa"),
+                    "launch_digest": d("bb"), "prompt_digest": d("cc"),
+                    "replay_key": "rk-ghost", "operation_id": "op-spawn"})),
+                step("intent_page", "operator", "intent.list",
+                    json!({"swarm_id": SWARM, "limit": 5})),
+                step("proposal_page", "operator", "member.proposals",
+                    json!({"swarm_id": SWARM, "limit": 5})),
+                driver("intents", "driver.intents", json!({"swarm_id": SWARM})),
+                driver("lease", "driver.lease", json!({})),
+                step("b", "operator", "swarm.mode.begin", b),
+                tick_past_deadline(),
+                commit("c", "op-c")
+            ]}),
+            json!({
+                "step_expectations": [
+                    {"name": "occ", "rows_read_at_most": 8},
+                    {"name": "spawn", "rows_read_at_most": 32,
+                        "result_fields": {"lineage_revision": 2},
+                        "result_has": ["member", "intent_id"]},
+                    {"name": "intent_page", "rows_read_at_most": 8,
+                        "result_has": ["intents", "next_cursor"]},
+                    {"name": "proposal_page", "rows_read_at_most": 8,
+                        "result_has": ["proposals", "next_cursor"]},
+                    {"name": "intents", "rows_read_at_most": 32, "result_has": ["intents"]},
+                    {"name": "lease", "rows_read_at_most": 32, "leases": [DLV]},
+                    {"name": "b", "rows_read_at_most": 32,
+                        "result_fields": {"phase": "draining_out", "manifest_count": 3}},
+                    {"name": "c", "rows_read_at_most": 32,
+                        "result_fields": {"mode_revision": 2}}
+                ],
+                "authority": {SWARM: {"authority": "native", "mode_revision": 2}},
+                "lineage": {"ghost": {"state": "admitted", "generation": 1_001},
+                    "kid": {"state": "active", "generation": 1},
+                    "x48999": {"state": "terminated", "generation": 1}},
+                "handback_counts": {"c": {"lineage": 3, "intents": 2, "deliveries": 1}}
+            }),
+        );
+    }
+
+    /// Occupancy parity (P3-10b3, ruling #1546): a terminated member's current
+    /// session that its driver reports running still counts against its provider.
+    /// Four such codex sessions fill codex's four slots, so the queued delivery to
+    /// `bob` (codex, idle) is not leased; with three it is.
+    #[test]
+    fn retired_sessions_still_occupy_their_provider() {
+        for (busy, leases) in [(4u32, json!([])), (3u32, json!([DLV]))] {
+            let mut f = with_lineage(fixture());
+            let mut occupancy = Vec::new();
+            for i in 0..4u32 {
+                f["lineage"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({"member_id": format!("old{i}"),
+                    "parent_member_id": "lead", "provider": "codex", "state": "terminated"}));
+                f["sessions"].as_array_mut().unwrap().push(json!({
+                    "session_id": rid("sess_", i), "member_id": format!("old{i}"),
+                    "driver_id": DRV, "epoch": 1}));
+                if i < busy {
+                    occupancy.push(
+                        json!({"session": {"session_id": rid("sess_", i), "epoch": 1},
+                        "state": "running"}),
+                    );
+                }
+            }
+            run(
+                json!({"fixture": f, "steps": [
+                    attach(),
+                    driver("occ", "driver.occupancy", json!({"sessions": occupancy})),
+                    driver("lease", "driver.lease", json!({}))
+                ]}),
+                json!({"step_expectations": [{"name": "lease", "leases": leases}]}),
+            );
+        }
+    }
 }

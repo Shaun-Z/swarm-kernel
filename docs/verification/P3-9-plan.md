@@ -241,3 +241,16 @@ kernel-primary state machine. Exact write-point names requested with the handoff
   tests but are not yet independent vectors. 9b methods stay out of scope.
   Cross clippy for non-host targets is the HANDOFF's check-only evidence, not
   rerun here.
+
+### Gate-integrity note (Lead #1577/#1579)
+
+The verifier snapshots for 9a/9b were populated with `cp -p` from the
+development worktree, so they were exposed to shared-`CARGO_TARGET_DIR` artifact
+reuse by mtime. No anomaly was observed: the counts and behaviour matched the
+frozen bytes, and the vectors and parity expectations held. These runs are
+recorded as **mtime-exposed (`cp -p`), consistent evidence, not re-gated**; every
+merged commit also passed the Lead's merge gate, which used a fresh worktree,
+plain `cp` and a `touch` of the tracked files before the first cargo command.
+From P3-10b3 on, verifier snapshots use a fresh `git worktree add`, plain `cp`,
+`git ls-files -z kernel | xargs -0 touch` plus the candidate files, logged with
+`touch` and `git status` before the first cargo command.

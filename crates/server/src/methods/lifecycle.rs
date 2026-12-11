@@ -121,8 +121,10 @@ fn is_pending(p: &Proposal, now: WallMs) -> bool {
     p.state == ProposalState::Pending && now.0 < p.expires_at.0
 }
 
-pub(super) fn next_seq(intents: &[Intent]) -> Result<u64, KernelError> {
-    match intents.iter().map(|i| i.seq).max() {
+/// The next intent sequence number after the Swarm's highest (`intent_max_seq`,
+/// one indexed read; settled intents keep their numbers until pruned).
+pub(super) fn next_seq(max: Option<u64>) -> Result<u64, KernelError> {
+    match max {
         None => Ok(1),
         Some(seq) => seq.checked_add(1).ok_or(KernelError::Internal),
     }
@@ -324,7 +326,16 @@ impl<S: Store> Service<S> {
         depth: u32,
         now: WallMs,
     ) -> Result<LineageMember, KernelError> {
-        let generation = match members.latest.get(&member_id) {
+        // The latest generation, terminated or not (one indexed read, P3-10b3).
+        // As before, a policy member's ID has no lineage generation to follow.
+        let latest = match members.latest.get(&member_id) {
+            Some(m) => Some(m.clone()),
+            None if members.kernel && members.policy.member(&member_id).is_none() => {
+                self.latest_lineage(&swarm, &member_id)?
+            }
+            None => None,
+        };
+        let generation = match latest {
             None => 1,
             Some(m) => m.generation.checked_add(1).ok_or(KernelError::Internal)?,
         };
@@ -473,7 +484,7 @@ impl<S: Store> Service<S> {
         let provider = p.provider.0.clone();
         let mut write = LifecycleWrite::new(swarm, now, record.lineage_revision);
         // 4. An identical pending proposal is returned unchanged.
-        let proposals = self.store.proposals(&swarm)?;
+        let proposals = self.store.pending_proposals(&swarm)?;
         let pending: Vec<&Proposal> = proposals.iter().filter(|x| is_pending(x, now)).collect();
         if let Some(existing) = pending.iter().find(|x| x.member_id == member_id) {
             if !existing.same_request(
@@ -517,7 +528,7 @@ impl<S: Store> Service<S> {
         };
         let reasons = spawn_policy.reasons(&provider, depth, members.entries.len(), recent);
         let result = if reasons.is_empty() {
-            let intents = self.store.intents(&swarm)?;
+            let intents = self.store.open_intents(&swarm)?;
             self.intent_caps(&intents, None)?;
             if replay_in_use(&intents, &replay_key) {
                 return Err(refused(Reason::ReplayKeyInUse));
@@ -537,7 +548,7 @@ impl<S: Store> Service<S> {
                 IntentOrigin::Spawn,
                 launch,
                 replay_key,
-                next_seq(&intents)?,
+                next_seq(self.store.intent_max_seq(&swarm)?)?,
             )?;
             let revision = write.raise_lineage()?;
             let result = to_object(&MemberSpawnResult::Admitted {
@@ -682,7 +693,7 @@ impl<S: Store> Service<S> {
             .ok_or(KernelError::Internal)?
             .saturating_add(1);
         self.hard_caps(&members, depth)?;
-        let intents = self.store.intents(&swarm)?;
+        let intents = self.store.open_intents(&swarm)?;
         self.intent_caps(&intents, None)?;
         if replay_in_use(&intents, &proposal.replay_key) {
             return Err(refused(Reason::ReplayKeyInUse));
@@ -703,7 +714,7 @@ impl<S: Store> Service<S> {
             IntentOrigin::Approve,
             proposal.launch,
             proposal.replay_key.clone(),
-            next_seq(&intents)?,
+            next_seq(self.store.intent_max_seq(&swarm)?)?,
         )?;
         let revision = write.raise_lineage()?;
         let result = to_object(&MemberApproveResult {
@@ -942,9 +953,13 @@ impl<S: Store> Service<S> {
             }
             write.deliveries.push(w);
         }
-        let sessions = self.store.current_sessions(&swarm)?;
-        let intents = self.store.intents(&swarm)?;
-        let mut seq = next_seq(&intents)?;
+        // The targets' current sessions only, one point read each (P3-10b3).
+        let sessions: Vec<SessionRecord> = self
+            .current_sessions_of(&swarm, targets.iter().map(|(id, _)| id))?
+            .into_values()
+            .collect();
+        let intents = self.store.open_intents(&swarm)?;
+        let mut seq = next_seq(self.store.intent_max_seq(&swarm)?)?;
         for (id, reason) in targets {
             let m = members.latest.get(id).ok_or(KernelError::Internal)?;
             let mut ended = m.clone();
@@ -1049,7 +1064,7 @@ impl<S: Store> Service<S> {
             write.lineage.push(ended);
         }
         // Proposals of terminated parents.
-        for proposal in self.store.proposals(&swarm)? {
+        for proposal in self.store.pending_proposals(&swarm)? {
             if proposal.state == ProposalState::Pending && set.contains(&proposal.parent) {
                 let mut closed = proposal;
                 closed.state = ProposalState::Superseded;
@@ -1243,27 +1258,18 @@ impl<S: Store> Service<S> {
                 Some((u64::from_be_bytes(at), id))
             }
         };
-        let mut rows: Vec<Proposal> = self
-            .store
-            .proposals(&swarm)?
-            .into_iter()
-            .filter(|x| p.state.as_ref().is_none_or(|s| s.0 == x.state))
-            .collect();
-        // Newest first; ties by proposal ID, descending.
-        rows.sort_by(|a, b| {
-            b.created_at
-                .0
-                .cmp(&a.created_at.0)
-                .then_with(|| b.proposal_id.to_string().cmp(&a.proposal_id.to_string()))
-        });
+        // Newest first; ties by proposal ID, descending. One row past the page shows
+        // whether another follows (P3-10b3: the store reads one page, not history).
+        let rows: Vec<Proposal> = self.store.proposals_page(
+            &swarm,
+            p.state.as_ref().map(|s| s.0),
+            start.as_ref().map(|(at, id)| (WallMs(*at), id.as_str())),
+            limit.saturating_add(1),
+        )?;
         let mut page = Vec::new();
         let mut last: Option<&Proposal> = None;
         let mut more = false;
-        for row in rows.iter().filter(|x| {
-            start.as_ref().is_none_or(|(at, id)| {
-                (x.created_at.0, x.proposal_id.to_string()) < (*at, id.clone())
-            })
-        }) {
+        for row in &rows {
             if page.len() >= limit {
                 more = true;
                 break;
@@ -1306,12 +1312,11 @@ impl<S: Store> Service<S> {
         // A draining_out transition leases only its frozen manifest (SPEC §14.9):
         // termination intents issued during the drain wait for the commit.
         let frozen = self.drain_manifest(&record)?;
-        let intents = self.store.intents(&swarm)?;
-        let done: BTreeSet<IntentId> = intents
-            .iter()
-            .filter(|i| i.state == IntentState::Done)
-            .map(|i| i.intent_id)
-            .collect();
+        // Open intents only (P3-10b3); a dependency that is not open is settled and
+        // read by ID once (`done` caches the answer).
+        let intents = self.store.open_intents(&swarm)?;
+        let open: BTreeSet<IntentId> = intents.iter().map(|i| i.intent_id).collect();
+        let mut done: BTreeMap<IntentId, bool> = BTreeMap::new();
         let mut busy: BTreeSet<MemberId> = intents
             .iter()
             .filter(|i| i.state == IntentState::Dispatching)
@@ -1333,7 +1338,26 @@ impl<S: Store> Service<S> {
             {
                 continue;
             }
-            if i.depends_on.iter().any(|d| !done.contains(d)) {
+            let mut ready = true;
+            for d in &i.depends_on {
+                let is_done = if open.contains(d) {
+                    false
+                } else if let Some(known) = done.get(d) {
+                    *known
+                } else {
+                    let known = self
+                        .store
+                        .intent(d)?
+                        .is_some_and(|x| x.swarm == swarm && x.state == IntentState::Done);
+                    done.insert(*d, known);
+                    known
+                };
+                if !is_done {
+                    ready = false;
+                    break;
+                }
+            }
+            if !ready {
                 continue;
             }
             if let Some(member) = &i.member
@@ -1587,14 +1611,14 @@ impl<S: Store> Service<S> {
             .collect();
         let proposals: Vec<Proposal> = self
             .store
-            .proposals(swarm)?
+            .pending_proposals(swarm)?
             .into_iter()
             .filter(|p| p.state == ProposalState::Pending && now.0 >= p.expires_at.0)
             .collect();
         let gone: BTreeSet<&MemberId> = never.iter().map(|(id, _)| id).collect();
         let intents: Vec<Intent> = self
             .store
-            .intents(swarm)?
+            .open_intents(swarm)?
             .into_iter()
             .filter(|i| {
                 i.state == IntentState::Pending

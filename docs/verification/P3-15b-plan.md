@@ -131,3 +131,16 @@ existing primary tests stay green (or are explicitly changed with Lead approval)
 and the full gate is green on the frozen hashes.
 Residuals and unverified platforms are recorded for the Lead, not passed
 silently.
+
+### Gate-integrity note (Lead #1577/#1579)
+
+The verifier snapshots for P3-15b were populated with `cp -p` from the
+development worktree, so they were exposed to shared-`CARGO_TARGET_DIR` artifact
+reuse by mtime. No anomaly was observed: the counts and behaviour matched the
+frozen bytes, and the vectors and parity expectations held. These runs are
+recorded as **mtime-exposed (`cp -p`), consistent evidence, not re-gated**; every
+merged commit also passed the Lead's merge gate, which used a fresh worktree,
+plain `cp` and a `touch` of the tracked files before the first cargo command.
+From P3-10b3 on, verifier snapshots use a fresh `git worktree add`, plain `cp`,
+`git ls-files -z kernel | xargs -0 touch` plus the candidate files, logged with
+`touch` and `git status` before the first cargo command.

@@ -421,7 +421,7 @@ mod tests {
             pragmas["user_version"],
             format!("Integer({SCHEMA_VERSION})")
         );
-        assert_eq!(SCHEMA_VERSION, 10);
+        assert_eq!(SCHEMA_VERSION, 11);
         use swarm_kernel_core::traits::{ControlStore, OutboxStore, PrincipalRef, PrincipalStore};
         assert!(store.swarm(&SWARM.parse().unwrap()).unwrap().is_some());
         assert!(store.delivery(&D1.parse().unwrap()).unwrap().is_some());
@@ -1434,7 +1434,7 @@ mod tests {
     /// settlement table starts empty.
     #[test]
     fn a_v8_database_migrates_to_v9_with_nullable_lineage_grants() {
-        use swarm_kernel_core::lineage::{LifecycleStore, LineageState};
+        use swarm_kernel_core::lineage::LineageState;
         let dir = temp_store_dir().unwrap();
         let _guard = DirGuard(dir.clone());
         let path = swarm_kernel_store::create_v8_database(&dir).unwrap();
@@ -1457,7 +1457,7 @@ mod tests {
             format!("Integer({SCHEMA_VERSION})")
         );
         let swarm = SWARM.parse().unwrap();
-        let lineage = store.lineage(&swarm).unwrap();
+        let lineage = store.all_lineage(&swarm).unwrap();
         assert_eq!(lineage.len(), 1);
         assert_eq!(lineage[0].grants_json.as_deref(), Some(&b"[]"[..]));
         assert_eq!(lineage[0].state, LineageState::Admitted);
@@ -1476,7 +1476,7 @@ mod tests {
         drop(c);
         let store = SqliteStore::open(&dir, Arc::new(NoFaults)).unwrap();
         let imported = store
-            .lineage(&swarm)
+            .all_lineage(&swarm)
             .unwrap()
             .into_iter()
             .find(|m| m.member_id.as_str() == "imported")
@@ -1516,9 +1516,9 @@ mod tests {
             format!("Integer({SCHEMA_VERSION})")
         );
         let swarm = SWARM.parse().unwrap();
-        assert!(store.lineage(&swarm).unwrap().is_empty());
-        assert!(store.proposals(&swarm).unwrap().is_empty());
-        assert!(store.intents(&swarm).unwrap().is_empty());
+        assert!(store.all_lineage(&swarm).unwrap().is_empty());
+        assert!(store.all_proposals(&swarm).unwrap().is_empty());
+        assert!(store.all_intents(&swarm).unwrap().is_empty());
         assert_eq!(
             store
                 .spawns_since(&swarm, swarm_kernel_core::traits::WallMs(0))
@@ -1609,6 +1609,77 @@ mod tests {
                 .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
                 .unwrap();
             assert_eq!(n, 0, "{table}");
+        }
+        drop(c);
+        check_invariants(&path, None);
+    }
+
+    /// V11 (P3-10b3) adds only partial indexes: existing rows survive and the bounded
+    /// lifecycle reads use the new indexes.
+    #[test]
+    fn a_v10_database_migrates_to_v11_with_bounded_read_indexes() {
+        let dir = temp_store_dir().unwrap();
+        let _guard = DirGuard(dir.clone());
+        let path = swarm_kernel_store::create_v10_database(&dir).unwrap();
+        {
+            let c = Connection::open(&path).unwrap();
+            c.execute_batch(
+                "INSERT INTO lineage (swarm_id, member_id, generation, parent_member_id, provider, \
+                 grants, depth, state, origin_node, admitted_at) VALUES \
+                 ('s', 'm', 1, 'p', 'codex', NULL, 1, 'terminated', 'n', 1), \
+                 ('s', 'm', 2, 'p', 'codex', NULL, 1, 'active', 'n', 2);",
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            SqliteStore::open_with(&dir, Arc::new(NoFaults), false).err(),
+            Some(OpenError::NeedsMigration(10))
+        );
+        let store = SqliteStore::open(&dir, Arc::new(NoFaults)).unwrap();
+        let pragmas: BTreeMap<String, String> = store.pragmas().unwrap().into_iter().collect();
+        assert_eq!(
+            pragmas["user_version"],
+            format!("Integer({SCHEMA_VERSION})")
+        );
+        drop(store);
+        let c = Connection::open(&path).unwrap();
+        for index in ["lineage_live", "proposals_pending", "intents_open"] {
+            let n: i64 = c
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = ?1",
+                    [index],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(n, 1, "{index}");
+        }
+        let rows: i64 = c
+            .query_row("SELECT COUNT(*) FROM lineage", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rows, 2);
+        // The bounded reads seek their partial index (rows scanned stay bounded,
+        // not only rows returned).
+        for (sql, index) in [
+            (
+                "SELECT generation FROM lineage WHERE swarm_id = 's' AND state != 'terminated' \
+                 ORDER BY member_id, generation",
+                "lineage_live",
+            ),
+            (
+                "SELECT proposal_id FROM proposals WHERE swarm_id = 's' AND state = 'pending' \
+                 ORDER BY created_at, proposal_id",
+                "proposals_pending",
+            ),
+            (
+                "SELECT intent_id FROM intents WHERE swarm_id = 's' \
+                 AND state NOT IN ('done', 'failed', 'cancelled') ORDER BY seq",
+                "intents_open",
+            ),
+        ] {
+            let plan: String = c
+                .query_row(&format!("EXPLAIN QUERY PLAN {sql}"), [], |r| r.get(3))
+                .unwrap();
+            assert!(plan.contains(index), "{plan}");
         }
         drop(c);
         check_invariants(&path, None);

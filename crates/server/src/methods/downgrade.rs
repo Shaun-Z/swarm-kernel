@@ -20,7 +20,7 @@ use swarm_kernel_core::authority::{
 use swarm_kernel_core::delivery::{DeliveryState, LossReason};
 use swarm_kernel_core::error::{KernelError, Reason};
 use swarm_kernel_core::ids::{
-    DeliveryId, HandbackId, IntentId, MemberId, OperatorId, TransitionId,
+    DeliveryId, HandbackId, IntentId, MemberId, OperatorId, SwarmId, TransitionId,
 };
 use swarm_kernel_core::lineage::{
     Intent, IntentState, IntentUpsert, LifecycleWrite, LineageMember, MAX_LINEAGE_GRANTS_BYTES,
@@ -151,8 +151,12 @@ impl<S: Store> Service<S> {
             .ok_or(KernelError::CorruptStore)?;
         // Lineage rows above the grants cap exist only in unreleased stores; the
         // hand-back could not page them (Lead ruling #1438).
-        let lineage = self.store.lineage(&swarm)?;
-        let live_lineage = lineage.iter().filter(|m| !m.is_terminated()).count();
+        // Checked on the live rows and on the terminated generations the open intents
+        // name: exactly the rows a hand-back can carry (P3-10b3: no history scan).
+        let open_intent_rows = self.store.open_intents(&swarm)?;
+        let live = self.store.live_lineage(&swarm)?;
+        let live_lineage = live.len();
+        let lineage = self.handback_lineage(&swarm, live, &open_intent_rows)?;
         for m in &lineage {
             if m.grants_json
                 .as_ref()
@@ -168,12 +172,7 @@ impl<S: Store> Service<S> {
         // The frozen manifest: every non-terminal delivery and intent, with its state.
         let mut manifest: Vec<ManifestItem> = Vec::new();
         let open_deliveries = self.store.deliveries_in(&swarm, &OPEN_DELIVERY)?;
-        let open_intents = self
-            .store
-            .intents(&swarm)?
-            .into_iter()
-            .filter(|i| !i.state.is_terminal())
-            .count();
+        let open_intents = open_intent_rows.len();
         // Unreachable by construction (the derivation next to `MAX_HANDBACK_INTENTS`);
         // refused explicitly, with the counts, before anything is frozen.
         if open_deliveries.len() > MAX_HANDBACK_DELIVERIES
@@ -194,10 +193,7 @@ impl<S: Store> Service<S> {
                 outcome_unknown: d.status.outcome_unknown,
             });
         }
-        for i in self.store.intents(&swarm)? {
-            if i.state.is_terminal() {
-                continue;
-            }
+        for i in open_intent_rows {
             manifest.push(ManifestItem {
                 item_ref: i.intent_id.to_string(),
                 kind: SettlementKind::Intent,
@@ -215,7 +211,7 @@ impl<S: Store> Service<S> {
         // Pending proposals are superseded: admission is closed for the drain.
         let now = self.now();
         let mut lifecycle = LifecycleWrite::new(swarm, now, record.lineage_revision);
-        for proposal in self.store.proposals(&swarm)? {
+        for proposal in self.store.pending_proposals(&swarm)? {
             if proposal.state != ProposalState::Pending {
                 continue;
             }
@@ -312,6 +308,24 @@ impl<S: Store> Service<S> {
         Ok((result, Vec::new()))
     }
 
+    /// The live lineage rows plus the terminated generations `intents` name: the
+    /// rows a hand-back of these intents can carry (one point read per pair).
+    fn handback_lineage(
+        &self,
+        swarm: &SwarmId,
+        mut live: Vec<LineageMember>,
+        intents: &[Intent],
+    ) -> Result<Vec<LineageMember>, KernelError> {
+        let wanted: BTreeSet<(MemberId, u64)> = intents
+            .iter()
+            .filter_map(|i| Some((i.member.clone()?, i.generation?)))
+            .filter(|(m, g)| !live.iter().any(|l| l.member_id == *m && l.generation == *g))
+            .collect();
+        let wanted: Vec<(MemberId, u64)> = wanted.into_iter().collect();
+        live.extend(self.store.lineage_generations(swarm, &wanted)?);
+        Ok(live)
+    }
+
     /// The frozen manifest of an open `draining_out` transition of `swarm`, as the
     /// set of item references; `None` when no such transition is open. At most
     /// 16,384 rows, bounded in practice by the queue and intent caps.
@@ -387,7 +401,20 @@ impl<S: Store> Service<S> {
             let id: DeliveryId = m.item_ref.parse().map_err(|_| KernelError::CorruptStore)?;
             frozen_deliveries.push(self.store.delivery(&id)?.ok_or(KernelError::CorruptStore)?);
         }
-        let intents = self.store.intents(&swarm)?;
+        // The open intents and the frozen ones (settled since begin), by ID; in issue
+        // order, as the whole-Swarm read returned them (P3-10b3).
+        let mut intents = self.store.open_intents(&swarm)?;
+        let open_ids: BTreeSet<IntentId> = intents.iter().map(|i| i.intent_id).collect();
+        for m in manifest.iter().filter(|m| m.kind == SettlementKind::Intent) {
+            let id: IntentId = m.item_ref.parse().map_err(|_| KernelError::CorruptStore)?;
+            if open_ids.contains(&id) {
+                continue;
+            }
+            if let Some(i) = self.store.intent(&id)?.filter(|i| i.swarm == swarm) {
+                intents.push(i);
+            }
+        }
+        intents.sort_by_key(|i| i.seq);
         let now = self.now();
         // 2. Before the deadline the drain must be complete.
         if now.0 < detail.record.drain_deadline.0 {
@@ -574,7 +601,18 @@ impl<S: Store> Service<S> {
             ));
         }
         let mut lineage_items: Vec<Vec<u8>> = Vec::new();
-        let mut lineage = self.store.lineage(&swarm)?;
+        // The live rows plus the referenced generations only (P3-10b3).
+        let mut lineage = self.store.live_lineage(&swarm)?;
+        let wanted: Vec<(MemberId, u64)> = referenced
+            .iter()
+            .filter(|(m, g)| {
+                !lineage
+                    .iter()
+                    .any(|l| l.member_id == *m && l.generation == *g)
+            })
+            .cloned()
+            .collect();
+        lineage.extend(self.store.lineage_generations(&swarm, &wanted)?);
         lineage.sort_by(|a, b| {
             a.member_id
                 .cmp(&b.member_id)

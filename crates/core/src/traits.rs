@@ -442,8 +442,8 @@ pub trait ControlStore {
         swarm: &SwarmId,
         member: &MemberId,
     ) -> Result<Option<SessionRecord>, StoreError>;
-    /// Current sessions of every member of `swarm`.
-    fn current_sessions(&self, swarm: &SwarmId) -> Result<Vec<SessionRecord>, StoreError>;
+    // There is no whole-Swarm session read: sessions are kept per member ever bound,
+    // so every read names its member or session (P3-10b3, Lead ruling #1546).
     /// Compare-and-set: `session.epoch` must be the member's current epoch + 1 (1 if
     /// none); the earlier session stays readable but is no longer current.
     fn bind_session(

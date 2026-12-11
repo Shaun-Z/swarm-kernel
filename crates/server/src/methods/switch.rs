@@ -190,7 +190,7 @@ impl<S: Store> Service<S> {
             return Err(self.busy());
         }
         // Imports add members: the exempt-intent gate applies (Lead ruling #1516).
-        if !import.is_empty() && exempt_gate_closed(&self.store.intents(&swarm)?) {
+        if !import.is_empty() && exempt_gate_closed(&self.store.open_intents(&swarm)?) {
             return Err(self.busy());
         }
         let resulting_digest = resulting.digest().map_err(|_| KernelError::Internal)?;
@@ -526,19 +526,24 @@ impl<S: Store> Service<S> {
         let depths = import_depths(&policy).ok_or(KernelError::CorruptStore)?;
         // Imports add members: the exempt-intent gate is checked again at commit
         // (Lead ruling #1516; intents may have changed since begin).
-        if !imported.is_empty() && exempt_gate_closed(&self.store.intents(&swarm)?) {
+        if !imported.is_empty() && exempt_gate_closed(&self.store.open_intents(&swarm)?) {
             return Err(self.busy());
         }
         // The transaction.
         let now = self.now();
         let by = Self::who(caller);
         let mut write = LifecycleWrite::new(swarm, now, record.lineage_revision);
-        let lineage = self.store.lineage(&swarm)?;
+        // The live generations are retired; an import follows its member's latest
+        // generation, terminated or not (one indexed read per import, P3-10b3).
+        let lineage = self.store.live_lineage(&swarm)?;
         let mut generation: BTreeMap<&MemberId, u64> = BTreeMap::new();
         let mut retired: BTreeSet<MemberId> = BTreeSet::new();
+        for id in imported.keys() {
+            if let Some(m) = self.store.latest_lineage(&swarm, id)? {
+                generation.insert(*id, m.generation);
+            }
+        }
         for m in &lineage {
-            let g = generation.entry(&m.member_id).or_insert(0);
-            *g = (*g).max(m.generation);
             if m.is_terminated() {
                 continue;
             }

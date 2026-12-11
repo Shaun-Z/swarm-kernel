@@ -223,7 +223,7 @@ pub(crate) fn seed<S: FixtureStore>(h: &mut Harness<S>, fixture: &Value) -> R {
         let swarm = swarm_of(i, default)?;
         ensure(&mut writes, store, swarm, now)?;
         let next = {
-            let existing = store.intents(&swarm).map_err(|e| e.to_string())?;
+            let existing = store.all_intents(&swarm)?;
             let base = existing.iter().map(|x| x.seq).max().unwrap_or(0);
             let s = seq.entry(swarm).or_insert(base);
             *s = s.saturating_add(1);
@@ -345,7 +345,7 @@ pub(crate) fn check_final<S: FixtureStore>(h: &Harness<S>, e: &crate::vectors::E
     let store = h.service.store();
     let swarm = h.swarm;
     if let Some(want) = e.get("lineage").and_then(Value::as_object) {
-        let all = store.lineage(&swarm).map_err(|e| e.to_string())?;
+        let all = store.all_lineage(&swarm)?;
         for (id, w) in want {
             let latest = all
                 .iter()
@@ -391,7 +391,7 @@ pub(crate) fn check_final<S: FixtureStore>(h: &Harness<S>, e: &crate::vectors::E
             }
         }
     }
-    let intents = store.intents(&swarm).map_err(|e| e.to_string())?;
+    let intents = store.all_intents(&swarm)?;
     if let Some(want) = e.get("intents_of").and_then(Value::as_object) {
         for (id, w) in want {
             let mine: Vec<Value> = intents
@@ -428,7 +428,7 @@ pub(crate) fn check_final<S: FixtureStore>(h: &Harness<S>, e: &crate::vectors::E
         }
     }
     if let Some(want) = e.get("proposals_by_member").and_then(Value::as_object) {
-        let mut all = store.proposals(&swarm).map_err(|e| e.to_string())?;
+        let mut all = store.all_proposals(&swarm)?;
         all.sort_by_key(|p| p.created_at.0);
         for (id, w) in want {
             let got: Vec<&str> = all

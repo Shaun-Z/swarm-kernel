@@ -10,9 +10,9 @@ use swarm_kernel_core::ids::{
     IntentId, MemberId, NodeId, OperatorId, ProposalId, ProviderId, ReplayKey, SessionId, SwarmId,
 };
 use swarm_kernel_core::lineage::{
-    Intent, IntentKind, IntentLease, IntentOrigin, IntentState, IntentUpsert, LaunchDigests,
-    LifecycleStore, LifecycleWrite, LineageMember, LineageState, Proposal, ProposalState,
-    SessionPin, SettlementReason, SpawnReason, TerminationReason,
+    Intent, IntentFilter, IntentKind, IntentLease, IntentOrigin, IntentState, IntentUpsert,
+    LaunchDigests, LifecycleStore, LifecycleWrite, LineageMember, LineageState, Proposal,
+    ProposalState, SessionPin, SettlementReason, SpawnReason, TerminationReason,
 };
 use swarm_kernel_core::operator::GrantId;
 use swarm_kernel_core::traits::{StoreError, WallMs};
@@ -577,8 +577,53 @@ pub(crate) fn commit_in(
     Ok(())
 }
 
-impl LifecycleStore for SqliteStore {
-    fn lineage(&self, swarm: &SwarmId) -> Result<Vec<LineageMember>, StoreError> {
+impl SqliteStore {
+    /// Lineage, proposal, intent and session rows returned by reads since the store
+    /// was opened (P3-10b3 bounded-read tests).
+    pub fn rows_read(&self) -> u64 {
+        self.rows_counter.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub(crate) fn count_rows(&self, n: usize) {
+        let n = u64::try_from(n).unwrap_or(u64::MAX);
+        self.rows_counter
+            .fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn lineage_query(
+        &self,
+        sql: &str,
+        args: &[&dyn rusqlite::ToSql],
+    ) -> Result<Vec<LineageMember>, StoreError> {
+        let rows: Vec<LineageMember> = self.read(|c| {
+            let mut stmt = c.prepare(sql).map_err(|e| sql_err(&e))?;
+            let rows = stmt.query_map(args, lineage_row).map_err(|e| sql_err(&e))?;
+            rows.map(|r| lineage_from(r.map_err(|e| sql_err(&e))?))
+                .collect()
+        })?;
+        self.count_rows(rows.len());
+        Ok(rows)
+    }
+
+    fn intent_query(
+        &self,
+        sql: &str,
+        args: &[&dyn rusqlite::ToSql],
+    ) -> Result<Vec<Intent>, StoreError> {
+        let rows: Vec<Intent> = self.read(|c| {
+            let mut stmt = c.prepare(sql).map_err(|e| sql_err(&e))?;
+            let rows = stmt.query_map(args, intent_from).map_err(|e| sql_err(&e))?;
+            rows.map(|r| r.map_err(|e| sql_err(&e))?).collect()
+        })?;
+        self.count_rows(rows.len());
+        Ok(rows)
+    }
+}
+
+#[cfg(feature = "test-fixtures")]
+impl SqliteStore {
+    /// Every lineage record of the Swarm, unbounded, uncounted: test assertions only.
+    pub fn all_lineage(&self, swarm: &SwarmId) -> Result<Vec<LineageMember>, StoreError> {
         self.read(|c| {
             let mut stmt = c
                 .prepare(&format!(
@@ -594,7 +639,25 @@ impl LifecycleStore for SqliteStore {
         })
     }
 
-    fn proposals(&self, swarm: &SwarmId) -> Result<Vec<Proposal>, StoreError> {
+    /// Every intent of the Swarm in issue order, unbounded, uncounted: test
+    /// assertions only.
+    pub fn all_intents(&self, swarm: &SwarmId) -> Result<Vec<Intent>, StoreError> {
+        self.read(|c| {
+            let mut stmt = c
+                .prepare(&format!(
+                    "SELECT {INTENT_COLUMNS} FROM intents WHERE swarm_id = ?1 ORDER BY seq"
+                ))
+                .map_err(|e| sql_err(&e))?;
+            let rows = stmt
+                .query_map([swarm.to_string()], intent_from)
+                .map_err(|e| sql_err(&e))?;
+            rows.map(|r| r.map_err(|e| sql_err(&e))?).collect()
+        })
+    }
+
+    /// Every proposal of the Swarm by `created_at`, then ID, unbounded, uncounted:
+    /// test assertions only.
+    pub fn all_proposals(&self, swarm: &SwarmId) -> Result<Vec<Proposal>, StoreError> {
         self.read(|c| {
             let mut stmt = c
                 .prepare(&format!(
@@ -608,9 +671,120 @@ impl LifecycleStore for SqliteStore {
             rows.map(|r| r.map_err(|e| sql_err(&e))?).collect()
         })
     }
+}
+
+impl LifecycleStore for SqliteStore {
+    fn live_lineage(&self, swarm: &SwarmId) -> Result<Vec<LineageMember>, StoreError> {
+        // `lineage_live` (V11) holds only non-terminated rows.
+        self.lineage_query(
+            &format!(
+                "SELECT {LINEAGE_COLUMNS} FROM lineage
+                 WHERE swarm_id = ?1 AND state != 'terminated'
+                 ORDER BY member_id, generation"
+            ),
+            &[&swarm.to_string()],
+        )
+    }
+
+    fn latest_lineage(
+        &self,
+        swarm: &SwarmId,
+        member: &MemberId,
+    ) -> Result<Option<LineageMember>, StoreError> {
+        let mut rows = self.lineage_query(
+            &format!(
+                "SELECT {LINEAGE_COLUMNS} FROM lineage WHERE swarm_id = ?1 AND member_id = ?2
+                 ORDER BY generation DESC LIMIT 1"
+            ),
+            &[&swarm.to_string(), &member.as_str()],
+        )?;
+        Ok(rows.pop())
+    }
+
+    fn lineage_generations(
+        &self,
+        swarm: &SwarmId,
+        pairs: &[(MemberId, u64)],
+    ) -> Result<Vec<LineageMember>, StoreError> {
+        let sql = format!(
+            "SELECT {LINEAGE_COLUMNS} FROM lineage
+             WHERE swarm_id = ?1 AND member_id = ?2 AND generation = ?3"
+        );
+        let mut out = Vec::new();
+        for (member, generation) in pairs {
+            let g = int(*generation)?;
+            out.extend(self.lineage_query(&sql, &[&swarm.to_string(), &member.as_str(), &g])?);
+        }
+        Ok(out)
+    }
+
+    fn pending_proposals(&self, swarm: &SwarmId) -> Result<Vec<Proposal>, StoreError> {
+        let rows: Vec<Proposal> = self.read(|c| {
+            let mut stmt = c
+                .prepare(&format!(
+                    "SELECT {PROPOSAL_COLUMNS} FROM proposals
+                     WHERE swarm_id = ?1 AND state = 'pending'
+                     ORDER BY created_at, proposal_id"
+                ))
+                .map_err(|e| sql_err(&e))?;
+            let rows = stmt
+                .query_map([swarm.to_string()], proposal_from)
+                .map_err(|e| sql_err(&e))?;
+            rows.map(|r| r.map_err(|e| sql_err(&e))?).collect()
+        })?;
+        self.count_rows(rows.len());
+        Ok(rows)
+    }
+
+    fn proposals_page(
+        &self,
+        swarm: &SwarmId,
+        state: Option<ProposalState>,
+        before: Option<(WallMs, &str)>,
+        limit: usize,
+    ) -> Result<Vec<Proposal>, StoreError> {
+        let limit = i64::try_from(limit).map_err(|_| corrupt())?;
+        let state = state.map(ProposalState::as_str);
+        let (at, id) = match before {
+            Some((at, id)) => (Some(int(at.0)?), Some(id)),
+            None => (None, None),
+        };
+        // `proposals_swarm (swarm_id, created_at)` orders the walk and seeks to the
+        // cursor; text compares bytewise, as the service compared proposal IDs.
+        let swarm = swarm.to_string();
+        let mut sql = format!("SELECT {PROPOSAL_COLUMNS} FROM proposals WHERE swarm_id = ?1");
+        let mut args: Vec<&dyn rusqlite::ToSql> = vec![&swarm];
+        if let Some(state) = &state {
+            args.push(state);
+            sql.push_str(&format!(" AND state = ?{}", args.len()));
+        }
+        if let (Some(at), Some(id)) = (&at, &id) {
+            args.push(at);
+            let a = args.len();
+            args.push(id);
+            let b = args.len();
+            sql.push_str(&format!(
+                " AND (created_at < ?{a} OR (created_at = ?{a} AND proposal_id < ?{b}))"
+            ));
+        }
+        args.push(&limit);
+        sql.push_str(&format!(
+            " ORDER BY created_at DESC, proposal_id DESC LIMIT ?{}",
+            args.len()
+        ));
+        let rows: Vec<Proposal> = self.read(|c| {
+            let mut stmt = c.prepare(&sql).map_err(|e| sql_err(&e))?;
+            let rows = stmt
+                .query_map(args.as_slice(), proposal_from)
+                .map_err(|e| sql_err(&e))?;
+            rows.map(|r| r.map_err(|e| sql_err(&e))?).collect()
+        })?;
+        self.count_rows(rows.len());
+        Ok(rows)
+    }
 
     fn proposal(&self, id: &ProposalId) -> Result<Option<Proposal>, StoreError> {
-        self.read(|c| {
+        let row = self.read(|c| {
             c.query_row(
                 &format!("SELECT {PROPOSAL_COLUMNS} FROM proposals WHERE proposal_id = ?1"),
                 [id.to_string()],
@@ -619,7 +793,9 @@ impl LifecycleStore for SqliteStore {
             .optional()
             .map_err(|e| sql_err(&e))?
             .transpose()
-        })
+        })?;
+        self.count_rows(usize::from(row.is_some()));
+        Ok(row)
     }
 
     fn spawns_since(&self, swarm: &SwarmId, since: WallMs) -> Result<usize, StoreError> {
@@ -635,22 +811,64 @@ impl LifecycleStore for SqliteStore {
         })
     }
 
-    fn intents(&self, swarm: &SwarmId) -> Result<Vec<Intent>, StoreError> {
+    fn open_intents(&self, swarm: &SwarmId) -> Result<Vec<Intent>, StoreError> {
+        // `intents_open` (V11) holds only non-terminal rows.
+        self.intent_query(
+            &format!(
+                "SELECT {INTENT_COLUMNS} FROM intents
+                 WHERE swarm_id = ?1 AND state NOT IN ('done', 'failed', 'cancelled')
+                 ORDER BY seq"
+            ),
+            &[&swarm.to_string()],
+        )
+    }
+
+    fn intent_max_seq(&self, swarm: &SwarmId) -> Result<Option<u64>, StoreError> {
         self.read(|c| {
-            let mut stmt = c
-                .prepare(&format!(
-                    "SELECT {INTENT_COLUMNS} FROM intents WHERE swarm_id = ?1 ORDER BY seq"
-                ))
+            let n: Option<i64> = c
+                .query_row(
+                    "SELECT MAX(seq) FROM intents WHERE swarm_id = ?1",
+                    [swarm.to_string()],
+                    |r| r.get(0),
+                )
                 .map_err(|e| sql_err(&e))?;
-            let rows = stmt
-                .query_map([swarm.to_string()], intent_from)
-                .map_err(|e| sql_err(&e))?;
-            rows.map(|r| r.map_err(|e| sql_err(&e))?).collect()
+            n.map(uint).transpose()
         })
     }
 
+    fn intents_page(
+        &self,
+        swarm: &SwarmId,
+        filter: &IntentFilter,
+        limit: usize,
+    ) -> Result<Vec<Intent>, StoreError> {
+        let before = filter.before.map(int).transpose()?;
+        let state = filter.state.map(IntentState::as_str);
+        let member = filter.member.as_ref().map(MemberId::as_str);
+        let limit = i64::try_from(limit).map_err(|_| corrupt())?;
+        // `intents_seq (swarm_id, seq)` orders the walk and seeks to the cursor.
+        let swarm = swarm.to_string();
+        let mut sql = format!("SELECT {INTENT_COLUMNS} FROM intents WHERE swarm_id = ?1");
+        let mut args: Vec<&dyn rusqlite::ToSql> = vec![&swarm];
+        if let Some(before) = &before {
+            args.push(before);
+            sql.push_str(&format!(" AND seq < ?{}", args.len()));
+        }
+        if let Some(state) = &state {
+            args.push(state);
+            sql.push_str(&format!(" AND state = ?{}", args.len()));
+        }
+        if let Some(member) = &member {
+            args.push(member);
+            sql.push_str(&format!(" AND member_id = ?{}", args.len()));
+        }
+        args.push(&limit);
+        sql.push_str(&format!(" ORDER BY seq DESC LIMIT ?{}", args.len()));
+        self.intent_query(&sql, &args)
+    }
+
     fn intent(&self, id: &IntentId) -> Result<Option<Intent>, StoreError> {
-        self.read(|c| {
+        let row = self.read(|c| {
             c.query_row(
                 &format!("SELECT {INTENT_COLUMNS} FROM intents WHERE intent_id = ?1"),
                 [id.to_string()],
@@ -659,7 +877,9 @@ impl LifecycleStore for SqliteStore {
             .optional()
             .map_err(|e| sql_err(&e))?
             .transpose()
-        })
+        })?;
+        self.count_rows(usize::from(row.is_some()));
+        Ok(row)
     }
 
     fn approved_launch(

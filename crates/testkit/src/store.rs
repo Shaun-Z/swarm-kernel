@@ -20,8 +20,8 @@ use swarm_kernel_core::ids::{
 };
 use swarm_kernel_core::ids::{HandbackId, IntentId, ProposalId};
 use swarm_kernel_core::lineage::{
-    Intent, LaunchDigests, LifecycleStore, LifecycleWrite, LineageMember, LineageState, Proposal,
-    ProposalState, SpawnHistoryRow,
+    Intent, IntentFilter, LaunchDigests, LifecycleStore, LifecycleWrite, LineageMember,
+    LineageState, Proposal, ProposalState, SpawnHistoryRow,
 };
 use swarm_kernel_core::operator::{
     Attempts, Grant, GrantId, GrantKind, OperatorStore, PassphraseRecord,
@@ -192,6 +192,9 @@ pub struct MemoryStore {
     faults: Arc<dyn FaultInjector>,
     corrupt: bool,
     t: Tables,
+    /// Lineage, proposal, intent and session rows returned by reads (P3-10b3), as
+    /// `SqliteStore` counts them.
+    rows_counter: std::sync::atomic::AtomicU64,
 }
 
 impl std::fmt::Debug for MemoryStore {
@@ -214,6 +217,7 @@ impl MemoryStore {
             faults,
             corrupt: false,
             t: Tables::default(),
+            rows_counter: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -1088,7 +1092,8 @@ impl ControlStore for MemoryStore {
     }
 
     fn session(&self, id: &SessionId) -> Result<Option<SessionRecord>, StoreError> {
-        Ok(self.read()?.sessions.get(id).cloned())
+        let row = self.read()?.sessions.get(id).cloned();
+        Ok(self.counted(row.into_iter().collect()).pop())
     }
 
     fn current_session(
@@ -1097,20 +1102,12 @@ impl ControlStore for MemoryStore {
         member: &MemberId,
     ) -> Result<Option<SessionRecord>, StoreError> {
         let t = self.read()?;
-        Ok(t.current
+        let row = t
+            .current
             .get(&(*swarm, member.clone()))
             .and_then(|id| t.sessions.get(id))
-            .cloned())
-    }
-
-    fn current_sessions(&self, swarm: &SwarmId) -> Result<Vec<SessionRecord>, StoreError> {
-        let t = self.read()?;
-        Ok(t.current
-            .iter()
-            .filter(|((s, _), _)| s == swarm)
-            .filter_map(|(_, id)| t.sessions.get(id))
-            .cloned()
-            .collect())
+            .cloned();
+        Ok(self.counted(row.into_iter().collect()).pop())
     }
 
     fn bind_session(
@@ -1629,8 +1626,22 @@ fn principal_record(t: &Tables, id: PrincipalRef, p: &Principal) -> PrincipalRec
     }
 }
 
-impl LifecycleStore for MemoryStore {
-    fn lineage(&self, swarm: &SwarmId) -> Result<Vec<LineageMember>, StoreError> {
+impl MemoryStore {
+    /// Lineage, proposal, intent and session rows returned by reads since the store
+    /// was created (P3-10b3 tests).
+    pub fn rows_read(&self) -> u64 {
+        self.rows_counter.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn counted<T>(&self, rows: Vec<T>) -> Vec<T> {
+        let n = u64::try_from(rows.len()).unwrap_or(u64::MAX);
+        self.rows_counter
+            .fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+        rows
+    }
+
+    /// Every lineage record of the Swarm, unbounded: for test assertions only.
+    pub fn all_lineage(&self, swarm: &SwarmId) -> Result<Vec<LineageMember>, StoreError> {
         Ok(self
             .read()?
             .lineage
@@ -1640,7 +1651,9 @@ impl LifecycleStore for MemoryStore {
             .collect())
     }
 
-    fn proposals(&self, swarm: &SwarmId) -> Result<Vec<Proposal>, StoreError> {
+    /// Every proposal of the Swarm by `created_at`, then ID, unbounded: for test
+    /// assertions only.
+    pub fn all_proposals(&self, swarm: &SwarmId) -> Result<Vec<Proposal>, StoreError> {
         let mut out: Vec<Proposal> = self
             .read()?
             .proposals
@@ -1656,8 +1669,101 @@ impl LifecycleStore for MemoryStore {
         Ok(out)
     }
 
+    /// Every intent of the Swarm by sequence, unbounded: for test assertions only.
+    pub fn all_intents(&self, swarm: &SwarmId) -> Result<Vec<Intent>, StoreError> {
+        let mut out: Vec<Intent> = self
+            .read()?
+            .intents
+            .values()
+            .filter(|i| &i.swarm == swarm)
+            .cloned()
+            .collect();
+        out.sort_by_key(|i| i.seq);
+        Ok(out)
+    }
+}
+
+impl LifecycleStore for MemoryStore {
+    fn live_lineage(&self, swarm: &SwarmId) -> Result<Vec<LineageMember>, StoreError> {
+        let rows = self
+            .read()?
+            .lineage
+            .iter()
+            .filter(|((s, _, _), m)| s == swarm && m.state != LineageState::Terminated)
+            .map(|(_, m)| m.clone())
+            .collect();
+        Ok(self.counted(rows))
+    }
+
+    fn latest_lineage(
+        &self,
+        swarm: &SwarmId,
+        member: &MemberId,
+    ) -> Result<Option<LineageMember>, StoreError> {
+        let row = self
+            .read()?
+            .lineage
+            .iter()
+            .filter(|((s, m, _), _)| s == swarm && m == member)
+            .max_by_key(|((_, _, g), _)| *g)
+            .map(|(_, m)| m.clone());
+        Ok(self.counted(row.into_iter().collect()).pop())
+    }
+
+    fn lineage_generations(
+        &self,
+        swarm: &SwarmId,
+        pairs: &[(MemberId, u64)],
+    ) -> Result<Vec<LineageMember>, StoreError> {
+        let t = self.read()?;
+        let rows = pairs
+            .iter()
+            .filter_map(|(m, g)| t.lineage.get(&(*swarm, m.clone(), *g)).cloned())
+            .collect();
+        Ok(self.counted(rows))
+    }
+
+    fn pending_proposals(&self, swarm: &SwarmId) -> Result<Vec<Proposal>, StoreError> {
+        let mut out: Vec<Proposal> = self
+            .read()?
+            .proposals
+            .values()
+            .filter(|p| &p.swarm == swarm && p.state == ProposalState::Pending)
+            .cloned()
+            .collect();
+        out.sort_by(|a, b| {
+            a.created_at
+                .cmp(&b.created_at)
+                .then_with(|| a.proposal_id.to_string().cmp(&b.proposal_id.to_string()))
+        });
+        Ok(self.counted(out))
+    }
+
+    fn proposals_page(
+        &self,
+        swarm: &SwarmId,
+        state: Option<ProposalState>,
+        before: Option<(WallMs, &str)>,
+        limit: usize,
+    ) -> Result<Vec<Proposal>, StoreError> {
+        let mut out: Vec<(u64, String, Proposal)> = self
+            .read()?
+            .proposals
+            .values()
+            .filter(|p| &p.swarm == swarm && state.is_none_or(|s| s == p.state))
+            .map(|p| (p.created_at.0, p.proposal_id.to_string(), p.clone()))
+            .filter(|(at, id, _)| {
+                before.is_none_or(|(b_at, b_id)| (*at, id.as_str()) < (b_at.0, b_id))
+            })
+            .collect();
+        out.sort_by(|a, b| (b.0, &b.1).cmp(&(a.0, &a.1)));
+        out.truncate(limit);
+        Ok(self.counted(out.into_iter().map(|(_, _, p)| p).collect()))
+    }
+
     fn proposal(&self, id: &ProposalId) -> Result<Option<Proposal>, StoreError> {
-        Ok(self.read()?.proposals.get(id).cloned())
+        let row = self.read()?.proposals.get(id).cloned();
+        Ok(self.counted(row.into_iter().collect()).pop())
     }
 
     fn spawns_since(&self, swarm: &SwarmId, since: WallMs) -> Result<usize, StoreError> {
@@ -1669,20 +1775,57 @@ impl LifecycleStore for MemoryStore {
             .count())
     }
 
-    fn intents(&self, swarm: &SwarmId) -> Result<Vec<Intent>, StoreError> {
+    fn open_intents(&self, swarm: &SwarmId) -> Result<Vec<Intent>, StoreError> {
+        let mut out: Vec<Intent> = self
+            .read()?
+            .intents
+            .values()
+            .filter(|i| &i.swarm == swarm && !i.state.is_terminal())
+            .cloned()
+            .collect();
+        out.sort_by_key(|i| i.seq);
+        Ok(self.counted(out))
+    }
+
+    fn intent_max_seq(&self, swarm: &SwarmId) -> Result<Option<u64>, StoreError> {
+        Ok(self
+            .read()?
+            .intents
+            .values()
+            .filter(|i| &i.swarm == swarm)
+            .map(|i| i.seq)
+            .max())
+    }
+
+    fn intents_page(
+        &self,
+        swarm: &SwarmId,
+        filter: &IntentFilter,
+        limit: usize,
+    ) -> Result<Vec<Intent>, StoreError> {
         let mut out: Vec<Intent> = self
             .read()?
             .intents
             .values()
             .filter(|i| &i.swarm == swarm)
+            .filter(|i| filter.before.is_none_or(|b| i.seq < b))
+            .filter(|i| filter.state.is_none_or(|s| s == i.state))
+            .filter(|i| {
+                filter
+                    .member
+                    .as_ref()
+                    .is_none_or(|m| i.member.as_ref() == Some(m))
+            })
             .cloned()
             .collect();
-        out.sort_by_key(|i| i.seq);
-        Ok(out)
+        out.sort_by_key(|i| std::cmp::Reverse(i.seq));
+        out.truncate(limit);
+        Ok(self.counted(out))
     }
 
     fn intent(&self, id: &IntentId) -> Result<Option<Intent>, StoreError> {
-        Ok(self.read()?.intents.get(id).cloned())
+        let row = self.read()?.intents.get(id).cloned();
+        Ok(self.counted(row.into_iter().collect()).pop())
     }
 
     fn approved_launch(

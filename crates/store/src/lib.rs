@@ -258,6 +258,9 @@ pub struct SqliteStore {
     conn: Connection,
     faults: Arc<dyn FaultInjector>,
     path: PathBuf,
+    /// Lifecycle rows (lineage, proposals, intents) returned by reads since open,
+    /// so tests can show that reads stay bounded (P3-10b3).
+    rows_counter: std::sync::atomic::AtomicU64,
 }
 
 impl std::fmt::Debug for SqliteStore {
@@ -381,7 +384,12 @@ impl SqliteStore {
         check_files(&path)?;
         create_owner_only(&path)?;
         let conn = Connection::open(&path).map_err(|e| OpenError::from(sql_err(&e)))?;
-        let mut store = Self { conn, faults, path };
+        let mut store = Self {
+            conn,
+            faults,
+            path,
+            rows_counter: std::sync::atomic::AtomicU64::new(0),
+        };
         store.configure()?;
         store.migrate(migrate)?;
         store.integrity()?;
@@ -1432,7 +1440,7 @@ impl ControlStore for SqliteStore {
     }
 
     fn session(&self, id: &SessionId) -> Result<Option<SessionRecord>, StoreError> {
-        self.read(|c| {
+        let row = self.read(|c| {
             c.query_row(
                 &format!("SELECT {SESSION_COLUMNS} FROM sessions WHERE session_id = ?1"),
                 [id.to_string()],
@@ -1441,7 +1449,9 @@ impl ControlStore for SqliteStore {
             .optional()
             .map_err(|e| sql_err(&e))?
             .transpose()
-        })
+        })?;
+        self.count_rows(usize::from(row.is_some()));
+        Ok(row)
     }
 
     fn current_session(
@@ -1449,23 +1459,9 @@ impl ControlStore for SqliteStore {
         swarm: &SwarmId,
         member: &MemberId,
     ) -> Result<Option<SessionRecord>, StoreError> {
-        self.read(|c| current_session_of(c, swarm, member))
-    }
-
-    fn current_sessions(&self, swarm: &SwarmId) -> Result<Vec<SessionRecord>, StoreError> {
-        self.read(|c| {
-            let mut stmt = c
-                .prepare(&format!(
-                    "SELECT {SESSION_COLUMNS} FROM sessions s WHERE swarm_id = ?1 AND epoch =
-                       (SELECT MAX(epoch) FROM sessions t WHERE t.swarm_id = s.swarm_id AND t.member = s.member)
-                     ORDER BY member"
-                ))
-                .map_err(|e| sql_err(&e))?;
-            let rows = stmt
-                .query_map([swarm.to_string()], session_record)
-                .map_err(|e| sql_err(&e))?;
-            rows.map(|r| r.map_err(|e| sql_err(&e))?).collect()
-        })
+        let row = self.read(|c| current_session_of(c, swarm, member))?;
+        self.count_rows(usize::from(row.is_some()));
+        Ok(row)
     }
 
     fn bind_session(
@@ -2014,6 +2010,21 @@ pub fn create_v9_database(dir: &Path) -> Result<PathBuf, StoreError> {
         conn.execute_batch(migration).map_err(|e| sql_err(&e))?;
     }
     conn.execute_batch("PRAGMA user_version=9")
+        .map_err(|e| sql_err(&e))?;
+    Ok(path)
+}
+
+/// Creates `<dir>/ledger.sqlite3` with exactly the v10 schema (the last before the
+/// bounded-read partial indexes), for migration tests. Test fixtures only.
+#[cfg(feature = "test-fixtures")]
+pub fn create_v10_database(dir: &Path) -> Result<PathBuf, StoreError> {
+    let path = dir.join(DB_FILE);
+    create_owner_only(&path).map_err(|_| StoreError::Unavailable)?;
+    let conn = Connection::open(&path).map_err(|e| sql_err(&e))?;
+    for migration in schema::MIGRATIONS.get(..10).unwrap_or_default() {
+        conn.execute_batch(migration).map_err(|e| sql_err(&e))?;
+    }
+    conn.execute_batch("PRAGMA user_version=10")
         .map_err(|e| sql_err(&e))?;
     Ok(path)
 }

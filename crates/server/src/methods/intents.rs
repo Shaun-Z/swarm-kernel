@@ -14,8 +14,8 @@ use swarm_kernel_core::authority::{AuthorityRecord, Placement};
 use swarm_kernel_core::error::{KernelError, Reason};
 use swarm_kernel_core::ids::{IntentId, MemberId, ReplayKey, SwarmId};
 use swarm_kernel_core::lineage::{
-    INTENT_TTL_MS, Intent, IntentKind, IntentOrigin, IntentState, IntentUpsert, LaunchDigests,
-    LifecycleWrite, LineageState, MAX_INTENTS_PER_SWARM, PlacementWrite, SessionPin,
+    INTENT_TTL_MS, Intent, IntentFilter, IntentKind, IntentOrigin, IntentState, IntentUpsert,
+    LaunchDigests, LifecycleWrite, LineageState, MAX_INTENTS_PER_SWARM, PlacementWrite, SessionPin,
     SettlementReason, exempt_gate_closed,
 };
 use swarm_kernel_core::policy::Policy;
@@ -216,7 +216,8 @@ impl<S: Store> Service<S> {
         if ended.is_empty() {
             return Ok(());
         }
-        let stored = self.store.intents(&write.swarm)?;
+        // Only pending intents are cancelled: the open ones are enough (P3-10b3).
+        let stored = self.store.open_intents(&write.swarm)?;
         let now = write.at;
         // Bounded: every pass cancels at least one stored `pending` intent or ends,
         // so there are at most as many passes as open intents in the Swarm (1,024
@@ -305,6 +306,20 @@ impl<S: Store> Service<S> {
         Ok((intent, record))
     }
 
+    /// A policy member or a lineage member with any retained generation, live or
+    /// terminated (the `not_found` / `revision_mismatch` split of reset and
+    /// placement). A live member needs no read; otherwise one indexed point read.
+    fn known_member(
+        &self,
+        swarm: &SwarmId,
+        members: &Members,
+        member: &MemberId,
+    ) -> Result<bool, KernelError> {
+        Ok(members.policy.member(member).is_some()
+            || members.latest.contains_key(member)
+            || (members.kernel && self.latest_lineage(swarm, member)?.is_some()))
+    }
+
     /// The member's current session and generation for an intent that acts on it:
     /// a policy member, or an `active` lineage member whose session is of its active
     /// generation. `None` when it has no such session.
@@ -367,7 +382,7 @@ impl<S: Store> Service<S> {
         let current = self.attachments.by_swarm.get(swarm).map(|a| a.epoch);
         let stale: Vec<Intent> = self
             .store
-            .intents(swarm)?
+            .open_intents(swarm)?
             .into_iter()
             .filter(|i| {
                 i.state == IntentState::Dispatching && i.lease.map(|l| l.driver_epoch) != current
@@ -462,7 +477,7 @@ impl<S: Store> Service<S> {
                     (IntentKind::Workspace, Some(placement)) => {
                         let placement = placement_core(placement);
                         // Dependents carry the new placement (§14.7).
-                        for d in self.store.intents(&i.swarm)? {
+                        for d in self.store.open_intents(&i.swarm)? {
                             if d.state == IntentState::Pending
                                 && d.depends_on.contains(&i.intent_id)
                             {
@@ -670,20 +685,16 @@ impl<S: Store> Service<S> {
             }
         };
         let policy_revision = self.store.policy(&swarm)?.map_or(0, |r| r.revision);
-        let mut rows: Vec<Intent> = self
-            .store
-            .intents(&swarm)?
-            .into_iter()
-            .filter(|i| p.state.as_ref().is_none_or(|s| s.0 == i.state))
-            .filter(|i| {
-                p.member_id
-                    .as_ref()
-                    .is_none_or(|m| i.member.as_ref() == Some(&m.0))
-            })
-            .filter(|i| before.is_none_or(|b| i.seq < b))
-            .collect();
-        // Newest first.
-        rows.sort_by_key(|i| std::cmp::Reverse(i.seq));
+        // Newest first; one row past the page shows whether another follows
+        // (P3-10b3: the store reads one page, not the history).
+        let filter = IntentFilter {
+            state: p.state.as_ref().map(|s| s.0),
+            member: p.member_id.as_ref().map(|m| m.0.clone()),
+            before,
+        };
+        let mut rows: Vec<Intent> =
+            self.store
+                .intents_page(&swarm, &filter, limit.saturating_add(1))?;
         let more = rows.len() > limit;
         rows.truncate(limit);
         let next_cursor = match (more, rows.last()) {
@@ -714,7 +725,7 @@ impl<S: Store> Service<S> {
         let record = self.kernel_record(&swarm)?;
         let members = self.members(&swarm)?.ok_or_else(not_found)?;
         let member = p.member_id.0.clone();
-        if members.policy.member(&member).is_none() && !members.latest.contains_key(&member) {
+        if !self.known_member(&swarm, &members, &member)? {
             return Err(not_found());
         }
         let (session, generation) = self.current_of(&swarm, &members, &member)?;
@@ -725,7 +736,7 @@ impl<S: Store> Service<S> {
             .store
             .approved_launch(&swarm, &member, generation.unwrap_or(0))?
             .ok_or_else(|| refused(Reason::LaunchUnknown))?;
-        let intents = self.store.intents(&swarm)?;
+        let intents = self.store.open_intents(&swarm)?;
         if replay_in_use(&intents, &p.replay_key.0) {
             return Err(refused(Reason::ReplayKeyInUse));
         }
@@ -739,7 +750,8 @@ impl<S: Store> Service<S> {
         spec.generation = generation;
         spec.expected_session = Some(pin(&session));
         spec.launch = Some(launch);
-        let intent = self.issue(spec, swarm, next_seq(&intents)?, now)?;
+        let seq = next_seq(self.store.intent_max_seq(&swarm)?)?;
+        let intent = self.issue(spec, swarm, seq, now)?;
         let result = to_object(&MemberResetResult {
             intent_id: Str(intent.intent_id),
         })?;
@@ -783,7 +795,7 @@ impl<S: Store> Service<S> {
             return Err(refused(Reason::RevisionMismatch));
         }
         let members = self.members(&swarm)?.ok_or_else(not_found)?;
-        let intents = self.store.intents(&swarm)?;
+        let intents = self.store.open_intents(&swarm)?;
         let placement = placement_core(&p.placement);
         let mut seen_members = BTreeSet::new();
         let mut seen_keys = BTreeSet::new();
@@ -793,7 +805,7 @@ impl<S: Store> Service<S> {
             if !seen_members.insert(member.clone()) || !seen_keys.insert(e.replay_key.0.clone()) {
                 return Err(invalid("rebind names a member or replay_key twice"));
             }
-            if members.policy.member(&member).is_none() && !members.latest.contains_key(&member) {
+            if !self.known_member(&swarm, &members, &member)? {
                 return Err(not_found());
             }
             let (session, generation) = self.current_of(&swarm, &members, &member)?;
@@ -811,7 +823,7 @@ impl<S: Store> Service<S> {
             return Err(self.busy());
         }
         let mut write = LifecycleWrite::new(swarm, now, record.lineage_revision);
-        let mut seq = next_seq(&intents)?;
+        let mut seq = next_seq(self.store.intent_max_seq(&swarm)?)?;
         for (member, generation, session, replay_key) in planned {
             let mut spec = Spec::new(IntentKind::Rebind, IntentOrigin::Placement, replay_key);
             spec.member = Some(member);
@@ -896,10 +908,15 @@ impl<S: Store> Service<S> {
         }
         // 2. Each entry against the current sessions and the new policy.
         let current_policy = members.map(|m| m.policy.clone());
-        let mut sessions: BTreeMap<MemberId, SessionRecord> = BTreeMap::new();
-        for s in self.store.current_sessions(&swarm)? {
-            sessions.insert(s.member.clone(), s);
-        }
+        // Only current policy members' sessions are consulted (both uses below), so
+        // only theirs are read, one point read each (P3-10b3).
+        let sessions: BTreeMap<MemberId, SessionRecord> = match &current_policy {
+            Some(c) => {
+                let ids: Vec<MemberId> = c.members().map(|m| m.id.clone()).collect();
+                self.current_sessions_of(&swarm, &ids)?
+            }
+            None => BTreeMap::new(),
+        };
         let in_current = |id: &MemberId| {
             current_policy
                 .as_ref()
@@ -944,7 +961,7 @@ impl<S: Store> Service<S> {
             }
         }
         // 4. Busy members, replay keys in use, caps.
-        let intents = self.store.intents(&swarm)?;
+        let intents = self.store.open_intents(&swarm)?;
         let closing: BTreeSet<IntentId> =
             write.intents.iter().map(|u| u.intent.intent_id).collect();
         let open: Vec<&Intent> = intents
@@ -982,7 +999,7 @@ impl<S: Store> Service<S> {
             return Err(self.busy());
         }
         // 5. Issue: workspace, publication, then the entries in plan order.
-        let mut seq = next_seq(&intents)?;
+        let mut seq = next_seq(self.store.intent_max_seq(&swarm)?)?;
         if let Some(max) = pending_new.iter().map(|i| i.seq).max() {
             seq = seq.max(max.checked_add(1).ok_or(KernelError::Internal)?);
         }
@@ -1093,8 +1110,8 @@ impl<S: Store> Service<S> {
         now: WallMs,
     ) -> Result<(), KernelError> {
         let old = pin(previous);
-        let intents = self.store.intents(&write.swarm)?;
-        let mut seq = next_seq(&intents)?;
+        let intents = self.store.open_intents(&write.swarm)?;
+        let mut seq = next_seq(self.store.intent_max_seq(&write.swarm)?)?;
         for i in &intents {
             if i.intent_id == *completing || !i.is_open() || i.expected_session != Some(old) {
                 continue;

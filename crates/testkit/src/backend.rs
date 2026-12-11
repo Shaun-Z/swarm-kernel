@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use swarm_kernel_core::authority::{AuthorityRecord, TransitionRecord};
 use swarm_kernel_core::ids::{MemberId, SwarmId};
+use swarm_kernel_core::lineage::{Intent, LineageMember, Proposal};
 use swarm_kernel_core::traits::{
     DeliveryRecord, FaultInjector, OperationRecord, PolicyRecord, SessionRecord, SwarmRecord,
     WallMs,
@@ -73,6 +74,16 @@ pub trait FixtureStore: Store + Sized {
     ) -> Result<(), String>;
     /// Every grant, consumed or not, in issue order.
     fn all_grants(&self) -> Result<Vec<swarm_kernel_core::operator::Grant>, String>;
+    /// Every lineage record of the Swarm, terminated or not (assertions only; the
+    /// service reads are bounded, P3-10b3).
+    fn all_lineage(&self, swarm: &SwarmId) -> Result<Vec<LineageMember>, String>;
+    /// Every intent of the Swarm in issue order (assertions only).
+    fn all_intents(&self, swarm: &SwarmId) -> Result<Vec<Intent>, String>;
+    /// Every proposal of the Swarm by `created_at`, then ID (assertions only).
+    fn all_proposals(&self, swarm: &SwarmId) -> Result<Vec<Proposal>, String>;
+    /// Lineage, proposal, intent and session rows the store reads have returned
+    /// since creation or reopen (P3-10b3 bounded-read checks).
+    fn rows_read(&self) -> u64;
     /// The backend's failpoint for a SQLite write point name: the point itself, or
     /// for the memory store the write method it belongs to (any fault inside a
     /// memory transaction rolls all of it back). `None` for unknown names.
@@ -119,6 +130,18 @@ fn sql_point(name: &str) -> Option<&'static str> {
 }
 
 impl FixtureStore for MemoryStore {
+    fn all_lineage(&self, swarm: &SwarmId) -> Result<Vec<LineageMember>, String> {
+        MemoryStore::all_lineage(self, swarm).map_err(|e| e.to_string())
+    }
+    fn all_intents(&self, swarm: &SwarmId) -> Result<Vec<Intent>, String> {
+        MemoryStore::all_intents(self, swarm).map_err(|e| e.to_string())
+    }
+    fn all_proposals(&self, swarm: &SwarmId) -> Result<Vec<Proposal>, String> {
+        MemoryStore::all_proposals(self, swarm).map_err(|e| e.to_string())
+    }
+    fn rows_read(&self) -> u64 {
+        MemoryStore::rows_read(self)
+    }
     fn seed_grant(&mut self, g: &swarm_kernel_core::operator::Grant) -> Result<(), String> {
         MemoryStore::seed_grant(self, g).map_err(|e| e.to_string())
     }
@@ -284,6 +307,18 @@ fn err(e: impl std::fmt::Display) -> String {
 }
 
 impl FixtureStore for SqliteStore {
+    fn all_lineage(&self, swarm: &SwarmId) -> Result<Vec<LineageMember>, String> {
+        SqliteStore::all_lineage(self, swarm).map_err(err)
+    }
+    fn all_intents(&self, swarm: &SwarmId) -> Result<Vec<Intent>, String> {
+        SqliteStore::all_intents(self, swarm).map_err(err)
+    }
+    fn all_proposals(&self, swarm: &SwarmId) -> Result<Vec<Proposal>, String> {
+        SqliteStore::all_proposals(self, swarm).map_err(err)
+    }
+    fn rows_read(&self) -> u64 {
+        SqliteStore::rows_read(self)
+    }
     fn seed_grant(&mut self, g: &swarm_kernel_core::operator::Grant) -> Result<(), String> {
         SqliteStore::seed_grant(self, g).map_err(err)
     }

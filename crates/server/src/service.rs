@@ -112,6 +112,8 @@ pub fn operation_digest(params: &Params) -> Option<[u8; 32]> {
 /// Occupancy a driver reported for a current session.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Occupancy {
+    /// The session's Swarm, so a lease reads only its own Swarm's entries.
+    pub swarm: SwarmId,
     pub epoch: Epoch,
     pub state: OccupancyState,
     /// Set by a `handed_off` report, not by the driver's occupancy report: the
@@ -560,16 +562,47 @@ impl<S: Store> Service<S> {
 
     /// Members with a current session; on a `kernel` Swarm only sessions of an
     /// `active` lineage generation count (SPEC §14.3).
+    ///
+    /// Only policy members and live lineage members are read, one indexed point
+    /// read each (P3-10b3): liveness is asked only of members of the effective
+    /// membership ([`authorize`](swarm_kernel_core::authz::authorize) resolves a
+    /// member before its liveness), so other members' sessions never mattered.
+    /// Without a committed policy no member is live; every caller requires a
+    /// policy first.
     pub(crate) fn live(&mut self, swarm: &SwarmId) -> Result<Live, KernelError> {
-        let members = self.members(swarm)?;
-        Ok(Live(
-            self.store
-                .current_sessions(swarm)?
-                .into_iter()
-                .filter(|s| members.as_ref().is_none_or(|m| m.owns(s)))
-                .map(|s| s.member)
-                .collect(),
-        ))
+        let Some(members) = self.members(swarm)? else {
+            return Ok(Live(BTreeSet::new()));
+        };
+        let ids: Vec<MemberId> = members
+            .policy
+            .members()
+            .map(|m| m.id.clone())
+            .chain(members.latest.keys().cloned())
+            .collect();
+        let mut live = BTreeSet::new();
+        for id in ids {
+            if let Some(s) = self.store.current_session(swarm, &id)?
+                && members.owns(&s)
+            {
+                live.insert(id);
+            }
+        }
+        Ok(Live(live))
+    }
+
+    /// The current sessions of `ids` (one indexed point read each), by member.
+    pub(crate) fn current_sessions_of<'a>(
+        &self,
+        swarm: &SwarmId,
+        ids: impl IntoIterator<Item = &'a MemberId>,
+    ) -> Result<BTreeMap<MemberId, SessionRecord>, KernelError> {
+        let mut out = BTreeMap::new();
+        for id in ids {
+            if let Some(s) = self.store.current_session(swarm, id)? {
+                out.insert(id.clone(), s);
+            }
+        }
+        Ok(out)
     }
 
     /// Resolves a session reference attested by a driver (SPEC §7.1): unknown, in

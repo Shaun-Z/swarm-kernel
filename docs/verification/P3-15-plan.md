@@ -155,3 +155,15 @@ requires a fix or an explicit Lead acceptance with a hard prerequisite before
 wiring). The verifier changed no production code; the scratch reproduction for
 R-P3-15-2 is not part of the frozen 17-case candidate.
 
+### Gate-integrity note (Lead #1577/#1579)
+
+The verifier snapshots for P3-15 were populated with `cp -p` from the
+development worktree, so they were exposed to shared-`CARGO_TARGET_DIR` artifact
+reuse by mtime. No anomaly was observed: the counts and behaviour matched the
+frozen bytes, and the vectors and parity expectations held. These runs are
+recorded as **mtime-exposed (`cp -p`), consistent evidence, not re-gated**; every
+merged commit also passed the Lead's merge gate, which used a fresh worktree,
+plain `cp` and a `touch` of the tracked files before the first cargo command.
+From P3-10b3 on, verifier snapshots use a fresh `git worktree add`, plain `cp`,
+`git ls-files -z kernel | xargs -0 touch` plus the candidate files, logged with
+`touch` and `git status` before the first cargo command.

@@ -430,13 +430,48 @@ impl<S: Store> Service<S> {
 
     /// The lease-relevant state of one swarm, or `None` without a policy.
     fn swarm_view(&mut self, swarm: SwarmId) -> Result<Option<SwarmView>, KernelError> {
-        let Some(members) = self.members(&swarm)? else {
+        let Some(mut members) = self.members(&swarm)? else {
             return Ok(None);
         };
-        let sessions = self.store.current_sessions(&swarm)?;
         let live = self.live(&swarm)?;
         let open = [DeliveryState::Queued, DeliveryState::Dispatching];
         let pending = self.store.deliveries_in(&swarm, &open)?;
+        // The current sessions a lease consults (P3-10b3): the pending recipients'
+        // (lease targets, and the `dispatching` holds) and those this Swarm's
+        // occupancy reports mark busy (the provider counts). No other current
+        // session is a target or occupied, so none other is read.
+        let recipients: BTreeSet<MemberId> = pending.iter().map(|d| d.recipient.clone()).collect();
+        let mut by_id: BTreeMap<SessionId, SessionRecord> = self
+            .current_sessions_of(&swarm, &recipients)?
+            .into_values()
+            .map(|s| (s.session_id, s))
+            .collect();
+        let reported: Vec<SessionId> = self
+            .occupancy
+            .iter()
+            .filter(|(id, o)| o.swarm == swarm && o.busy() && !by_id.contains_key(*id))
+            .map(|(id, _)| *id)
+            .collect();
+        for id in reported {
+            let current = match self.store.session(&id)? {
+                Some(s) => self
+                    .store
+                    .current_session(&swarm, &s.member)?
+                    .filter(|c| c.session_id == id),
+                None => None,
+            };
+            match current {
+                Some(c) => {
+                    by_id.insert(id, c);
+                }
+                // Sessions are never rebound under the same ID, so a report for a
+                // session that is no longer current can never match again.
+                None => {
+                    self.occupancy.remove(&id);
+                }
+            }
+        }
+        let sessions: Vec<SessionRecord> = by_id.into_values().collect();
         let mut occupied: BTreeSet<SessionId> = sessions
             .iter()
             .filter(|s| {
@@ -461,6 +496,18 @@ impl<S: Store> Service<S> {
         {
             if let Some(s) = sessions.iter().find(|s| s.member == d.recipient) {
                 occupied.insert(s.session_id);
+            }
+        }
+        // A terminated lineage member's occupied session still counts against its
+        // provider; `members()` reads live generations only, so its provider comes
+        // from one point read of its latest generation (P3-10b3).
+        if members.kernel {
+            for s in sessions.iter().filter(|s| occupied.contains(&s.session_id)) {
+                if members.provider(&s.member).is_none()
+                    && let Some(m) = self.latest_lineage(&swarm, &s.member)?
+                {
+                    members.retired.insert(s.member.clone(), m.provider);
+                }
             }
         }
         let mut lanes = BTreeMap::new();
@@ -565,6 +612,7 @@ impl<S: Store> Service<S> {
             self.occupancy.insert(
                 s.session_id,
                 Occupancy {
+                    swarm: s.swarm,
                     epoch: s.epoch,
                     state: swarm_kernel_proto::wire::OccupancyState::Running,
                     held: true,
@@ -611,6 +659,7 @@ impl<S: Store> Service<S> {
                 Some(s) => updates.push((
                     s.session_id,
                     Occupancy {
+                        swarm: s.swarm,
                         epoch: s.epoch,
                         state: e.state,
                         held: false,

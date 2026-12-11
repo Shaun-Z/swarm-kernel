@@ -693,13 +693,55 @@ impl LifecycleWrite {
     }
 }
 
+/// The `intent.list` filter of [`LifecycleStore::intents_page`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct IntentFilter {
+    pub state: Option<IntentState>,
+    pub member: Option<MemberId>,
+    /// Only intents with a lower sequence number (the page cursor).
+    pub before: Option<u64>,
+}
+
 /// Lineage, proposals, spawn history and intents (§14.4–§14.7). Reads see only
 /// committed writes; [`LifecycleStore::commit_lifecycle`] is one transaction.
+///
+/// Every read is bounded independently of retained history (P3-10b3, Lead task
+/// #1543): terminated generations, decided proposals and settled intents stay for
+/// 30 days, so no read returns all of them.
 pub trait LifecycleStore {
-    /// Every lineage record of the Swarm (all generations), by member and generation.
-    fn lineage(&self, swarm: &SwarmId) -> Result<Vec<LineageMember>, crate::traits::StoreError>;
-    /// Every proposal of the Swarm.
-    fn proposals(&self, swarm: &SwarmId) -> Result<Vec<Proposal>, crate::traits::StoreError>;
+    /// The non-terminated lineage records of the Swarm (at most one per member, its
+    /// latest generation; at most `MAX_LINEAGE`), by member.
+    fn live_lineage(
+        &self,
+        swarm: &SwarmId,
+    ) -> Result<Vec<LineageMember>, crate::traits::StoreError>;
+    /// The latest generation of `member`, terminated or not.
+    fn latest_lineage(
+        &self,
+        swarm: &SwarmId,
+        member: &MemberId,
+    ) -> Result<Option<LineageMember>, crate::traits::StoreError>;
+    /// The lineage records of exactly these (member, generation) pairs that exist.
+    fn lineage_generations(
+        &self,
+        swarm: &SwarmId,
+        pairs: &[(MemberId, u64)],
+    ) -> Result<Vec<LineageMember>, crate::traits::StoreError>;
+    /// The `pending` proposals of the Swarm (at most `MAX_PENDING_PROPOSALS`).
+    fn pending_proposals(
+        &self,
+        swarm: &SwarmId,
+    ) -> Result<Vec<Proposal>, crate::traits::StoreError>;
+    /// At most `limit` proposals of the Swarm, newest first (`created_at`, then
+    /// proposal ID text, both descending), strictly after `before` in that order
+    /// when given, filtered by state when given (`member.proposals`).
+    fn proposals_page(
+        &self,
+        swarm: &SwarmId,
+        state: Option<ProposalState>,
+        before: Option<(WallMs, &str)>,
+        limit: usize,
+    ) -> Result<Vec<Proposal>, crate::traits::StoreError>;
     fn proposal(&self, id: &ProposalId) -> Result<Option<Proposal>, crate::traits::StoreError>;
     /// Automatic admissions at or after `since`.
     fn spawns_since(
@@ -707,8 +749,19 @@ pub trait LifecycleStore {
         swarm: &SwarmId,
         since: WallMs,
     ) -> Result<usize, crate::traits::StoreError>;
-    /// Every intent of the Swarm, in issue order.
-    fn intents(&self, swarm: &SwarmId) -> Result<Vec<Intent>, crate::traits::StoreError>;
+    /// The non-terminal intents of the Swarm, in issue order (bounded by the §14.7
+    /// caps and the exempt-intent gate: at most `MAX_OPEN_INTENTS`).
+    fn open_intents(&self, swarm: &SwarmId) -> Result<Vec<Intent>, crate::traits::StoreError>;
+    /// The highest issue sequence number of the Swarm, if it has any intent.
+    fn intent_max_seq(&self, swarm: &SwarmId) -> Result<Option<u64>, crate::traits::StoreError>;
+    /// At most `limit` intents of the Swarm, newest first, below sequence `before`
+    /// when given, filtered by state and member when given (`intent.list`).
+    fn intents_page(
+        &self,
+        swarm: &SwarmId,
+        filter: &IntentFilter,
+        limit: usize,
+    ) -> Result<Vec<Intent>, crate::traits::StoreError>;
     fn intent(&self, id: &IntentId) -> Result<Option<Intent>, crate::traits::StoreError>;
     fn approved_launch(
         &self,

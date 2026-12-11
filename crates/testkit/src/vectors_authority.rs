@@ -54,7 +54,8 @@
 //!   `result_fields` (subset), `result_has` / `result_absent` (keys), `same_result_as`
 //!   (another step's result), `swarm_ids` (`swarm.list` order), `leases` (leased
 //!   delivery IDs in order), `events` (the names of the events routed with a
-//!   successful reply, in order).
+//!   successful reply, in order), `rows_read_at_most` (the lineage,
+//!   proposal, intent and session rows the step's store reads returned; P3-10b3).
 //! - `authority: {swarm_id: partial record}` read back from the store at the end.
 //! - `audit_counts: {kind: n}` and `delivery_states: {delivery_id: partial state}`.
 //! - `handback_counts: {step: {lineage?, intents?, deliveries?}}`: the stored item
@@ -393,7 +394,7 @@ fn error_of<'a>(r: &'a Response, what: &str) -> Result<&'a ErrorWire, String> {
 
 fn check_step(w: &Value, r: &Response, results: &BTreeMap<String, Map<String, Value>>) -> R {
     let e = Expect::new(w)?;
-    e.ignore(&["name"]);
+    e.ignore(&["name", "rows_read_at_most"]);
     if let Some(want) = e.bool("closed") {
         check("closed", r.closed, want)?;
     }
@@ -713,10 +714,26 @@ fn run_one<S: FixtureStore>(
             };
             continue;
         }
+        let rows_before = runner.h.service.store().rows_read();
         let r = runner
             .request(step, &results)
             .map_err(|m| format!("{name}: {m}"))?;
         if let Some(w) = want.get(name) {
+            // `rows_read_at_most: n`: the step's lineage, proposal, intent and
+            // session reads returned at most `n` rows (P3-10b3 bounded reads; a
+            // row count, not timing).
+            if let Some(max) = w.get("rows_read_at_most") {
+                let max = max.as_u64().ok_or(format!("{name}: rows_read_at_most"))?;
+                let read = runner
+                    .h
+                    .service
+                    .store()
+                    .rows_read()
+                    .saturating_sub(rows_before);
+                if read > max {
+                    return Err(format!("{name}: rows read {read}, expected at most {max}"));
+                }
+            }
             check_step(w, &r, &results).map_err(|m| format!("{name}: {m}"))?;
         }
         if let Some(map) = r.ok() {

@@ -1,9 +1,9 @@
-# P3-10 verification plan — switch to kernel (10a), to native (10b), bounded exempt intents (10b2), offline (10c)
+# P3-10 verification plan — switch to kernel (10a), to native (10b), bounded exempt intents (10b2), bounded reads (10b3), offline (10c)
 
 Independent plan for P3-10 (Lead #1388; rulings #1387; SPEC §14.9, §12.5 and
 §14.11; the switch inventory; threat-model entries ATK-019–ATK-042). 10a is
-verified first; 10b, its bounded follow-up 10b2 (ruling #1509) and 10c follow.
-This is the verifier's plan, not an implementation.
+verified first; then its bounded follow-ups 10b2 (ruling #1509) and 10b3
+(#1545/#1546), then 10c. This is the verifier's plan, not an implementation.
 
 ## 0. Rulings #1387 that the plan verifies
 
@@ -325,6 +325,72 @@ before 10c.
 - Regression: the 10b vectors, the 9a/9b expectations and the full workspace
   gate stay unchanged.
 
+## 2.7 P3-10b3 — bounded reads (lineage, latest, intents, proposals, sessions)
+
+A separate step after 10b2 (rulings #1545/#1546; verifier REPORT #1539). It is
+behaviour-identical except for one grants check, and it removes the unbounded
+scans that make a retained generation an availability risk.
+
+### 2.7.1 The five reads
+
+- **lineage**: the downgrade begin/commit and `members()` must not load every
+  retained generation. `members()` needs the live (non-terminated) rows plus
+  the policy; generation numbering needs one keyed lookup; the downgrade needs
+  the live rows plus exactly the `(member_id, generation)` pairs the frozen
+  entries reference (≤ 1,791), fetched by key.
+- **latest per member**: one row per member (the highest generation), not every
+  generation.
+- **intents**: hot paths read the open ones only (≤ 1,791); terminal ones are
+  read by the list and hand-back paths, paged.
+- **proposals**: hot paths read the pending ones only (bounded by the proposal
+  caps); decided ones by the list path.
+- **current_sessions**: the current rows only. A terminated member's occupied
+  session must still count in occupancy and concurrency exactly as before.
+- Storage: V11 adds partial indexes for these predicates and a store row
+  counter backs the runner directive. The counter is diagnostic only: no wire
+  field, no audit, no result change.
+
+### 2.7.2 The one behaviour change
+
+- The `to: native` begin's 8 KiB grants check now covers the live rows plus the
+  terminated generations that open intents reference, not every terminated row.
+  A terminated over-cap generation no longer refuses a begin unless an open
+  intent references it; with a reference it refuses `invalid_params` naming the
+  member and generation, and nothing is frozen. A live over-cap row still
+  refuses.
+
+### 2.7.3 Cases
+
+- `bounded-hot-paths`: a store seeded with 10,000 terminated lineage rows (near
+  the 8 KiB grants cap), 10,000 terminal intents, 10,000 decided proposals and
+  10,000 old sessions. Each hot path — `message.send`, `driver.lease`,
+  `driver.intents`, `member.spawn`/`approve`/`reset`, `placement.change`, a plan
+  commit, `capability.check`, `swarm.status`, `message.get`/`list`,
+  `session.bind`, `member.terminate`, `intent.resolve`, `swarm.mode.begin` both
+  directions, `swarm.mode.commit` and a hand-back page — asserts
+  `lifecycle_rows_read_at_most` at a small constant. Doubling the seed does not
+  change the bound.
+- `bounded-latest`: a member with many generations: resolving it reads one row
+  for its latest, and a respawn still receives generation + 1.
+- `bounded-begin-grants`: a terminated over-cap generation with no open intent
+  reference no longer refuses a begin; the same row referenced by an open
+  intent refuses `invalid_params` naming it; a live over-cap row still refuses.
+- `bounded-counter-invisible`: the row counter changes no result, no wire field
+  and no audit; a run with the counter on and off is identical.
+- `explain-indexes` (store test): `EXPLAIN QUERY PLAN` for each hot query shows
+  a partial-index search, not a full scan, on SQLite; the memory store maps the
+  same predicates and returns the same rows.
+- `occupancy-parity`: terminated members with occupied sessions give exactly
+  the same `driver.lease`, `swarm.status` occupancy and concurrency answers as
+  the pre-change fixture.
+- `v11-migrates`: an existing store upgrades, the partial indexes exist, and
+  the durability suite stays green.
+- `no-expectation-changes`: every existing vector and test (9a/9b, 10a, 10b,
+  10b2) passes unchanged; the only expected difference is
+  `bounded-begin-grants`.
+- `write-faults-unchanged`: the begin/commit failpoints and crash recovery are
+  unchanged (the new code is reads, plus the V11 migration).
+
 ## 3. 10c — offline `swarm downgrade` and `receipt show`/`consume`
 
 Sources: SPEC §12.5, §14.10 and §12.3/§12.4; rulings #1387 (offline
@@ -626,7 +692,25 @@ commit.
   termination settlement is untouched; the online commit that would have hit
   the old defect now never sees the state (a boundary test at the derivation).
 
-### 4.5 10c cases (CLI and store tests, not wire vectors)
+### 4.5 P3-10b3 cases (row bounds, indexes and parity; to draft with the step)
+
+- Runner: `lifecycle_rows_read_at_most: {step: n}` asserts the store's row
+  counter for that step. Use a small constant per hot path; run each case twice
+  with the seed doubled and keep the same bound.
+- Vectors/tests: `bounded-hot-paths` (one vector per path or a matrix, on both
+  stores over the seeded state), `bounded-latest` (a member with many
+  generations), `bounded-begin-grants` (the one behaviour change, three cases:
+  unreferenced terminated over-cap, referenced terminated over-cap, live
+  over-cap), `bounded-counter-invisible` (counter on/off identical), plus the
+  store tests `explain-indexes` and `v11-migrates` and the parity test
+  `occupancy-parity` (terminated occupied sessions).
+- The heavy seed is built by the store fixture (10,000 terminated lineage rows
+  with near-cap grants, 10,000 terminal intents, 10,000 decided proposals and
+  10,000 old sessions); it is a fixture state, never a wire path.
+- `no-expectation-changes`: no existing vector is edited; the full suite,
+  including the 16 switch vectors and the 9a/9b set, passes unchanged.
+
+### 4.6 10c cases (CLI and store tests, not wire vectors)
 
 The offline path is a CLI over the store, so these are integration tests on a
 temporary kernel home rather than protocol vectors. The wire-level get/consume
@@ -726,6 +810,13 @@ Passed only when:
   refuse over-bound states with `invalid_params` and the counts, writing nothing;
   the measured worst case is 20,157,763 bytes; `per_swarm` ≤ 4,096; 10b/9a/9b
   behaviour is unchanged;
+- P3-10b3 bounds the five hot reads (lineage, latest per member, intents,
+  proposals, current_sessions) with the V11 partial indexes and the row counter:
+  every hot path stays at a small constant row count over a heavily seeded
+  store, `EXPLAIN QUERY PLAN` shows index use, terminated members' occupied
+  sessions keep exact occupancy parity, the only behaviour change is the begin
+  grants check (live rows plus the terminated generations open intents
+  reference), and no other expectation changes;
 - 10c's CLI-only strict request and the `operator approve` refusal, the #1503
   check order, the offline CAS/settlement (`Service::offline_downgrade` sharing
   `plan_loss`, the hand-back writer and the digest) and the `draining_out` abort
@@ -743,3 +834,19 @@ Passed only when:
 - the full Rust and plugin gates and the vectors pass on both stores, with the
   frozen hashes and logs; residuals and unverified platforms are recorded for
   the Lead.
+
+### Gate-integrity note (Lead #1577/#1579)
+
+The verifier snapshots for 10a, 10b and 10b2 were populated with `cp -p` from
+the development worktree, so they were exposed to shared-`CARGO_TARGET_DIR`
+artifact reuse by mtime. No anomaly was observed: the counts and behaviour
+matched the frozen bytes, and the vectors and parity expectations held. The one
+confirmed stale-reuse instance is the 10b `383` count, where a verifier-local
+scratch test stayed in a reused test binary; it is corrected in the 10b
+re-verification and changed only a count. These runs are recorded as
+**mtime-exposed (`cp -p`), consistent evidence, not re-gated**; every merged
+commit also passed the Lead's merge gate, which used a fresh worktree, plain
+`cp` and a `touch` of the tracked files before the first cargo command. From
+P3-10b3 on, verifier snapshots use a fresh `git worktree add`, plain `cp`,
+`git ls-files -z kernel | xargs -0 touch` plus the candidate files, logged with
+`touch` and `git status` before the first cargo command.

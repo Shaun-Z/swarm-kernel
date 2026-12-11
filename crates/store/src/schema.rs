@@ -5,10 +5,10 @@
 
 /// The schema version this build writes. A database with a higher version was
 /// written by a newer kernel and is refused (no downgrade).
-pub const VERSION: u32 = 10;
+pub const VERSION: u32 = 11;
 
 /// Migration `n` (index `n - 1`) moves the schema from version `n - 1` to `n`.
-pub const MIGRATIONS: [&str; 10] = [V1, V2, V3, V4, V5, V6, V7, V8, V9, V10];
+pub const MIGRATIONS: [&str; 11] = [V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11];
 
 const V1: &str = r"
 CREATE TABLE counters (
@@ -647,4 +647,19 @@ CREATE TABLE handback_items (
     canonical BLOB NOT NULL,
     PRIMARY KEY (handback_id, part, seq)
 ) STRICT, WITHOUT ROWID;
+";
+
+/// Bounded lifecycle reads (P3-10b3, Lead task #1543): terminated lineage
+/// generations, decided proposals and settled intents are retained 30 days, so the
+/// per-request reads use partial indexes over the live rows only (non-terminated
+/// lineage, pending proposals, non-terminal intents). The latest generation of one
+/// member and the intent page by sequence use the existing primary key and
+/// `intents_seq`.
+const V11: &str = r"
+CREATE INDEX lineage_live ON lineage (swarm_id, member_id, generation)
+    WHERE state != 'terminated';
+CREATE INDEX proposals_pending ON proposals (swarm_id, created_at, proposal_id)
+    WHERE state = 'pending';
+CREATE INDEX intents_open ON intents (swarm_id, seq)
+    WHERE state NOT IN ('done', 'failed', 'cancelled');
 ";
