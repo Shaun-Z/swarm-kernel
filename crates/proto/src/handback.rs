@@ -8,6 +8,7 @@
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
+use swarm_kernel_core::authority::NativeMode;
 use swarm_kernel_core::ids::{
     DeliveryId, HandbackId, IntentId, MemberId, NodeId, OperationId, ProviderId, ReplayKey,
     SwarmId, TransitionId,
@@ -401,6 +402,53 @@ pub struct SwarmHandbackConsumeResult {
     pub handback_digest: Digest,
     pub consumed_at_ms: Uint53,
     pub consumer_operation_id: Str<OperationId>,
+}
+
+// ---------------------------------------------------- offline downgrade (SPEC §12.5)
+
+/// The `method` of an offline downgrade request file. Not a wire method: only
+/// `swarm-kernel swarm downgrade` reads it, and `operator approve` refuses it (no
+/// grant exists for it; Lead ruling #1504 item 1).
+pub const DOWNGRADE_METHOD: &str = "swarm.downgrade";
+
+/// The `params` of an offline downgrade request file (`schema/authority.json`
+/// `downgrade_request`, "not a wire method").
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DowngradeRequest {
+    pub swarm_id: Str<SwarmId>,
+    pub operation_id: Str<OperationId>,
+    pub native_mode: Str<NativeMode>,
+    pub expected_mode_revision: Uint53,
+    pub expected_policy_revision: Uint53,
+    pub expected_lineage_revision: Uint53,
+    pub expected_placement_revision: Uint53,
+    pub expected_driver_epoch: Uint53,
+}
+
+/// What `swarm downgrade`, `swarm receipt show` and `swarm receipt consume` print
+/// (`schema/authority.json` `handback_record`, Lead ruling #1504 item 12): the whole
+/// record, its digest and its consumption state (`null` while unconsumed).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HandbackRecordOutput {
+    /// Always 1.
+    pub format: u8,
+    pub handback: HandbackRecordWire,
+    pub handback_digest: Digest,
+    pub consumed: Option<HandbackConsumedWire>,
+}
+
+/// The receipt file `swarm downgrade` writes (SPEC §12.5 step 4).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DowngradeReceipt {
+    /// Always 1.
+    pub format: u8,
+    pub receipt_id: Str<HandbackId>,
+    pub swarm_id: Str<SwarmId>,
+    pub operation_id: Str<OperationId>,
+    pub handback_digest: Digest,
 }
 
 #[cfg(test)]

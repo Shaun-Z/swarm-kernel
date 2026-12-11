@@ -346,6 +346,33 @@ pub enum SwitchStep {
     /// with the lifecycle write (policy, lineage, deliveries, placement), the bound
     /// sessions, the authority change and the closing of any open shadow window.
     Commit(Box<SwitchCommit>),
+    /// The offline downgrade (SPEC §12.5): no transition record of its own.
+    Offline(Box<OfflineDowngrade>),
+}
+
+/// The audit reason of a `draining_out` transition the offline downgrade closes
+/// (SPEC §12.5, Lead ruling #1504 item 5).
+pub const OFFLINE_ABORT_REASON: &str = "offline_downgrade";
+
+/// The offline downgrade's write (SPEC §12.5). In one transaction the store checks
+/// that the Swarm is `kernel` at `expected` and `expected_driver_epoch`, that its
+/// open transition is exactly `abort` (an open `draining_out` one, or none), and
+/// that `operator` is not revoked and still at `operator_epoch`. It then closes
+/// `abort` as `aborted` with [`OFFLINE_ABORT_REASON`], resets the passphrase attempt
+/// counter, applies `lifecycle` (settlements, superseded proposals, its audit and
+/// the operation record), sets the authority change and inserts the hand-back
+/// record (no `transition`). Any mismatch is
+/// [`crate::traits::StoreError::Conflict`] and changes nothing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OfflineDowngrade {
+    pub operator: OperatorId,
+    pub operator_epoch: u64,
+    pub expected: Revisions,
+    pub expected_driver_epoch: u64,
+    pub abort: Option<TransitionId>,
+    pub change: ModeChange,
+    pub lifecycle: crate::lineage::LifecycleWrite,
+    pub handback: HandbackRecord,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -363,8 +390,8 @@ pub struct SwitchCommit {
     pub handback: Option<HandbackRecord>,
 }
 
-/// A switch step for `swarm` at `at`. `operation` is `None` only for a commit,
-/// whose operation travels in its lifecycle write.
+/// A switch step for `swarm` at `at`. `operation` is `None` only for a commit or an
+/// offline downgrade, whose operation travels in its lifecycle write.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SwitchWrite {
     pub swarm: SwarmId,

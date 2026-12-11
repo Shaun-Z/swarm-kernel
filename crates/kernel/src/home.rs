@@ -418,6 +418,19 @@ pub fn read_private_file(path: &Path, max: u64) -> Result<Vec<u8>, String> {
 /// Writes a token to a new owner-only file (create-new, so an existing path or a
 /// symlink fails) and syncs it (SPEC §12.2 token delivery).
 pub fn write_token_file(path: &Path, token: &str) -> Result<PathBuf, String> {
+    create_private(path, token, "token file")
+}
+
+/// Writes an offline downgrade receipt to a new owner-only file, exactly as a token
+/// file (SPEC §12.5 step 4; Lead ruling #1504 item 2).
+pub fn write_receipt_file(path: &Path, body: &str) -> Result<PathBuf, String> {
+    create_private(path, body, "receipt file")
+}
+
+/// Creates `path` exclusively (`O_CREAT | O_EXCL`: an existing path, including a
+/// symlink, fails), owner-only, writes `body` and a newline and syncs it; a failed
+/// write removes the file.
+fn create_private(path: &Path, body: &str, what: &str) -> Result<PathBuf, String> {
     let mut opts = OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
@@ -427,15 +440,15 @@ pub fn write_token_file(path: &Path, token: &str) -> Result<PathBuf, String> {
     }
     let mut f = opts
         .open(path)
-        .map_err(|_| format!("cannot create the token file {}", path.display()))?;
-    f.write_all(token.as_bytes())
+        .map_err(|_| format!("cannot create the {what} {}", path.display()))?;
+    f.write_all(body.as_bytes())
         .and_then(|()| f.write_all(b"\n"))
         .and_then(|()| f.sync_all())
         .map_err(|_| {
             let _ = std::fs::remove_file(path);
-            "cannot write the token file".to_owned()
+            format!("cannot write the {what}")
         })?;
-    std::path::absolute(path).map_err(|_| "cannot resolve the token file path".into())
+    std::path::absolute(path).map_err(|_| format!("cannot resolve the {what} path"))
 }
 
 #[cfg(test)]

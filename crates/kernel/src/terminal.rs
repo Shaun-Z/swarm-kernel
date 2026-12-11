@@ -216,6 +216,45 @@ pub fn open() -> Result<Tty, TerminalError> {
     Tty::open()
 }
 
+/// A terminal opened on first use, so a command that may finish without a secret
+/// (a re-run of a committed `swarm downgrade`) needs none, and one that does still
+/// fails closed with `no_terminal` at that point.
+pub struct OnDemand<T, F> {
+    open: F,
+    term: Option<T>,
+}
+
+impl<T, F> std::fmt::Debug for OnDemand<T, F> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OnDemand")
+            .field("opened", &self.term.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl<T: Terminal, F: FnMut() -> Result<T, TerminalError>> OnDemand<T, F> {
+    pub fn new(open: F) -> Self {
+        Self { open, term: None }
+    }
+
+    fn get(&mut self) -> Result<&mut T, TerminalError> {
+        if self.term.is_none() {
+            self.term = Some((self.open)()?);
+        }
+        self.term.as_mut().ok_or(TerminalError::Io)
+    }
+}
+
+impl<T: Terminal, F: FnMut() -> Result<T, TerminalError>> Terminal for OnDemand<T, F> {
+    fn show(&mut self, text: &str) -> Result<(), TerminalError> {
+        self.get()?.show(text)
+    }
+
+    fn secret(&mut self, prompt: &str) -> Result<Secret, TerminalError> {
+        self.get()?.secret(prompt)
+    }
+}
+
 /// Passphrase entry is Unix-only: every command that reads a secret fails closed.
 #[cfg(not(unix))]
 pub fn open() -> Result<Unsupported, TerminalError> {

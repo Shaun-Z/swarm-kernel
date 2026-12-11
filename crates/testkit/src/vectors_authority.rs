@@ -42,6 +42,17 @@
 //! - `{name, policy_tamper: true}`: a fault outside every kernel path rewrites the
 //!   harness Swarm's stored policy with the next revision and the plugin definition
 //!   digest `sha256:ee…ee`.
+//! - `{name, offline_downgrade: {operator, params}, fail_point?}`: `swarm-kernel
+//!   swarm downgrade` (SPEC §12.5) for the principal labelled `operator`, with the
+//!   request file's `params` (`use_results` allowed), over the service's store
+//!   with no connection. The passphrase is taken as verified (the CLI tests cover
+//!   it): the step runs the pre-checks, then the transaction at the epoch they
+//!   read; a committed re-run answers from its record. The result is the printed
+//!   `handback_record`.
+//! - `{name, receipt_show: {params: {handback_id}}}` and `{name, receipt_consume:
+//!   {params: {handback_id, swarm_id, operation_id, handback_digest,
+//!   consumer_operation_id}}}`: `swarm receipt show` and `swarm receipt consume`
+//!   (consumer `local:cli`); the result is the printed `handback_record`.
 //!
 //! `input.cases` (optional) runs each `{name, fixture, steps, expected}` with its
 //! fixture merged over the top-level one; the top-level `expected` is then
@@ -51,15 +62,17 @@
 //!
 //! - `step_expectations: [{name, ...}]` with any of `closed`, `error_code`,
 //!   `error_reason` (the 0.3 `data.reason`), `error_data_absent`, `result` (exact),
-//!   `result_fields` (subset), `result_has` / `result_absent` (keys), `same_result_as`
-//!   (another step's result), `swarm_ids` (`swarm.list` order), `leases` (leased
+//!   `result_fields` (subset; a dotted key walks into the result and a numeric
+//!   segment indexes an array, e.g. `handback.header.offline`), `result_has` /
+//!   `result_absent` (keys), `same_result_as` (another step's result), `swarm_ids` (`swarm.list` order), `leases` (leased
 //!   delivery IDs in order), `events` (the names of the events routed with a
 //!   successful reply, in order), `rows_read_at_most` (the lineage,
 //!   proposal, intent and session rows the step's store reads returned; P3-10b3).
 //! - `authority: {swarm_id: partial record}` read back from the store at the end.
 //! - `audit_counts: {kind: n}` and `delivery_states: {delivery_id: partial state}`.
 //! - `handback_counts: {step: {lineage?, intents?, deliveries?}}`: the stored item
-//!   counts of the hand-back record whose `handback_id` that step returned.
+//!   counts of the hand-back record whose `handback_id` that step returned (or, for
+//!   the offline steps, whose `handback.header.handback_id` it printed).
 
 use std::collections::BTreeMap;
 
@@ -68,15 +81,18 @@ use swarm_kernel_core::authority::{
     AuthMethod, Authority, AuthorityRecord, NativeMode, Placement, Registration, TransitionPhase,
     TransitionRecord,
 };
+use swarm_kernel_core::error::KernelError;
 use swarm_kernel_core::ids::{HandbackId, OperationId, SwarmId, TransitionId};
-use swarm_kernel_core::traits::{AuthorityStore, WallMs};
+use swarm_kernel_core::traits::{AuthorityStore, PrincipalRef, WallMs};
 use swarm_kernel_proto::authority::{AuthorityRecordWire, RegistrationWire};
 use swarm_kernel_proto::envelope::{self, Envelope, ErrorWire, Method};
+use swarm_kernel_proto::handback::DOWNGRADE_METHOD;
 use swarm_kernel_proto::handshake::Version;
-use swarm_kernel_server::Caller;
+use swarm_kernel_proto::text::Digest;
 use swarm_kernel_server::caller::ConnectionId;
 use swarm_kernel_server::conn::{Connection, Step};
 use swarm_kernel_server::event::Event;
+use swarm_kernel_server::{Caller, OfflineCheck, OfflineRequest};
 
 use crate::backend::FixtureStore;
 use crate::fakes::SeededRandom;
@@ -192,6 +208,15 @@ fn record(swarm: SwarmId, v: &Value) -> Result<AuthorityRecord, String> {
 
 /// Applies `fixture.authority` (`{swarm_id: record | {"missing": true} |
 /// {"unreadable": true}}`) and `fixture.transitions` (closed switches).
+/// A harness over `fixture` with its 0.3 `authority` and `transitions` keys seeded,
+/// as the authority runner builds it: for tests outside this crate that drive a
+/// `kernel` Swarm without the step engine (the `swarm downgrade` CLI tests).
+pub fn authority_harness<S: FixtureStore>(fixture: &Value) -> Result<Harness<S>, String> {
+    let mut h = Harness::<S>::from_fixture(fixture)?;
+    seed(&mut h, fixture)?;
+    Ok(h)
+}
+
 fn seed<S: FixtureStore>(h: &mut Harness<S>, fixture: &Value) -> R {
     if let Some(map) = fixture.get("authority").and_then(Value::as_object) {
         for (id, v) in map {
@@ -383,6 +408,99 @@ impl<S: FixtureStore> Runner<S> {
     }
 }
 
+impl<S: FixtureStore> Runner<S> {
+    /// The printed record of an offline step as a response (no frame, no events).
+    fn printed(
+        result: Result<swarm_kernel_proto::handback::HandbackRecordOutput, KernelError>,
+    ) -> Result<Response, String> {
+        let result = match result {
+            Ok(record) => match serde_json::to_value(record) {
+                Ok(Value::Object(map)) => Ok(map),
+                _ => return Err("the record does not encode as an object".into()),
+            },
+            Err(e) => Err(ErrorWire::from_error_at(&e, Version::V0_3)),
+        };
+        Ok(Response {
+            raw: Vec::new(),
+            result,
+            events: Vec::new(),
+            closed: false,
+        })
+    }
+
+    /// `offline_downgrade`: the request, its pre-checks and the transaction.
+    fn offline_downgrade(
+        &mut self,
+        step: &Value,
+        spec: &Value,
+        results: &BTreeMap<String, Map<String, Value>>,
+    ) -> Result<Response, String> {
+        let label = text(spec, "operator")?;
+        let PrincipalRef::Operator(operator) = self.h.caller(label)?.principal else {
+            return Err(format!("`{label}` is not an operator"));
+        };
+        let mut params = spec.get("params").cloned().ok_or("params")?;
+        crate::vectors_lifecycle::substitute(&mut params, results)?;
+        let Value::Object(map) = params else {
+            return Err("params must be an object".into());
+        };
+        let request_digest =
+            swarm_kernel_proto::canonical::request_digest_bytes(DOWNGRADE_METHOD, &map)
+                .map_err(|e| format!("params: {e:?}"))?;
+        let params = serde_json::from_value(Value::Object(map))
+            .map_err(|e| format!("params are not a downgrade request: {e}"))?;
+        let request = OfflineRequest {
+            operator,
+            params,
+            request_digest,
+        };
+        let point = match step.get("fail_point").and_then(Value::as_str) {
+            Some(name) => Some(S::write_point(name).ok_or(format!("unknown write point {name}"))?),
+            None => None,
+        };
+        if let Some(p) = point {
+            self.h.faults.arm(p, 1);
+        }
+        let service = &mut self.h.service;
+        let result = match service.offline_check(&request) {
+            Ok(OfflineCheck::Replay(record)) => Ok(*record),
+            Ok(OfflineCheck::Proceed { operator_epoch }) => {
+                service.offline_downgrade(&request, operator_epoch)
+            }
+            Err(e) => Err(e),
+        };
+        if let Some(p) = point {
+            self.h.faults.disarm(p);
+        }
+        Self::printed(result)
+    }
+
+    /// `receipt_show` and `receipt_consume`.
+    fn receipt(
+        &mut self,
+        spec: &Value,
+        consume: bool,
+        results: &BTreeMap<String, Map<String, Value>>,
+    ) -> Result<Response, String> {
+        let mut params = spec.get("params").cloned().ok_or("params")?;
+        crate::vectors_lifecycle::substitute(&mut params, results)?;
+        let id: HandbackId = parse(text(&params, "handback_id")?)?;
+        if !consume {
+            return Self::printed(self.h.service.handback_record(&id));
+        }
+        let swarm: SwarmId = parse(text(&params, "swarm_id")?)?;
+        let operation: OperationId = parse(text(&params, "operation_id")?)?;
+        let consumer: OperationId = parse(text(&params, "consumer_operation_id")?)?;
+        let digest = Digest::try_from(text(&params, "handback_digest")?.to_owned())
+            .map_err(|_| "handback_digest")?;
+        Self::printed(
+            self.h
+                .service
+                .handback_consume_local(&id, &swarm, &operation, &digest, &consumer),
+        )
+    }
+}
+
 // ---------------------------------------------------------------- checks
 
 fn error_of<'a>(r: &'a Response, what: &str) -> Result<&'a ErrorWire, String> {
@@ -422,7 +540,21 @@ fn check_step(w: &Value, r: &Response, results: &BTreeMap<String, Map<String, Va
     }
     if let Some(want) = e.get("result_fields").and_then(Value::as_object) {
         for (k, v) in want {
-            check(&format!("result.{k}"), got.get(k), Some(v))?;
+            // A dotted key walks into objects, a numeric segment into arrays
+            // (`handback.header.offline`).
+            let mut at = got.get(k);
+            if at.is_none() && k.contains('.') {
+                let mut parts = k.split('.');
+                at = parts.next().and_then(|first| got.get(first));
+                for part in parts {
+                    at = match (at, part.parse::<usize>()) {
+                        (Some(Value::Array(items)), Ok(n)) => items.get(n),
+                        (Some(value), _) => value.get(part),
+                        (None, _) => None,
+                    };
+                }
+            }
+            check(&format!("result.{k}"), at, Some(v))?;
         }
     }
     for k in e
@@ -564,13 +696,20 @@ fn check_final<S: FixtureStore>(h: &Harness<S>, e: &Expect<'_>) -> R {
         }
     }
     // `operation_auth: [{caller, method, operation_id, auth_method, grant_id?}]`: how
-    // each committed operation was authorized (null when it was not gated).
+    // each committed operation was authorized (null when it was not gated); `method`
+    // may be `swarm.downgrade` for an offline downgrade.
     if let Some(want) = e.get("operation_auth").and_then(Value::as_array) {
         for w in want {
-            let method = Method::parse(text(w, "method")?).ok_or("operation_auth method")?;
+            // `swarm.downgrade` is the offline downgrade's key (not a wire method).
+            let method = match text(w, "method")? {
+                DOWNGRADE_METHOD => DOWNGRADE_METHOD,
+                other => Method::parse(other)
+                    .ok_or("operation_auth method")?
+                    .as_str(),
+            };
             let key = swarm_kernel_core::traits::OperationKey {
                 principal: h.principal_ref(text(w, "caller")?)?,
-                method: method.as_str(),
+                method,
                 operation_id: parse(text(w, "operation_id")?)?,
             };
             let op = swarm_kernel_core::traits::ControlStore::operation(h.service.store(), &key)
@@ -715,9 +854,16 @@ fn run_one<S: FixtureStore>(
             continue;
         }
         let rows_before = runner.h.service.store().rows_read();
-        let r = runner
-            .request(step, &results)
-            .map_err(|m| format!("{name}: {m}"))?;
+        let r = if let Some(spec) = step.get("offline_downgrade") {
+            runner.offline_downgrade(step, spec, &results)
+        } else if let Some(spec) = step.get("receipt_show") {
+            runner.receipt(spec, false, &results)
+        } else if let Some(spec) = step.get("receipt_consume") {
+            runner.receipt(spec, true, &results)
+        } else {
+            runner.request(step, &results)
+        }
+        .map_err(|m| format!("{name}: {m}"))?;
         if let Some(w) = want.get(name) {
             // `rows_read_at_most: n`: the step's lineage, proposal, intent and
             // session reads returned at most `n` rows (P3-10b3 bounded reads; a
@@ -758,7 +904,13 @@ fn check_handback_counts<S: FixtureStore>(
     for (step, w) in want {
         let id = results
             .get(step)
-            .and_then(|r| r.get("handback_id"))
+            .and_then(|r| {
+                r.get("handback_id").or_else(|| {
+                    r.get("handback")
+                        .and_then(|h| h.get("header"))
+                        .and_then(|h| h.get("handback_id"))
+                })
+            })
             .and_then(Value::as_str)
             .ok_or(format!(
                 "handback_counts: step {step} returned no handback_id"

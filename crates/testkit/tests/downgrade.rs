@@ -686,6 +686,50 @@ mod tests {
         );
     }
 
+    /// The begin grants check covers exactly the rows a hand-back can carry (P3-10b3,
+    /// Lead ruling #1550; SPEC §14.10): a terminated over-cap generation that no open
+    /// intent names no longer refuses a begin toward `native`; one that an open
+    /// intent names still refuses with `invalid_params` and freezes nothing. (A live
+    /// over-cap row: `begin_to_native_refuses_an_over_cap_lineage_row`.)
+    #[test]
+    fn begin_grants_check_covers_only_handback_rows() {
+        for referenced in [false, true] {
+            let b = begin_params("op-b", 1);
+            let mut f = with_lineage(fixture());
+            f["lineage"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"member_id": "gone",
+                "parent_member_id": "lead", "provider": "codex", "state": "terminated",
+                "grants": grants(80)}));
+            if referenced {
+                f["intents"].as_array_mut().unwrap().push(json!({
+                    "intent_id": rid("int_", 9), "kind": "cleanup", "member_id": "gone",
+                    "generation": 1, "origin": "terminate", "replay_key": "rk-gone",
+                    "state": "pending", "expires_at_ms": NOW + 900_000}));
+            }
+            grant(&mut f, &b);
+            let begin = if referenced {
+                json!({"name": "b", "error_code": "invalid_params"})
+            } else {
+                json!({"name": "b", "result_fields": {"phase": "draining_out",
+                    "manifest_count": 2}})
+            };
+            let audits = if referenced { 0 } else { 1 };
+            run(
+                json!({"fixture": f, "steps": [
+                    attach(),
+                    step("b", "operator", "swarm.mode.begin", b)
+                ]}),
+                json!({
+                    "step_expectations": [begin],
+                    "authority": {SWARM: {"authority": "kernel", "mode_revision": 1}},
+                    "audit_counts": {"swarm.mode.begin": audits}
+                }),
+            );
+        }
+    }
+
     /// At the minimum `max_frame` (16 KiB) lineage items near the grants cap page one
     /// at a time; the cursor walks them in order and the last page has none; a cursor
     /// from another part is `invalid_params`.
@@ -1445,6 +1489,441 @@ mod tests {
                 ]}),
                 json!({"step_expectations": [{"name": "lease", "leases": leases}]}),
             );
+        }
+    }
+
+    // ------------------------------------------------ offline downgrade (P3-10c)
+
+    /// `swarm downgrade` request params for `fixture()` (mode and policy revision 1,
+    /// placement 0).
+    fn dparams(op: &str, lineage_revision: u64, driver_epoch: u64) -> Value {
+        json!({"swarm_id": SWARM, "operation_id": op, "native_mode": "off",
+            "expected_mode_revision": 1, "expected_policy_revision": 1,
+            "expected_lineage_revision": lineage_revision, "expected_placement_revision": 0,
+            "expected_driver_epoch": driver_epoch})
+    }
+
+    fn offline(name: &str, params: Value) -> Value {
+        json!({"name": name, "offline_downgrade": {"operator": "operator", "params": params}})
+    }
+
+    /// `swarm receipt consume` of the record printed by step `from` (an offline
+    /// step) for downgrade `op`.
+    fn receipt_consume(name: &str, from: &str, op: &str, consumer: &str) -> Value {
+        json!({"name": name, "receipt_consume": {"params": {"swarm_id": SWARM,
+            "operation_id": op, "consumer_operation_id": consumer,
+            "use_results": {"handback_id": format!("{from}.handback.header.handback_id"),
+                "handback_digest": format!("{from}.handback_digest")}}}})
+    }
+
+    /// `fixture()` with lineage, an `uncertain` delivery (DLV, leased at epoch 1) and
+    /// a queued one (DLV2).
+    fn offline_fixture() -> Value {
+        let mut f = with_lineage(fixture());
+        f["deliveries"][0]["state"] = json!("uncertain");
+        f["deliveries"][0]["outcome_unknown"] = json!(true);
+        f["deliveries"][0]["lease_epoch"] = json!(1);
+        f["deliveries"][0]["lease_open"] = json!(true);
+        f["deliveries"][0]["driver_epoch"] = json!(1);
+        f["messages"]
+            .as_array_mut()
+            .unwrap()
+            .push(message(2, "bob", "alice"));
+        f["deliveries"]
+            .as_array_mut()
+            .unwrap()
+            .push(delivery(DLV2, 2));
+        f
+    }
+
+    /// The offline downgrade (SPEC §12.5) settles every open item as the online
+    /// commit does, with reason `downgraded`: the queued delivery expires, the
+    /// `uncertain` one stays, the pending intent fails, the pending proposal is
+    /// attachment is revoked (the old driver leases nothing), and the record is `offline` with the operation ID and
+    /// attachment is revoked, and the record is `offline` with the operation ID and
+    /// no transition. A re-run of the same request prints the same record and
+    /// changes nothing; after a restart kernel-primary methods are refused and
+    /// nothing is replayed.
+    #[test]
+    fn offline_downgrade_settles_every_open_item() {
+        run(
+            json!({"fixture": offline_fixture(), "steps": [
+                attach(),
+                offline("d", dparams("op-d", 1, 1)),
+                offline("d_retry", dparams("op-d", 1, 1)),
+                {"name": "show", "receipt_show": {"params": {
+                    "use_results": {"handback_id": "d.handback.header.handback_id"}}}},
+                driver("lease_old", "driver.lease", json!({})),
+                {"name": "restart", "restart": true},
+                {"name": "deadline", "tick": true, "advance_ms": 3_600_000},
+                step("reattach", "driver_a", "driver.attach",
+                    json!({"swarm_id": SWARM, "worker_generation": 2,
+                        "expected_mode_revision": 2, "operation_id": "op-attach-2"}))
+            ]}),
+            json!({
+                "step_expectations": [
+                    {"name": "d", "result_fields": {
+                        "format": 1, "consumed": null,
+                        "handback.header.offline": true,
+                        "handback.header.operation_id": "op-d",
+                        "handback.header.revisions.mode_revision": {"before": 1, "after": 2},
+                        "handback.header.revisions.driver_epoch": {"before": 1, "after": 2},
+                        "handback.header.settled": [
+                            {"kind": "delivery", "state": "expired", "reason": "downgraded", "count": 1},
+                            {"kind": "intent", "state": "failed", "reason": "downgraded", "count": 1}],
+                        "handback.intents.0.state": {"before": "pending", "after": "failed"},
+                        "handback.intents.0.reason": "downgraded"}},
+                    {"name": "d_retry", "same_result_as": "d"},
+                    {"name": "show", "same_result_as": "d"},
+                    {"name": "lease_old", "result_fields": {"leases": []}},
+                    {"name": "reattach", "error_code": "conflict", "error_reason": "not_kernel_primary"}
+                ],
+                "authority": {SWARM: {"authority": "native", "native_mode": "off",
+                    "mode_revision": 2}},
+                "delivery_states": {DLV: {"state": "uncertain", "outcome_unknown": true},
+                    DLV2: {"state": "expired"}},
+                "intents_of": {"grandkid": [{"kind": "create", "state": "failed",
+                    "reason": "downgraded"}]},
+                "proposals_by_member": {"p1": ["superseded"]},
+                "audit_counts": {"swarm.mode.commit": 1, "swarm.mode.abort": 0,
+                    "delivery.downgraded": 1, "member.proposal_superseded": 1},
+                "operation_auth": [{"caller": "operator", "method": "swarm.downgrade",
+                    "operation_id": "op-d", "auth_method": "token+passphrase", "grant_id": null}],
+                "handback_counts": {"d": {"lineage": 2, "intents": 1, "deliveries": 2}}
+            }),
+        );
+    }
+
+    /// Every compare-and-set field refuses with `revision_mismatch`; an
+    /// already-`native` Swarm (also one with an open `fencing_in` transition) with
+    /// `already_in_mode` (Lead ruling #1506 item 2); the same `operation_id` with
+    /// other params with `operation_conflict`; an operator without the Swarm in scope
+    /// with `not_found`, a revoked one with `forbidden`. Nothing changes.
+    #[test]
+    fn offline_downgrade_refusals_change_nothing() {
+        let mut stale = Vec::new();
+        for (i, field) in [
+            "expected_mode_revision",
+            "expected_policy_revision",
+            "expected_lineage_revision",
+            "expected_placement_revision",
+            "expected_driver_epoch",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut p = dparams(&format!("op-stale-{i}"), 1, 1);
+            p[field] = json!(p[field].as_u64().unwrap().saturating_add(1));
+            stale.push(offline(&format!("stale_{i}"), p));
+        }
+        let mut steps = vec![attach()];
+        steps.extend(stale);
+        let mut stranger = offline("stranger", dparams("op-s", 1, 1));
+        stranger["offline_downgrade"]["operator"] = json!("stranger");
+        steps.push(stranger);
+        steps.push(json!({"name": "revoke", "revoke": "other"}));
+        let mut revoked = offline("revoked", dparams("op-r", 1, 1));
+        revoked["offline_downgrade"]["operator"] = json!("other");
+        steps.push(revoked);
+        let mut expectations: Vec<Value> = (0..5)
+            .map(|i| {
+                json!({"name": format!("stale_{i}"), "error_code": "conflict",
+                "error_reason": "revision_mismatch"})
+            })
+            .collect();
+        expectations.push(json!({"name": "stranger", "error_code": "not_found"}));
+        expectations.push(json!({"name": "revoked", "error_code": "forbidden"}));
+        let mut f = offline_fixture();
+        // Stored operators: `stranger` holds only the other Swarm.
+        f["passphrases"] = json!(["operator", "other", "stranger"]);
+        run(
+            json!({"fixture": f, "steps": steps}),
+            json!({
+                "step_expectations": expectations,
+                "authority": {SWARM: {"authority": "kernel", "mode_revision": 1}},
+                "delivery_states": {DLV2: {"state": "queued"}},
+                "proposals_by_member": {"p1": ["pending"]},
+                "audit_counts": {"swarm.mode.commit": 0}
+            }),
+        );
+        // The same operation ID with other params after a commit.
+        let mut other = dparams("op-d", 1, 1);
+        other["native_mode"] = json!("shadow");
+        run(
+            json!({"fixture": offline_fixture(), "steps": [
+                attach(),
+                offline("d", dparams("op-d", 1, 1)),
+                offline("reused", other)
+            ]}),
+            json!({
+                "step_expectations": [
+                    {"name": "d", "result_fields": {"format": 1}},
+                    {"name": "reused", "error_code": "conflict", "error_reason": "operation_conflict"}
+                ],
+                "authority": {SWARM: {"authority": "native", "native_mode": "off",
+                    "mode_revision": 2}},
+                "audit_counts": {"swarm.mode.commit": 1}
+            }),
+        );
+        // Already native, with and without an open `fencing_in` transition.
+        for fencing in [false, true] {
+            let mut f = fixture();
+            f["authority"] = json!({SWARM: {"authority": "native", "native_mode": "shadow",
+                "mode_revision": 1}});
+            if fencing {
+                f["authority"][SWARM]["transition"] = json!({
+                    "transition_id": "trn_0123456789ABCDEFGHJKMNPQRS",
+                    "operation_id": "op-in", "from": "native", "to": "kernel",
+                    "phase": "fencing_in", "started_at_ms": NOW,
+                    "drain_deadline_ms": NOW + DRAIN_MS});
+            }
+            run(
+                json!({"fixture": f, "steps": [offline("d", dparams("op-d", 0, 0))]}),
+                json!({
+                    "step_expectations": [{"name": "d", "error_code": "conflict",
+                        "error_reason": "already_in_mode"}],
+                    "authority": {SWARM: {"authority": "native", "mode_revision": 1}},
+                    "audit_counts": {"swarm.mode.commit": 0}
+                }),
+            );
+        }
+    }
+
+    /// An open `draining_out` transition (an online downgrade that could not finish)
+    /// closes as `aborted` with reason `offline_downgrade`, and the offline
+    /// downgrade settles every open item, not only the manifest (Lead ruling #1504
+    /// item 5).
+    #[test]
+    fn offline_downgrade_aborts_an_open_drain() {
+        let b = begin_params("op-b", 1);
+        let mut f = with_lineage(fixture());
+        grant(&mut f, &b);
+        run(
+            json!({"fixture": f, "steps": [
+                attach(),
+                step("b", "operator", "swarm.mode.begin", b),
+                offline("d", dparams("op-d", 1, 1))
+            ]}),
+            json!({
+                "step_expectations": [
+                    {"name": "b", "result_fields": {"phase": "draining_out"}},
+                    {"name": "d", "result_fields": {"handback.header.offline": true,
+                        "handback.header.settled": [
+                            {"kind": "delivery", "state": "expired", "reason": "downgraded", "count": 1},
+                            {"kind": "intent", "state": "failed", "reason": "downgraded", "count": 1}]}}
+                ],
+                "authority": {SWARM: {"authority": "native", "mode_revision": 2}},
+                "delivery_states": {DLV: {"state": "expired"}},
+                "audit_counts": {"swarm.mode.abort": 1, "swarm.mode.commit": 1,
+                    "delivery.downgraded": 1}
+            }),
+        );
+    }
+
+    /// A fault anywhere in the offline transaction leaves no trace; the retry
+    /// commits once.
+    #[test]
+    fn offline_downgrade_faults_leave_no_trace() {
+        for point in [
+            "store.switch",
+            "store.switch.after_cas",
+            "store.switch.after_rows",
+            "store.switch.commit",
+        ] {
+            let mut faulty = offline("d_fault", dparams("op-d", 1, 1));
+            faulty["fail_point"] = json!(point);
+            run(
+                json!({"fixture": offline_fixture(), "steps": [
+                    attach(),
+                    faulty,
+                    offline("d", dparams("op-d", 1, 1))
+                ]}),
+                json!({
+                    "step_expectations": [
+                        {"name": "d_fault", "error_code": "internal"},
+                        {"name": "d", "result_fields": {"format": 1}}
+                    ],
+                    "authority": {SWARM: {"authority": "native", "mode_revision": 2}},
+                    "delivery_states": {DLV2: {"state": "expired"}},
+                    "audit_counts": {"swarm.mode.commit": 1, "delivery.downgraded": 1}
+                }),
+            );
+        }
+    }
+
+    /// `swarm receipt consume` (consumer `local:cli`): single use keyed on
+    /// `consumer_operation_id` alone, across the CLI and the wire; another consumer
+    /// is `already_consumed`, another operation `operation_conflict`, another digest
+    /// `digest_differs`, another Swarm `not_found`; a replay writes no second row.
+    #[test]
+    fn offline_record_consumed_once_across_cli_and_wire() {
+        let mut wrong_op = receipt_consume("wrong_op", "d", "op-x", "c-9");
+        let mut wrong_digest = receipt_consume("wrong_digest", "d", "op-d", "c-9");
+        wrong_digest["receipt_consume"]["params"]["use_results"]
+            .as_object_mut()
+            .unwrap()
+            .remove("handback_digest");
+        wrong_digest["receipt_consume"]["params"]["handback_digest"] = json!(d("ab"));
+        let mut wrong_swarm = receipt_consume("wrong_swarm", "d", "op-d", "c-9");
+        wrong_swarm["receipt_consume"]["params"]["swarm_id"] = json!(OTHER_SWARM);
+        wrong_op["receipt_consume"]["params"]["operation_id"] = json!("op-x");
+        run(
+            json!({"fixture": offline_fixture(), "steps": [
+                attach(),
+                offline("d", dparams("op-d", 1, 1)),
+                wrong_op,
+                wrong_digest,
+                wrong_swarm,
+                receipt_consume("c1", "d", "op-d", "c-1"),
+                receipt_consume("c1_retry", "d", "op-d", "c-1"),
+                receipt_consume("c2", "d", "op-d", "c-2"),
+                {"name": "wire", "caller": "other", "method": "swarm.handback.consume",
+                    "params": {"swarm_id": SWARM, "consumer_operation_id": "c-1",
+                        "use_results": {"handback_id": "d.handback.header.handback_id",
+                            "handback_digest": "d.handback_digest"}}},
+                {"name": "wire_other", "caller": "operator", "method": "swarm.handback.consume",
+                    "params": {"swarm_id": SWARM, "consumer_operation_id": "c-3",
+                        "use_results": {"handback_id": "d.handback.header.handback_id",
+                            "handback_digest": "d.handback_digest"}}}
+            ]}),
+            json!({
+                "step_expectations": [
+                    {"name": "wrong_op", "error_code": "conflict", "error_reason": "operation_conflict"},
+                    {"name": "wrong_digest", "error_code": "conflict", "error_reason": "digest_differs"},
+                    {"name": "wrong_swarm", "error_code": "not_found"},
+                    {"name": "c1", "result_fields": {"consumed.consumer_operation_id": "c-1",
+                        "handback.header.consumed.consumer_operation_id": "c-1"}},
+                    {"name": "c1_retry", "same_result_as": "c1"},
+                    {"name": "c2", "error_code": "conflict", "error_reason": "already_consumed"},
+                    {"name": "wire", "result_fields": {"consumer_operation_id": "c-1"}},
+                    {"name": "wire_other", "error_code": "conflict", "error_reason": "already_consumed"}
+                ],
+                "audit_counts": {"swarm.handback.consumed": 1}
+            }),
+        );
+    }
+
+    /// The receipt commands accept an online record: `--operation-id` is the begin's
+    /// operation ID (Lead ruling #1504 item 9); the commit's is
+    /// `operation_conflict`. A wire consume first, then the same consumer on the CLI,
+    /// returns that consumption.
+    #[test]
+    fn online_record_through_the_receipt_commands() {
+        let b = begin_params("op-b", 1);
+        let mut f = with_lineage(fixture());
+        grant(&mut f, &b);
+        let cli = |name: &str, op: &str, consumer: &str| {
+            json!({"name": name, "receipt_consume": {"params": {"swarm_id": SWARM,
+                "operation_id": op, "consumer_operation_id": consumer,
+                "use_results": {"handback_id": "c.handback_id",
+                    "handback_digest": "c.handback_digest"}}}})
+        };
+        run(
+            json!({"fixture": f, "steps": [
+                attach(),
+                step("b", "operator", "swarm.mode.begin", b),
+                tick_past_deadline(),
+                commit("c", "op-c"),
+                {"name": "show", "receipt_show": {"params": {
+                    "use_results": {"handback_id": "c.handback_id"}}}},
+                consume("wire", "operator", "c-1"),
+                cli("commit_op", "op-c", "c-1"),
+                cli("cli", "op-b", "c-1"),
+                cli("cli_other", "op-b", "c-2")
+            ]}),
+            json!({
+                "step_expectations": [
+                    {"name": "show", "result_fields": {"handback.header.offline": false,
+                        "consumed": null}},
+                    {"name": "commit_op", "error_code": "conflict", "error_reason": "operation_conflict"},
+                    {"name": "cli", "result_fields": {"consumed.consumer_operation_id": "c-1"}},
+                    {"name": "cli_other", "error_code": "conflict", "error_reason": "already_consumed"}
+                ],
+                "audit_counts": {"swarm.handback.consumed": 1}
+            }),
+        );
+    }
+
+    /// The offline caps hold by construction (Lead ruling #1504 item 8); a damaged
+    /// store beyond them refuses with `invalid_params` and changes nothing: 4,097
+    /// open deliveries, or 1,792 open intents. At 4,096 and 1,791 the downgrade
+    /// commits (control). A live lineage row above the grants cap refuses too.
+    #[test]
+    fn offline_downgrade_refuses_a_damaged_store_beyond_the_caps() {
+        let fixture_with = |deliveries: u64, intents: usize| {
+            let mut f = fixture();
+            let mut messages = Vec::new();
+            let mut list = Vec::new();
+            for seq in 1..=deliveries {
+                messages.push(message(seq, "alice", "bob"));
+                list.push(delivery(
+                    &swarm_kernel_core::ids::DeliveryId::from_u128(
+                        (0x4000_0000_u128).saturating_add(u128::from(seq)),
+                    )
+                    .to_string(),
+                    seq,
+                ));
+            }
+            f["messages"] = json!(messages);
+            f["deliveries"] = json!(list);
+            f["intents"] = json!(
+                (0..intents)
+                    .map(|i| exempt(i, "gone", i.saturating_add(1)))
+                    .collect::<Vec<_>>()
+            );
+            f
+        };
+        run(
+            json!({"fixture": fixture_with(4_096, 1_791), "steps": [
+                offline("d", dparams("op-d", 0, 0))
+            ]}),
+            json!({
+                "step_expectations": [{"name": "d", "result_fields": {"format": 1}}],
+                "handback_counts": {"d": {"deliveries": 4_096, "intents": 1_791}}
+            }),
+        );
+        for (deliveries, intents) in [(4_097, 0), (1, 1_792)] {
+            run(
+                json!({"fixture": fixture_with(deliveries, intents), "steps": [
+                    offline("d", dparams("op-d", 0, 0))
+                ]}),
+                json!({
+                    "step_expectations": [{"name": "d", "error_code": "invalid_params"}],
+                    "authority": {SWARM: {"authority": "kernel", "mode_revision": 1}},
+                    "audit_counts": {"swarm.mode.commit": 0}
+                }),
+            );
+        }
+        let mut f = with_lineage(fixture());
+        f["lineage"][1]["grants"] = grants(80);
+        run(
+            json!({"fixture": f, "steps": [offline("d", dparams("op-d", 1, 0))]}),
+            json!({
+                "step_expectations": [{"name": "d", "error_code": "invalid_params"}],
+                "authority": {SWARM: {"authority": "kernel", "mode_revision": 1}},
+                "proposals_by_member": {"p1": ["pending"]}
+            }),
+        );
+    }
+
+    /// The offline record's `maxItems` equal the kernel's caps too.
+    #[test]
+    fn handback_record_schema_caps_match_the_constants() {
+        use swarm_kernel_proto::handback::{
+            MAX_HANDBACK_DELIVERIES, MAX_HANDBACK_INTENTS, MAX_HANDBACK_LINEAGE,
+        };
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../protocol/schema/authority.json"
+        );
+        let schema: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        let parts = &schema["$defs"]["handback_record"]["properties"]["handback"]["properties"];
+        for (part, cap) in [
+            ("lineage", MAX_HANDBACK_LINEAGE),
+            ("intents", MAX_HANDBACK_INTENTS),
+            ("deliveries", MAX_HANDBACK_DELIVERIES),
+        ] {
+            assert_eq!(parts[part]["maxItems"].as_u64(), Some(cap as u64), "{part}");
         }
     }
 }

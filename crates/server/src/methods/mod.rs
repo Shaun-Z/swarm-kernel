@@ -8,6 +8,7 @@ pub(crate) mod driver;
 mod intents;
 mod lifecycle;
 mod messages;
+pub(crate) mod offline;
 pub(crate) mod operator;
 pub(crate) mod shadow;
 mod switch;

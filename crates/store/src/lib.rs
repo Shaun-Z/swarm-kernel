@@ -2031,6 +2031,17 @@ pub fn create_v10_database(dir: &Path) -> Result<PathBuf, StoreError> {
 
 #[cfg(feature = "test-fixtures")]
 impl SqliteStore {
+    /// Grants `swarm` to the stored principal `who`, as registration does (test-only).
+    pub fn seed_scope(&mut self, who: &PrincipalRef, swarm: &SwarmId) -> Result<(), StoreError> {
+        self.conn
+            .execute(
+                "INSERT OR IGNORE INTO grants (principal, swarm_id) VALUES (?1, ?2)",
+                params![principal(who), swarm.to_string()],
+            )
+            .map_err(|e| sql_err(&e))
+            .map(drop)
+    }
+
     /// Inserts the Swarm with the record of a never-switched Swarm (`native`, `off`,
     /// revision 0), as registration and the v6 migration create it.
     pub fn seed_swarm(&mut self, s: &SwarmRecord) -> Result<(), StoreError> {

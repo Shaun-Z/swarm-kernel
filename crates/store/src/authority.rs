@@ -7,9 +7,9 @@
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use swarm_kernel_core::authority::{
     AuthMethod, Authority, AuthorityRecord, Disposition, HandbackConsume, HandbackConsumption,
-    HandbackMeta, HandbackPart, HandbackRecord, ManifestItem, NativeMode, Placement, Registration,
-    Revisions, SettlementKind, SettlementRecord, SwitchCommit, SwitchStep, SwitchWrite,
-    TransitionDetail, TransitionPhase, TransitionRecord,
+    HandbackMeta, HandbackPart, HandbackRecord, ManifestItem, NativeMode, OFFLINE_ABORT_REASON,
+    OfflineDowngrade, Placement, Registration, Revisions, SettlementKind, SettlementRecord,
+    SwitchCommit, SwitchStep, SwitchWrite, TransitionDetail, TransitionPhase, TransitionRecord,
 };
 use swarm_kernel_core::ids::{
     HandbackId, MAX_SAFE_INTEGER, OperationId, OperatorId, SwarmId, TransitionId,
@@ -820,6 +820,69 @@ fn commit_in(
     Ok(())
 }
 
+/// The offline downgrade (SPEC §12.5): the compare-and-set on the authority record,
+/// the open transition and the operator, then every write in this transaction.
+fn offline_in(
+    tx: &Transaction<'_>,
+    faults: &dyn FaultInjector,
+    w: &SwitchWrite,
+    o: &OfflineDowngrade,
+) -> Result<(), StoreError> {
+    let current = read(tx, &w.swarm)?.ok_or(StoreError::Conflict)?;
+    let open = current
+        .transition
+        .as_ref()
+        .map(|t| (t.transition_id, t.phase));
+    let expected_open = o.abort.map(|id| (id, TransitionPhase::DrainingOut));
+    if current.authority != Authority::Kernel
+        || o.change.authority != Authority::Native
+        || revisions_of(tx, &current)? != o.expected
+        || current.driver_epoch != o.expected_driver_epoch
+        || open != expected_open
+        || Some(o.change.mode_revision) != current.mode_revision.checked_add(1)
+        || o.change.driver_epoch <= current.driver_epoch
+        || o.lifecycle.swarm != w.swarm
+    {
+        return Err(StoreError::Conflict);
+    }
+    crate::operator::check_operator(tx, &o.operator, o.operator_epoch)?;
+    faults.check(points::SWITCH_AFTER_CAS)?;
+    if let Some(id) = &o.abort {
+        open_detail(tx, &w.swarm, id)?;
+        close_transition(
+            tx,
+            id,
+            TransitionPhase::Aborted,
+            w.at,
+            Some(OFFLINE_ABORT_REASON),
+        )?;
+    }
+    // The passphrase was verified: the attempt counter resets, as for a grant.
+    crate::operator::reset_attempts(tx)?;
+    crate::lifecycle::commit_in(tx, faults, &o.lifecycle)?;
+    tx.execute(
+        "UPDATE swarm_authority SET authority = ?2, native_mode = ?3, mode_revision = ?4,
+           driver_epoch = ?5 WHERE swarm_id = ?1",
+        params![
+            w.swarm.to_string(),
+            o.change.authority.as_str(),
+            o.change.native_mode.as_str(),
+            int(o.change.mode_revision)?,
+            int(o.change.driver_epoch)?
+        ],
+    )
+    .map_err(|e| sql_err(&e))?;
+    let h = &o.handback;
+    if h.meta.swarm != w.swarm || h.meta.transition.is_some() {
+        return Err(StoreError::Conflict);
+    }
+    insert_handback(tx, h)?;
+    if read(tx, &w.swarm)?.is_none_or(|r| r.transition.is_some()) {
+        return Err(StoreError::Conflict);
+    }
+    Ok(())
+}
+
 fn switch_in(
     tx: &Transaction<'_>,
     faults: &dyn FaultInjector,
@@ -896,6 +959,7 @@ fn switch_in(
             )?;
         }
         SwitchStep::Commit(c) => commit_in(tx, faults, w, c)?,
+        SwitchStep::Offline(o) => offline_in(tx, faults, w, o)?,
     }
     faults.check(points::SWITCH_AFTER_ROWS)?;
     for event in &w.audit {

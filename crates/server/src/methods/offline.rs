@@ -1,0 +1,571 @@
+//! The offline downgrade and the local hand-back commands (SPEC §12.5): what
+//! `swarm-kernel swarm downgrade`, `swarm receipt show` and `swarm receipt consume`
+//! run over the store, with no transport, no attachment and no listener. The
+//! binary builds a [`Service`] over the store it opened (under the instance lock for
+//! the downgrade) and calls these entry points; nothing here reads a socket.
+//!
+//! The downgrade shares the online commit's settlement and hand-back builder
+//! (`settle_for_handback`, reason `downgraded`) and its digest. It differs in what
+//! it starts from: no manifest, so every non-terminal delivery and intent of the
+//! Swarm is settled and reported with its state now as `before`; an open
+//! `draining_out` transition is closed as aborted (`offline_downgrade`); the header
+//! names the offline `operation_id` and `offline: true`.
+
+use serde_json::{Value, json};
+use swarm_kernel_core::authority::{
+    AuthMethod, Authority, AuthorityRecord, HandbackMeta, HandbackPart as StorePart,
+    HandbackRecord, ModeChange, OfflineDowngrade, Revisions, SwitchStep, SwitchWrite,
+    TransitionPhase,
+};
+use swarm_kernel_core::error::{KernelError, Reason};
+use swarm_kernel_core::ids::{HandbackId, OperationId, OperatorId, SwarmId, TransitionId};
+use swarm_kernel_core::lineage::{MAX_LINEAGE_GRANTS_BYTES, ProposalState, SettlementReason};
+use swarm_kernel_core::traits::{OperationKey, OperationRecord, PolicyRecord, PrincipalRef};
+use swarm_kernel_proto::handback::{
+    DOWNGRADE_METHOD, DowngradeRequest, HandbackConsumedWire, HandbackDeliveryWire,
+    HandbackHeaderWire, HandbackIntentWire, HandbackRecordOutput, HandbackRecordWire,
+    HandbackRevisions, LineageRecordWire, MAX_HANDBACK_DELIVERIES, MAX_OPEN_INTENTS,
+    handback_digest,
+};
+use swarm_kernel_proto::text::{Digest, Str};
+use swarm_kernel_proto::wire::PolicyWire;
+
+use super::downgrade::{
+    KERNEL_VERSION, OPEN_DELIVERY, Settled, before_after, canon, count_of, refused, uint,
+};
+use crate::service::{Service, Store, audit, not_found};
+
+/// The consumer principal `swarm receipt consume` records (Lead ruling #1504 item
+/// 10). Reserved: it can never parse as a principal ID (every principal ID is a
+/// lowercase prefix, `_` and base32, with no `:`), so it cannot collide with one.
+pub const LOCAL_CLI_CONSUMER: &str = "local:cli";
+
+/// A validated offline downgrade request (SPEC §12.5): the request file's operator
+/// and params, and its SPEC §12.4 request digest `sha256(C({method, params}))`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OfflineRequest {
+    pub operator: OperatorId,
+    pub params: DowngradeRequest,
+    pub request_digest: [u8; 32],
+}
+
+/// The checks before the passphrase (Lead ruling #1504 item 3).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OfflineCheck {
+    /// Nothing is committed for this `operation_id` and the compare-and-set holds now:
+    /// read the passphrase, then run [`Service::offline_downgrade`] with this epoch.
+    Proceed { operator_epoch: u64 },
+    /// Committed earlier with the same request digest: the stored record. No
+    /// passphrase is needed (ruling #1504 item 6).
+    Replay(Box<HandbackRecordOutput>),
+}
+
+/// The Swarm as the offline downgrade finds it.
+struct Found {
+    record: AuthorityRecord,
+    policy: PolicyRecord,
+    current: Revisions,
+    /// The open `draining_out` transition the downgrade closes.
+    abort: Option<TransitionId>,
+}
+
+impl<S: Store> Service<S> {
+    fn offline_key(r: &OfflineRequest) -> OperationKey {
+        OperationKey {
+            principal: PrincipalRef::Operator(r.operator),
+            method: DOWNGRADE_METHOD,
+            operation_id: r.params.operation_id.0.clone(),
+        }
+    }
+
+    /// The live operator's credential epoch; `forbidden` when it is unknown or
+    /// revoked, `not_found` when the Swarm is outside its scopes.
+    fn offline_operator(&self, r: &OfflineRequest) -> Result<u64, KernelError> {
+        let swarm = r.params.swarm_id.0;
+        match self.store.principal(&PrincipalRef::Operator(r.operator))? {
+            Some(p) if !p.revoked => {
+                // As `in_scope` (SPEC §7.1) for this operator.
+                let granted =
+                    p.scopes.contains(&swarm) || self.store.granted_swarms(p.id)?.contains(&swarm);
+                if granted && self.store.swarm(&swarm)?.is_some() {
+                    Ok(p.epoch)
+                } else {
+                    Err(not_found())
+                }
+            }
+            _ => Err(KernelError::Forbidden),
+        }
+    }
+
+    /// The stored record of an earlier run of this operation, or `operation_conflict`
+    /// when the same `operation_id` was used with another request digest.
+    fn offline_replay(&self, r: &OfflineRequest) -> Result<Option<HandbackId>, KernelError> {
+        let Some(op) = self.store.operation(&Self::offline_key(r))? else {
+            return Ok(None);
+        };
+        if op.params_digest != r.request_digest {
+            return Err(refused(Reason::OperationConflict));
+        }
+        let stored: Value =
+            serde_json::from_slice(&op.result).map_err(|_| KernelError::CorruptStore)?;
+        stored
+            .get("handback_id")
+            .and_then(Value::as_str)
+            .and_then(|s| s.parse().ok())
+            .map(Some)
+            .ok_or(KernelError::CorruptStore)
+    }
+
+    /// The compare-and-set (SPEC §12.5 step 3): a registered `kernel` Swarm at the
+    /// expected revisions and epoch. A `native` Swarm (also one with an open
+    /// `fencing_in` transition) is `already_in_mode` (ruling #1506 item 2).
+    fn offline_find(&self, p: &DowngradeRequest) -> Result<Found, KernelError> {
+        let swarm = p.swarm_id.0;
+        let record = self.store.authority(&swarm)?.ok_or_else(not_found)?;
+        if record.authority != Authority::Kernel {
+            return Err(refused(Reason::AlreadyInMode));
+        }
+        // A `kernel` Swarm always has a committed policy; the hand-back needs it.
+        let policy = self
+            .store
+            .policy(&swarm)?
+            .ok_or(KernelError::CorruptStore)?;
+        let current = Revisions {
+            mode: record.mode_revision,
+            policy: policy.revision,
+            lineage: record.lineage_revision,
+            placement: record.placement_revision,
+        };
+        let expected = Revisions {
+            mode: p.expected_mode_revision.get(),
+            policy: p.expected_policy_revision.get(),
+            lineage: p.expected_lineage_revision.get(),
+            placement: p.expected_placement_revision.get(),
+        };
+        if current != expected || record.driver_epoch != p.expected_driver_epoch.get() {
+            return Err(refused(Reason::RevisionMismatch));
+        }
+        let abort = match &record.transition {
+            None => None,
+            Some(t) if t.phase == TransitionPhase::DrainingOut => Some(t.transition_id),
+            // `fencing_in` belongs to a `native` Swarm: a `kernel` one with it is damaged.
+            Some(_) => return Err(KernelError::CorruptStore),
+        };
+        Ok(Found {
+            record,
+            policy,
+            current,
+            abort,
+        })
+    }
+
+    /// The defensive caps (ruling #1504 item 8): unreachable by construction, since
+    /// the configuration bounds `per_swarm` at 4,096 and admission counts every
+    /// non-terminal delivery against it, and T + L <= 1,791 (`MAX_OPEN_INTENTS`).
+    /// Refused with the counts; nothing changes.
+    fn offline_caps(&self, swarm: &SwarmId) -> Result<(), KernelError> {
+        let deliveries = self.store.deliveries_in(swarm, &OPEN_DELIVERY)?.len();
+        let intents = self.store.open_intents(swarm)?;
+        let live = self.store.live_lineage(swarm)?;
+        let (open, live_count) = (intents.len(), live.len());
+        if deliveries > MAX_HANDBACK_DELIVERIES
+            || open.saturating_add(live_count) > MAX_OPEN_INTENTS
+        {
+            return Err(KernelError::InvalidParams(format!(
+                "the Swarm has {deliveries} open deliveries (at most \
+                 {MAX_HANDBACK_DELIVERIES}) and {open} open intents with {live_count} live \
+                 lineage members (together at most {MAX_OPEN_INTENTS}); a hand-back cannot \
+                 hold them; nothing was changed"
+            )));
+        }
+        // Lineage rows above the grants cap exist only in unreleased stores; the
+        // hand-back could not carry them (as `swarm.mode.begin`, ruling #1438).
+        for m in self.handback_lineage(swarm, live, &intents)? {
+            if m.grants_json
+                .as_ref()
+                .is_some_and(|g| g.len() > MAX_LINEAGE_GRANTS_BYTES)
+            {
+                return Err(KernelError::InvalidParams(format!(
+                    "lineage member {} generation {} has grants above \
+                     {MAX_LINEAGE_GRANTS_BYTES} bytes; it cannot be handed back; nothing was \
+                     changed",
+                    m.member_id, m.generation
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// `swarm downgrade` before the passphrase (Lead ruling #1504 items 3 and 6): the
+    /// re-run lookup first (the same request prints the stored record), then the
+    /// operator, the compare-and-set and the defensive caps, so a stale request
+    /// costs no passphrase attempt. Writes nothing.
+    pub fn offline_check(&mut self, r: &OfflineRequest) -> Result<OfflineCheck, KernelError> {
+        if let Some(id) = self.offline_replay(r)? {
+            return Ok(OfflineCheck::Replay(Box::new(self.handback_record(&id)?)));
+        }
+        let operator_epoch = self.offline_operator(r)?;
+        self.offline_find(&r.params)?;
+        self.offline_caps(&r.params.swarm_id.0)?;
+        Ok(OfflineCheck::Proceed { operator_epoch })
+    }
+
+    /// `swarm downgrade` after the passphrase (SPEC §12.5 step 3): every check again,
+    /// then one store transaction that also re-checks the operator at
+    /// `operator_epoch`. Returns the printed record. A concurrent re-run that
+    /// committed first is answered from its record.
+    pub fn offline_downgrade(
+        &mut self,
+        r: &OfflineRequest,
+        operator_epoch: u64,
+    ) -> Result<HandbackRecordOutput, KernelError> {
+        if let Some(id) = self.offline_replay(r)? {
+            return self.handback_record(&id);
+        }
+        if self.offline_operator(r)? != operator_epoch {
+            return Err(KernelError::Conflict("the operator changed meanwhile"));
+        }
+        let p = &r.params;
+        let swarm = p.swarm_id.0;
+        let Found {
+            record,
+            policy: policy_record,
+            current,
+            abort,
+        } = self.offline_find(p)?;
+        self.offline_caps(&swarm)?;
+        let now = self.now();
+        let deliveries = self.store.deliveries_in(&swarm, &OPEN_DELIVERY)?;
+        let mut intents = self.store.open_intents(&swarm)?;
+        intents.sort_by_key(|i| i.seq);
+        let Settled {
+            mut write,
+            settled,
+            lineage,
+            intents: intent_items,
+            deliveries: delivery_items,
+        } = self.settle_for_handback(
+            swarm,
+            record.lineage_revision,
+            now,
+            &deliveries,
+            &deliveries,
+            &intents,
+            None,
+            SettlementReason::Downgraded,
+        )?;
+        // Pending proposals are superseded: admission ends with the downgrade.
+        for proposal in self.store.pending_proposals(&swarm)? {
+            if proposal.state != ProposalState::Pending {
+                continue;
+            }
+            let mut closed = proposal.clone();
+            closed.state = ProposalState::Superseded;
+            closed.decided_at = Some(now);
+            write.audit.push(audit(
+                "member.proposal_superseded",
+                format!(
+                    "proposal {} member {} offline downgrade",
+                    proposal.proposal_id, proposal.member_id
+                ),
+            ));
+            write.proposals.push(closed);
+        }
+        let handback_id =
+            HandbackId::generate(self.random.as_ref()).map_err(|_| KernelError::Internal)?;
+        let mode_revision = record
+            .mode_revision
+            .checked_add(1)
+            .ok_or(KernelError::Internal)?;
+        let driver_epoch = record
+            .driver_epoch
+            .checked_add(1)
+            .ok_or(KernelError::Internal)?;
+        let policy: PolicyWire =
+            serde_json::from_slice(&policy_record.policy).map_err(|_| KernelError::CorruptStore)?;
+        let header = HandbackHeaderWire {
+            handback_id: Str(handback_id),
+            node_id: Str(self.config.node_id),
+            kernel_version: KERNEL_VERSION.to_owned(),
+            swarm_id: Str(swarm),
+            transition_id: None,
+            operation_id: Some(p.operation_id.clone()),
+            offline: true,
+            committed_at_ms: uint(now.0)?,
+            revisions: HandbackRevisions {
+                mode_revision: before_after(current.mode, mode_revision)?,
+                policy_revision: before_after(current.policy, current.policy)?,
+                lineage_revision: before_after(current.lineage, write.lineage_revision)?,
+                placement_revision: before_after(current.placement, current.placement)?,
+                driver_epoch: before_after(record.driver_epoch, driver_epoch)?,
+            },
+            settled,
+            policy_digest: Digest::try_from(policy_record.policy_digest.clone())
+                .map_err(|_| KernelError::CorruptStore)?,
+            handback_digest: None,
+            consumed: None,
+        };
+        let header = canon(&header)?;
+        let policy = canon(&policy)?;
+        let digest = handback_digest(
+            &header,
+            &policy,
+            lineage.iter().map(Vec::as_slice),
+            intent_items.iter().map(Vec::as_slice),
+            delivery_items.iter().map(Vec::as_slice),
+        );
+        let native_mode = p.native_mode.0;
+        let by = PrincipalRef::Operator(r.operator).to_string();
+        if let Some(t) = abort {
+            write.audit.push(audit(
+                "swarm.mode.abort",
+                format!(
+                    "transition {t} phase draining_out by {by} reason {} offline true",
+                    swarm_kernel_core::authority::OFFLINE_ABORT_REASON
+                ),
+            ));
+        }
+        // The online commit's event (ruling #1504 item 7): `offline true`, no grant.
+        write.audit.push(audit(
+            "swarm.mode.commit",
+            format!(
+                "operation {} to native native_mode {native_mode} by {by} auth_method {} \
+                 grant - offline true mode_revision {mode_revision} driver_epoch \
+                 {driver_epoch} aborted_transition {} intents {} deliveries {} handback \
+                 {handback_id} digest {}",
+                p.operation_id.0.as_str(),
+                AuthMethod::TokenPassphrase.as_str(),
+                abort.map_or_else(|| "-".to_owned(), |t| t.to_string()),
+                intent_items.len(),
+                delivery_items.len(),
+                digest.as_str(),
+            ),
+        ));
+        // The operation record keeps only the reference; a re-run reads the record.
+        let stored = json!({
+            "swarm_id": swarm.to_string(),
+            "handback_id": handback_id.to_string(),
+            "handback_digest": digest.as_str(),
+        });
+        write.operation = Some(OperationRecord {
+            key: Self::offline_key(r),
+            params_digest: r.request_digest,
+            request_digest: Some(r.request_digest),
+            result: serde_json::to_vec(&stored).map_err(|_| KernelError::Internal)?,
+            at: now,
+            auth: Some(swarm_kernel_core::operator::Auth {
+                method: AuthMethod::TokenPassphrase,
+                grant: None,
+            }),
+        });
+        let settled_intents: Vec<swarm_kernel_core::ids::IntentId> =
+            write.intents.iter().map(|u| u.intent.intent_id).collect();
+        let meta = HandbackMeta {
+            handback_id,
+            swarm,
+            transition: None,
+            digest: digest.as_str().to_owned(),
+            created_at: now,
+            consumed: None,
+            lineage: count_of(&lineage)?,
+            intents: count_of(&intent_items)?,
+            deliveries: count_of(&delivery_items)?,
+        };
+        self.store.switch(SwitchWrite {
+            swarm,
+            at: now,
+            step: SwitchStep::Offline(Box::new(OfflineDowngrade {
+                operator: r.operator,
+                operator_epoch,
+                expected: current,
+                expected_driver_epoch: record.driver_epoch,
+                abort,
+                change: ModeChange {
+                    authority: Authority::Native,
+                    native_mode,
+                    mode_revision,
+                    driver_epoch,
+                },
+                lifecycle: write,
+                handback: HandbackRecord {
+                    meta,
+                    header,
+                    policy,
+                    lineage,
+                    intents: intent_items,
+                    deliveries: delivery_items,
+                },
+            })),
+            audit: Vec::new(),
+            operation: None,
+        })?;
+        // The epoch advanced. The CLI's service has no attachment or lease; a service
+        // that has them (the test runner) drops them as the online commit does.
+        if let Some(prev) = self.attachments.by_swarm.remove(&swarm) {
+            self.attachments.revoked.insert((prev.connection, swarm));
+        }
+        for id in settled_intents {
+            self.intent_leases.remove(&id);
+        }
+        self.committed()?;
+        self.handback_record(&handback_id)
+    }
+
+    // ------------------------------------------------------------ receipts
+
+    /// The stored header of record `id` and its metadata, whatever its Swarm.
+    fn local_handback(
+        &self,
+        id: &HandbackId,
+    ) -> Result<(HandbackHeaderWire, HandbackMeta), KernelError> {
+        let bytes = self
+            .store
+            .handback_items(id, StorePart::Header, 0, 1)?
+            .into_iter()
+            .next()
+            .ok_or_else(not_found)?;
+        let header: HandbackHeaderWire =
+            serde_json::from_slice(&bytes).map_err(|_| KernelError::CorruptStore)?;
+        if header.handback_id.0 != *id {
+            return Err(KernelError::CorruptStore);
+        }
+        let meta = self
+            .store
+            .handback(&header.swarm_id.0, id)?
+            .ok_or(KernelError::CorruptStore)?;
+        Ok((header, meta))
+    }
+
+    /// Every item of `part`, exactly `n` of them.
+    fn all_items(
+        &self,
+        id: &HandbackId,
+        part: StorePart,
+        n: u64,
+    ) -> Result<Vec<Vec<u8>>, KernelError> {
+        let n = usize::try_from(n).map_err(|_| KernelError::CorruptStore)?;
+        let items = self.store.handback_items(id, part, 0, n)?;
+        if items.len() != n {
+            return Err(KernelError::CorruptStore);
+        }
+        Ok(items)
+    }
+
+    /// `swarm receipt show --receipt-id <id>` (SPEC §12.5): the whole record of any
+    /// downgrade, online or offline, with its digest and consumption state. The
+    /// digest is recomputed from the rows; a mismatch is `corrupt_store`. Writes
+    /// nothing.
+    pub fn handback_record(&self, id: &HandbackId) -> Result<HandbackRecordOutput, KernelError> {
+        let (_, meta) = self.local_handback(id)?;
+        let header = self.all_items(id, StorePart::Header, 1)?;
+        let policy = self.all_items(id, StorePart::Policy, 1)?;
+        let lineage = self.all_items(id, StorePart::Lineage, meta.lineage)?;
+        let intents = self.all_items(id, StorePart::Intents, meta.intents)?;
+        let deliveries = self.all_items(id, StorePart::Deliveries, meta.deliveries)?;
+        let single = |v: &[Vec<u8>]| v.first().cloned().ok_or(KernelError::CorruptStore);
+        let (header, policy) = (single(&header)?, single(&policy)?);
+        let digest = handback_digest(
+            &header,
+            &policy,
+            lineage.iter().map(Vec::as_slice),
+            intents.iter().map(Vec::as_slice),
+            deliveries.iter().map(Vec::as_slice),
+        );
+        if digest.as_str() != meta.digest {
+            return Err(KernelError::CorruptStore);
+        }
+        fn parse<T: serde::de::DeserializeOwned>(b: &[u8]) -> Result<T, KernelError> {
+            serde_json::from_slice(b).map_err(|_| KernelError::CorruptStore)
+        }
+        fn parse_all<T: serde::de::DeserializeOwned>(
+            items: &[Vec<u8>],
+        ) -> Result<Vec<T>, KernelError> {
+            items.iter().map(|b| parse(b)).collect()
+        }
+        let consumed = meta
+            .consumed
+            .as_ref()
+            .map(|c| {
+                Ok::<_, KernelError>(HandbackConsumedWire {
+                    consumed_at_ms: uint(c.at.0)?,
+                    consumer_operation_id: Str(c
+                        .consumer_operation_id
+                        .parse()
+                        .map_err(|_| KernelError::CorruptStore)?),
+                })
+            })
+            .transpose()?;
+        // The header as `swarm.handback.get` serves it: with its digest and
+        // consumption state, which the stored canonical form leaves out.
+        let mut header: HandbackHeaderWire = parse(&header)?;
+        header.handback_digest = Some(digest.clone());
+        header.consumed = consumed.clone();
+        Ok(HandbackRecordOutput {
+            format: 1,
+            handback: HandbackRecordWire {
+                header,
+                policy: parse(&policy)?,
+                lineage: parse_all::<LineageRecordWire>(&lineage)?,
+                intents: parse_all::<HandbackIntentWire>(&intents)?,
+                deliveries: parse_all::<HandbackDeliveryWire>(&deliveries)?,
+            },
+            handback_digest: digest,
+            consumed,
+        })
+    }
+
+    /// `swarm receipt consume` (SPEC §12.5, §14.10): the `swarm.handback.consume`
+    /// transaction for the reserved consumer [`LOCAL_CLI_CONSUMER`], after checking
+    /// that record `id` belongs to `swarm` and to the downgrade `operation_id` (the
+    /// offline `operation_id`, or the `swarm.mode.begin` `operation_id` of an online
+    /// transition; ruling #1504 item 9). Returns the consumed record.
+    pub fn handback_consume_local(
+        &mut self,
+        id: &HandbackId,
+        swarm: &SwarmId,
+        operation_id: &OperationId,
+        digest: &Digest,
+        consumer: &OperationId,
+    ) -> Result<HandbackRecordOutput, KernelError> {
+        let (header, meta) = self.local_handback(id)?;
+        if header.swarm_id.0 != *swarm {
+            return Err(not_found());
+        }
+        let downgrade_op = match (&header.operation_id, &header.transition_id) {
+            (Some(op), None) => op.0.clone(),
+            (None, Some(t)) => {
+                self.store
+                    .transition_detail(&t.0)?
+                    .ok_or(KernelError::CorruptStore)?
+                    .record
+                    .operation_id
+            }
+            _ => return Err(KernelError::CorruptStore),
+        };
+        if downgrade_op != *operation_id {
+            return Err(refused(Reason::OperationConflict));
+        }
+        self.consume_as(
+            &meta,
+            digest,
+            consumer.as_str(),
+            LOCAL_CLI_CONSUMER.to_owned(),
+        )?;
+        self.handback_record(id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::LOCAL_CLI_CONSUMER;
+    use swarm_kernel_core::ids::{DriverId, ObserverId, OperatorId};
+
+    /// SPEC §12.5: `local:cli` is reserved and can never be a principal's ID,
+    /// so CLI and wire consumptions never share a consumer.
+    #[test]
+    fn local_cli_never_parses_as_a_principal_id() {
+        assert!(OperatorId::parse(LOCAL_CLI_CONSUMER).is_err());
+        assert!(DriverId::parse(LOCAL_CLI_CONSUMER).is_err());
+        assert!(ObserverId::parse(LOCAL_CLI_CONSUMER).is_err());
+    }
+}

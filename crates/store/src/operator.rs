@@ -26,7 +26,11 @@ fn audit(tx: &Transaction<'_>, at: WallMs, event: &AuditEvent) -> Result<(), Sto
 }
 
 /// The operator must exist, be live and still be at `epoch`.
-fn check_operator(tx: &Transaction<'_>, op: &OperatorId, epoch: u64) -> Result<(), StoreError> {
+pub(crate) fn check_operator(
+    tx: &Transaction<'_>,
+    op: &OperatorId,
+    epoch: u64,
+) -> Result<(), StoreError> {
     let row: Option<(i64, bool)> = tx
         .query_row(
             "SELECT epoch, revoked FROM principals WHERE principal_id = ?1 AND kind = 'operator'",
@@ -41,7 +45,7 @@ fn check_operator(tx: &Transaction<'_>, op: &OperatorId, epoch: u64) -> Result<(
     }
 }
 
-fn reset_attempts(tx: &Transaction<'_>) -> Result<(), StoreError> {
+pub(crate) fn reset_attempts(tx: &Transaction<'_>) -> Result<(), StoreError> {
     tx.execute("DELETE FROM operator_attempts", [])
         .map_err(|e| sql_err(&e))
         .map(drop)

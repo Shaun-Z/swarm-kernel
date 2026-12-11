@@ -321,6 +321,14 @@ pub fn parse_request(bytes: &[u8]) -> Result<Request, String> {
         .map_err(|_| "request file: `operator` is not an operator ID")?;
     let kind = GrantKind::parse(&text(&top, "kind")?).ok_or("request file: unknown kind")?;
     let method_name = text(&top, "method")?;
+    // No grant exists for the offline downgrade (Lead ruling #1504 item 1).
+    if method_name == swarm_kernel_proto::handback::DOWNGRADE_METHOD {
+        return Err(
+            "request file: `swarm.downgrade` is not approved with a grant; stop the \
+                    kernel and run `swarm-kernel swarm downgrade` instead"
+                .into(),
+        );
+    }
     let method = Method::parse(&method_name).ok_or("request file: unknown method")?;
     let receipt = match top.get("receipt") {
         None => None,

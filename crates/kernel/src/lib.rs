@@ -4,6 +4,7 @@
 
 pub mod cli;
 pub mod config;
+pub mod downgrade;
 pub mod home;
 pub mod log;
 pub mod operator;

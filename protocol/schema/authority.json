@@ -1349,6 +1349,163 @@
       ],
       "additionalProperties": false
     },
+    "downgrade_request": {
+      "x-since": "0.3",
+      "description": "Not a wire method. The params of a `swarm.downgrade` request file (format 1, kind `operation`), read only by `swarm-kernel swarm downgrade` with the kernel stopped; `operator approve` refuses this method (SPEC §12.5, Lead ruling #1504 item 1).",
+      "type": "object",
+      "properties": {
+        "swarm_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/swarm_id"
+        },
+        "operation_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/operation_id"
+        },
+        "native_mode": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/native_mode"
+        },
+        "expected_mode_revision": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+        },
+        "expected_policy_revision": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+        },
+        "expected_lineage_revision": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+        },
+        "expected_placement_revision": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+        },
+        "expected_driver_epoch": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+        }
+      },
+      "required": [
+        "swarm_id",
+        "operation_id",
+        "native_mode",
+        "expected_mode_revision",
+        "expected_policy_revision",
+        "expected_lineage_revision",
+        "expected_placement_revision",
+        "expected_driver_epoch"
+      ],
+      "additionalProperties": false
+    },
+    "downgrade_receipt": {
+      "x-since": "0.3",
+      "description": "Not a wire message. The receipt file `swarm downgrade` writes exclusively and owner-only (SPEC §12.5 step 4); `receipt_id` is the `handback_id`. The plugin never trusts it alone: it reads the record with `swarm receipt show` or `swarm receipt consume`.",
+      "type": "object",
+      "properties": {
+        "format": {
+          "const": 1
+        },
+        "receipt_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/handback_id"
+        },
+        "swarm_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/swarm_id"
+        },
+        "operation_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/operation_id"
+        },
+        "handback_digest": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/digest"
+        }
+      },
+      "required": [
+        "format",
+        "receipt_id",
+        "swarm_id",
+        "operation_id",
+        "handback_digest"
+      ],
+      "additionalProperties": false
+    },
+    "handback_record": {
+      "x-since": "0.3",
+      "description": "Not a wire result. What `swarm downgrade`, `swarm receipt show` and `swarm receipt consume` print: the whole hand-back record of a downgrade, online or offline, with exactly the `swarm.handback.get` part items, its digest and its consumption state (`null` while unconsumed) (SPEC §12.5, Lead ruling #1504 item 12).",
+      "type": "object",
+      "properties": {
+        "format": {
+          "const": 1
+        },
+        "handback": {
+          "type": "object",
+          "properties": {
+            "header": {
+              "$ref": "#/$defs/handback_header"
+            },
+            "policy": {
+              "$ref": "urn:swarm-kernel:0.1:policy#/$defs/policy"
+            },
+            "lineage": {
+              "type": "array",
+              "items": {
+                "$ref": "urn:swarm-kernel:0.3:lifecycle#/$defs/lineage_record"
+              },
+              "maxItems": 1791,
+              "description": "At most 1,791 in the whole record: the live lineage members at begin plus the open intents at begin, which the exempt-intent gate bounds together at 1,791 (SPEC §14.7, §14.10, Lead rulings #1516, #1519)."
+            },
+            "intents": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/handback_intent"
+              },
+              "maxItems": 2815,
+              "description": "At most 2,815 in the whole record: at most 1,791 open intents at begin together with the archives issued during the drain, plus one cleanup for each of at most 1,024 frozen counted intents it replaces (SPEC §14.10, Lead rulings #1516, #1519)."
+            },
+            "deliveries": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/handback_delivery"
+              },
+              "maxItems": 4096
+            }
+          },
+          "required": [
+            "header",
+            "policy",
+            "lineage",
+            "intents",
+            "deliveries"
+          ],
+          "additionalProperties": false
+        },
+        "handback_digest": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/digest"
+        },
+        "consumed": {
+          "oneOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "object",
+              "properties": {
+                "consumed_at_ms": {
+                  "$ref": "urn:swarm-kernel:0.1:common#/$defs/timestamp_ms"
+                },
+                "consumer_operation_id": {
+                  "$ref": "urn:swarm-kernel:0.1:common#/$defs/operation_id"
+                }
+              },
+              "required": [
+                "consumed_at_ms",
+                "consumer_operation_id"
+              ],
+              "additionalProperties": false
+            }
+          ]
+        }
+      },
+      "required": [
+        "format",
+        "handback",
+        "handback_digest",
+        "consumed"
+      ],
+      "additionalProperties": false
+    },
     "swarm.mode.abort.params": {
       "type": "object",
       "properties": {

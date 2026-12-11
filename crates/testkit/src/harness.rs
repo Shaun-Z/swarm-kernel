@@ -305,6 +305,19 @@ impl<S: FixtureStore> Harness<S> {
         };
         adjust(&mut config);
         seed_operator_fixtures(&mut store, fixture, &principals, &config, now)?;
+        // A stored operator holds its fixture scopes in the store too, as after
+        // `swarm.register`: the offline CLI (SPEC §12.5) sees only stored scopes.
+        for c in principals.values() {
+            if let PrincipalRef::Operator(_) = c.principal
+                && PrincipalStore::principal(&store, &c.principal)
+                    .map_err(|e| e.to_string())?
+                    .is_some()
+            {
+                for s in &c.scopes {
+                    store.seed_scope(c.principal, *s)?;
+                }
+            }
+        }
 
         if let Some(policy) = fixture.get("policy").filter(|p| !p.is_null()) {
             let revision = fixture

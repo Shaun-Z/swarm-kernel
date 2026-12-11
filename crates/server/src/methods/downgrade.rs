@@ -54,25 +54,25 @@ use crate::service::{Service, Store, audit, invalid, not_found, to_object};
 const MAX_NATIVE_MANIFEST: usize = 5_887;
 
 /// The kernel version recorded in hand-back records.
-const KERNEL_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub(super) const KERNEL_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// A hand-back part above its cap: unreachable by construction (the derivation next
 /// to `MAX_HANDBACK_INTENTS`), refused explicitly with the counts, never written.
-fn over_cap(part: &str, count: usize, cap: usize) -> KernelError {
+pub(super) fn over_cap(part: &str, count: usize, cap: usize) -> KernelError {
     KernelError::InvalidParams(format!(
         "the hand-back would hold {count} {part} entries (at most {cap}); nothing was changed"
     ))
 }
 
-fn refused(reason: Reason) -> KernelError {
+pub(super) fn refused(reason: Reason) -> KernelError {
     KernelError::Refused(reason)
 }
 
-fn uint(value: u64) -> Result<Uint53, KernelError> {
+pub(super) fn uint(value: u64) -> Result<Uint53, KernelError> {
     Uint53::try_from(value).map_err(|_| KernelError::Internal)
 }
 
-fn before_after(before: u64, after: u64) -> Result<BeforeAfter<Uint53>, KernelError> {
+pub(super) fn before_after(before: u64, after: u64) -> Result<BeforeAfter<Uint53>, KernelError> {
     Ok(BeforeAfter {
         before: uint(before)?,
         after: uint(after)?,
@@ -82,7 +82,7 @@ fn before_after(before: u64, after: u64) -> Result<BeforeAfter<Uint53>, KernelEr
 /// Non-terminal deliveries: everything a downgrade freezes, settles or reports. The
 /// store's open set (`state IN ('queued', 'dispatching', 'uncertain')`): `admitted`
 /// never outlives the admission transaction (Lead ruling #1480).
-const OPEN_DELIVERY: [DeliveryState; 3] = [
+pub(super) const OPEN_DELIVERY: [DeliveryState; 3] = [
     DeliveryState::Queued,
     DeliveryState::Dispatching,
     DeliveryState::Uncertain,
@@ -99,11 +99,11 @@ fn delivery_state(state: &str) -> Option<StateWire> {
 }
 
 /// The canonical JSON of one hand-back item.
-fn canon<T: serde::Serialize>(item: &T) -> Result<Vec<u8>, KernelError> {
+pub(super) fn canon<T: serde::Serialize>(item: &T) -> Result<Vec<u8>, KernelError> {
     item_canonical(item).map_err(|_| KernelError::Internal)
 }
 
-fn count_of(items: &[Vec<u8>]) -> Result<u64, KernelError> {
+pub(super) fn count_of(items: &[Vec<u8>]) -> Result<u64, KernelError> {
     u64::try_from(items.len()).map_err(|_| KernelError::Internal)
 }
 
@@ -123,6 +123,15 @@ fn lineage_record(m: &LineageMember) -> Result<LineageRecordWire, KernelError> {
         terminated_at_ms: m.terminated_at.map(|t| uint(t.0)).transpose()?,
         terminated_reason: m.terminated_reason.map(Str),
     })
+}
+
+/// What a downgrade settles, and the canonical hand-back items it reports.
+pub(super) struct Settled {
+    pub(super) write: LifecycleWrite,
+    pub(super) settled: Vec<SettledCount>,
+    pub(super) lineage: Vec<Vec<u8>>,
+    pub(super) intents: Vec<Vec<u8>>,
+    pub(super) deliveries: Vec<Vec<u8>>,
 }
 
 impl<S: Store> Service<S> {
@@ -310,7 +319,7 @@ impl<S: Store> Service<S> {
 
     /// The live lineage rows plus the terminated generations `intents` name: the
     /// rows a hand-back of these intents can carry (one point read per pair).
-    fn handback_lineage(
+    pub(super) fn handback_lineage(
         &self,
         swarm: &SwarmId,
         mut live: Vec<LineageMember>,
@@ -428,72 +437,24 @@ impl<S: Store> Service<S> {
                 return Err(refused(Reason::DrainPending));
             }
         }
-        // 3. Settle what remains, without replay (§8 authorization loss).
-        let mut write = LifecycleWrite::new(swarm, now, record.lineage_revision);
-        let mut settled: BTreeMap<(SettledKind, String, Option<String>), u64> = BTreeMap::new();
-        let mut abandoned: BTreeSet<DeliveryId> = BTreeSet::new();
-        let mut count = |kind: SettledKind, state: &str, reason: Option<&str>| {
-            let n = settled
-                .entry((kind, state.to_owned(), reason.map(str::to_owned)))
-                .or_insert(0);
-            *n = n.saturating_add(1);
-        };
-        for d in &deliveries {
-            // `uncertain` stays as it is (`plan_loss`); the hand-back reports it with
-            // `before` = `after`.
-            let note = audit(
-                "delivery.switch_abandoned",
-                format!("{} reason switch_abandoned", d.delivery_id),
-            );
-            if let Some(w) = self.plan_loss(d, LossReason::SwitchAbandoned, note)? {
-                count(
-                    SettledKind::Delivery,
-                    w.next.state.as_str(),
-                    Some(SettlementReason::SwitchAbandoned.as_str()),
-                );
-                abandoned.insert(d.delivery_id);
-                write.deliveries.push(w);
-            }
-        }
-        // Intents: the frozen ones and any termination intent issued during the drain.
-        let mut reported: Vec<(Intent, IntentState)> = Vec::new();
-        for i in &intents {
-            let in_manifest = frozen.contains_key(i.intent_id.to_string().as_str());
-            if !in_manifest && i.state.is_terminal() {
-                continue;
-            }
-            let mut next = i.clone();
-            match i.state {
-                IntentState::Pending => {
-                    next.state = IntentState::Failed;
-                    next.reason = Some(SettlementReason::SwitchAbandoned);
-                    next.settled_at = Some(now);
-                }
-                IntentState::Dispatching => {
-                    next.state = IntentState::Uncertain;
-                    next.outcome_unknown = true;
-                    next.reason = Some(SettlementReason::SwitchAbandoned);
-                    next.lease = None;
-                }
-                _ => {
-                    reported.push((i.clone(), i.state));
-                    continue;
-                }
-            }
-            count(
-                SettledKind::Intent,
-                next.state.as_str(),
-                Some(SettlementReason::SwitchAbandoned.as_str()),
-            );
-            write.intents.push(IntentUpsert {
-                intent: next.clone(),
-                expected: Some((i.state, i.lease_epoch)),
-            });
-            reported.push((next, i.state));
-        }
-        if reported.len() > MAX_HANDBACK_INTENTS {
-            return Err(over_cap("intents", reported.len(), MAX_HANDBACK_INTENTS));
-        }
+        // 3. Settle what remains, without replay (§8 authorization loss), and build
+        // the hand-back items.
+        let Settled {
+            mut write,
+            settled,
+            lineage: lineage_items,
+            intents: intent_items,
+            deliveries: delivery_items,
+        } = self.settle_for_handback(
+            swarm,
+            record.lineage_revision,
+            now,
+            &deliveries,
+            &frozen_deliveries,
+            &intents,
+            Some(&frozen),
+            SettlementReason::SwitchAbandoned,
+        )?;
         // 4. The hand-back record.
         let handback_id =
             HandbackId::generate(self.random.as_ref()).map_err(|_| KernelError::Internal)?;
@@ -505,131 +466,8 @@ impl<S: Store> Service<S> {
             .driver_epoch
             .checked_add(1)
             .ok_or(KernelError::Internal)?;
-        let settled: Vec<SettledCount> = settled
-            .into_iter()
-            .map(|((kind, state, reason), n)| {
-                Ok(SettledCount {
-                    kind,
-                    state,
-                    reason,
-                    count: uint(n)?,
-                })
-            })
-            .collect::<Result<_, KernelError>>()?;
         let policy: PolicyWire =
             serde_json::from_slice(&policy_record.policy).map_err(|_| KernelError::CorruptStore)?;
-        let mut referenced: BTreeSet<(MemberId, u64)> = BTreeSet::new();
-        let mut intent_items: Vec<Vec<u8>> = Vec::with_capacity(reported.len());
-        reported.sort_by_key(|(i, _)| i.seq);
-        for (i, before) in &reported {
-            if let (Some(m), Some(g)) = (&i.member, i.generation) {
-                referenced.insert((m.clone(), g));
-            }
-            let before = frozen
-                .get(i.intent_id.to_string().as_str())
-                .map(|m| m.state.parse::<IntentState>())
-                .transpose()
-                .map_err(|_| KernelError::CorruptStore)?
-                .unwrap_or(*before);
-            intent_items.push(canon(&HandbackIntentWire {
-                intent_id: Str(i.intent_id),
-                kind: Str(i.kind),
-                member_id: i.member.clone().map(Str),
-                generation: i.generation.map(positive).transpose()?,
-                expected_session: i
-                    .expected_session
-                    .map(|pin| {
-                        Ok::<_, KernelError>(SessionRef {
-                            session_id: Str(pin.session_id),
-                            epoch: positive(pin.epoch)?,
-                        })
-                    })
-                    .transpose()?,
-                binding: i
-                    .binding
-                    .as_ref()
-                    .map(|b| serde_json::from_slice(b).map_err(|_| KernelError::CorruptStore))
-                    .transpose()?,
-                replay_key: Str(i.replay_key.clone()),
-                state: BeforeAfter {
-                    before: Str(before),
-                    after: Str(i.state),
-                },
-                reason: i.reason.map(Str),
-                outcome_unknown: i.outcome_unknown,
-            })?);
-        }
-        let settled_now: BTreeMap<DeliveryId, (StateWire, bool)> = write
-            .deliveries
-            .iter()
-            .map(|w| {
-                (
-                    w.delivery_id,
-                    (StateWire::from(w.next.state), w.next.outcome_unknown),
-                )
-            })
-            .collect();
-        let mut delivery_items: Vec<Vec<u8>> = Vec::with_capacity(frozen_deliveries.len());
-        for d in &frozen_deliveries {
-            let m = frozen
-                .get(d.delivery_id.to_string().as_str())
-                .ok_or(KernelError::Internal)?;
-            let (after, unknown) = settled_now
-                .get(&d.delivery_id)
-                .copied()
-                .unwrap_or((StateWire::from(d.status.state), d.status.outcome_unknown));
-            delivery_items.push(canon(&HandbackDeliveryWire {
-                delivery_id: Str(d.delivery_id),
-                message_id: MessageIdWire::from_core(d.message_id).ok_or(KernelError::Internal)?,
-                from_member_id: Str(d.sender.clone()),
-                to_member_id: Str(d.recipient.clone()),
-                state: BeforeAfter {
-                    before: delivery_state(&m.state).ok_or(KernelError::CorruptStore)?,
-                    after,
-                },
-                reason: abandoned
-                    .contains(&d.delivery_id)
-                    .then_some(Str(SettlementReason::SwitchAbandoned)),
-                outcome_unknown: unknown,
-            })?);
-        }
-        if delivery_items.len() > MAX_HANDBACK_DELIVERIES {
-            return Err(over_cap(
-                "deliveries",
-                delivery_items.len(),
-                MAX_HANDBACK_DELIVERIES,
-            ));
-        }
-        let mut lineage_items: Vec<Vec<u8>> = Vec::new();
-        // The live rows plus the referenced generations only (P3-10b3).
-        let mut lineage = self.store.live_lineage(&swarm)?;
-        let wanted: Vec<(MemberId, u64)> = referenced
-            .iter()
-            .filter(|(m, g)| {
-                !lineage
-                    .iter()
-                    .any(|l| l.member_id == *m && l.generation == *g)
-            })
-            .cloned()
-            .collect();
-        lineage.extend(self.store.lineage_generations(&swarm, &wanted)?);
-        lineage.sort_by(|a, b| {
-            a.member_id
-                .cmp(&b.member_id)
-                .then(a.generation.cmp(&b.generation))
-        });
-        for m in &lineage {
-            if !m.is_terminated() || referenced.contains(&(m.member_id.clone(), m.generation)) {
-                lineage_items.push(canon(&lineage_record(m)?)?);
-            }
-        }
-        if lineage_items.len() > MAX_HANDBACK_LINEAGE {
-            return Err(over_cap(
-                "lineage",
-                lineage_items.len(),
-                MAX_HANDBACK_LINEAGE,
-            ));
-        }
         let begin_epoch = begin.expected_driver_epoch.get();
         let header = HandbackHeaderWire {
             handback_id: Str(handback_id),
@@ -741,6 +579,229 @@ impl<S: Store> Service<S> {
         self.committed()?;
         let events = self.committed_events(&delivery_writes)?;
         Ok((result, events))
+    }
+
+    /// Settles, without replay (§8 authorization loss, `reason`), every delivery of
+    /// `open_deliveries` and every non-terminal intent of `intents` (in issue order),
+    /// and builds the hand-back items: the intents (`frozen` ones even when they
+    /// settled earlier), the deliveries of `reported_deliveries` and the lineage they
+    /// carry. `frozen` is the online manifest by `item_ref`, which gives each frozen
+    /// item its `before` state; `None` offline, where every item is open and `before`
+    /// is its state now (SPEC §12.5, §14.10).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn settle_for_handback(
+        &self,
+        swarm: SwarmId,
+        lineage_revision: u64,
+        now: WallMs,
+        open_deliveries: &[DeliveryRecord],
+        reported_deliveries: &[DeliveryRecord],
+        intents: &[Intent],
+        frozen: Option<&BTreeMap<&str, &ManifestItem>>,
+        reason: SettlementReason,
+    ) -> Result<Settled, KernelError> {
+        let (loss, note_kind) = match reason {
+            SettlementReason::SwitchAbandoned => {
+                (LossReason::SwitchAbandoned, "delivery.switch_abandoned")
+            }
+            SettlementReason::Downgraded => (LossReason::Downgraded, "delivery.downgraded"),
+            _ => return Err(KernelError::Internal),
+        };
+        let frozen_state = |item_ref: &str| {
+            frozen
+                .and_then(|f| f.get(item_ref))
+                .map(|m| m.state.as_str())
+        };
+        let mut write = LifecycleWrite::new(swarm, now, lineage_revision);
+        let mut settled: BTreeMap<(SettledKind, String, Option<String>), u64> = BTreeMap::new();
+        let mut abandoned: BTreeSet<DeliveryId> = BTreeSet::new();
+        let mut count = |kind: SettledKind, state: &str| {
+            let n = settled
+                .entry((kind, state.to_owned(), Some(reason.as_str().to_owned())))
+                .or_insert(0);
+            *n = n.saturating_add(1);
+        };
+        for d in open_deliveries {
+            // `uncertain` stays as it is (`plan_loss`); the hand-back reports it with
+            // `before` = `after`.
+            let note = audit(
+                note_kind,
+                format!("{} reason {}", d.delivery_id, reason.as_str()),
+            );
+            if let Some(w) = self.plan_loss(d, loss, note)? {
+                count(SettledKind::Delivery, w.next.state.as_str());
+                abandoned.insert(d.delivery_id);
+                write.deliveries.push(w);
+            }
+        }
+        // Intents: the frozen ones and any termination intent issued during the drain
+        // (online); every open one (offline).
+        let mut reported: Vec<(Intent, IntentState)> = Vec::new();
+        for i in intents {
+            let in_manifest =
+                frozen.is_none_or(|f| f.contains_key(i.intent_id.to_string().as_str()));
+            if !in_manifest && i.state.is_terminal() {
+                continue;
+            }
+            let mut next = i.clone();
+            match i.state {
+                IntentState::Pending => {
+                    next.state = IntentState::Failed;
+                    next.reason = Some(reason);
+                    next.settled_at = Some(now);
+                }
+                IntentState::Dispatching => {
+                    next.state = IntentState::Uncertain;
+                    next.outcome_unknown = true;
+                    next.reason = Some(reason);
+                    next.lease = None;
+                }
+                _ => {
+                    reported.push((i.clone(), i.state));
+                    continue;
+                }
+            }
+            count(SettledKind::Intent, next.state.as_str());
+            write.intents.push(IntentUpsert {
+                intent: next.clone(),
+                expected: Some((i.state, i.lease_epoch)),
+            });
+            reported.push((next, i.state));
+        }
+        if reported.len() > MAX_HANDBACK_INTENTS {
+            return Err(over_cap("intents", reported.len(), MAX_HANDBACK_INTENTS));
+        }
+        let settled: Vec<SettledCount> = settled
+            .into_iter()
+            .map(|((kind, state, reason), n)| {
+                Ok(SettledCount {
+                    kind,
+                    state,
+                    reason,
+                    count: uint(n)?,
+                })
+            })
+            .collect::<Result<_, KernelError>>()?;
+        let mut referenced: BTreeSet<(MemberId, u64)> = BTreeSet::new();
+        let mut intent_items: Vec<Vec<u8>> = Vec::with_capacity(reported.len());
+        reported.sort_by_key(|(i, _)| i.seq);
+        for (i, before) in &reported {
+            if let (Some(m), Some(g)) = (&i.member, i.generation) {
+                referenced.insert((m.clone(), g));
+            }
+            let before = frozen_state(i.intent_id.to_string().as_str())
+                .map(str::parse::<IntentState>)
+                .transpose()
+                .map_err(|_| KernelError::CorruptStore)?
+                .unwrap_or(*before);
+            intent_items.push(canon(&HandbackIntentWire {
+                intent_id: Str(i.intent_id),
+                kind: Str(i.kind),
+                member_id: i.member.clone().map(Str),
+                generation: i.generation.map(positive).transpose()?,
+                expected_session: i
+                    .expected_session
+                    .map(|pin| {
+                        Ok::<_, KernelError>(SessionRef {
+                            session_id: Str(pin.session_id),
+                            epoch: positive(pin.epoch)?,
+                        })
+                    })
+                    .transpose()?,
+                binding: i
+                    .binding
+                    .as_ref()
+                    .map(|b| serde_json::from_slice(b).map_err(|_| KernelError::CorruptStore))
+                    .transpose()?,
+                replay_key: Str(i.replay_key.clone()),
+                state: BeforeAfter {
+                    before: Str(before),
+                    after: Str(i.state),
+                },
+                reason: i.reason.map(Str),
+                outcome_unknown: i.outcome_unknown,
+            })?);
+        }
+        let settled_now: BTreeMap<DeliveryId, (StateWire, bool)> = write
+            .deliveries
+            .iter()
+            .map(|w| {
+                (
+                    w.delivery_id,
+                    (StateWire::from(w.next.state), w.next.outcome_unknown),
+                )
+            })
+            .collect();
+        let mut delivery_items: Vec<Vec<u8>> = Vec::with_capacity(reported_deliveries.len());
+        for d in reported_deliveries {
+            let before = match frozen {
+                // Every frozen delivery is a manifest item.
+                Some(f) => {
+                    let m = f
+                        .get(d.delivery_id.to_string().as_str())
+                        .ok_or(KernelError::Internal)?;
+                    delivery_state(&m.state).ok_or(KernelError::CorruptStore)?
+                }
+                None => StateWire::from(d.status.state),
+            };
+            let (after, unknown) = settled_now
+                .get(&d.delivery_id)
+                .copied()
+                .unwrap_or((StateWire::from(d.status.state), d.status.outcome_unknown));
+            delivery_items.push(canon(&HandbackDeliveryWire {
+                delivery_id: Str(d.delivery_id),
+                message_id: MessageIdWire::from_core(d.message_id).ok_or(KernelError::Internal)?,
+                from_member_id: Str(d.sender.clone()),
+                to_member_id: Str(d.recipient.clone()),
+                state: BeforeAfter { before, after },
+                reason: abandoned.contains(&d.delivery_id).then_some(Str(reason)),
+                outcome_unknown: unknown,
+            })?);
+        }
+        if delivery_items.len() > MAX_HANDBACK_DELIVERIES {
+            return Err(over_cap(
+                "deliveries",
+                delivery_items.len(),
+                MAX_HANDBACK_DELIVERIES,
+            ));
+        }
+        let mut lineage_items: Vec<Vec<u8>> = Vec::new();
+        // The live rows plus the referenced generations only (P3-10b3).
+        let mut lineage = self.store.live_lineage(&swarm)?;
+        let wanted: Vec<(MemberId, u64)> = referenced
+            .iter()
+            .filter(|(m, g)| {
+                !lineage
+                    .iter()
+                    .any(|l| l.member_id == *m && l.generation == *g)
+            })
+            .cloned()
+            .collect();
+        lineage.extend(self.store.lineage_generations(&swarm, &wanted)?);
+        lineage.sort_by(|a, b| {
+            a.member_id
+                .cmp(&b.member_id)
+                .then(a.generation.cmp(&b.generation))
+        });
+        for m in &lineage {
+            if !m.is_terminated() || referenced.contains(&(m.member_id.clone(), m.generation)) {
+                lineage_items.push(canon(&lineage_record(m)?)?);
+            }
+        }
+        if lineage_items.len() > MAX_HANDBACK_LINEAGE {
+            return Err(over_cap(
+                "lineage",
+                lineage_items.len(),
+                MAX_HANDBACK_LINEAGE,
+            ));
+        }
+        Ok(Settled {
+            write,
+            settled,
+            lineage: lineage_items,
+            intents: intent_items,
+            deliveries: delivery_items,
+        })
     }
 
     // ------------------------------------------------------------ hand-back reads
@@ -919,7 +980,7 @@ impl<S: Store> Service<S> {
     }
 
     /// Recomputes `handback_digest` from the stored items, part by part.
-    fn stored_digest(&self, meta: &HandbackMeta) -> Result<Digest, KernelError> {
+    pub(super) fn stored_digest(&self, meta: &HandbackMeta) -> Result<Digest, KernelError> {
         let id = &meta.handback_id;
         let all = |part: StorePart, n: u64| -> Result<Vec<Vec<u8>>, KernelError> {
             let n = usize::try_from(n).map_err(|_| KernelError::CorruptStore)?;
@@ -944,6 +1005,55 @@ impl<S: Store> Service<S> {
         ))
     }
 
+    /// The single-use consumption of record `h` by `consumer` (SPEC §14.10), shared by
+    /// `swarm.handback.consume` and `swarm receipt consume` (`principal` is
+    /// `local:cli` there). Idempotency is keyed on `consumer` alone (Lead ruling #1504
+    /// item 10): the same one gets the stored consumption back and nothing is
+    /// written; another gets `already_consumed`; a different digest
+    /// `digest_differs`. The first consumption re-verifies the digest from the rows.
+    pub(super) fn consume_as(
+        &mut self,
+        h: &HandbackMeta,
+        digest: &Digest,
+        consumer: &str,
+        principal: String,
+    ) -> Result<HandbackConsumption, KernelError> {
+        if digest.as_str() != h.digest {
+            return Err(refused(Reason::DigestDiffers));
+        }
+        match &h.consumed {
+            Some(c) if c.consumer_operation_id == consumer => Ok(c.clone()),
+            Some(_) => Err(refused(Reason::AlreadyConsumed)),
+            None => {
+                // The record is verified once, when it is consumed: the stored items
+                // must still hash to the digest the consumer names.
+                if self.stored_digest(h)?.as_str() != h.digest {
+                    return Err(KernelError::CorruptStore);
+                }
+                let consumption = HandbackConsumption {
+                    at: self.now(),
+                    consumer_operation_id: consumer.to_owned(),
+                    principal,
+                };
+                self.store.consume_handback(HandbackConsume {
+                    swarm: h.swarm,
+                    handback_id: h.handback_id,
+                    digest: h.digest.clone(),
+                    consumption: consumption.clone(),
+                    audit: vec![audit(
+                        "swarm.handback.consumed",
+                        format!(
+                            "handback {} by {} consumer_operation_id {}",
+                            h.handback_id, consumption.principal, consumption.consumer_operation_id
+                        ),
+                    )],
+                })?;
+                self.committed()?;
+                Ok(consumption)
+            }
+        }
+    }
+
     /// `swarm.handback.consume` (SPEC §14.10; operator, not gated): single use. The
     /// first consumer wins; the same `consumer_operation_id` replays the stored result;
     /// another gets `already_consumed`; a different digest `digest_differs`.
@@ -955,42 +1065,12 @@ impl<S: Store> Service<S> {
         caller.operator_id().ok_or(KernelError::Forbidden)?;
         let swarm = p.swarm_id.0;
         let h = self.read_handback(caller, &swarm, &p.handback_id.0)?;
-        if p.handback_digest.as_str() != h.digest {
-            return Err(refused(Reason::DigestDiffers));
-        }
-        let consumption = match &h.consumed {
-            Some(c) if c.consumer_operation_id == p.consumer_operation_id.0.as_str() => c.clone(),
-            Some(_) => return Err(refused(Reason::AlreadyConsumed)),
-            None => {
-                // The record is verified once, when it is consumed: the stored items
-                // must still hash to the digest the consumer names.
-                if self.stored_digest(&h)?.as_str() != h.digest {
-                    return Err(KernelError::CorruptStore);
-                }
-                let consumption = HandbackConsumption {
-                    at: self.now(),
-                    consumer_operation_id: p.consumer_operation_id.0.as_str().to_owned(),
-                    principal: Self::who(caller),
-                };
-                self.store.consume_handback(HandbackConsume {
-                    swarm,
-                    handback_id: p.handback_id.0,
-                    digest: h.digest.clone(),
-                    consumption: consumption.clone(),
-                    audit: vec![audit(
-                        "swarm.handback.consumed",
-                        format!(
-                            "handback {} by {} consumer_operation_id {}",
-                            p.handback_id.0,
-                            consumption.principal,
-                            consumption.consumer_operation_id
-                        ),
-                    )],
-                })?;
-                self.committed()?;
-                consumption
-            }
-        };
+        let consumption = self.consume_as(
+            &h,
+            &p.handback_digest,
+            p.consumer_operation_id.0.as_str(),
+            Self::who(caller),
+        )?;
         let result = to_object(&SwarmHandbackConsumeResult {
             handback_id: p.handback_id,
             handback_digest: p.handback_digest,

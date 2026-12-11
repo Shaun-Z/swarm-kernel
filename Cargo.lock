@@ -400,6 +400,7 @@ dependencies = [
  "swarm-kernel-proto",
  "swarm-kernel-server",
  "swarm-kernel-store",
+ "swarm-kernel-testkit",
  "swarm-kernel-transport",
  "tokio",
  "zeroize",

@@ -37,6 +37,23 @@ pub enum Command {
         receipt: Option<PathBuf>,
         ttl_seconds: Option<String>,
     },
+    /// `swarm downgrade` (SPEC §12.5): the offline downgrade.
+    Downgrade {
+        request: PathBuf,
+        receipt: PathBuf,
+    },
+    /// `swarm receipt show` (SPEC §12.5).
+    ReceiptShow {
+        receipt_id: String,
+    },
+    /// `swarm receipt consume` (SPEC §12.5).
+    ReceiptConsume {
+        receipt_id: String,
+        swarm: String,
+        operation_id: String,
+        digest: String,
+        consumer_operation_id: String,
+    },
 }
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
@@ -76,6 +93,17 @@ pub fn parse(args: &[String]) -> Result<Invocation, String> {
             Some((&"approve", opts)) => (Some("approve"), opts),
             Some((other, _)) => return Err(format!("unknown operator subcommand {other}")),
             None => return Err("missing operator subcommand".into()),
+        },
+        "swarm" => match words.split_first() {
+            Some((&"downgrade", opts)) => (Some("downgrade"), opts),
+            Some((&"receipt", rest)) => match rest.split_first() {
+                Some((&"show", opts)) => (Some("receipt show"), opts),
+                Some((&"consume", opts)) => (Some("receipt consume"), opts),
+                Some((other, _)) => return Err(format!("unknown receipt subcommand {other}")),
+                None => return Err("missing receipt subcommand".into()),
+            },
+            Some((other, _)) => return Err(format!("unknown swarm subcommand {other}")),
+            None => return Err("missing swarm subcommand".into()),
         },
         _ => (None, words.as_slice()),
     };
@@ -185,6 +213,36 @@ pub fn parse(args: &[String]) -> Result<Invocation, String> {
             }
         }
         ("operator", Some(other)) => return Err(format!("unknown passphrase subcommand {other}")),
+        ("swarm", Some("downgrade")) => {
+            allow(&["--request", "--receipt"])?;
+            Command::Downgrade {
+                request: get("--request").ok_or("--request is required")?.into(),
+                receipt: get("--receipt").ok_or("--receipt is required")?.into(),
+            }
+        }
+        ("swarm", Some("receipt show")) => {
+            allow(&["--receipt-id"])?;
+            Command::ReceiptShow {
+                receipt_id: get("--receipt-id").ok_or("--receipt-id is required")?,
+            }
+        }
+        ("swarm", Some("receipt consume")) => {
+            allow(&[
+                "--receipt-id",
+                "--swarm",
+                "--operation-id",
+                "--digest",
+                "--consumer-operation-id",
+            ])?;
+            Command::ReceiptConsume {
+                receipt_id: get("--receipt-id").ok_or("--receipt-id is required")?,
+                swarm: get("--swarm").ok_or("--swarm is required")?,
+                operation_id: get("--operation-id").ok_or("--operation-id is required")?,
+                digest: get("--digest").ok_or("--digest is required")?,
+                consumer_operation_id: get("--consumer-operation-id")
+                    .ok_or("--consumer-operation-id is required")?,
+            }
+        }
         (other, _) => return Err(format!("unknown command {other}")),
     };
     Ok(Invocation { home, command })
@@ -283,6 +341,49 @@ mod tests {
                 ttl_seconds: Some("60".into())
             }
         );
+        assert_eq!(
+            p(&["swarm", "downgrade", "--request", "/r", "--receipt", "/c"])
+                .unwrap()
+                .command,
+            Command::Downgrade {
+                request: "/r".into(),
+                receipt: "/c".into()
+            }
+        );
+        assert_eq!(
+            p(&["swarm", "receipt", "show", "--receipt-id", "hbk_x"])
+                .unwrap()
+                .command,
+            Command::ReceiptShow {
+                receipt_id: "hbk_x".into()
+            }
+        );
+        assert_eq!(
+            p(&[
+                "swarm",
+                "receipt",
+                "consume",
+                "--receipt-id",
+                "hbk_x",
+                "--swarm",
+                "swarm_x",
+                "--operation-id",
+                "op-1",
+                "--digest",
+                "sha256:00",
+                "--consumer-operation-id",
+                "c-1"
+            ])
+            .unwrap()
+            .command,
+            Command::ReceiptConsume {
+                receipt_id: "hbk_x".into(),
+                swarm: "swarm_x".into(),
+                operation_id: "op-1".into(),
+                digest: "sha256:00".into(),
+                consumer_operation_id: "c-1".into()
+            }
+        );
     }
 
     #[test]
@@ -344,6 +445,25 @@ mod tests {
                 "x",
             ],
             &["principal", "list", "--new-recovery-code"],
+            &["swarm"],
+            &["swarm", "upgrade"],
+            &["swarm", "downgrade", "--request", "/r"],
+            &["swarm", "downgrade", "--receipt", "/c"],
+            &[
+                "swarm",
+                "downgrade",
+                "--request",
+                "/r",
+                "--receipt",
+                "/c",
+                "--ttl-seconds",
+                "1",
+            ],
+            &["swarm", "receipt"],
+            &["swarm", "receipt", "delete", "--receipt-id", "x"],
+            &["swarm", "receipt", "show"],
+            &["swarm", "receipt", "consume", "--receipt-id", "x"],
+            &["swarm", "downgrade", "--new-recovery-code"],
         ] {
             assert!(p(bad).is_err(), "{bad:?}");
         }

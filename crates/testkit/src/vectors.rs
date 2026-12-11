@@ -131,6 +131,8 @@ pub fn run(vector: &Vector) -> Verdict {
     run_with::<crate::store::MemoryStore>(vector)
 }
 
+pub use crate::vectors_authority::authority_harness;
+
 /// Runs one vector; service-layer vectors run on the store backend `S`.
 pub fn run_with<S: crate::backend::FixtureStore>(vector: &Vector) -> Verdict {
     if !matches!(vector.applies_to.as_str(), "kernel" | "both") {

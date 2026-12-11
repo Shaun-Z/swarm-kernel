@@ -809,4 +809,75 @@ mod tests {
         assert!(ok && list["principals"] == json!([]));
         assert!(!Path::new(&home.root.join("nonexistent")).exists());
     }
+
+    /// `swarm downgrade` (SPEC §12.5) refuses with `kernel_running` while the
+    /// instance lock is held, and with the lock free it runs on the store alone:
+    /// an unknown operator is refused, and no discovery file or socket appears.
+    #[test]
+    fn offline_downgrade_needs_the_lock_and_never_listens() {
+        use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
+        let home = Home::new(None);
+        let request = home.root.join("downgrade.json");
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&request)
+            .unwrap();
+        let body = json!({"format": 1, "operator": "op_0123456789ABCDEFGHJKMNPQRS",
+            "kind": "operation", "method": "swarm.downgrade",
+            "params": {"swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS", "operation_id": "op-d",
+                "native_mode": "off", "expected_mode_revision": 1,
+                "expected_policy_revision": 1, "expected_lineage_revision": 0,
+                "expected_placement_revision": 0, "expected_driver_epoch": 0}});
+        f.write_all(body.to_string().as_bytes()).unwrap();
+        drop(f);
+        let receipt = home.root.join("receipt.json");
+        let run = || {
+            Command::new(BIN)
+                .arg("--home")
+                .arg(&home.path)
+                .args(["swarm", "downgrade", "--request"])
+                .arg(&request)
+                .arg("--receipt")
+                .arg(&receipt)
+                .env("XDG_RUNTIME_DIR", &home.root)
+                .stdin(Stdio::null())
+                .output()
+                .unwrap()
+        };
+        let entries = |dir: &Path| {
+            let mut names: Vec<String> = std::fs::read_dir(dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            names
+        };
+
+        let held = swarm_kernel::home::lock(&home.path, true).unwrap();
+        assert!(matches!(held, swarm_kernel::home::LockState::Held(_)));
+        let out = run();
+        assert!(!out.status.success());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("kernel_running"), "{stderr}");
+        drop(held);
+
+        let out = run();
+        assert!(!out.status.success());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("forbidden"), "{stderr}");
+        assert!(out.stdout.is_empty());
+        assert!(!home.path.join("discovery.json").exists());
+        assert!(!receipt.exists());
+        assert_eq!(entries(&home.root), ["downgrade.json", "h"]);
+        assert!(
+            std::fs::read_dir(&home.path).unwrap().all(|e| !e
+                .unwrap()
+                .file_type()
+                .unwrap()
+                .is_socket()),
+            "no socket in the home"
+        );
+    }
 }

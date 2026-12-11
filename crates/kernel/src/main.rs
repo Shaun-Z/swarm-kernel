@@ -10,6 +10,7 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 use swarm_kernel_core::traits::{FaultInjector, NoFaults, PrincipalRef};
 use swarm_kernel_server::auth::{self, AdminError};
+use swarm_kernel_server::{Config, Service};
 use swarm_kernel_store::{OpenError, SqliteStore};
 
 use swarm_kernel::cli::{self, Command, Invocation, PassphraseAction};
@@ -154,6 +155,54 @@ fn run(inv: Invocation) -> Result<(), String> {
             receipt,
             ttl_seconds,
         ),
+        Command::Downgrade { request, receipt } => {
+            downgrade(&home::resolve(inv.home.as_deref())?, &request, &receipt)
+        }
+        Command::ReceiptShow { receipt_id } => {
+            let home = home::resolve(inv.home.as_deref())?;
+            home::check_home(&home)?;
+            let id = receipt_id
+                .parse()
+                .map_err(|_| "--receipt-id is not a hand-back ID".to_owned())?;
+            let (store, _lock) = open_store(&home)?;
+            let service = local_service(store)?;
+            let record = service
+                .handback_record(&id)
+                .map_err(|e| swarm_kernel::downgrade::kernel_err(&e))?;
+            emit(&serde_json::to_value(record).map_err(|_| "cannot encode the record")?)
+        }
+        Command::ReceiptConsume {
+            receipt_id,
+            swarm,
+            operation_id,
+            digest,
+            consumer_operation_id,
+        } => {
+            let home = home::resolve(inv.home.as_deref())?;
+            home::check_home(&home)?;
+            let id = receipt_id
+                .parse()
+                .map_err(|_| "--receipt-id is not a hand-back ID".to_owned())?;
+            let swarm = swarm
+                .parse()
+                .map_err(|_| "--swarm is not a Swarm ID".to_owned())?;
+            let operation_id = operation_id
+                .parse()
+                .map_err(|_| "--operation-id is not an operation ID".to_owned())?;
+            let consumer = consumer_operation_id
+                .parse()
+                .map_err(|_| "--consumer-operation-id is not an operation ID".to_owned())?;
+            let digest = swarm_kernel_proto::text::Digest::try_from(digest)
+                .map_err(|_| "--digest is not a sha256 digest".to_owned())?;
+            // Beside a running `serve` the store opens without migrating; the consume
+            // is one store transaction (SPEC §12.5, ruling #1504 item 11).
+            let (store, _lock) = open_store(&home)?;
+            let mut service = local_service(store)?;
+            let record = service
+                .handback_consume_local(&id, &swarm, &operation_id, &digest, &consumer)
+                .map_err(|e| swarm_kernel::downgrade::kernel_err(&e))?;
+            emit(&serde_json::to_value(record).map_err(|_| "cannot encode the record")?)
+        }
         Command::Rotate { id, token_file } => {
             let home = home::resolve(inv.home.as_deref())?;
             home::ensure_dir(&home)?;
@@ -219,6 +268,80 @@ fn approve(
         &mut |path, body| home::write_token_file(path, body).map(drop),
     )?;
     emit(&out)
+}
+
+/// A service over `store` for the receipt commands: no transport and no listener;
+/// they read and write only the hand-back record (SPEC §12.5).
+fn local_service(store: SqliteStore) -> Result<Service<SqliteStore>, String> {
+    Service::new(
+        store,
+        Arc::new(os::SystemClock::new()),
+        Arc::new(os::OsRandom),
+        Arc::new(NoFaults),
+        Config::new(NodeId::from_u128(0)),
+    )
+    .map_err(|e| format!("service: {}", e.code().as_str()))
+}
+
+/// `swarm downgrade` is Unix-only (SPEC §12.3): it reads a passphrase. Fails closed
+/// before touching the home. Code-reviewed only: no non-Unix build is checked.
+#[cfg(not(unix))]
+fn downgrade(_home: &Path, _request: &Path, _receipt: &Path) -> Result<(), String> {
+    Err("unsupported_platform: swarm downgrade is Unix-only".into())
+}
+
+/// `swarm downgrade` (SPEC §12.5; Lead ruling #1504 item 3): the home, the instance
+/// lock (`kernel_running` while `serve` holds it), the store (migrated under the
+/// lock), the request, then [`swarm_kernel::downgrade::downgrade`] over a service
+/// built from the persisted configuration with no transport. No socket is bound
+/// and no discovery file is written on this path.
+#[cfg(unix)]
+fn downgrade(home: &Path, request_path: &Path, receipt: &Path) -> Result<(), String> {
+    use swarm_kernel::downgrade as offline;
+
+    home::check_home(home)?;
+    let _lock = match home::lock(home, true)? {
+        LockState::Held(l) => l,
+        LockState::Busy => {
+            return Err(
+                "kernel_running: stop `swarm-kernel serve` first; a running kernel \
+                        is downgraded online with swarm.mode.begin"
+                    .into(),
+            );
+        }
+    };
+    let mut store =
+        SqliteStore::open(home, Arc::new(NoFaults)).map_err(|e| format!("store: {e}"))?;
+    let bytes = home::read_private_file(request_path, operator::MAX_REQUEST_BYTES)?;
+    let request = offline::parse_request(&bytes)?;
+    let receipt = offline::receipt_path(receipt, &request)?;
+    let mut settings = config::load(home, Config::new(NodeId::from_u128(0)))?;
+    let fresh = NodeId::generate(&os::OsRandom).map_err(|_| "the randomness source failed")?;
+    settings.config.node_id = store
+        .node_id(fresh)
+        .map_err(|_| "cannot read the node identity")?;
+    let mut service = Service::new(
+        store,
+        Arc::new(os::SystemClock::new()),
+        Arc::new(os::OsRandom),
+        Arc::new(NoFaults),
+        settings.config,
+    )
+    .map_err(|e| format!("service: {}", e.code().as_str()))?;
+    // The terminal opens only when the passphrase is needed.
+    let mut tty = terminal::OnDemand::new(terminal::open);
+    let out = offline::downgrade(
+        &mut service,
+        &mut tty,
+        &request,
+        &receipt,
+        os::now(),
+        &mut |path, body| home::write_receipt_file(path, body).map(drop),
+    )?;
+    if let Some(note) = &out.note {
+        eprintln!("swarm-kernel: {note}");
+    }
+    emit(&serde_json::to_value(&out.record).map_err(|_| "cannot encode the record")?)
 }
 
 const STDOUT_FAILED: &str = "cannot write the token to stdout";
@@ -333,7 +456,6 @@ fn serve(home: &Path) -> Result<(), String> {
     use swarm_kernel_core::ids::KernelInstanceId;
     use swarm_kernel_core::traits::RandomSource;
     use swarm_kernel_proto::preauth::KernelHello;
-    use swarm_kernel_server::{Config, Service};
     use swarm_kernel_transport::Log;
 
     home::ensure_dir(home)?;

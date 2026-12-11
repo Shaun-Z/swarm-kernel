@@ -8,9 +8,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use swarm_kernel_core::authority::{
-    AuthorityRecord, HandbackConsume, HandbackMeta, HandbackPart, HandbackRecord, ManifestItem,
-    Registration, Revisions, SettlementRecord, SwitchStep, SwitchWrite, TransitionDetail,
-    TransitionPhase, TransitionRecord,
+    Authority, AuthorityRecord, HandbackConsume, HandbackMeta, HandbackPart, HandbackRecord,
+    ManifestItem, OFFLINE_ABORT_REASON, Registration, Revisions, SettlementRecord, SwitchStep,
+    SwitchWrite, TransitionDetail, TransitionPhase, TransitionRecord,
 };
 use swarm_kernel_core::delivery::{DeliveryState, DeliveryStatus, lease_open_after};
 use swarm_kernel_core::fingerprint::Fingerprint;
@@ -972,6 +972,57 @@ fn switch_in(t: &mut Tables, w: &SwitchWrite) -> Result<(), StoreError> {
             )?;
             authority_of(t, &w.swarm)?.ok_or(StoreError::Conflict)?;
         }
+        SwitchStep::Offline(o) => {
+            // SPEC §12.5: as the SQLite `offline_in`.
+            let current = authority_of(t, &w.swarm)?.ok_or(StoreError::Conflict)?;
+            let open = current
+                .transition
+                .as_ref()
+                .map(|x| (x.transition_id, x.phase));
+            if current.authority != Authority::Kernel
+                || o.change.authority != Authority::Native
+                || revisions_of(t, &current) != o.expected
+                || current.driver_epoch != o.expected_driver_epoch
+                || open != o.abort.map(|id| (id, TransitionPhase::DrainingOut))
+                || Some(o.change.mode_revision) != current.mode_revision.checked_add(1)
+                || o.change.driver_epoch <= current.driver_epoch
+                || o.lifecycle.swarm != w.swarm
+            {
+                return Err(StoreError::Conflict);
+            }
+            check_operator(t, &o.operator, o.operator_epoch)?;
+            if let Some(id) = &o.abort {
+                open_detail(t, &w.swarm, id)?;
+                close_switch(
+                    t,
+                    &w.swarm,
+                    id,
+                    TransitionPhase::Aborted,
+                    w.at,
+                    Some(OFFLINE_ABORT_REASON.to_owned()),
+                )?;
+            }
+            t.attempts = Attempts::default();
+            commit_lifecycle_in(t, &o.lifecycle)?;
+            let a = t.authority.get_mut(&w.swarm).ok_or(StoreError::Conflict)?;
+            a.authority = o.change.authority;
+            a.native_mode = o.change.native_mode;
+            a.mode_revision = o.change.mode_revision;
+            a.driver_epoch = o.change.driver_epoch;
+            let h = &o.handback;
+            let count = |items: &[Vec<u8>]| u64::try_from(items.len()).ok();
+            if h.meta.swarm != w.swarm
+                || h.meta.transition.is_some()
+                || h.meta.consumed.is_some()
+                || Some(h.meta.lineage) != count(&h.lineage)
+                || Some(h.meta.intents) != count(&h.intents)
+                || Some(h.meta.deliveries) != count(&h.deliveries)
+                || t.handbacks.insert(h.meta.handback_id, h.clone()).is_some()
+            {
+                return Err(StoreError::Conflict);
+            }
+            authority_of(t, &w.swarm)?.ok_or(StoreError::Conflict)?;
+        }
     }
     for event in &w.audit {
         t.audit.push(AuditRow {
@@ -1586,6 +1637,11 @@ fn open_grants(t: &Tables, operator: &OperatorId, keep: impl Fn(&Grant) -> bool)
 }
 
 impl MemoryStore {
+    /// Grants `swarm` to the principal `who`, as registration does (test-only).
+    pub fn seed_scope(&mut self, who: PrincipalRef, swarm: SwarmId) {
+        self.t.grants.insert((who, swarm));
+    }
+
     /// Inserts a grant exactly as given (test-only, as the SQLite fixture).
     pub fn seed_grant(&mut self, g: &Grant) -> Result<(), StoreError> {
         self.t.operator_grants.insert(g.grant_id, g.clone());

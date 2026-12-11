@@ -571,6 +571,9 @@ impl<S: Store> Service<S> {
     /// policy first.
     pub(crate) fn live(&mut self, swarm: &SwarmId) -> Result<Live, KernelError> {
         let Some(members) = self.members(swarm)? else {
+            // Unreachable: every caller resolves a committed policy first. Kept
+            // deliberately empty (deny by default) if that ever changes.
+            debug_assert!(false, "live() reached without a committed policy");
             return Ok(Live(BTreeSet::new()));
         };
         let ids: Vec<MemberId> = members
