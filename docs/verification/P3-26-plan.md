@@ -94,3 +94,39 @@ the pending archive except on the same binding; the 30-day lifetime and the
 16-minute case hold; 1,791 and 2,815 still hold; SPEC §14.7 and §14.10 match;
 the switch-path answer is recorded; and there is no schema, wire or version
 change.
+
+## 4. Verification results
+
+Snapshot: `/tmp/p326-verify.uN44cPDp/tree` at `5cb8a7d` + `/tmp/p326.patch`
+(`389be179…`); **7/7** file hashes unchanged before and after; `git write-tree`
+= **`c0f913cd…`**; the kernel base is `4f57949` (no `kernel/crates` change
+since); pinned `be588db4…` unchanged.
+
+- **Gate** (10:47:22–11:20:39 MDT): `fmt`; `clippy --workspace --all-targets -D
+  warnings`; workspace **570 passed / 0 failed / 2 ignored**; release hygiene;
+  14 cross-target clippy steps; release build **outside**
+  `kernel/target/release` (`8d7290cc…`); the plugin's real-kernel files
+  **13/13** with that binary; 7/7 hashes after.
+- **Old code** (new tests, old server methods): **6 passed / 56 failed** — the
+  six are `unleased_create_then_terminate_one`,
+  `expiry_of_a_reset_that_never_ran` and
+  `supersede_cancels_the_archive_of_its_own_native_object` on both stores.
+- **Mutations: 4 of 5 caught.** `pending_unknown` (14 failed), `ttl_15_min` (6),
+  `same_object` (2), `cleanup_state` (26). `never_bound_state` survived because
+  the `never_bound` filter ran only the four `lapsed_create_then_never_bound`
+  cases: those are may-have-run, so `end_with_cleanup` sets `failed` before the
+  swapped `if expired { … } else { … }` branch. The **non-expired half is
+  covered** by the existing `unleased_create_then_terminate_one` (expects
+  `cancelled` and no cleanup); the filter missed it. The **expired half — a
+  never-leased `create` at the admission deadline — has no test**, so a swap to
+  `cancelled` / `superseded` would pass. One-test closure:
+  `unleased_create_then_never_bound` (both stores, no `lease`), asserting
+  `state("rk-create", "create") == ("failed", Some("expired"))` and
+  `!has("rk-create", "cleanup")`. Non-blocking by inspection; the Lead decides.
+- **Notes.** A pending `archive`/`cleanup` of a live generation is unreachable
+  and its test seeds it; `intent.resolve` retry/maturity and the earlier-period
+  cleanup for a configured member's uncertain intent are P3-27; the §14.7 Driver
+  archive rule is a plugin/D2 obligation the kernel cannot enforce.
+
+Verdict: **Passed with one test-coverage gap** (the never-leased create at
+`never_bound`); no production defect found.
