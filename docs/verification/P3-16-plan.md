@@ -436,6 +436,42 @@ fixture hook, never a sleep.
   settle row; the fence checkpoint chain stays valid after recovery. A graceful
   SIGTERM variant may cover shutdown; the crash variant is mandatory.
 
+### D1c.5 One fence across cutover, Reset, reattach, restart and hand-back (U + opt-in T)
+
+The first D1c candidate hid a stale-revision deadlock by initializing a separate
+rollback fence: after a driver reattach, `FenceStore.advance("requested")`
+required the plan's revisions to equal the stable record while
+`PrimaryTransition.plan` required the live kernel record, so the original fence
+could never plan the hand-back. Pin the rule with one fence, no
+reinitialization, and the Lead's #2032/#2034/#2039 revision floors:
+
+- **One fence (T).** One `FenceStore` runs cutover, Reset, driver reattach,
+  restart and hand-back. The fixture keeps the same fence directory, scope and
+  revision chain throughout; it must not create a second fence for the
+  rollback.
+- **Live equality (U).** A plan built from the live `swarm.mode.get` record is
+  accepted even when driver, worker, policy and lineage are above the stable
+  fence (after a reattach or rebind), and the stored plan equals the live
+  values. `PrimaryTransition.plan` and `FenceStore.advance` agree: no split
+  where the planner accepts and the store refuses.
+- **Control (U).** A host-wide control bump by another Swarm before the
+  hand-back leaves control above the stable fence. The hand-back plan uses the
+  new live control and is accepted; a plan with the stale stable control, a
+  control above the live value, or a control below stable is refused before any
+  write. A bump after an accepted plan refuses the next fenced step and causes
+  no effect.
+- **Exact fields (U).** Mode and placement equal the live record exactly; a
+  plan off by one in either direction is refused. Driver, worker, policy and
+  lineage may be above the stable record but never below, and must equal the
+  live record; test each field individually (above stable accepted, below
+  stable refused, unequal live refused).
+- **Refusals (U).** Every refusal leaves the fence checkpoints byte-identical,
+  with no partial update and no native effect; a stale plan built before the
+  reattach or the control bump is refused, and a fresh live plan is accepted.
+- **Evidence (T).** Record the stable and live revisions, the control bump and
+  the fence directory/revision at each step; assert one fence ID and a valid
+  checkpoint chain after the restart and hand-back.
+
 ### D1 boundaries
 
 Outside D1 and still activation prerequisites: the manual human terminal check
