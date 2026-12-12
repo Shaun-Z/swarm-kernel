@@ -127,7 +127,8 @@ Each has its own handoff. All four precede activation.
    - Run the check read-only before begin, so that a problem stops the hand-back while the kernel is still in charge. Run it again after commit. An offline hand-back uses the same code but can only check afterwards.
    - Refuse if the definition is missing or cannot be parsed, if a generated member has no matching receipt, or if a bound session's labels do not match. Without the saved copy, refuse if the record and the file differ. Write nothing on refusal.
    - A record without `spawn_policy` means automatic spawning is off, as in the kernel. Write `autoApprove: false` and report it.
-   - A terminated configured member stays in the definition without a session. Only a later Apply by the user may create it again.
+   - A terminated generated member: archive its session, remove its runtime entry and mark its native receipt as removed, so that it cannot come back by itself.
+   - The kernel refuses to terminate a configured member. One can leave only through a policy commit that removes it. Then archive its session and remove its runtime entry; the definition follows the table above. Stop All leaves configured members alone.
 
    Two gaps must be closed before activation. The policy committed for a cutover must include `spawn_policy`, because otherwise the record does not show a Stop All; the Shadow projection stays as it is. A Reset through the kernel must write the new agent ID to the runtime file when it binds the session, because the record does not list the sessions of configured members.
 
