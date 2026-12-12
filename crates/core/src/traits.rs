@@ -66,6 +66,9 @@ pub enum StoreError {
     Corrupt,
     #[error("the expected state did not match the stored state")]
     Conflict,
+    /// The acting principal is unknown, or was revoked after its credential was checked.
+    #[error("the principal is unknown or revoked")]
+    Revoked,
     #[error("a sequence space is exhausted")]
     Exhausted,
     #[error(transparent)]
@@ -414,7 +417,9 @@ pub trait ControlStore {
     /// Creates the swarm and grants it to `scope_to` (the registering principal) and,
     /// when `scope_to` is an operator, to every live driver created under it, in the
     /// same transaction (SPEC §12.2).
-    /// [`StoreError::Conflict`] if the natural key or the swarm ID exists.
+    /// [`StoreError::Conflict`] if the natural key or the swarm ID exists;
+    /// [`StoreError::Revoked`], before any write, unless `scope_to` is stored and not
+    /// revoked (a rotation is not checked here).
     /// The Swarm's authority record starts `native`, `off`, revision 0, with
     /// `registration` (SPEC §14.2) and `operation.at` as its registration time.
     fn register_swarm(
@@ -561,6 +566,19 @@ pub struct PrincipalRecord {
     pub revoked: bool,
 }
 
+/// How many orphaned Swarms a [`Revocation`] names; its count is not capped.
+pub const ORPHANED_SWARMS_LISTED: usize = 100;
+
+/// What a revocation leaves behind (SPEC §12.2), read in its own transaction.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Revocation {
+    /// The Swarms the revoked operator had that no other live operator has. Always 0
+    /// for a driver or an observer.
+    pub orphaned_count: u64,
+    /// The first [`ORPHANED_SWARMS_LISTED`] of them, by ID.
+    pub orphaned: Vec<SwarmId>,
+}
+
 /// Principals and node identity (SPEC §12). Every write is one transaction with its
 /// audit event (`principal.*`, no secrets).
 pub trait PrincipalStore {
@@ -589,8 +607,13 @@ pub trait PrincipalStore {
         at: WallMs,
     ) -> Result<Option<u64>, StoreError>;
     /// Revokes: the token stops working, the scopes are emptied and the epoch rises.
-    /// Revoking an operator also revokes every driver under it. `false` if unknown.
-    fn revoke_principal(&mut self, id: &PrincipalRef, at: WallMs) -> Result<bool, StoreError>;
+    /// Revoking an operator also revokes every driver and observer under it. `None` if
+    /// unknown.
+    fn revoke_principal(
+        &mut self,
+        id: &PrincipalRef,
+        at: WallMs,
+    ) -> Result<Option<Revocation>, StoreError>;
     /// The node's persisted `node_id`, storing `fresh` the first time (SPEC §12.1).
     fn node_id(&mut self, fresh: NodeId) -> Result<NodeId, StoreError>;
 }

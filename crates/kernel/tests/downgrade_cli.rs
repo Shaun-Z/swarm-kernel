@@ -17,9 +17,7 @@ mod tests {
     use swarm_kernel_core::authority::Authority;
     use swarm_kernel_core::ids::{HandbackId, OperationId, OperatorId, SwarmId};
     use swarm_kernel_core::operator::OperatorStore;
-    use swarm_kernel_core::traits::{
-        AuthorityStore, PrincipalRef, PrincipalStore, RandomError, RandomSource, WallMs,
-    };
+    use swarm_kernel_core::traits::{AuthorityStore, RandomError, RandomSource, WallMs};
     use swarm_kernel_server::OfflineCheck;
     use swarm_kernel_store::SqliteStore;
     use swarm_kernel_testkit::harness::Harness;
@@ -121,14 +119,7 @@ mod tests {
             "principals": {"operator": {"kind": "operator", "id": OP, "scopes": [SWARM]}}
         });
         let mut h = authority_harness::<SqliteStore>(&fixture).unwrap();
-        // The operator's store row and stored scope (the harness writes them only
-        // for `passphrases` labels, with a placeholder passphrase).
-        let who = PrincipalRef::Operator(op());
-        let store = h.service.store_mut();
-        store
-            .create_principal(who, None, [7; 32], WallMs(NOW))
-            .unwrap();
-        store.seed_scope(&who, &swarm()).unwrap();
+        // The harness stored the operator and its scope; the passphrase here is real.
         let mut t = Script::new(&[PASS, PASS]);
         let random = Seq(std::sync::atomic::AtomicU8::new(1));
         operator::set(h.service.store_mut(), &mut t, &random, &op(), WallMs(NOW)).unwrap();

@@ -1,10 +1,14 @@
 # P3-20b verification plan — revocation inventory, credential epochs and passphrase times
 
-Status: **plan only** (2026-12-11). It is the verifier's case list for P3-20b,
+Status: **verified Passed** at the HANDOFF #2111 scope on the frozen candidate
+at `/tmp/p320b` (`fe02418` plus the 16 files in `/tmp/p320b-sha256.txt`) on
+2026-12-11; see §4. Item 10 (the in-transaction `swarm.register` check) is
+approved (Lead #2118, rulings #2091/#2093), and the candidate passed
+kernel-dev's gate (21/21, 471 passed / 0 failed / 2 ignored) and the verifier's
+independent gate (same counts). It is the verifier's case list for P3-20b,
 derived from kernel-dev's output shapes and acceptance list (#2090) and the
-Lead's ruling #2099, not an implementation. The candidate in `/tmp/p320b`
-(`fe02418` plus the uncommitted P3-20b files) has no developer gate yet; no
-crate, wire schema, migration, dependency or vector directive changes.
+Lead's ruling #2099, not an implementation. No crate, wire schema, migration,
+dependency or vector directive changes.
 
 ## 0. Output contract
 
@@ -139,9 +143,59 @@ Run from `kernel/`: `cargo fmt --all --check`,
 version, the exact commands, the output and the timestamps. The candidate is
 frozen and hashed before the verifier runs; no Paseo daemon is used.
 
-## 4. Verdict
+## 4. Verification run (2026-12-11)
 
-Passed only when every case above has a test at its stated level (or a Lead
-waiver), no output leaks a token/hash/salt, revoke succeeds without writable
-output, the list and revocation share one transaction, the register race is
-closed, and the output is additive with no migration or wire change.
+Independent snapshot `/tmp/p320b-verify.9SfIEKwn/tree` = `/tmp/p320b`
+(`fe02418` + the 16 files in `/tmp/p320b-sha256.txt`); 16/16 SHA-256 values
+matched before and after, `git diff --check` was clean, and it held exactly the
+16 modified files with no untracked file. The full gate
+`/tmp/opencode/p320b-v-gate.sh` (touch every kernel source, hash check,
+`fmt --check`, `clippy --workspace --all-targets --locked -- -D warnings`,
+`test --workspace --locked --no-fail-fast`, release hygiene with a separate
+target directory, 7-target cross clippy for core/proto and the server lib, hash
+check) finished **21/21 steps exit 0** in 21 m 49 s (20:52:40–21:14:29 -07:00),
+log `/tmp/opencode/p320b-v-gate.log` (SHA-256 `1f52c2af…b635105`): **471 passed
+/ 0 failed / 2 ignored**, the two known ignored tests (a timing measurement and
+the SIGKILL child). The compile lines name the verifier snapshot. The pinned
+`kernel/target/release/swarm-kernel` stayed `66537b27…6424`; no Paseo daemon and
+no other process was used.
+
+**Negative control.** On the verifier snapshot only, the SQLite in-transaction
+register check was replaced with `let _ = revoked;`:
+`sqlite::swarm_register_refuses_an_operator_revoked_meanwhile` failed while
+`memory::…` passed (1 passed / 1 failed, exit 101,
+`/tmp/opencode/p320b-v-refutation.log`). The file was restored byte-for-byte
+(16/16 hashes) and the focused test passed again, 2/2 in 13.83 s.
+
+**Manual CLI checks** on a throwaway home with the built debug binary
+(`/tmp/opencode/p320b-v-cli.log`, SHA-256 `24b65588…11dde`): epochs start at 1;
+a rotation moves only that principal (1 → 2); a revocation moves the operator
+and each live driver under it (both 1 → 2), while a principal already revoked
+is not moved again; a second revocation leaves the epoch unchanged; revoke under
+`setsid` with stdin closed and no controlling terminal exits 0 with `0` and
+`[]`; stdout and stderr on `/dev/full` still exit 0 and leave the principal
+revoked; an unknown principal exits 1; `principal list` and `principal revoke`
+contain no token, hash or salt. The suite covers the second-revoke audit no-op,
+the 101-Swarm cap and order, the shared-Swarm case, the `/dev/full` path, epochs
+on rotation, the passphrase times and the register race.
+
+**Gaps.** The revocation epoch and the live-driver cascade are manual checks,
+not suite cases; another operator's passphrase times are not asserted; no
+fault-injection case arms `PRINCIPAL_COMMIT` for revoke (the list is read inside
+the `BEGIN IMMEDIATE` transaction); the true "credential check passed, then the
+revocation commits, then replay" interleaving is the accepted #2093 limit (the
+test uses no credential epoch); a rotation between the credential check and the
+transaction is covered at store level only; an unparseable stored Swarm ID is
+counted but not named, untested; only aarch64 Linux is Tested, and the 7 cross
+targets are Checked for core/proto and the server lib only.
+
+Verdict: **Passed at the HANDOFF #2111 scope**, no defects found.
+
+## 5. Verdict
+
+Passed at the declared handoff scope when every acceptance item is met, no
+output leaks a token/hash/salt, revoke succeeds without writable output, the
+list and revocation share one transaction, the register race is closed, and the
+output is additive with no migration or wire change. A plan case without an
+automated test may be verified by a run or by construction, but it stays listed
+as a non-blocking gap unless the Lead waives it.

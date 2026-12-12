@@ -245,24 +245,23 @@ impl<S: FixtureStore> Harness<S> {
             })?;
         }
 
-        // Observers live in the store (a window binds one, SPEC §13.3), created under
-        // their operator, which is created first. So does a driver that names its
-        // `operator` (a switch Driver, SPEC §14.9); other drivers stay caller-only.
-        // Each gets a placeholder token hash.
+        // Every operator lives in the store, as an authenticated one always does:
+        // `swarm.register` refuses one without a row (SPEC §12.2). Observers do too (a
+        // window binds one, SPEC §13.3), created under their operator, and so does a
+        // driver that names its `operator` (a switch Driver, SPEC §14.9); other drivers
+        // stay caller-only. Each gets a placeholder token hash.
+        for c in principals.values() {
+            if let PrincipalRef::Operator(op) = c.principal {
+                ensure_operator(&mut store, op, now)?;
+            }
+        }
         if let Some(map) = fixture.get("principals").and_then(Value::as_object) {
-            let mut operators: Vec<OperatorId> = Vec::new();
             for p in map.values().filter(|p| {
                 p.get("kind") == Some(&json!("observer"))
                     || (p.get("kind") == Some(&json!("driver")) && p.get("operator").is_some())
             }) {
                 let op: OperatorId = parse(text(p, "operator")?)?;
-                if !operators.contains(&op) {
-                    operators.push(op);
-                    let id = PrincipalRef::Operator(op);
-                    let hash = sha_placeholder(&id);
-                    PrincipalStore::create_principal(&mut store, id, None, hash, WallMs(now))
-                        .map_err(|e| format!("fixture operator: {e}"))?;
-                }
+                ensure_operator(&mut store, op, now)?;
                 let id = if p.get("kind") == Some(&json!("driver")) {
                     PrincipalRef::Driver(parse(text(p, "id")?)?)
                 } else {
@@ -312,14 +311,10 @@ impl<S: FixtureStore> Harness<S> {
         };
         adjust(&mut config);
         seed_operator_fixtures(&mut store, fixture, &principals, &config, now)?;
-        // A stored operator holds its fixture scopes in the store too, as after
+        // An operator holds its fixture scopes in the store too, as after
         // `swarm.register`: the offline CLI (SPEC §12.5) sees only stored scopes.
         for c in principals.values() {
-            if let PrincipalRef::Operator(_) = c.principal
-                && PrincipalStore::principal(&store, &c.principal)
-                    .map_err(|e| e.to_string())?
-                    .is_some()
-            {
+            if let PrincipalRef::Operator(_) = c.principal {
                 for s in &c.scopes {
                     store.seed_scope(c.principal, *s)?;
                 }
@@ -736,6 +731,19 @@ fn decode_response(raw: Vec<u8>, events: Vec<Event>, closed: bool) -> Response {
     }
 }
 
+/// Writes the store row of a fixture operator unless it has one.
+fn ensure_operator<S: FixtureStore>(store: &mut S, op: OperatorId, now: u64) -> Result<(), String> {
+    let id = PrincipalRef::Operator(op);
+    if PrincipalStore::principal(store, &id)
+        .map_err(|e| e.to_string())?
+        .is_none()
+    {
+        PrincipalStore::create_principal(store, id, None, sha_placeholder(&id), WallMs(now))
+            .map_err(|e| format!("fixture operator: {e}"))?;
+    }
+    Ok(())
+}
+
 /// Seeds `fixture.passphrases` (operator labels that have a passphrase) and
 /// `fixture.grants` (SPEC §12.4 rows, any of them unusable on purpose):
 /// `{grant_id?, operator, kind, method, swarm_id?, operation_id?, request?:
@@ -743,7 +751,7 @@ fn decode_response(raw: Vec<u8>, events: Vec<Event>, closed: bool) -> Response {
 /// consumed_at_ms?, node_id?, kernel_instance_id?}`. Defaults: issued now, expiring
 /// 300 s later, on the fixture node and instance; `grant_id` `grt_` + 64 hex of byte
 /// `index + 1`. Every label (in `passphrases` and each grant's `operator`) must name
-/// a fixture principal of kind `operator`; its store row is written when missing.
+/// a fixture principal of kind `operator`, which is stored already.
 fn seed_operator_fixtures<S: FixtureStore>(
     store: &mut S,
     fixture: &Value,
@@ -764,14 +772,6 @@ fn seed_operator_fixtures<S: FixtureStore>(
         .flatten()
     {
         let op = operator(label.as_str().ok_or("fixture passphrases: labels")?)?;
-        let id = PrincipalRef::Operator(op);
-        if PrincipalStore::principal(store, &id)
-            .map_err(|e| e.to_string())?
-            .is_none()
-        {
-            PrincipalStore::create_principal(store, id, None, sha_placeholder(&id), WallMs(now))
-                .map_err(|e| format!("fixture operator: {e}"))?;
-        }
         store.seed_passphrase(&PassphraseRecord {
             principal: op,
             // Never verified by the service: only its presence gates.

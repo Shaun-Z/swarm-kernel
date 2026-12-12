@@ -176,7 +176,8 @@ mod tests {
         let st = operator::status(&s, &op(), WallMs(NOW)).unwrap();
         assert_eq!(
             st,
-            json!({"principal_id": OP, "passphrase_set": true, "failures": 0})
+            json!({"principal_id": OP, "passphrase_set": true, "failures": 0,
+                "set_at_ms": NOW, "changed_at_ms": NOW})
         );
     }
 
@@ -313,6 +314,40 @@ mod tests {
             .unwrap();
         assert!(!s.has_passphrase(&op()).unwrap());
         assert!(operator::status(&s, &op(), WallMs(NOW)).is_err());
+    }
+
+    /// `passphrase status` tells when the passphrase was set and last changed: a
+    /// change or a recovery moves only the second, a rotation starts both again.
+    #[test]
+    fn status_tells_when_the_passphrase_was_set_and_last_changed() {
+        let (mut s, _h) = store("times");
+        let who = PrincipalRef::Operator(op());
+        let times = |s: &SqliteStore| {
+            let st = operator::status(s, &op(), WallMs(NOW + 9)).unwrap();
+            let text = st.to_string();
+            assert!(!text.contains("argon2") && !text.contains('$'), "{text}");
+            (st["set_at_ms"].as_u64(), st["changed_at_ms"].as_u64())
+        };
+        assert_eq!(times(&s), (None, None));
+        let code = set(&mut s);
+        assert_eq!(times(&s), (Some(NOW), Some(NOW)));
+        let new = "a completely new passphrase";
+        let mut t = Script::new(&[PASS, new, new]);
+        operator::change(&mut s, &mut t, &random(), &op(), false, WallMs(NOW + 1)).unwrap();
+        assert_eq!(times(&s), (Some(NOW), Some(NOW + 1)));
+        let mut t = Script::new(&[code.as_str(), PASS, PASS]);
+        operator::recover(&mut s, &mut t, &random(), &op(), WallMs(NOW + 2)).unwrap();
+        assert_eq!(times(&s), (Some(NOW), Some(NOW + 2)));
+        // A rotation removes the passphrase; the next `set` carries its own time.
+        s.rotate_principal(&who, [8; 32], WallMs(NOW + 3)).unwrap();
+        let st = operator::status(&s, &op(), WallMs(NOW + 3)).unwrap();
+        assert_eq!(
+            st,
+            json!({"principal_id": OP, "passphrase_set": false, "failures": 0})
+        );
+        let mut t = Script::new(&[PASS, PASS]);
+        operator::set(&mut s, &mut t, &random(), &op(), WallMs(NOW + 4)).unwrap();
+        assert_eq!(times(&s), (Some(NOW + 4), Some(NOW + 4)));
     }
 
     #[test]

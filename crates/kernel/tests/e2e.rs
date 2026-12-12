@@ -561,6 +561,67 @@ mod tests {
         drop(kernel);
     }
 
+    /// `principal revoke` names the Swarms it leaves without an operator, and
+    /// `principal list` shows each credential epoch (SPEC §12.3).
+    #[test]
+    fn revocation_lists_orphaned_swarms_and_list_shows_epochs() {
+        let home = Home::new(None);
+        let _kernel = home.serve();
+        let s = setup(&home);
+        let epochs = || -> Vec<Value> {
+            home.cli(&["principal", "list"]).1["principals"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|p| p["credential_epoch"].clone())
+                .collect()
+        };
+        assert_eq!(epochs(), [json!(1), json!(1)]);
+        assert!(home.cli(&["principal", "rotate", "--id", &s.op_id]).0);
+        assert_eq!(
+            epochs(),
+            [json!(2), json!(1)],
+            "only the operator was rotated"
+        );
+        let none = |id: &str| {
+            json!({"principal_id": id, "revoked": true,
+                "orphaned_swarm_count": 0, "orphaned_swarms": []})
+        };
+        let revoke = |id: &str| home.cli(&["principal", "revoke", "--id", id]);
+        assert_eq!(revoke(&s.driver_id), (true, none(&s.driver_id)));
+        let orphaned = json!({"principal_id": s.op_id, "revoked": true,
+            "orphaned_swarm_count": 1, "orphaned_swarms": [s.swarm]});
+        assert_eq!(revoke(&s.op_id), (true, orphaned));
+        assert_eq!(revoke(&s.op_id), (true, none(&s.op_id)));
+    }
+
+    /// A revocation succeeds even when neither its result nor the diagnostic can be
+    /// written (SPEC §12.3).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn revocation_succeeds_when_its_output_cannot_be_written() {
+        let home = Home::new(None);
+        let (op_id, _) = home.principal("operator", None);
+        let full = || {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open("/dev/full")
+                .unwrap()
+        };
+        let status = Command::new(BIN)
+            .arg("--home")
+            .arg(&home.path)
+            .args(["principal", "revoke", "--id", &op_id])
+            .env("XDG_RUNTIME_DIR", &home.root)
+            .stdout(full())
+            .stderr(full())
+            .status()
+            .unwrap();
+        assert!(status.success(), "{status}");
+        let (_, list) = home.cli(&["principal", "list"]);
+        assert_eq!(list["principals"][0]["revoked"], json!(true));
+    }
+
     #[test]
     fn rotation_and_revocation_end_live_connections() {
         let home = Home::new(None);

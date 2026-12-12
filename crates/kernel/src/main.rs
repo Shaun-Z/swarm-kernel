@@ -69,6 +69,7 @@ fn run(inv: Invocation) -> Result<(), String> {
                         "kind": kind(&p.id),
                         "scopes": p.scopes.iter().map(ToString::to_string).collect::<Vec<_>>(),
                         "revoked": p.revoked,
+                        "credential_epoch": p.epoch,
                     });
                     if let (Some(op), Some(obj)) = (p.operator, o.as_object_mut()) {
                         obj.insert("operator".into(), json!(op.to_string()));
@@ -83,8 +84,23 @@ fn run(inv: Invocation) -> Result<(), String> {
             home::check_home(&home)?;
             let id = parse_principal(&id)?;
             let (mut store, _lock) = open_store(&home)?;
-            auth::revoke_principal(&mut store, &id, os::now()).map_err(admin)?;
-            emit(&json!({ "principal_id": name(&id), "revoked": true }))
+            let done = auth::revoke_principal(&mut store, &id, os::now()).map_err(admin)?;
+            let out = json!({
+                "principal_id": name(&id),
+                "revoked": true,
+                "orphaned_swarm_count": done.orphaned_count,
+                "orphaned_swarms": done.orphaned.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            });
+            // The revocation is committed: failing to print is not failing to revoke
+            // (SPEC §12.3). `eprintln!` would panic if stderr were unwritable too.
+            if let Err(e) = emit(&out) {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "swarm-kernel: {} is revoked, but {e}",
+                    name(&id)
+                );
+            }
+            Ok(())
         }
         Command::Create {
             kind,

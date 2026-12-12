@@ -6,7 +6,7 @@ use std::cell::Cell;
 use sha2::{Digest, Sha256};
 use swarm_kernel_core::ids::{DriverId, ObserverId, OperatorId};
 use swarm_kernel_core::traits::{
-    PrincipalRecord, PrincipalRef, PrincipalStore, RandomSource, StoreError, WallMs,
+    PrincipalRecord, PrincipalRef, PrincipalStore, RandomSource, Revocation, StoreError, WallMs,
 };
 use swarm_kernel_proto::b64;
 use swarm_kernel_proto::handshake::{AuthResult, Principal, PrincipalKind};
@@ -172,17 +172,14 @@ pub fn rotate_principal(
     }
 }
 
-/// Revokes `id` (and, for an operator, its drivers).
+/// Revokes `id` (and, for an operator, its drivers and observers) and returns the
+/// Swarms that leaves without an operator.
 pub fn revoke_principal(
     store: &mut impl PrincipalStore,
     id: &PrincipalRef,
     at: WallMs,
-) -> Result<(), AdminError> {
-    if store.revoke_principal(id, at)? {
-        Ok(())
-    } else {
-        Err(AdminError::NotFound)
-    }
+) -> Result<Revocation, AdminError> {
+    store.revoke_principal(id, at)?.ok_or(AdminError::NotFound)
 }
 
 /// Every principal, without hashes (for `principal list`).

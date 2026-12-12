@@ -154,6 +154,7 @@ macro_rules! service_tests {
         let d = h.caller("driver").unwrap();
         let report = json!({"delivery_id": D3, "lease_epoch": 1, "outcome": {"kind": "refused", "retryable": false}});
         let before = h.service.store().snapshot_text();
+        let audits = h.service.store().audit_len();
         h.faults.arm(points::AUDIT, 1);
         assert_eq!(
             h.call(&d, "driver.report", &report).code(),
@@ -164,7 +165,7 @@ macro_rules! service_tests {
             h.call(&d, "driver.report", &report).code(),
             Some("conflict")
         );
-        assert_eq!(h.service.store().audit_len(), 1);
+        assert_eq!(h.service.store().audit_len(), audits + 1);
     }
 
     #[test]
@@ -376,6 +377,7 @@ macro_rules! service_tests {
             PrincipalVerifier, create_principal, revoke_principal, rotate_principal,
         };
         let mut h = harness();
+        let fixture_operator = h.caller("operator").unwrap().principal;
         let rng = SeededRandom::new(77);
         let at = WallMs(NOW);
         let store = h.service.store_mut();
@@ -454,7 +456,146 @@ macro_rules! service_tests {
             .into_iter()
             .map(|p| p.id)
             .collect();
-        assert_eq!(ids, vec![op.principal, early.principal, late.principal]);
+        assert_eq!(ids, vec![fixture_operator, op.principal, early.principal, late.principal]);
+    }
+
+    /// Revoking an operator returns the Swarms it leaves without a live operator
+    /// (SPEC §12.2): the count is complete, the names are capped and in ID order.
+    #[test]
+    fn revoking_an_operator_lists_the_swarms_it_orphans() {
+        use swarm_kernel_core::ids::{ProjectId, SwarmId};
+        use swarm_kernel_core::traits::{
+            ORPHANED_SWARMS_LISTED, PrincipalRef, PrincipalStore, Revocation, SwarmRecord, WallMs,
+        };
+        use swarm_kernel_proto::handshake::PrincipalKind;
+        use swarm_kernel_server::auth::{create_principal, revoke_principal};
+        let mut h = harness();
+        let rng = SeededRandom::new(78);
+        let at = WallMs(NOW);
+        let store = h.service.store_mut();
+        let none = Revocation::default();
+        // Swarm `n` of the test, apart from the fixture's own.
+        let swarm = |n: usize| SwarmId::from_u128(1_000_000 + n as u128);
+        let seed = |store: &mut S, n: usize| {
+            let record = SwarmRecord {
+                swarm_id: swarm(n),
+                project_id: ProjectId::from_u128(1_000_000 + n as u128),
+                locator: format!("orphan-{n}"),
+                team_id: "t".parse().unwrap(),
+            };
+            FixtureStore::seed_swarm(store, record).unwrap();
+        };
+        let scope = |store: &mut S, who: PrincipalRef, n: usize| {
+            FixtureStore::seed_scope(store, who, swarm(n)).unwrap();
+        };
+        let operator = |store: &mut S| {
+            create_principal(store, &rng, None, PrincipalKind::Operator, at).unwrap().principal
+        };
+
+        // No Swarm: none. A second revocation: none either.
+        let empty = operator(store);
+        assert_eq!(revoke_principal(store, &empty, at).unwrap(), none);
+        assert_eq!(revoke_principal(store, &empty, at).unwrap(), none);
+
+        // One more Swarm than the cap, seeded in descending order.
+        let total = ORPHANED_SWARMS_LISTED + 1;
+        let full = operator(store);
+        for n in (0..total).rev() {
+            seed(store, n);
+            scope(store, full, n);
+        }
+        let PrincipalRef::Operator(full_id) = full else { panic!() };
+        for kind in [PrincipalKind::Driver, PrincipalKind::Observer] {
+            // Its drivers and observers share the scopes but orphan nothing.
+            let child = create_principal(store, &rng, Some(full_id), kind, at).unwrap().principal;
+            assert_eq!(store.principal(&child).unwrap().unwrap().scopes.len(), total);
+            assert_eq!(revoke_principal(store, &child, at).unwrap(), none);
+        }
+        let done = revoke_principal(store, &full, at).unwrap();
+        assert_eq!(done.orphaned_count, total as u64);
+        let first: Vec<_> = (0..ORPHANED_SWARMS_LISTED).map(swarm).collect();
+        assert_eq!(done.orphaned, first);
+        assert_eq!(revoke_principal(store, &full, at).unwrap(), none);
+
+        // A Swarm another live operator also has is not orphaned until that one goes.
+        let (a, b) = (operator(store), operator(store));
+        seed(store, total);
+        scope(store, a, total);
+        scope(store, b, total);
+        assert_eq!(revoke_principal(store, &a, at).unwrap(), none);
+        let last = Revocation { orphaned_count: 1, orphaned: vec![swarm(total)] };
+        assert_eq!(revoke_principal(store, &b, at).unwrap(), last);
+    }
+
+    /// `swarm.register` refuses, inside its own transaction, an operator revoked after
+    /// the request's credential was checked (SPEC §12.2). A caller without a credential
+    /// epoch skips that check, which puts the test in the same position. A rotation in
+    /// between does not matter: the operator and its Swarms survive it. An operator the
+    /// store does not know is refused too.
+    #[test]
+    fn swarm_register_refuses_an_operator_revoked_meanwhile() {
+        use swarm_kernel_core::ids::OperationId;
+        use swarm_kernel_core::traits::{
+            ControlStore, OperationKey, PrincipalRef, WallMs,
+        };
+        use swarm_kernel_proto::handshake::PrincipalKind;
+        use swarm_kernel_server::auth::{create_principal, revoke_principal, rotate_principal};
+        let mut h = harness();
+        let rng = SeededRandom::new(79);
+        let at = WallMs(NOW);
+        let op = create_principal(h.service.store_mut(), &rng, None, PrincipalKind::Operator, at)
+            .unwrap()
+            .principal;
+        let PrincipalRef::Operator(op_id) = op else { panic!() };
+        let mut operator = swarm_kernel_server::Caller::operator(op_id, []);
+        assert_eq!(operator.credential_epoch, None);
+        let reg = |team: &str, id: &str| json!({"locator": "loc", "team_id": team, "operation_id": id});
+
+        rotate_principal(h.service.store_mut(), &rng, &op, at).unwrap();
+        let first = h.call(&operator, "swarm.register", &reg("a", "r1"));
+        assert_eq!(first.ok().unwrap()["created"], json!(true));
+
+        let done = revoke_principal(h.service.store_mut(), &op, at).unwrap();
+        assert_eq!(done.orphaned_count, 1);
+
+        // An operator without a stored row is refused as well: its identity is uncertain.
+        let ghost_id = "op_7123456789ABCDEFGHJKMNPQRS".parse().unwrap();
+        let ghost = swarm_kernel_server::Caller::operator(ghost_id, []);
+        let swarms = h.service.store().swarms().unwrap().len();
+        let unknown = h.call(&ghost, "swarm.register", &reg("c", "r3"));
+        assert_eq!(unknown.code(), Some("unauthenticated"));
+        assert_eq!(h.service.store().swarms().unwrap().len(), swarms);
+
+        let state = |h: &Harness<S>| {
+            let s = h.service.store();
+            (s.swarms().unwrap().len(), s.granted_swarms(op).unwrap(), s.audit_len())
+        };
+        let before = state(&h);
+        assert!(before.1.is_empty());
+        let late = reg("b", "r2");
+        assert_eq!(h.call(&operator, "swarm.register", &late).code(), Some("unauthenticated"));
+        assert_eq!(state(&h), before, "nothing was written");
+        let key = OperationKey {
+            principal: op,
+            method: "swarm.register",
+            operation_id: OperationId::parse("r2").unwrap(),
+        };
+        assert!(h.service.store().operation(&key).unwrap().is_none());
+
+        // The connection then closes, as for any request of a revoked principal.
+        let mut conn = Connection::authenticated(operator.clone());
+        let frame = json!({"id": 1, "method": "swarm.register", "params": late}).to_string();
+        let step = conn.on_payload(frame.as_bytes(), &SeededRandom::new(1), &NoTokens);
+        let Step::Execute { id, method, params } = step else { panic!("{step:?}") };
+        let reply = h.service.handle(&operator, method, params);
+        conn.complete(id, &reply).unwrap();
+        assert!(conn.is_closed());
+
+        // A real connection carries its epoch: the stored result of an operation that
+        // committed before the revocation is not returned either.
+        operator.credential_epoch = Some(2);
+        let again = h.call(&operator, "swarm.register", &reg("a", "r1"));
+        assert_eq!(again.code(), Some("unauthenticated"));
     }
 
     /// Retention (SPEC §8, 20fa43a) on every backend: only messages terminal for the

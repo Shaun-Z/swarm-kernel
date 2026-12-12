@@ -1,10 +1,11 @@
 # P3-19 verification plan — merge origin/main 468a904 into com-kernel
 
-Status: **plan only** (2026-12-11). Source: integration-dev's step 1 analysis
-(#2067) and the Lead's rulings (#2068). The merge has not started; step 2 runs
-after D1c is committed. This is the verifier's case list, not an implementation.
-`origin/main` is still `468a904`; recompute the merge base against the post-D1c
-com-kernel HEAD before step 2.
+Status: **plan only** (2026-12-11; scope corrected by Lead #2132). Source:
+integration-dev's step 1 analysis (#2067) and the Lead's rulings (#2068, #2132).
+The merge is staged at `/tmp/p319-merge.CNclBe6f/tree` (tree `770bf8fb`) with
+no handoff and no gate yet. This is the verifier's case list, not an
+implementation. `origin/main` is `468a904`; recompute the merge base against the
+then-current com-kernel HEAD before step 2.
 
 ## 0. Ground rules
 
@@ -82,7 +83,15 @@ Each final file is checked against #2067 items 1–6 and #2068 item 1:
 
 ## 3. Removed native-approval assertions and their replacements
 
-The two approved test updates are the only allowed test changes:
+Judge the hand edits and main's own removals in separate lists (Lead #2132).
+
+**Main's own removals.** `origin/main 468a904` removed the native approval
+tests and deleted `tests/client-spawn-smoke.test.tsx` and
+`tests/task-055-spawn-render.test.tsx` with the approval card. Those removals
+are accepted where the feature is gone; they are not merge regressions and do
+not fail the rules below. Check the assertion map's claims against main.
+
+**The two hand edits** are the only test changes this merge makes (#2068):
 
 - `tests/task-037-spawn.test.ts` — the obsolete native pending-to-approve
   Shadow fixture becomes actual automatic spawn plus a structured refusal.
@@ -91,20 +100,26 @@ The two approved test updates are the only allowed test changes:
   research-live peer approval prompt is a test-message authorization prompt and
   is unaffected.
 
-Handoff requirement: a complete table, one row per removed or changed
-native-approval assertion, with the test name, the old assertion, the
-replacement assertion (or replacement test) and the reason. The verifier diffs
-base..merged for the two files and fails if:
+Handoff requirement: the table in `/tmp/p319-merge.CNclBe6f/assertion-map.md`
+(or the same table inline), one row per removed or changed native-approval
+assertion, with the test name, the old assertion, the replacement assertion (or
+replacement test), the reason, and whether it is main's removal or a hand edit.
+The verifier diffs the two hand-edited files against `origin/main 468a904`, not
+a blanket base..merged diff, and fails if:
 
-- a removed or changed assertion has no row;
-- the replacement is weaker (drops the refusal code, state, reason, count,
+- a hand-edited assertion has no row;
+- the hand replacement is weaker (drops the refusal code, state, reason, count,
   cleanup or ancestry/binding check);
-- a protocol-level `spawn_approval` case, or a non-approval test, changed;
-- a test is deleted, skipped or loses its fixture coverage.
+- a protocol-level `spawn_approval` case, or a non-approval test, changed by the
+  hand edit;
+- the merge deletes, skips or loses fixture coverage for a test that main still
+  has. Main's own removals are judged in their own list instead.
 
 The Shadow fixture must exercise the real automatic-spawn path and the
 structured refusal, not a manufactured pending row. The rate/cap/retry/legacy
-receipt and cleanup cases still run.
+receipt and cleanup cases still run. The changed `swarm-daemon.e2e` assertion is
+opt-in and needs a daemon, so it does not run in this gate; the handoff must say
+so, and it is recorded as not run, not passed.
 
 ## 4. Native policy refusal recorded as deny
 
@@ -122,11 +137,18 @@ receipt and cleanup cases still run.
 
 Each belongs in the merge, with a named test:
 
-1. The Steward's direct `realpath` calls use the guarded-file boundary; a
-   symlink or a path escaping the Project is refused with no read outside it.
-2. The Steward's direct `unlink` calls use the guarded-file boundary; a
-   symlink or escape target is refused, nothing outside the Project is deleted,
-   and the refusal is typed with no partial effect.
+1. The Steward's direct `realpath` calls use the guarded-file boundary for this
+   merge, which means the kernel control directories only: a symlink or an
+   escape inside that boundary is refused with no read outside it. Refusing an
+   arbitrary symlink or any Project escape is not part of this merge, because
+   main's Steward does not do it either (Lead #2132); it is P3-22.
+2. The Steward's direct `unlink` calls use the same control-directory boundary:
+   nothing there is deleted through a symlink or an escape, and the refusal is
+   typed with no partial effect. Discard following a symlinked `changes`
+   directory and swallowing a refused `unlink` (`server/steward.ts:433`), and
+   the broader Project-escape rule, are P3-22. Its vectors are a symlinked
+   directory outside the Project, a refusal reported to the caller, and all four
+   Steward unlinks.
 3. Destroy keeps the Shadow placement retirement when it cleans up the Steward;
    no placement record or Shadow side effect is left behind.
 4. The Steward is excluded from the policy projection: it is never a policy
@@ -134,7 +156,8 @@ Each belongs in the merge, with a named test:
 5. The Steward is excluded from member counts: status, dashboard and policy
    counts do not include it; no member row is created for it.
 6. Each of 1–5 has a test named in the handoff (file and test name), and the
-   tests fail if the boundary, retirement or exclusion is removed.
+   tests fail if the boundary, retirement or exclusion is removed. For 1 and 2
+   the test covers the control-directory boundary; P3-22 covers the rest.
 
 Use temp directories and a throwaway Project where needed; no daemon.
 
@@ -171,6 +194,7 @@ Use temp directories and a throwaway Project where needed; no daemon.
 The handoff contains the base/merged commits, the six resolved files, every
 auto-merged file changed by hand, the assertion-replacement table, the native
 deny test, the six item-6 test names, the activation-note location and the
-hashes. Passed only when every check above is verified, no test is weakened or
-removed without a replacement, Off/Shadow keep main's native behaviour,
-activation stays hard-false and no daemon is used.
+hashes. Passed only when every check above is verified, no hand-edited test is
+weakened and no test that main still has is removed by the merge (main's own
+removals are judged in their own list), Off/Shadow keep main's native
+behaviour, activation stays hard-false and no daemon is used.

@@ -735,7 +735,7 @@ mod tests {
         use swarm_kernel_core::operator::{
             Grant, GrantId, GrantKind, OperatorStore, PASSPHRASE_FORMAT, PassphraseRecord,
         };
-        use swarm_kernel_core::traits::{AuditEvent, PrincipalRef, PrincipalStore};
+        use swarm_kernel_core::traits::AuditEvent;
         use swarm_kernel_testkit::harness::INSTANCE;
         const OP: &str = "op_0123456789ABCDEFGHJKMNPQRS";
         let passphrase = |h: &mut H| {
@@ -793,17 +793,8 @@ mod tests {
                 } else {
                     &grant
                 };
+            // Passphrases and grants belong to the fixture's stored operator.
             let mut h = harness();
-            // Passphrases and grants belong to a stored operator principal.
-            h.service
-                .store_mut()
-                .create_principal(
-                    PrincipalRef::Operator(OP.parse().unwrap()),
-                    None,
-                    [1; 32],
-                    WallMs(NOW),
-                )
-                .unwrap();
             let before_rows = h.service.store().snapshot_text();
             let before = states(&db(&h));
             h.faults.arm(point, 1);

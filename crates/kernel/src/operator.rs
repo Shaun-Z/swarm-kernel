@@ -234,29 +234,31 @@ pub fn recover<S: OperatorStore + PrincipalStore, T: Terminal>(
     Ok(json!({"principal_id": op.to_string(), "passphrase_set": true}))
 }
 
-/// `operator passphrase status --id <op_id>`: never a hash.
+/// `operator passphrase status --id <op_id>`: never a hash. The times are those of the
+/// current passphrase record: a rotation deletes it, so a later `set` is a new one.
 pub fn status<S: OperatorStore + PrincipalStore>(
     store: &S,
     op: &OperatorId,
     now: WallMs,
 ) -> Result<Value, String> {
     live_operator(store, op)?;
-    let set = store.has_passphrase(op).map_err(store_err)?;
+    let record = store.passphrase(op).map_err(store_err)?;
     let attempts = store.attempts().map_err(store_err)?;
-    let mut out = json!({
-        "principal_id": op.to_string(),
-        "passphrase_set": set,
-        "failures": attempts.failures,
-    });
-    if let (Some(at), Some(o)) = (
-        attempts
-            .next_attempt_at
-            .filter(|_| attempts.wait(now).is_some()),
-        out.as_object_mut(),
-    ) {
-        o.insert("next_attempt_at_ms".into(), json!(at.0));
+    let mut out = Map::new();
+    out.insert("principal_id".into(), json!(op.to_string()));
+    out.insert("passphrase_set".into(), json!(record.is_some()));
+    out.insert("failures".into(), json!(attempts.failures));
+    if let Some(r) = record {
+        out.insert("set_at_ms".into(), json!(r.set_at.0));
+        out.insert("changed_at_ms".into(), json!(r.changed_at.0));
     }
-    Ok(out)
+    if let Some(at) = attempts
+        .next_attempt_at
+        .filter(|_| attempts.wait(now).is_some())
+    {
+        out.insert("next_attempt_at_ms".into(), json!(at.0));
+    }
+    Ok(Value::Object(out))
 }
 
 // ---------------------------------------------------------------- approve

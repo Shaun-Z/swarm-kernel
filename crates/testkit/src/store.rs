@@ -28,9 +28,10 @@ use swarm_kernel_core::operator::{
 };
 use swarm_kernel_core::traits::{
     Admission, AdmitOutcome, AttachWrite, AuditEvent, AuthorityStore, ControlStore, DeliveryRecord,
-    FaultInjector, LedgerStore, MessageStore, NoFaults, OperationKey, OperationRecord, OutboxStore,
-    PolicyRecord, PrincipalRecord, PrincipalRef, PrincipalStore, PruneReport, QueueLimits,
-    SessionRecord, StoreError, StoredMessage, SwarmRecord, TransitionWrite, WallMs,
+    FaultInjector, LedgerStore, MessageStore, NoFaults, ORPHANED_SWARMS_LISTED, OperationKey,
+    OperationRecord, OutboxStore, PolicyRecord, PrincipalRecord, PrincipalRef, PrincipalStore,
+    PruneReport, QueueLimits, Revocation, SessionRecord, StoreError, StoredMessage, SwarmRecord,
+    TransitionWrite, WallMs,
 };
 
 mod shadow;
@@ -1114,6 +1115,9 @@ impl ControlStore for MemoryStore {
         operation: OperationRecord,
     ) -> Result<(), StoreError> {
         self.write(points::REGISTER_SWARM, |t| {
+            if t.principals.get(&scope_to).is_none_or(|p| p.revoked) {
+                return Err(StoreError::Revoked);
+            }
             let taken = t.swarms.contains_key(&swarm.swarm_id)
                 || t.swarms
                     .values()
@@ -1390,11 +1394,16 @@ impl PrincipalStore for MemoryStore {
         })
     }
 
-    fn revoke_principal(&mut self, id: &PrincipalRef, at: WallMs) -> Result<bool, StoreError> {
+    fn revoke_principal(
+        &mut self,
+        id: &PrincipalRef,
+        at: WallMs,
+    ) -> Result<Option<Revocation>, StoreError> {
         self.write(points::PRINCIPAL, |t| {
             if !t.principals.contains_key(id) {
-                return Ok(false);
+                return Ok(None);
             }
+            let revocation = orphaned_by(t, id)?;
             let mut targets = vec![*id];
             if let PrincipalRef::Operator(op) = id {
                 targets.extend(
@@ -1422,7 +1431,7 @@ impl PrincipalStore for MemoryStore {
                     principal_name(&target),
                 ));
             }
-            Ok(true)
+            Ok(Some(revocation))
         })
     }
 
@@ -1697,6 +1706,33 @@ impl MemoryStore {
 
 fn principal_name(id: &PrincipalRef) -> String {
     id.to_string()
+}
+
+/// As the SQLite store's: the Swarms `id` has that no other live operator has.
+fn orphaned_by(t: &Tables, id: &PrincipalRef) -> Result<Revocation, StoreError> {
+    if !matches!(id, PrincipalRef::Operator(_)) {
+        return Ok(Revocation::default());
+    }
+    let mut orphaned: Vec<SwarmId> = t
+        .grants
+        .iter()
+        .filter(|(p, _)| p == id)
+        .map(|(_, s)| *s)
+        .filter(|s| {
+            !t.principals.iter().any(|(other, p)| {
+                matches!(other, PrincipalRef::Operator(_))
+                    && other != id
+                    && !p.revoked
+                    && t.grants.contains(&(*other, *s))
+            })
+        })
+        .collect();
+    let orphaned_count = u64::try_from(orphaned.len()).map_err(|_| StoreError::Exhausted)?;
+    orphaned.truncate(ORPHANED_SWARMS_LISTED);
+    Ok(Revocation {
+        orphaned_count,
+        orphaned,
+    })
 }
 
 fn principal_record(t: &Tables, id: PrincipalRef, p: &Principal) -> PrincipalRecord {

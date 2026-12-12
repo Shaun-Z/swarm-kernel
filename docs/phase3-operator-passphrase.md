@@ -77,7 +77,7 @@ All commands run with or without `serve`, through store transactions, like `prin
 | `swarm-kernel operator passphrase set --id <op_id>` | Only when no passphrase exists for that operator. Reads the new passphrase twice without echo. Generates a recovery code and shows it once on the terminal, not on stdout. Writes the hash, the recovery hash and an audit event. Prints `{"principal_id", "passphrase_set": true}` |
 | `swarm-kernel operator passphrase change --id <op_id>` | Reads the current passphrase, subject to backoff, then the new one twice. Replaces `phc`. Keeps the recovery code unless `--new-recovery-code` is given. Audited |
 | `swarm-kernel operator passphrase recover --id <op_id>` | Reads the recovery code, subject to the same backoff, then a new passphrase twice. Replaces both hashes and issues a new recovery code. Deletes all of that operator's unconsumed grants. Audited as `recover` |
-| `swarm-kernel operator passphrase status --id <op_id>` | Prints `{"principal_id", "passphrase_set", "failures", "next_attempt_at"?}`, using the kernel-wide counters. Never prints a hash |
+| `swarm-kernel operator passphrase status --id <op_id>` | Prints `{"principal_id", "passphrase_set", "failures", "set_at_ms"?, "changed_at_ms"?, "next_attempt_at_ms"?}`, using the kernel-wide counters. The two times are present only while a passphrase is set. Never prints a hash |
 | `swarm-kernel operator approve --request <path>` | §2.4 |
 
 Input rules:
@@ -104,9 +104,11 @@ There is no "remove passphrase" command. `principal rotate` does remove it, as a
 
 The kernel does not enforce this rule. Anyone with access to the kernel home can rotate the operator and set a new passphrase (ruling R1). Both steps are audited, but no CLI command prints those audit events today.
 
+To notice a rotation you did not make, look at `credential_epoch` in `principal list`, which rises by one with every rotation, and at `set_at_ms` in `operator passphrase status`, which is the time of the last `operator passphrase set`.
+
 Rejected for now (Lead ruling #2080): enforcing the rule in the kernel by recording the credential epoch with each baseline and window and requiring a match. It would also restart evidence after every routine rotation.
 
-Do not revoke an operator to remove its passphrase. `principal revoke` leaves every Swarm that operator registered without any operator, permanently, whether or not a switch transition is open. An operator made with `principal create` does not get those Swarms, and they cannot be downgraded, not even offline (SPEC §12.2). Revoke only when none of the operator's Swarms is needed any more.
+Do not revoke an operator to remove its passphrase. `principal revoke` leaves every Swarm that operator registered without any operator, permanently, whether or not a switch transition is open. An operator made with `principal create` does not get those Swarms, and they cannot be downgraded, not even offline (SPEC §12.2). Revoke only when none of the operator's Swarms is needed any more. `principal revoke` prints how many Swarms it left without an operator and the first 100 of their IDs, but only after the fact: it does not ask first. `principal list` shows an operator's Swarms beforehand, under `scopes`.
 
 #### A leaked token
 

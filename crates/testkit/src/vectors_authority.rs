@@ -944,7 +944,7 @@ fn run_one<S: FixtureStore>(
                 at,
             )
             .map_err(|e| format!("{name}: revoke: {e}"))?;
-            if !revoked {
+            if revoked.is_none() {
                 return Err(format!("{name}: revoke: `{label}` is not stored"));
             }
             continue;

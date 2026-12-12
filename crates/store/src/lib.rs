@@ -33,9 +33,9 @@ use swarm_kernel_core::ids::{
 use swarm_kernel_core::operator::{Auth, GrantId};
 use swarm_kernel_core::traits::{
     Admission, AdmitOutcome, AuditEvent, ControlStore, DeliveryRecord, FaultInjector, LedgerStore,
-    MessageStore, OperationKey, OperationRecord, OutboxStore, PolicyRecord, PrincipalRecord,
-    PrincipalRef, PrincipalStore, PruneReport, SessionRecord, StoreError, StoredMessage,
-    SwarmRecord, TransitionWrite, WallMs,
+    MessageStore, ORPHANED_SWARMS_LISTED, OperationKey, OperationRecord, OutboxStore, PolicyRecord,
+    PrincipalRecord, PrincipalRef, PrincipalStore, PruneReport, Revocation, SessionRecord,
+    StoreError, StoredMessage, SwarmRecord, TransitionWrite, WallMs,
 };
 
 use codec::{Row, corrupt, int, parse, principal, sql_err, uint};
@@ -1285,6 +1285,21 @@ impl ControlStore for SqliteStore {
         operation: OperationRecord,
     ) -> Result<(), StoreError> {
         self.write(points::REGISTER_SWARM, points::REGISTER_COMMIT, |tx, faults| {
+            // `principal revoke` runs in another process and may have committed since
+            // this request's credential was checked; the Swarm would then belong to
+            // nobody and be missing from what the revocation reported (SPEC §12.2).
+            // An operator without a row is refused as well: its identity is uncertain.
+            let revoked: Option<bool> = tx
+                .query_row(
+                    "SELECT revoked FROM principals WHERE principal_id = ?1",
+                    [principal(&scope_to)],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| sql_err(&e))?;
+            if revoked != Some(false) {
+                return Err(StoreError::Revoked);
+            }
             let inserted = tx
                 .execute(
                     "INSERT INTO swarms (swarm_id, project_id, locator, team_id) VALUES (?1, ?2, ?3, ?4)
@@ -1653,6 +1668,39 @@ fn principal_audit(
     )
 }
 
+/// The Swarms left without a live operator once `id` is revoked; call it before the
+/// revocation deletes the scopes. A stored ID that does not parse is counted but not
+/// named, so it cannot block the revocation.
+fn orphaned_by(tx: &Transaction<'_>, id: &PrincipalRef) -> Result<Revocation, StoreError> {
+    if !matches!(id, PrincipalRef::Operator(_)) {
+        return Ok(Revocation::default());
+    }
+    // CROSS JOIN fixes the join order, so every inner step is a primary-key lookup.
+    let from = "FROM grants g WHERE g.principal = ?1 AND NOT EXISTS (
+                    SELECT 1 FROM principals p CROSS JOIN grants o
+                        ON o.principal = p.principal_id AND o.swarm_id = g.swarm_id
+                    WHERE p.kind = 'operator' AND p.revoked = 0 AND p.principal_id <> ?1)";
+    let count: i64 = tx
+        .query_row(&format!("SELECT COUNT(*) {from}"), [principal(id)], |r| {
+            r.get(0)
+        })
+        .map_err(|e| sql_err(&e))?;
+    let mut stmt = tx
+        .prepare(&format!(
+            "SELECT g.swarm_id {from} ORDER BY g.swarm_id LIMIT {ORPHANED_SWARMS_LISTED}"
+        ))
+        .map_err(|e| sql_err(&e))?;
+    let names: Vec<String> = stmt
+        .query_map([principal(id)], |r| r.get(0))
+        .map_err(|e| sql_err(&e))?
+        .collect::<Result<_, _>>()
+        .map_err(|e| sql_err(&e))?;
+    Ok(Revocation {
+        orphaned_count: uint(count)?,
+        orphaned: names.iter().filter_map(|s| parse(s).ok()).collect(),
+    })
+}
+
 impl PrincipalStore for SqliteStore {
     fn principal(&self, id: &PrincipalRef) -> Result<Option<PrincipalRecord>, StoreError> {
         self.read(|c| {
@@ -1784,7 +1832,11 @@ impl PrincipalStore for SqliteStore {
         })
     }
 
-    fn revoke_principal(&mut self, id: &PrincipalRef, at: WallMs) -> Result<bool, StoreError> {
+    fn revoke_principal(
+        &mut self,
+        id: &PrincipalRef,
+        at: WallMs,
+    ) -> Result<Option<Revocation>, StoreError> {
         self.write(points::PRINCIPAL, points::PRINCIPAL_COMMIT, |tx, _| {
             let mut targets: Vec<String> = {
                 let mut stmt = tx
@@ -1796,8 +1848,9 @@ impl PrincipalStore for SqliteStore {
                     .map_err(|e| sql_err(&e))?
             };
             if !targets.contains(&principal(id)) {
-                return Ok(false);
+                return Ok(None);
             }
+            let revocation = orphaned_by(tx, id)?;
             targets.sort();
             for target in &targets {
                 // Revoking a revoked principal changes nothing (SPEC §12.2).
@@ -1816,7 +1869,7 @@ impl PrincipalStore for SqliteStore {
                 operator::forget_operator(tx, target)?;
                 principal_audit(tx, "principal.revoked", &parse_principal(target)?, at)?;
             }
-            Ok(true)
+            Ok(Some(revocation))
         })
     }
 
