@@ -115,4 +115,20 @@ Each has its own handoff. All four precede activation.
    - **4c, terminate, Stop All and recovery.** Kernel calls only. The kernel never leases the archive intents of a termination during a drain; they settle as `failed` / `switch_abandoned`. Such a member is revoked at once, but its Paseo session runs on until 4d. 4c reports these sessions by member and agent ID.
    - **4d, native mirror.** After consume and before the native path reopens, write the definition and runtime files from the saved record and archive the sessions of terminated members. Archive only the exact agent IDs in the record, after checking their labels. A session that is already archived or gone counts as done. If an archive cannot be confirmed, the Swarm stays closed and names the session. Change only the fields that the record requires, and keep the user's other edits.
 
+   **4d, when the user edited the definition meanwhile.** At cutover, save the exact definition text that the kernel accepted, under its digest. Every later policy commit through the kernel saves its own copy. For each field that the record covers (Orchestrator, Role grants, member Role and provider, concurrency and each spawn setting), compare the saved copy, the record and the current file:
+
+   | Record changed it | User changed it | Result |
+   |---|---|---|
+   | No | Either | Keep the file as it is |
+   | Yes | No | Write the record's value |
+   | Yes | Yes, to the same value | Nothing to write |
+   | Yes | Yes, to another value | Refuse and name the field |
+
+   - Run the check read-only before begin, so that a problem stops the hand-back while the kernel is still in charge. Run it again after commit. An offline hand-back uses the same code but can only check afterwards.
+   - Refuse if the definition is missing or cannot be parsed, if a generated member has no matching receipt, or if a bound session's labels do not match. Without the saved copy, refuse if the record and the file differ. Write nothing on refusal.
+   - A record without `spawn_policy` means automatic spawning is off, as in the kernel. Write `autoApprove: false` and report it.
+   - A terminated configured member stays in the definition without a session. Only a later Apply by the user may create it again.
+
+   Two gaps must be closed before activation. The policy committed for a cutover must include `spawn_policy`, because otherwise the record does not show a Stop All; the Shadow projection stays as it is. A Reset through the kernel must write the new agent ID to the runtime file when it binds the session, because the record does not list the sessions of configured members.
+
    `finish` cannot succeed on a real Swarm before 4d. How a user stops a revoked session while the drain is still running is open and is decided with the human before activation.
