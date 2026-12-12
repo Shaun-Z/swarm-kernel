@@ -694,17 +694,27 @@ the native paths.
 ### D1d-2a Shared guard for native writers (Lead #2249/#2251)
 
 - One shared guard covers Reconnect, Restore, Destroy, Apply and Steward
-  approval, plus spawn, terminate, Stop All, generated removal, promotion and
-  migration, spawn policy and concurrency, Load, Git import and every other
-  native writer of the definition or sessions. `team_send_message` and the
-  outbox are D1d-2b.
+  approval (the Steward's start, stop, edit and discard stay allowed for a
+  protected Swarm), plus spawn, terminate, Stop All, generated removal,
+  promotion and migration, spawn policy and concurrency, Load, Git import and
+  every other native writer of the definition or sessions. `team_send_message`
+  and the outbox are D1d-2b.
 - It finds the protected row by Project plus definition, Team ID or Workspace
   ID, and refuses on conflicting matches. It reads the control index without
   writing, after the Project lock and before the first native effect; delayed
   work checks again directly before it acts.
-- An unreadable index follows the Reset rule: refuse only if primary settings
-  or a local fence exist. A host without the kernel has no change and no extra
-  cost.
+- Restore and a Project-level Apply also resolve their Workspace by title. When
+  that title belongs to a protected Swarm, both refuse before any draft prompt
+  is written or any Workspace is renamed, and no member starts in a protected
+  Workspace.
+- Destroy with `archiveWorkspace` set refuses when a Workspace it would archive
+  belongs to a protected Swarm, even if the definition being destroyed is not
+  protected.
+- An unreadable index refuses when the index text still shows the protected
+  flag, a local fence file exists, or the control directory cannot be listed.
+  Primary settings alone no longer cause a refusal: the flag comes before the
+  fence, and the fence before begin. A host without the kernel has no change
+  and no extra cost.
 - No refusal writes prompts, changes options, archives, creates or reloads
   anything. A reload or settings update queued before the fence and presented
   for dispatch after it is refused. A delayed reload clears the marker and runs
@@ -719,9 +729,13 @@ the native paths.
 - Cases: a protected definition under another Workspace ID; a permitted title
   rename; a move completed between guard and flag; an in-flight older-worker
   move across reload; conflicting definition/Team/Workspace matches; a
-  protected Swarm and an unreadable index with and without primary settings or
-  a local fence; a queued reload or settings update; the cached-read client
-  case.
+  protected flag in an unreadable index, a local fence file, an unlistable
+  control directory, and primary settings without either (no refusal); a
+  Destroy that would archive a protected Swarm's Workspace while destroying an
+  unprotected definition; Steward start, stop, edit and discard allowed while
+  approval is refused; a Restore or Project-level Apply whose title resolves to
+  a protected Workspace, refused before any prompt write or rename; a queued
+  reload or settings update; the cached-read client case.
 - Stop All and terminate refusing natively are an activation blocker until
   both have a kernel route, including during a transition. Test the refusal
   without leaving a user without a stop.
