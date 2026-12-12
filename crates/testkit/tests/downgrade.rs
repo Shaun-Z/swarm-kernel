@@ -7,12 +7,24 @@
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use serde_json::{Value, json};
-    use swarm_kernel_core::authority::SettlementKind;
+    use swarm_kernel_core::authority::{HandbackPart, SettlementKind};
+    use swarm_kernel_core::ids::DeliveryId;
+    use swarm_kernel_core::traits::AuthorityStore;
     use swarm_kernel_proto::authority::manifest_digest;
+    use swarm_kernel_proto::b64;
+    use swarm_kernel_proto::canonical;
+    use swarm_kernel_proto::handshake::Version;
+    use swarm_kernel_server::caller::ConnectionId;
+    use swarm_kernel_server::conn::{Connection, Step};
     use swarm_kernel_store::SqliteStore;
+    use swarm_kernel_testkit::backend::FixtureStore;
+    use swarm_kernel_testkit::fakes::SeededRandom;
+    use swarm_kernel_testkit::harness::{Harness, NoTokens};
     use swarm_kernel_testkit::store::MemoryStore;
-    use swarm_kernel_testkit::vectors::{Vector, Verdict, run_with};
+    use swarm_kernel_testkit::vectors::{Vector, Verdict, authority_harness, run_with};
 
     const SWARM: &str = "swarm_0123456789ABCDEFGHJKMNPQRS";
     const OTHER_SWARM: &str = "swarm_1123456789ABCDEFGHJKMNPQRS";
@@ -1515,6 +1527,328 @@ mod tests {
                 json!({"step_expectations": [{"name": "lease", "leases": leases}]}),
             );
         }
+    }
+
+    // ------------------------------------------------ hand-back paging (P3-23)
+
+    /// The parts read in pages, as `swarm.handback.get` names them.
+    const PAGED: [(&str, HandbackPart); 3] = [
+        ("lineage", HandbackPart::Lineage),
+        ("intents", HandbackPart::Intents),
+        ("deliveries", HandbackPart::Deliveries),
+    ];
+    /// The bytes of a result the kernel leaves free for the response envelope.
+    const ENVELOPE: usize = 512;
+    /// At least the bytes of a page around its items: `handback_digest`, the part's
+    /// key and `next_cursor`.
+    const WRAPPER: usize = 150;
+
+    /// Sends one request as `label` on connection `connection` in a 0.3 session and
+    /// returns the response payload as written.
+    fn request<S: FixtureStore>(
+        h: &mut Harness<S>,
+        label: &str,
+        connection: u64,
+        name: &str,
+        params: &Value,
+    ) -> Vec<u8> {
+        let caller = h
+            .caller(label)
+            .unwrap()
+            .on(ConnectionId(connection))
+            .at(Version::V0_3);
+        let payload = json!({"id": 1, "method": name, "params": params}).to_string();
+        let mut conn = Connection::authenticated_at(caller.clone(), Version::V0_3);
+        match conn.on_payload(payload.as_bytes(), &SeededRandom::new(1), &NoTokens) {
+            Step::Execute { id, method, params } => {
+                let digest = conn.request_digest(id);
+                let reply = h.service.handle_request(&caller, method, params, digest);
+                conn.complete(id, &reply).unwrap()
+            }
+            _ => panic!("{name} was not executed"),
+        }
+    }
+
+    /// [`request`] for a call that must succeed: its result.
+    fn result_of<S: FixtureStore>(
+        h: &mut Harness<S>,
+        label: &str,
+        connection: u64,
+        name: &str,
+        params: &Value,
+    ) -> Value {
+        let raw = request(h, label, connection, name, params);
+        let reply: Value = serde_json::from_slice(&raw).unwrap();
+        assert!(reply.get("result").is_some(), "{name}: {reply}");
+        reply["result"].clone()
+    }
+
+    /// Commits a downgrade of `f` (lineage revision 1) and returns the harness, the
+    /// `swarm.handback.get` params without `part`, and `handback_digest`.
+    fn committed<S: FixtureStore>(mut f: Value) -> (Harness<S>, Value, String) {
+        let b = begin_params("op-b", 1);
+        grant(&mut f, &b);
+        let mut h = authority_harness::<S>(&f).unwrap();
+        let attach = attach();
+        result_of(&mut h, "driver_a", 1, "driver.attach", &attach["params"]);
+        let begun = result_of(&mut h, "operator", 2, "swarm.mode.begin", &b);
+        h.clock.advance(DRAIN_MS + 1);
+        h.tick().unwrap();
+        let commit = json!({"operation_id": "op-c", "transition_id": begun["transition_id"]});
+        let done = result_of(&mut h, "operator", 3, "swarm.mode.commit", &commit);
+        (
+            h,
+            json!({"swarm_id": SWARM, "handback_id": done["handback_id"]}),
+            done["handback_digest"].as_str().unwrap().to_owned(),
+        )
+    }
+
+    /// The stored canonical items of every paged part.
+    fn stored_items<S: FixtureStore>(h: &Harness<S>, record: &Value) -> Vec<Vec<Vec<u8>>> {
+        let id = record["handback_id"].as_str().unwrap().parse().unwrap();
+        PAGED
+            .iter()
+            .map(|(_, part)| {
+                AuthorityStore::handback_items(h.service.store(), &id, *part, 0, 10_000).unwrap()
+            })
+            .collect()
+    }
+
+    /// The number of items on the first page as it was filled before P3-23 (the fields
+    /// around the items not counted), or `None` when their bytes did not fit in what
+    /// was left, so the page was refused.
+    fn old_page_end(stored: &[Vec<u8>], max_frame: usize) -> Option<usize> {
+        let (mut used, mut items) = (ENVELOPE, 0usize);
+        for item in stored {
+            let after = used.saturating_add(item.len()).saturating_add(1);
+            if after > max_frame {
+                break;
+            }
+            used = after;
+            items = items.saturating_add(1);
+        }
+        (max_frame.saturating_sub(used) >= WRAPPER).then_some(items)
+    }
+
+    /// A cursor for `part` after its first `position` items: the tag of one issued now
+    /// and the 8-byte position, the layout of every version.
+    fn cursor_at<S: FixtureStore>(
+        h: &mut Harness<S>,
+        record: &Value,
+        part: &str,
+        position: usize,
+    ) -> Value {
+        let mut params = record.clone();
+        params["part"] = json!(part);
+        let page = result_of(h, "operator", 4, "swarm.handback.get", &params);
+        let issued = b64::decode(page["next_cursor"].as_str().unwrap()).unwrap();
+        assert_eq!(issued.len(), 16);
+        let mut bytes = issued[..8].to_vec();
+        bytes.extend_from_slice(&u64::try_from(position).unwrap().to_be_bytes());
+        json!(b64::encode(&bytes))
+    }
+
+    /// Reads `part` page by page at the configured `max_frame`, from the start or from
+    /// a (position, cursor), and returns the number of pages, or the error code of the
+    /// page that was refused. Every page fits, is not cut short of an item that would
+    /// still have fit, and the joined pages are `stored` from that position.
+    fn walk<S: FixtureStore>(
+        h: &mut Harness<S>,
+        record: &Value,
+        part: &str,
+        stored: &[Vec<u8>],
+        from: Option<(usize, Value)>,
+    ) -> Result<usize, String> {
+        let max_frame = h.service.config().max_frame;
+        let mut params = record.clone();
+        params["part"] = json!(part);
+        let mut served: Vec<Vec<u8>> = Vec::new();
+        if let Some((position, cursor)) = from {
+            served.extend_from_slice(&stored[..position]);
+            params["cursor"] = cursor;
+        }
+        let mut pages = 0usize;
+        loop {
+            let raw = request(h, "operator", 4, "swarm.handback.get", &params);
+            assert!(
+                raw.len() <= max_frame,
+                "{part} at {max_frame}: {}",
+                raw.len()
+            );
+            let reply: Value = serde_json::from_slice(&raw).unwrap();
+            let Some(result) = reply.get("result") else {
+                return Err(reply["error"]["code"].to_string());
+            };
+            pages = pages.saturating_add(1);
+            let items = result[part].as_array().unwrap();
+            assert!(!items.is_empty(), "{part} at {max_frame}: an empty page");
+            served.extend(items.iter().map(|i| canonical::to_vec(i).unwrap()));
+            let Some(cursor) = result.get("next_cursor") else {
+                break;
+            };
+            let size = serde_json::to_vec(result).unwrap().len();
+            let next = stored[served.len()].len();
+            // Each item is counted with one separator, one more than the page needs.
+            assert!(
+                [size, ENVELOPE, next, 2].iter().sum::<usize>() > max_frame,
+                "{part} at {max_frame}: {next} more bytes would have fit after {size}"
+            );
+            params["cursor"] = cursor.clone();
+        }
+        assert!(served == stored, "{part} at {max_frame}: other items");
+        Ok(pages)
+    }
+
+    /// `handback_digest` recomputed from the header and policy as served and the items
+    /// of the paged parts ([`walk`] shows that the pages carry exactly these).
+    fn digest_of<S: FixtureStore>(
+        h: &mut Harness<S>,
+        record: &Value,
+        items: &[Vec<Vec<u8>>],
+    ) -> String {
+        let mut single = |part: &str| {
+            let mut params = record.clone();
+            params["part"] = json!(part);
+            let mut v = result_of(h, "operator", 4, "swarm.handback.get", &params)[part].clone();
+            v.as_object_mut().unwrap().remove("handback_digest");
+            canonical::to_vec(&v).unwrap()
+        };
+        let (header, policy) = (single("header"), single("policy"));
+        let [lineage, intents, deliveries] = items else {
+            panic!("three paged parts");
+        };
+        swarm_kernel_proto::handback::handback_digest(
+            &header,
+            &policy,
+            lineage.iter().map(Vec::as_slice),
+            intents.iter().map(Vec::as_slice),
+            deliveries.iter().map(Vec::as_slice),
+        )
+        .as_str()
+        .to_owned()
+    }
+
+    /// Every page of every paged part is served at every `max_frame` from the minimum
+    /// upwards, across the width of one item and the fields around the items: a page
+    /// filled to within those fields of the frame was refused with `internal`
+    /// (BUG_REPORT #2370). The frames are a restart apart, as a changed configuration is.
+    /// Near-cap lineage items follow the small ones, so later pages mix both. A cursor
+    /// the earlier code issued for a page it could serve continues without a gap.
+    fn sweep_frames<S: FixtureStore>() {
+        const ITEMS: u64 = 120;
+        let mut f = fixture();
+        let mut lineage = Vec::new();
+        let mut intents = Vec::new();
+        let mut messages = Vec::new();
+        let mut deliveries = Vec::new();
+        for seq in 1..=ITEMS {
+            let i = usize::try_from(seq).unwrap();
+            // Item widths vary, so pages end at different offsets.
+            let pad = "x".repeat(i % 7);
+            lineage.push(
+                json!({"member_id": format!("k{i}{pad}"), "parent_member_id": "lead",
+                "provider": "codex", "depth": 1, "state": "admitted"}),
+            );
+            let mut intent = exempt(i, "gone", i);
+            intent["replay_key"] = json!(format!("rk-ex-{i}{pad}"));
+            intents.push(intent);
+            messages.push(message(seq, "alice", "bob"));
+            let id = DeliveryId::from_u128(0x4000_0000_u128 + u128::from(seq));
+            deliveries.push(delivery(&id.to_string(), seq));
+        }
+        for i in 0..3 {
+            lineage.push(
+                json!({"member_id": format!("z{i}"), "parent_member_id": "lead",
+                "provider": "codex", "depth": 1, "state": "admitted", "grants": grants(77)}),
+            );
+        }
+        f["lineage"] = json!(lineage);
+        f["intents"] = json!(intents);
+        f["messages"] = json!(messages);
+        f["deliveries"] = json!(deliveries);
+        let (mut h, record, digest) = committed::<S>(f);
+        let stored = stored_items(&h, &record);
+        assert_eq!(digest_of(&mut h, &record, &stored), digest);
+
+        // The widest of the small items, which end every first page.
+        let widths = stored.iter().flatten().map(Vec::len);
+        let longest = widths.filter(|n| *n < 1_000).max().unwrap();
+        let last = [16_384, longest, 1, WRAPPER].iter().sum::<usize>();
+        println!("max_frame 16384 to {last}; widest small item {longest} bytes");
+        let mut refused: BTreeMap<&str, Vec<(usize, String)>> = BTreeMap::new();
+        let mut continued: BTreeMap<&str, usize> = BTreeMap::new();
+        for max_frame in 16_384..=last {
+            h = h.restart_with(|c| c.max_frame = max_frame).unwrap();
+            for (&(part, _), items) in PAGED.iter().zip(&stored) {
+                match walk(&mut h, &record, part, items, None) {
+                    Ok(pages) => assert!(pages > 1, "{part} at {max_frame}: one page"),
+                    Err(code) => refused.entry(part).or_default().push((max_frame, code)),
+                }
+                if !continued.contains_key(&part)
+                    && let Some(end) = old_page_end(items, max_frame)
+                {
+                    let cursor = cursor_at(&mut h, &record, part, end);
+                    match walk(&mut h, &record, part, items, Some((end, cursor))) {
+                        Ok(_) => drop(continued.insert(part, max_frame)),
+                        Err(code) => refused.entry(part).or_default().push((max_frame, code)),
+                    }
+                }
+            }
+        }
+        let refused: Vec<_> = refused
+            .iter()
+            .map(|(part, at)| (part, at.len(), at.first()))
+            .collect();
+        assert!(
+            refused.is_empty(),
+            "refused (part, reads, first): {refused:?}"
+        );
+        assert_eq!(continued.len(), PAGED.len(), "{continued:?}");
+    }
+
+    #[test]
+    fn handback_pages_fit_at_every_frame_size_memory() {
+        sweep_frames::<MemoryStore>();
+    }
+
+    #[test]
+    fn handback_pages_fit_at_every_frame_size_sqlite() {
+        sweep_frames::<SqliteStore>();
+    }
+
+    /// The same at the default `max_frame` (1 MiB): a lineage part longer than one
+    /// page, with items sized so that a first page filled without counting the fields
+    /// around the items leaves less room than they need.
+    fn default_frame<S: FixtureStore>() {
+        const FRAME: usize = 1_048_576;
+        let mut wide = grants(76);
+        wide[0]["scope"][0] = json!("0".repeat(158));
+        let mut f = fixture();
+        f["lineage"] = json!(
+            (0..150)
+                .map(
+                    |i| json!({"member_id": format!("k{i:03}"), "parent_member_id": "lead",
+                    "provider": "codex", "depth": 1, "state": "admitted", "grants": wide})
+                )
+                .collect::<Vec<_>>()
+        );
+        let (mut h, record, digest) = committed::<S>(f);
+        assert_eq!(h.service.config().max_frame, FRAME);
+        let stored = stored_items(&h, &record);
+        assert_eq!(digest_of(&mut h, &record, &stored), digest);
+
+        assert_eq!(old_page_end(&stored[0], FRAME), None);
+        assert_eq!(walk(&mut h, &record, "lineage", &stored[0], None), Ok(2));
+    }
+
+    #[test]
+    fn handback_pages_fit_at_the_default_frame_size_memory() {
+        default_frame::<MemoryStore>();
+    }
+
+    #[test]
+    fn handback_pages_fit_at_the_default_frame_size_sqlite() {
+        default_frame::<SqliteStore>();
     }
 
     // ------------------------------------------------ offline downgrade (P3-10c)

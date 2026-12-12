@@ -38,7 +38,7 @@ use swarm_kernel_proto::handback::{
     SwarmHandbackConsumeParams, SwarmHandbackConsumeResult, SwarmHandbackGetParams,
     SwarmHandbackGetResult, handback_digest, item_canonical,
 };
-use swarm_kernel_proto::text::{Digest, Str, Uint53};
+use swarm_kernel_proto::text::{Cursor, Digest, Str, Uint53};
 use swarm_kernel_proto::wire::{MessageIdWire, PolicyWire, SessionRef, StateWire};
 
 use super::Outcome;
@@ -895,31 +895,42 @@ impl<S: Store> Service<S> {
                     policy: Box::new(policy),
                 }
             }
-            HandbackPart::Lineage => {
-                let (items, next) = self.page(&id, StorePart::Lineage, meta.lineage, start, tag)?;
-                SwarmHandbackGetResult::Lineage {
-                    handback_digest,
+            HandbackPart::Lineage => self.page(
+                &id,
+                StorePart::Lineage,
+                meta.lineage,
+                start,
+                tag,
+                |items, next| SwarmHandbackGetResult::Lineage {
+                    handback_digest: handback_digest.clone(),
                     lineage: items,
                     next_cursor: next,
-                }
-            }
-            HandbackPart::Intents => {
-                let (items, next) = self.page(&id, StorePart::Intents, meta.intents, start, tag)?;
-                SwarmHandbackGetResult::Intents {
-                    handback_digest,
+                },
+            )?,
+            HandbackPart::Intents => self.page(
+                &id,
+                StorePart::Intents,
+                meta.intents,
+                start,
+                tag,
+                |items, next| SwarmHandbackGetResult::Intents {
+                    handback_digest: handback_digest.clone(),
                     intents: items,
                     next_cursor: next,
-                }
-            }
-            HandbackPart::Deliveries => {
-                let (items, next) =
-                    self.page(&id, StorePart::Deliveries, meta.deliveries, start, tag)?;
-                SwarmHandbackGetResult::Deliveries {
-                    handback_digest,
+                },
+            )?,
+            HandbackPart::Deliveries => self.page(
+                &id,
+                StorePart::Deliveries,
+                meta.deliveries,
+                start,
+                tag,
+                |items, next| SwarmHandbackGetResult::Deliveries {
+                    handback_digest: handback_digest.clone(),
                     deliveries: items,
                     next_cursor: next,
-                }
-            }
+                },
+            )?,
         };
         let result = to_object(&result)?;
         // A policy fits one frame at commit time; it can fail to only after
@@ -939,8 +950,9 @@ impl<S: Store> Service<S> {
         Ok((result, Vec::new()))
     }
 
-    /// The items of `part` from `start` that fit in `max_frame` (at least one when any
-    /// remain), read from the store in batches, and a cursor when more remain.
+    /// The page of `part` from `start`, as `wrap` builds it from the items and the
+    /// cursor: the items that fit in `max_frame` (at least one when any remain), read
+    /// from the store in batches, and a cursor when more remain.
     fn page<T: serde::de::DeserializeOwned>(
         &self,
         id: &HandbackId,
@@ -948,12 +960,19 @@ impl<S: Store> Service<S> {
         total: u64,
         start: u64,
         tag: [u8; 8],
-    ) -> Result<(Vec<T>, Option<swarm_kernel_proto::text::Cursor>), KernelError> {
+        wrap: impl Fn(Vec<T>, Option<Cursor>) -> SwarmHandbackGetResult,
+    ) -> Result<SwarmHandbackGetResult, KernelError> {
         const BATCH: usize = 64;
         if start > total {
             return Err(invalid("cursor is not valid for these params"));
         }
-        let mut used = super::driver::RESPONSE_OVERHEAD;
+        let cursor_at = |at: u64| cursor::encode_position(tag, &at.to_be_bytes());
+        // Everything around the items is counted first, so the caller's check of the
+        // whole result never refuses a page cut here. Cursors have one length.
+        let mut used = serde_json::to_vec(&wrap(Vec::new(), Some(cursor_at(total)?)))
+            .map_err(|_| KernelError::Internal)?
+            .len()
+            .saturating_add(super::driver::RESPONSE_OVERHEAD);
         let mut items = Vec::new();
         let mut next = start;
         'fill: while next < total {
@@ -973,11 +992,11 @@ impl<S: Store> Service<S> {
             }
         }
         let cursor = if next < total {
-            Some(cursor::encode_position(tag, &next.to_be_bytes())?)
+            Some(cursor_at(next)?)
         } else {
             None
         };
-        Ok((items, cursor))
+        Ok(wrap(items, cursor))
     }
 
     /// Recomputes `handback_digest` from the stored items, part by part.

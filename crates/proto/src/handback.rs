@@ -649,6 +649,19 @@ mod tests {
             "state": {"before": delivery_state, "after": delivery_state},
             "reason": longest(SettlementReason::ALL, SettlementReason::as_str),
             "outcome_unknown": false}));
+        // Any one item fits a page at the minimum `max_frame` (P3-23), beside the
+        // fields around the items and the 512 bytes kept for the response envelope.
+        let around = serde_json::to_vec(&SwarmHandbackGetResult::Deliveries {
+            handback_digest: Digest::sha256(&[0; 32]),
+            deliveries: Vec::new(),
+            // base64url of the cursor's 8-byte tag and 8-byte position.
+            next_cursor: Some(Cursor::try_from("A".repeat(22)).unwrap()),
+        })
+        .unwrap()
+        .len();
+        for item in [lineage, intent, delivery] {
+            assert!(item + around + 512 <= 16_384, "{item} {around}");
+        }
         let total = lineage * MAX_HANDBACK_LINEAGE
             + intent * MAX_HANDBACK_INTENTS
             + delivery * MAX_HANDBACK_DELIVERIES;
