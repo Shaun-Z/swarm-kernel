@@ -727,7 +727,10 @@ handoff and cases.
 
 The real-kernel gate itself is `reset-wire.e2e`, the D1d-4a online hand-back
 e2e, and `kernel-client/e2e.test.ts` (now fully passing; P3-25 merged), against
-the pinned `639a0530…` binary.
+the pinned `639a0530…` binary, run **sequentially** (`--maxWorkers=1
+--fileParallelism=false`): three files in parallel hit the 10 s startup
+deadline on this host under load (P3-24 §4; each file passes alone and the
+sequential composition passes 10/10).
 
 ### D1d-2a Shared guard for native writers (Lead #2249/#2251)
 
