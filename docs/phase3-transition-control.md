@@ -32,7 +32,7 @@ Persist the row key and a versioned canonical SHA-256 digest of the installation
 **Recovery rules settled during D1d-1.**
 
 - *Unanswered begin.* Record which kernel process may receive a begin before sending it, and drop the record only after a definite refusal. If the lookup reports no begin while that process still runs, cancel refuses with `begin_unresolved`. Retry the same begin and abort it while the barrier and approval are valid. After that, only a kernel restart proves that the old process can no longer commit it.
-- *Interrupted snapshot.* The append-only checkpoints are the evidence. If `current.json` is exactly one checkpoint behind, or missing after the first one, recovery rolls it forward. An older or corrupt snapshot stays closed.
+- *Interrupted snapshot.* The append-only checkpoints are the evidence. If `current.json` is exactly one checkpoint behind, or missing while the first checkpoint is the only one, recovery rolls it forward. Only those two states can follow a crash, because later snapshots replace the file atomically. A snapshot that is missing later, older or corrupt stays closed.
 - *Missing fence.* If the kernel's `mode_revision` is above 0 and the local fence is gone, cutover refuses. It never creates a new baseline for a Swarm that has been switched before.
 - *Hand-back policy digest.* A hand-back plan pins the policy's plugin definition digest (`policy.get` `digest`), which the kernel holds exact from begin to commit. `policy_digest` may change during a drain, for example after Stop All.
 

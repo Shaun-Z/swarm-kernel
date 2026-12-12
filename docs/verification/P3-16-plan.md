@@ -652,6 +652,40 @@ Shadow observer stops for that row (the kernel refuses its evidence with
 Driver attachment/delivery. D1d-1 stays in `server/primary` and does not guard
 the native paths.
 
+**Known D1d-1 gaps (Lead #2222; accepted while activation is off).**
+- The online hand-back check reads only the `header` part and compares the
+  commit receipt's mode, placement, driver, policy and lineage values plus the
+  transition and hand-back identity. It does not read the `policy`, `lineage`,
+  `intents` or `deliveries` parts, does not recompute `handback_digest`, does
+  not check the `before` values of policy, lineage and driver epoch, and does
+  not consume the record. D1d-4 must.
+- The design wording on the interrupted snapshot was ambiguous. The Lead ruled
+  that the code is right and clarified the note: recovery rolls forward when
+  `current.json` is exactly one checkpoint behind, or missing while the first
+  checkpoint is the only one. A snapshot missing on a later record stays
+  blocked (verified with a temporary test on 2026-12-12).
+
+**D1d-4 online hand-back (Lead #2222; after D1d-1).**
+- Commit an online hand-back against the pinned real kernel and verify the
+  record in full (SPEC §14.10): read all five `swarm.handback.get` parts
+  (`header`, `policy`, `lineage`, `intents`, `deliveries`), follow cursors and
+  reject a page whose part differs.
+- Recompute `handback_digest` from the parts with the offline path's check;
+  share the digest and part assembly with the offline path and keep the two
+  rule sets separate.
+- Require every `before` revision to equal the reviewed plan (the kernel
+  freezes them at begin) and every `after` value to equal the commit receipt;
+  check the record's identity and refuse an online record that names an
+  `operation_id`.
+- Build the mirror from those verified parts, then call
+  `swarm.handback.consume` with a stable consumer operation before the native
+  path reopens.
+- Cases: a missing, extra or wrong part page; a wrong digest; a wrong
+  `before` value; a wrong `after` value; an online record naming an
+  `operation_id`; a second consume refused; an interrupted or partial page
+  set; a consume failure or an unavailable consumer leaves the native path
+  closed, and no native effect happens before consumption succeeds.
+
 ### D1 boundaries
 
 Outside D1 and still activation prerequisites: the manual human terminal check
