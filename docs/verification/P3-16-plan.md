@@ -791,6 +791,56 @@ the native paths.
   `team_send_message` text; `confirmLiveSync` and the protected
   `research.read`.
 
+### D1d-3 ControlIndex CAS (Lead #2300; after D1d-2)
+
+Source: the design note "ControlIndex CAS and worker quiescence" and slice 3.
+Tests use temp directories with an injected clock and identity, never sleeps.
+No wire or index-format change; the fence checkpoint keeps the phase CAS.
+Worker quiescence, the rest of that design section, stays a separate
+activation prerequisite.
+
+- **Slot publication.** From the witnessed revision N, write the full
+  validated next index to a protected create-only slot for N+1, bound to the
+  installation and N's digest; sync the slot and its directory before
+  publishing the witness. A successor may be reserved only after its
+  predecessor is witnessed. A read-only preflight may refuse while a
+  publication is incomplete.
+- **Loser.** A second process on the same revision gets `EEXIST`, reloads the
+  winner and rechecks its own row before constructing a new edit; it never
+  overwrites or blends the winner's row. An unrelated edit retries on the new
+  revision; a changed own row follows the D1d-1 binding rules (reconcile or
+  `fence_changed`).
+- **Crash after slot reservation before the witness.** A recovery-capable
+  loader finishes publishing the winning bytes and witnesses from them; a
+  read-only preflight refuses until then. A crash before the slot leaves the
+  predecessor authoritative.
+- **Delayed publisher.** A paused publisher must not replace fixed-name
+  index/witness copies with an older pair after a newer revision is
+  witnessed. Readers resolve the latest contiguous authoritative slot and
+  witness and enforce the durable floor; fixed-name copies, if kept, are
+  derived views only.
+- **Bootstrap.** Build the slot history from the current verified
+  index/watermark with legacy writers stopped; an older plugin cannot write
+  the index after conversion.
+- **Pruning.** Once a newer full checkpoint is durably witnessed, atomically
+  replace older full slot payloads with small installation/revision/digest
+  records at the same paths and keep the names occupied, so a delayed
+  exclusive create cannot recreate a pruned revision. Retain the newest full
+  slot and any unpublished successor. A reader that encounters a pruned slot
+  restarts at the newer checkpoint; a missing or corrupt head stays closed.
+- **No caller before the CAS.** The D1d-1 row writer and any other index
+  writer are wired only after this slice; until then the existing in-process
+  serialization and watermark stay, and two `ControlStore` instances must not
+  claim the same revision.
+- **Cases.** Two processes from the same N (one wins, one `EEXIST`); the loser
+  retries an unrelated edit; the same row edited by both (no lost update);
+  a crash between slot and witness; a delayed publisher after a newer
+  witness; bootstrap with a legacy writer present; prune an old full slot,
+  then a delayed exclusive create at that path and a reader restart at the
+  newer checkpoint; a missing slot, a corrupt head and a rolled-back witness
+  (closed, no write); a read-only preflight during publication (refuse, no
+  write).
+
 ### D1 boundaries
 
 Outside D1 and still activation prerequisites: the manual human terminal check
