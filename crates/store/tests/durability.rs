@@ -814,6 +814,95 @@ mod tests {
         assert_eq!(tested, points::OPERATOR_WRITE_POINTS.len() - 3);
     }
 
+    /// `principal revoke` (SPEC §12.2) is one transaction: a failure before it starts or
+    /// at its commit leaves the operator, its driver and observer, their scopes, the
+    /// passphrase and the audit log as they were after a reopen. The retry revokes them
+    /// and reports the orphaned Swarm.
+    #[test]
+    fn a_failed_revocation_changes_nothing_and_the_retry_succeeds() {
+        use swarm_kernel_core::operator::{OperatorStore, PASSPHRASE_FORMAT, PassphraseRecord};
+        use swarm_kernel_core::traits::{AuditEvent, PrincipalRef, PrincipalStore};
+        const OP: &str = "op_0123456789ABCDEFGHJKMNPQRS";
+        const OBS: &str = "obs_0123456789ABCDEFGHJKMNPQRS";
+        let op = PrincipalRef::Operator(OP.parse().unwrap());
+        let driver = PrincipalRef::Driver(DRV.parse().unwrap());
+        let observer = PrincipalRef::Observer(OBS.parse().unwrap());
+        for point in [points::PRINCIPAL, points::PRINCIPAL_COMMIT] {
+            let mut h = harness();
+            let store = h.service.store_mut();
+            for (child, hash) in [(driver, [1; 32]), (observer, [2; 32])] {
+                store
+                    .create_principal(child, Some(OP.parse().unwrap()), hash, WallMs(NOW))
+                    .unwrap();
+            }
+            store
+                .set_passphrase(
+                    PassphraseRecord {
+                        principal: OP.parse().unwrap(),
+                        phc: "$argon2id$fixture".into(),
+                        recovery_phc: "$argon2id$fixture".into(),
+                        format: PASSPHRASE_FORMAT,
+                        set_at: WallMs(NOW),
+                        changed_at: WallMs(NOW),
+                    },
+                    1,
+                    AuditEvent {
+                        kind: "operator.passphrase.set",
+                        detail: String::new(),
+                    },
+                )
+                .unwrap();
+            let before = h.service.store().snapshot_text();
+            assert!(before.contains(OBS), "the snapshot holds principals");
+            // Creating the principals passed the same points.
+            let hits = h.faults.hits(point);
+            h.faults.arm(point, 1);
+            let failed = h.service.store_mut().revoke_principal(&op, WallMs(NOW));
+            assert!(failed.is_err(), "{point}");
+            assert_eq!(h.faults.hits(point), hits + 1, "{point} was not reached");
+            let mut h = reopen(h);
+            let reopened = h.service.store().snapshot_text();
+            assert_eq!(reopened, before, "{point}: partial state");
+
+            let store = h.service.store_mut();
+            let done = store.revoke_principal(&op, WallMs(NOW)).unwrap().unwrap();
+            assert_eq!(done.orphaned_count, 1, "{point}");
+            assert_eq!(done.orphaned, [SWARM.parse().unwrap()], "{point}");
+            for id in [op, driver, observer] {
+                let p = store.principal(&id).unwrap().unwrap();
+                assert!(p.revoked && p.scopes.is_empty(), "{point}: {id}");
+            }
+            assert!(store.passphrase(&OP.parse().unwrap()).unwrap().is_none());
+        }
+    }
+
+    /// A stored Swarm ID that does not parse is counted but not named, and does not stop
+    /// the revocation.
+    #[test]
+    fn an_unreadable_swarm_id_does_not_stop_a_revocation() {
+        use swarm_kernel_core::traits::{PrincipalRef, PrincipalStore};
+        const OP: &str = "op_0123456789ABCDEFGHJKMNPQRS";
+        let op = PrincipalRef::Operator(OP.parse().unwrap());
+        let mut h = harness();
+        let c = Connection::open(db(&h)).unwrap();
+        // Sorts before every valid ID, so it would come first if it were named.
+        c.execute_batch(&format!(
+            "INSERT INTO swarms (swarm_id, project_id, locator, team_id)
+               VALUES ('broken', 'proj_0123456789ABCDEFGHJKMNPQRS', 'l', 't');
+             INSERT INTO grants (principal, swarm_id) VALUES ('{OP}', 'broken');"
+        ))
+        .unwrap();
+        drop(c);
+        let store = h.service.store_mut();
+        assert!(store.principal(&op).is_err(), "the row is unreadable");
+        let done = store.revoke_principal(&op, WallMs(NOW)).unwrap().unwrap();
+        assert_eq!(done.orphaned_count, 2);
+        assert_eq!(done.orphaned, [SWARM.parse().unwrap()]);
+        let p = store.principal(&op).unwrap().unwrap();
+        assert!(p.revoked && p.scopes.is_empty() && p.token_hash.is_none());
+        assert_eq!(p.epoch, 2);
+    }
+
     /// The shadow write points (SPEC §13.3): a failure inside each transaction leaves
     /// nothing behind after a reopen, and the retry succeeds. Shadow rows are written
     /// apart from delivery state, so the delivery invariants hold throughout.

@@ -527,6 +527,55 @@ macro_rules! service_tests {
         assert_eq!(revoke_principal(store, &b, at).unwrap(), last);
     }
 
+    /// Revoking an operator raises its credential epoch and those of its live drivers
+    /// and observers by one (SPEC §12.3), and nobody else's; a second revocation raises
+    /// none.
+    #[test]
+    fn revoking_an_operator_raises_the_epoch_of_every_live_principal_under_it() {
+        use swarm_kernel_core::traits::{PrincipalRef, WallMs};
+        use swarm_kernel_proto::handshake::PrincipalKind;
+        use swarm_kernel_server::auth::{
+            create_principal, list_principals, revoke_principal, rotate_principal,
+        };
+        let mut h = harness();
+        let rng = SeededRandom::new(80);
+        let at = WallMs(NOW);
+        let store = h.service.store_mut();
+        let create = |store: &mut S, parent: Option<PrincipalRef>, kind| {
+            let parent = parent.map(|p| {
+                let PrincipalRef::Operator(id) = p else { panic!() };
+                id
+            });
+            create_principal(store, &rng, parent, kind, at).unwrap().principal
+        };
+        let op = create(store, None, PrincipalKind::Operator);
+        let driver = create(store, Some(op), PrincipalKind::Driver);
+        let observer = create(store, Some(op), PrincipalKind::Observer);
+        let gone = create(store, Some(op), PrincipalKind::Driver);
+        let other = create(store, None, PrincipalKind::Operator);
+        let others_driver = create(store, Some(other), PrincipalKind::Driver);
+        // A rotated observer and an already revoked driver both start at 2.
+        rotate_principal(store, &rng, &observer, at).unwrap();
+        revoke_principal(store, &gone, at).unwrap();
+        let all = [op, driver, observer, gone, other, others_driver];
+        let view = |store: &S| -> Vec<(u64, bool)> {
+            let list = list_principals(store).unwrap();
+            all.iter()
+                .map(|id| {
+                    let p = list.iter().find(|p| p.id == *id).unwrap();
+                    (p.epoch, p.revoked)
+                })
+                .collect()
+        };
+        let before = [(1, false), (1, false), (2, false), (2, true), (1, false), (1, false)];
+        assert_eq!(view(store), before);
+        let after = [(2, true), (2, true), (3, true), (2, true), (1, false), (1, false)];
+        for _ in 0..2 {
+            revoke_principal(store, &op, at).unwrap();
+            assert_eq!(view(store), after);
+        }
+    }
+
     /// `swarm.register` refuses, inside its own transaction, an operator revoked after
     /// the request's credential was checked (SPEC §12.2). A caller without a credential
     /// epoch skips that check, which puts the test in the same position. A rotation in
