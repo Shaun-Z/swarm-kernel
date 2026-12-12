@@ -111,3 +111,42 @@ with label checks; a used session is refused and named, and a known
 unarchivable session keeps the Swarm closed; every `switch_abandoned`
 archive/cleanup is archived or listed; a crash and repeat are idempotent; and
 online and offline share the code.
+
+## 6. Verification results
+
+Snapshot: `/tmp/p316d1d4d-verify.0JFoSR4d/tree` at `c29ef9c` + `d1d4d1.patch`
+(`ad6450ee…`) + `d1d4d2.patch` (`98ab5ae2…`) + `d1d4d3.patch` (`181ad944…`);
+**31/31** file hashes unchanged before and after; `git write-tree` =
+**`8e3479b9…`**; pinned `8d7290cc…` (the P3-26 kernel).
+
+- **Gate** (13:46:51–13:57:11 MDT): typecheck 0; focused **636 passed / 9
+  skipped**; real-kernel **13/13** on `8d7290cc`; `PASEO_STRESS=1` task-046
+  **14/14** on the final tree; `SWARM_P316D1_MEMORY=1` downgrade **32/32**
+  (20,971,520 B; before 248,352 → peak 288,384 KiB, **increase 40,032**); full
+  `npm test` **2579 passed / 37 skipped / 0 failed**; tree state unchanged.
+- **Mutations, 3 of 5 caught** with the right tests: the file-digest guard
+  (`definition-mirror.test.ts`; my first run used the in-memory-writer test and
+  missed it), the `admitted` exception past begin (`session-mirror.test.ts`),
+  and the per-archive label check (`mirror-apply.test.ts`).
+- **Two survivors, both test gaps, not production defects.**
+  1. *The decision saved before the first archive.* Skipping the initial `save`
+     in `NativeMirror.apply` passes the whole `mirror-apply` suite: it crashes
+     on a stable native side and re-decides to the same result. One-test
+     closure: after a crash at the first step, `readMirrorRecord` must be
+     defined with `done: false` and the planned archive list; or change the
+     native side between the crash and the repeat and assert the saved decision
+     wins.
+  2. *receipts → runtime order.* Swapping the two blocks in
+     `paseoMirrorWriter.removeMembers` passes `task-037-spawn` (final state only)
+     and `mirror-apply` (which uses its own fixture writer). One-test closure:
+     fail the runtime write after the receipt retirement and assert
+     `reader.members(...).receipts` no longer names the member, so it cannot come
+     back.
+- **Known limitations** from the handoff: the Paseo side is in memory for the
+  stop/offline/`handback-wire` cases (the production reader/writer are covered
+  against the server fixture in `native-mirror.test.ts` and `task-037-spawn`);
+  the accepted crash window; layout changes and aliases written out with comments
+  kept; the result lists are not shown in the UI (D2); activation stays disabled;
+  no daemon.
+
+Verdict: **Passed with two test-coverage gaps**; no production defect found.
