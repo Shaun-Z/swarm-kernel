@@ -1,11 +1,12 @@
 # P3-19 verification plan — merge origin/main 468a904 into com-kernel
 
-Status: **plan only** (2026-12-11; scope corrected by Lead #2132). Source:
-integration-dev's step 1 analysis (#2067) and the Lead's rulings (#2068, #2132).
-The merge is staged at `/tmp/p319-merge.CNclBe6f/tree` (tree `770bf8fb`) with
-no handoff and no gate yet. This is the verifier's case list, not an
-implementation. `origin/main` is `468a904`; recompute the merge base against the
-then-current com-kernel HEAD before step 2.
+Status: **verified Passed** at the HANDOFF #2141 scope on 2026-12-11; see §9.
+Source: integration-dev's step 1 analysis (#2067) and the Lead's rulings
+(#2068, #2132). The gated tree is `/tmp/p319-merge.CNclBe6f/tree` (tree
+`770bf8fb`), based on `f12ab43`; commit the merge on the current com-kernel
+HEAD (then `6342729`) so the P3-20b kernel changes and the docs survive. This
+is the verifier's case list, not an implementation. `origin/main` is
+`468a904`.
 
 ## 0. Ground rules
 
@@ -198,3 +199,47 @@ hashes. Passed only when every check above is verified, no hand-edited test is
 weakened and no test that main still has is removed by the merge (main's own
 removals are judged in their own list), Off/Shadow keep main's native
 behaviour, activation stays hard-false and no daemon is used.
+
+## 9. Verification run (2026-12-11)
+
+Independent snapshot `/tmp/p319-verify.1ni36QPM/tree` = the staged tree; tree
+object `770bf8fb`; 68/68 files in `sha256.log` before and after. The developer
+tree is still `git diff --check` clean with 68 staged files, two deletions and
+the `node_modules` symlink. Base `f12ab43`, merged `468a904`, merge base
+`1d23894`. The gated tree's `kernel/` equals `f12ab43`; since `f12ab43..6342729`
+touches only `kernel/` and the merge touches nothing there, commit on
+`6342729` to keep the P3-20b kernel changes and the docs.
+
+Gate (Linux aarch64, Node v26.15.0, npm 11.21.3, 22:34:52–22:44:21 -07:00):
+`npm run typecheck` exit 0; focused `tests/primary tests/kernel-client
+tests/shadow` plus the 32 touched test files **916 passed / 27 skipped / 0
+failed** (54 files); real-kernel `reset-wire.e2e` **2/2** with the pinned
+`66537b27…6424`; full serial npm **2147 passed / 29 skipped / 0 failed** (172
+files); hashes before and after. Logs `/tmp/opencode/p319-v-gate.log`
+(SHA-256 `68cef25d…5cf97`), `p319-v-focused.log`, `p319-v-real-kernel.log`,
+`p319-v-full.log` (`7c5fc2c5…a59c`).
+
+Checks: no conflict markers; no test file deleted relative to `468a904`; the
+two deletions relative to `f12ab43` are main's own approval-card tests;
+task-037 titles 52 (base) / 40 (merged) / 38 (main), the merged-only two being
+the kept com-kernel tests, and no main test body changed; H1 count refusal is
+`deny` with cause `count`, no `session_bound` and no `spawn_approval` row; H2
+changed to `refused` (opt-in, not run); item-6 tests cover the control-directory
+guard, Destroy retirement and Steward exclusion; activation constant false; the
+blocker note's four rows cover the five paths; the merge adds no package entry;
+`spawn_approval` remains only as a historical wire name; README and OVERVIEW
+keep main's Apply compatibility note and the native/Shadow wording.
+
+Negative controls (verifier, on the verified snapshot only, restored after
+each): disabling the control-directory refusal made "keeps Steward file
+operations out of the protected Shadow control directory" fail; disabling
+`updateObservedPlacement` made "retires Shadow placement when Destroy removes a
+swarm with a Steward" fail. After restore, 68/68 hashes matched and
+`tests/steward.test.ts` passed 7/7. Logs `p319-v-refute-guard.log`,
+`p319-v-refute-retire.log`, `p319-v-steward-restored.log`.
+
+Gaps: H2 and the rest of the daemon suite are opt-in and were not run; the gated
+tree predates `6342729` (the kernel side is covered by P3-20b); the Steward
+exclusion test asserts the member list and policy projection rather than a
+separate dashboard count; only aarch64 Linux is Tested (no cross-platform TS
+runs). Verdict: **Passed at the HANDOFF #2141 scope**, no defects.
