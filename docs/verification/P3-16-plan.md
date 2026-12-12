@@ -604,14 +604,43 @@ older in-flight records stay closed.
   `placement.change` keeps the plugin closed at the placement mismatch pending
   audited recovery.
 
+**Recovery rules settled during D1d-1 (U + opt-in T).**
+- *Unanswered begin.* Record which kernel process may receive a begin before
+  sending it, and drop the record only after a definite refusal. If the lookup
+  reports no begin while that process still runs, cancel refuses with
+  `begin_unresolved`; retry the same begin and abort it while the barrier and
+  approval are valid. Only a kernel restart proves that the old process can no
+  longer commit it. Cover: a killed process with no begin visible (refuse until
+  it restarts), a begin visible (abort it and resolve), a definite refusal
+  (drop the record and allow a fresh begin), and a stale record after a
+  restart (not reused).
+- *Interrupted snapshot.* The append-only checkpoints are the evidence. If
+  `current.json` is exactly one checkpoint behind, or missing after the first
+  one, recovery rolls it forward. An older or corrupt snapshot stays closed.
+  Cover each: exactly one behind (roll forward, same row and fence), missing
+  after the first (roll forward), older or corrupt (closed, no write).
+- *Missing fence.* If the kernel's `mode_revision` is above 0 and the local
+  fence is gone, cutover refuses; it never creates a new baseline for a Swarm
+  that has been switched before. Cover `mode_revision > 0` with no fence
+  (refused, no new baseline) and a virgin Swarm (`mode_revision` 0, no fence)
+  (the first cutover is allowed as designed).
+- *Hand-back policy digest.* A hand-back plan pins the policy's plugin
+  definition digest (`policy.get` `digest`), which the kernel holds exact from
+  begin to commit. `policy_digest` may change during a drain, for example after
+  Stop All. Cover: a Stop All during the drain changes `policy_digest` but the
+  pinned plugin definition digest still matches and the hand-back is accepted;
+  a plan carrying the old `policy_digest` as if it were the definition digest is
+  refused; a wrong pinned digest is refused before any write.
+
 **Most important fixtures.** (1) a Swarm that toggled Off/Shadow and moved
 before its first cutover; (2) a crash at each publication step above; (3) a
 native drain with higher driver, worker, policy and lineage values, including
 the narrowing cases; (4) an older in-flight record without the binding, which
 must stay closed. Add the cutover successor-equality, the one-write and
 two-write hand-back, the dropped `window`/`pendingWindow`, the pre-barrier move
-correction, the unrelated-row-edit and own-row-change pair at each phase, and
-the missing-Workspace online and offline hand-backs.
+correction, the four recovery rules above, the unrelated-row-edit and
+own-row-change pair at each phase, and the missing-Workspace online and offline
+hand-backs.
 
 D1d-2 owns the native entry refusals (Reconnect, Restore, Destroy and the Apply
 and Steward paths) and, while `primaryFence` is set, the Shadow Operator's
