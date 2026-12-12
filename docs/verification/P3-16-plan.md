@@ -715,6 +715,20 @@ handoff and cases.
   observed acquisition (a gate or a counter), not a fixed flush, and states
   the required order explicitly.
 
+### Opt-in gate list (Lead #2431; every later handoff names which ran)
+
+| File / case | Trigger | When |
+|---|---|---|
+| `tests/kernel-client/e2e.test.ts` | `SWARM_KERNEL_BIN=<pinned>` | Every real-kernel gate. Until P3-25 is merged, record its two documented failures as known; any other failure counts. |
+| `tests/primary/downgrade.test.ts`, 20 MiB RSS case | `SWARM_P316D1_MEMORY=1` | D1d-4a verification, and again whenever the record assembly/digest code changes; report the peak. If 4a holds the whole online record in memory, say whether a similar measurement is needed. |
+| `tests/task-046-stress.test.ts` | `PASEO_STRESS=1` | Once with D1d-4a, after the real-kernel tests; report the duration and any failure on `457340c` without the patch, so an old defect is not blamed on 4a. Again whenever the outbox, spawn, migration or generated layers change. |
+| All three | — | Once more before activation, as activation criteria. |
+| `tests/research-live.e2e.test.ts`, `tests/swarm-daemon.e2e.test.ts` | `PASEO_RESEARCH_E2E=1`, `PASEO_E2E=1` | Human go-ahead only; neither is a gate. |
+
+The real-kernel gate itself is `reset-wire.e2e`, the D1d-4a online hand-back
+e2e, and `kernel-client/e2e.test.ts` (the last with the known P3-25 failures
+until merged), against the pinned `639a0530…` binary.
+
 ### D1d-2a Shared guard for native writers (Lead #2249/#2251)
 
 - One shared guard covers Reconnect, Restore, Destroy, Apply and Steward
