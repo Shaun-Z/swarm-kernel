@@ -31,9 +31,13 @@ intent that never ran is cancelled as today.
 ### 1.1 Reachability and end state
 
 - Every route — terminate scope `one`, `remove`, `stop_all`, `parent_removed`,
-  `never_bound` — plus `supersede_pinned` and expiry; with and without
-  `idempotent_lifecycle` (under it a refused lifecycle intent returns to
-  `pending` with an unknown outcome); both stores (memory and SQLite).
+  `never_bound` — plus `supersede_pinned`, expiry, and a `policy.commit` that
+  removes a configured member with an open `create` and no session (Lead
+  #2563); with and without `idempotent_lifecycle` (under it a refused lifecycle
+  intent returns to `pending` with an unknown outcome); both stores (memory and
+  SQLite).
+- `never_bound`: a `pending` `create` ends `expired`; a `dispatching` or
+  `uncertain` one ends `superseded`.
 - For each: the create/reset/rebind ends `failed` / `superseded` (expiry keeps
   `expired`), and a `cleanup` with the same `replay_key` exists in the same
   transaction; running it archives the leftover session.
@@ -61,8 +65,9 @@ intent that never ran is cancelled as today.
   `superseded` / `expired` plus a `cleanup` under the same `replay_key`;
   never-ran → cancelled).
 - §14.10: `archive` and `cleanup` lifetime 30 days, the 1,791/2,815 bounds
-  unchanged. No schema, wire or version change; the wording must match the
-  tests.
+  unchanged. §14.7 also gains the Driver archive rule, which the kernel cannot
+  enforce; record it as a plugin/D2 obligation, not a kernel test. No schema,
+  wire or version change; the wording must match the tests.
 
 ### 1.4 Switch paths
 

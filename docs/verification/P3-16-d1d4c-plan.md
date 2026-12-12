@@ -116,3 +116,34 @@ native call starts after a stop; the running-session list is complete and
 filtered; the drain names expired messages and cancelled intents separately;
 the real-kernel Stop All commit/finish passes with `auto_approve: false`; and
 scope `one` stays refused.
+
+## 4. Verification results
+
+Snapshot: `/tmp/p316d1d4c-verify.pjNyZTxm/tree` at `877780b` + `d1d4c1.patch`
+(`fdd2f0cf…`) + `d1d4c2.patch` (`9ea87acb…`); **10/10** file hashes unchanged
+before and after every run; `git write-tree` = **`e2222705…`**, the tree named
+in the handoff; pinned `be588db4…`.
+
+- **Gate** (10:16:30–10:26:43 MDT, aarch64): typecheck 0; focused **249/249**;
+  real-kernel **13/13** sequentially — `reset-wire` 2, `handback-wire` 5
+  (including "stops every generated member during the drain, names their
+  sessions and still finishes the hand-back"), `kernel-client/e2e` 6; full
+  `npm test` **2470 passed / 37 skipped / 0 failed**; tree state unchanged.
+- **Mutations, 9/9 caught** (each restored, 10/10 hashes): a wrong
+  `reason` (2 tests), a wrong lease epoch (1), no `absent` proof (12), no
+  refused proof (8), the cleanup-aware retention (3), the drain recovery (1),
+  the archived filter (1), the transition refusal (1), the `dropped` list (1).
+- **Notes.** A create that may have run but ends `cancelled` — a
+  pending-with-unknown intent on `be588db4` — still keeps the marker: 4c1
+  accepts only `failed` / `superseded`, and P3-26 makes that state reachable.
+  After a commit toward native the kernel refuses `intent.list`, so `running`
+  is absent and 4d names the sessions. A stop on a Swarm without a local fence
+  is not covered; the caller must use it only for a fenced Swarm (D2). No
+  production adapter or RPC calls `stop`, and activation stays disabled.
+  `task-046-stress` is not triggered (no outbox, spawn, migration or generated
+  change).
+
+The Lead's full gate on the same files also passed: typecheck 0, focused
+905/15/0, real kernel 13/6/0, `npm test` 2470/37/0.
+
+Verdict: **Passed, no defects in the declared scope.**
