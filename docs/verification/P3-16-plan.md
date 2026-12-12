@@ -691,6 +691,68 @@ the native paths.
   an unavailable consumer leaves the native path closed, and no native effect
   happens before consumption succeeds.
 
+### D1d-2a Shared guard for native writers (Lead #2249/#2251)
+
+- One shared guard covers Reconnect, Restore, Destroy, Apply and Steward
+  approval, plus spawn, terminate, Stop All, generated removal, promotion and
+  migration, spawn policy and concurrency, Load, Git import and every other
+  native writer of the definition or sessions. `team_send_message` and the
+  outbox are D1d-2b.
+- It finds the protected row by Project plus definition, Team ID or Workspace
+  ID, and refuses on conflicting matches. It reads the control index without
+  writing, after the Project lock and before the first native effect; delayed
+  work checks again directly before it acts.
+- An unreadable index follows the Reset rule: refuse only if primary settings
+  or a local fence exist. A host without the kernel has no change and no extra
+  cost.
+- No refusal writes prompts, changes options, archives, creates or reloads
+  anything. A reload or settings update queued before the fence and presented
+  for dispatch after it is refused. A delayed reload clears the marker and runs
+  under one Project lock; if a turn started while it waited for the lock, or
+  the Swarm is protected, the marker stays and nothing reloads.
+- The client never pushes an update that exists only in a cached read,
+  including after a failed refetch that still holds the old data. A fresh,
+  successful read still pushes in Off mode. `research.read` lists no live
+  update for a protected Swarm.
+- A test requires every registered RPC and agent tool to be marked as guarded
+  or read-only.
+- Cases: a protected definition under another Workspace ID; a permitted title
+  rename; a move completed between guard and flag; an in-flight older-worker
+  move across reload; conflicting definition/Team/Workspace matches; a
+  protected Swarm and an unreadable index with and without primary settings or
+  a local fence; a queued reload or settings update; the cached-read client
+  case.
+- Stop All and terminate refusing natively are an activation blocker until
+  both have a kernel route, including during a transition. Test the refusal
+  without leaving a user without a stop.
+
+### D1d-2b Messaging, Shadow Operator and checks before begin (Lead #2249/#2251)
+
+- `team_send_message` is refused while protected. The provider outbox neither
+  sends nor expires queued items while protected, and resumes after a
+  hand-back; settlement owns them during the transition.
+- The Shadow Operator's Off/Shadow and baseline Apply actions and a second
+  enrolment of the same Project, definition or Workspace are refused at both
+  prepare and consume; the Shadow observer stops for that row (the kernel
+  refuses its evidence with `not_native`).
+- The first pending check and the flag happen under one Project lock. Begin is
+  refused before 30 seconds have passed since the flag was witnessed; a restart
+  starts the full wait again; the Project lock is free during the wait.
+- Begin is refused on a pending live update (`pendingFingerprint`/
+  `pendingSettings`), a pending reload (`reloadPending`), or drifted settings
+  (each session's model, mode and thinking must match the saved launch), checked
+  before the flag and again after it is witnessed. A pending marker or drifted
+  settings found after the wait stops begin, and the local preflight can be
+  cancelled.
+- `confirmLiveSync` stays allowed. The composer's old-push residual is
+  documented for activation in `docs/limitations.md`.
+- P3-22b covers the guard-active unlink and the permanent P3-22 cases.
+- Off and Shadow behaviour stays the same while no row is protected.
+- Cases: a pending live update, a pending reload and drifted settings each stop
+  begin; the 30-second wait, restart and lock-free wait; the outbox protection
+  and resume; the Shadow Operator prepare/consume; the second enrolment; the
+  observer stop; `confirmLiveSync` and the protected `research.read`.
+
 ### D1 boundaries
 
 Outside D1 and still activation prerequisites: the manual human terminal check
