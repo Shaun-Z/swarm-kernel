@@ -335,6 +335,7 @@ Interfaces reserved now (under `R1`–`R4`) so `v1` does not become multi-device
 | [`ATK-040`](#atk-040-admission-deadline-never_bound-and-cap-release) | Admission deadline `never_bound` and cap release | `A4` / faults | N/A (phase 3) | Medium | `v1 kernel` phase 3 | Yes |
 | [`ATK-041`](#atk-041-switch-migration-of-generated-members-parentless-block-and-gated-import) | Switch migration of generated members: parentless block and gated import | `A1, A4` | N/A (phase 3) | Critical | `v1 kernel` phase 3 + Driver + OS isolation | Yes |
 | [`ATK-042`](#atk-042-authoritative-drainexpiry-inputs-and-observer-facts) | Authoritative drain/expiry inputs and Observer facts | `A1, A4` | N/A (phase 3) | High | `v1 kernel` phase 3 + Driver + OS isolation (`R1`) | Yes |
+| [`ATK-043`](#atk-043-ordinary-data-volume-makes-a-response-exceed-max_frame) | Ordinary data volume makes a response exceed `max_frame` | `A1, A3` / none | N/A (current plugin path) | High | `v1 kernel` (P3-24) + client guidance | Yes |
 
 ---
 
@@ -1209,6 +1210,38 @@ Interfaces reserved now (under `R1`–`R4`) so `v1` does not become multi-device
   table/comparator read.
 
 ---
+
+#### `ATK-043`: Ordinary data volume makes a response exceed `max_frame`
+
+- **Risk**: High (a client loses the connection, and a committed change read as
+  `internal` can be resent under a new `operation_id`).
+- **Attacker Model(s)**: `A1`, `A3`; none required for accumulated ordinary data.
+- **Affected Asset(s)**: Availability of the IPC connection; operation semantics
+  and dedupe.
+- **Description**: `swarm.list`, `lineage.get`, `member.proposals`,
+  `intent.list` and `shadow.windows` never compared their result with
+  `max_frame`; `transport/src/unix.rs` closes the connection for an oversized
+  response. A committed `member.terminate` or `policy.commit` with a plan can
+  exceed the frame when `max_frame` is below about 66 KB. A client that reads
+  `internal` as "nothing changed" and resends under a new `operation_id`
+  commits a second operation; `operation.lookup` must never answer `absent`.
+- **Preconditions**: ordinary accumulated data above `max_frame`, or a
+  `max_frame` below the change's result; a client that treats `internal` as a
+  failure.
+- **Current Status in Plugin**: kernel path; P3-24 is the fix, required before
+  activation.
+- **Kernel Property Allocation**: `v1 kernel` (P3-24): the four paged reads
+  return fewer items, at least one, with `next_cursor`; `lineage.get` and every
+  other oversized read answer `internal` with an operational note and the
+  connection stays open; a committed change commits and answers `internal`
+  (never refused before commit), the same `operation_id` retries without a new
+  commit, `operation.lookup` answers `internal` and never `absent`, and a restart
+  with a higher `max_frame` returns the original result. The approved SPEC §7.1
+  paragraph plus client guidance (`internal` means committed/unknown; retry the
+  same `operation_id`; never resend under a new one).
+- **Conformance Vector Testable**: **Yes** (paged reads, frame/connection,
+  committed change and lookup; both stores).
+- **Multi-Device Impact**: none; response bounds are local.
 
 ## 4. Closure Matrix: Kernel (`v1`) vs. Reserved vs. Paseo/Harness vs. OS Isolation
 
