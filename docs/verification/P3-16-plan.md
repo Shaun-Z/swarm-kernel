@@ -668,28 +668,49 @@ the native paths.
   checkpoint is the only one. A snapshot missing on a later record stays
   blocked (verified with a temporary test on 2026-12-12).
 
-**D1d-4 online hand-back (Lead #2222; after D1d-1).**
-- Commit an online hand-back against the pinned real kernel and verify the
-  record in full (SPEC §14.10): read all five `swarm.handback.get` parts
-  (`header`, `policy`, `lineage`, `intents`, `deliveries`), follow cursors and
-  reject a page whose part differs.
-- Recompute `handback_digest` from the parts with the offline path's check;
-  share the digest and part assembly with the offline path and keep the two
-  rule sets separate.
-- Require every `before` revision to equal the reviewed plan (the kernel
-  freezes them at begin) and every `after` value to equal the commit receipt;
-  check the record's identity and refuse an online record that names an
-  `operation_id`.
-- Build the mirror from those verified parts, then call
-  `swarm.handback.consume` with a stable consumer operation before the native
-  path reopens.
-- Cases: a missing, extra or wrong part page; a wrong digest; a wrong
-  `before` value; a wrong `after` value; an online record naming an
-  `operation_id`; a second consume with a different `consumer_operation_id`
-  refused, while the same consumer retrying receives the same result (the
-  lost-reply path); an interrupted or partial page set; a consume failure or
-  an unavailable consumer leaves the native path closed, and no native effect
-  happens before consumption succeeds.
+**D1d-4 Online hand-back (Lead #2222/#2330; four handoffs).**
+
+4a verifies and consumes an online hand-back while the native path stays
+closed throughout. 4b delivers eligible queued work during the drain, then
+stops the Driver before commit. 4c covers terminate, Stop All and recovery
+during the drain (kernel calls only, no UI). 4d writes the native definition
+and runtime files, archives terminated members' sessions, and writes the
+mirror after consume and before the native path reopens. Each has its own
+handoff and cases.
+
+**4a cases.**
+- **Read:** all five `swarm.handback.get` parts (`header`, `policy`, `lineage`,
+  `intents`, `deliveries`) over several pages. A repeated cursor, a wrong part,
+  a page with another `handback_digest`, or a record above the §14.10 caps is
+  refused.
+- **Digest:** recompute `handback_digest` with the offline path's check and
+  refuse a mismatch; share the digest and part assembly with the offline path
+  but keep the online and offline rule sets separate.
+- **Online rules:** every `before` revision equals the reviewed plan (the
+  kernel freezes them at begin); every `after` value equals the commit
+  receipt; the record's `transition_id` matches; `offline` is false; a record
+  that names an `operation_id` is refused.
+- **Consume:** save the verified record first, then call
+  `swarm.handback.consume` with a stable consumer operation. The mirror is
+  written in 4d after consume and before the native path reopens. A lost reply
+  or restart retries with the same consumer ID; a record consumed by someone
+  else keeps the Swarm closed; the online and offline consumer IDs must
+  differ.
+- **Saved copy.** If the saved copy of the record is damaged, read it again
+  from the kernel, verify it in the same way and replace it. Refuse as
+  `saved_handback_invalid` only when the kernel cannot be reached, its record
+  does not verify, or the new copy cannot be written. A truncated saved copy,
+  one changed field, and a symlink at the saved path (replaced, not followed)
+  are repaired; an unreachable kernel or a kernel record that does not verify
+  refuses.
+- **Real kernel:** commit with an empty manifest, and commit after the
+  deadline with work left over. No Rust change; the pinned binary stays the
+  same.
+- **Refusals:** a page or part that does not verify, a wrong digest, a wrong
+  `before`/`after`, a foreign consumer, an interrupted page set, a damaged
+  saved copy that cannot be repaired or refetched, or a consume failure leaves
+  the native path closed, and no native effect happens before consumption
+  succeeds.
 
 ### D1d-2a Shared guard for native writers (Lead #2249/#2251)
 
