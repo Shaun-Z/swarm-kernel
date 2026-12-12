@@ -742,30 +742,54 @@ the native paths.
 
 ### D1d-2b Messaging, Shadow Operator and checks before begin (Lead #2249/#2251)
 
-- `team_send_message` is refused while protected. The provider outbox neither
-  sends nor expires queued items while protected, and resumes after a
-  hand-back; settlement owns them during the transition.
+- `team_send_message` is refused while protected. A switch takes the Project,
+  outbox and feed locks in that order, so a send in progress finishes before
+  the flag is set. The provider outbox neither sends nor expires queued items
+  while protected and looks again after 60 seconds or at its next wake, so
+  queued messages resume up to a minute after a hand-back; settlement owns them
+  during the transition. A refused `team_send_message` tells the member it was
+  not sent, to retry later and not to use `send_agent_prompt`; the plugin
+  cannot block that tool.
 - The Shadow Operator's Off/Shadow and baseline Apply actions and a second
   enrolment of the same Project, definition or Workspace are refused at both
-  prepare and consume; the Shadow observer stops for that row (the kernel
-  refuses its evidence with `not_native`).
-- The first pending check and the flag happen under one Project lock. Begin is
-  refused before 30 seconds have passed since the flag was witnessed; a restart
-  starts the full wait again; the Project lock is free during the wait.
+  prepare and consume; the Shadow observer stops for that row at its next
+  control refresh, within about 15 seconds (the kernel refuses its evidence
+  with `not_native`).
+- The first pending check and the flag happen under one Project lock, so no
+  marker can appear between them. If the second check still finds one, cancel
+  the local preflight and say why.
+- **Quiet period.** After the flag is witnessed and `research.read` has stopped
+  listing updates, wait 30 seconds as one constant, on a monotonic timer,
+  without holding the Project lock. A restart starts the full wait again. Then
+  take the lock, repeat the pending and drift checks, and begin.
+- **Drift.** Every member of the effective team must have a live session in the
+  saved Workspace that runs the saved provider, model, mode and thinking.
+  Refuse a member without a runtime entry, a session that does not report a
+  saved setting, and a thinking choice the saved launch does not name. This is
+  stricter than the dashboard.
+- **Retrying a begin.** If the kernel may still hold an earlier begin, or
+  already has its receipt, the retry skips the wait and the checks; the begin
+  is already decided, so a later change must not block reading its result.
+  This also holds after both the kernel and the plugin restarted.
 - Begin is refused on a pending live update (`pendingFingerprint`/
-  `pendingSettings`), a pending reload (`reloadPending`), or drifted settings
-  (each session's model, mode and thinking must match the saved launch), checked
-  before the flag and again after it is witnessed. A pending marker or drifted
-  settings found after the wait stops begin, and the local preflight can be
-  cancelled.
+  `pendingSettings`), a pending reload (`reloadPending`) or drifted settings.
+  Pending markers are checked before the flag, after it is witnessed and again
+  after the wait. Drift is checked only after the flag and after the wait,
+  because before the flag it can still change. Either one found after the wait
+  stops begin, and the local preflight can be cancelled.
 - `confirmLiveSync` stays allowed. The composer's old-push residual is
   documented for activation in `docs/limitations.md`.
 - P3-22b covers the guard-active unlink and the permanent P3-22 cases.
 - Off and Shadow behaviour stays the same while no row is protected.
-- Cases: a pending live update, a pending reload and drifted settings each stop
-  begin; the 30-second wait, restart and lock-free wait; the outbox protection
-  and resume; the Shadow Operator prepare/consume; the second enrolment; the
-  observer stop; `confirmLiveSync` and the protected `research.read`.
+- Cases: a pending live update, a pending reload and each drift kind (no runtime
+  entry, unreported saved setting, unnamed thinking choice) stop begin; the
+  30-second quiet period, restart and lock-free wait; a retry with an earlier
+  begin or receipt skips the wait and checks, including after both restarts;
+  the outbox protection and resume (60 seconds or next wake); the in-progress
+  send finishing before the flag; the Shadow Operator prepare/consume; the
+  second enrolment; the observer stop (about 15 seconds); the refused
+  `team_send_message` text; `confirmLiveSync` and the protected
+  `research.read`.
 
 ### D1 boundaries
 
