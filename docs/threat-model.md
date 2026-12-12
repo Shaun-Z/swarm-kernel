@@ -336,6 +336,7 @@ Interfaces reserved now (under `R1`–`R4`) so `v1` does not become multi-device
 | [`ATK-041`](#atk-041-switch-migration-of-generated-members-parentless-block-and-gated-import) | Switch migration of generated members: parentless block and gated import | `A1, A4` | N/A (phase 3) | Critical | `v1 kernel` phase 3 + Driver + OS isolation | Yes |
 | [`ATK-042`](#atk-042-authoritative-drainexpiry-inputs-and-observer-facts) | Authoritative drain/expiry inputs and Observer facts | `A1, A4` | N/A (phase 3) | High | `v1 kernel` phase 3 + Driver + OS isolation (`R1`) | Yes |
 | [`ATK-043`](#atk-043-ordinary-data-volume-makes-a-response-exceed-max_frame) | Ordinary data volume makes a response exceed `max_frame` | `A1, A3` / none | N/A (current plugin path) | High | `v1 kernel` (P3-24) + client guidance | Yes |
+| [`ATK-044`](#atk-044-taking-over-a-swarm-with-swarm-adopt) | Taking over a Swarm with `swarm adopt` | `A1, A3, A4` / operator error | N/A (offline CLI, no wire method) | High | `v1 kernel` (adopt: instance lock, passphrase, `operator_live`) + OS isolation (`R1`) | Partly |
 
 ---
 
@@ -791,6 +792,8 @@ Interfaces reserved now (under `R1`–`R4`) so `v1` does not become multi-device
   - **Residual accepted under `R1`**: a same-UID attacker can run the CLI as the human and use the bootstrap/recovery it is entitled to; OS isolation closes this.
 - **Conformance Vector Testable**: **Yes** (RPC refusal, old-passphrase requirement, audit event).
 - **Multi-Device Impact**: Recovery is local to the node; no remote reset.
+- **Cross-reference**: `swarm adopt` (ATK-044) is the offline path for a Swarm with no
+  live operator; it refuses while a live operator has the Swarm.
 
 #### `ATK-025`: Downgrade to token-only audits counted as phase-3 evidence
 - **Risk**: Critical (evidence integrity; it can make a phase-3 gate pass without the human passphrase).
@@ -1044,6 +1047,8 @@ Interfaces reserved now (under `R1`–`R4`) so `v1` does not become multi-device
 - **Human Decision**: **Decided** (ADR 261209-140000, `ee08764`): A — both directions are passphrase-gated, including the offline rollback escape hatch.
 - **Phase-3 Closing Evidence**: Token-only switch refused; grant bound to the switch
   action; replay/other-action refused; audit method; downgrade evidence excluded.
+- **Cross-reference**: `swarm adopt` (ATK-044) uses the same passphrase gate and
+  backoff for an offline operator change, and only aborts an open switch.
 
 #### `ATK-037`: `member.spawn`: forged parent attestation and caps/rate
 - **Risk**: High.
@@ -1243,13 +1248,59 @@ Interfaces reserved now (under `R1`–`R4`) so `v1` does not become multi-device
   committed change and lookup; both stores).
 - **Multi-Device Impact**: none; response bounds are local.
 
+#### `ATK-044`: Taking over a Swarm with `swarm adopt`
+
+- **Risk**: High (control of a Swarm changes without the earlier operator's consent,
+  and the plugin's one-live-operator recovery assumption breaks).
+- **Attacker Model(s)**: `A1`, `A3` (runs the CLI), `A4` (plugin invokes the CLI);
+  operator error.
+- **Affected Asset(s)**: Policy authority, operator credentials and scopes, the
+  audit trail, and the single-live-operator invariant.
+- **Description**: `swarm-kernel swarm adopt` hands an orphaned Swarm to another
+  operator. The abuse is to run it while a live operator still owns the Swarm, to
+  gain the Swarm with a token alone or a skipped passphrase, to bypass the state
+  comparison, or to close a switch that the earlier operator approved without
+  recording both sides.
+- **Preconditions**: Adoption accepted while a live operator has the Swarm; a wire
+  method or plugin RPC can invoke it; the instance lock, the passphrase gate or the
+  transaction checks are skipped; the audit omits one operator.
+- **Impact**: policy, switch and downgrade control moves without approval; an open
+  transition is closed without a trace; two live operators hold one Swarm, which
+  breaks the plugin's recovery rule.
+- **Proposed Mitigation / Residual**: The kernel must be stopped; the command holds
+  the instance lock from the first read to exit; the adopter enters the passphrase
+  at the terminal under the shared backoff. The transaction refuses while any live
+  operator has the Swarm (`conflict` / `operator_live`), re-checks the adopter's
+  revocation and credential epoch, and compares authority, revisions,
+  `driver_epoch` and the open transition with what the human saw. It only ever
+  aborts, never commits or continues; the authority and every revision stay. The
+  audit names both operators when the earlier one is known. Residual (`R1`): a
+  same-user process that can write the kernel home can already create or rotate an
+  operator; the passphrase proves the adopter is present, not that the earlier
+  operator agrees; revoking the earlier operator first and adopting is a two-step
+  audited path. Only the test-only `seed_scope` can give two operators the same
+  Swarm.
+- **Conformance Vector Testable**: **Partly** — CLI tests; no `swarm.adopt` method
+  exists on the wire, and `operator approve` refuses it.
+- **Closing Evidence**: refused with a live operator, including one that adopted the
+  Swarm before the command took the lock; refused for a wrong passphrase, without a
+  terminal, with `kernel_running`, and for a damaged store; refused when the adopter
+  is revoked or rotated, or any compared value changes, while the prompt is open;
+  both transition phases (`fencing_in`, `draining_out`) aborted with the authority
+  and revisions unchanged; a crash before and after the commit, each followed by a
+  second run; a later revocation of the adopter leaves the Swarm orphaned again; at
+  most one live operator per Swarm after any sequence of register, create, rotate,
+  revoke and adopt.
+- **Multi-Device Impact**: local to the node holding the kernel home; no remote
+  adoption. The invariant is per kernel store, the future single-device authority.
+
 ## 4. Closure Matrix: Kernel (`v1`) vs. Reserved vs. Paseo/Harness vs. OS Isolation
 
 Reconciled with P0-1's *Enforcement boundaries for the kernel* (`kernel/docs/communication-inventory.md:76-81`) and Lead rulings `R1`–`R4`:
 
 | Closure Category | Entries | Why This Boundary Applies (under `R1`–`R4`) |
 | --- | --- | --- |
-| **Closable by `v1 kernel` alone** *(including stopping workspace-sandboxed agents via `0o700` out-of-checkout store per `R1`)* | `ATK-009`, `ATK-010` *(excl. provider billing)*, `ATK-012` *(validated-ID kernel store, no `cap-std` per `R4`)*, plus core `v1` guarantees of `ATK-004`, `ATK-005` *(sandboxed agents)*, `ATK-006` (`idempotency_key`), `ATK-007` *(per-origin seq, `(sender, recipient)` FIFO, causal `reply_to`)*, `ATK-008` *(sandboxed agents + strict state machine/checked math/corruption errors)*, `ATK-015` *(sandboxed agents + read/cite ACLs)*, `ATK-016` *(SQLite WAL + `consumed` unreachable)* | Pure protocol framing, quotas/fair scheduling, validated-ID addressing, per-origin ordering, ACLs, idempotency, strict state machine, and private `0o700` out-of-checkout policy/ledger enforcement live inside the Rust kernel. |
+| **Closable by `v1 kernel` alone** *(including stopping workspace-sandboxed agents via `0o700` out-of-checkout store per `R1`)* | `ATK-009`, `ATK-010` *(excl. provider billing)*, `ATK-012` *(validated-ID kernel store, no `cap-std` per `R4`)*, plus core `v1` guarantees of `ATK-004`, `ATK-005` *(sandboxed agents)*, `ATK-006` (`idempotency_key`), `ATK-007` *(per-origin seq, `(sender, recipient)` FIFO, causal `reply_to`)*, `ATK-008` *(sandboxed agents + strict state machine/checked math/corruption errors)*, `ATK-015` *(sandboxed agents + read/cite ACLs)*, `ATK-016` *(SQLite WAL + `consumed` unreachable)*, `ATK-044` *(offline CLI; same-UID residual `R1`)* | Pure protocol framing, quotas/fair scheduling, validated-ID addressing, per-origin ordering, ACLs, idempotency, strict state machine, and private `0o700` out-of-checkout policy/ledger enforcement live inside the Rust kernel. |
 | **Closable by `v1 kernel` + Plugin** *(plus Ops)* | `ATK-013` *(fail-closed kernel switch)*, `ATK-019` *(pinned crates + non-checkout launcher path)* | Requires kernel handshake version pinning, plugin fail-closed mode selection, and launcher hygiene. |
 | **Reserved for Multi-Device / Future Services** *(explicitly out of `v1` per `R1`–`R4`)* | `ATK-005` *(signed policy commits, `R1`)*, `ATK-006` *(transport nonces, `R1`)*, `ATK-008` *(ledger `prev_hash`/`origin_sig`, `R1`)*, `ATK-012` *(Project-file service `cap-std`, `R4`)*, `ATK-016` *(reachable `consumed` driver state, `R4`)*, **`ATK-017`**, **`ATK-018`** *(cross-device policy/membership/spawn-budget fencing `R2`)* | Deferred cleanly behind traits and reserved fields so `v1` avoids pointless same-UID cryptography while staying multi-device ready. |
 | **Requires Paseo or Harness changes** *(cannot be closed by kernel alone)* | **`ATK-001`** *(out-of-band LLM prompt framing)*, **`ATK-002`** *(per-session token/attestation & label integrity)*, **`ATK-003`** *(native `send_agent_prompt`, lifecycle tools, subagents, file/shell/web)*, **`ATK-004`** *(native provider capabilities)*, **`ATK-006`** *(turn-level dedup)*, **`ATK-007`** *(turn-level ordering/steer)*, **`ATK-011`** *(Paseo HTTP MCP)*, **`ATK-013`** *(removing native `send_agent_prompt` fallback)*, **`ATK-014`** *(session unarchive / atomic idle tool reload)*, **`ATK-015`** *(native activity/callbacks)*, **`ATK-016`** *(handoff/consumption receipts & steer loss)* | **Paseo-owned**: native tools (`send_agent_prompt`, `create_agent`, `update_agent`, `archive_agent`, `kill_agent`, `respond_to_permission`, `list_agents`, `get_agent_activity`, finish callbacks), HTTP MCP auth binding, unarchiving superseded sessions, atomic reload, steer/consumption signals. **Harness-owned**: LLM prompt framing isolation, native subagents, external MCP/connectors, provider sandbox enforcement. |
