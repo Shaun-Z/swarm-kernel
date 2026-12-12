@@ -16,13 +16,13 @@ use swarm_kernel_core::ids::{
     Epoch, IntentId, MemberId, ProposalId, ReplayKey, SessionId, SwarmId,
 };
 use swarm_kernel_core::lineage::{
-    ADMISSION_DEADLINE_MS, ApprovedLaunch, DEFAULT_INTENT_BATCH, INTENT_TTL_MS, Intent, IntentKind,
-    IntentLease, IntentOrigin, IntentState, IntentUpsert, LINEAGE_RETENTION_MS, LaunchDigests,
-    LifecycleWrite, LineageMember, LineageState, MAX_EFFECTIVE, MAX_INTENT_BATCH,
-    MAX_INTENTS_PER_MEMBER, MAX_INTENTS_PER_SWARM, MAX_LINEAGE, MAX_LINEAGE_DEPTH,
-    MAX_LINEAGE_GRANTS_BYTES, MAX_PENDING_PER_PARENT, MAX_PENDING_PROPOSALS, PROPOSAL_LIFETIME_MS,
-    Proposal, ProposalState, SPAWN_HISTORY_MS, SessionPin, SettlementReason, SpawnHistoryRow,
-    TerminateScope, TerminationReason, exempt_gate_closed,
+    ADMISSION_DEADLINE_MS, ApprovedLaunch, DEFAULT_INTENT_BATCH, Intent, IntentKind, IntentLease,
+    IntentOrigin, IntentState, IntentUpsert, LINEAGE_RETENTION_MS, LaunchDigests, LifecycleWrite,
+    LineageMember, LineageState, MAX_EFFECTIVE, MAX_INTENT_BATCH, MAX_INTENTS_PER_MEMBER,
+    MAX_INTENTS_PER_SWARM, MAX_LINEAGE, MAX_LINEAGE_DEPTH, MAX_LINEAGE_GRANTS_BYTES,
+    MAX_PENDING_PER_PARENT, MAX_PENDING_PROPOSALS, PROPOSAL_LIFETIME_MS, Proposal, ProposalState,
+    SPAWN_HISTORY_MS, SettlementReason, SpawnHistoryRow, TerminateScope, TerminationReason,
+    exempt_gate_closed,
 };
 use swarm_kernel_core::policy::{Grant, Policy};
 use swarm_kernel_core::traits::{PolicyRecord, SessionRecord, WallMs};
@@ -38,10 +38,12 @@ use swarm_kernel_proto::lifecycle::{
 };
 use swarm_kernel_proto::text::{Digest, Positive, Str, Uint53};
 use swarm_kernel_proto::wire::{
-    GrantWire, PolicyWire, SessionBindParams, SessionBindResult, SessionRef, grant_to_core,
+    DriverBinding, GrantWire, PolicyWire, SessionBindParams, SessionBindResult, SessionRef,
+    grant_to_core,
 };
 
 use super::Outcome;
+use super::intents::{Spec, bump, pin, settle, upsert};
 use super::page::{PageBudget, encoded_len};
 use crate::caller::Caller;
 use crate::cursor;
@@ -399,50 +401,6 @@ impl<S: Store> Service<S> {
             settled_at: None,
             reason: None,
             exempt: false,
-        })
-    }
-
-    /// An `archive` or `cleanup` intent issued by a termination (cap-exempt).
-    #[allow(clippy::too_many_arguments)]
-    fn settlement_intent(
-        &self,
-        swarm: SwarmId,
-        kind: IntentKind,
-        member: &LineageMember,
-        origin: IntentOrigin,
-        session: Option<&SessionRecord>,
-        replay_key: ReplayKey,
-        seq: u64,
-        now: WallMs,
-    ) -> Result<Intent, KernelError> {
-        Ok(Intent {
-            intent_id: self.new_intent_id()?,
-            swarm,
-            seq,
-            kind,
-            member: Some(member.member_id.clone()),
-            generation: Some(member.generation),
-            origin,
-            expected_session: session.map(|s| SessionPin {
-                session_id: s.session_id,
-                epoch: s.epoch.get(),
-            }),
-            binding: session.map(|s| s.binding.clone()),
-            launch: None,
-            placement: None,
-            project_ref: None,
-            publication_digest: None,
-            depends_on: Vec::new(),
-            replay_key,
-            state: IntentState::Pending,
-            lease_epoch: 0,
-            outcome_unknown: false,
-            lease: None,
-            issued_at: now,
-            expires_at: after(now, INTENT_TTL_MS),
-            settled_at: None,
-            reason: None,
-            exempt: true,
         })
     }
 
@@ -974,54 +932,36 @@ impl<S: Store> Service<S> {
                 i.is_open() && i.member.as_ref() == Some(id) && i.generation == Some(m.generation)
             });
             for i in mine {
-                let mut next = i.clone();
-                match i.state {
-                    IntentState::Pending => {
-                        if expire_creates && i.kind == IntentKind::Create {
-                            next.state = IntentState::Failed;
-                            next.reason = Some(SettlementReason::Expired);
-                        } else {
-                            next.state = IntentState::Cancelled;
-                            next.reason = Some(SettlementReason::Superseded);
-                        }
-                    }
-                    IntentState::Dispatching if i.kind.completes_by_bind() => {
-                        next.state = IntentState::Failed;
-                        next.reason = Some(SettlementReason::Superseded);
-                        let cleanup = self.settlement_intent(
-                            swarm,
-                            IntentKind::Cleanup,
-                            m,
-                            origin,
-                            None,
-                            i.replay_key.clone(),
-                            seq,
-                            now,
-                        )?;
-                        seq = seq.checked_add(1).ok_or(KernelError::Internal)?;
-                        settled.intents.push(cleanup.intent_id);
-                        write.intents.push(IntentUpsert {
-                            intent: cleanup,
-                            expected: None,
-                        });
-                    }
-                    // A dispatching archive or cleanup continues; uncertain intents
-                    // wait for evidence or the operator.
-                    _ => continue,
+                // An archive or a cleanup is still wanted: it ends a native session that
+                // the termination leaves without another owner.
+                if !i.kind.completes_by_bind() {
+                    continue;
                 }
-                next.settled_at = Some(now);
-                write.intents.push(IntentUpsert {
-                    intent: next,
-                    expected: Some((i.state, i.lease_epoch)),
-                });
+                let expired = expire_creates
+                    && i.state == IntentState::Pending
+                    && i.kind == IntentKind::Create;
+                let reason = if expired {
+                    SettlementReason::Expired
+                } else {
+                    SettlementReason::Superseded
+                };
+                if let Some(id) = self.end_with_cleanup(write, i, reason, origin, &mut seq)? {
+                    settled.intents.push(id);
+                    continue;
+                }
+                let state = if expired {
+                    IntentState::Failed
+                } else {
+                    IntentState::Cancelled
+                };
+                write
+                    .intents
+                    .push(upsert(settle(i, state, Some(reason), now), i));
             }
             // Archive the generation's current session, unless an archive of it is
             // already open.
             if let Some(session) = sessions.iter().find(|s| s.member == *id && members.owns(s)) {
-                let pin = SessionPin {
-                    session_id: session.session_id,
-                    epoch: session.epoch.get(),
-                };
+                let pin = pin(session);
                 let archiving = intents.iter().any(|i| {
                     i.is_open() && i.kind == IntentKind::Archive && i.expected_session == Some(pin)
                 });
@@ -1032,17 +972,13 @@ impl<S: Store> Service<S> {
                         session.epoch.get()
                     ))
                     .map_err(internal)?;
-                    let archive = self.settlement_intent(
-                        swarm,
-                        IntentKind::Archive,
-                        m,
-                        origin,
-                        Some(session),
-                        key,
-                        seq,
-                        now,
-                    )?;
-                    seq = seq.checked_add(1).ok_or(KernelError::Internal)?;
+                    let mut spec = Spec::new(IntentKind::Archive, origin, key);
+                    spec.member = Some(id.clone());
+                    spec.generation = Some(m.generation);
+                    spec.expected_session = Some(pin);
+                    spec.binding = Some(session.binding.clone());
+                    spec.exempt = true;
+                    let archive = self.issue(spec, swarm, bump(&mut seq)?, now)?;
                     settled.intents.push(archive.intent_id);
                     write.intents.push(IntentUpsert {
                         intent: archive,
@@ -1545,7 +1481,9 @@ impl<S: Store> Service<S> {
         }
         // The replaced session's other pinned intents are revoked (§14.7).
         if let Some(prev) = &previous {
-            self.supersede_pinned(&mut write, prev, &intent_id, now)?;
+            // Parsed, not bytes: an encoding difference must not archive a live session.
+            let old: DriverBinding = serde_json::from_slice(&prev.binding).map_err(corrupt)?;
+            self.supersede_pinned(&mut write, prev, old == p.binding, &intent_id, now)?;
         }
         let mut done = intent.clone();
         done.state = IntentState::Done;
@@ -1678,21 +1616,27 @@ impl<S: Store> Service<S> {
             ));
             write.proposals.push(expired);
         }
-        for i in intents {
-            // An expired lineage create terminates its member (handled above); a
-            // stale lineage create of an earlier generation only fails.
-            let mut failed = i.clone();
-            failed.state = IntentState::Failed;
-            failed.reason = Some(SettlementReason::Expired);
-            failed.settled_at = Some(now);
+        // After the cleanups and archives the terminations above issued.
+        let issued = write.intents.iter().map(|u| u.intent.seq).max();
+        let mut seq = next_seq(self.store.intent_max_seq(swarm)?.max(issued))?;
+        for i in &intents {
+            // An expired lineage create terminates its member (handled above); every
+            // other intent only fails, with a cleanup when it may have run.
+            let expired = SettlementReason::Expired;
+            let origin = IntentOrigin::Superseded;
+            if self
+                .end_with_cleanup(&mut write, i, expired, origin, &mut seq)?
+                .is_none()
+            {
+                write.intents.push(upsert(
+                    settle(i, IntentState::Failed, Some(expired), now),
+                    i,
+                ));
+            }
             write.audit.push(audit(
                 "intent.expired",
                 format!("intent {} kind {}", i.intent_id, i.kind),
             ));
-            write.intents.push(IntentUpsert {
-                intent: failed,
-                expected: Some((i.state, i.lease_epoch)),
-            });
         }
         let deliveries = write.deliveries.clone();
         self.commit_intents(write)?;

@@ -1,0 +1,743 @@
+//! The kernel never drops the only intent that ends a leftover native session (SPEC
+//! §14.7, P3-26): a `create`, `reset` or `rebind` that may have run and can no longer be
+//! bound leaves a `cleanup`, and an `archive` or `cleanup` outlives a Driver that stays
+//! away. On both store backends; `idempotent` is the driver's `idempotent_lifecycle`.
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Value, json};
+    use swarm_kernel_core::lineage::Intent;
+    use swarm_kernel_proto::handshake::Version;
+    use swarm_kernel_server::Caller;
+    use swarm_kernel_server::caller::ConnectionId;
+    use swarm_kernel_server::conn::{Connection, Step};
+    use swarm_kernel_store::SqliteStore;
+    use swarm_kernel_testkit::backend::FixtureStore;
+    use swarm_kernel_testkit::fakes::SeededRandom;
+    use swarm_kernel_testkit::harness::{Harness, NoTokens, SWARM};
+    use swarm_kernel_testkit::store::MemoryStore;
+    use swarm_kernel_testkit::vectors::authority_harness;
+
+    const OP: &str = "op_0123456789ABCDEFGHJKMNPQRS";
+    const DRV: &str = "drv_0123456789ABCDEFGHJKMNPQRS";
+    const LEAD: &str = "sess_2123456789ABCDEFGHJKMNPQRS";
+    const ALICE: &str = "sess_0123456789ABCDEFGHJKMNPQRS";
+    const KID: &str = "sess_3123456789ABCDEFGHJKMNPQRS";
+    const I1: &str = "int_1123456789ABCDEFGHJKMNPQRS";
+    const I2: &str = "int_2123456789ABCDEFGHJKMNPQRS";
+    const NOW: u64 = 1_700_000_000_000;
+    /// The admission deadline and the lifetime of most other intents.
+    const QUARTER_HOUR: u64 = 900_000;
+    const SIXTEEN_MINUTES: u64 = 960_000;
+    /// The lifetime of an `archive` or a `cleanup`.
+    const THIRTY_DAYS: u64 = 2_592_000_000;
+    const ALMOST_THIRTY_DAYS: u64 = THIRTY_DAYS - 1;
+
+    fn digest(byte: &str) -> String {
+        format!("sha256:{}", byte.repeat(32))
+    }
+
+    /// A `kernel` Swarm whose configured members `lead` (Orchestrator) and `alice` may
+    /// spawn `codex` members, and one driver.
+    fn fixture(idempotent: bool) -> Value {
+        let mut capabilities = vec!["ack", "lifecycle"];
+        if idempotent {
+            capabilities.push("idempotent_lifecycle");
+        }
+        json!({
+            "policy": {"format": 1, "orchestrator_member_id": "lead",
+                "roles": [{"role_id": "boss", "grants": [{"capability": "swarm.spawn"},
+                    {"capability": "team.message", "scope": "*"}]}],
+                "members": [
+                    {"member_id": "lead", "role_id": "boss", "provider": "claude"},
+                    {"member_id": "alice", "role_id": "boss", "provider": "codex"}],
+                "concurrency": {"per_provider": {"codex": 4}, "expiry_minutes": 30},
+                "spawn_policy": {"auto_approve": true, "max_generated_members": 6,
+                    "max_depth": 2, "allowed_providers": ["codex"]}},
+            "authority": {SWARM: {"authority": "kernel", "native_mode": "off", "mode_revision": 1}},
+            "principals": {
+                "operator": {"kind": "operator", "id": OP, "scopes": [SWARM]},
+                "driver": {"kind": "driver", "id": DRV, "scopes": [SWARM], "operator": OP,
+                    "capabilities": capabilities}},
+            "passphrases": ["operator"],
+            "sessions": [
+                {"session_id": LEAD, "member_id": "lead", "driver_id": DRV, "epoch": 1},
+                {"session_id": ALICE, "member_id": "alice", "driver_id": DRV, "epoch": 1}],
+            "grants": []
+        })
+    }
+
+    /// Adds `kid`, an `active` member of generation 1 on session `KID`.
+    fn with_kid(mut f: Value) -> Value {
+        f["lineage"] = json!([{"member_id": "kid", "parent_member_id": "lead",
+            "provider": "codex", "depth": 1, "state": "active", "activated_epoch": 1,
+            "grants": [{"capability": "team.message", "scope": "*"}]}]);
+        f["sessions"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"session_id": KID, "member_id": "kid", "driver_id": DRV, "epoch": 1}));
+        f
+    }
+
+    /// Adds the operator's grant for `method` with `params`.
+    fn granted(mut f: Value, method: &str, params: &Value) -> Value {
+        let mut grant = json!({"operator": "operator", "kind": "operation", "method": method,
+            "operation_id": params["operation_id"],
+            "request": {"method": method, "params": params}});
+        if let Some(swarm) = params.get("swarm_id") {
+            grant["swarm_id"] = swarm.clone();
+        }
+        f["grants"].as_array_mut().unwrap().push(grant);
+        f
+    }
+
+    fn kid_session() -> Value {
+        json!({"session_id": KID, "epoch": 1})
+    }
+
+    /// A seeded intent of `kid`'s generation 1 pinned to session `KID`.
+    fn pinned(id: &str, kind: &str, origin: &str, key: &str) -> Value {
+        let mut i = json!({"intent_id": id, "kind": kind, "member_id": "kid", "generation": 1,
+            "origin": origin, "replay_key": key, "expected_session": kid_session(),
+            "expires_at_ms": NOW + QUARTER_HOUR});
+        if kind == "archive" {
+            i["binding"] = json!({"kind": "paseo", "agent_id": "fixture-agent"});
+            i["exempt"] = json!(true);
+        }
+        i
+    }
+
+    struct Kit<S: FixtureStore> {
+        h: Harness<S>,
+        driver: u64,
+    }
+
+    impl<S: FixtureStore> Kit<S> {
+        fn new(f: &Value) -> Self {
+            Self {
+                h: authority_harness::<S>(f).unwrap(),
+                driver: 0,
+            }
+        }
+
+        fn request(&mut self, caller: &Caller, name: &str, params: &Value) -> Value {
+            let body = self.answer(caller, name, params);
+            assert!(body.get("result").is_some(), "{name}: {body}");
+            body["result"].clone()
+        }
+
+        /// The whole answer, result or error.
+        fn answer(&mut self, caller: &Caller, name: &str, params: &Value) -> Value {
+            let mut conn = Connection::authenticated_at(caller.clone(), Version::V0_3);
+            let payload = json!({"id": 1, "method": name, "params": params}).to_string();
+            let Step::Execute { id, method, params } =
+                conn.on_payload(payload.as_bytes(), &SeededRandom::new(1), &NoTokens)
+            else {
+                panic!("{name} was not executed");
+            };
+            let digest = conn.request_digest(id);
+            let reply = self
+                .h
+                .service
+                .handle_request(caller, method, params, digest);
+            let raw = conn.complete(id, &reply).unwrap();
+            serde_json::from_slice(&raw).unwrap()
+        }
+
+        fn operator(&mut self, name: &str, params: &Value) -> Value {
+            let caller = self.h.caller("operator").unwrap();
+            let caller = caller.on(ConnectionId(1_000)).at(Version::V0_3);
+            self.request(&caller, name, params)
+        }
+
+        /// The operator's `intent.resolve` of `id` comes too late.
+        fn resolve_is_closed(&mut self, id: &str) {
+            let caller = self.h.caller("operator").unwrap();
+            let caller = caller.on(ConnectionId(1_000)).at(Version::V0_3);
+            let body = self.answer(&caller, "intent.resolve", &retry(id));
+            assert_eq!(body["error"]["code"], json!("conflict"), "{body}");
+            assert_eq!(
+                body["error"]["data"]["reason"],
+                json!("intent_closed"),
+                "{body}"
+            );
+        }
+
+        fn driver(&mut self, name: &str, params: &Value) -> Value {
+            let caller = self.h.caller("driver").unwrap();
+            let caller = caller.on(ConnectionId(self.driver)).at(Version::V0_3);
+            self.request(&caller, name, params)
+        }
+
+        /// The driver connects and attaches.
+        fn attach(&mut self) {
+            self.driver = self.driver.saturating_add(1);
+            let n = self.driver;
+            self.driver(
+                "driver.attach",
+                &json!({"swarm_id": SWARM, "worker_generation": n, "expected_mode_revision": 1,
+                    "operation_id": format!("attach-{n}")}),
+            );
+        }
+
+        /// The driver's connection closes: its leases lapse.
+        fn disconnect(&mut self) {
+            self.h.service.connection_closed(ConnectionId(self.driver));
+        }
+
+        /// The lease of the intent under `key` lapses before its bind, and a new driver
+        /// attaches.
+        fn lapse(&mut self, key: &str) {
+            self.disconnect();
+            let i = self.intent(key, "");
+            let idempotent = i.lease.unwrap().idempotent;
+            let state = if idempotent { "pending" } else { "uncertain" };
+            assert_eq!((i.state.as_str(), i.outcome_unknown), (state, true));
+            self.attach();
+        }
+
+        fn wait(&mut self, ms: u64) {
+            self.h.clock.advance(ms);
+            self.h.tick().unwrap();
+        }
+
+        /// Leases what is ready and returns the replay keys.
+        fn lease(&mut self) -> Vec<String> {
+            let leased = self.driver("driver.intents", &json!({"swarm_id": SWARM}));
+            let key = |i: &Value| i["replay_key"].as_str().unwrap().to_owned();
+            leased["intents"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(key)
+                .collect()
+        }
+
+        fn spawn_kid(&mut self, parent: &str) {
+            self.spawn("kid", parent, "rk-create");
+        }
+
+        fn spawn(&mut self, member: &str, parent: &str, key: &str) {
+            let out = self.driver(
+                "member.spawn",
+                &json!({"swarm_id": SWARM, "parent": {"session_id": parent, "epoch": 1},
+                    "member_id": member, "provider": "codex", "grants": [],
+                    "request_digest": digest("aa"), "launch_digest": digest("bb"),
+                    "prompt_digest": digest("cc"), "replay_key": key,
+                    "operation_id": format!("op-{key}")}),
+            );
+            assert_eq!(out["outcome"], json!("admitted"));
+        }
+
+        /// The driver binds `kid` on native session `agent` for the intent under `key`.
+        fn bind_kid(&mut self, key: &str, agent: &str) {
+            let intent = self.intent(key, "").intent_id.to_string();
+            self.driver(
+                "session.bind",
+                &json!({"swarm_id": SWARM, "member_id": "kid",
+                    "binding": {"kind": "paseo", "agent_id": agent},
+                    "operation_id": format!("bind-{key}"), "intent_id": intent}),
+            );
+        }
+
+        /// `kid` is spawned and bound; returns its session.
+        fn active_kid(&mut self) -> Value {
+            self.spawn_kid(LEAD);
+            assert_eq!(self.lease(), ["rk-create"]);
+            self.bind_kid("rk-create", "agent-1");
+            self.h.session_of("kid").unwrap()
+        }
+
+        fn reset_kid(&mut self, session: &Value, key: &str) {
+            self.operator(
+                "member.reset",
+                &json!({"swarm_id": SWARM, "member_id": "kid", "expected_session": session,
+                    "replay_key": key, "operation_id": format!("op-{key}")}),
+            );
+        }
+
+        fn terminate_kid(&mut self) {
+            self.driver(
+                "member.terminate",
+                &json!({"swarm_id": SWARM, "scope": "one",
+                    "actor": {"session_id": LEAD, "epoch": 1}, "target_member_id": "kid",
+                    "operation_id": "op-terminate"}),
+            );
+        }
+
+        /// The one intent under `key` whose kind is `kind` (any other than `cleanup`
+        /// when empty).
+        fn intent(&self, key: &str, kind: &str) -> Intent {
+            let all = self.h.service.store().all_intents(&self.h.swarm).unwrap();
+            let mut found = all.into_iter().filter(|i| {
+                i.replay_key.as_str() == key
+                    && (i.kind.as_str() == kind || kind.is_empty() && i.kind.as_str() != "cleanup")
+            });
+            let first = found.next();
+            let first = first.unwrap_or_else(|| panic!("no intent {key} {kind}"));
+            assert!(found.next().is_none(), "two intents {key} {kind}");
+            first
+        }
+
+        fn has(&self, key: &str, kind: &str) -> bool {
+            let all = self.h.service.store().all_intents(&self.h.swarm).unwrap();
+            all.iter()
+                .any(|i| i.replay_key.as_str() == key && i.kind.as_str() == kind)
+        }
+
+        /// `(state, reason)` of the intent under `key`.
+        fn state(&self, key: &str, kind: &str) -> (&'static str, Option<&'static str>) {
+            let i = self.intent(key, kind);
+            (i.state.as_str(), i.reason.map(|r| r.as_str()))
+        }
+
+        /// The intent under `key` ended as `ended` and left one `cleanup` for its member
+        /// and generation, which the driver can lease and complete.
+        fn cleaned_up(&mut self, key: &str, ended: (&str, Option<&str>), origin: &str) {
+            assert_eq!(self.state(key, ""), ended, "{key}");
+            let cleanup = self.intent(key, "cleanup");
+            assert_eq!(cleanup.state.as_str(), "pending", "{key}");
+            assert_eq!(cleanup.origin.as_str(), origin, "{key}");
+            let original = self.intent(key, "");
+            assert_eq!(cleanup.member, original.member, "{key}");
+            assert_eq!(cleanup.generation, original.generation, "{key}");
+            assert!(cleanup.seq > original.seq && cleanup.exempt, "{key}");
+            assert!(self.lease().iter().any(|k| k == key), "{key} is leased");
+            self.driver(
+                "driver.intent_report",
+                &json!({"intent_id": cleanup.intent_id.to_string(), "lease_epoch": 1,
+                    "outcome": {"kind": "done"}}),
+            );
+            assert_eq!(self.state(key, "cleanup"), ("done", None), "{key}");
+        }
+    }
+
+    const SUPERSEDED: (&str, Option<&str>) = ("failed", Some("superseded"));
+    const EXPIRED: (&str, Option<&str>) = ("failed", Some("expired"));
+    const CANCELLED: (&str, Option<&str>) = ("cancelled", Some("superseded"));
+    const PENDING: (&str, Option<&str>) = ("pending", None);
+
+    // ------------------------------------------------------------ terminations
+
+    /// `kid`'s create is leased and its lease lapses before the bind.
+    fn with_lapsed_create<S: FixtureStore>(f: &Value, parent: &str) -> Kit<S> {
+        let mut k = Kit::<S>::new(f);
+        k.attach();
+        k.spawn_kid(parent);
+        assert_eq!(k.lease(), ["rk-create"]);
+        k.lapse("rk-create");
+        k
+    }
+
+    fn lapsed_create_one<S: FixtureStore>(idempotent: bool) {
+        let mut k = with_lapsed_create::<S>(&fixture(idempotent), LEAD);
+        k.terminate_kid();
+        k.cleaned_up("rk-create", SUPERSEDED, "terminate");
+    }
+
+    fn lapsed_create_remove<S: FixtureStore>(idempotent: bool) {
+        let remove = json!({"swarm_id": SWARM, "scope": "remove", "target_member_id": "kid",
+            "operation_id": "op-remove"});
+        let f = granted(fixture(idempotent), "member.terminate", &remove);
+        let mut k = with_lapsed_create::<S>(&f, LEAD);
+        k.operator("member.terminate", &remove);
+        k.cleaned_up("rk-create", SUPERSEDED, "remove");
+    }
+
+    fn stop_all() -> Value {
+        json!({"swarm_id": SWARM, "scope": "stop_all", "operation_id": "op-stop"})
+    }
+
+    fn lapsed_create_stop_all<S: FixtureStore>(idempotent: bool) {
+        let f = granted(fixture(idempotent), "member.terminate", &stop_all());
+        let mut k = with_lapsed_create::<S>(&f, LEAD);
+        let out = k.operator("member.terminate", &stop_all());
+        assert_eq!(out["intents"].as_array().unwrap().len(), 1, "{out}");
+        k.cleaned_up("rk-create", SUPERSEDED, "stop_all");
+    }
+
+    /// The `policy.commit` that removes `alice` and archives its session.
+    fn without_alice(f: &Value) -> Value {
+        let mut policy = f["policy"].clone();
+        policy["members"].as_array_mut().unwrap().pop();
+        json!({"swarm_id": SWARM, "expected_revision": 1, "digest": digest("dd"),
+            "policy": policy, "operation_id": "op-apply",
+            "plan": [{"action": "archive", "member_id": "alice", "replay_key": "rk-alice",
+                "expected_session": {"session_id": ALICE, "epoch": 1}}]})
+    }
+
+    fn lapsed_create_parent_removed<S: FixtureStore>(idempotent: bool) {
+        let f = fixture(idempotent);
+        let commit = without_alice(&f);
+        let f = granted(f, "policy.commit", &commit);
+        let mut k = with_lapsed_create::<S>(&f, ALICE);
+        k.operator("policy.commit", &commit);
+        k.cleaned_up("rk-create", SUPERSEDED, "parent_removed");
+    }
+
+    fn lapsed_create_never_bound<S: FixtureStore>(idempotent: bool) {
+        let mut k = with_lapsed_create::<S>(&fixture(idempotent), LEAD);
+        k.wait(QUARTER_HOUR);
+        let ended = if idempotent { EXPIRED } else { SUPERSEDED };
+        k.cleaned_up("rk-create", ended, "never_bound");
+    }
+
+    /// A create that never ran leaves nothing behind: `cancelled`, no `cleanup`.
+    fn unleased_create<S: FixtureStore>() {
+        let mut k = Kit::<S>::new(&fixture(true));
+        k.attach();
+        k.spawn_kid(LEAD);
+        k.terminate_kid();
+        assert_eq!(k.state("rk-create", "create"), CANCELLED);
+        assert!(!k.has("rk-create", "cleanup"));
+    }
+
+    /// A lapsed `reset` of an active member: its new native session gets a `cleanup`,
+    /// the current one an `archive`.
+    fn lapsed_reset<S: FixtureStore>(idempotent: bool) {
+        let mut k = Kit::<S>::new(&fixture(idempotent));
+        k.attach();
+        let session = k.active_kid();
+        k.reset_kid(&session, "rk-reset");
+        assert_eq!(k.lease(), ["rk-reset"]);
+        k.lapse("rk-reset");
+        k.terminate_kid();
+        let archive = format!(
+            "kernel-archive:{}:1",
+            session["session_id"].as_str().unwrap()
+        );
+        assert_eq!(k.state(&archive, "archive"), PENDING);
+        k.cleaned_up("rk-reset", SUPERSEDED, "terminate");
+    }
+
+    /// The operator cannot resolve an `uncertain` reset that the termination ended.
+    fn resolve_after_a_termination<S: FixtureStore>() {
+        let mut f = with_kid(fixture(false));
+        f["intents"] = json!([uncertain(pinned(I1, "reset", "reset", "rk-reset"))]);
+        let f = granted(f, "intent.resolve", &retry(I1));
+        let mut k = Kit::<S>::new(&f);
+        k.attach();
+        k.terminate_kid();
+        k.resolve_is_closed(I1);
+        k.cleaned_up("rk-reset", SUPERSEDED, "terminate");
+    }
+
+    /// Not reachable through the protocol (a live generation never has a pending
+    /// `archive` or `cleanup`), so seeded: a termination leaves both open and issues no
+    /// second archive of the session.
+    fn pending_archive_and_cleanup<S: FixtureStore>() {
+        let mut f = with_kid(fixture(true));
+        let mut cleanup = pinned(I2, "cleanup", "superseded", "rk-cleanup");
+        cleanup.as_object_mut().unwrap().remove("expected_session");
+        f["intents"] = json!([pinned(I1, "archive", "terminate", "rk-archive"), cleanup]);
+        let mut k = Kit::<S>::new(&f);
+        k.attach();
+        k.terminate_kid();
+        assert_eq!(k.state("rk-archive", "archive"), PENDING);
+        assert_eq!(k.state("rk-cleanup", "cleanup"), PENDING);
+        assert!(!k.has(&format!("kernel-archive:{KID}:1"), "archive"));
+    }
+
+    // ------------------------------------------------------------ removal from the policy
+
+    /// The `policy.commit` from `policy` at `revision` that adds `bob` with a `create`,
+    /// or removes it again.
+    fn bob(f: &Value, revision: u64, add: bool) -> Value {
+        let mut policy = f["policy"].clone();
+        let mut plan = json!([]);
+        if add {
+            policy["members"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"member_id": "bob", "role_id": "boss", "provider": "codex"}));
+            plan = json!([{"action": "create", "member_id": "bob", "replay_key": "rk-bob",
+                "launch_digest": digest("bb"), "prompt_digest": digest("cc")}]);
+        }
+        json!({"swarm_id": SWARM, "expected_revision": revision, "digest": digest("dd"),
+            "policy": policy, "plan": plan, "operation_id": format!("op-bob-{revision}")})
+    }
+
+    /// `bob`, a configured member whose `create` is pending.
+    fn with_bob<S: FixtureStore>(idempotent: bool) -> (Kit<S>, Value) {
+        let f = fixture(idempotent);
+        let (add, remove) = (bob(&f, 1, true), bob(&f, 2, false));
+        let f = granted(granted(f, "policy.commit", &add), "policy.commit", &remove);
+        let mut k = Kit::<S>::new(&f);
+        k.attach();
+        k.operator("policy.commit", &add);
+        (k, remove)
+    }
+
+    fn lapsed_create_of_a_removed_member<S: FixtureStore>(idempotent: bool) {
+        let (mut k, remove) = with_bob::<S>(idempotent);
+        assert_eq!(k.lease(), ["rk-bob"]);
+        k.lapse("rk-bob");
+        let out = k.operator("policy.commit", &remove);
+        let cleanup = k.intent("rk-bob", "cleanup").intent_id.to_string();
+        assert_eq!(
+            out["intents"],
+            json!([{"member_id": "bob", "intent_id": cleanup}])
+        );
+        k.cleaned_up("rk-bob", SUPERSEDED, "superseded");
+    }
+
+    fn unleased_create_of_a_removed_member<S: FixtureStore>() {
+        let (mut k, remove) = with_bob::<S>(true);
+        k.operator("policy.commit", &remove);
+        assert_eq!(k.state("rk-bob", "create"), CANCELLED);
+        assert!(!k.has("rk-bob", "cleanup"));
+        assert!(k.lease().is_empty());
+    }
+
+    // ------------------------------------------------------------ bind supersession
+
+    fn retry(id: &str) -> Value {
+        json!({"intent_id": id, "action": "retry", "accept_duplicate": true,
+            "operation_id": "op-retry"})
+    }
+
+    /// `intent` as a lease without `idempotent_lifecycle` left it when it lapsed.
+    fn uncertain(mut intent: Value) -> Value {
+        intent["state"] = json!("uncertain");
+        intent["outcome_unknown"] = json!(true);
+        intent["lease_epoch"] = json!(1);
+        intent["driver_epoch"] = json!(0);
+        intent
+    }
+
+    /// Two resets of one session: the first lapses to `uncertain`, the second binds.
+    fn bind_over_an_uncertain_reset<S: FixtureStore>() {
+        let mut k = Kit::<S>::new(&fixture(false));
+        k.attach();
+        let session = k.active_kid();
+        k.reset_kid(&session, "rk-first");
+        k.reset_kid(&session, "rk-second");
+        assert_eq!(k.lease(), ["rk-first"]);
+        k.lapse("rk-first");
+        assert_eq!(k.lease(), ["rk-second"]);
+        k.bind_kid("rk-second", "agent-2");
+        k.cleaned_up("rk-first", SUPERSEDED, "superseded");
+    }
+
+    /// Two rebinds of one session: the first is `uncertain` while the second is leased
+    /// and lapses; the operator retries the first and it binds. The second may have
+    /// created a native session, so it leaves a `cleanup`.
+    fn bind_over_a_lapsed_rebind<S: FixtureStore>(idempotent: bool) {
+        let change = json!({"swarm_id": SWARM, "expected_placement_revision": 0,
+            "placement": {"project_ref": "proj-2", "workspace_ref": "ws-2"},
+            "rebind": [{"member_id": "kid", "expected_session": kid_session(),
+                "replay_key": "rk-second"}],
+            "operation_id": "op-place"});
+        let mut f = with_kid(fixture(idempotent));
+        f["intents"] = json!([uncertain(pinned(I1, "rebind", "placement", "rk-first"))]);
+        let f = granted(f, "placement.change", &change);
+        let f = granted(f, "intent.resolve", &retry(I1));
+        let mut k = Kit::<S>::new(&f);
+        k.operator("placement.change", &change);
+        k.attach();
+        assert_eq!(k.lease(), ["rk-second"]);
+        k.lapse("rk-second");
+        k.operator("intent.resolve", &retry(I1));
+        assert_eq!(k.lease(), ["rk-first"]);
+        k.bind_kid("rk-first", "agent-1");
+        k.cleaned_up("rk-second", SUPERSEDED, "superseded");
+    }
+
+    /// The archive of a terminated generation is `uncertain` while the next generation
+    /// of the same member ID is created; the operator retries it, and then the new
+    /// generation binds on `agent`.
+    fn archive_then_bind<S: FixtureStore>(agent: &str) -> Kit<S> {
+        let mut f = with_kid(fixture(true));
+        f["lineage"][0]["state"] = json!("terminated");
+        f["lineage"][0]["terminated_reason"] = json!("terminated");
+        f["intents"] = json!([uncertain(pinned(I1, "archive", "terminate", "rk-archive"))]);
+        let f = granted(f, "intent.resolve", &retry(I1));
+        let mut k = Kit::<S>::new(&f);
+        k.attach();
+        k.spawn_kid(LEAD);
+        assert_eq!(k.lease(), ["rk-create"]);
+        k.operator("intent.resolve", &retry(I1));
+        assert_eq!(k.state("rk-archive", "archive"), PENDING);
+        k.bind_kid("rk-create", agent);
+        k
+    }
+
+    /// The old native session has no other owner: its archive stays open and runs.
+    fn bind_keeps_the_archive<S: FixtureStore>() {
+        let mut k = archive_then_bind::<S>("agent-2");
+        assert_eq!(k.state("rk-archive", "archive"), PENDING);
+        assert_eq!(k.lease(), ["rk-archive"]);
+    }
+
+    /// The new session uses the native object the archive names: it must not run.
+    fn bind_on_the_same_object<S: FixtureStore>() {
+        let mut k = archive_then_bind::<S>("fixture-agent");
+        assert_eq!(k.state("rk-archive", "archive"), CANCELLED);
+        assert!(k.lease().is_empty());
+    }
+
+    // ------------------------------------------------------------ expiry
+
+    fn expired_reset<S: FixtureStore>() {
+        let mut k = Kit::<S>::new(&fixture(true));
+        k.attach();
+        let session = k.active_kid();
+        k.reset_kid(&session, "rk-reset");
+        assert_eq!(k.lease(), ["rk-reset"]);
+        k.lapse("rk-reset");
+        k.wait(QUARTER_HOUR);
+        assert_eq!(k.h.session_of("kid").unwrap(), session);
+        k.cleaned_up("rk-reset", EXPIRED, "superseded");
+    }
+
+    fn expired_rebind<S: FixtureStore>() {
+        let change = json!({"swarm_id": SWARM, "expected_placement_revision": 0,
+            "placement": {"project_ref": "proj-2", "workspace_ref": "ws-2"},
+            "rebind": [{"member_id": "kid", "expected_session": kid_session(),
+                "replay_key": "rk-rebind"}],
+            "operation_id": "op-place"});
+        let f = granted(with_kid(fixture(true)), "placement.change", &change);
+        let mut k = Kit::<S>::new(&f);
+        k.attach();
+        k.operator("placement.change", &change);
+        assert_eq!(k.lease(), ["rk-rebind"]);
+        k.lapse("rk-rebind");
+        k.wait(QUARTER_HOUR);
+        k.cleaned_up("rk-rebind", EXPIRED, "superseded");
+    }
+
+    /// With a `never_bound` member in the same tick: both cleanups get their own place
+    /// in the issue order.
+    fn expired_create_of_a_configured_member<S: FixtureStore>() {
+        let (mut k, _) = with_bob::<S>(true);
+        k.spawn_kid(LEAD);
+        assert_eq!(k.lease(), ["rk-bob", "rk-create"]);
+        k.disconnect();
+        k.attach();
+        k.wait(QUARTER_HOUR);
+        let seq = |key| k.intent(key, "cleanup").seq;
+        assert_ne!(seq("rk-bob"), seq("rk-create"));
+        assert_eq!(k.state("rk-create", "create"), EXPIRED);
+        k.cleaned_up("rk-bob", EXPIRED, "superseded");
+    }
+
+    fn expired_reset_that_never_ran<S: FixtureStore>() {
+        let mut k = Kit::<S>::new(&fixture(true));
+        k.attach();
+        let session = k.active_kid();
+        k.reset_kid(&session, "rk-reset");
+        k.wait(QUARTER_HOUR);
+        assert_eq!(k.state("rk-reset", "reset"), EXPIRED);
+        assert!(!k.has("rk-reset", "cleanup"));
+    }
+
+    // ------------------------------------------------------------ a Driver that stays away
+
+    /// Stop All leaves the `archive` of an active member and the `cleanup` of a lapsed
+    /// create, and no Driver is attached afterwards.
+    fn stopped_without_a_driver<S: FixtureStore>(idempotent: bool) -> (Kit<S>, String) {
+        let f = granted(fixture(idempotent), "member.terminate", &stop_all());
+        let mut k = Kit::<S>::new(&f);
+        k.attach();
+        let session = k.active_kid();
+        k.spawn("kid-2", LEAD, "rk-create-2");
+        assert_eq!(k.lease(), ["rk-create-2"]);
+        k.disconnect();
+        k.operator("member.terminate", &stop_all());
+        let archive = format!(
+            "kernel-archive:{}:1",
+            session["session_id"].as_str().unwrap()
+        );
+        (k, archive)
+    }
+
+    fn stop_all_then_16_minutes<S: FixtureStore>(idempotent: bool) {
+        let (mut k, archive) = stopped_without_a_driver::<S>(idempotent);
+        k.wait(SIXTEEN_MINUTES);
+        assert_eq!(k.state(&archive, "archive"), PENDING);
+        assert_eq!(k.state("rk-create-2", "cleanup"), PENDING);
+        k.attach();
+        let mut leased = k.lease();
+        leased.sort();
+        assert_eq!(leased, [archive, "rk-create-2".to_owned()]);
+    }
+
+    fn thirty_days<S: FixtureStore>() {
+        let (mut k, archive) = stopped_without_a_driver::<S>(true);
+        k.wait(ALMOST_THIRTY_DAYS);
+        assert_eq!(k.state(&archive, "archive"), PENDING);
+        assert_eq!(k.state("rk-create-2", "cleanup"), PENDING);
+        k.wait(1);
+        assert_eq!(k.state(&archive, "archive"), EXPIRED);
+        assert_eq!(k.state("rk-create-2", "cleanup"), EXPIRED);
+    }
+
+    /// The plan's `archive` of a removed configured member, which counts to the caps.
+    fn archive_of_a_removed_member<S: FixtureStore>() {
+        let f = fixture(true);
+        let commit = without_alice(&f);
+        let f = granted(f, "policy.commit", &commit);
+        let mut k = Kit::<S>::new(&f);
+        k.operator("policy.commit", &commit);
+        k.wait(SIXTEEN_MINUTES);
+        assert_eq!(k.state("rk-alice", "archive"), PENDING);
+        k.attach();
+        assert_eq!(k.lease(), ["rk-alice"]);
+    }
+
+    /// One test per case and store: a failure never hides another.
+    macro_rules! on_both_stores {
+        ($($name:ident => $run:ident($($arg:expr)?);)*) => {
+            $(mod $name {
+                use super::*;
+
+                #[test]
+                fn memory() {
+                    $run::<MemoryStore>($($arg)?);
+                }
+
+                #[test]
+                fn sqlite() {
+                    $run::<SqliteStore>($($arg)?);
+                }
+            })*
+        };
+    }
+
+    on_both_stores! {
+        lapsed_create_then_terminate_one => lapsed_create_one(true);
+        lapsed_create_then_terminate_one_not_idempotent => lapsed_create_one(false);
+        lapsed_create_then_remove => lapsed_create_remove(true);
+        lapsed_create_then_remove_not_idempotent => lapsed_create_remove(false);
+        lapsed_create_then_stop_all => lapsed_create_stop_all(true);
+        lapsed_create_then_stop_all_not_idempotent => lapsed_create_stop_all(false);
+        lapsed_create_then_parent_removed => lapsed_create_parent_removed(true);
+        lapsed_create_then_parent_removed_not_idempotent => lapsed_create_parent_removed(false);
+        lapsed_create_then_never_bound => lapsed_create_never_bound(true);
+        lapsed_create_then_never_bound_not_idempotent => lapsed_create_never_bound(false);
+        unleased_create_then_terminate_one => unleased_create();
+        lapsed_reset_then_terminate_one => lapsed_reset(true);
+        lapsed_reset_then_terminate_one_not_idempotent => lapsed_reset(false);
+        uncertain_reset_then_terminate_then_resolve => resolve_after_a_termination();
+        pending_archive_and_cleanup_then_terminate_one => pending_archive_and_cleanup();
+        lapsed_create_then_removed_from_the_policy => lapsed_create_of_a_removed_member(true);
+        lapsed_create_then_removed_from_the_policy_not_idempotent
+            => lapsed_create_of_a_removed_member(false);
+        unleased_create_then_removed_from_the_policy => unleased_create_of_a_removed_member();
+        supersede_an_uncertain_reset => bind_over_an_uncertain_reset();
+        supersede_a_lapsed_rebind => bind_over_a_lapsed_rebind(true);
+        supersede_a_lapsed_rebind_not_idempotent => bind_over_a_lapsed_rebind(false);
+        supersede_keeps_the_archive_of_the_replaced_session => bind_keeps_the_archive();
+        supersede_cancels_the_archive_of_its_own_native_object => bind_on_the_same_object();
+        expiry_of_a_lapsed_reset => expired_reset();
+        expiry_of_a_lapsed_rebind => expired_rebind();
+        expiry_of_a_lapsed_create_of_a_configured_member
+            => expired_create_of_a_configured_member();
+        expiry_of_a_reset_that_never_ran => expired_reset_that_never_ran();
+        stop_all_then_16_minutes_without_a_driver => stop_all_then_16_minutes(true);
+        stop_all_then_16_minutes_without_a_driver_not_idempotent
+            => stop_all_then_16_minutes(false);
+        archive_and_cleanup_expire_after_30_days => thirty_days();
+        removed_member_then_16_minutes_without_a_driver => archive_of_a_removed_member();
+    }
+}

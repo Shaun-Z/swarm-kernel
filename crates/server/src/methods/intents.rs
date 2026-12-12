@@ -14,8 +14,8 @@ use swarm_kernel_core::authority::{AuthorityRecord, Placement};
 use swarm_kernel_core::error::{KernelError, Reason};
 use swarm_kernel_core::ids::{IntentId, MemberId, ReplayKey, SwarmId};
 use swarm_kernel_core::lineage::{
-    INTENT_TTL_MS, Intent, IntentFilter, IntentKind, IntentOrigin, IntentState, IntentUpsert,
-    LaunchDigests, LifecycleWrite, LineageState, MAX_INTENTS_PER_SWARM, PlacementWrite, SessionPin,
+    Intent, IntentFilter, IntentKind, IntentOrigin, IntentState, IntentUpsert, LaunchDigests,
+    LifecycleWrite, LineageState, MAX_INTENTS_PER_SWARM, PlacementWrite, SessionPin,
     SettlementReason, exempt_gate_closed,
 };
 use swarm_kernel_core::policy::Policy;
@@ -42,7 +42,7 @@ use crate::service::{Service, Store, audit, invalid, not_found, to_object};
 // ------------------------------------------------------------------ helpers
 
 /// The current `seq`, advancing it for the next intent.
-fn bump(seq: &mut u64) -> Result<u64, KernelError> {
+pub(super) fn bump(seq: &mut u64) -> Result<u64, KernelError> {
     let current = *seq;
     *seq = seq.checked_add(1).ok_or(KernelError::Internal)?;
     Ok(current)
@@ -85,7 +85,7 @@ impl Spec {
     }
 }
 
-fn pin(s: &SessionRecord) -> SessionPin {
+pub(super) fn pin(s: &SessionRecord) -> SessionPin {
     SessionPin {
         session_id: s.session_id,
         epoch: s.epoch.get(),
@@ -120,7 +120,24 @@ fn lapsed(i: &Intent) -> Intent {
     next
 }
 
-fn settle(i: &Intent, state: IntentState, reason: Option<SettlementReason>, now: WallMs) -> Intent {
+/// Whether ending the open intent `i` can leave a native session nobody owns: a
+/// `create`, `reset` or `rebind` that is `dispatching`, `uncertain`, or `pending` with
+/// `outcome_unknown`. Its `replay_key` then needs a `cleanup` (SPEC §14.7).
+fn may_have_run(i: &Intent) -> bool {
+    i.kind.completes_by_bind()
+        && match i.state {
+            IntentState::Dispatching | IntentState::Uncertain => true,
+            IntentState::Pending => i.outcome_unknown,
+            _ => false,
+        }
+}
+
+pub(super) fn settle(
+    i: &Intent,
+    state: IntentState,
+    reason: Option<SettlementReason>,
+    now: WallMs,
+) -> Intent {
     let mut next = i.clone();
     next.state = state;
     next.reason = reason;
@@ -128,7 +145,7 @@ fn settle(i: &Intent, state: IntentState, reason: Option<SettlementReason>, now:
     next
 }
 
-fn upsert(next: Intent, stored: &Intent) -> IntentUpsert {
+pub(super) fn upsert(next: Intent, stored: &Intent) -> IntentUpsert {
     IntentUpsert {
         intent: next,
         expected: Some((stored.state, stored.lease_epoch)),
@@ -257,8 +274,8 @@ impl<S: Store> Service<S> {
     }
 
     /// A new `pending` intent at `seq`; `create` intents of admitted lineage members
-    /// use `create_intent` (their admission deadline), everything else expires 15
-    /// minutes after issue.
+    /// use `create_intent` (their admission deadline), everything else expires with
+    /// its kind's lifetime.
     pub(super) fn issue(
         &self,
         spec: Spec,
@@ -266,11 +283,12 @@ impl<S: Store> Service<S> {
         seq: u64,
         now: WallMs,
     ) -> Result<Intent, KernelError> {
+        let kind = spec.kind;
         Ok(Intent {
             intent_id: self.new_intent_id()?,
             swarm,
             seq,
-            kind: spec.kind,
+            kind,
             member: spec.member,
             generation: spec.generation,
             origin: spec.origin,
@@ -287,11 +305,43 @@ impl<S: Store> Service<S> {
             outcome_unknown: false,
             lease: None,
             issued_at: now,
-            expires_at: after(now, INTENT_TTL_MS),
+            expires_at: after(now, kind.ttl_ms()),
             settled_at: None,
             reason: None,
             exempt: spec.exempt,
         })
+    }
+
+    /// Ends the open `create`, `reset` or `rebind` `i`, which can no longer be bound,
+    /// inside `write` (SPEC §14.7): when it may have run it becomes `failed` with
+    /// `reason`, and a `cleanup` under its `replay_key` takes its place, at `seq`.
+    /// Returns that cleanup's ID, or `None` (and writes nothing) when `i` never ran.
+    pub(super) fn end_with_cleanup(
+        &self,
+        write: &mut LifecycleWrite,
+        i: &Intent,
+        reason: SettlementReason,
+        origin: IntentOrigin,
+        seq: &mut u64,
+    ) -> Result<Option<IntentId>, KernelError> {
+        if !may_have_run(i) {
+            return Ok(None);
+        }
+        let mut spec = Spec::new(IntentKind::Cleanup, origin, i.replay_key.clone());
+        spec.member = i.member.clone();
+        spec.generation = i.generation;
+        spec.exempt = true;
+        let cleanup = self.issue(spec, write.swarm, bump(seq)?, write.at)?;
+        let id = cleanup.intent_id;
+        write.intents.push(upsert(
+            settle(i, IntentState::Failed, Some(reason), write.at),
+            i,
+        ));
+        write.intents.push(IntentUpsert {
+            intent: cleanup,
+            expected: None,
+        });
+        Ok(Some(id))
     }
 
     /// The intent named by a driver or operator request: unknown or outside the
@@ -1020,6 +1070,33 @@ impl<S: Store> Service<S> {
         if let Some(max) = pending_new.iter().map(|i| i.seq).max() {
             seq = seq.max(max.checked_add(1).ok_or(KernelError::Internal)?);
         }
+        // The bind-completing intents of a removed configured member can no longer be
+        // bound (§14.3). It has no plan entry, so no current session either: with one,
+        // its open intents were `member_busy` above.
+        let removed = |i: &&&Intent| {
+            i.generation.is_none()
+                && i.kind.completes_by_bind()
+                && i.member
+                    .as_ref()
+                    .is_some_and(|id| in_current(id) && next.member(id).is_none())
+        };
+        for i in open.iter().filter(removed) {
+            let superseded = SettlementReason::Superseded;
+            let origin = IntentOrigin::Superseded;
+            if self
+                .end_with_cleanup(write, i, superseded, origin, &mut seq)?
+                .is_none()
+            {
+                write.intents.push(upsert(
+                    settle(i, IntentState::Cancelled, Some(superseded), now),
+                    i,
+                ));
+            }
+            write.audit.push(audit(
+                "intent.superseded",
+                format!("intent {} kind {} member removed", i.intent_id, i.kind),
+            ));
+        }
         let origin = if restore {
             IntentOrigin::Restore
         } else {
@@ -1115,14 +1192,16 @@ impl<S: Store> Service<S> {
 
     // ------------------------------------------------------------ bind supersession
 
-    /// A bind that replaces `previous` (SPEC §14.7 revocation): the member's other
-    /// open intents pinned to it are superseded inside `write`. `pending` ones are
-    /// `cancelled`; a `dispatching` `reset` or `rebind` is `failed` with a `cleanup`
-    /// intent under its `replay_key`; a `dispatching` `archive` continues.
+    /// A bind that replaces `previous` (SPEC §14.7 revocation): the member's other open
+    /// intents pinned to it are superseded inside `write`. A `reset` or `rebind` that
+    /// may have run is `failed` with a `cleanup` intent under its `replay_key`; one that
+    /// never ran is `cancelled`. An `archive` stays open, since nothing else ends the
+    /// replaced native session, unless the new session uses that `same_object`.
     pub(crate) fn supersede_pinned(
         &self,
         write: &mut LifecycleWrite,
         previous: &SessionRecord,
+        same_object: bool,
         completing: &IntentId,
         now: WallMs,
     ) -> Result<(), KernelError> {
@@ -1133,44 +1212,20 @@ impl<S: Store> Service<S> {
             if i.intent_id == *completing || !i.is_open() || i.expected_session != Some(old) {
                 continue;
             }
-            match i.state {
-                IntentState::Pending => {
-                    write.intents.push(upsert(
-                        settle(
-                            i,
-                            IntentState::Cancelled,
-                            Some(SettlementReason::Superseded),
-                            now,
-                        ),
-                        i,
-                    ));
+            let superseded = SettlementReason::Superseded;
+            let origin = IntentOrigin::Superseded;
+            if self
+                .end_with_cleanup(write, i, superseded, origin, &mut seq)?
+                .is_none()
+            {
+                let archive_wanted = i.kind == IntentKind::Archive && !same_object;
+                if i.state != IntentState::Pending || archive_wanted {
+                    continue;
                 }
-                IntentState::Dispatching if i.kind.completes_by_bind() => {
-                    write.intents.push(upsert(
-                        settle(
-                            i,
-                            IntentState::Failed,
-                            Some(SettlementReason::Superseded),
-                            now,
-                        ),
-                        i,
-                    ));
-                    let mut spec = Spec::new(
-                        IntentKind::Cleanup,
-                        IntentOrigin::Superseded,
-                        i.replay_key.clone(),
-                    );
-                    spec.member = i.member.clone();
-                    spec.generation = i.generation;
-                    spec.exempt = true;
-                    let cleanup = self.issue(spec, write.swarm, seq, now)?;
-                    seq = seq.checked_add(1).ok_or(KernelError::Internal)?;
-                    write.intents.push(IntentUpsert {
-                        intent: cleanup,
-                        expected: None,
-                    });
-                }
-                _ => continue,
+                write.intents.push(upsert(
+                    settle(i, IntentState::Cancelled, Some(superseded), now),
+                    i,
+                ));
             }
             write.audit.push(audit(
                 "intent.superseded",

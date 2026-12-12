@@ -48,8 +48,8 @@ pub const MAX_LINEAGE_DEPTH: u32 = 16;
 pub const MAX_INTENTS_PER_MEMBER: usize = 8;
 /// Non-terminal intents per Swarm (same exemption).
 pub const MAX_INTENTS_PER_SWARM: usize = 1024;
-/// Open cap-exempt intents (termination and supersession `cleanup`, termination
-/// `archive`, in any non-terminal state) at which every operation that adds a member
+/// Open cap-exempt intents (every `cleanup`, and the `archive` of a termination, in any
+/// non-terminal state) at which every operation that adds a member
 /// or issues a counted intent answers `busy` (Lead rulings #1510, #1516). Terminations,
 /// binds, reports, resolutions and the drain stay unrefusable. The bounds this gate
 /// gives are derived next to `MAX_HANDBACK_INTENTS` in `swarm_kernel_proto::handback`.
@@ -59,8 +59,13 @@ pub const EXEMPT_INTENT_GATE: usize = 512;
 pub fn exempt_gate_closed(intents: &[Intent]) -> bool {
     intents.iter().filter(|i| i.is_open() && i.exempt).count() >= EXEMPT_INTENT_GATE
 }
-/// Lifetime of a `pending` intent that is not a `create`.
+/// Lifetime of a `pending` intent other than the `create` of a lineage member (its
+/// admission deadline) and the kinds of [`ENDING_INTENT_TTL_MS`].
 pub const INTENT_TTL_MS: u64 = 900_000;
+/// Lifetime of a `pending` `archive` or `cleanup`: 30 days, as long as a terminated
+/// lineage record is kept. Nothing else ends the native session they name, so they
+/// outlive a Driver that stays away (Lead ruling #2548).
+pub const ENDING_INTENT_TTL_MS: u64 = LINEAGE_RETENTION_MS;
 /// Default and maximum `driver.intents` batch.
 pub const DEFAULT_INTENT_BATCH: usize = 16;
 pub const MAX_INTENT_BATCH: usize = 64;
@@ -229,6 +234,14 @@ impl IntentKind {
             self,
             IntentKind::Create | IntentKind::Reset | IntentKind::Rebind
         )
+    }
+
+    /// How long an intent of this kind may stay `pending` after its issue (§14.7).
+    pub const fn ttl_ms(self) -> u64 {
+        match self {
+            IntentKind::Archive | IntentKind::Cleanup => ENDING_INTENT_TTL_MS,
+            _ => INTENT_TTL_MS,
+        }
     }
 }
 

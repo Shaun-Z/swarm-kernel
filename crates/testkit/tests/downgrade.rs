@@ -1007,11 +1007,11 @@ mod tests {
     }
 
     /// A store seeded at the hand-back `intents` cap (the derivation next to
-    /// `MAX_HANDBACK_INTENTS`), which needs four dispatching intents per member, a
-    /// state the leasing rule never produces: 256 live lineage members with sessions,
-    /// each with four dispatching resets/rebinds (1,024 counted), and 511 open exempt
-    /// intents, so T + L = 1,791 at begin. `stop_all` during the drain converts every
-    /// dispatching intent into a `cleanup` and archives every session: 1,535 frozen +
+    /// `MAX_HANDBACK_INTENTS`): 256 live lineage members with sessions, each with four
+    /// resets/rebinds that may have run (1,024 counted; one `dispatching`, two
+    /// `uncertain`, one `pending` with `outcome_unknown`), and 511 open exempt
+    /// intents, so T + L = 1,791 at begin. `stop_all` during the drain converts each of
+    /// the 1,024 into a `cleanup` and archives every session: 1,535 frozen +
     /// 1,024 + 256 = 2,815 entries. `beyond` turns one exempt intent into a
     /// dispatching exempt `rebind` of a live member, which the termination converts
     /// too: 2,816.
@@ -1029,12 +1029,18 @@ mod tests {
                 .unwrap()
                 .push(json!({"session_id": sid(i),
                 "member_id": member, "driver_id": DRV, "epoch": 1}));
-            for (j, kind) in ["reset", "rebind", "reset", "rebind"].iter().enumerate() {
+            let four = [
+                ("reset", "dispatching"),
+                ("rebind", "uncertain"),
+                ("reset", "uncertain"),
+                ("rebind", "pending"),
+            ];
+            for (j, (kind, state)) in four.iter().enumerate() {
                 let n = i.saturating_mul(4).saturating_add(j);
                 intents.push(
                     json!({"intent_id": iid(n), "kind": kind, "member_id": member,
                     "generation": 1, "origin": "reset", "replay_key": format!("rk-d-{n}"),
-                    "state": "dispatching", "lease_epoch": 1, "driver_epoch": 1,
+                    "state": state, "outcome_unknown": j > 0, "lease_epoch": 1, "driver_epoch": 1,
                     "expected_session": {"session_id": sid(i), "epoch": 1},
                     "launch_digest": d("bb"), "prompt_digest": d("cc")}),
                 );
@@ -1116,14 +1122,15 @@ mod tests {
         );
     }
 
-    /// The reachable maximum (Lead ruling #1527), built through real operations:
+    /// The most entries with one intent that may have run per member, built through real
+    /// operations (the cap itself needs four per member, see `seeded_at_the_intents_cap`):
     /// 511 open exempt and 768 counted `uncertain` intents are seeded; 256 members
     /// are spawned, leased, bound, reset (operator) and their resets leased, so every
     /// member holds its one dispatching intent; begin freezes T + L = 1,791;
     /// `stop_all` during the drain converts the 256 resets and archives the 256
     /// sessions: exactly 2,047 entries.
     #[test]
-    fn the_reachable_maximum_of_handback_intents_is_2047() {
+    fn one_dispatching_intent_per_member_hands_back_2047_intents() {
         let mut f = fixture();
         f["policy"]["spawn_policy"]["max_generated_members"] = json!(256);
         let mut intents: Vec<Value> = (0..511)
