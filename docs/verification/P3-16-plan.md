@@ -615,10 +615,13 @@ older in-flight records stay closed.
   (drop the record and allow a fresh begin), and a stale record after a
   restart (not reused).
 - *Interrupted snapshot.* The append-only checkpoints are the evidence. If
-  `current.json` is exactly one checkpoint behind, or missing after the first
-  one, recovery rolls it forward. An older or corrupt snapshot stays closed.
+  `current.json` is exactly one checkpoint behind, or missing while the first
+  checkpoint is the only one, recovery rolls it forward. Only those two states
+  can follow a crash, because later snapshots replace the file atomically. A
+  snapshot that is missing on a later record, older or corrupt stays closed.
   Cover each: exactly one behind (roll forward, same row and fence), missing
-  after the first (roll forward), older or corrupt (closed, no write).
+  while the first is the only one (roll forward), missing on a later record
+  (closed), older or corrupt (closed, no write).
 - *Missing fence.* If the kernel's `mode_revision` is above 0 and the local
   fence is gone, cutover refuses; it never creates a new baseline for a Swarm
   that has been switched before. Cover `mode_revision > 0` with no fence
@@ -682,9 +685,11 @@ the native paths.
   path reopens.
 - Cases: a missing, extra or wrong part page; a wrong digest; a wrong
   `before` value; a wrong `after` value; an online record naming an
-  `operation_id`; a second consume refused; an interrupted or partial page
-  set; a consume failure or an unavailable consumer leaves the native path
-  closed, and no native effect happens before consumption succeeds.
+  `operation_id`; a second consume with a different `consumer_operation_id`
+  refused, while the same consumer retrying receives the same result (the
+  lost-reply path); an interrupted or partial page set; a consume failure or
+  an unavailable consumer leaves the native path closed, and no native effect
+  happens before consumption succeeds.
 
 ### D1 boundaries
 
