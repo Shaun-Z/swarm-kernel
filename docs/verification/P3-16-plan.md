@@ -822,6 +822,19 @@ activation prerequisite.
 - **Bootstrap.** Build the slot history from the current verified
   index/watermark with legacy writers stopped; an older plugin cannot write
   the index after conversion.
+- **Conversion.** The first write after the upgrade converts the old
+  `index.json` and `high-water.json` into slots; a read never converts.
+  `index.json` then becomes a short marker that older builds reject. A crash
+  at every step leaves either the old pair or a complete slot. Two new-build
+  processes converting at once end with one history. An old pair that does not
+  verify is not converted and stays unavailable.
+- **Native guard after conversion.** The unreadable-index check looks at the
+  newest slots, including one not yet witnessed. A protected row with a
+  corrupt head and no fence file still refuses native changes.
+- **Retry.** Only the D1d-1 row writer retries after a lost race. Every other
+  caller fails with "revision changed", because its approval names a revision.
+- **Commit point.** Creating the slot is the commit. If the witness write
+  fails, the update reports an error and the next load finishes it.
 - **Pruning.** Once a newer full checkpoint is durably witnessed, atomically
   replace older full slot payloads with small installation/revision/digest
   records at the same paths and keep the names occupied, so a delayed
@@ -836,18 +849,30 @@ activation prerequisite.
 - **Compatibility and cost.** Control files written by the current version
   still open without a manual migration step. Off and Shadow results stay the
   same, and a host without the kernel pays nothing: no new index request,
-  directory scan or file write.
+  directory scan or file write. One small file per revision stays for good;
+  the 10,000-revision read is measured and recorded (integration-dev).
+- **One process.** A normal Paseo reload waits for the old process to exit and
+  kills it after about 4 seconds (0.21.0 code, read not run). An invalid IPC
+  message or a daemon crash is the exception. Quiescence stays a separate
+  activation prerequisite in every case: a reload can kill a change partway,
+  and Paseo may still carry out a call that it had already accepted.
 - **Cases.** Two real OS processes from the same N (one wins, one `EEXIST`);
   the loser retries an unrelated edit and keeps both changes; the same row
   edited by both refuses; a crash between slot and witness (no lost or
   repeated revision); a delayed publisher after a newer witness changes
-  nothing; bootstrap with a legacy writer present; prune an old full slot,
-  then a delayed exclusive create at that path loses and a reader restarts at
-  the newer checkpoint; current-version control files open without a manual
-  step; Off and Shadow results are unchanged and a host without the kernel
-  makes no new request, scan or write; a missing slot, a corrupt head and a
-  rolled-back witness (closed, no write); a read-only preflight during
-  publication (refuse, no write).
+  nothing; bootstrap with a legacy writer present; first-write conversion with
+  a crash at each step (old pair or complete slot), two converting processes
+  ending with one history, and an invalid old pair that is not converted and
+  stays unavailable; after conversion a protected row with a corrupt head and
+  no fence file refuses native changes; only the row writer retries after a
+  lost race while other callers fail "revision changed"; a failed witness
+  write reports and the next load finishes it; prune an old full slot, then a
+  delayed exclusive create at that path loses and a reader restarts at the
+  newer checkpoint; current-version control files open without a manual step;
+  Off and Shadow results are unchanged and a host without the kernel makes no
+  new request, scan or write; the 10,000-revision read is measured; a missing
+  slot, a corrupt head and a rolled-back witness (closed, no write); a
+  read-only preflight during publication (refuse, no write).
 
 ### D1 boundaries
 
