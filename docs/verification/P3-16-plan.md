@@ -458,8 +458,10 @@ reinitialization, and the Lead's #2032/#2034/#2039 revision floors:
   hand-back leaves control above the stable fence. The hand-back plan uses the
   new live control and is accepted; a plan with the stale stable control, a
   control above the live value, or a control below stable is refused before any
-  write. A bump after an accepted plan refuses the next fenced step and causes
-  no effect.
+  write. The last sentence of the D1c vector — a bump after an accepted plan
+  refuses the next fenced step — is superseded by D1d-1: after an accepted plan
+  a control bump by another Swarm proceeds, while a change to this Swarm's own
+  row refuses. D1d-1 updates the fixture; D1c keeps the one-fence evidence.
 - **Exact fields (U).** Mode and placement equal the live record exactly; a
   plan off by one in either direction is refused. Driver, worker, policy and
   lineage may be above the stable record but never below, and must equal the
@@ -478,6 +480,129 @@ CLI record; D1c checked the record against the begin manifest and
 `verifyOfflineRecord` instead. (2) Mutate one delivery row and one intent row
 (not only the header) and assert `handback_mismatch` before consume, with no
 fence change. D1d-1 owns the post-accepted-plan control rule.
+
+### D1d-1 Enrolment binding, separate counters and ordered publication (U + opt-in T)
+
+Source: `kernel/docs/phase3-transition-control.md` ("Compare revisions in
+their own domains", "Bind the row and publish the transition", "Recover a
+drain or a changed row") and slice 1. Production changes stay in
+`server/primary` only; no wire change and no counter migration. Untested
+older in-flight records stay closed.
+
+**Separate domains (U).**
+- A never-switched Swarm with local `modeRevision` and `placementRevision`
+  nonzero (an Off/Shadow toggle and a Workspace move before its first cutover)
+  bootstraps the fence's kernel mode/placement from verified kernel authority,
+  not from the local counters. The reviewed local selection comes from the
+  enrolment; the first cutover pins the reviewed placement in begin and
+  requires native kernel authority. Reset still requires stable kernel
+  authority.
+- Fence mode and placement are compared only with the same counters in
+  `swarm.mode.get`; kernel placement references are checked against the
+  original Project and Workspace. A local counter above the kernel value is
+  not a mismatch by itself.
+- Capture local mode and placement separately from the witnessed enrolment;
+  `modeRevision` advances when the workflow sets or clears `primaryFence` or
+  changes local mode; `placementRevision` advances on a move or retirement.
+  No new index fields.
+
+**Binding (U).**
+- Persist the row key and a versioned canonical SHA-256 digest of the
+  installation, Swarm, node, kernel Project, Project, Workspace, Team,
+  definition locator, local mode and placement counters and values,
+  `primaryFence` and `retired`, plus the pinned kernel home and beginning
+  Operator principal. Window and baseline bookkeeping stay outside. Identity
+  fields are immutable; a replacement row has a different key; a change then
+  revert is caught by the advanced counters.
+- Verify the enrolment, set `primaryFence`, witness the row and only then take
+  the review digest. Compare the saved definition identity and runtime
+  Workspace binding with the row after the flag and again immediately before
+  begin. A pre-barrier move that took effect cancels local preflight only after
+  proving begin did not commit and reconciling the actual placement; admission
+  stays closed until reconciliation completes.
+- Every phase and effect boundary re-witnesses the row. A different row key or
+  a revision below the saved or previously witnessed floor is
+  `fence_changed`; a read that cannot produce a binding stays closed.
+
+**Ordered publication (U + opt-in T).**
+- Persist the reviewed binding and host revision in the fence checkpoint and
+  bind native settlement to it. Once the kernel receipt and mirror inputs are
+  verified, persist the expected successor row digest and the publication
+  operation before writing the control row; advance local counters only for
+  publication's own changes and keep `primaryFence` set.
+- Crash at each step: before review (the original row and fence stay
+  protected), after review (retry the same reviewed binding), after the
+  successor digest is persisted but before the control write (the exact
+  predecessor may publish once), after the control row lands (the exact
+  predeclared successor verifies the witness, receipt and mirror and
+  finishes), around the stable publication and before clearing
+  `primaryFence` (admission stays closed until the final write is verified and
+  retried). Any other row stays closed. A control CAS retry reloads the index
+  and checks the same predecessor.
+- Publish the stable fence before clearing `primaryFence` on return to native;
+  bind the expected clear to the verified stable checkpoint. Kernel-primary
+  keeps the flag. A cancelled cutover verifies unchanged native authority and
+  publishes stable before clearing.
+- An unrelated Swarm's control edit may advance the witnessed host revision at
+  any phase: it proceeds because the row binding and floor still match. A
+  change to this Swarm's own row refuses with `fence_changed` and keeps the
+  fence, manifest, journal and receipts. **This is the intentional D1d change
+  to D1c.5:** after an accepted plan a control bump by another Swarm proceeds;
+  a change to this Swarm's own row refuses.
+- Older in-flight records without a binding remain closed for explicit
+  recovery. Going back to code that cannot read the new strict fence
+  checkpoint requires a verified hand-back first.
+
+**Recovery and drain (U + opt-in T).**
+- `to: native`: mode, placement, transition identity and the begin-time policy
+  digest stay exact through the drain. The reviewed driver epoch, worker
+  generation, policy and lineage are floors: a reconnect or a higher worker
+  may advance them, and terminate, Stop All or `never_bound` may narrow state.
+  An absent commit receipt permits resume only for the same open transition
+  with the original begin confirmed and the saved commit request pinned; a
+  committed receipt matches the operation, params digest, transition and the
+  exact returned revisions against authority; the driver epoch must advance at
+  commit; verify the hand-back digest and revision evidence.
+- `to: kernel`: retain the exact pre-commit mode, placement, driver, worker,
+  policy and lineage, and verify the committed mode and placement increments
+  and the actual result revisions. An offline CLI request still compares every
+  expected revision exactly at execution.
+- After restart the pinned Operator reads the same manifest; the dedicated
+  Driver attaches only after verifying the saved `draining_out` transition and
+  fence. A fresh worker generation is strictly above the kernel's; the same
+  worker may reuse its generation on reconnect. Lease and deliver eligible
+  frozen work until the deadline, then make the remaining outcomes visible per
+  ADR Q4-A. Keep the stable Reset entry closed; an ambiguous lapsed lease
+  stays blocked; stop and prove the Driver quiesced before the final online
+  commit or offline evidence step.
+- On a protected row change, refuse with the affected enrolment and keep
+  everything. The original Operator may inspect the transition; cancel local
+  preflight only after proving begin did not commit and no sender is in
+  flight; if begin is open, verify `swarm.mode.abort` from the still-valid
+  beginning Operator and reconcile the unchanged authority and mirror before
+  reopening. Credential rotation preserves that principal. If commit or
+  offline downgrade already succeeded, reconcile the original receipt under
+  audited repair with the original operation and consumer IDs. An ambiguous
+  result or an unavailable beginning Operator keeps admission closed.
+- Online and offline hand-back work by pinned row/fence identity when the
+  Workspace is missing: read and settle the original kernel manifest; use the
+  reviewed exact request and a stopped, quiesced Driver for the offline path,
+  and validate the CLI receipt, record and stable consumer against the same
+  row. No session is created or rebound; the archived binding stays
+  unavailable; a later Restore is explicit. A direct kernel
+  `placement.change` keeps the plugin closed at the placement mismatch pending
+  audited recovery.
+
+**Most important fixtures.** (1) a Swarm that toggled Off/Shadow and moved
+before its first cutover; (2) a crash at each publication step above; (3) a
+native drain with higher driver, worker, policy and lineage values, including
+the narrowing cases; (4) an older in-flight record without the binding, which
+must stay closed. Add the unrelated-row-edit and own-row-change pair at each
+phase, and the missing-Workspace online and offline hand-backs.
+
+D1d-2 owns the native entry refusals, D1d-3 the index CAS and D1d-4 the
+manifest-only drain. D1d-1 stays in `server/primary` and does not guard the
+native paths.
 
 ### D1 boundaries
 
