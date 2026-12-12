@@ -472,6 +472,13 @@ reinitialization, and the Lead's #2032/#2034/#2039 revision floors:
   the fence directory/revision at each step; assert one fence ID and a valid
   checkpoint chain after the restart and hand-back.
 
+D1c verification follow-ups (Lead #2099; non-blocking): (1) read the record back
+through `swarm.handback.get` after the restart and compare every part with the
+CLI record; D1c checked the record against the begin manifest and
+`verifyOfflineRecord` instead. (2) Mutate one delivery row and one intent row
+(not only the header) and assert `handback_mismatch` before consume, with no
+fence change. D1d-1 owns the post-accepted-plan control rule.
+
 ### D1 boundaries
 
 Outside D1 and still activation prerequisites: the manual human terminal check
