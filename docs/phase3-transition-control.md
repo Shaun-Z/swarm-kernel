@@ -138,6 +138,7 @@ Each has its own handoff. All four precede activation.
    - A change of provider is written with the member's whole approved launch. If the user changed that launch meanwhile, it is a conflict and is named.
    - Recognise a terminated generated member by the exact member ID, generation and agent ID saved at cutover or when it was bound. Its absence from the record alone proves nothing.
    - A `cleanup` names no session. Take the agent ID from the completion receipt, else from a native lookup by replay key. If neither can tell, reopen the Swarm and keep a visible "may still be running" entry. Sessions found only by labels are listed and never archived.
+   - An `uncertain` `create`, `reset` or `rebind` in the record may also have left a session, and the kernel never acts on it again. Find it the same way. Archive it only if its member is terminated or removed; otherwise list it, unless the member uses it.
    - Never archive a session that a remaining member uses. Refuse and name both.
    - YAML aliases may be written out, so that a change to one Role does not reach another through a shared anchor. Comments must survive, otherwise refuse.
    - Save the decision before the first write. After a crash, a repeat continues from it and archives nothing twice. Once the definition is written, the mirror never writes it again.
