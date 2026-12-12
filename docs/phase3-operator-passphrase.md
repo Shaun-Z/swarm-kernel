@@ -91,23 +91,37 @@ Input rules:
 - The command never retries automatically. One invocation is one attempt.
 - The docs recommend `kernel.yama.ptrace_scope >= 2` on Linux, and OS isolation (ADR option C) as the only way to close terminal capture.
 
-There is no token-only recovery. No command resets or replaces a passphrase given only the operator token. No wire method or plugin RPC can do it either (ATK-024).
+There is no token-only recovery. The operator token gives no way to reset or replace a passphrase; access to the kernel home does (see "Removing a passphrase"). No wire method or plugin RPC can do it either (ATK-024).
 
 #### Removing a passphrase
 
-There is no "remove passphrase" command. The only downgrade is to revoke the operator and create a new one with `principal revoke` and `principal create`. This is visible:
+There is no "remove passphrase" command. `principal rotate` does remove it, as a side effect: it deletes the operator's passphrase, recovery code and grants (§2.1), and replaces the token. The operator keeps its `principal_id` and its Swarms. Until it sets a passphrase again, it cannot get a grant. Methods that always need one are refused. On a never-switched `native` Swarm, the methods that need a grant only from operators with a passphrase run on the token alone, and their operations are recorded as `token` (SPEC §12.4). The audit log records the rotation and the new passphrase.
 
-- The audit log records the revocation.
-- Every earlier `token+passphrase` baseline belongs to the old principal.
-- Phase-3 evidence must restart under the new one.
+**Phase-3 evidence does not restart by itself.** The principal stays the same, so the kernel keeps trusting the baselines and windows from before the rotation. The human reviewing the evidence applies this rule:
+
+- If the rotation replaced a lost or exposed passphrase, or the human cannot say why the operator was rotated: commit a new baseline, open a new window, and do not count earlier windows as phase-3 evidence.
+- After a planned rotation where the old passphrase was never lost or exposed, earlier evidence stands.
+
+The kernel does not enforce this rule. Anyone with access to the kernel home can rotate the operator and set a new passphrase (ruling R1). Both steps are audited, but no CLI command prints those audit events today.
+
+Rejected for now (Lead ruling #2080): enforcing the rule in the kernel by recording the credential epoch with each baseline and window and requiring a match. It would also restart evidence after every routine rotation.
+
+Do not revoke an operator to remove its passphrase. `principal revoke` leaves every Swarm that operator registered without any operator, permanently, whether or not a switch transition is open. An operator made with `principal create` does not get those Swarms, and they cannot be downgraded, not even offline (SPEC §12.2). Revoke only when none of the operator's Swarms is needed any more.
+
+#### A leaked token
+
+1. Rotate the operator with `principal rotate`. The old token stops working at once.
+2. Set a passphrase again with `operator passphrase set`, if the operator had one.
+3. Rotate each driver and observer under that operator whose token may also have leaked. Rotating the operator does not rotate them.
+4. If the passphrase may have been exposed too, apply the evidence rule above.
 
 #### Recovery and its threat
 
 - **Recovery code format:** 20 random bytes encoded as base32 in groups, for example `XXXX-XXXX-…`. It is shown once when the passphrase is set and stored only as an Argon2id hash.
 - **Who can use it:** possession of the code plus a terminal session as the kernel-home owner.
 - **Threat:** anyone who holds the code and can run the CLI as that user can set a new passphrase. The code must therefore be kept off the host, for example on paper or in a password manager.
-- **Lost both the code and the passphrase:** the fallback is the visible revoke-and-recreate path above. That path needs nothing beyond OS access to the kernel home, which is already the SPEC's authority model (§12, ruling R1).
-- **Not proposed: an OS-level recovery** such as "root may reset". The kernel cannot tell root apart from the owner in a portable way, and same-user access is already sufficient for revoke-and-recreate.
+- **Lost both the code and the passphrase:** the fallback is `principal rotate` and then `operator passphrase set`. Both are audited. That path needs nothing beyond OS access to the kernel home, which is already the SPEC's authority model (§12, ruling R1).
+- **Not proposed: an OS-level recovery** such as "root may reset". The kernel cannot tell root apart from the owner in a portable way, and same-user access is already sufficient to rotate the operator and set a new passphrase.
 
 ### 2.3 Argon2id parameters
 
@@ -360,7 +374,7 @@ The SPEC §12 text and the phase-3 ADR are drafted from this proposal and these 
 | ATK-021 online guessing | §2.6 (kernel-wide counter, 3 free attempts, doubling to 60 s, constant-time, uniform failure, every failure audited, no lockout); one attempt per invocation | A same-UID process driving the CLI |
 | ATK-022 terminal capture | §2.2 input rules (TTY only, echo off, never argv/env/stdin, zeroize, non-dumpable on Linux, Yama guidance) | Keyloggers, a ptrace-capable parent, a replaced CLI |
 | ATK-023 session replay | §2.4 (digest binds the whole action, single use consumed before execution, ≤900 s, instance and node binding, uniform deny) | A captured live grant for the one approved action |
-| ATK-024 recovery abuse | §2.2 (terminal-only, old passphrase or recovery code, same backoff, audited, no token-only or RPC path; downgrade only by a visible revoke-and-recreate) | A same-UID holder of the recovery code |
+| ATK-024 recovery abuse | §2.2 (terminal-only, old passphrase or recovery code, same backoff, audited, no token-only or RPC path; otherwise only an audited `principal rotate` and a new passphrase) | A same-UID holder of the recovery code, or a same-UID process that rotates the operator |
 | ATK-025 token-only evidence | §2.5 (ruling 4: `kernel_primary` and the mode switch always need a grant), §2.7 (`auth_method` on every gated event), ruling 5 (reports expose it) | A replaced binary or store forging the method |
 
 ### 8.1 Pinned binary (ATK-019)
