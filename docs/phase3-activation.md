@@ -1,0 +1,249 @@
+# D2: from the merged switch code to the first switched Swarm
+
+**Status: Proposed; §7 waits for the human.**
+
+Design note for P3-16 D2, on `com-kernel` 106d22b. It proposes slices; nothing here is implemented. ADR 261209-140000, 261211-040000 and 261212-104500 are fixed inputs.
+
+Evidence labels: **read** = read in code, not run. **assumed** = expected, not checked. Paseo daemon facts were read in the installed daemon **0.21.0** and compared with the published packages 0.19.0, 0.19.3, 0.20.0 and 0.20.3 (§3). Paseo `.js` paths below are relative to its `dist/server/server/` directory, shortened to the file name where it is unique.
+
+## 1. Main finding: a switched Swarm has no working day yet
+
+D1 can switch a Swarm to the kernel and back. Nothing exists for the time in between (read):
+
+- `MessageExecutor.runNext` requires a `DrainPermit` (`server/primary/message-executor.ts:40`), so messages are delivered only during a hand-back.
+- Outside a drain, `IntentExecutor` runs only for one Reset (`server/primary/managed.ts:71`).
+- Every native entry refuses while the fence is set (`assertNativeOwned`, `server/shadow/native-guard.ts:65`). That is correct, but no kernel entry takes over: `team_send_message`, spawn, terminate, Stop All, Apply, settings, Feed, status and the model guide would all stop.
+- Reset would be refused right after a switch. `server/primary/reset.ts:13` uses `member.reset`, and SPEC §14.8 answers `launch_unknown` for a session that the switch imported. The first Reset of such a member must be a `reset` entry in a gated `policy.commit`.
+
+The collected list does not contain this work. It is the largest part of D2.
+
+## 2. Recommendation: switch messages first
+
+Two stages. Stage 1 is the smallest Swarm that can work a day under the kernel. Every other managed action is refused with one clear sentence: "Hand this Swarm back to Paseo first." Going back stays possible, so no action is lost, only slower.
+
+| | Stage 1 (first switch) | Stage 2 (later, one slice at a time) |
+| --- | --- | --- |
+| Through the kernel | messages, Feed, status, remove, terminate, Stop All, hand-back | spawn, Apply, spawn and concurrency settings, Reset, Restore, Reconnect, model guide |
+| Refused with the hand-back hint | everything in the next column | Destroy, promotion, migration (ADR 261209-140000 §6.5) |
+| Intents the Driver must execute | `archive`, `cleanup` | `create`, `reset`, `rebind`, `publish`, `workspace` |
+
+Stage 1 accepts a Swarm only if every imported generated member has a live session. Otherwise the kernel would end that member as `never_bound` after 15 minutes, and stage 1 cannot create its session.
+
+**Stage 1 narrows an accepted ADR.** ADR 261209-140000 §1 puts spawn, approval, termination and the policy commit of Apply under the kernel for every `kernel_primary` Swarm. Stage 1 leaves spawn, approval and Apply out, for the trial Swarm only. That needs the human's decision and a new ADR. Phase 3 is closed only after stage 2.
+
+**What it costs on the trial Swarm:**
+
+| Action | Stage 1 | Full version (after stage 2) |
+| --- | --- | --- |
+| Apply; spawn policy or concurrency | 2 passphrase entries and 2 drains (hand back, switch again) | 1 passphrase entry, no drain |
+| Reset | 2 entries and 2 drains | none; the first Reset of an imported session needs 1 entry |
+| Spawn | not while the kernel is in charge | none inside the spawn policy; outside it the request is refused |
+| Remove, Stop All | 1 entry | 1 entry |
+
+The alternative is one stage with everything. It avoids the extra hand-backs but roughly doubles the work before the first real evidence. **This is a question for the human (Q5).** D2-1 and D2-3 are needed either way.
+
+## 3. What the Paseo adapters can prove
+
+### Messages (`NativeMessageAdapter`, `server/primary/message-executor.ts:21`)
+
+Today's native call is the model: `send(text, { sourceAgentId, activeTurnBehavior: "queue", messageId })` (`server/team-messenger.ts:619`).
+
+| Situation | Result | Evidence |
+| --- | --- | --- |
+| `send` resolves | `handed_off` | Paseo saved the message in its SQLite queue before it answered, or had already delivered it (`session.js:7970`, `sqlite-store.js:145`). It does not prove that the agent read it. |
+| `send` throws, and `queue.list()` shows the delivery ID | `handed_off` | the queue keeps the caller's message ID |
+| `send` throws, and the recipient's timeline shows the delivery ID | `handed_off` | same source that Paseo uses after a crash (`delivery.js:858`). Providers that drop the ID give no proof. |
+| `send` throws, and neither shows it | **uncertain** | the message may be between queue and timeline, or withdrawn. Archiving clears the queue (`bootstrap.js`, `setAgentArchivedCallback`). |
+| Refused before the call: archived, wrong labels or provider, 100 queued messages | nothing was sent | our own `verify`; the limit is `MAX_AGENT_QUEUE_DEPTH` |
+
+- **Error texts are not proof.** The plugin gets only a string (`daemon-client-core.js`, `sendAgentMessage`). Every throw counts as unknown until a read proves otherwise.
+- **Repeats.** On 0.21.0 the same ID with the same content is not delivered twice (`message-receipts/index.js:29`, `sqlite-store.js:145`). We still never resend an uncertain message, and the Driver does not declare `idempotent_deliver` until check A has shown this in a run.
+- **Residual race.** A plugin send cannot pass `unarchive: false`. If the session is archived between `verify` and `send`, Paseo reopens it (`agent-prompt.js:287`). `verify` runs directly before `send`; the remaining window goes into `docs/limitations.md`.
+
+### Intents (`NativeIntentAdapter`, `server/primary/intent-executor.ts:54`)
+
+| Kind | Can be proven | Stays uncertain |
+| --- | --- | --- |
+| `create`, `reset` | The adapter derives the agent ID from the replay key and passes it as `agentId`, with the replay key as `idempotencyKey`. Paseo saves both before it starts work (`creation/index.js:26`). If `agents.ref(id)` finds the session with the right labels, it was created. This is also the native lookup by replay key that the hand-back mirror needs. | No session under that ID: the start may still be running, or may have failed. `not_attempted` needs our own marker from before the call. Paseo's `outcomeUnknown` is never retried (`creation/index.js:41`). |
+| `rebind` | The session is live, unarchived and has the member's labels in the new Workspace. | Moving a session: the plugin API has no call for it and cannot change labels. A session in another Workspace is refused, not moved. |
+| `archive` | `archive()` resolves, or a fresh read shows `archivedAt`. Repeating it is harmless (assumed). | A throw without a readable session. |
+| `cleanup` | The session under the derived ID, or the agent ID in the completion receipt. | Sessions created before this rule and without a receipt. They are listed, never archived. |
+| `publish` | Every file has the approved digest afterwards. | A partial write: some files have the new digest, some the old. The content bundle allows a safe repeat. |
+| `workspace` | The same key mechanism as `create` (`kind: "workspace"`), and the result carries the Workspace ID. | As for `create`; the plugin cannot read a creation record by key, only repeat the call. |
+
+Rules for `archive` and `cleanup` (SPEC §14.7): never archive a session that a current session is bound to; report `done` when nothing is left; `refused, retryable: false` when it can never be archived; `refused, retryable: true` when the adapter cannot tell. The adapter's `target` reads the current policy revision, because Stop All raises it.
+
+`idempotent_lifecycle` stays undeclared until check A and check D have shown it in a run.
+
+### Oldest supported daemon
+
+The plugin allows Paseo 0.19.0 and later (`paseo-plugin.json`). I compared the published `@getpaseo/server` packages 0.19.0, 0.19.3, 0.20.0 and 0.20.3 with 0.21.0 (read, not run, nothing installed):
+
+| Part the adapters rely on | Difference from 0.21.0 |
+| --- | --- |
+| Send handler (`handleSendAgentMessageRequest`), receipts (`message-receipts/index.js`), history check (`submitted.js`) | none in any version |
+| Saving, completing and recovering a queued message (`save`, `complete`, `reconcile` in `delivery.js`) | none, 0.19.0 against 0.21.0 |
+| Queue insert (`sqlite-store.js`) | none; 0.19.0 lacks one unrelated function |
+| Creation by key (`creation/index.js`) | only how an error is worded |
+| Archiving clears the queue; a send reopens an archived session | the same in every version |
+
+**Recommendation: do not raise `requirements.paseo`.** Reading shows no reason, and ADR 261211-040000 keeps the version as it is. Still open: no version has been run, and check A runs only on the version of the development daemon. The adapter therefore treats every unexpected answer as unknown. Raising the version is the human's decision; it becomes necessary only if a later slice needs a newer plugin API.
+
+## 4. Slices
+
+`primaryActivationEnabled` (`server/primary/runtime.ts:35`) stays `false` on the branch in every slice except D2-9. "Real kernel" means the opt-in files with the pinned binary. "Dev daemon" means `~/.paseo-dev` with a throwaway Project, only after the human agrees.
+
+### Stage 1
+
+| Slice | Changes for the user | Files | Depends on | Verified by |
+| --- | --- | --- | --- | --- |
+| **D2-1** Adapters for messages, `archive` and `cleanup`; occupancy and Feed evidence reads | nothing | new `server/primary/paseo-adapter.ts`; `drain.ts`, `stop.ts` only for types | bundle pin | unit with a fake Paseo API; dev daemon check A |
+| **D2-2** Driver loop: attach, lease, send, report, occupancy, reconcile, wake, restart; kernel unreachable means refuse | nothing | `managed.ts`, `message-executor.ts`, `intent-executor.ts`, new `driver-loop.ts`, `index.server.ts` | D2-1 | unit; real kernel: kill, block, slow, lease expiry, restart, two plugin processes |
+| **D2-3** Host records that the mirror relies on: placement adoption after a move; definition copy and identity list on every kernel policy commit; adoption after `swarm adopt` | nothing | `fence-store.ts`, `enrolment.ts`, `transition.ts`, `definition-copies.ts`, `downgrade.ts`, `online-handback.ts` | bundle pin (P3-20, P3-28) | unit; real kernel: placement change during a hand-back, adopt and recover, operator rotation during a transition |
+| **D2-4** Messages, Feed and status through the kernel; every other managed action refuses with the hand-back hint | nothing while no Swarm is switched | `team-messenger.ts`, `team-environment.ts`, `swarm-spawn.ts` (refusals), `research-team.ts` (reads), `model-guide.ts`, `shared/messages.ts` | D2-2 | unit: sender checks and grants in every mode, old tool closures in open sessions, the wording rules below; real kernel |
+| **D2-5** Remove, terminate and Stop All through the kernel, and during the two gaps (Q1, Q2) | nothing while no Swarm is switched | `swarm-spawn.ts`, `stop.ts`, `managed.ts`, `SpawnControls.tsx`, `shared/messages.ts` | D2-1, D2-2, answers Q1 and Q2 | unit; real kernel: Stop All in each phase, including a lost commit reply |
+| **D2-6** Switch and hand-back screens, decision about effects of a revoked Driver, facts for the user docs | a new panel that says switching is not available yet | new `client/KernelPanel.tsx`, RPCs in `server/primary/`, `shared/messages.ts`, `docs/` with `docs` | D2-3, D2-5 | unit, `messages.test.ts`; human looks at the panel on the dev daemon (check B) |
+| **D2-7** Evidence run: no code unless a defect is found | nothing | tests and reports only | D2-1 to D2-6 | dev daemon check C; opt-in stress and memory tests; manual terminal check by the human |
+| **D2-9** Activation | switching becomes possible; every Swarm stays on Paseo | `runtime.ts`, `KernelPanel.tsx`, docs | D2-7 passed, waivers decided, Q1–Q5 | full gate; human approval, per Swarm |
+
+D2-1 and D2-3 can be written in parallel. D2-7 needs the constant on: it runs a worktree with that one-line change, which is never merged. The report names both tree hashes.
+
+### Sessions opened before the switch
+
+`memberPrompt` tells configured members to use native `send_agent_prompt` (`shared/research-team.ts:154` and `:160`), and the open hook names it as a fallback (`server/team-messenger.ts:143`). A session that keeps this wording can bypass the kernel after the switch.
+
+- **At open, while the kernel is in charge (D2-4).** The hook drops the fallback sentence and adds this last: "The swarm kernel is in charge of this swarm. This replaces every earlier instruction to use send_agent_prompt, including the one in your member prompt. Use only team_send_message to contact members. If it refuses or is unavailable, tell the user. Do not use send_agent_prompt instead." `memberPrompt` itself stays unchanged, so no prompt fingerprint changes and Apply sees no difference.
+- **After the switch commits (D2-6).** The plugin reloads every bound session once. Idle sessions reload at once; a running one reloads after its turn, as after an Apply today (`reloadPending`), because a reload interrupts a turn. A reload keeps the agent ID, so the kernel's binding stays valid (assumed; check C2 proves it). It sends no prompt. It must not come before the commit, because the switch can still be aborted.
+- **Proof.** The open hook records the agent ID and the mode revision it wrote the text for. The panel lists every session without that record as "may still use Paseo messages", with a reload action. Sessions that cannot reload yet, such as a Pi or Codex session without a message, stay listed until they open again.
+- **After a hand-back.** The same reload once `finish` has succeeded; the hook then adds today's text again. A session that missed it keeps using only `team_send_message`, which works on the native path too, so this direction is harmless. It is listed all the same.
+- **Limit.** This is an instruction, not a lock. Native sends stay possible, and the Feed still detects them only as best effort (ADR 261209-140000 §8).
+
+The reload changes a session without changing who is bound to it, so I propose that it needs no kernel intent. It runs under the same effect permit as a send. **The Lead should confirm this.**
+
+### Stage 2 (D2-8, after the first Swarm has run)
+
+Each part merges alone; until then its action keeps the hand-back hint.
+
+- **8a Create and Reset.** Adapter for `create` and `reset`; Reset through a gated plan, because of `launch_unknown`; the bind writes the new agent ID to the runtime file and calls `saveGeneratedSession`. Dev daemon.
+- **8b Spawn.** `swarm_spawn_member` through `member.spawn`; `spawn_refused` becomes main's `refused` with its reasons; the neutral Feed entry. Dev daemon.
+- **8c Apply and settings.** `policy.commit` with plan and `publish`, then `markPublished`; spawn policy and concurrency; an unconfirmed baseline commit. Dev daemon.
+- **8d Restore and Reconnect.** `workspace` and `rebind`. Restore first; Reconnect only if a session can be verified in the new Workspace.
+- **8e Model guide.** `capability.check` before every read and proposal.
+
+Stage 2 does not need the activation constant, because each part has its own refusal. From the first switch on, a defect here reaches a live Swarm, so each part gets the full gate.
+
+## 5. The collected list, item by item
+
+| Item in PROJECT_STATE.md | Where |
+| --- | --- |
+| Two periods without Stop All; revoked session during a drain | §7 for the human, then D2-5 |
+| Composer residual risk | human (Q3), before D2-9 |
+| Audit retention policy | human (Q4), before D2-9. A trial Swarm can start with "keep everything" and a size shown in the panel |
+| ATK-041 with real sessions; memory and stress tests; terminal check | D2-7 |
+| Production Paseo adapters | D2-1 (messages, `archive`, `cleanup`), 8a–8d (others) |
+| Production Reset target; `reset_not_wired` | 8a. Stage 1 keeps the refusal |
+| Worker quiescence across a plugin reload | D2-2: two plugin processes, the old one must lose every lease and permit |
+| Operator rotation during a transition | D2-3 |
+| Placement change during a hand-back (#2402) | D2-3 |
+| Kernel Reset writes the agent ID to the runtime file | 8a |
+| UI for effects under a revoked Driver (`PendingMarkerSettlement`) | D2-6; the server part is done (`settlement.ts:501`) |
+| `stop` only for a fenced Swarm | D2-5 |
+| Neutral feed entry for members ended under the kernel | D2-5 (Stop), 8b (spawn) |
+| `markPublished` after `publish`; unconfirmed baseline commit | 8c |
+| `saveGeneratedSession` on a bind | 8a |
+| Definition copy on every policy commit; identity list | D2-3 for the commits that stage 1 has (cutover, Stop All); 8a and 8c for the rest |
+| Archive and cleanup rules; `target` reads the policy revision | D2-1 |
+| Agent terminate answers `switch_in_progress` during a hand-back | D2-5 |
+| `spawn_refused` → `refused` | 8b |
+| Hand-back results in four languages; requeue wording | D2-6 |
+| After an adoption: skip `operation.lookup`, offline record without a plan, finish reconciliation first | D2-3 |
+| User docs facts and `docs/limitations.md` | D2-6, with `docs` |
+| Spawn policy in the cutover policy | **done** in P3-21a (bundle, not merged yet) |
+| Native mirror, terminated members, retention | **done** in D1d-4 (70ae2eb, 401526e, 9cf25c1, d66746c, 106d22b) |
+
+**Proposed for removal:** nothing.
+
+**Missing from the list:**
+
+- the working day under the kernel (§1): D2-2, D2-4, 8a–8e;
+- Reset after an import answers `launch_unknown`: 8a;
+- an imported member without a live session ends as `never_bound`: refused before begin, D2-6;
+- open sessions and the member prompt still tell members to use native `send_agent_prompt`, which would bypass the kernel: D2-4 and D2-6 (§4);
+- tool closures in sessions opened before the switch: D2-4 checks authority on every call, not at open;
+- an abort recorded under another operator (`foreign_operator`), and texts for `handback_restart_required`, `spawn_policy_limit` and `spawn_policy_outdated`: D2-6;
+- a short drain timeout for a recovery hand-back, because a message queued to an old session blocks it until the deadline: D2-6;
+- a `create`, `reset` or `rebind` inherited from a revoked Driver: test in D2-3.
+
+## 6. Development daemon checks and their cost
+
+Creating, reloading and archiving idle sessions sends no prompt and costs no tokens; `tests/swarm-daemon.e2e.test.ts` already works that way. Only delivered messages cost tokens. The figures assume 15,000–30,000 input tokens per short turn, mostly harness prompt and tools. That is an estimate, not a measurement.
+
+| Check | Slice | Sessions and turns | Rough cost |
+| --- | --- | --- | --- |
+| **A** Adapters: queue, timeline proof, archive, reopen race, restart of the dev daemon with a queued message | D2-1 | 2 sessions per provider, about 5 turns each provider | 0.1 million input tokens per provider; two providers suggested |
+| **B** The human looks at the panel | D2-6 | none | 0 |
+| **C1** ATK-041 import and switch | D2-7 | real idle sessions | 0 |
+| **C2** Full drill: switch, work, plugin reload, kernel stop and start, Stop All, hand back, native again | D2-7 | 3 members, 20–30 turns | 0.5–0.9 million input tokens, under 30,000 output |
+| **D** Create, Reset, spawn, Apply | 8a–8c | idle sessions, about 5 turns | 0.1 million input tokens |
+
+Use the cheapest model the human names. An option with no token cost: a small local ACP agent that only echoes, set up as a custom provider on the development daemon. It covers check A and most of C2, but says nothing about which real providers keep the message ID. It is not tried, and one real provider would still be needed.
+
+Restarting the development daemon is part of check A and C2 and also needs the human's consent.
+
+## 7. Questions for the human
+
+While the kernel is in charge, Remove and Stop All each need a passphrase entry in the terminal (ADR 261209-140000 §2, SPEC §14.6). Only the terminate tool of the Orchestrator and of parent members works without one. Paseo's own controls on a single session never need it.
+
+**Q1a. Stop All while a switch to the kernel is open, before its commit.** The native path is closed and the kernel is not in charge yet.
+
+1. **Abort, then stop natively (recommended).** The button first reads the kernel's state. Still open: abort, then today's Stop All. Already committed: Stop All in the kernel, which needs the passphrase. Otherwise one click, and the switch must be started again. If the kernel does not answer, nothing can be aborted safely: the user sees the sessions with links and stops them in Paseo.
+2. **No Stop All, only the session list.** Simplest. The user must stop each session by hand during a switch, which normally takes about a minute.
+3. **Stop natively under the open switch.** No abort needed, but archiving changes the sessions that the switch is about to bind. The commit then fails or binds a dead session. Not advised.
+
+**Q1b. Stop All after a hand-back has committed, until it is finished.** The kernel is no longer in charge and the plugin is still writing the native records. Usually seconds; longer when the mirror refuses and needs the user.
+
+1. **Remember the click and stop as soon as `finish` succeeds (recommended).** The panel says "will stop after the hand-back", shows the sessions, and links to each one for an immediate manual stop. A crash must not lose the click, so it is saved.
+2. **No Stop All until finished, only the session list.** Less code; the user has to come back.
+3. **Archive at once, inside the hand-back.** Fastest, but it changes a decision that is already saved and verified, in the part where a mistake loses records.
+
+**Q2. A member was removed during a hand-back drain. Its session still runs until the hand-back commits.** It can no longer send or receive kernel messages. The drain lasts at most its timeout (one minute by default), after which the commit is allowed and the plugin archives the session.
+
+1. **Show it with a link; the user stops it in Paseo if it cannot wait (recommended).** No new authority. Needs one test: a session that the user archived by hand counts as already archived.
+2. **Let the kernel lease these archives during the drain.** The plugin would archive at once, fully recorded, but it changes the SPEC, the kernel and the drain (ruling #1387 Q5), and needs a new verified kernel.
+3. **Let the plugin archive it directly.** Also at once and without a kernel change, but it breaks the rule that every lifecycle effect has a kernel intent (SPEC §14.7, ATK-034). Not advised.
+
+**Q3. Composer residual risk** (#2246) and **Q4. audit retention**, as already collected. **Q5. Messages first or everything at once** (§2); recommended: messages first. **Q6.** Consent for the checks in §6: daemon, providers, model and budget.
+
+## 8. D2-9: the activation itself
+
+**Who.** Only the human at the host. Agents cannot switch: no tool offers it, and the kernel accepts `swarm.mode.begin` only with a single-use grant that the human issues with the passphrase in a terminal. The Operator must be set to `token+passphrase`.
+
+**What the constant means then.** It allows switching on this version of the plugin. It switches nothing. Without kernel settings and an enrolled Swarm the panel only explains the requirements. Every Swarm stays on Paseo until its own approval.
+
+**What the panel shows, per Swarm.** Authority (Paseo, Shadow, switching, kernel, handing back, kernel unreachable), the last verified time, Driver connection, counts of waiting and uncertain messages, the size of the ledger, and the reasons why a switch is not possible now. These include a missing Shadow comparison, unexplained differences, a wrong binary digest, a generated member without a parent or session, spawn limits that the kernel cannot represent, and pending live settings.
+
+**What the user confirms before a switch.**
+
+1. The panel lists members and sessions, waiting native messages, expected behaviour differences from the Shadow report (each confirmed), actions that will need a hand-back (§2), and the remaining risks: native `send_agent_prompt` bypasses the kernel, and the composer risk.
+2. The plugin closes the native path, waits for running effects and writes a request file.
+3. The panel shows one command, `swarm-kernel operator approve --request <path>`. The human checks the summary and enters the passphrase in the terminal. The grant is valid for 5 minutes.
+4. The panel shows the result, including messages that could not be delivered, by name, and the sessions that still have to reload. Cancel is possible until the commit.
+
+**How the user goes back.**
+
+- **Kernel running:** "Hand back" with the same passphrase step. Waiting messages are delivered until the deadline; the rest is listed, never resent. The panel reports sessions that may still run, an unpublished Apply, and whether the definition file was reformatted.
+- **Kernel cannot run:** stop it, `swarm-kernel swarm downgrade` in the terminal, then "Finish hand-back" in the panel.
+- **Operator revoked:** `swarm-kernel swarm adopt`, start the kernel, then the normal hand-back. Driver work of the old operator needs the user's decision in the panel first.
+
+**Never automatic.** If the kernel is unreachable, the Swarm refuses new work and says so. It does not fall back to Paseo.
+
+**Gate for the first Swarm.** D2-1 to D2-7 passed, every activation item verified or waived by the human in writing, the drill C2 done on a throwaway Swarm, the full test gate on the merged tree, and the human's approval for that one Swarm. The running `com-kernel` Swarm should not be the first.
+
+## 9. Order
+
+1. Bundle with the new pin.
+2. D2-1 and D2-3 side by side; check A when the human agrees.
+3. D2-2, then D2-4.
+4. D2-5 (needs Q1 and Q2), then D2-6.
+5. D2-7, then D2-9 for one throwaway Swarm and after that the first real one.
+6. D2-8a to 8e.
