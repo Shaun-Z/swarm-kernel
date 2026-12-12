@@ -62,17 +62,19 @@ mod tests {
         params: &Value,
     ) -> Answer {
         let caller = operator(h);
-        call_by(h, conn, &caller, name, params)
+        call_by(h, conn, &caller, 1, name, params)
     }
 
+    /// The request `id` of `caller` on `conn`, which must stay open.
     fn call_by<S: FixtureStore>(
         h: &mut Harness<S>,
         conn: &mut Connection,
         caller: &Caller,
+        id: u64,
         name: &str,
         params: &Value,
     ) -> Answer {
-        let payload = json!({"id": 1, "method": name, "params": params}).to_string();
+        let payload = json!({"id": id, "method": name, "params": params}).to_string();
         let Step::Execute { id, method, params } =
             conn.on_payload(payload.as_bytes(), &SeededRandom::new(1), &NoTokens)
         else {
@@ -260,7 +262,7 @@ mod tests {
         for i in 0..GAPS {
             let gap = json!({"window_id": window, "gap_id": format!("gap-{i}"),
                 "reason": "baseline_missing", "count": 1, "from": NOW - 1, "to": NOW});
-            let noted = call_by(&mut h, &mut conn, &observer, "shadow.gap", &gap);
+            let noted = call_by(&mut h, &mut conn, &observer, 1, "shadow.gap", &gap);
             assert!(noted.code().is_none(), "{}", noted.body);
         }
         let mut conn = Connection::authenticated_at(operator(&h), Version::V0_3);
@@ -334,6 +336,46 @@ mod tests {
             }
             assert!(call(&mut h, "swarm.mode.get", &swarm).code().is_none());
         }
+    }
+
+    /// The check counts the text around the result to the byte: a response of exactly
+    /// `max_frame` bytes is served, and at a `max_frame` one byte lower the same request is
+    /// answered `internal` while its connection works on. The request has the longest id,
+    /// the one the check assumes.
+    fn exact_boundary<S: FixtureStore>() {
+        let id = swarm_kernel_core::ids::MAX_SAFE_INTEGER;
+        let swarm = json!({"swarm_id": SWARM});
+        let wide = grants(77);
+        let mut f = fixture();
+        f["lineage"] = json!(
+            (0..3)
+                .map(
+                    |i| json!({"member_id": format!("k{i}"), "parent_member_id": "lead",
+                    "provider": "codex", "depth": 1, "state": "admitted", "grants": wide})
+                )
+                .collect::<Vec<_>>()
+        );
+        let lineage = |h: &mut Harness<S>, conn: &mut Connection| {
+            let caller = operator(h);
+            call_by(h, conn, &caller, id, "lineage.get", &swarm)
+        };
+        let mut h = authority_harness::<S>(&f).unwrap();
+        let mut conn = Connection::authenticated_at(operator(&h), Version::V0_3);
+        let whole = lineage(&mut h, &mut conn);
+        assert!(whole.bytes > MIN_FRAME, "{} bytes", whole.bytes);
+
+        let mut h = at_frame(h, whole.bytes);
+        let mut conn = Connection::authenticated_at(operator(&h), Version::V0_3);
+        let exact = lineage(&mut h, &mut conn);
+        assert!(exact.code().is_none(), "{}", exact.body);
+        assert_eq!(exact.bytes, whole.bytes);
+
+        let mut h = at_frame(h, whole.bytes.saturating_sub(1));
+        let mut conn = Connection::authenticated_at(operator(&h), Version::V0_3);
+        let over = lineage(&mut h, &mut conn);
+        assert_eq!(over.code(), Some("internal"), "one byte too many");
+        let next = call_on(&mut h, &mut conn, "swarm.mode.get", &swarm);
+        assert!(next.code().is_none(), "{}", next.body);
     }
 
     /// `SWARM` with 256 active members under `parent`, each with a session, one queued
@@ -456,6 +498,49 @@ mod tests {
         assert!(result["intents"].as_array().unwrap().len() > 256);
     }
 
+    /// A client that reads `internal` as "nothing changed" and sends the change again
+    /// under a new `operation_id` commits a second operation (ATK-043): the kernel cannot
+    /// tell the two apart. The first one stays `internal` in `operation.lookup`, never
+    /// `absent`, so a client that asks first is not misled.
+    fn resent_under_a_new_operation_id<S: FixtureStore>() {
+        let method = "member.terminate";
+        let stop = |operation: &str| {
+            json!({"swarm_id": SWARM, "scope": "stop_all",
+                "operation_id": operation})
+        };
+        let (first, second) = (stop("op-stop"), stop("op-stop-2"));
+        let mut f = full_swarm("lead", method, &first);
+        f["grants"].as_array_mut().unwrap().push(
+            json!({"operator": "operator", "kind": "operation", "method": method,
+                "swarm_id": SWARM, "operation_id": second["operation_id"],
+                "request": {"method": method, "params": second}}),
+        );
+        let mut h = authority_harness::<S>(&f).unwrap();
+        let mut conn = Connection::authenticated_at(operator(&h), Version::V0_3);
+        let lookup = |h: &mut Harness<S>, conn: &mut Connection, params: &Value| {
+            let of = json!({"method": method, "operation_id": params["operation_id"]});
+            call_on(h, conn, "operation.lookup", &of)
+        };
+
+        let answer = call_on(&mut h, &mut conn, method, &first);
+        assert_eq!(answer.code(), Some("internal"), "{}", answer.body);
+        let unsent = lookup(&mut h, &mut conn, &second);
+        assert_eq!(unsent.body["result"]["status"], json!("absent"));
+
+        let answer = call_on(&mut h, &mut conn, method, &second);
+        assert_eq!(
+            answer.body["result"]["terminated"],
+            json!([]),
+            "{}",
+            answer.body
+        );
+        let new = lookup(&mut h, &mut conn, &second);
+        assert_eq!(new.body["result"]["status"], json!("committed"));
+        assert_eq!(new.body["result"]["result"], answer.body["result"]);
+        let old = lookup(&mut h, &mut conn, &first);
+        assert_eq!(old.code(), Some("internal"), "{}", old.body);
+    }
+
     /// One test per read and store: a failure never hides another. The budget is the
     /// same code on both stores, so the sweeps try every byte in memory and every 37th
     /// on SQLite, where each frame costs a reopened file.
@@ -491,8 +576,11 @@ mod tests {
         a_shadow_report_too_large_for_a_frame_answers_internal =>
             |S, _step| shadow_report::<S>();
         a_lineage_too_large_for_a_frame_answers_internal => |S, _step| lineage_get::<S>();
+        a_response_of_exactly_max_frame_is_served => |S, _step| exact_boundary::<S>();
         an_oversized_stop_all_commits_once_and_keeps_its_result => |S, _step| stop_all::<S>();
         an_oversized_policy_commit_commits_once_and_keeps_its_result =>
             |S, _step| policy_commit::<S>();
+        a_change_resent_under_a_new_operation_id_commits_again =>
+            |S, _step| resent_under_a_new_operation_id::<S>();
     }
 }
