@@ -132,4 +132,14 @@ Each has its own handoff. All four precede activation.
 
    Two gaps must be closed before activation. The policy committed for a cutover must include `spawn_policy`, because otherwise the record does not show a Stop All; the Shadow projection stays as it is. A Reset through the kernel must write the new agent ID to the runtime file when it binds the session, because the record does not list the sessions of configured members.
 
+   **4d, rulings of 2026-12-12 (#2576).**
+
+   - Compare with the last definition that was really published: the cutover copy, or one whose `publish` is `done`. An uncertain `publish` counts as not published. The check before begin refuses while a `publish` is open. Otherwise an unfinished Apply would let the old, possibly wider grants return.
+   - A change of provider is written with the member's whole approved launch. If the user changed that launch meanwhile, it is a conflict and is named.
+   - Recognise a terminated generated member by the exact member ID, generation and agent ID saved at cutover or when it was bound. Its absence from the record alone proves nothing.
+   - A `cleanup` names no session. Take the agent ID from the completion receipt, else from a native lookup by replay key. If neither can tell, reopen the Swarm and keep a visible "may still be running" entry. Sessions found only by labels are listed and never archived.
+   - Never archive a session that a remaining member uses. Refuse and name both.
+   - YAML aliases may be written out, so that a change to one Role does not reach another through a shared anchor. Comments must survive, otherwise refuse.
+   - Save the decision before the first write. After a crash, a repeat continues from it and archives nothing twice. Once the definition is written, the mirror never writes it again.
+
    `finish` cannot succeed on a real Swarm before 4d. How a user stops a revoked session while the drain is still running is open and is decided with the human before activation.
