@@ -318,6 +318,124 @@ planner and effect gate:
 - The real-kernel variant uses an injected or shortened fixture; do not wait
   120 s in CI.
 
+TASK D1c (#2021), after the D1b merge, adds the vectors below: the two D1b
+residuals the Lead kept (a non-empty offline hand-back record and the legacy
+`awaiting_receipt` fence without `commitRequest`), the abort-before-first-page
+case, and the real-kernel restart variants. They are activation prerequisites;
+the activation constant stays false, ATK-041 stays unrun, and no Paseo daemon is
+used.
+
+### D1c.1 Non-empty offline hand-back (U + opt-in T)
+
+The D1 and D1b hand-back records were produced from an empty manifest; a record
+with items is not yet evidence.
+
+- **Seed (T).** In the disposable temp home, before `swarm.mode.begin` toward
+  `native`, leave one non-terminal message delivery (queued, never leased) and
+  one open intent (pending, never dispatching) through the public 0.3 calls; do
+  not write the store or a manifest file. Begin returns `manifest_count >= 2`
+  and a digest over exactly those `{item_ref, kind}` entries.
+- **Manifest and planner.** `prepareHandback` and the production `readManifest`
+  reproduce begin's count and digest; the page rows carry the seeded delivery
+  and intent with their frozen `state_at_begin`. No disposition is fabricated
+  for either item.
+- **Record.** After `serve` stops, the pinned CLI's `swarm downgrade` record has
+  `header.offline: true`, no `header.transition_id`, the request's revisions,
+  and both seeded rows in `deliveries` and `intents`: delivery_id, message_id,
+  from/to and intent_id, kind, replay_key match, and `state.before` equals the
+  frozen state. `digestHandback` equals the record and receipt digest.
+- **Tamper.** A record row edited in any field (state, ID, replay_key) or a
+  mismatched digest fails `handback_mismatch` before consume, with no consume
+  call and no fence change.
+- **Consumption and cross-check (T).** The fixture runs `swarm receipt
+  consume` with the production `offlineConsumerOperationId`; the record's
+  `consumed` matches. A restarted `serve` answers `swarm.handback.get` for
+  `header`, `policy`, `lineage`, `intents` and `deliveries` (paged,
+  cursor-bound) with exactly the record's parts; the production `offline`
+  verifies the same evidence; the fence stays `awaiting_receipt`.
+
+### D1c.2 Legacy `awaiting_receipt` without `commitRequest` (U)
+
+A fence advanced to `awaiting_receipt` before the checkpoint field existed is
+schema-valid, and D1/D1b only code-reviewed its recovery. Pin exactly one of two
+accepted resolutions, stated in the test name and a comment on the recovery
+branch (a changed public recovery contract also needs the Lead):
+
+- **Pinned legacy acceptance:** `operation.lookup` returns `committed` with
+  `params_digest` equal to `plan.paramsDigest` and a valid
+  `swarm.mode.commit` result that satisfies `matchesReceipt`; `recover`
+  advances the fence to `reconciling` with the receipt and revision +1, and
+  `finish` still refuses until the mirror verifies. The acceptance is limited
+  to the legacy branch; new records always carry `commitRequest`. The test
+  states that a legacy record cannot pin the transition ID: the plan digest
+  and operation ID bind the commit, not a recorded transition ID.
+- **Fail closed:** the record is removed or tombstoned so it can never resume;
+  `recover` returns `blocked` with a named reason, and no later read resumes
+  the operation; any rebuild is an explicit recovery, not a silent resume. The
+  reason is surfaced and documented.
+
+In either branch: a lookup whose `params_digest` differs from
+`plan.paramsDigest`, a result that fails the commit-result schema or
+`matchesReceipt` (authority, revisions, transition direction, target), and an
+absent lookup that does not match every expected revision -> `blocked`
+(`conflict`), the fence bytes unchanged, no write, no native effect; an
+unreadable `current.json` and history -> `lost_local_records`. The record never
+reaches `stable` without a verified receipt and mirror. Create the record
+through `FenceStore.advance` (`settling` -> `awaiting_receipt`, no
+`commitRequest`), not by editing files.
+
+### D1c.3 Abort before the first manifest page (U)
+
+Pin both variants and the exact client error, not a wrapped one:
+
+- **Before the request:** the connection aborts after `swarm.mode.get` (or the
+  fence check) and before the first `swarm.mode.manifest` request is issued;
+  zero manifest calls reach the fake kernel, and the abort's error propagates
+  unchanged.
+- **Request outstanding:** a clean EOF with the first page request outstanding
+  surfaces the D1b client contract, `protocol_error`, unchanged; another
+  transport failure surfaces its own exact typed code (`kernel_unavailable` or
+  the client's error), pinned by the test. The code must not convert either
+  into `EffectsBlocked` or a fabricated `manifest_mismatch`; only a cursor
+  `invalid_params` restarts the read.
+- The fence bytes, revision, phase and settlement are unchanged
+  (`fence.read()` deep-equal before and after); no native effect; no partial
+  item list is returned. A retry on a fresh connection reads the whole manifest
+  and reproduces begin's digest.
+
+### D1c.4 Real-kernel restart mid-transition and mid-Reset (opt-in T)
+
+The D1.5 outage variants used a fake peer; a real `serve` restart on the same
+disposable home is required. Use the pinned binary and a temp home, start and
+stop `serve` from the fixture, and synchronize on observed kernel state or a
+fixture hook, never a sleep.
+
+- **Mid-transition (SIGKILL).** Kill `serve` after `begin` toward `native` and
+  before `commit`, then restart on the same home. The transition and its drain
+  deadline survive with the same ID, count and digest, and a new Operator
+  connection's manifest pages still reproduce begin's digest. The production
+  planner's `recover` for `blocking`/`settling` returns `settlement_required`
+  (not `stable`); `awaiting_receipt` without a committed lookup returns
+  `resume` or `approval_required`; a committed lookup returns `reconciling`
+  only with a matching receipt. `finish` opens the fence only after the mirror
+  verifies. No native apply runs twice.
+- **Mid-Reset (SIGKILL).** Kill `serve` after the Reset intent is leased
+  (`dispatching`) and the real `session.bind` commits, before the plugin
+  records its completion. Restart: the old attachment and lease are gone; the
+  intent is not leased again under the old attachment or epoch;
+  `operation.lookup` decides the outcome; recovery performs no second native
+  reset (the adapter call count is exactly what the commit evidence permits:
+  one when the bind committed, none otherwise), and the effect gate or outbox
+  releases or expires the intent by the documented rule.
+- **Lease across restart.** A delivery or intent leased before the kill is
+  never replayed to the native adapter after restart: the lease does not
+  revive, the item becomes the documented `uncertain` or expired state (or
+  stays leased only under a new valid epoch), and only `driver.reconcile` or
+  `operation.lookup` resolves it. Record the observed epoch and states.
+- **Audit and fence.** No second `swarm.mode.commit` audit row and no second
+  settle row; the fence checkpoint chain stays valid after recovery. A graceful
+  SIGTERM variant may cover shutdown; the crash variant is mandatory.
+
 ### D1 boundaries
 
 Outside D1 and still activation prerequisites: the manual human terminal check
