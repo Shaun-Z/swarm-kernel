@@ -1,9 +1,13 @@
 # D1d-4a1 and D1d-4b verification plan — header proof, online memory, delivery during the drain
 
-Status: **plan only** (2026-12-12), from Lead #2442/#2478/#2486 and the rulings
-in #2401. 4a1 is test-only on `8e3ddaf`; 4b sits on 4a1 and 4a. Base commit and
-patch are confirmed with each handoff; the snapshot stays frozen until merge.
-No Rust change and no kernel re-pin in either slice.
+Status: **verified with one Minor finding** (2026-12-12; results in §5), from
+Lead #2442/#2478/#2486 and the rulings in #2401. 4a1 is test-only on
+`8e3ddaf`; 4b sits on 4a1 and 4a. Base commit and patch are confirmed with each
+handoff; the snapshot stays frozen until merge. No Rust change and no kernel
+re-pin in either slice. The finding's fix is in the final 4b patch
+(`06210e8e…`, on top of 4a1) and is checked read-only; integration-dev's tests
+pass, and the Lead's full gate passed (typecheck, focused 880/14/0, real kernel
+12/6/0 on `be588db4`, `npm test` 2445/36/0, `frame_limits` 22/0).
 
 ## 0. Scope
 
@@ -199,6 +203,23 @@ is violated. **Fix verified:** declare `started` before the `try` in
 `message-executor`'s `invoked`), and add `!started` to the catch condition;
 with that the probe passes (one report, state `failed`).
 
+**Fix for the finding.** The final 4b patch (`06210e8e…`, on top of 4a1;
+its delta `0ec0525d…` from `bee409f7`) keeps the production change read in
+`f061e3c1`: `let started = false;` before the `try`, set first in `invoke`,
+and `!started` in the catch while keeping the marker check; the comment says
+why a missing marker alone proves nothing. Only
+`server/primary/intent-executor.ts` and `tests/primary/drain.test.ts` differ
+from `bee409f7` (the other 15 files are unchanged). The permanent test is
+`it.each(["declined intent", "completed intent", "message"])` with the gate
+failing after its marker is gone: the declined case asserts one
+`switch_in_progress` and `failed`; the completed `cleanup` case asserts one
+`done` report, state `done` and one native call; the message case asserts one
+`handed_off` and one send, guarding the existing `invoked`. Checked by reading
+only: 14 files with pre/post blobs matching the base and the final tree, the
+final tree's 17 hashes match its log, and the delta applies to the frozen
+snapshot. Removing `!started` fails both intent cases; removing `!invoked`
+fails the message case.
+
 **Old-code control.** 4b adds new modules, so its tests cannot compile on
 `8e3ddaf`; the controls are the mutations above (including the new
 `transition.ts` check, whose removal makes a 4b test fail) and the real-kernel
@@ -212,4 +233,5 @@ false`. `task-046-stress` was not triggered (outbox, spawn, migration and
 generated layers unchanged).
 
 Verdict: **Passed with one Minor finding** (the intent error path); 4a1 and 4b
-otherwise pass at the declared scope.
+otherwise pass at the declared scope. The fix is verified by reading; the
+developer tests and the Lead's full gate pass.
