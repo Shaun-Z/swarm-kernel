@@ -29,6 +29,13 @@ Persist the row key and a versioned canonical SHA-256 digest of the installation
 
 **Writer.** `server/primary` writes the row through a small interface that takes the exact predecessor digest and checks it again inside the write. D1d-1 tests it over `ControlStore.update` and wires nothing to it. Two `ControlStore` instances can claim the same revision today, so the index CAS in D1d-3 must land before any caller is wired.
 
+**Recovery rules settled during D1d-1.**
+
+- *Unanswered begin.* Record which kernel process may receive a begin before sending it, and drop the record only after a definite refusal. If the lookup reports no begin while that process still runs, cancel refuses with `begin_unresolved`. Retry the same begin and abort it while the barrier and approval are valid. After that, only a kernel restart proves that the old process can no longer commit it.
+- *Interrupted snapshot.* The append-only checkpoints are the evidence. If `current.json` is exactly one checkpoint behind, or missing after the first one, recovery rolls it forward. An older or corrupt snapshot stays closed.
+- *Missing fence.* If the kernel's `mode_revision` is above 0 and the local fence is gone, cutover refuses. It never creates a new baseline for a Swarm that has been switched before.
+- *Hand-back policy digest.* A hand-back plan pins the policy's plugin definition digest (`policy.get` `digest`), which the kernel holds exact from begin to commit. `policy_digest` may change during a drain, for example after Stop All.
+
 ## ControlIndex CAS and worker quiescence
 
 **Index CAS.** From witnessed revision N, publish the full validated next bytes in a protected create-only slot for N+1, bound to the installation and N's digest. Sync the slot and directory before witnessing it. A loser receives `EEXIST`, reloads the winner and rechecks its row before constructing a new edit. Any recovery-capable loader can finish publishing the winning index and witness from those bytes. A successor can be reserved only after its predecessor is witnessed. An ordinary read-only preflight may refuse while publication is incomplete. The fence checkpoint still supplies the phase CAS. [ControlStore](../../server/shadow/control-store.ts) · [FenceStore](../../server/primary/fence-store.ts)
