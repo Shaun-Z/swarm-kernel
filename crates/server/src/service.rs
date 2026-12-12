@@ -40,6 +40,7 @@ use crate::caller::Caller;
 use crate::config::Config;
 use crate::content::{StoredContent, state_params};
 use crate::event::{Event, Reply};
+use crate::methods::page::{ENVELOPE, encoded_len};
 
 /// The capability recorded with a delivery's lease (SPEC §7.1, 4523b0d).
 pub(crate) fn holder_traits(d: &DeliveryRecord) -> DriverTraits {
@@ -119,6 +120,36 @@ pub fn operation_digest(params: &Params) -> Option<[u8; 32]> {
         Params::SwarmModeAbort(p) => digest(p),
         _ => None,
     }
+}
+
+/// The `operation_id` a request names, for the operational note of an oversized
+/// response.
+fn operation_name(params: &Params) -> Option<OperationId> {
+    let id = match params {
+        Params::SwarmRegister(p) => &p.operation_id,
+        Params::PolicyCommit(p) => &p.operation_id,
+        Params::SessionBind(p) => &p.operation_id,
+        Params::DeliveryResolve(p) => &p.operation_id,
+        Params::ShadowWindowOpen(p) => &p.operation_id,
+        Params::ShadowWindowClose(p) => &p.operation_id,
+        Params::ShadowWindowDiscard(p) => &p.operation_id,
+        Params::OperationLookup(p) => &p.operation_id,
+        Params::DriverAttach(p) => &p.operation_id,
+        Params::MemberSpawn(p) => &p.operation_id,
+        Params::MemberApprove(p) => &p.operation_id,
+        Params::MemberReject(p) => &p.operation_id,
+        Params::MemberTerminate(p) => &p.operation_id,
+        Params::IntentResolve(p) => &p.operation_id,
+        Params::MemberReset(p) => &p.operation_id,
+        Params::PlacementChange(p) => &p.operation_id,
+        Params::SwarmModeBegin(p) => &p.operation_id,
+        Params::SwarmModeSettle(p) => &p.operation_id,
+        Params::SwarmModeCommit(p) => &p.operation_id,
+        Params::SwarmModeAbort(p) => &p.operation_id,
+        Params::SwarmHandbackConsume(p) => &p.consumer_operation_id,
+        _ => return None,
+    };
+    Some(id.0.clone())
 }
 
 /// Occupancy a driver reported for a current session.
@@ -388,6 +419,7 @@ impl<S: Store> Service<S> {
         if let Err(e) = self.operator_gate(caller, method, &params) {
             return Reply::error(e);
         }
+        let operation = operation_name(&params);
         let out = match params {
             Params::SwarmRegister(p) => self.swarm_register(caller, p),
             Params::PolicyCommit(p) => self.policy_commit(caller, *p),
@@ -444,8 +476,31 @@ impl<S: Store> Service<S> {
             Err(e) => Reply::error(e),
         };
         reply.events.extend(self.flush_available());
+        self.fit_frame(method, operation, &mut reply);
         reply.notes = std::mem::take(&mut self.notes);
         reply
+    }
+
+    /// A result too large for one frame is answered `internal` with a note, and the
+    /// connection stays open (SPEC §7.1): the transport could only close it. This runs
+    /// after the commit and leaves the events alone: a change the method committed
+    /// stands, and its `operation_id` keeps the result for a retry that fits.
+    fn fit_frame(&mut self, method: Method, operation: Option<OperationId>, reply: &mut Reply) {
+        let Ok(result) = &reply.result else {
+            return;
+        };
+        let len = encoded_len(result).map(|n| n.saturating_add(ENVELOPE));
+        if len.as_ref().is_ok_and(|n| *n <= self.config.max_frame) {
+            return;
+        }
+        self.notes.push(format!(
+            "{} (operation_id {:?}): the response takes {} bytes, above max_frame {}: answered internal; a committed change stands",
+            method.as_str(),
+            operation.as_ref().map_or("-", OperationId::as_str),
+            len.map_or_else(|_| "unknown".to_owned(), |n| n.to_string()),
+            self.config.max_frame
+        ));
+        reply.result = Err(KernelError::Internal);
     }
 
     // ------------------------------------------------------------ scopes

@@ -23,6 +23,7 @@ use swarm_kernel_proto::handshake::Version;
 use swarm_kernel_proto::text::{Digest, Str, Uint53};
 
 use super::Outcome;
+use super::page::{PageBudget, encoded_len};
 use crate::caller::{Caller, ConnectionId};
 use crate::event::Event;
 use crate::service::{Service, Store, audit, holder_traits, to_object};
@@ -490,28 +491,32 @@ impl<S: Store> Service<S> {
                 .unwrap_or(rows.len()),
             None => 0,
         };
-        let page: Vec<&(SwarmRecord, AuthorityRecord)> =
-            rows.iter().skip(start).take(limit).collect();
-        let more = rows.len().saturating_sub(start) > page.len();
-        let next_cursor = match (more, page.last()) {
-            (true, Some((s, r))) => Some(crate::cursor::encode_swarm_position(
-                tag,
-                r.registered_at.0,
-                s.swarm_id,
-            )?),
-            _ => None,
+        let cursor_at = |(s, r): &(SwarmRecord, AuthorityRecord)| {
+            crate::cursor::encode_swarm_position(tag, r.registered_at.0, s.swarm_id)
         };
-        let swarms = page
-            .iter()
-            .map(|(s, r)| self.list_entry(s, r))
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok((
-            to_object(&SwarmListResult {
-                swarms,
-                next_cursor,
-            })?,
-            Vec::new(),
-        ))
+        let mut result = SwarmListResult {
+            swarms: Vec::new(),
+            next_cursor: rows.first().map(cursor_at).transpose()?,
+        };
+        // Fewer Swarms than asked when the result would not fit in `max_frame`.
+        let mut budget = PageBudget::new(&result, self.config.max_frame)?;
+        let mut last = None;
+        let mut more = false;
+        for row in rows.iter().skip(start) {
+            if result.swarms.len() == limit {
+                more = true;
+                break;
+            }
+            let entry = self.list_entry(&row.0, &row.1)?;
+            if !budget.take(encoded_len(&entry)?) {
+                more = true;
+                break;
+            }
+            result.swarms.push(entry);
+            last = Some(row);
+        }
+        result.next_cursor = last.filter(|_| more).map(cursor_at).transpose()?;
+        Ok((to_object(&result)?, Vec::new()))
     }
 
     /// `operation.lookup`: whether the caller's own operation committed (SPEC §14.2).

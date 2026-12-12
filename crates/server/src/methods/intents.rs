@@ -33,6 +33,7 @@ use swarm_kernel_proto::wire::{PolicyCommitParams, SessionRef};
 
 use super::Outcome;
 use super::lifecycle::{after, digest_bytes, intent_wire, next_seq, refused, replay_in_use, uint};
+use super::page::{PageBudget, encoded_len};
 use crate::caller::Caller;
 use crate::cursor;
 use crate::members::Members;
@@ -696,22 +697,34 @@ impl<S: Store> Service<S> {
             member: p.member_id.as_ref().map(|m| m.0.clone()),
             before,
         };
-        let mut rows: Vec<Intent> =
+        let rows: Vec<Intent> =
             self.store
                 .intents_page(&swarm, &filter, limit.saturating_add(1))?;
-        let more = rows.len() > limit;
-        rows.truncate(limit);
-        let next_cursor = match (more, rows.last()) {
-            (true, Some(last)) => Some(cursor::encode_position(tag, &last.seq.to_be_bytes())?),
-            _ => None,
-        };
-        let intents = rows.iter().map(intent_wire).collect::<Result<_, _>>()?;
-        let result = to_object(&IntentListResult {
-            intents,
-            next_cursor,
+        let cursor_at = |row: &Intent| cursor::encode_position(tag, &row.seq.to_be_bytes());
+        let mut result = IntentListResult {
+            intents: Vec::new(),
+            next_cursor: rows.first().map(cursor_at).transpose()?,
             as_of: self.as_of(&record, policy_revision, now)?,
-        })?;
-        Ok((result, Vec::new()))
+        };
+        // Fewer intents than asked when the result would not fit in `max_frame`.
+        let mut budget = PageBudget::new(&result, self.config.max_frame)?;
+        let mut last: Option<&Intent> = None;
+        let mut more = false;
+        for row in &rows {
+            if result.intents.len() >= limit {
+                more = true;
+                break;
+            }
+            let wire = intent_wire(row)?;
+            if !budget.take(encoded_len(&wire)?) {
+                more = true;
+                break;
+            }
+            result.intents.push(wire);
+            last = Some(row);
+        }
+        result.next_cursor = last.filter(|_| more).map(cursor_at).transpose()?;
+        Ok((to_object(&result)?, Vec::new()))
     }
 
     // ------------------------------------------------------------ member.reset

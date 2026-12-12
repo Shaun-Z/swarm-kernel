@@ -43,6 +43,7 @@ use swarm_kernel_proto::wire::{MessageIdWire, PolicyWire, SessionRef, StateWire}
 
 use super::Outcome;
 use super::lifecycle::{grants_wire, positive};
+use super::page::PageBudget;
 use crate::caller::Caller;
 use crate::cursor;
 use crate::service::{Service, Store, audit, invalid, not_found, to_object};
@@ -969,10 +970,8 @@ impl<S: Store> Service<S> {
         let cursor_at = |at: u64| cursor::encode_position(tag, &at.to_be_bytes());
         // Everything around the items is counted first, so the caller's check of the
         // whole result never refuses a page cut here. Cursors have one length.
-        let mut used = serde_json::to_vec(&wrap(Vec::new(), Some(cursor_at(total)?)))
-            .map_err(|_| KernelError::Internal)?
-            .len()
-            .saturating_add(super::driver::RESPONSE_OVERHEAD);
+        let around = wrap(Vec::new(), Some(cursor_at(total)?));
+        let mut budget = PageBudget::new(&around, self.config.max_frame)?;
         let mut items = Vec::new();
         let mut next = start;
         'fill: while next < total {
@@ -982,11 +981,9 @@ impl<S: Store> Service<S> {
                 return Err(KernelError::CorruptStore);
             }
             for bytes in batch {
-                let size = bytes.len().saturating_add(1);
-                if !items.is_empty() && used.saturating_add(size) > self.config.max_frame {
+                if !budget.take(bytes.len()) {
                     break 'fill;
                 }
-                used = used.saturating_add(size);
                 items.push(serde_json::from_slice(&bytes).map_err(|_| KernelError::CorruptStore)?);
                 next = next.saturating_add(1);
             }

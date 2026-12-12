@@ -42,6 +42,7 @@ use swarm_kernel_proto::wire::{
 };
 
 use super::Outcome;
+use super::page::{PageBudget, encoded_len};
 use crate::caller::Caller;
 use crate::cursor;
 use crate::event::Event;
@@ -1287,30 +1288,34 @@ impl<S: Store> Service<S> {
             start.as_ref().map(|(at, id)| (WallMs(*at), id.as_str())),
             limit.saturating_add(1),
         )?;
-        let mut page = Vec::new();
+        let cursor_at = |row: &Proposal| {
+            let mut position = row.created_at.0.to_be_bytes().to_vec();
+            position.extend_from_slice(row.proposal_id.to_string().as_bytes());
+            cursor::encode_position(tag, &position)
+        };
+        let mut result = MemberProposalsResult {
+            proposals: Vec::new(),
+            next_cursor: rows.first().map(cursor_at).transpose()?,
+        };
+        // Fewer proposals than asked when the result would not fit in `max_frame`.
+        let mut budget = PageBudget::new(&result, self.config.max_frame)?;
         let mut last: Option<&Proposal> = None;
         let mut more = false;
         for row in &rows {
-            if page.len() >= limit {
+            if result.proposals.len() >= limit {
                 more = true;
                 break;
             }
-            page.push(proposal_wire(row)?);
+            let wire = proposal_wire(row)?;
+            if !budget.take(encoded_len(&wire)?) {
+                more = true;
+                break;
+            }
+            result.proposals.push(wire);
             last = Some(row);
         }
-        let next_cursor = match (more, last) {
-            (true, Some(row)) => {
-                let mut position = row.created_at.0.to_be_bytes().to_vec();
-                position.extend_from_slice(row.proposal_id.to_string().as_bytes());
-                Some(cursor::encode_position(tag, &position)?)
-            }
-            _ => None,
-        };
-        let result = to_object(&MemberProposalsResult {
-            proposals: page,
-            next_cursor,
-        })?;
-        Ok((result, Vec::new()))
+        result.next_cursor = last.filter(|_| more).map(cursor_at).transpose()?;
+        Ok((to_object(&result)?, Vec::new()))
     }
 
     // ------------------------------------------------------------ driver.intents

@@ -11,6 +11,7 @@ mod manifest;
 mod messages;
 pub(crate) mod offline;
 pub(crate) mod operator;
+pub(crate) mod page;
 pub(crate) mod shadow;
 mod status;
 mod switch;

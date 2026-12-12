@@ -33,6 +33,7 @@ use swarm_kernel_proto::text::{Str, Uint53};
 use swarm_kernel_proto::wire::{OccupancyState, PolicyWire};
 
 use super::Outcome;
+use super::page::{PageBudget, encoded_len};
 use crate::caller::Caller;
 use crate::cursor;
 use crate::service::{Service, Store, audit, invalid, not_found, to_object};
@@ -40,10 +41,10 @@ use crate::shadow::compare::{self, COMPARATOR_VERSION, Facts, MemberFacts};
 use crate::shadow::flow::{self, Attempt, FlowRefusal, Recorded};
 
 /// Capture runs listed per window in reports (schema: `captures` ≤ 16).
-const REPORT_CAPTURES: usize = 16;
+pub(super) const REPORT_CAPTURES: usize = 16;
 /// Gaps and codes listed per report (SPEC §13.6).
-const REPORT_GAPS: usize = 256;
-const REPORT_CODES: usize = 256;
+pub(super) const REPORT_GAPS: usize = 256;
+pub(super) const REPORT_CODES: usize = 256;
 /// Attempts examined per missing-stage pass.
 const MISSING_BATCH: usize = 256;
 /// Windows deleted per retention pass.
@@ -1366,29 +1367,34 @@ impl<S: Store> Service<S> {
             }
         }
         let limit = p.limit.map_or(DEFAULT_LIMIT, |l| l as usize);
-        let mut page =
-            self.store
-                .shadow_windows(&swarm, after.as_ref(), limit.saturating_add(1))?;
-        let more = page.len() > limit;
-        page.truncate(limit);
-        let windows = page
-            .iter()
-            .map(|w| self.wire_window(w, caller.version))
-            .collect::<Result<Vec<_>, _>>()?;
-        let next_cursor = if more {
-            page.last()
-                .map(|w| cursor::encode_position(tag, w.window_id.to_string().as_bytes()))
-                .transpose()?
-        } else {
-            None
+        let rows = self
+            .store
+            .shadow_windows(&swarm, after.as_ref(), limit.saturating_add(1))?;
+        let cursor_at =
+            |w: &Window| cursor::encode_position(tag, w.window_id.to_string().as_bytes());
+        let mut result = ShadowWindowsResult {
+            windows: Vec::new(),
+            next_cursor: rows.first().map(cursor_at).transpose()?,
         };
-        Ok((
-            to_object(&ShadowWindowsResult {
-                windows,
-                next_cursor,
-            })?,
-            Vec::new(),
-        ))
+        // Fewer windows than asked when the result would not fit in `max_frame`.
+        let mut budget = PageBudget::new(&result, self.config.max_frame)?;
+        let mut last: Option<&Window> = None;
+        let mut more = false;
+        for row in &rows {
+            if result.windows.len() >= limit {
+                more = true;
+                break;
+            }
+            let wire = self.wire_window(row, caller.version)?;
+            if !budget.take(encoded_len(&wire)?) {
+                more = true;
+                break;
+            }
+            result.windows.push(wire);
+            last = Some(row);
+        }
+        result.next_cursor = last.filter(|_| more).map(cursor_at).transpose()?;
+        Ok((to_object(&result)?, Vec::new()))
     }
 
     pub(crate) fn shadow_stages(&mut self, caller: &Caller, p: ShadowStagesParams) -> Outcome {

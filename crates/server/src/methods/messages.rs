@@ -15,7 +15,7 @@ use super::Outcome;
 
 /// Bytes reserved for `"as_of":{…}` in a 0.3 `message.list` page: six uint53
 /// fields with their names encode in under 260 bytes.
-const AS_OF_RESERVE: usize = 320;
+pub(super) const AS_OF_RESERVE: usize = 320;
 use crate::caller::Caller;
 use crate::content::{StoredContent, record};
 use crate::cursor;

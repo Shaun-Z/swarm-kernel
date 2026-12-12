@@ -22,7 +22,9 @@ mod tests {
     use swarm_kernel_server::auth::create_principal;
     use swarm_kernel_server::{Config, Service};
     use swarm_kernel_testkit::fakes::{ManualClock, SeededRandom};
+    use swarm_kernel_testkit::harness::SWARM;
     use swarm_kernel_testkit::store::{MemoryStore, points};
+    use swarm_kernel_testkit::vectors::authority_harness;
     use swarm_kernel_transport::{Limits, NoLog};
 
     /// Blocks the caller at `point` while closed.
@@ -79,13 +81,24 @@ mod tests {
 
     fn start_with(tag: &str, limits: Limits) -> Kernel {
         let gate = Arc::new(Gate::default());
-        let mut store = MemoryStore::new(gate.clone());
+        start_on(tag, limits, MemoryStore::new(gate.clone()), gate, 1_048_576)
+    }
+
+    /// A kernel over `store` at `max_frame`; its operator is scoped to the fixture Swarm.
+    fn start_on(
+        tag: &str,
+        limits: Limits,
+        mut store: MemoryStore,
+        gate: Arc<Gate>,
+        max_frame: u32,
+    ) -> Kernel {
         let rng = SeededRandom::new(5);
         let issued =
             create_principal(&mut store, &rng, None, PrincipalKind::Operator, WallMs(1)).unwrap();
         let swarm_kernel_core::traits::PrincipalRef::Operator(op) = issued.principal else {
             panic!("operator expected")
         };
+        store.seed_scope(issued.principal, SWARM.parse().unwrap());
         let observer = create_principal(
             &mut store,
             &rng,
@@ -98,19 +111,21 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("k.sock");
+        let mut config = Config::new(NodeId::from_u128(1));
+        config.max_frame = usize::try_from(max_frame).unwrap();
         let service = Service::new(
             store,
             Arc::new(ManualClock::new(WallMs(1_700_000_000_000))),
             Arc::new(SeededRandom::new(9)),
             Arc::new(swarm_kernel_core::traits::NoFaults),
-            Config::new(NodeId::from_u128(1)),
+            config,
         )
         .unwrap();
         let hello = KernelHello {
             versions: swarm_kernel_proto::SUPPORTED_VERSIONS.to_vec(),
             instance: KernelInstanceId::from_u128(2),
             node: NodeId::from_u128(1),
-            max_frame: 1_048_576,
+            max_frame,
             secret: [3; 32],
         };
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
@@ -158,6 +173,10 @@ mod tests {
 
     impl Client {
         fn connect(k: &Kernel) -> Self {
+            Self::connect_at(k, "0.1")
+        }
+
+        fn connect_at(k: &Kernel, version: &str) -> Self {
             let s = UnixStream::connect(&k.path).unwrap();
             // On Darwin, setsockopt can fail with EINVAL once the peer has closed the
             // socket (the kernel may close at once, e.g. at a connection cap). Reads
@@ -165,7 +184,7 @@ mod tests {
             let _ = s.set_read_timeout(Some(Duration::from_secs(10)));
             let mut c = Self(s);
             c.send(
-                json!({"id": 0, "method": "hello", "params": {"versions": ["0.1"],
+                json!({"id": 0, "method": "hello", "params": {"versions": [version],
                 "role": "operator", "capabilities": [], "client_nonce": b64::encode(&[1; 32])}}),
             );
             assert!(c.read().unwrap().get("result").is_some());
@@ -240,6 +259,52 @@ mod tests {
         // The busy id was not left in flight: it can be used again.
         c.register(65);
         assert!(c.read().unwrap().get("result").is_some());
+    }
+
+    /// A result too large for one frame is answered `internal`, and the next request on
+    /// the same connection works (SPEC §7.1, P3-24).
+    #[test]
+    fn a_response_above_max_frame_keeps_the_connection_open() {
+        let scope: Vec<String> = (0..77).map(|i| format!("{i:0>100}")).collect();
+        let lineage: Vec<Value> = (0..3)
+            .map(|i| {
+                json!({"member_id": format!("k{i}"), "parent_member_id": "lead",
+                    "provider": "codex", "depth": 1, "state": "admitted",
+                    "grants": [{"capability": "files.read", "scope": scope}]})
+            })
+            .collect();
+        let fixture = json!({
+            "policy": {"format": 1, "orchestrator_member_id": "lead",
+                "roles": [{"role_id": "orchestrator"}],
+                "members": [
+                    {"member_id": "lead", "role_id": "orchestrator", "provider": "claude"}],
+                "concurrency": {"per_provider": {}, "expiry_minutes": 30}},
+            "authority": {SWARM: {"authority": "kernel", "native_mode": "off", "mode_revision": 1}},
+            "lineage": lineage
+        });
+        for (max_frame, served) in [(16_384, false), (1_048_576, true)] {
+            let store = authority_harness::<MemoryStore>(&fixture)
+                .unwrap()
+                .service
+                .into_store();
+            let gate = Arc::new(Gate::default());
+            let tag = format!("frame-{max_frame}");
+            let k = start_on(&tag, Limits::default(), store, gate, max_frame);
+            let mut c = Client::connect_at(&k, "0.3");
+            let params = json!({"swarm_id": SWARM});
+            c.send(json!({"id": 1, "method": "lineage.get", "params": params}));
+            let first = c.read().unwrap();
+            assert_eq!(first["id"], json!(1));
+            if served {
+                assert_eq!(first["result"]["members"].as_array().unwrap().len(), 3);
+            } else {
+                assert_eq!(first["error"]["code"], json!("internal"));
+            }
+            c.send(json!({"id": 2, "method": "swarm.mode.get", "params": params}));
+            let next = c.read().unwrap();
+            assert_eq!(next["id"], json!(2));
+            assert!(next.get("result").is_some(), "{next}");
+        }
     }
 
     #[test]
