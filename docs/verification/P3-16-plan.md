@@ -830,7 +830,10 @@ activation prerequisite.
   verify is not converted and stays unavailable.
 - **Native guard after conversion.** The unreadable-index check looks at the
   newest slots, including one not yet witnessed. A protected row with a
-  corrupt head and no fence file still refuses native changes.
+  corrupt head and no fence file still refuses native changes. Accepted limit
+  (#2315): when the newest slot is unreadable, no longer contains the flag
+  text and no fence file exists, native changes go through; begin has not run
+  and needs a readable index itself, so the native path still owns the Swarm.
 - **Retry.** Only the D1d-1 row writer retries after a lost race. Every other
   caller fails with "revision changed", because its approval names a revision.
 - **Commit point.** Creating the slot is the commit. If the witness write
@@ -863,9 +866,10 @@ activation prerequisite.
   nothing; bootstrap with a legacy writer present; first-write conversion with
   a crash at each step (old pair or complete slot), two converting processes
   ending with one history, and an invalid old pair that is not converted and
-  stays unavailable; after conversion a protected row with a corrupt head and
-  no fence file refuses native changes; only the row writer retries after a
-  lost race while other callers fail "revision changed"; a failed witness
+  stays unavailable; after conversion a corrupt head that still shows the flag
+  text (or a fence file) refuses native changes, while the accepted limit lets
+  native through when the text is gone and no fence exists; only the row writer
+  retries after a lost race while other callers fail "revision changed"; a failed witness
   write reports and the next load finishes it; prune an old full slot, then a
   delayed exclusive create at that path loses and a reader restarts at the
   newer checkpoint; current-version control files open without a manual step;
