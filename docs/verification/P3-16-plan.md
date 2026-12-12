@@ -524,25 +524,38 @@ older in-flight records stay closed.
   a revision below the saved or previously witnessed floor is
   `fence_changed`; a read that cannot produce a binding stays closed.
 
-**Ordered publication (U + opt-in T).**
+**Ordered publication and row writes (U + opt-in T).**
 - Persist the reviewed binding and host revision in the fence checkpoint and
-  bind native settlement to it. Once the kernel receipt and mirror inputs are
-  verified, persist the expected successor row digest and the publication
-  operation before writing the control row; advance local counters only for
-  publication's own changes and keep `primaryFence` set.
+  bind native settlement to it. The checkpoint records how many row writes it
+  expects. `server/primary` writes the row through a small interface that takes
+  the exact predecessor digest and checks it again inside the write; D1d-1
+  tests it over `ControlStore.update` and wires no caller yet. Two
+  `ControlStore` instances can claim the same revision today, so two-process
+  races stay in D1d-3.
+- **Cutover.** Setting `primaryFence` is one write. A successful cutover writes
+  no enrolment row: the flag stays set, the row keeps the user's last
+  Off/Shadow choice, and successor equals predecessor counts as published. The
+  crash matrix has no control-write step for a cutover.
+- **Hand-back.** Write the target mode only if it differs from the row, with
+  the flag still set, then clear the flag after the stable fence. Each write is
+  `modeRevision + 1`. Cover the one-write case (mode already matches: clear
+  only) and the two-write case (mode write, then clear). The clear write also
+  drops the row's `window` and `pendingWindow`: the kernel closed that window
+  with `switched` at the cutover commit, and a hand-back to Shadow must not
+  reopen or reuse it. A new window needs an explicit Operator action.
+- **Cancelled cutover.** Only clear the flag, plus the placement correction
+  below; no mode write.
+- **Pre-barrier move correction.** If only the Workspace ID changed and no
+  other enrolment or live binding claims the new Workspace, the cancel path
+  publishes that Workspace with `placementRevision + 1` as its predeclared
+  successor. A claimed Workspace, any other difference or a failed read keeps
+  the fence closed.
 - Crash at each step: before review (the original row and fence stay
-  protected), after review (retry the same reviewed binding), after the
-  successor digest is persisted but before the control write (the exact
-  predecessor may publish once), after the control row lands (the exact
-  predeclared successor verifies the witness, receipt and mirror and
-  finishes), around the stable publication and before clearing
-  `primaryFence` (admission stays closed until the final write is verified and
-  retried). Any other row stays closed. A control CAS retry reloads the index
-  and checks the same predecessor.
-- Publish the stable fence before clearing `primaryFence` on return to native;
-  bind the expected clear to the verified stable checkpoint. Kernel-primary
-  keeps the flag. A cancelled cutover verifies unchanged native authority and
-  publishes stable before clearing.
+  protected), after review (retry the same reviewed binding), around the
+  hand-back mode write, the placement correction and the stable publication,
+  and before/after the clear (admission stays closed until the final write is
+  verified and retried). Successor equality and the expected write count
+  distinguish published from unpublished. Any other row stays closed.
 - An unrelated Swarm's control edit may advance the witnessed host revision at
   any phase: it proceeds because the row binding and floor still match. A
   change to this Swarm's own row refuses with `fence_changed` and keeps the
@@ -567,14 +580,12 @@ older in-flight records stay closed.
   policy and lineage, and verify the committed mode and placement increments
   and the actual result revisions. An offline CLI request still compares every
   expected revision exactly at execution.
-- After restart the pinned Operator reads the same manifest; the dedicated
-  Driver attaches only after verifying the saved `draining_out` transition and
-  fence. A fresh worker generation is strictly above the kernel's; the same
-  worker may reuse its generation on reconnect. Lease and deliver eligible
-  frozen work until the deadline, then make the remaining outcomes visible per
-  ADR Q4-A. Keep the stable Reset entry closed; an ambiguous lapsed lease
-  stays blocked; stop and prove the Driver quiesced before the final online
-  commit or offline evidence step.
+- After restart the pinned Operator reads the same manifest and verifies the
+  saved `draining_out` transition and fence. D1d-1 settles the drain without
+  attaching a Driver: Driver attachment, delivery of queued work, leases,
+  reattach and ambiguous-lease cases belong to D1d-4. Keep the stable Reset
+  entry closed and the "Driver proven quiesced before the final commit" check:
+  stop and prove it before the final online commit or offline evidence step.
 - On a protected row change, refuse with the affected enrolment and keep
   everything. The original Operator may inspect the transition; cancel local
   preflight only after proving begin did not commit and no sender is in
@@ -597,12 +608,20 @@ older in-flight records stay closed.
 before its first cutover; (2) a crash at each publication step above; (3) a
 native drain with higher driver, worker, policy and lineage values, including
 the narrowing cases; (4) an older in-flight record without the binding, which
-must stay closed. Add the unrelated-row-edit and own-row-change pair at each
-phase, and the missing-Workspace online and offline hand-backs.
+must stay closed. Add the cutover successor-equality, the one-write and
+two-write hand-back, the dropped `window`/`pendingWindow`, the pre-barrier move
+correction, the unrelated-row-edit and own-row-change pair at each phase, and
+the missing-Workspace online and offline hand-backs.
 
-D1d-2 owns the native entry refusals, D1d-3 the index CAS and D1d-4 the
-manifest-only drain. D1d-1 stays in `server/primary` and does not guard the
-native paths.
+D1d-2 owns the native entry refusals (Reconnect, Restore, Destroy and the Apply
+and Steward paths) and, while `primaryFence` is set, the Shadow Operator's
+Off/Shadow and baseline Apply actions and a second enrolment of the same
+Project, definition or Workspace, refused at both prepare and consume,
+including an approval prepared before the flag and consumed after it; the
+Shadow observer stops for that row (the kernel refuses its evidence with
+`not_native`). D1d-3 owns the index CAS; D1d-4 owns the manifest-only drain and
+Driver attachment/delivery. D1d-1 stays in `server/primary` and does not guard
+the native paths.
 
 ### D1 boundaries
 
