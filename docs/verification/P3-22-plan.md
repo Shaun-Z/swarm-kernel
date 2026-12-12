@@ -1,7 +1,8 @@
 # P3-22 verification plan — the Steward's file boundary and the five unlinks
 
-Status: **plan only** (2026-12-11; Lead #2132/#2152/#2157). Not implemented; the
-defect is present at `429e17c`. This is the verifier's case list, not an
+Status: **verified Passed** at the HANDOFF #2198 scope on 2026-12-11; see §5.
+The defect was present at `429e17c`; the candidate adds the Project-boundary
+checks for the five unlinks. This is the verifier's case list, not an
 implementation. P3-22 is separate from the P3-19 merge: the merge's
 control-directory guard stays as it is, and this task adds the Project
 boundary for the Steward's own file operations.
@@ -160,3 +161,52 @@ languages, the rollback returns the original error, the fifth unlink stays
 silent while Apply succeeds, a missing file stays a success, the regression is
 shown failing on `429e17c` and passing after the fix, the direct
 control-directory guard test remains, and the full gate passes.
+
+## 5. Verification run (2026-12-11)
+
+Candidate `/tmp/p322.sTO5FAyi/tree` at `429e17c` plus the seven files in
+`/tmp/p322.sTO5FAyi/sha256.log`; independent snapshot
+`/tmp/p322-verify.W8dFRBm8/tree`, 7/7 SHA-256 before and after. Gate (Linux
+aarch64, Node v26.15.0, npm 11.21.3, 23:43:09–23:48:39 -07:00): typecheck exit
+0; focused 7 files **60 passed**; full serial npm **2155 passed / 29 skipped /
+0 failed** (173 files); hashes before and after. Logs
+`/tmp/opencode/p322-v-gate.log` (SHA-256 `a8502140…12f18`),
+`p322-v-focused.log`, `p322-v-full.log`.
+
+**Before the fix.** The new test on a clean `429e17c` with only
+`tests/steward-cleanup.test.ts` added: **4 failed / 4 passed** — Discard, the
+approval cleanup warning, the draft-cancel warning and the Apply adoption. The
+rollback test passes before and after, as the read before its unlink already
+refused symlinks (`/tmp/opencode/p322-v-before.log`).
+
+**Fix shape.** Four unlinks preflight `projectFileInfo`: the draft record, the
+Discard change record, the approval-success change record and the Apply-
+adoption draft. The approval success appends `steward-change-cleanup-failed`
+(en, ko, ja, zh; `ApplyWarningSchema`). Draft cancel catches the refusal into
+`warnings`. Adoption refuses silently. The rollback keeps its comment and
+relies on the preceding `projectImportText` refusal.
+
+**Verifier edge cases** (temporary tests in the snapshot, removed after the
+run): a change record that is itself a symlink outside the Project is refused;
+a `changes` directory symlinked to another location inside the Project is
+refused, and Discard succeeds after the symlink is removed; a failed approval
+restores an existing prompt and removes the newly written one. 3/3 passed
+(`/tmp/opencode/p322-v-edge.log`). Of the six cases the handoff left untested:
+four are covered here (target symlink, inside-Project symlink, second Discard,
+rollback restore), one is unreachable by construction (a `..`/absolute record
+path needs a team ID outside `ResearchIdSchema`, and `projectFileInfo` rejects
+it), and one is the client display, which renders the warning through
+`t("applyWarnings.…")` with all four resources present and the messages test
+passing.
+
+**Control-directory guard.** The second half of "keeps Steward file operations
+out of the protected Shadow control directory" still sets the Project root to
+the control path and expects `reserved for kernel control`. The
+`tests/shadow/control.test.ts` read/write/rename cases pass; it has no direct
+`guarded.unlink` with the guard active, which stays a coverage gap.
+
+**Gaps.** The guard-active `unlink` has no direct test; the client warning has
+no UI test; the check/unlink swap is the accepted limit; the opt-in e2e suites
+were not run; only aarch64 Linux is Tested; the main-variant patch is supporting
+evidence, not part of this gate. Verdict: **Passed at the HANDOFF #2198
+scope**, no defects.
