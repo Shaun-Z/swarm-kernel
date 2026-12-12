@@ -711,6 +711,9 @@ handoff and cases.
   saved copy that cannot be repaired or refetched, or a consume failure leaves
   the native path closed, and no native effect happens before consumption
   succeeds.
+- **Lock order:** a test that depends on a lock being held waits for an
+  observed acquisition (a gate or a counter), not a fixed flush, and states
+  the required order explicitly.
 
 ### D1d-2a Shared guard for native writers (Lead #2249/#2251)
 
