@@ -1,8 +1,9 @@
 //! Intent evidence of `driver.reconcile` (SPEC §14.7; P3-34): a lost connection lapses
 //! its leases before the Driver can reconnect, so its late evidence has to settle the
 //! `uncertain` intent. Every row of the table from both states, the lost connection
-//! itself, what stays ignored, another Driver principal, and a drain. On both store
-//! backends.
+//! itself, what stays ignored, another Driver principal, and a drain. A final refusal,
+//! by evidence or report, leaves a `cleanup` when an earlier lease may have run (P3-35).
+//! On both store backends.
 
 #[cfg(test)]
 mod tests {
@@ -590,6 +591,367 @@ mod tests {
                         "intents.0.state": {"before": "dispatching", "after": "done"},
                         "intents.1.state": {"before": "uncertain", "after": "failed"}}}],
                 "intent_counts": {"done": 1, "failed": 1},
+                "handback_counts": {"c": {"intents": 2}}
+            }),
+        );
+    }
+
+    // ------------------------------------------------------------ final refusals (P3-35)
+
+    /// `kind`, leased for the second time, when `unknown` after a lease that may have run.
+    fn leased_again(id: &str, kind: &str, state: &str, unknown: bool) -> Value {
+        with(
+            leased(id, kind, state),
+            json!({"lease_epoch": 2, "outcome_unknown": unknown}),
+        )
+    }
+
+    fn refusal(name: &str, id: &str, lease_epoch: u64) -> Value {
+        let params = json!({"intent_id": id, "lease_epoch": lease_epoch,
+            "outcome": {"kind": "refused", "retryable": false, "reason": "no such launch"}});
+        step(name, "w", "driver_a", "driver.intent_report", params)
+    }
+
+    /// Runs `refuse` twice on the single `intent`, then leases what is pending. The intent
+    /// is `failed` without a `reason`, and there is one `cleanup` if and only if `want`.
+    fn check_refusal(name: &str, intent: Value, refuse: &[Value; 2], want: bool) {
+        let key = intent["replay_key"].clone();
+        let epoch = intent["lease_epoch"].clone();
+        let mut lists = json!({"name": "after", "result_fields": {
+            "intents.0.state": "failed", "intents.0.lease_epoch": epoch}});
+        let mut lease_fields = json!({"name": "lease", "result": {"intents": []}});
+        if want {
+            lists["result_fields"] = json!({"intents.0.kind": "cleanup",
+                "intents.0.state": "pending", "intents.0.origin": "superseded",
+                "intents.0.outcome_unknown": false, "intents.0.lease_epoch": 0,
+                "intents.0.replay_key": key, "intents.1.state": "failed",
+                "intents.1.lease_epoch": epoch});
+            lease_fields = json!({"name": "lease", "result_fields": {
+                "intents.0.kind": "cleanup", "intents.0.member_id": "alice",
+                "intents.0.replay_key": key, "intents.0.lease_epoch": 1}});
+        }
+        // The repeat answers like the first refusal and changes nothing.
+        let by_report = refuse[0]["method"] == "driver.intent_report";
+        let answer = if by_report {
+            json!({"state": "failed"})
+        } else {
+            json!({"resolved": [], "stale_sessions": []})
+        };
+        let cleanups = u64::from(want);
+        run(
+            name,
+            &fixture(json!([intent])),
+            &json!([
+                attach("attach", "w", "driver_a", 1),
+                refuse[0],
+                refuse[1],
+                list("after"),
+                lease("lease", "w", "driver_a")
+            ]),
+            &json!({
+                "step_expectations": [{"name": "r1", "result": answer},
+                    {"name": "r2", "result": answer}, lists, lease_fields],
+                "intent_counts": {"failed": 1, "dispatching": cleanups, "pending": 0},
+                "audit_counts": {"intent.refused.cleanup": cleanups,
+                    "intent.refused": u64::from(by_report),
+                    "intent.reconcile": u64::from(!by_report)}
+            }),
+        );
+    }
+
+    /// Every kind, refused by a report and by evidence, with and without an earlier lease
+    /// that may have run. Only a kind that a bind completes can leave a session behind.
+    #[test]
+    fn a_final_refusal_leaves_a_cleanup_after_an_earlier_unknown_lease() {
+        let reports = |epoch| [refusal("r1", I1, epoch), refusal("r2", I1, epoch)];
+        let proofs = |epoch| {
+            let entry = [(I1, epoch, "refused")];
+            [
+                evidence("r1", "w", "driver_a", &entry),
+                evidence("r2", "w", "driver_a", &entry),
+            ]
+        };
+        for (kind, binds) in [
+            ("create", true),
+            ("reset", true),
+            ("rebind", true),
+            ("archive", false),
+            ("cleanup", false),
+            ("publish", false),
+            ("workspace", false),
+        ] {
+            for (state, epoch, unknown, earlier) in [
+                // Leased for the first time, and again after leases that did not run.
+                ("dispatching", 1, false, false),
+                ("dispatching", 2, false, false),
+                ("dispatching", 2, true, true),
+                // The lapse set the flag: only the number of leases tells them apart.
+                ("uncertain", 1, true, false),
+                ("uncertain", 2, true, true),
+            ] {
+                let i = with(
+                    leased_again(I1, kind, state, unknown),
+                    json!({"lease_epoch": epoch}),
+                );
+                let name = format!("{kind} {state} at {epoch}, outcome_unknown {unknown}");
+                let want = binds && earlier;
+                check_refusal(
+                    &format!("{name}, evidence"),
+                    i.clone(),
+                    &proofs(epoch),
+                    want,
+                );
+                if state == "dispatching" {
+                    check_refusal(&format!("{name}, report"), i, &reports(epoch), want);
+                }
+            }
+        }
+    }
+
+    /// The way there: the Driver is lost while it resets a member, the operator retries,
+    /// and the next lease is refused. The cleanup is leased and done, a bind that names
+    /// the refused intent is too late, and a dependent that never ran gets no cleanup.
+    #[test]
+    fn a_refusal_after_an_operator_retry_cleans_up_the_first_attempt() {
+        let retry = json!({"intent_id": I1, "action": "retry", "accept_duplicate": true,
+            "operation_id": "op-retry"});
+        let mut f = fixture(json!([
+            intent(I1, "reset"),
+            with(
+                intent(I2, "create"),
+                json!({"member_id": "bob", "depends_on": [I1]})
+            )
+        ]));
+        f["grants"] = json!([{"operator": "operator", "kind": "operation",
+            "method": "intent.resolve", "operation_id": "op-retry",
+            "request": {"method": "intent.resolve", "params": retry}}]);
+        let bind = json!({"swarm_id": SWARM, "member_id": "alice", "intent_id": I1,
+            "binding": {"kind": "paseo", "agent_id": "agent-late"}, "operation_id": "op-late"});
+        let cleaned = json!({"lease_epoch": 1, "outcome": {"kind": "done"},
+            "use_results": {"intent_id": "cleanup.intents.0.intent_id"}});
+        run(
+            "retried and refused",
+            &f,
+            &json!([
+                attach("attach", "w", "driver_a", 1),
+                lease("first", "w", "driver_a"),
+                {"name": "lost", "close": "w"},
+                attach("again", "w", "driver_a", 1),
+                {"name": "retry", "caller": "operator", "method": "intent.resolve", "params": retry},
+                lease("second", "w", "driver_a"),
+                refusal("refused", I1, 2),
+                step("late", "w", "driver_a", "session.bind", bind),
+                lease("cleanup", "w", "driver_a"),
+                step("cleaned", "w", "driver_a", "driver.intent_report", cleaned)
+            ]),
+            &json!({
+                "step_expectations": [
+                    {"name": "second", "result_fields": {"intents.0.intent_id": I1,
+                        "intents.0.lease_epoch": 2}},
+                    {"name": "refused", "result": {"state": "failed"}},
+                    {"name": "late", "error_code": "conflict", "error_reason": "intent_stale"},
+                    {"name": "cleanup", "result_fields": {"intents.0.kind": "cleanup"}},
+                    {"name": "cleaned", "result": {"state": "done"}}],
+                "intents_of": {
+                    "alice": [{"kind": "reset", "state": "failed", "reason": null},
+                        {"kind": "cleanup", "state": "done", "origin": "superseded"}],
+                    "bob": [{"kind": "create", "state": "cancelled", "reason": "dependency_failed"}]},
+                "audit_counts": {"intent.refused": 1, "intent.refused.cleanup": 1}
+            }),
+        );
+    }
+
+    /// A Driver with `idempotent_lifecycle` gets the lapsed intent back without an
+    /// operator. Its final refusal still leaves a cleanup, because nothing else looks for
+    /// what the first attempt created. Its retryable refusal clears the flag, and then a
+    /// final one leaves none.
+    #[test]
+    fn an_idempotent_lease_cleans_up_after_a_final_refusal_too() {
+        let refuse = |name: &str, lease_epoch: u64, retryable: bool| {
+            let outcome = json!({"kind": "refused", "retryable": retryable, "reason": "r"});
+            let params = json!({"intent_id": I1, "lease_epoch": lease_epoch, "outcome": outcome});
+            step(name, "w", "driver_a", "driver.intent_report", params)
+        };
+        let failed = json!({"kind": "reset", "state": "failed", "reason": null});
+        let cleanup = json!({"kind": "cleanup", "state": "pending", "origin": "superseded"});
+        for (name, refusals, want) in [
+            (
+                "final",
+                vec![refuse("final", 2, false)],
+                json!([failed, cleanup]),
+            ),
+            (
+                "retryable, then final",
+                vec![
+                    refuse("retryable", 2, true),
+                    lease("third", "w", "driver_a"),
+                    refuse("final", 3, false),
+                ],
+                json!([failed]),
+            ),
+        ] {
+            let mut f = fixture(json!([intent(I1, "reset")]));
+            f["principals"]["driver_a"]["capabilities"] =
+                json!(["ack", "lifecycle", "idempotent_lifecycle"]);
+            let mut steps = vec![
+                attach("attach", "w", "driver_a", 1),
+                lease("first", "w", "driver_a"),
+                json!({"name": "lost", "close": "w"}),
+                attach("again", "w", "driver_a", 1),
+                lease("second", "w", "driver_a"),
+            ];
+            steps.extend(refusals);
+            run(
+                name,
+                &f,
+                &json!(steps),
+                &json!({
+                    "step_expectations": [
+                        {"name": "second", "result_fields": {"intents.0.intent_id": I1,
+                            "intents.0.lease_epoch": 2, "intents.0.outcome_unknown": true}},
+                        {"name": "final", "result": {"state": "failed"}}],
+                    "intents_of": {"alice": want}
+                }),
+            );
+        }
+    }
+
+    /// Two refusals in one call issue two cleanups. With a write that fails, nothing
+    /// changes, and the lease still lapses after its TTL.
+    #[test]
+    fn refusals_in_one_call_and_a_failed_write() {
+        let two = fixture(json!([
+            leased_again(I1, "reset", "uncertain", true),
+            with(
+                leased_again(I2, "rebind", "uncertain", true),
+                json!({"member_id": "bob", "expected_session": {"session_id": BOB, "epoch": 1}})
+            )
+        ]));
+        let entries = [(I1, 2, "refused"), (I2, 2, "refused")];
+        let pair = |kind: &str| {
+            json!([{"kind": kind, "state": "failed"},
+                {"kind": "cleanup", "state": "pending", "origin": "superseded"}])
+        };
+        run(
+            "two refusals",
+            &two,
+            &json!([
+                attach("attach", "w", "driver_a", 1),
+                evidence("both", "w", "driver_a", &entries)
+            ]),
+            &json!({
+                "intents_of": {"alice": pair("reset"), "bob": pair("rebind")},
+                "audit_counts": {"intent.refused.cleanup": 2}
+            }),
+        );
+        // `outcome_unknown` comes from a lapse and an operator retry, as in the test above.
+        let retry = json!({"intent_id": I1, "action": "retry", "accept_duplicate": true,
+            "operation_id": "op-retry"});
+        for by_report in [true, false] {
+            let mut f = fixture(json!([leased(I1, "reset", "uncertain")]));
+            f["grants"] = json!([{"operator": "operator", "kind": "operation",
+                "method": "intent.resolve", "operation_id": "op-retry",
+                "request": {"method": "intent.resolve", "params": retry}}]);
+            let refuse = |name: &str| {
+                if by_report {
+                    refusal(name, I1, 2)
+                } else {
+                    evidence(name, "w", "driver_a", &[(I1, 2, "refused")])
+                }
+            };
+            run(
+                "failed write",
+                &f,
+                &json!([
+                    attach("attach", "w", "driver_a", 1),
+                    {"name": "retry", "caller": "operator", "method": "intent.resolve",
+                        "params": retry},
+                    lease("lease", "w", "driver_a"),
+                    with(refuse("failed"), json!({"fail_point": "store.lifecycle.commit"})),
+                    list("kept"),
+                    {"name": "ttl", "tick": true, "advance_ms": 120_000},
+                    list("lapsed"),
+                    evidence("again", "w", "driver_a", &[(I1, 2, "refused")])
+                ]),
+                &json!({
+                    "step_expectations": [
+                        {"name": "failed", "error_code": "internal"},
+                        {"name": "kept", "result_fields": {"intents.0.kind": "reset",
+                            "intents.0.state": "dispatching"}},
+                        {"name": "lapsed", "result_fields": {"intents.0.kind": "reset",
+                            "intents.0.state": "uncertain"}}],
+                    "intents_of": {"alice": pair("reset")},
+                    "audit_counts": {"intent.lapsed": 1, "intent.refused.cleanup": 1}
+                }),
+            );
+        }
+    }
+
+    /// The refused `create` of a generated member: the member still ends as `never_bound`
+    /// at its deadline, and the cleanup issued by the refusal stays the only one.
+    #[test]
+    fn a_never_bound_member_keeps_the_one_cleanup_of_its_refusal() {
+        let mut f = fixture(json!([with(
+            leased_again(I1, "create", "dispatching", true),
+            json!({"member_id": "kid", "generation": 1, "origin": "spawn"})
+        )]));
+        f["lineage"] = json!([{"member_id": "kid", "parent_member_id": "lead",
+            "provider": "codex", "state": "admitted"}]);
+        run(
+            "never bound",
+            &f,
+            &json!([
+                attach("attach", "w", "driver_a", 1),
+                refusal("refused", I1, 2),
+                {"name": "deadline", "tick": true, "advance_ms": 900_000}
+            ]),
+            &json!({
+                "lineage": {"kid": {"state": "terminated", "terminated_reason": "never_bound"}},
+                "intents_of": {"kid": [{"kind": "create", "state": "failed", "reason": null},
+                    {"kind": "cleanup", "state": "pending", "origin": "superseded"}]}
+            }),
+        );
+    }
+
+    /// A refusal during a drain: the cleanup is not in the frozen manifest, so it is not
+    /// leased; the commit hands it back beside the refused intent.
+    #[test]
+    fn a_cleanup_issued_during_a_drain_is_handed_back() {
+        let begin = json!({"swarm_id": SWARM, "operation_id": "op-b", "to": "native",
+            "native_mode": "off", "expected_mode_revision": 1, "expected_policy_revision": 1,
+            "expected_lineage_revision": 0, "expected_placement_revision": 0,
+            "expected_driver_epoch": 1, "drain_timeout_ms": 60_000,
+            "host": {"control_revision": 7, "worker_ref": "worker-1",
+                "barrier": {"closed_at_ms": NOW, "workers_quiesced": true}}});
+        let mut f = fixture(json!([leased_again(I1, "reset", "uncertain", true)]));
+        f["grants"] = json!([{"operator": "operator", "kind": "operation",
+            "method": "swarm.mode.begin", "operation_id": "op-b", "swarm_id": SWARM,
+            "request": {"method": "swarm.mode.begin", "params": begin}}]);
+        let key = format!("rk-{I1}");
+        run(
+            "drain",
+            &f,
+            &json!([
+                attach("attach", "w", "driver_a", 1),
+                {"name": "b", "caller": "operator", "method": "swarm.mode.begin", "params": begin},
+                evidence("refused", "w", "driver_a", &[(I1, 2, "refused")]),
+                lease("lease", "w", "driver_a"),
+                {"name": "c", "caller": "operator", "method": "swarm.mode.commit",
+                    "params": {"operation_id": "op-c",
+                        "use_results": {"transition_id": "b.transition_id"}}},
+                {"name": "handback", "caller": "operator", "method": "swarm.handback.get",
+                    "params": {"swarm_id": SWARM, "part": "intents",
+                        "use_results": {"handback_id": "c.handback_id"}}}
+            ]),
+            &json!({
+                "step_expectations": [
+                    {"name": "b", "result_fields": {"manifest_count": 1}},
+                    {"name": "lease", "result": {"intents": []}},
+                    {"name": "handback", "result_fields": {
+                        "intents.0.kind": "reset", "intents.0.replay_key": key,
+                        "intents.0.state": {"before": "uncertain", "after": "failed"},
+                        "intents.1.kind": "cleanup", "intents.1.replay_key": key,
+                        "intents.1.state": {"before": "pending", "after": "failed"}}}],
                 "handback_counts": {"c": {"intents": 2}}
             }),
         );

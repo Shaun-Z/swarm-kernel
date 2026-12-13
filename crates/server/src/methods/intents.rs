@@ -132,6 +132,19 @@ fn may_have_run(i: &Intent) -> bool {
         }
 }
 
+/// Whether an earlier lease of `i` may have created a native session although the Driver
+/// definitely refused the current one (SPEC §14.7): that refusal speaks for its own
+/// lease only. While `dispatching`, `outcome_unknown` still says how the earlier leases
+/// ended; the lapse to `uncertain` overwrote it, so there any earlier lease counts.
+fn earlier_lease_may_have_run(i: &Intent) -> bool {
+    i.kind.completes_by_bind()
+        && match i.state {
+            IntentState::Dispatching => i.outcome_unknown,
+            IntentState::Uncertain => i.lease_epoch > 1,
+            _ => false,
+        }
+}
+
 pub(super) fn settle(
     i: &Intent,
     state: IntentState,
@@ -327,21 +340,58 @@ impl<S: Store> Service<S> {
         if !may_have_run(i) {
             return Ok(None);
         }
+        write.intents.push(upsert(
+            settle(i, IntentState::Failed, Some(reason), write.at),
+            i,
+        ));
+        self.push_cleanup(write, i, origin, seq).map(Some)
+    }
+
+    /// Issues the `cleanup` that takes over the `replay_key` of `i`, which ends earlier
+    /// in `write`, at `seq`. Returns its ID.
+    fn push_cleanup(
+        &self,
+        write: &mut LifecycleWrite,
+        i: &Intent,
+        origin: IntentOrigin,
+        seq: &mut u64,
+    ) -> Result<IntentId, KernelError> {
         let mut spec = Spec::new(IntentKind::Cleanup, origin, i.replay_key.clone());
         spec.member = i.member.clone();
         spec.generation = i.generation;
         spec.exempt = true;
         let cleanup = self.issue(spec, write.swarm, bump(seq)?, write.at)?;
         let id = cleanup.intent_id;
-        write.intents.push(upsert(
-            settle(i, IntentState::Failed, Some(reason), write.at),
-            i,
-        ));
         write.intents.push(IntentUpsert {
             intent: cleanup,
             expected: None,
         });
-        Ok(Some(id))
+        Ok(id)
+    }
+
+    /// After a definite refusal ended `i` (its stored form) as `failed` in `write`: when
+    /// an earlier lease may have run, a `cleanup` follows, because nothing else will bind
+    /// or end what that lease created (SPEC §14.7).
+    fn clean_up_after_refusal(
+        &self,
+        write: &mut LifecycleWrite,
+        i: &Intent,
+    ) -> Result<(), KernelError> {
+        if !earlier_lease_may_have_run(i) {
+            return Ok(());
+        }
+        // After the intents that this write already issues.
+        let issued = write.intents.iter().map(|u| u.intent.seq).max();
+        let mut seq = next_seq(self.store.intent_max_seq(&write.swarm)?.max(issued))?;
+        let id = self.push_cleanup(write, i, IntentOrigin::Superseded, &mut seq)?;
+        write.audit.push(audit(
+            "intent.refused.cleanup",
+            format!(
+                "intent {} kind {} lease_epoch {} cleanup {id}",
+                i.intent_id, i.kind, i.lease_epoch
+            ),
+        ));
+        Ok(())
     }
 
     /// The intent named by a driver or operator request: unknown or outside the
@@ -579,6 +629,10 @@ impl<S: Store> Service<S> {
         };
         let state = next.state;
         write.intents.push(upsert(next, &i));
+        // Only a final refusal fails an intent here.
+        if state == IntentState::Failed {
+            self.clean_up_after_refusal(&mut write, &i)?;
+        }
         self.commit_lifecycle_write(write)?;
         self.intent_leases.remove(&i.intent_id);
         Ok((state_result(state)?, Vec::new()))
@@ -672,7 +726,12 @@ impl<S: Store> Service<S> {
                     ),
                 ));
                 ended.push(i.intent_id);
+                let failed = next.state == IntentState::Failed;
                 write.intents.push(upsert(next, &i));
+                // Only `refused` evidence fails an intent here.
+                if failed {
+                    self.clean_up_after_refusal(&mut write, &i)?;
+                }
             }
             if !write.intents.is_empty() || !write.audit.is_empty() {
                 self.commit_intents(write)?;

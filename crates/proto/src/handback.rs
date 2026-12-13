@@ -39,10 +39,11 @@ use crate::wire::{DriverBinding, GrantWire, MessageIdWire, PolicyWire, SessionRe
 //   (511) before the operation (`exempt_gate_closed`). The import needs no such
 //   check: its commit ends every open intent, so T = 0 and L <= 256 after it.
 // - Exempt intents arise in exactly two ways. A `cleanup` (termination, removal from
-//   the policy, bind supersession or expiry) settles one open create/reset/rebind that
-//   may have run (dispatching, uncertain, or pending with `outcome_unknown`) and
-//   replaces it: T and L stay the same. An `archive` belongs to a generation
-//   terminated in the same write, at most one per generation: T + 1 and L - 1.
+//   the policy, bind supersession, expiry, or a final refusal after an earlier lease
+//   that may have run) settles one open create/reset/rebind that may have run
+//   (dispatching, uncertain, or pending with `outcome_unknown`) and replaces it: T and L
+//   stay the same. An `archive` belongs to a generation terminated in the same write,
+//   at most one per generation: T + 1 and L - 1.
 // - Everything else settles intents or terminates members: T or L only decreases.
 //
 // Invariant: T + L <= 1,024 + 511 + 256 = 1,791. While X <= 511, T <= 1,535 and
