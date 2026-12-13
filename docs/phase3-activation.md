@@ -206,7 +206,7 @@ The reload changes a session without changing who is bound to it, so it needs no
 1. The agent ID is the same, and the member is still bound to it under the current session epoch. This is checked directly before the reload.
 2. Only the text of the open hook changes. A session with a pending prompt or launch change (`appliedPrompt`, `liveUpdates`) waits for an Apply instead.
 3. It takes the same effect permit as a send, never during a drain or an open transition, and only with the current worker generation.
-4. It never runs while a message lease for that session is open or uncertain.
+4. It never runs while a message lease for that session is open or uncertain. The other direction holds too: while a reload has not ended, messages for that session go back to the kernel unsent, and all others go on. The plugin tracks this itself, because Paseo shows a session as idle, or not at all, during most of its reload (read in `agent-manager.js` of Paseo 0.21.0: `reopenAgentSession` removes the old session, and only the new one is `initializing`). After 60 seconds the reload counts as failed, so one that hangs holds up only its own session.
 5. If the agent ID or the labels differ afterwards, the plugin reports it, stops delivering to that member and does not bind again by itself.
 
 ### D2-5: Remove, terminate and Stop All
