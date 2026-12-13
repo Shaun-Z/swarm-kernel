@@ -479,7 +479,9 @@ pub struct AttachWrite {
 pub trait AuthorityStore {
     /// `None` when the Swarm is not registered.
     fn authority(&self, swarm: &SwarmId) -> Result<Option<AuthorityRecord>, StoreError>;
-    /// The most recently committed switch of the Swarm, if any.
+    /// The last committed switch of the Swarm, if any: the one with the highest
+    /// `mode_revision` at begin, never by wall-clock time. Rows without that revision
+    /// come last, by commit time.
     fn last_transition(&self, swarm: &SwarmId) -> Result<Option<TransitionRecord>, StoreError>;
     /// Applies an accepted attach; [`StoreError::Conflict`] if the record changed.
     fn attach(&mut self, write: AttachWrite) -> Result<(), StoreError>;

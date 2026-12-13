@@ -1044,6 +1044,29 @@ mod tests {
         }
     }
 
+    /// The wall clock steps back over a restart between two switches:
+    /// `last_transition` is still the later switch (P3-28).
+    fn clock_back_between_switches<S: FixtureStore>() {
+        let (mut k, policy) = after_a_downgrade::<S>(false);
+        let first = k.operator("swarm.mode.get", &json!({"swarm_id": SWARM}));
+        assert_eq!(first["last_transition"]["to"], "native", "{first}");
+        k.h.clock.set_wall(WallMs(NOW.saturating_sub(86_400_000)));
+        k.h =
+            k.h.restart_with(|c| c.kernel_instance = Some(INSTANCE.parse().unwrap()))
+                .unwrap();
+        let transition = k.begin_return(&policy);
+        k.commit_return(&transition);
+        let last = k.operator("swarm.mode.get", &json!({"swarm_id": SWARM}));
+        assert!(
+            last["last_transition"]["committed_at_ms"].as_u64().unwrap()
+                < first["last_transition"]["committed_at_ms"]
+                    .as_u64()
+                    .unwrap()
+        );
+        assert_eq!(last["last_transition"]["transition_id"], transition);
+        assert_eq!(last["last_transition"]["to"], "kernel");
+    }
+
     /// One test per case and store: a failure never hides another.
     macro_rules! on_both_stores {
         ($($name:ident => $run:ident($($arg:expr)?);)*) => {
@@ -1108,5 +1131,6 @@ mod tests {
         return_after_an_offline_downgrade_frees_members_and_keys => old_intents_block_nothing(true);
         aborted_return_changes_no_intent => aborted_return();
         native_refuses_to_resolve_old_intents => resolve_on_native();
+        last_transition_ignores_a_clock_step_back => clock_back_between_switches();
     }
 }

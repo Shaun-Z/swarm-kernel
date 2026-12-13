@@ -285,11 +285,15 @@ impl AuthorityStore for SqliteStore {
 
     fn last_transition(&self, swarm: &SwarmId) -> Result<Option<TransitionRecord>, StoreError> {
         self.read(|c| {
+            // `mode_revision` is the one at begin, which every commit raises: it orders
+            // the switches whatever the wall clock did. NULL (a row from before schema
+            // V9) sorts below every number.
             c.query_row(
                 &format!(
                     "SELECT {TRANSITION_COLUMNS} FROM swarm_transitions
                      WHERE swarm_id = ?1 AND phase = 'committed'
-                     ORDER BY committed_at DESC, transition_id DESC LIMIT 1"
+                     ORDER BY mode_revision DESC, committed_at DESC, transition_id DESC
+                     LIMIT 1"
                 ),
                 [swarm.to_string()],
                 transition_row,

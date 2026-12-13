@@ -697,12 +697,13 @@ impl AuthorityStore for MemoryStore {
     }
 
     fn last_transition(&self, swarm: &SwarmId) -> Result<Option<TransitionRecord>, StoreError> {
-        Ok(self
-            .read()?
-            .transitions
+        let t = self.read()?;
+        // The revision at begin, as the SQLite store; a seeded switch has none.
+        let revision = |id| t.switch_details.get(id).map(|d| d.revisions.mode);
+        Ok(t.transitions
             .iter()
             .filter(|(s, t)| s == swarm && t.phase == TransitionPhase::Committed)
-            .max_by_key(|(_, t)| (t.committed_at, t.transition_id))
+            .max_by_key(|(_, t)| (revision(&t.transition_id), t.committed_at, t.transition_id))
             .map(|(_, t)| t.clone()))
     }
 
