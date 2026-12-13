@@ -126,36 +126,37 @@ and fake binding/workspace state), fake clocks/timers where needed (no fixed
       whereas a pre-call or read failure where no archive ran returns
       `{ kind: "refused", retryable: true, ... }`.
 13. **Never archive a currently bound session (critical safety rule):**
-    - `archive` or `cleanup` targeting an `agent_id` that is currently bound
-      to any live/current member in the Swarm (same member after rebind/reuse,
-      or **bound to someone else**) → `verify` returns `false` / `execute`
-      returns `{ kind: "refused", retryable: false, ... }`, and
-      `ref.archive()` is **never** called!
-    - Also test permanent non-archivable refusal (`retryable: false`) when a
-      precondition guarantees the target can never be archived.
-14. **`cleanup` target resolution & rules:**
-    - Derived ID from `replayKey` exists (unarchived, not currently bound) →
-      archives it and returns `{ kind: "done", evidence }`.
-    - No derived-ID session, but completion receipt for `replayKey` names an
-      `agentId` (unarchived, not currently bound) → archives it and returns
-      `{ kind: "done", evidence }`.
-    - Neither derived ID nor receipt finds a live session (nothing left) →
-      returns `{ kind: "done", evidence }`.
-    - Pre-rule session without a receipt and without matching derived ID →
-      **never** archived (even if other unlabelled/foreign sessions exist in
-      the workspace); if an unreadable receipt / indeterminate read leaves
-      existence uncertain, returns `{ kind: "refused", retryable: true, ... }`
-      (or `{ kind: "unknown" }` per §3) without touching unrelated sessions.
+    - **`archive`** targeting an `agent_id` currently bound to any live/current
+      member in the Swarm (same member after rebind/reuse, or **bound to
+      someone else**) → final refusal (`verify` returns `false` / `execute`
+      returns `{ kind: "refused", retryable: false, ... }`), and
+      `ref.archive()` is **never** called.
+    - **`cleanup`** finding an object bound to a current session → nothing is
+      left to remove, so it reports `{ kind: "done", evidence }` (SPEC §14.7),
+      and `ref.archive()` is **never** called.
+    - Also test permanent non-archivable refusal (`retryable: false`) for
+      `archive` when a precondition guarantees the target can never be archived.
+14. **`cleanup` target resolution & rules (D2-1 uses completion receipts only;
+    derived agent IDs come in slice 8a):**
+    - Completion receipt for `replayKey` names an `agentId` (unarchived, not
+      currently bound) → archives it and returns `{ kind: "done", evidence }`.
+    - Completion receipt names an `agentId` whose session is already gone
+      (`refresh()` returns `null`) or already archived (`archivedAt !== null`)
+      → nothing left to remove, returns `{ kind: "done", evidence }`.
+    - No completion receipt names a session (pre-rule or unrecorded attempt) →
+      the Driver cannot tell, so it returns
+      `{ kind: "refused", retryable: true, ... }` and archives nothing (never
+      touches unreceipted/unrelated workspace sessions).
 15. **`lookup(requestKey)` for `archive` / `cleanup`:**
     - When `outcome_unknown` is set on a prior `archive`/`cleanup`, `lookup`
       never calls `archive()`; returns `completed` (`done`) only with positive
       `archivedAt` proof, or `unknown` when ambiguous (never `not_attempted`
       unless durably proved never dispatched).
 16. **Unsupported intent kinds in Stage 1:**
-    - `create`, `reset`, `rebind`, `publish`, `workspace` passed to `verify` /
-      `execute` return `false` / `{ kind: "refused", retryable: false, ... }`
-      and make **zero** mutating Paseo calls (`create`, `archive`, `setOptions`,
-      `reload`, file writes).
+    - `create`, `reset`, `rebind`, `publish`, `workspace` passed to `execute`
+      return `{ kind: "refused", retryable: false, ... }` and make **zero**
+      mutating Paseo calls (`create`, `archive`, `setOptions`, `reload`, file
+      writes); `verify` may return `true` (if `execute` refuses) or `false`.
 17. **Changed `policy_revision` in `target(intent)`:**
     - Start with `policy_revision = 1`. Advance current policy revision to
       `2` (modeling Stop All during a hand-back drain). Call `target(intent)`
@@ -173,10 +174,15 @@ and fake binding/workspace state), fake clocks/timers where needed (no fixed
       `status: "running"` → `"running"`, `attentionReason: "permission"` →
       `"awaiting_permission"`, `status: "initializing"` → `"initializing"`,
       otherwise `"idle"`.
-    - Excludes archived sessions, non-Swarm sessions, and unbound sessions;
-      only emits sessions with valid `{ session_id, epoch }` bindings.
-    - When `refresh()` fails or returns missing for one session, does not
-      report that session as `"idle"` (never frees a provider slot falsely).
+    - Reports an **archived (`archivedAt !== null`) or missing
+      (`refresh()` returns `null`)** session of a bound member as `"idle"`
+      (because the kernel keeps the last reported occupancy of omitted sessions,
+      which would otherwise hold a provider slot forever).
+    - Excludes non-Swarm sessions and unbound sessions; only emits sessions
+      with valid `{ session_id, epoch }` bindings.
+    - When a session **cannot be read** (e.g. `refresh()` throws / daemon
+      read error), does **not** report that session as `"idle"` (never frees a
+      provider slot on a read failure).
 19. **Feed evidence read:**
     - Reads `queue.list()` and `timeline.refetch(...)` without mutating state.
     - Confirms `delivery_id` presence in queue vs timeline; ignores unrelated
