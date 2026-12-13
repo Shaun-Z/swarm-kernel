@@ -209,6 +209,58 @@ The reload changes a session without changing who is bound to it, so it needs no
 4. It never runs while a message lease for that session is open or uncertain.
 5. If the agent ID or the labels differ afterwards, the plugin reports it, stops delivering to that member and does not bind again by itself.
 
+### D2-5: Remove, terminate and Stop All
+
+Status: design, not built. The human's decisions are in ADR 261212-193000 §2.
+
+**One entry.** The Remove and Stop All RPCs and the agent tool first ask whether the Swarm is fenced. If it is not, today's native code runs unchanged. If it is, the local fence only says which question to ask. The kernel's answer decides, never the saved phase alone.
+
+"Sessions" below means the generated sessions that Paseo still lists as running, each with a link. The plugin reads them from Paseo's labels, so the list also works when the kernel does not answer.
+
+| Phase | What the kernel says | What Stop All does | What is saved | What the user sees |
+| --- | --- | --- | --- | --- |
+| **Not fenced** | not asked | today's native Stop All | nothing new | as today |
+| **Kernel in charge** (stable `kernel_primary`) | `authority: kernel`, no transition | `member.terminate` with `stop_all` (SPEC §14.6). The Driver loop archives the sessions from the kernel's intents | the operation ID, before the first request; removed after a confirmed answer | the stopped members, and sessions that nothing has confirmed as archived |
+| same, no connection | nothing was sent | nothing | nothing | "The kernel does not answer. Nothing was changed." and the sessions |
+| same, answer lost | unknown | asks again with the same operation ID for a short time | the operation ID stays | "The outcome is unknown. Click again to check." and the sessions |
+| **Switch open**, not committed | `authority: native`, `fencing_in` or no transition | aborts the switch, reopens the native path, then today's native Stop All | the click, before the abort | the stopped members, and "The switch was cancelled. Start it again if you still want it." |
+| **Switch committed**, not finished here; also after a lost commit reply | `authority: kernel`, mode revision one higher | `member.terminate` with `stop_all`. No Driver runs yet, so the archives start when the switch is finished | the operation ID, as above | the stopped members, and the sessions: "still running until the switch is finished" |
+| **Switch open**, no answer | nothing | nothing, no abort | nothing | "Nothing was changed." and the sessions |
+| **Hand-back draining** | `authority: kernel`, `draining_out` | `member.terminate` with `stop_all` | the operation ID, as above | the stopped members, and the sessions: "archived when the hand-back commits" |
+| **Hand-back committed**, not finished here; also a downgrade that this host did not plan | `authority: native`, mode revision one higher. Not asked if the saved fence already holds the receipt | nothing yet. Today's native Stop All runs once after `finish` | the click, before the answer | "Stops after the hand-back", and the sessions |
+| **Hand-back open**, no answer, no saved receipt | nothing | nothing | nothing | "Nothing was changed." and the sessions |
+
+**During the drain (requirement 4).** SPEC §14.9 decides it: "`member.terminate` and Stop All stay allowed" while a Swarm is `draining_out`. Their archive intents are outside the manifest, are never leased, and settle at the commit. So Remove and Stop All both run in the kernel, and the sessions run on until the mirror archives them. If the hand-back is aborted instead, the Driver loop leases the same intents. A session that the user archived by hand needs nothing more.
+
+**Remove outside the stable phases.** The ADR names only Stop All for the two gaps. Proposal: Remove does not abort a switch. While a switch is not committed, and between the commit of a hand-back and `finish`, it answers `switch_in_progress`, changes and saves nothing, and links the member's session. After the commit of a switch and during a drain it runs in the kernel.
+
+**The agent tool** runs only while the kernel is in charge and no switch is open. It keeps every native check (not itself, not a configured member, a known generated member, the whole parent chain, Orchestrator or ancestor with `swarm.spawn`). The caller must also hold the session that the kernel has bound for it. Then it calls `member.terminate` with scope `one` on the attached Driver connection, and the kernel checks the chain again. In every other fenced phase it answers `switch_in_progress`. An agent never aborts a switch and never saves a click.
+
+**The saved operation ID.** One private file for each request (Stop All, or Remove with its member), created before the first request and never replaced by a second click. A second click settles the saved request first:
+
+1. The kernel repeats the result of a committed operation, so nothing is done twice (SPEC §7.1).
+2. If live generated members are left after that, for example because the first click was days ago, the click starts a new operation. Without this, an old answer would be shown as if it covered the new members.
+3. After an Operator rotation the kernel does not answer for the old operation. The lineage then decides in the same way.
+
+**The saved click.** Only the two rows that promise a later native stop save one. It is written with `fsync` before the abort, or before the answer. It runs when the Swarm is back on the native path: directly after `cancel` or `finish`, else on the next wake after a crash, a plugin reload or a daemon restart.
+
+1. The run first saves the exact session IDs that it will end. A repeat after a crash ends only those, never a member that was started later.
+2. The file is removed when every one of them is archived. Sessions that could not be archived stay in it and are shown; the next wake tries again.
+3. While the file exists, spawning and changes to the spawn policy are refused. So nothing can start between `finish` and the stop. Spawning is off afterwards, because the native Stop All saves `autoApprove: false` first.
+4. If `finish` is refused, the click stays saved and the sessions stay listed.
+
+**Races.**
+
+- The commit may win against the abort. The abort then fails, the plugin reads the kernel again and continues in the "committed" row. The saved click is removed only after the kernel stop is confirmed.
+- The hand-back may commit while a kernel stop waits for its answer. `operation.lookup` tells whether the stop came first (built in `stop.ts`). If not, the click moves to the "hand-back committed" row.
+- A begin whose reply was lost and for which the kernel has no receipt cannot be aborted yet. This counts as "no answer".
+- A native effect that still runs blocks the abort. Stop All waits a few seconds, then counts it as "no answer" too.
+- Stop All does not wait for the work that holds the Driver loop. A switch that runs in the same process stops at its next step, because its fence changed.
+
+**A defect that this needs fixed first.** `matchesReceipt` in `fence-store.ts` requires exactly the policy and lineage revisions of the commit result. A Stop All between the commit of a switch and `finish` raises both. `recover` and `finish` would then answer `conflict` for good: no Driver loop, no hand-back, a closed Swarm. Found by reading, not yet seen in a run. Proposal: for a switch to the kernel, accept a higher policy and lineage revision, and keep the operation, the transition, the mode revision, the Driver epoch, the worker generation and the placement exact. Only Operator calls can raise the two before a Driver attaches. The same test belongs in the real-kernel file, before and after the fix.
+
+**Feed.** The mirror writes one entry for each member that ended while the kernel was in charge: "{{member}} ended while the kernel was in charge." It carries the time of the hand-back and names no person and no cause. The event ID comes from the hand-back, the member and the generation, so a repeated mirror writes it once. Until the hand-back, the Feed shows no entry.
+
 ### Stage 2 (D2-8, after the first Swarm has run)
 
 Each part merges alone; until then its action keeps the hand-back hint.
