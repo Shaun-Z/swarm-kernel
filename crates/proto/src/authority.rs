@@ -9,7 +9,7 @@ use swarm_kernel_core::authority::{
     Placement, Registration, SettlementKind, TransitionPhase, TransitionRecord,
 };
 use swarm_kernel_core::ids::{
-    DriverId, MemberId, OperationId, ProjectId, SwarmId, TeamId, TransitionId,
+    DriverId, HandbackId, MemberId, OperationId, ProjectId, SwarmId, TeamId, TransitionId,
 };
 
 use crate::shadow::OpaqueRef;
@@ -186,6 +186,22 @@ pub struct SwarmModeGetResult {
         skip_serializing_if = "Option::is_none"
     )]
     pub last_transition: Option<TransitionView>,
+    /// Present exactly on a managed `native` Swarm (P3-20).
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub last_handback: Option<HandbackRefWire>,
+}
+
+/// Names the hand-back record that made a Swarm `native` (SPEC §14.2): what
+/// `swarm.handback.get` and `swarm.handback.consume` take.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HandbackRefWire {
+    pub handback_id: Str<HandbackId>,
+    pub handback_digest: Digest,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -348,6 +348,8 @@ pub enum SwitchStep {
     Commit(Box<SwitchCommit>),
     /// The offline downgrade (SPEC §12.5): no transition record of its own.
     Offline(Box<OfflineDowngrade>),
+    /// The offline adoption (SPEC §12.6): a new operator, the same authority.
+    Adopt(Box<Adoption>),
 }
 
 /// The audit reason of a `draining_out` transition the offline downgrade closes
@@ -375,6 +377,38 @@ pub struct OfflineDowngrade {
     pub handback: HandbackRecord,
 }
 
+/// The audit reason of an open transition the offline adoption closes (SPEC §12.6).
+pub const ADOPTED_ABORT_REASON: &str = "operator_adopted";
+
+/// The audit event of an adoption. Its detail starts with `operator <op_id>`, which
+/// [`adopter_in`] reads back.
+pub const ADOPTED_EVENT: &str = "swarm.adopted";
+
+/// The adopter an [`ADOPTED_EVENT`] detail names.
+pub fn adopter_in(detail: &str) -> Option<OperatorId> {
+    let rest = detail.strip_prefix("operator ")?;
+    rest.split(' ').next()?.parse().ok()
+}
+
+/// The offline adoption's write (SPEC §12.6). In one transaction the store checks
+/// that the Swarm's authority, revisions, `driver_epoch` and open transition are the
+/// ones given, that `operator` is not revoked and still at `operator_epoch`, that no
+/// live operator has the Swarm in its scopes, and that `granted` is exactly the set of
+/// live drivers and observers under `operator`. It then adds the Swarm to the scopes
+/// of `operator` and `granted`, closes `open` as `aborted` with
+/// [`ADOPTED_ABORT_REASON`] and resets the passphrase attempt counter. Any mismatch
+/// is [`crate::traits::StoreError::Conflict`] and changes nothing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Adoption {
+    pub operator: OperatorId,
+    pub operator_epoch: u64,
+    pub authority: Authority,
+    pub expected: Revisions,
+    pub expected_driver_epoch: u64,
+    pub open: Option<(TransitionId, TransitionPhase)>,
+    pub granted: std::collections::BTreeSet<crate::traits::PrincipalRef>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SwitchCommit {
     pub transition: TransitionId,
@@ -391,7 +425,8 @@ pub struct SwitchCommit {
 }
 
 /// A switch step for `swarm` at `at`. `operation` is `None` only for a commit or an
-/// offline downgrade, whose operation travels in its lifecycle write.
+/// offline downgrade, whose operation travels in its lifecycle write, and for an
+/// adoption, which has none.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SwitchWrite {
     pub swarm: SwarmId,

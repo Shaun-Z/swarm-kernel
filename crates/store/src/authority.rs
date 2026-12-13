@@ -4,12 +4,15 @@
 //! half-present optional group or a missing row of a registered Swarm is
 //! [`StoreError::Corrupt`], so every caller refuses (fail closed).
 
+use std::collections::BTreeSet;
+
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use swarm_kernel_core::authority::{
-    AuthMethod, Authority, AuthorityRecord, Disposition, HandbackConsume, HandbackConsumption,
-    HandbackMeta, HandbackPart, HandbackRecord, ManifestItem, NativeMode, OFFLINE_ABORT_REASON,
-    OfflineDowngrade, Placement, Registration, Revisions, SettlementKind, SettlementRecord,
-    SwitchCommit, SwitchStep, SwitchWrite, TransitionDetail, TransitionPhase, TransitionRecord,
+    ADOPTED_ABORT_REASON, ADOPTED_EVENT, Adoption, AuthMethod, Authority, AuthorityRecord,
+    Disposition, HandbackConsume, HandbackConsumption, HandbackMeta, HandbackPart, HandbackRecord,
+    ManifestItem, NativeMode, OFFLINE_ABORT_REASON, OfflineDowngrade, Placement, Registration,
+    Revisions, SettlementKind, SettlementRecord, SwitchCommit, SwitchStep, SwitchWrite,
+    TransitionDetail, TransitionPhase, TransitionRecord, adopter_in,
 };
 use swarm_kernel_core::ids::{
     HandbackId, MAX_SAFE_INTEGER, OperationId, OperatorId, SwarmId, TransitionId,
@@ -385,6 +388,35 @@ impl AuthorityStore for SqliteStore {
         })
     }
 
+    fn previous_operator(&self, swarm: &SwarmId) -> Result<Option<OperatorId>, StoreError> {
+        self.read(|c| {
+            let adopted: Option<String> = c
+                .query_row(
+                    "SELECT detail FROM audit WHERE swarm = ?1 AND kind = ?2
+                     ORDER BY id DESC LIMIT 1",
+                    params![swarm.to_string(), ADOPTED_EVENT],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| sql_err(&e))?;
+            if let Some(detail) = adopted {
+                return Ok(adopter_in(&detail));
+            }
+            // The kernel is stopped when this runs: a scan of the registrations is fine.
+            let registered: Option<String> = c
+                .query_row(
+                    "SELECT principal FROM operations
+                     WHERE method = 'swarm.register' AND instr(CAST(result AS TEXT), ?1) > 0
+                     ORDER BY at, rowid LIMIT 1",
+                    [swarm.to_string()],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| sql_err(&e))?;
+            Ok(registered.and_then(|p| p.parse().ok()))
+        })
+    }
+
     fn manifest(&self, id: &TransitionId) -> Result<Vec<ManifestItem>, StoreError> {
         self.read(|c| manifest_rows(c, id, "", i64::MAX))
     }
@@ -395,6 +427,20 @@ impl AuthorityStore for SqliteStore {
         id: &HandbackId,
     ) -> Result<Option<HandbackMeta>, StoreError> {
         self.read(|c| handback_in(c, swarm, id))
+    }
+
+    fn handbacks_of(&self, swarm: &SwarmId) -> Result<Vec<HandbackId>, StoreError> {
+        self.read(|c| {
+            let mut stmt = c
+                .prepare(
+                    "SELECT handback_id FROM handbacks WHERE swarm_id = ?1 ORDER BY rowid DESC",
+                )
+                .map_err(|e| sql_err(&e))?;
+            let rows = stmt
+                .query_map([swarm.to_string()], |r| r.get::<_, String>(0))
+                .map_err(|e| sql_err(&e))?;
+            rows.map(|r| parse(&r.map_err(|e| sql_err(&e))?)).collect()
+        })
     }
 
     fn handback_items(
@@ -866,6 +912,71 @@ fn offline_in(
     Ok(())
 }
 
+/// The offline adoption (SPEC §12.6): the compare-and-set, then the scopes, the
+/// transition and the attempt counter. No authority, revision or epoch changes.
+fn adopt_in(
+    tx: &Transaction<'_>,
+    faults: &dyn FaultInjector,
+    w: &SwitchWrite,
+    a: &Adoption,
+) -> Result<(), StoreError> {
+    let current = read(tx, &w.swarm)?.ok_or(StoreError::Conflict)?;
+    let open = current
+        .transition
+        .as_ref()
+        .map(|t| (t.transition_id, t.phase));
+    if current.authority != a.authority
+        || revisions_of(tx, &current)? != a.expected
+        || current.driver_epoch != a.expected_driver_epoch
+        || open != a.open
+    {
+        return Err(StoreError::Conflict);
+    }
+    crate::operator::check_operator(tx, &a.operator, a.operator_epoch)?;
+    let swarm = w.swarm.to_string();
+    let held: bool = tx
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM principals p CROSS JOIN grants g
+                 ON g.principal = p.principal_id AND g.swarm_id = ?1
+               WHERE p.kind = 'operator' AND p.revoked = 0)",
+            [&swarm],
+            |r| r.get(0),
+        )
+        .map_err(|e| sql_err(&e))?;
+    let operator = a.operator.to_string();
+    let live: BTreeSet<String> = tx
+        .prepare("SELECT principal_id FROM principals WHERE operator = ?1 AND revoked = 0")
+        .map_err(|e| sql_err(&e))?
+        .query_map([&operator], |r| r.get(0))
+        .map_err(|e| sql_err(&e))?
+        .collect::<Result<_, _>>()
+        .map_err(|e| sql_err(&e))?;
+    let granted: BTreeSet<String> = a.granted.iter().map(ToString::to_string).collect();
+    if held || live != granted {
+        return Err(StoreError::Conflict);
+    }
+    faults.check(points::SWITCH_AFTER_CAS)?;
+    for who in std::iter::once(&operator).chain(&granted) {
+        tx.execute(
+            "INSERT OR IGNORE INTO grants (principal, swarm_id) VALUES (?1, ?2)",
+            params![who, swarm],
+        )
+        .map_err(|e| sql_err(&e))?;
+    }
+    if let Some((id, _)) = &a.open {
+        open_detail(tx, &w.swarm, id)?;
+        close_transition(
+            tx,
+            id,
+            TransitionPhase::Aborted,
+            w.at,
+            Some(ADOPTED_ABORT_REASON),
+        )?;
+    }
+    // The passphrase was verified: the attempt counter resets, as for a grant.
+    crate::operator::reset_attempts(tx)
+}
+
 fn switch_in(
     tx: &Transaction<'_>,
     faults: &dyn FaultInjector,
@@ -943,6 +1054,7 @@ fn switch_in(
         }
         SwitchStep::Commit(c) => commit_in(tx, faults, w, c)?,
         SwitchStep::Offline(o) => offline_in(tx, faults, w, o)?,
+        SwitchStep::Adopt(a) => adopt_in(tx, faults, w, a)?,
     }
     faults.check(points::SWITCH_AFTER_ROWS)?;
     for event in &w.audit {

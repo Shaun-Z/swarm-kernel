@@ -42,6 +42,11 @@ pub enum Command {
         request: PathBuf,
         receipt: PathBuf,
     },
+    /// `swarm adopt` (SPEC §12.6): the offline adoption.
+    Adopt {
+        operator: String,
+        swarm: String,
+    },
     /// `swarm receipt show` (SPEC §12.5).
     ReceiptShow {
         receipt_id: String,
@@ -96,6 +101,7 @@ pub fn parse(args: &[String]) -> Result<Invocation, String> {
         },
         "swarm" => match words.split_first() {
             Some((&"downgrade", opts)) => (Some("downgrade"), opts),
+            Some((&"adopt", opts)) => (Some("adopt"), opts),
             Some((&"receipt", rest)) => match rest.split_first() {
                 Some((&"show", opts)) => (Some("receipt show"), opts),
                 Some((&"consume", opts)) => (Some("receipt consume"), opts),
@@ -218,6 +224,13 @@ pub fn parse(args: &[String]) -> Result<Invocation, String> {
             Command::Downgrade {
                 request: get("--request").ok_or("--request is required")?.into(),
                 receipt: get("--receipt").ok_or("--receipt is required")?.into(),
+            }
+        }
+        ("swarm", Some("adopt")) => {
+            allow(&["--operator", "--swarm"])?;
+            Command::Adopt {
+                operator: get("--operator").ok_or("--operator is required")?,
+                swarm: get("--swarm").ok_or("--swarm is required")?,
             }
         }
         ("swarm", Some("receipt show")) => {
@@ -351,6 +364,15 @@ mod tests {
             }
         );
         assert_eq!(
+            p(&["swarm", "adopt", "--operator", "op_x", "--swarm", "swarm_x"])
+                .unwrap()
+                .command,
+            Command::Adopt {
+                operator: "op_x".into(),
+                swarm: "swarm_x".into()
+            }
+        );
+        assert_eq!(
             p(&["swarm", "receipt", "show", "--receipt-id", "hbk_x"])
                 .unwrap()
                 .command,
@@ -447,6 +469,18 @@ mod tests {
             &["principal", "list", "--new-recovery-code"],
             &["swarm"],
             &["swarm", "upgrade"],
+            &["swarm", "adopt", "--operator", "op_x"],
+            &["swarm", "adopt", "--swarm", "swarm_x"],
+            &[
+                "swarm",
+                "adopt",
+                "--operator",
+                "op_x",
+                "--swarm",
+                "swarm_x",
+                "--request",
+                "/r",
+            ],
             &["swarm", "downgrade", "--request", "/r"],
             &["swarm", "downgrade", "--receipt", "/c"],
             &[

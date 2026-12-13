@@ -115,6 +115,9 @@
         },
         "last_transition": {
           "$ref": "#/$defs/transition_view"
+        },
+        "last_handback": {
+          "$ref": "#/$defs/handback_ref"
         }
       },
       "required": [
@@ -869,6 +872,22 @@
       ],
       "additionalProperties": false
     },
+    "handback_ref": {
+      "type": "object",
+      "properties": {
+        "handback_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/handback_id"
+        },
+        "handback_digest": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/digest"
+        }
+      },
+      "required": [
+        "handback_id",
+        "handback_digest"
+      ],
+      "additionalProperties": false
+    },
     "handback_header": {
       "type": "object",
       "properties": {
@@ -1418,6 +1437,111 @@
         "swarm_id",
         "operation_id",
         "handback_digest"
+      ],
+      "additionalProperties": false
+    },
+    "adopt_record": {
+      "x-since": "0.3",
+      "description": "Not a wire result. What `swarm adopt` prints (SPEC §12.6). With `adopted: false` the operator already had the Swarm, nothing changed, and `previous_operator`, `granted`, `closed_transition` and `adopted_at_ms` are absent. `previous_operator` is absent when the store no longer names it; it is information only.",
+      "type": "object",
+      "properties": {
+        "format": {
+          "const": 1
+        },
+        "adopted": {
+          "type": "boolean"
+        },
+        "swarm_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/swarm_id"
+        },
+        "operator": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/operator_id"
+        },
+        "previous_operator": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/operator_id"
+        },
+        "granted": {
+          "description": "The live drivers and observers under `operator`, which got the Swarm too.",
+          "type": "array",
+          "items": {
+            "anyOf": [
+              {
+                "$ref": "urn:swarm-kernel:0.1:common#/$defs/driver_id"
+              },
+              {
+                "$ref": "urn:swarm-kernel:0.1:common#/$defs/observer_id"
+              }
+            ]
+          },
+          "uniqueItems": true
+        },
+        "authority": {
+          "enum": [
+            "native",
+            "kernel"
+          ]
+        },
+        "mode_revision": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+        },
+        "policy_revision": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+        },
+        "lineage_revision": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+        },
+        "placement_revision": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+        },
+        "driver_epoch": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+        },
+        "closed_transition": {
+          "description": "The transition that was open and is now `aborted` with reason `operator_adopted`; `phase` is the phase it was in and `operation_id` the one of its `swarm.mode.begin`.",
+          "type": "object",
+          "properties": {
+            "transition_id": {
+              "$ref": "urn:swarm-kernel:0.1:common#/$defs/transition_id"
+            },
+            "to": {
+              "enum": [
+                "native",
+                "kernel"
+              ]
+            },
+            "phase": {
+              "enum": [
+                "fencing_in",
+                "draining_out"
+              ]
+            },
+            "operation_id": {
+              "$ref": "urn:swarm-kernel:0.1:common#/$defs/operation_id"
+            }
+          },
+          "required": [
+            "transition_id",
+            "to",
+            "phase",
+            "operation_id"
+          ],
+          "additionalProperties": false
+        },
+        "adopted_at_ms": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/timestamp_ms"
+        }
+      },
+      "required": [
+        "format",
+        "adopted",
+        "swarm_id",
+        "operator",
+        "authority",
+        "mode_revision",
+        "policy_revision",
+        "lineage_revision",
+        "placement_revision",
+        "driver_epoch"
       ],
       "additionalProperties": false
     },

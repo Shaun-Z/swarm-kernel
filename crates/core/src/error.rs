@@ -118,6 +118,8 @@ pub enum Reason {
     OperationConflict,
     DepthExceeded,
     AcceptDuplicateRequired,
+    /// Only `swarm adopt` (SPEC §12.6): a live operator has the Swarm.
+    OperatorLive,
     SelfTarget,
     GeneratedMemberInPolicy,
     PlanIncomplete,
@@ -126,7 +128,7 @@ pub enum Reason {
 }
 
 impl Reason {
-    pub const ALL: [Reason; 42] = [
+    pub const ALL: [Reason; 43] = [
         Reason::ApprovalRequired,
         Reason::NotLive,
         Reason::NotGranted,
@@ -164,6 +166,7 @@ impl Reason {
         Reason::OperationConflict,
         Reason::DepthExceeded,
         Reason::AcceptDuplicateRequired,
+        Reason::OperatorLive,
         Reason::SelfTarget,
         Reason::GeneratedMemberInPolicy,
         Reason::PlanIncomplete,
@@ -210,6 +213,7 @@ impl Reason {
             Reason::OperationConflict => "operation_conflict",
             Reason::DepthExceeded => "depth_exceeded",
             Reason::AcceptDuplicateRequired => "accept_duplicate_required",
+            Reason::OperatorLive => "operator_live",
             Reason::SelfTarget => "self_target",
             Reason::GeneratedMemberInPolicy => "generated_member_in_policy",
             Reason::PlanIncomplete => "plan_incomplete",

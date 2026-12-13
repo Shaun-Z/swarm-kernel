@@ -506,6 +506,10 @@ pub trait AuthorityStore {
     /// Writes one switch step in one transaction; [`StoreError::Conflict`] when a
     /// compared value changed or the transition is not open.
     fn switch(&mut self, write: crate::authority::SwitchWrite) -> Result<(), StoreError>;
+    /// Who had the Swarm before an adoption (SPEC §12.6): the adopter of its last
+    /// `swarm.adopted` audit event, otherwise the principal of the `swarm.register`
+    /// that created it. `None` when neither names an operator. Information only.
+    fn previous_operator(&self, swarm: &SwarmId) -> Result<Option<OperatorId>, StoreError>;
     /// The manifest a `to: native` switch froze at begin, by `item_ref`.
     fn manifest(
         &self,
@@ -536,6 +540,9 @@ pub trait AuthorityStore {
         swarm: &SwarmId,
         id: &crate::ids::HandbackId,
     ) -> Result<Option<crate::authority::HandbackMeta>, StoreError>;
+    /// The hand-back records of `swarm`. A store may return the newest first to keep
+    /// the search short, but no caller relies on the order.
+    fn handbacks_of(&self, swarm: &SwarmId) -> Result<Vec<crate::ids::HandbackId>, StoreError>;
     /// Up to `limit` canonical items of `part` of record `id` from position `from`,
     /// in order (`header` and `policy` have exactly one, at 0).
     fn handback_items(

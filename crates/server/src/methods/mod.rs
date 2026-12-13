@@ -1,6 +1,7 @@
 //! Method handlers, one file per family. Each returns the `result` object and the
 //! events committed with it.
 
+pub(crate) mod adopt;
 pub(crate) mod authority;
 mod control;
 mod downgrade;

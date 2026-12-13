@@ -8,7 +8,7 @@ Basis: ADR `.forge/adr/261212-104500-*.md` §2, the design in #2069 §3, SPEC §
 - `swarm-kernel swarm adopt` gives a Swarm that has no live operator to another live operator. The kernel must be stopped, and the adopter enters their passphrase at the terminal.
 - It is one interactive command. It shows the current state, asks for the passphrase, and commits only if the store still has the state it showed.
 - One transaction grants the scope, aborts an open switch and writes the audit events. The authority and all revisions stay the same.
-- No request file, receipt, `operation_id`, store migration, wire method or new crate. `operation.lookup` is unchanged.
+- No request file, receipt, `operation_id`, store migration, wire method or new crate. `operation.lookup` is unchanged. `swarm.mode.get` gains one optional field, `last_handback` (§4).
 
 ## 1. SPEC §12.2 and §12.3
 
@@ -64,7 +64,7 @@ Checked in the code at d92b4dc. Three statements in production code add a scope:
 >
 > **After a crash or a lost reply,** the state is the answer: run the same command again. Either nothing was committed and it asks again, or the operator already has the Swarm.
 >
-> **Sessions.** Sessions stay bound to the Driver that bound them (§7.1). When that Driver was revoked with its operator, no other Driver can attest or lease for them. On a `native` Swarm the new Driver binds again. On a `kernel` Swarm, a member becomes reachable again only through a lifecycle intent that the new Driver completes, or through a downgrade (§12.5) and a new switch, whose commit imports the sessions.
+> **Sessions.** Sessions stay bound to the Driver that bound them (§7.1). When that Driver was revoked with its operator, no other Driver can attest or lease for them. On a `native` Swarm the new Driver binds again. On a `kernel` Swarm, a member becomes reachable again only through a lifecycle intent that the new Driver completes, or through a hand-back and a new switch, whose commit binds the sessions to the new Driver. The recommended recovery is the ordinary online hand-back (§14.9): start `serve`, attach the new Driver, and let the new operator begin and commit the transition to `native`. It needs nothing from the revoked Driver: what is still queued for its sessions keeps the drain open until the deadline, and the commit then settles it. The offline downgrade (§12.5) is for a kernel that cannot run.
 
 The `principal` commands need no lock, so another terminal can still revoke or rotate the adopter while the passphrase prompt is open. Step 4 checks this again.
 
@@ -117,32 +117,47 @@ An adopter never continues the old transition. Its manifest, barrier evidence an
 
 ## 4. What the plugin relies on
 
-For integration-dev; not part of the kernel change. Today every step after `requested` requires the operator that began (`server/primary/transition.ts`, `fence-store.ts` `foreign_operator`), so a fence from before the adoption stays closed.
+For integration-dev; the only kernel part is `last_handback`. Today every step after `requested` requires the operator that began (`server/primary/transition.ts`, `fence-store.ts` `foreign_operator`), so a fence from before the adoption stays closed.
 
-1. The plugin connects as the current operator and reads `swarm.mode.get`. A successful read by an operator that is not the one in the fence proves the adoption (§1, invariant).
-2. Then it decides from the record:
+The plugin connects as the current operator and reads `swarm.mode.get`. A successful read by an operator that is not the one in the fence proves the adoption (§1, invariant). Then it compares its saved begin with the record (#2659, #2671):
 
-| `swarm.mode.get` | Meaning |
-|---|---|
-| No open transition, `authority` and `mode_revision` as saved at begin | The old begin was aborted or never arrived. The plugin may finish its local cancel and bind the fence to the current operator |
-| The last committed transition has the begin's `operation_id` | The old switch had committed before the adoption. The plugin reconciles that commit |
-| An open transition | The current operator began it. It is not the plugin's old one |
-| Anything else | Admission stays closed |
+- `M` is the `mode_revision` saved at that begin.
+- "Ours" means that `last_transition` has the begin's `operation_id`, and its `transition_id` if the plugin saved one.
+
+| Saved begin | `authority` | `mode_revision` | `last_transition` | Meaning | Plugin |
+|---|---|---|---|---|---|
+| Cutover | `native` | M | not ours | Aborted, or never arrived | Cancel locally, bind the fence to the current operator |
+| Cutover | `kernel` | M+1 | ours | Committed | Reconcile the cutover |
+| Cutover | `native` | M+2 | ours | Committed, then downgraded offline | Read the record that `last_handback` names. It must be offline, with `mode_revision` before = M+1 and after = M+2 |
+| Hand-back | `kernel` | M | not ours | Aborted, or never arrived | Cancel locally, bind the fence to the current operator |
+| Hand-back | `native` | M+1 | ours | Committed online | Read the record that `last_handback` names, reconcile the hand-back |
+| Hand-back | `native` | M+1 | not ours | Aborted or never arrived, then downgraded offline | Read the record that `last_handback` names. It must be offline, with before = M and after = M+1 |
+
+- The operation ID alone is not enough: an offline downgrade is not a transition, so `last_transition` still shows the cutover before it.
+- A fence without a saved begin (`stable`, kernel-primary) whose Swarm was then downgraded is handled as the last row, with the saved revision as M.
+- While a transition is open, no row applies. The current operator began it; it is not the plugin's old one.
+- Anything else: admission stays closed.
+
+**`last_handback`** (Lead #2661) is an optional field of the `swarm.mode.get` result: `{handback_id, handback_digest}` of the record that made the Swarm `native`. Without it, the plugin cannot find the record when it lost the commit's reply or when the downgrade was offline. The kernel chooses the record by its `mode_revision` after, never by time. `last_transition` follows `mode_revision` too (P3-28). The flag `offline` and both revisions come from the record's header, which the operator reads.
 
 This also works after several adoptions. The plugin needs a new Driver and Observer under the current operator. `worker_generation` must still be at least the kernel's stored value, so the host keeps its counter. An open Shadow window still names the revoked Observer; opening a new window closes it (§13.3).
 
 ## 5. Recovery in practice
 
-For the docs:
+For the docs (Lead #2661):
 
 1. Stop `serve`.
 2. `principal create --kind operator`, then `operator passphrase set`.
 3. `principal create --kind driver --operator …`, and the same for an observer.
 4. `swarm adopt`.
-5. For a `kernel` Swarm: `swarm downgrade` while the kernel is still stopped. The adoption record shows the revisions its request needs.
-6. Start `serve`, let the plugin finish the hand-back, and switch again when wanted.
+5. Start `serve` and connect the plugin with the new credentials.
+6. For a `kernel` Swarm: hand it back from the plugin, as any other hand-back, under the new operator. Then switch again when wanted. That switch binds the same native sessions to the new Driver.
 
-The sessions are not moved to another Driver, because the kernel cannot check that it really holds those native sessions.
+`swarm downgrade` (§12.5) replaces steps 5 and 6 only if the kernel cannot run.
+
+**Why the online hand-back works.** The begin, the drain and the commit toward `native` check neither the Driver that bound the sessions nor whether one is attached. The new Driver is offered no message for a session of the revoked Driver, so queued messages keep the drain open until `drain_deadline_ms`; the commit then ends them. A short `drain_timeout_ms` is enough. Open intents do go to the new Driver, also a `create`, `reset` or `rebind` from before the adoption. The test `the_recovery_is_a_hand_back_and_a_new_switch` covers the path on both stores.
+
+The sessions are not moved to another Driver without a switch, because the kernel cannot check that it really holds those native sessions.
 
 ## 6. Threat entry ATK-044
 
@@ -168,4 +183,5 @@ Cross-references: ATK-024 (a new credential does not by itself give access to ol
 2. No `operation_id`, stored operation or receipt; `operation.lookup` is unchanged.
 3. The invariant of §1 is stated in the SPEC and tested. The plugin relies on it.
 4. The new reason `operator_live`.
-5. Sessions stay with the revoked Driver; the docs recommend adopt, downgrade, switch.
+5. Sessions stay with the revoked Driver. The docs recommend: adopt, start the kernel, hand back online, switch again. The offline downgrade is only for a kernel that cannot run (changed by #2661).
+6. `swarm.mode.get` gains `last_handback` (#2661).

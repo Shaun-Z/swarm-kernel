@@ -414,7 +414,7 @@ impl<S: Store> Service<S> {
     // ------------------------------------------------------------ receipts
 
     /// The stored header of record `id` and its metadata, whatever its Swarm.
-    fn local_handback(
+    pub(super) fn local_handback(
         &self,
         id: &HandbackId,
     ) -> Result<(HandbackHeaderWire, HandbackMeta), KernelError> {

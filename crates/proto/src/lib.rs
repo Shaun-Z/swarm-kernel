@@ -2,6 +2,7 @@
 //! `kernel/protocol/SPEC.md`). No sockets: transports feed bytes into [`frame`] and
 //! act on what [`envelope`] decodes.
 
+pub mod adopt;
 pub mod authority;
 pub mod b64;
 pub mod canonical;

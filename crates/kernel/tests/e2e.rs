@@ -941,4 +941,64 @@ mod tests {
             "no socket in the home"
         );
     }
+
+    /// `swarm adopt` (SPEC §12.6) refuses with `kernel_running` while `serve` runs. With
+    /// the kernel stopped, the operator that has the Swarm gets the current state, and
+    /// another or a revoked one is refused; none of them is asked for a passphrase
+    /// (the prompt would wait on a developer's terminal, so `adopt_cli.rs` covers it).
+    /// `principal revoke` names the command on stderr when it leaves a Swarm without an
+    /// operator.
+    #[test]
+    fn offline_adoption_needs_the_kernel_stopped() {
+        let home = Home::new(None);
+        let kernel = home.serve();
+        let s = setup(&home);
+        let run = |args: &[&str]| {
+            let out = Command::new(BIN)
+                .arg("--home")
+                .arg(&home.path)
+                .args(args)
+                .env("XDG_RUNTIME_DIR", &home.root)
+                .stdin(Stdio::null())
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+            let stdout = serde_json::from_slice(&out.stdout).unwrap_or(Value::Null);
+            (out.status.success(), stderr, stdout)
+        };
+        let adopt = |op: &str| run(&["swarm", "adopt", "--operator", op, "--swarm", &s.swarm]);
+        let (next, _) = home.principal("operator", None);
+        let (ok, stderr, out) = adopt(&next);
+        assert!(!ok && stderr.contains("kernel_running"), "{stderr}");
+        assert_eq!(out, Value::Null);
+        drop(kernel);
+
+        // The other way round: `serve` does not start while the lock is held, as the
+        // command holds it until it exits. The plugin relies on this after an adoption.
+        let held = swarm_kernel::home::lock(&home.path, true).unwrap();
+        assert!(matches!(held, swarm_kernel::home::LockState::Held(_)));
+        let (ok, stderr, _) = run(&["serve"]);
+        assert!(!ok && stderr.contains("another instance holds"), "{stderr}");
+        drop(held);
+
+        let (ok, stderr, _) = adopt(&next);
+        assert!(!ok && stderr.contains("operator_live"), "{stderr}");
+        let (ok, stderr, out) = adopt(&s.op_id);
+        assert!(ok && stderr.contains("nothing was changed"), "{stderr}");
+        assert_eq!(
+            (&out["adopted"], &out["swarm_id"]),
+            (&json!(false), &json!(s.swarm))
+        );
+        assert_eq!(out["policy_revision"], json!(1));
+        let (ok, stderr, _) = run(&["principal", "revoke", "--id", &s.driver_id]);
+        assert!(ok && !stderr.contains("swarm adopt"), "{stderr}");
+        let (ok, stderr, out) = run(&["principal", "revoke", "--id", &s.op_id]);
+        assert!(
+            ok && stderr.contains("swarm-kernel swarm adopt"),
+            "{stderr}"
+        );
+        assert_eq!(out["orphaned_swarms"], json!([s.swarm]));
+        let (ok, stderr, _) = adopt(&s.op_id);
+        assert!(!ok && stderr.contains("forbidden"), "{stderr}");
+    }
 }

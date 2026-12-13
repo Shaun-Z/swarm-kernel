@@ -8,9 +8,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use swarm_kernel_core::authority::{
-    Authority, AuthorityRecord, HandbackConsume, HandbackMeta, HandbackPart, HandbackRecord,
-    ManifestItem, OFFLINE_ABORT_REASON, Registration, Revisions, SettlementRecord, SwitchStep,
-    SwitchWrite, TransitionDetail, TransitionPhase, TransitionRecord,
+    ADOPTED_ABORT_REASON, ADOPTED_EVENT, Authority, AuthorityRecord, HandbackConsume, HandbackMeta,
+    HandbackPart, HandbackRecord, ManifestItem, OFFLINE_ABORT_REASON, Registration, Revisions,
+    SettlementRecord, SwitchStep, SwitchWrite, TransitionDetail, TransitionPhase, TransitionRecord,
+    adopter_in,
 };
 use swarm_kernel_core::delivery::{DeliveryState, DeliveryStatus, lease_open_after};
 use swarm_kernel_core::fingerprint::Fingerprint;
@@ -796,6 +797,29 @@ impl AuthorityStore for MemoryStore {
         Ok(u64::try_from(n).unwrap_or(u64::MAX))
     }
 
+    fn previous_operator(&self, swarm: &SwarmId) -> Result<Option<OperatorId>, StoreError> {
+        let t = self.read()?;
+        let adopted = t
+            .audit
+            .iter()
+            .rev()
+            .find(|r| r.swarm == Some(*swarm) && r.event.kind == ADOPTED_EVENT);
+        if let Some(row) = adopted {
+            return Ok(adopter_in(&row.event.detail));
+        }
+        let id = swarm.to_string();
+        Ok(t.operations
+            .values()
+            .filter(|o| {
+                o.key.method == "swarm.register" && String::from_utf8_lossy(&o.result).contains(&id)
+            })
+            .min_by_key(|o| o.at)
+            .and_then(|o| match o.key.principal {
+                PrincipalRef::Operator(op) => Some(op),
+                _ => None,
+            }))
+    }
+
     fn manifest(&self, id: &TransitionId) -> Result<Vec<ManifestItem>, StoreError> {
         Ok(self
             .read()?
@@ -817,6 +841,17 @@ impl AuthorityStore for MemoryStore {
             .get(id)
             .filter(|h| h.meta.swarm == *swarm)
             .map(|h| h.meta.clone()))
+    }
+
+    /// In ID order: no caller may rely on the order of the list.
+    fn handbacks_of(&self, swarm: &SwarmId) -> Result<Vec<HandbackId>, StoreError> {
+        Ok(self
+            .read()?
+            .handbacks
+            .values()
+            .filter(|h| h.meta.swarm == *swarm)
+            .map(|h| h.meta.handback_id)
+            .collect())
     }
 
     fn handback_items(
@@ -1056,6 +1091,52 @@ fn switch_in(t: &mut Tables, w: &SwitchWrite) -> Result<(), StoreError> {
                 return Err(StoreError::Conflict);
             }
             authority_of(t, &w.swarm)?.ok_or(StoreError::Conflict)?;
+        }
+        SwitchStep::Adopt(a) => {
+            // SPEC §12.6: as the SQLite `adopt_in`.
+            let current = authority_of(t, &w.swarm)?.ok_or(StoreError::Conflict)?;
+            let open = current
+                .transition
+                .as_ref()
+                .map(|x| (x.transition_id, x.phase));
+            let held = t.principals.iter().any(|(id, p)| {
+                matches!(id, PrincipalRef::Operator(_))
+                    && !p.revoked
+                    && t.grants.contains(&(*id, w.swarm))
+            });
+            let live: BTreeSet<PrincipalRef> = t
+                .principals
+                .iter()
+                .filter(|(_, p)| !p.revoked && p.operator == Some(a.operator))
+                .map(|(id, _)| *id)
+                .collect();
+            if current.authority != a.authority
+                || revisions_of(t, &current) != a.expected
+                || current.driver_epoch != a.expected_driver_epoch
+                || open != a.open
+                || held
+                || live != a.granted
+            {
+                return Err(StoreError::Conflict);
+            }
+            check_operator(t, &a.operator, a.operator_epoch)?;
+            t.grants
+                .insert((PrincipalRef::Operator(a.operator), w.swarm));
+            for id in &a.granted {
+                t.grants.insert((*id, w.swarm));
+            }
+            if let Some((id, _)) = &a.open {
+                open_detail(t, &w.swarm, id)?;
+                close_switch(
+                    t,
+                    &w.swarm,
+                    id,
+                    TransitionPhase::Aborted,
+                    w.at,
+                    Some(ADOPTED_ABORT_REASON.to_owned()),
+                )?;
+            }
+            t.attempts = Attempts::default();
         }
     }
     for event in &w.audit {

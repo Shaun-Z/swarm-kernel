@@ -2,6 +2,7 @@
 //! logic can be tested without a process or a real terminal. Only `main.rs` and
 //! the crate's own tests use it.
 
+pub mod adopt;
 pub mod cli;
 pub mod config;
 pub mod downgrade;

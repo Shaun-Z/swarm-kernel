@@ -1,0 +1,228 @@
+//! `swarm-kernel swarm adopt` command logic (SPEC §12.6) against a real SQLite store,
+//! with a scripted terminal in place of `/dev/tty` and real passphrases. The store's
+//! rules are tested on both backends in the testkit (`adopt.rs`).
+
+#![cfg(unix)]
+
+#[cfg(test)]
+mod tests {
+    use std::collections::VecDeque;
+
+    use serde_json::{Value, json};
+    use swarm_kernel::adopt;
+    use swarm_kernel::operator::{self, VERIFICATION_FAILED};
+    use swarm_kernel::terminal::{Secret, Terminal, TerminalError, read_line};
+    use swarm_kernel_core::ids::{OperatorId, SwarmId};
+    use swarm_kernel_core::operator::OperatorStore;
+    use swarm_kernel_core::traits::{
+        PrincipalRef, PrincipalStore, RandomError, RandomSource, WallMs,
+    };
+    use swarm_kernel_server::auth;
+    use swarm_kernel_store::SqliteStore;
+    use swarm_kernel_testkit::harness::Harness;
+    use swarm_kernel_testkit::vectors::authority_harness;
+
+    const SWARM: &str = "swarm_0123456789ABCDEFGHJKMNPQRS";
+    /// Registered the Swarm; revoked in most tests.
+    const FIRST: &str = "op_0123456789ABCDEFGHJKMNPQRS";
+    const NEXT: &str = "op_1123456789ABCDEFGHJKMNPQRS";
+    const PASS: &str = "correct horse battery staple";
+    const NOW: u64 = 1_700_000_000_000;
+
+    /// Typed lines in order; records everything shown and how many secrets were read.
+    struct Script {
+        lines: VecDeque<Vec<u8>>,
+        shown: String,
+        reads: usize,
+    }
+
+    impl Script {
+        fn new(lines: &[&str]) -> Self {
+            Self {
+                lines: lines
+                    .iter()
+                    .map(|l| format!("{l}\n").into_bytes())
+                    .collect(),
+                shown: String::new(),
+                reads: 0,
+            }
+        }
+    }
+
+    impl Terminal for Script {
+        fn show(&mut self, text: &str) -> Result<(), TerminalError> {
+            self.shown.push_str(text);
+            Ok(())
+        }
+
+        fn secret(&mut self, _prompt: &str) -> Result<Secret, TerminalError> {
+            self.reads = self.reads.saturating_add(1);
+            let line = self.lines.pop_front().ok_or(TerminalError::Cancelled)?;
+            let mut it = line.into_iter();
+            read_line(|| Ok(it.next()))
+        }
+    }
+
+    struct Seq(std::sync::atomic::AtomicU8);
+
+    impl RandomSource for Seq {
+        fn fill(&self, buf: &mut [u8]) -> Result<(), RandomError> {
+            let n = self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            buf.fill(n);
+            Ok(())
+        }
+    }
+
+    fn next() -> OperatorId {
+        NEXT.parse().unwrap()
+    }
+
+    fn swarm() -> SwarmId {
+        SWARM.parse().unwrap()
+    }
+
+    fn revoke(h: &mut Harness<SqliteStore>, op: &str) {
+        let id = PrincipalRef::Operator(op.parse().unwrap());
+        auth::revoke_principal(h.service.store_mut(), &id, WallMs(NOW)).unwrap();
+    }
+
+    /// A `kernel` Swarm of the live `FIRST`, and `NEXT` with a real passphrase.
+    fn harness() -> Harness<SqliteStore> {
+        let fixture = json!({
+            "policy": {
+                "format": 1,
+                "orchestrator_member_id": "lead",
+                "roles": [{"role_id": "orchestrator"}],
+                "members": [{"member_id": "lead", "role_id": "orchestrator", "provider": "claude"}],
+                "concurrency": {"per_provider": {}, "expiry_minutes": 30}
+            },
+            "authority": {SWARM: {"authority": "kernel", "native_mode": "off", "mode_revision": 1}},
+            "principals": {
+                "first": {"kind": "operator", "id": FIRST, "scopes": [SWARM]},
+                "next": {"kind": "operator", "id": NEXT, "scopes": []}}
+        });
+        let mut h = authority_harness::<SqliteStore>(&fixture).unwrap();
+        let mut t = Script::new(&[PASS, PASS]);
+        let random = Seq(std::sync::atomic::AtomicU8::new(1));
+        let store = h.service.store_mut();
+        operator::set(store, &mut t, &random, &next(), WallMs(NOW)).unwrap();
+        h
+    }
+
+    fn run(h: &mut Harness<SqliteStore>, t: &mut Script, at: u64) -> Result<Value, String> {
+        adopt::adopt(&mut h.service, t, next(), &swarm(), WallMs(at))
+            .map(|record| serde_json::to_value(record).unwrap())
+    }
+
+    fn has_swarm(h: &Harness<SqliteStore>) -> bool {
+        h.service
+            .store()
+            .principal(&PrincipalRef::Operator(next()))
+            .unwrap()
+            .unwrap()
+            .scopes
+            .contains(&swarm())
+    }
+
+    fn failures(h: &Harness<SqliteStore>) -> u32 {
+        h.service.store().attempts().unwrap().failures
+    }
+
+    /// The human sees what is compared and who had the Swarm, types the passphrase, and
+    /// the failure count resets. The next run asks for nothing.
+    #[test]
+    fn the_right_passphrase_adopts_once() {
+        let mut h = harness();
+        revoke(&mut h, FIRST);
+        let mut t = Script::new(&["not the passphrase"]);
+        assert_eq!(run(&mut h, &mut t, NOW).unwrap_err(), VERIFICATION_FAILED);
+        assert_eq!((failures(&h), has_swarm(&h)), (1, false));
+        let audit = h.service.store().delivery_snapshot().unwrap();
+        assert!(audit.contains("command swarm adopt"));
+        assert!(!audit.contains("swarm.adopted"));
+
+        let mut t = Script::new(&[PASS]);
+        let record = run(&mut h, &mut t, NOW).unwrap();
+        assert_eq!(record["adopted"], json!(true));
+        assert_eq!((t.reads, failures(&h), has_swarm(&h)), (1, 0, true));
+        for line in [
+            SWARM,
+            NEXT,
+            "\"fixture-team\"",
+            "earlier operator:      unknown",
+            "authority:             kernel",
+            "mode_revision:         1",
+            "policy_revision:       1",
+            "driver_epoch:          0",
+            "open transition:       none",
+        ] {
+            assert!(t.shown.contains(line), "{line}: {}", t.shown);
+        }
+        assert!(!t.shown.contains(PASS));
+
+        let mut t = Script::new(&[]);
+        let again = run(&mut h, &mut t, NOW).unwrap();
+        assert_eq!(again["adopted"], json!(false));
+        assert_eq!((t.reads, t.shown.as_str()), (0, ""));
+    }
+
+    /// Past the free attempts the next one waits, and the backoff comes before the
+    /// passphrase is read. It is the same counter as every other command's.
+    #[test]
+    fn wrong_passphrases_run_into_the_backoff() {
+        let mut h = harness();
+        revoke(&mut h, FIRST);
+        for n in 1..=4u32 {
+            let mut t = Script::new(&["not the passphrase"]);
+            assert_eq!(run(&mut h, &mut t, NOW).unwrap_err(), VERIFICATION_FAILED);
+            assert_eq!(failures(&h), n);
+        }
+        let mut t = Script::new(&[PASS]);
+        let err = run(&mut h, &mut t, NOW).unwrap_err();
+        assert!(err.starts_with("backoff"), "{err}");
+        assert_eq!((t.reads, has_swarm(&h)), (0, false));
+        run(&mut h, &mut t, NOW.saturating_add(3_600_000)).unwrap();
+        assert!(has_swarm(&h));
+    }
+
+    /// A refusal comes before the summary and the passphrase; a cancelled prompt and an
+    /// operator without a passphrase adopt nothing.
+    #[test]
+    fn refusals_cost_no_attempt() {
+        let mut h = harness();
+        let before = h.service.store().delivery_snapshot().unwrap();
+        let mut t = Script::new(&[PASS]);
+        let err = run(&mut h, &mut t, NOW).unwrap_err();
+        assert_eq!(err, "conflict: operator_live");
+        assert_eq!((t.reads, t.shown.as_str(), failures(&h)), (0, "", 0));
+        assert_eq!(h.service.store().delivery_snapshot().unwrap(), before);
+
+        revoke(&mut h, FIRST);
+        let mut t = Script::new(&[]);
+        assert!(run(&mut h, &mut t, NOW).is_err());
+        assert_eq!((failures(&h), has_swarm(&h)), (0, false));
+
+        // Rotation deletes the passphrase.
+        let id = PrincipalRef::Operator(next());
+        let random = Seq(std::sync::atomic::AtomicU8::new(9));
+        auth::rotate_principal(h.service.store_mut(), &random, &id, WallMs(NOW)).unwrap();
+        let mut t = Script::new(&[PASS]);
+        assert_eq!(run(&mut h, &mut t, NOW).unwrap_err(), VERIFICATION_FAILED);
+        assert!(!has_swarm(&h));
+
+        revoke(&mut h, NEXT);
+        let mut t = Script::new(&[PASS]);
+        let err = run(&mut h, &mut t, NOW).unwrap_err();
+        assert!(err.starts_with("forbidden"), "{err}");
+        assert_eq!(t.reads, 0);
+    }
+
+    /// `operator approve` issues no grant for an adoption.
+    #[test]
+    fn operator_approve_refuses_an_adoption() {
+        let file = json!({"format": 1, "operator": NEXT, "kind": "operation",
+            "method": "swarm.adopt",
+            "params": {"swarm_id": SWARM, "operation_id": "op-a"}});
+        assert!(operator::parse_request(file.to_string().as_bytes()).is_err());
+    }
+}

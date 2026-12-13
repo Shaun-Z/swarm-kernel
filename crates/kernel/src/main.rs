@@ -100,6 +100,16 @@ fn run(inv: Invocation) -> Result<(), String> {
                     name(&id)
                 );
             }
+            // The way back, for the human who just did this (SPEC §12.2, §12.6).
+            if done.orphaned_count > 0 {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "swarm-kernel: {} Swarm(s) now have no operator and cannot be changed, \
+                     switched or downgraded. To give one to another operator, stop the kernel \
+                     and run: swarm-kernel swarm adopt --operator <op_id> --swarm <swarm_id>",
+                    done.orphaned_count
+                );
+            }
             Ok(())
         }
         Command::Create {
@@ -173,6 +183,9 @@ fn run(inv: Invocation) -> Result<(), String> {
         ),
         Command::Downgrade { request, receipt } => {
             downgrade(&home::resolve(inv.home.as_deref())?, &request, &receipt)
+        }
+        Command::Adopt { operator, swarm } => {
+            adopt(&home::resolve(inv.home.as_deref())?, &operator, &swarm)
         }
         Command::ReceiptShow { receipt_id } => {
             let home = home::resolve(inv.home.as_deref())?;
@@ -299,6 +312,75 @@ fn local_service(store: SqliteStore) -> Result<Service<SqliteStore>, String> {
     .map_err(|e| format!("service: {}", e.code().as_str()))
 }
 
+/// A service over `store` for the commands that run while the kernel is stopped: the
+/// persisted configuration and node identity, no transport.
+#[cfg(unix)]
+fn offline_service(home: &Path, mut store: SqliteStore) -> Result<Service<SqliteStore>, String> {
+    let mut settings = config::load(home, Config::new(NodeId::from_u128(0)))?;
+    let fresh = NodeId::generate(&os::OsRandom).map_err(|_| "the randomness source failed")?;
+    settings.config.node_id = store
+        .node_id(fresh)
+        .map_err(|_| "cannot read the node identity")?;
+    Service::new(
+        store,
+        Arc::new(os::SystemClock::new()),
+        Arc::new(os::OsRandom),
+        Arc::new(NoFaults),
+        settings.config,
+    )
+    .map_err(|e| format!("service: {}", e.code().as_str()))
+}
+
+/// `swarm adopt` is Unix-only, as `swarm downgrade`.
+#[cfg(not(unix))]
+fn adopt(_home: &Path, _operator: &str, _swarm: &str) -> Result<(), String> {
+    Err("unsupported_platform: swarm adopt is Unix-only".into())
+}
+
+/// `swarm adopt` (SPEC §12.6): the home, the instance lock (held until this returns),
+/// the store, then [`swarm_kernel::adopt::adopt`]. No socket is bound and no
+/// discovery file is written on this path.
+#[cfg(unix)]
+fn adopt(home: &Path, operator: &str, swarm: &str) -> Result<(), String> {
+    let operator: OperatorId = operator
+        .parse()
+        .map_err(|_| "--operator is not an operator ID".to_owned())?;
+    let swarm = swarm
+        .parse()
+        .map_err(|_| "--swarm is not a Swarm ID".to_owned())?;
+    home::check_home(home)?;
+    let _lock = match home::lock(home, true)? {
+        LockState::Held(l) => l,
+        LockState::Busy => {
+            return Err("kernel_running: stop `swarm-kernel serve` first".into());
+        }
+    };
+    let store = SqliteStore::open(home, Arc::new(NoFaults)).map_err(|e| format!("store: {e}"))?;
+    let mut service = offline_service(home, store)?;
+    // The terminal opens only when the passphrase is needed.
+    let mut tty = terminal::OnDemand::new(terminal::open);
+    let record = swarm_kernel::adopt::adopt(&mut service, &mut tty, operator, &swarm, os::now())?;
+    if !record.adopted {
+        // `eprintln!` would panic if stderr were unwritable.
+        let _ = writeln!(
+            std::io::stderr(),
+            "swarm-kernel: {operator} already has this Swarm; nothing was changed"
+        );
+    }
+    let out = serde_json::to_value(&record).map_err(|_| "cannot encode the record")?;
+    match emit(&out) {
+        // The adoption is committed: failing to print is not failing to adopt.
+        Err(e) if record.adopted => {
+            let _ = writeln!(
+                std::io::stderr(),
+                "swarm-kernel: {operator} now has the Swarm, but {e}"
+            );
+            Ok(())
+        }
+        other => other,
+    }
+}
+
 /// `swarm downgrade` is Unix-only (SPEC §12.3): it reads a passphrase. Fails closed
 /// before touching the home. Code-reviewed only: no non-Unix build is checked.
 #[cfg(not(unix))]
@@ -326,24 +408,11 @@ fn downgrade(home: &Path, request_path: &Path, receipt: &Path) -> Result<(), Str
             );
         }
     };
-    let mut store =
-        SqliteStore::open(home, Arc::new(NoFaults)).map_err(|e| format!("store: {e}"))?;
+    let store = SqliteStore::open(home, Arc::new(NoFaults)).map_err(|e| format!("store: {e}"))?;
     let bytes = home::read_private_file(request_path, operator::MAX_REQUEST_BYTES)?;
     let request = offline::parse_request(&bytes)?;
     let receipt = offline::receipt_path(receipt, &request)?;
-    let mut settings = config::load(home, Config::new(NodeId::from_u128(0)))?;
-    let fresh = NodeId::generate(&os::OsRandom).map_err(|_| "the randomness source failed")?;
-    settings.config.node_id = store
-        .node_id(fresh)
-        .map_err(|_| "cannot read the node identity")?;
-    let mut service = Service::new(
-        store,
-        Arc::new(os::SystemClock::new()),
-        Arc::new(os::OsRandom),
-        Arc::new(NoFaults),
-        settings.config,
-    )
-    .map_err(|e| format!("service: {}", e.code().as_str()))?;
+    let mut service = offline_service(home, store)?;
     // The terminal opens only when the passphrase is needed.
     let mut tty = terminal::OnDemand::new(terminal::open);
     let out = offline::downgrade(

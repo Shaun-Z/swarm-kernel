@@ -14,9 +14,9 @@ use swarm_kernel_core::ids::SwarmId;
 use swarm_kernel_core::lineage::TerminateScope;
 use swarm_kernel_core::traits::{AttachWrite, DriverRef, OperationKey, SwarmRecord};
 use swarm_kernel_proto::authority::{
-    AuthorityRecordWire, DriverAttachParams, DriverAttachResult, OperationLookupParams,
-    OperationLookupResult, RegistrationWire, StoredMismatch, SwarmListEntry, SwarmListParams,
-    SwarmListResult, SwarmModeGetParams, SwarmModeGetResult, TransitionView,
+    AuthorityRecordWire, DriverAttachParams, DriverAttachResult, HandbackRefWire,
+    OperationLookupParams, OperationLookupResult, RegistrationWire, StoredMismatch, SwarmListEntry,
+    SwarmListParams, SwarmListResult, SwarmModeGetParams, SwarmModeGetResult, TransitionView,
 };
 use swarm_kernel_proto::envelope::{Method, Named, Params};
 use swarm_kernel_proto::handshake::Version;
@@ -432,8 +432,37 @@ impl<S: Store> Service<S> {
             policy_revision: uint(policy_revision)?,
             lineage_revision: uint(record.lineage_revision)?,
             last_transition,
+            last_handback: self.last_handback(&swarm, &record)?,
         };
         Ok((to_object(&result)?, Vec::new()))
+    }
+
+    /// The hand-back record that made a managed `native` Swarm `native`: the one whose
+    /// `mode_revision` after is the Swarm's, online or offline, whatever the wall clock
+    /// did. A managed `native` Swarm without one is a damaged store.
+    fn last_handback(
+        &self,
+        swarm: &SwarmId,
+        record: &AuthorityRecord,
+    ) -> Result<Option<HandbackRefWire>, KernelError> {
+        if !record.is_managed_native() {
+            return Ok(None);
+        }
+        for id in self.store.handbacks_of(swarm)? {
+            let (header, meta) = self.local_handback(&id).map_err(|e| match e {
+                KernelError::NotFound => KernelError::CorruptStore,
+                e => e,
+            })?;
+            if header.revisions.mode_revision.after.get() == record.mode_revision {
+                let digest =
+                    Digest::try_from(meta.digest).map_err(|_| KernelError::CorruptStore)?;
+                return Ok(Some(HandbackRefWire {
+                    handback_id: Str(id),
+                    handback_digest: digest,
+                }));
+            }
+        }
+        Err(KernelError::CorruptStore)
     }
 
     fn list_entry(
