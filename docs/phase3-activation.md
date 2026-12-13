@@ -211,7 +211,7 @@ The reload changes a session without changing who is bound to it, so it needs no
 
 ### D2-5: Remove, terminate and Stop All
 
-Status: design, not built. The human's decisions are in ADR 261212-193000 §2.
+Status: built behind the activation check, not verified. The human's decisions are in ADR 261212-193000 §2.
 
 **One entry.** The Remove and Stop All RPCs and the agent tool first ask whether the Swarm is fenced. If it is not, today's native code runs unchanged. If it is, the local fence only says which question to ask. The kernel's answer decides, never the saved phase alone.
 
@@ -232,7 +232,7 @@ Status: design, not built. The human's decisions are in ADR 261212-193000 §2.
 
 **During the drain (requirement 4).** SPEC §14.9 decides it: "`member.terminate` and Stop All stay allowed" while a Swarm is `draining_out`. Their archive intents are outside the manifest, are never leased, and settle at the commit. So Remove and Stop All both run in the kernel, and the sessions run on until the mirror archives them. If the hand-back is aborted instead, the Driver loop leases the same intents. A session that the user archived by hand needs nothing more.
 
-**Remove outside the stable phases.** The ADR names only Stop All for the two gaps. Proposal: Remove does not abort a switch. While a switch is not committed, and between the commit of a hand-back and `finish`, it answers `switch_in_progress`, changes and saves nothing, and links the member's session. After the commit of a switch and during a drain it runs in the kernel.
+**Remove outside the stable phases.** The ADR names only Stop All for the two gaps. Remove does not abort a switch. While a switch is not committed, and between the commit of a hand-back and `finish`, it answers `switch_in_progress`, changes and saves nothing, and links the member's session. After the commit of a switch and during a drain it runs in the kernel.
 
 **The agent tool** runs only while the kernel is in charge and no switch is open. It keeps every native check (not itself, not a configured member, a known generated member, the whole parent chain, Orchestrator or ancestor with `swarm.spawn`). The caller must also hold the session that the kernel has bound for it. Then it calls `member.terminate` with scope `one` on the attached Driver connection, and the kernel checks the chain again. In every other fenced phase it answers `switch_in_progress`. An agent never aborts a switch and never saves a click.
 
@@ -242,24 +242,32 @@ Status: design, not built. The human's decisions are in ADR 261212-193000 §2.
 2. If live generated members are left after that, for example because the first click was days ago, the click starts a new operation. Without this, an old answer would be shown as if it covered the new members.
 3. After an Operator rotation the kernel does not answer for the old operation. The lineage then decides in the same way.
 
-**The saved click.** Only the two rows that promise a later native stop save one. It is written with `fsync` before the abort, or before the answer. It runs when the Swarm is back on the native path: directly after `cancel` or `finish`, else on the next wake after a crash, a plugin reload or a daemon restart.
+**The saved click.** Only the two rows that promise a later native stop save one. It is written with `fsync` before the abort, or before the answer. It names the switch or the hand-back it was made for, and the kernel's mode revision while Paseo serves the Swarm. It runs when the Swarm is back on the native path: directly after `cancel` or `finish`, else on the next wake after a crash, a plugin reload or a daemon restart.
 
-1. The run first saves the exact session IDs that it will end. A repeat after a crash ends only those, never a member that was started later.
-2. The file is removed when every one of them is archived. Sessions that could not be archived stay in it and are shown; the next wake tries again.
-3. While the file exists, spawning and changes to the spawn policy are refused. So nothing can start between `finish` and the stop. Spawning is off afterwards, because the native Stop All saves `autoApprove: false` first.
+1. The run first saves `autoApprove: false`, then the exact session IDs that it will end, and only then archives. The list never grows. A repeat after a crash ends only those sessions, never a member that was started later, and leaves the spawn policy alone. A member with a newer session keeps its receipt.
+2. A listed session that Paseo reports as archived, or no longer knows, counts as done. The file is removed when all are done. Until then the next wake tries again.
+3. Spawning and changes to the spawn policy are refused while a click is saved without its list. From then on the list protects newer members, and the user may turn spawning on again.
 4. If `finish` is refused, the click stays saved and the sessions stay listed.
+5. A new switch does not start while a click is saved.
+6. After a crash, the next wake reads the kernel and continues in the matching row of the table. If the kernel names a later switch or hand-back, the click is out of date: it is removed, nothing else changes, and the log says so. Once Paseo serves the Swarm again, the stable fence holds the mode revision that the click names, so no kernel is needed.
+7. When a saved click ends members in the kernel, its operation ID comes from the click. A crash between the kernel's answer and the removal of the file repeats that operation, which returns the first result and ends no later member.
+
+The stop does not run inside `finish`. One session that cannot be archived would then keep the whole hand-back open.
+
+**Local files never block a stop.** A damaged operation ID or click is set aside, and one that cannot be written stays in memory; the answer says that a restart loses it. One exception: if a click is on disk and its list cannot be written, nothing is archived yet, because a crash would build a new list that names later members. An agent's request is refused instead.
 
 **Races.**
 
 - The commit may win against the abort. The abort then fails, the plugin reads the kernel again and continues in the "committed" row. The saved click is removed only after the kernel stop is confirmed.
 - The hand-back may commit while a kernel stop waits for its answer. `operation.lookup` tells whether the stop came first (built in `stop.ts`). If not, the click moves to the "hand-back committed" row.
-- A begin whose reply was lost and for which the kernel has no receipt cannot be aborted yet. This counts as "no answer".
-- A native effect that still runs blocks the abort. Stop All waits a few seconds, then counts it as "no answer" too.
+- The abort reply may be lost. The plugin reads the kernel again, up to four times in all, and follows what it names. Without an answer it changes nothing further, and the click stays saved.
+- A begin whose reply was lost and for which the kernel has no receipt cannot be aborted yet. The click stays saved until the switch can be aborted or has committed.
+- A native effect that still runs blocks the abort. Stop All tries again for about a second. The click then stays saved as well.
 - Stop All does not wait for the work that holds the Driver loop. A switch that runs in the same process stops at its next step, because its fence changed.
 
-**A defect that this needs fixed first.** `matchesReceipt` in `fence-store.ts` requires exactly the policy and lineage revisions of the commit result. A Stop All between the commit of a switch and `finish` raises both. `recover` and `finish` would then answer `conflict` for good: no Driver loop, no hand-back, a closed Swarm. Found by reading, not yet seen in a run. Proposal: for a switch to the kernel, accept a higher policy and lineage revision, and keep the operation, the transition, the mode revision, the Driver epoch, the worker generation and the placement exact. Only Operator calls can raise the two before a Driver attaches. The same test belongs in the real-kernel file, before and after the fix.
+**A defect that this needs fixed first.** `matchesReceipt` in `fence-store.ts` requires exactly the policy and lineage revisions of the commit result. A Stop All between the commit of a switch and `finish` raises both. `recover` and `finish` then answered `conflict` for good: no Driver loop, no hand-back, a closed Swarm. Found by reading, not yet seen in a run. The fix: for a switch to the kernel, accept a higher policy and lineage revision, never a lower one, and keep the operation, the transition, the mode revision, the Driver epoch, the worker generation and the placement exact. If the policy revision moved, or if a take-over builds the result itself, the digest of the kernel's policy must also equal the definition copy that the commit saved. Otherwise the reason is `policy_changed`. After a hand-back nothing may move.
 
-**Feed.** The mirror writes one entry for each member that ended while the kernel was in charge: "{{member}} ended while the kernel was in charge." It carries the time of the hand-back and names no person and no cause. The event ID comes from the hand-back, the member and the generation, so a repeated mirror writes it once. Until the hand-back, the Feed shows no entry.
+**Feed** (not built yet). The mirror writes one entry for each member that ended while the kernel was in charge: "{{member}} ended while the kernel was in charge." It carries the time of the hand-back and names no person and no cause. The event ID comes from the hand-back, the member and the generation, so a repeated mirror writes it once. Until the hand-back, the Feed shows no entry.
 
 ### Stage 2 (D2-8, after the first Swarm has run)
 
