@@ -277,7 +277,7 @@ The stop does not run inside `finish`. One session that cannot be archived would
 
 ### D2-6: the switch and hand-back panel
 
-Status: design approved (#3144). 6a and 6b are merged, 6c, 6d, 6d-2 and 6e are built behind the activation check. 6f is open. The list directly below describes the state before D2-6.
+Status: design approved (#3144). 6a, 6b and 6c are merged, 6d, 6d-2, 6e and 6f are built behind the activation check. The list directly below describes the state before D2-6.
 
 **What is missing besides the panel.** D2-1 to D2-5 built the single steps of a switch, but no production code puts them together:
 
@@ -335,7 +335,7 @@ One new Workspace panel, `client/KernelPanel.tsx`, beside the Shadow panel. It a
 | Ready | Paseo is in charge, `kernel.check` returns no reason, and the confirmation of the Shadow report is saved; members and sessions, waiting messages, behaviour differences, risks, background work | "Switch to the kernel" | no, shows "The kernel does not answer" |
 | Refused | every reason that applies, each with what to do, and the members by name | "Check again" | partly: local reasons stay visible |
 | Closing, waiting for approval, moving, finishing | the step, since when, what is closed, the command with its time left | "Cancel", later "Continue" | step and time from the saved fence. Cancel works before begin only if the fence proves that nothing was sent |
-| Kernel in charge | last confirmed time, Driver connection with reason and since when, waiting and uncertain messages, ledger size, sessions that may still use Paseo messages | "Hand back" | last known values with their time, and the way out: start the kernel, or downgrade offline |
+| Kernel in charge | last confirmed time, Driver connection with reason and since when, waiting and uncertain messages, sessions that may still use Paseo messages | "Hand back" | last known values with their time, and the way out: start the kernel, or downgrade offline |
 | Draining | the time left, what is still open | "Finish now" is not offered: only the deadline ends a drain | last known |
 | Hand-back committed | the step of the mirror, and what it refuses with | "Finish hand-back" | yes, if the record is already saved; offline also the CLI commands `prepare` and `downgrade` |
 | Result | below | "Close" keeps it under "Last switch" | yes, it is a saved record |
@@ -432,6 +432,18 @@ Each choice for the kernel is one approval with the passphrase. An approval cove
 - A record of a call that the plugin still works on is shown only after 30 s. An approval for it survives the attempts of an open switch to go on by itself.
 - Sessions that the last hand-back left alone are listed until they have ended or were archived. They have no choice.
 
+**As built in 6f** (`client/KernelPanel.tsx`, `client/kernel-texts.ts`, `server/primary/panel.ts`, `server/primary/settings-check.ts`):
+
+- The panel reads `kernel.state` every 5 s while it is open, and once before activation. Then only "Not available" can be reached, and every other RPC refuses on the server.
+- Every RPC takes the Workspace ID, also for a Workspace that is gone. `kernel.state` names the protected Swarms of the same Project whose Workspace is gone or archived (`stranded`), each with the name of that Workspace, or its ID if Paseo no longer knows it. The panels of that Project show them with their state, the hand-back and the decisions. A Workspace that cannot be read is not taken for gone.
+- `kernel.start` for a switch needs the digest of the check that the user saw and all five behaviour differences. The digest covers the reasons, the waiting messages, the confirmation, and the sessions with whether background commands run, but not their number, which changes all the time. Another digest answers `changed`, and nothing has started. `started` only says that the run goes on.
+- `kernel.run` also answers `commands` and `prepare_again` for a hand-back without a kernel. The plugin runs none of these commands.
+- **The last result** is `last-run.json` beside the fence. It serves only the panel, so a write that fails is logged once and holds up nothing. The mirror record now also has the messages that the hand-back ended or left uncertain. An older record has none, and then the panel lists none.
+- **Reasons.** Each one has a text, and the server's code stands below it. An unexpected one reads `failed`, and the log has its name once. Only a kernel that does not answer reads `kernel_unavailable`, and only that leads to the commands for its ledger.
+- **The Shadow report** is confirmed in the Shadow panel, where the user reads it, with a link back to the kernel panel. That part is shown only after activation.
+- **The kernel paths** are saved through the SDK settings, which every client can write. `kernel.check-settings` fills the form with the Shadow setup, marked as a suggestion, and reports every problem at once by the rules that apply at each use. The form saves nothing while there is one. While a Swarm is protected or in a run, the form keeps the kernel home that the Swarm's own record names, also when another client has saved a different one. Every use checks all values again.
+- **Limits.** Whoever can use the app on this host can set these paths, and so choose which checked file the plugin runs. That person can open a terminal there anyway (R1). The size of the ledger is not shown, because the kernel does not report it.
+
 #### Reloading sessions after the switch
 
 The rules above (one reload after the commit, five conditions, the record of the open hook) stay. New is what happens to background work: a reload restarts the provider process and ends the shells and watchers that the session started (BUG-1).
@@ -442,7 +454,7 @@ The rules above (one reload after the commit, five conditions, the record of the
 - **The list** is `session-reloads.json` beside the fence, written before the switch finishes. The open hook takes a session off it after it has written the new text. A reload that fails, or after which the hook did not run or the labels are wrong, stays in the list for the user and is not repeated by itself.
 - **An unclear message** can last until the user decides about it, so it holds up the reloads of its provider too, and every waiting session names the cause: a turn, background commands with their number, a message on its way, unclear messages with their numbers, an open Apply, a session that does not match its member, a session that Paseo cannot read, or a failed reload. "Reload now" beside an unclear message needs a warning that names it, and the session goes on waiting if another message becomes unclear meanwhile. A session that the unclear message was **for** stays until the user has decided about the message, because a reload could hide whether it arrived. The server applies this rule again directly before the reload (Lead, #3201).
 - **Only some providers report this.** In Paseo 0.21.0 I found reports for Claude and OMP. The field is absent when there is nothing to report, so the plugin cannot tell "none" from "not reported". The check names the sessions of other providers with "Paseo does not report background commands for this provider", and they reload as soon as they are idle.
-- **After the hand-back** the same reload is offered but does not start by itself. A session that missed it still uses `team_send_message`, which works, so nothing justifies ending commands.
+- **After the hand-back** no reload starts and the panel offers none (#3335). Such a session sends only through `team_send_message`, which works on both paths, so nothing justifies ending commands. It keeps the kernel's wording in its instructions until it is opened again.
 
 The Apply dialog has the same defect. It is not changed here, but `sessionsWithBackgroundWork` goes into `server/session-sync.ts`, so that a later fix can use it.
 
