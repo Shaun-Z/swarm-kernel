@@ -244,17 +244,23 @@ Status: built behind the activation check, not verified. The human's decisions a
 
 **The saved click.** Only the two rows that promise a later native stop save one. It is written with `fsync` before the abort, or before the answer. It names the switch or the hand-back it was made for, and the kernel's mode revision while Paseo serves the Swarm. It runs when the Swarm is back on the native path: directly after `cancel` or `finish`, else on the next wake after a crash, a plugin reload or a daemon restart.
 
-1. The run first saves `autoApprove: false`, then the exact session IDs that it will end, and only then archives. The list never grows. A repeat after a crash ends only those sessions, never a member that was started later, and leaves the spawn policy alone. A member with a newer session keeps its receipt.
+1. The run first saves `autoApprove: false`, then the exact session IDs that it will end, and only then archives. The list never grows. A repeat after a crash ends only those sessions, never a member that was started later, and leaves the spawn policy alone. A member with a newer session keeps its receipt. The list leaves out every member that was approved after the click was saved. This matters when the kernel home was removed from the settings in between, because spawning is not refused then.
 2. A listed session that Paseo reports as archived, or no longer knows, counts as done. The file is removed when all are done. Until then the next wake tries again.
 3. Spawning and changes to the spawn policy are refused while a click is saved without its list. From then on the list protects newer members, and the user may turn spawning on again.
 4. If `finish` is refused, the click stays saved and the sessions stay listed.
-5. A new switch does not start while a click is saved.
+5. A new switch does not start while a click is saved. The refusal names the sessions that still run.
 6. After a crash, the next wake reads the kernel and continues in the matching row of the table. If the kernel names a later switch or hand-back, the click is out of date: it is removed, nothing else changes, and the log says so. Once Paseo serves the Swarm again, the stable fence holds the mode revision that the click names, so no kernel is needed.
 7. When a saved click ends members in the kernel, its operation ID comes from the click. A crash between the kernel's answer and the removal of the file repeats that operation, which returns the first result and ends no later member.
 
+Accepted limits of a click that waits while spawning is possible:
+
+- The rule about later members compares two times of the host clock. If the clock is set back in between, a later member can look older, and the stop ends it.
+- If an older parent ends and its child was approved after the click, the child stays and runs without its parent.
+- A late run turns spawning off again.
+
 The stop does not run inside `finish`. One session that cannot be archived would then keep the whole hand-back open.
 
-**Local files never block a stop.** A damaged operation ID or click is set aside, and one that cannot be written stays in memory; the answer says that a restart loses it. One exception: if a click is on disk and its list cannot be written, nothing is archived yet, because a crash would build a new list that names later members. An agent's request is refused instead.
+**Local files never block a stop.** A damaged operation ID or click is set aside, and one that cannot be written stays in memory. A restart of the plugin loses it. For a click the answer says so. For an operation ID it does not, because a second `member.terminate` changes nothing for a member that has already ended. One exception: if a click is on disk and its list cannot be written, nothing is archived yet, because a crash would build a new list that names later members. Paseo serves the Swarm at that point, so another Stop All takes today's native path and is not held back. An agent's request is refused instead.
 
 **Races.**
 
@@ -267,7 +273,7 @@ The stop does not run inside `finish`. One session that cannot be archived would
 
 **A defect that this needs fixed first.** `matchesReceipt` in `fence-store.ts` requires exactly the policy and lineage revisions of the commit result. A Stop All between the commit of a switch and `finish` raises both. `recover` and `finish` then answered `conflict` for good: no Driver loop, no hand-back, a closed Swarm. Found by reading, not yet seen in a run. The fix: for a switch to the kernel, accept a higher policy and lineage revision, never a lower one, and keep the operation, the transition, the mode revision, the Driver epoch, the worker generation and the placement exact. If the policy revision moved, or if a take-over builds the result itself, the digest of the kernel's policy must also equal the definition copy that the commit saved. Otherwise the reason is `policy_changed`. After a hand-back nothing may move.
 
-**Feed** (not built yet). The mirror writes one entry for each member that ended while the kernel was in charge: "{{member}} ended while the kernel was in charge." It carries the time of the hand-back and names no person and no cause. The event ID comes from the hand-back, the member and the generation, so a repeated mirror writes it once. Until the hand-back, the Feed shows no entry.
+**Feed.** The mirror writes one entry for each member that ended while the kernel was in charge: "Recorded at the hand-back: {{member}} ended while the kernel was in charge". It carries the time of the hand-back and names no person and no cause. A failed write is logged and does not hold up the hand-back. The event ID comes from the hand-back, the member and the generation, so a repeated mirror writes it once. Until the hand-back, the Feed shows no entry.
 
 ### Stage 2 (D2-8, after the first Swarm has run)
 
