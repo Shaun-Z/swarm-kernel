@@ -206,9 +206,14 @@ already-issued lifecycle work. Disable ordinary wakes. Settle only entries
 enumerated in the frozen set and track them to terminal disposition. Use the
 legacy outbox's existing checks for unchanged old-authority delivery.
 
-The accepted drain budget is **60 seconds** from the effective admission
-barrier, bounded by the item's own deadline and the approved transition
-budget. Persist the absolute cutoff and use a monotonic timer while active.
+The accepted drain budget is **60 seconds** from the first known answer to
+begin, not from the admission barrier: the human approves begin while the
+native path is already closed. The cutoff is the smallest of those 60 seconds,
+the kernel's `drain_deadline_ms`, the expiry of the approved plan and the
+item's own deadline. Compute the absolute cutoff once, persist it before the
+first effect, and use a monotonic timer while active. If the reply to begin
+was lost, the period is at most what is left until `drain_deadline_ms`; if
+nothing is left, every waiting item is given up.
 A restart cannot grant another drain period. On recovery, continue only with
 a demonstrably valid remaining budget. At cutoff, abandon proven unattempted
 work, record uncertain results, and stop starting old effects. Work with an
@@ -223,7 +228,7 @@ unfenced worker or unresolved placement collision still blocks the cutover.
 | Accepted by Paseo | Keep the observed native acceptance and reference. It remains a native handoff, even if the recipient has yet to process it. Retain that provenance. |
 | Already uncertain | Keep the uncertainty and evidence considered. No delivery attempt under either new authority. A later receipt can clarify history without reopening admission. |
 | Pending native spawn proposals | Mark retired for cutover in the protected settlement record. Leave any old Project proposal file as read-only legacy history and disable old approval RPC effects. Resubmit through `member.spawn` with a new kernel request ID and review the new digest. Never carry an old approval across. |
-| Reserved, incomplete sessions | Verify native reserved ID, launch, receipt and ancestry. Finish a valid native admission within the approved preparation, or reconcile and clean the reservation. Do not bind a replacement just because labels match. Parentless live legacy members block cutover until terminated or explicitly re-approved with lineage. Show imported members with a current verified binding as active and the rest of the approved lineage as admitted with the kernel deadline. |
+| Reserved, incomplete sessions | Verify native reserved ID, launch, receipt and ancestry. Finish a valid native admission within the approved preparation, or reconcile and clean the reservation. The switch from Paseo does not repair one: it is refused with `spawn_unfinished` while a session of an unapproved reservation runs. Do not bind a replacement just because labels match. Parentless live legacy members block cutover until terminated or explicitly re-approved with lineage. Show imported members with a current verified binding as active and the rest of the approved lineage as admitted with the kernel deadline. |
 
 **Durable records.** Store safe item references, source Workspace/revision and
 authority, original delivery/operation/reservation ID, attempt status,
