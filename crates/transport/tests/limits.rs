@@ -499,4 +499,316 @@ mod tests {
         ids.sort_unstable();
         assert_eq!(ids, vec![1, 2]);
     }
+
+    struct RoleKernel {
+        kernel: Kernel,
+        driver_token: String,
+        observer_tokens: Vec<String>,
+    }
+
+    fn start_all_roles(tag: &str, limits: Limits, max_frame: u32) -> RoleKernel {
+        let gate = Arc::new(Gate::default());
+        let mut store = MemoryStore::new(gate.clone());
+        let rng = SeededRandom::new(5);
+        let op_issued =
+            create_principal(&mut store, &rng, None, PrincipalKind::Operator, WallMs(1)).unwrap();
+        let swarm_kernel_core::traits::PrincipalRef::Operator(op) = op_issued.principal else {
+            panic!("operator expected");
+        };
+        let swarm = SWARM.parse().unwrap();
+        store.seed_scope(op_issued.principal, swarm);
+        let observer = create_principal(
+            &mut store,
+            &rng,
+            Some(op),
+            PrincipalKind::Observer,
+            WallMs(1),
+        )
+        .unwrap();
+        store.seed_scope(observer.principal, swarm);
+        let mut observer_tokens = vec![observer.token.clone()];
+        for _ in 0..2 {
+            let extra_obs = create_principal(
+                &mut store,
+                &rng,
+                Some(op),
+                PrincipalKind::Observer,
+                WallMs(1),
+            )
+            .unwrap();
+            store.seed_scope(extra_obs.principal, swarm);
+            observer_tokens.push(extra_obs.token);
+        }
+        let driver =
+            create_principal(&mut store, &rng, Some(op), PrincipalKind::Driver, WallMs(1)).unwrap();
+        store.seed_scope(driver.principal, swarm);
+        let dir = std::env::temp_dir().join(format!("skl-{}-{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("k.sock");
+        let mut config = Config::new(NodeId::from_u128(1));
+        config.max_frame = usize::try_from(max_frame).unwrap();
+        let service = Service::new(
+            store,
+            Arc::new(ManualClock::new(WallMs(1_700_000_000_000))),
+            Arc::new(SeededRandom::new(9)),
+            Arc::new(swarm_kernel_core::traits::NoFaults),
+            config,
+        )
+        .unwrap();
+        let hello = KernelHello {
+            versions: swarm_kernel_proto::SUPPORTED_VERSIONS.to_vec(),
+            instance: KernelInstanceId::from_u128(2),
+            node: NodeId::from_u128(1),
+            max_frame,
+            secret: [3; 32],
+        };
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let sock = path.clone();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async move {
+                let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+                ready_tx.send(()).unwrap();
+                let uid = std::fs::metadata(&sock).map(|m| {
+                    use std::os::unix::fs::MetadataExt;
+                    m.uid()
+                });
+                let shutdown = async {
+                    let _ = stopped.await;
+                };
+                let _ = swarm_kernel_transport::serve(
+                    listener,
+                    service,
+                    hello,
+                    limits,
+                    uid.unwrap(),
+                    shutdown,
+                    Arc::new(NoLog),
+                )
+                .await;
+            });
+        });
+        ready_rx.recv().unwrap();
+        RoleKernel {
+            kernel: Kernel {
+                path,
+                token: op_issued.token,
+                observer_token: observer.token,
+                gate,
+                stop: Some(stop),
+                thread: Some(thread),
+            },
+            driver_token: driver.token,
+            observer_tokens,
+        }
+    }
+
+    fn connect_role(k: &Kernel, role: &str, version: &str, token: &str) -> Client {
+        let s = UnixStream::connect(&k.path).unwrap();
+        let _ = s.set_read_timeout(Some(Duration::from_secs(10)));
+        let mut c = Client(s);
+        c.send(
+            json!({"id": 0, "method": "hello", "params": {"versions": [version],
+            "role": role, "capabilities": [], "client_nonce": b64::encode(&[1; 32])}}),
+        );
+        assert!(
+            c.read().unwrap().get("result").is_some(),
+            "hello failed for {role}"
+        );
+        c.send(json!({"id": 0, "method": "auth", "params": {"token": token}}));
+        assert!(
+            c.read().unwrap().get("result").is_some(),
+            "auth failed for {role}"
+        );
+        c
+    }
+
+    /// Pads JSON `v` with trailing ASCII spaces so its wire length equals `exact_len`.
+    fn padded_json(v: &Value, exact_len: usize) -> Vec<u8> {
+        let mut bytes = v.to_string().into_bytes();
+        assert!(bytes.len() <= exact_len, "{} > {exact_len}", bytes.len());
+        bytes.resize(exact_len, b' ');
+        bytes
+    }
+
+    /// Sends a framed payload, tolerating early socket closure (broken pipe / reset)
+    /// when sending an oversized frame that the kernel rejects from its 4-byte header.
+    fn send_raw_or_closed(c: &mut Client, payload: &[u8]) {
+        let mut f = u32::try_from(payload.len()).unwrap().to_be_bytes().to_vec();
+        f.extend_from_slice(payload);
+        let _ = c.0.write_all(&f);
+    }
+
+    /// P3-33 Criteria 1 & 3 (verifier): idle authenticated `operator`, `driver` and
+    /// `observer` connections (>= 10 each) survive past `handshake_deadline` and answer
+    /// a later request; `hello` without `auth` closes at `handshake_deadline`; `session`
+    /// role is still refused and closed.
+    #[test]
+    fn all_roles_outlive_handshake_deadline_and_unauthenticated_closes() {
+        let deadline = Duration::from_millis(800);
+        let rk = start_all_roles(
+            "roles-idle",
+            Limits {
+                handshake_deadline: deadline,
+                ..Limits::default()
+            },
+            65_536,
+        );
+        let mut ops: Vec<Client> = (0..10)
+            .map(|_| connect_role(&rk.kernel, "operator", "0.3", &rk.kernel.token))
+            .collect();
+        let mut drvs: Vec<Client> = (0..10)
+            .map(|_| connect_role(&rk.kernel, "driver", "0.3", &rk.driver_token))
+            .collect();
+        let mut obss: Vec<Client> = (0..10)
+            .map(|i| {
+                connect_role(
+                    &rk.kernel,
+                    "observer",
+                    "0.2",
+                    &rk.observer_tokens[i % rk.observer_tokens.len()],
+                )
+            })
+            .collect();
+
+        // Between `hello` and `auth`, silence still closes at `handshake_deadline`.
+        let mut half = raw(&rk.kernel);
+        let hello = json!({"id": 0, "method": "hello", "params": {"versions": ["0.3"],
+            "role": "operator", "capabilities": [], "client_nonce": b64::encode(&[2; 32])}})
+        .to_string();
+        let prefix = u32::try_from(hello.len()).unwrap().to_be_bytes();
+        half.write_all(&prefix).unwrap();
+        half.write_all(hello.as_bytes()).unwrap();
+        let mut hdr = [0u8; 4];
+        half.read_exact(&mut hdr).unwrap();
+        let hlen = usize::try_from(u32::from_be_bytes(hdr)).unwrap();
+        half.read_exact(&mut vec![0u8; hlen]).unwrap();
+        let waited = closed_after(half).as_millis();
+        assert!(
+            (400..4_000).contains(&waited),
+            "between hello/auth: {waited} ms"
+        );
+
+        // `session` role still gets `unauthenticated` and closes.
+        let mut sess = Client(raw(&rk.kernel));
+        sess.send(
+            json!({"id": 0, "method": "hello", "params": {"versions": ["0.3"],
+            "role": "session", "capabilities": [], "client_nonce": b64::encode(&[3; 32])}}),
+        );
+        let sess_hello = sess.read().unwrap();
+        assert!(sess_hello.get("result").is_some(), "{sess_hello}");
+        sess.send(json!({"id": 0, "method": "auth", "params": {"token": rk.driver_token}}));
+        let auth_err = sess.read().unwrap();
+        assert_eq!(auth_err["error"]["code"], json!("unauthenticated"));
+        assert!(sess.read().is_none(), "session connection must close");
+
+        std::thread::sleep(deadline + Duration::from_millis(300));
+        for c in &mut ops {
+            let r = c.ask(json!({"id": 1, "method": "swarm.list", "params": {}}));
+            assert!(
+                r.as_ref().is_some_and(|v| v.get("result").is_some()),
+                "op: {r:?}"
+            );
+        }
+        for c in &mut drvs {
+            let r = c.ask(json!({"id": 1, "method": "policy.get", "params": {"swarm_id": SWARM}}));
+            assert!(
+                r.as_ref().is_some_and(|v| v.get("error").is_some()),
+                "drv: {r:?}"
+            );
+        }
+        for c in &mut obss {
+            let r = c.ask(json!({"id": 1, "method": "shadow.windows",
+                "params": {"swarm_id": SWARM}}));
+            assert!(r.is_some(), "observer closed");
+        }
+    }
+
+    /// P3-33 Criteria 2 & 3 (verifier): the exact negotiated `max_frame` is accepted
+    /// immediately after `auth` across `operator`, `driver`, and `observer` (>= 10 each);
+    /// `max_frame + 1` closes immediately (first or second request); between `hello` and
+    /// `auth`, `16_384` bytes decodes while `16_385` bytes closes.
+    #[test]
+    fn exact_max_frame_and_preauth_boundaries_hold_after_auth() {
+        let max_frame: u32 = 32_768;
+        let rk = start_all_roles("exact-frame", Limits::default(), max_frame);
+        let exact = usize::try_from(max_frame).unwrap();
+
+        let op_req = padded_json(
+            &json!({"id": 1, "method": "swarm.list", "params": {}}),
+            exact,
+        );
+        let obs_req = padded_json(
+            &json!({"id": 1, "method": "shadow.windows", "params": {"swarm_id": SWARM}}),
+            exact,
+        );
+        for (role, ver, tok, req) in [
+            ("operator", "0.3", rk.kernel.token.as_str(), &op_req),
+            ("driver", "0.3", rk.driver_token.as_str(), &op_req),
+            (
+                "observer",
+                "0.2",
+                rk.kernel.observer_token.as_str(),
+                &obs_req,
+            ),
+        ] {
+            for i in 0..10 {
+                let mut c = connect_role(&rk.kernel, role, ver, tok);
+                c.send_raw(req);
+                let reply = c.read();
+                assert!(reply.is_some(), "{role} #{i}: exact max_frame closed");
+            }
+        }
+
+        // First post-auth frame at `max_frame + 1` closes without reply.
+        let over = padded_json(
+            &json!({"id": 1, "method": "swarm.list", "params": {}}),
+            exact + 1,
+        );
+        let mut c_over = connect_role(&rk.kernel, "operator", "0.3", &rk.kernel.token);
+        send_raw_or_closed(&mut c_over, &over);
+        assert!(c_over.read().is_none(), "max_frame + 1 must close");
+
+        // Exact `max_frame` followed by `max_frame + 1` answers the first and closes the second.
+        let mut c_seq = connect_role(&rk.kernel, "operator", "0.3", &rk.kernel.token);
+        c_seq.send_raw(&op_req);
+        assert!(c_seq.read().is_some());
+        send_raw_or_closed(&mut c_seq, &over);
+        assert!(
+            c_seq.read().is_none(),
+            "second frame at max_frame + 1 must close"
+        );
+
+        // Between `hello` and `auth`: exact 16_384-byte `auth` succeeds; 16_385 closes.
+        let mut c_pre = Client(raw(&rk.kernel));
+        c_pre.send(
+            json!({"id": 0, "method": "hello", "params": {"versions": ["0.3"],
+            "role": "operator", "capabilities": [], "client_nonce": b64::encode(&[4; 32])}}),
+        );
+        assert!(c_pre.read().unwrap().get("result").is_some());
+        let pre_exact = padded_json(
+            &json!({"id": 0, "method": "auth", "params": {"token": rk.kernel.token}}),
+            16_384,
+        );
+        c_pre.send_raw(&pre_exact);
+        assert!(c_pre.read().unwrap().get("result").is_some());
+
+        let mut c_pre_over = Client(raw(&rk.kernel));
+        c_pre_over.send(
+            json!({"id": 0, "method": "hello", "params": {"versions": ["0.3"],
+            "role": "operator", "capabilities": [], "client_nonce": b64::encode(&[5; 32])}}),
+        );
+        assert!(c_pre_over.read().unwrap().get("result").is_some());
+        c_pre_over.0.write_all(&16_385_u32.to_be_bytes()).unwrap();
+        let waited = closed_after(c_pre_over.0);
+        assert!(
+            waited < Duration::from_secs(4),
+            "16_385 after hello: {waited:?}"
+        );
+    }
 }
