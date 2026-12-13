@@ -21,7 +21,15 @@ and `kernel/docs/threat-model.md` (`ATK-034`, `ATK-036`, `ATK-039`) before readi
      and then run native Stop All.
    - **Already committed (including when `swarm.mode.commit` committed in the kernel and
      only its reply was lost):** finish/treat as committed and run Stop All in the kernel
-     (`member.terminate { scope: "stop_all" }`).
+     (`member.terminate { scope: "stop_all" }`). `matchesReceipt` (`fence-store.ts`)
+     MUST allow `policy_revision` and `lineage_revision` to be higher (`>=`, never lower)
+     on a switch to `kernel` so a Stop All or `never_bound` before `finish` does not
+     leave the Swarm closed for good, provided `policy.get` `digest` still equals
+     `plan.policyDigest` when `policy_revision` rose; hand-back keeps the exact check.
+   - **Saved click & crash recovery:** the saved click names the transition (or
+     hand-back) it was made for; after a crash before `swarm.mode.abort` was sent, the
+     next wake continues from the kernel's state; a click for an earlier transition is
+     removed without any effect.
    - **Lost `swarm.mode.abort` reply or `abort` losing against `commit`:** re-read the
      kernel's state (`swarm.mode.get`) and follow whichever side the kernel names
      (`native` → release fence + native Stop All; `kernel` → Stop All in the kernel). If
@@ -39,6 +47,10 @@ and `kernel/docs/threat-model.md` (`ATK-034`, `ATK-036`, `ATK-039`) before readi
      before clearing the saved click, user re-enables spawning and starts a new member,
      plugin restarts → the new member stays alive), and never running on a hand-back
      whose `handbackId` differs from the saved click.
+   - Spawning and spawn policy changes are refused **only** until the run has saved
+     `autoApprove: false` and the exact list of sessions. A session that cannot be
+     archived MUST NOT block spawning for good, and sessions that Paseo reports as
+     archived or no longer knows count as done.
    - A saved click MUST NOT execute against a different Swarm or leak into a later
      cutover/switch if one starts.
 4. **Stop All and Remove during hand-back drain (`draining_out`, `SPEC.md` §14.9):**
@@ -53,9 +65,11 @@ and `kernel/docs/threat-model.md` (`ATK-034`, `ATK-036`, `ATK-039`) before readi
      Paseo if they cannot wait for the drain timeout.
    - A session manually archived in Paseo before `NativeMirror.apply` counts as already
      archived (no failure or stuck retry).
-6. **Agent terminate tool (`swarm_terminate` / `scope: "one"`):**
-   - Answers `switch_in_progress` during an open cutover or hand-back (no native
-     archive, no kernel call while fenced).
+6. **Remove during the two gaps & agent terminate tool (`swarm_terminate` / `scope: "one"`):**
+   - Remove during the two gaps (open cutover before commit, and committed hand-back
+     before `finish`) answers `switch_in_progress` and changes nothing.
+   - Agent terminate (`swarm_terminate`) answers `switch_in_progress` during an open
+     cutover or hand-back (no native archive, no kernel call while fenced).
    - Preserves parent/ancestor and `swarm.spawn` grant checks in both `kernel_primary`
      and native Swarms (`SPEC.md` §14.6).
 7. **Native Swarms & activation flag:**
@@ -63,8 +77,8 @@ and `kernel/docs/threat-model.md` (`ATK-034`, `ATK-036`, `ATK-039`) before readi
    - `primaryActivationEnabled = false` keeps existing Swarms untouched; new UI/error
      strings exist in `shared/messages.ts` in `en`, `ko`, `ja`, and `zh`.
 8. **Neutral Feed entry:**
-   - Records one neutral Feed entry for members ended under the kernel without consuming
-     or colliding with message `#N` sequence numbers.
+   - Appears at the hand-back (not earlier) for members ended under the kernel, without
+     consuming or colliding with message `#N` sequence numbers.
 
 ## 1. Failure, race & cross-phase matrix
 
@@ -98,6 +112,13 @@ and `kernel/docs/threat-model.md` (`ATK-034`, `ATK-036`, `ATK-039`) before readi
      `abort` losing a race against `commit` → re-reads `swarm.mode.get` and lands on the
      side the kernel names; if the re-read also gets no answer, changes nothing further,
      lists sessions with links, and reports `outcome_unknown`.
+   - **`matchesReceipt` (`fence-store.ts`):** Stop All between cutover commit and
+     `finish`, and `never_bound` after 15 min, both succeed on `finish`; lower
+     `policy_revision`/`lineage_revision` or changed `policy.get` `digest` refuses;
+     hand-back keeps the exact revision check.
+   - **Saved click & crash before abort:** saved click names its transition/hand-back;
+     crash before `swarm.mode.abort` continues from the kernel's state on next wake;
+     stale click for an earlier transition is removed with no effect.
    - Kernel unreachable → changes nothing (no abort, no archive, fence intact) and
      returns live sessions with links.
    - Two plugin processes & double click during open cutover: serialized cleanly.
@@ -112,6 +133,9 @@ and `kernel/docs/threat-model.md` (`ATK-034`, `ATK-036`, `ATK-039`) before readi
    - Double click, two-process `finish` race, and mismatched `handbackId` (saved click
      naming a different hand-back than the one that finished): Stop All runs at most once
      and only for the matching `handbackId`.
+   - Spawning and spawn policy changes unlock once `autoApprove: false` and the exact
+     session list are saved; an unarchivable session does not block spawning for good,
+     and archived / unknown Paseo sessions count as done.
    - Wrong Swarm (`teamId`/`swarmId`) click isolation; saved click meeting a later
      cutover/switch does not fire into the new kernel period.
 4. **Hand-back drain (`draining_out`, `Q2`):**
@@ -119,10 +143,13 @@ and `kernel/docs/threat-model.md` (`ATK-034`, `ATK-036`, `ATK-039`) before readi
      (including real kernel where `stop_all` keeps policy `digest` so `commit` succeeds).
    - Removed member during drain is listed with its session & link; manual archive in
      Paseo before `NativeMirror.apply` succeeds cleanly as already archived.
+   - Remove during the two gaps (open cutover, post-commit before `finish`) returns
+     `switch_in_progress` and changes nothing.
    - Agent terminate tool returns `switch_in_progress` during both cutover and drain.
 5. **Native parity, Feed, i18n & activation off:**
    - `off` and `shadow` Swarms use the existing native path unchanged.
-   - Neutral Feed entry appears once for kernel-ended members without disturbing `#N`.
+   - Neutral Feed entry appears at the hand-back (not earlier) for kernel-ended members
+     without disturbing `#N`.
    - `shared/messages.ts` has `en`, `ko`, `ja`, and `zh` entries; `primaryActivationEnabled`
      remains `false`.
 6. **Real-kernel e2e cases:**
@@ -145,5 +172,9 @@ and `kernel/docs/threat-model.md` (`ATK-034`, `ATK-036`, `ATK-039`) before readi
 | `d25_q1b_cross_swarm_or_wrong_handback` | Apply saved Q1b click without matching `swarmId`, `handbackId`, and fence generation against a later switch | `tests/primary/stop.test.ts` |
 | `d25_agent_terminate_during_switch` | Allow `swarm_terminate` during cutover/hand-back instead of returning `switch_in_progress` | `tests/primary/swarm-spawn.test.ts` (or `managed.test.ts`) |
 | `d25_q2_fail_on_manual_archive` | Fail `NativeMirror.apply` / drain cleanup when user manually archived a removed member's session | `tests/primary/mirror-apply.test.ts` / `stop.test.ts` |
-| `d25_missing_feed_notice` | Omit neutral Feed entry when members end under the kernel | `tests/primary/stop.test.ts` |
+| `d25_missing_feed_notice` | Omit neutral Feed entry at hand-back when members ended under the kernel | `tests/primary/stop.test.ts` |
+| `d25_matches_receipt_allow_lower_rev` | Allow lower `policy_revision` / `lineage_revision` in `matchesReceipt` | `tests/primary/enrolment.test.ts` (or `fence-store`) |
+| `d25_matches_receipt_skip_digest_check` | Skip `policy.get` `digest === plan.policyDigest` check when `policy_revision` is higher | `tests/primary/enrolment.test.ts` |
+| `d25_matches_receipt_loosen_handback` | Allow higher revisions in `matchesReceipt` on hand-back (`to: native`) too | `tests/primary/enrolment.test.ts` |
+| `d25_stop_blocks_spawn_on_unarchivable` | Keep blocking spawning / spawn policy changes when a session cannot be archived | `tests/primary/stop.test.ts` |
 | `d25_missing_i18n_keys` | Missing locale strings in `shared/messages.ts` | `tests/messages.test.ts` |
