@@ -8,11 +8,15 @@ mod tests {
     use std::collections::BTreeSet;
 
     use serde_json::{Value, json};
-    use swarm_kernel_core::authority::{AuthorityRecord, TransitionPhase};
+    use swarm_kernel_core::authority::{
+        Adoption, AuthorityRecord, SwitchStep, SwitchWrite, TransitionPhase,
+    };
     use swarm_kernel_core::error::{KernelError, Reason};
     use swarm_kernel_core::ids::{OperationId, OperatorId, SwarmId};
-    use swarm_kernel_core::operator::{Grant, GrantId, GrantKind};
-    use swarm_kernel_core::traits::{AuthorityStore, Clock, PrincipalRef, PrincipalStore, WallMs};
+    use swarm_kernel_core::operator::{Attempts, Grant, GrantId, GrantKind};
+    use swarm_kernel_core::traits::{
+        AuditEvent, AuthorityStore, Clock, PrincipalRef, PrincipalStore, StoreError, WallMs,
+    };
     use swarm_kernel_proto::adopt::AdoptRecord;
     use swarm_kernel_proto::authority::manifest_digest;
     use swarm_kernel_proto::canonical::request_digest_bytes;
@@ -134,6 +138,11 @@ mod tests {
             revoke_principal(self.h.service.store_mut(), &id, WallMs(NOW))
                 .unwrap()
                 .orphaned_count
+        }
+
+        /// Revokes a driver or an observer.
+        fn end(&mut self, who: PrincipalRef) {
+            revoke_principal(self.h.service.store_mut(), &who, WallMs(NOW)).unwrap();
         }
 
         fn rotate(&mut self, op: OperatorId) {
@@ -412,6 +421,120 @@ mod tests {
         k.h.service.adopt(&shown).unwrap();
         let both = BTreeSet::from([PrincipalRef::Operator(op), driver]);
         assert_eq!(k.holders(&swarm()), both);
+    }
+
+    /// The store repeats the checks on the principals inside its transaction, because
+    /// `principal` commands run in other processes without the instance lock: when one
+    /// wins the race after the service looked, the write is `Conflict` and changes
+    /// nothing. Without this check a Swarm could get two live operators, or a driver or
+    /// observer of the adopter could be left out or granted after its revocation.
+    fn the_transaction_sees_principals_that_changed_since_the_view<S: FixtureStore>() {
+        type Change<S> = fn(&mut Kit<S>, OperatorId, &[PrincipalRef]);
+        let cases: [(&str, Change<S>, bool); 8] = [
+            ("no change", |_, _, _| {}, true),
+            (
+                "principals of another operator",
+                |k, _, _| {
+                    let other = k.operator();
+                    k.create(Some(other), PrincipalKind::Driver);
+                },
+                true,
+            ),
+            (
+                "another live operator has the Swarm",
+                |k, _, _| {
+                    let other = PrincipalRef::Operator(k.operator());
+                    k.h.service.store_mut().seed_scope(other, swarm()).unwrap();
+                },
+                false,
+            ),
+            (
+                "new driver",
+                |k, op, _| {
+                    k.create(Some(op), PrincipalKind::Driver);
+                },
+                false,
+            ),
+            (
+                "new observer",
+                |k, op, _| {
+                    k.create(Some(op), PrincipalKind::Observer);
+                },
+                false,
+            ),
+            ("driver revoked", |k, _, listed| k.end(listed[0]), false),
+            ("observer revoked", |k, _, listed| k.end(listed[1]), false),
+            (
+                "driver replaced",
+                |k, op, listed| {
+                    k.end(listed[0]);
+                    k.create(Some(op), PrincipalKind::Driver);
+                },
+                false,
+            ),
+        ];
+        for (name, change, adopts) in cases {
+            let mut k = Kit::<S>::new("kernel");
+            k.begin("kernel");
+            k.revoke(OP.parse().unwrap());
+            let op = k.operator();
+            let listed = [PrincipalKind::Driver, PrincipalKind::Observer]
+                .map(|kind| k.create(Some(op), kind));
+            let failed = Attempts {
+                failures: 3,
+                next_attempt_at: None,
+            };
+            let event = |kind| AuditEvent {
+                kind,
+                detail: "fixture".to_owned(),
+            };
+            let store = k.h.service.store_mut();
+            store
+                .record_failure(failed, event("operator.passphrase.failed"), WallMs(NOW))
+                .unwrap();
+            let view = k.view(op, &swarm());
+            assert_eq!(view.granted, BTreeSet::from(listed), "{name}");
+            let open = view.transition.as_ref().unwrap();
+            let open = (open.transition_id, open.phase);
+            change(&mut k, op, &listed);
+
+            let (before, held, record) = (k.snapshot(), k.holders(&swarm()), k.record());
+            let written = k.h.service.store_mut().switch(SwitchWrite {
+                swarm: swarm(),
+                at: WallMs(NOW),
+                step: SwitchStep::Adopt(Box::new(Adoption {
+                    operator: op,
+                    operator_epoch: view.operator_epoch,
+                    authority: view.authority,
+                    expected: view.revisions,
+                    expected_driver_epoch: view.driver_epoch,
+                    open: Some(open),
+                    granted: view.granted.clone(),
+                })),
+                audit: vec![event("swarm.adopted")],
+                operation: None,
+            });
+            let attempts = k.h.service.store().attempts().unwrap();
+            let after = AuthorityStore::transition_detail(k.h.service.store(), &open.0)
+                .unwrap()
+                .unwrap();
+            if adopts {
+                assert_eq!(written, Ok(()), "{name}");
+                let mut all = BTreeSet::from(listed);
+                all.insert(PrincipalRef::Operator(op));
+                assert_eq!(k.holders(&swarm()), all, "{name}");
+                assert_eq!(after.record.phase, TransitionPhase::Aborted, "{name}");
+                assert_eq!(attempts, Attempts::default(), "{name}");
+            } else {
+                assert_eq!(written, Err(StoreError::Conflict), "{name}");
+                assert_eq!(k.holders(&swarm()), held, "{name}");
+                assert_eq!(k.record(), record, "{name}");
+                assert_eq!(after.record.phase, open.1, "{name}");
+                assert_eq!(attempts, failed, "{name}");
+                // The audit, the principals and everything else too.
+                assert_eq!(k.snapshot(), before, "{name}");
+            }
+        }
     }
 
     /// A crash anywhere before the commit leaves no trace; one after it leaves the
@@ -804,6 +927,7 @@ mod tests {
         an_open_transition_is_aborted,
         refusals_change_nothing,
         a_change_while_the_prompt_is_open_is_seen,
+        the_transaction_sees_principals_that_changed_since_the_view,
         a_second_run_recovers_from_a_crash,
         at_most_one_live_operator_has_a_swarm,
         the_recovery_is_a_hand_back_and_a_new_switch,
