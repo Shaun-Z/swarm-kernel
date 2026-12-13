@@ -39,7 +39,9 @@ D2-1 implements the Paseo-facing boundary for Stage 1 of kernel-primary:
 All unit tests inject a deterministic fake Paseo API (`agents.ref(id)` with
 programmable `refresh`, `send`, `queue.list`, `timeline.refetch`, `archive`,
 and fake binding/workspace state), fake clocks/timers where needed (no fixed
-`sleep`), and no real kernel or daemon.
+`sleep`), and no real kernel or daemon. Matching Check A's daemon behaviour,
+the fake `queue.list()` rejects on archived or unknown sessions rather than
+returning `{ items: [] }`, and `timeline.refetch()` rejects on unknown ones.
 
 ### 1.1 `NativeMessageAdapter` (`verify` & `send`)
 
@@ -51,15 +53,18 @@ and fake binding/workspace state), fake clocks/timers where needed (no fixed
    once and returns `{ kind: "handed_off", evidence }`.
 2. **Precondition rejections in `verify` (nothing sent):** assert `verify`
    returns `false` (and `send` is never called) for each case independently:
-   - session missing (`refresh()` returns `null`) or `archivedAt !== null`;
+   - session missing (`refresh()` returns `null`) or `archivedAt !== null`
+     (refused as `session_archived` / `verify` false, never looping back to
+     the kernel when `queue.list()` rejects on an archived session);
    - **session bound to someone else:** `labels[MEMBER_LABEL]` names a
      different member ID, or `labels[TEAM_LABEL]` / `workspaceId` differs, or
      the agent ID does not match the member's current runtime/expected binding;
    - wrong `provider` (`agent.provider !== recipient.provider`);
    - full queue (`queue.list().items.length === 100`, boundary at `99` vs `100`).
-   Also verify that if `refresh()` or `queue.list()` throws in `verify`, the
-   adapter does not silently return `true` (propagates or fails closed so
-   `MessageExecutor` keeps `invoked = false` and reports `not_attempted`).
+   Also verify that if `refresh()` or `queue.list()` throws for a transient
+   daemon error in `verify`, the adapter does not silently return `true`
+   (propagates or fails closed so `MessageExecutor` keeps `invoked = false` and
+   reports `not_attempted`).
 3. **Throw after Paseo took the message — queue proof:** `send` rejects (e.g.
    socket drop / arbitrary error string `"ECONNRESET"`), and `queue.list()`
    contains an entry with `id === command.delivery_id` → adapter returns
@@ -183,11 +188,14 @@ and fake binding/workspace state), fake clocks/timers where needed (no fixed
     - When a session **cannot be read** (e.g. `refresh()` throws / daemon
       read error), does **not** report that session as `"idle"` (never frees a
       provider slot on a read failure).
-19. **Feed evidence read:**
+19. **Feed evidence read (`findDelivery`):**
     - Reads `queue.list()` and `timeline.refetch(...)` without mutating state.
     - Confirms `delivery_id` presence in queue vs timeline; ignores unrelated
-      IDs or malformed timeline entries; returns `"unknown"` / absent proof when
-      reads fail or pagination ends without a match.
+      IDs or malformed timeline entries; throws `delivery_unreadable` when
+      Paseo fails to answer (never silently treating an unreadable queue/read
+      as "not found"). The only exceptions are an archived session, whose queue
+      the archive cleared and whose timeline still has to be read, and a session
+      that is gone.
 
 ### 1.4 Static & isolation checks
 
