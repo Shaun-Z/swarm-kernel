@@ -1,11 +1,11 @@
 # P3-16 D2-2 verification plan — Driver loop and unclear-send marker release
 
-Status: **plan only** (2026-12-12), written before seeing code, against Lead's
-rewritten Rules A–E (`#2880`, plus the three Rule A additions in `#2917`),
-`kernel/docs/phase3-activation.md` §4 row D2-2, and `SPEC.md` §7, §8, and §14.2
-(`14fee3f`). D2-2 covers `managed.ts`, `message-executor.ts`,
-`intent-executor.ts`, `effect-gate.ts`, and `driver-loop.ts`; wiring in
-`runtime.ts` and `index.server.ts` moves to D2-2b.
+Status: **plan only** (2026-12-12, updated `#2950` / `#2952`), written before seeing code,
+against Lead's Rules A–E (`#2880`, `#2917`, `#2950` Rule A1–A3, `#2952` Rule A3
+closed-lease guard), `kernel/docs/phase3-activation.md` §4 row D2-2, and
+`SPEC.md` §7, §8, and §14.2 (`14fee3f`). D2-2 covers `managed.ts`,
+`message-executor.ts`, `intent-executor.ts`, `effect-gate.ts`, and
+`driver-loop.ts`; wiring in `runtime.ts` and `index.server.ts` moves to D2-2b.
 
 ## 0. Scope & invariants
 
@@ -21,37 +21,57 @@ rewritten Rules A–E (`#2880`, plus the three Rule A additions in `#2917`),
    - Plugin cleanup / teardown has a bounded time limit.
    - Idle loop reads Paseo (occupancy / queue) **at most once every 5 s**.
 2. **Unclear-send marker release (Rules A–E, message sends only):**
-   - **A (Kernel read first, Operator `message.get`):**
-     - `dispatching`: stay blocked. Only the worker that made the call, after it
-       is over, reports `uncertain` for its own epoch.
-     - `uncertain`: confirm the exact epoch with `driver.report({ kind: "uncertain" })`
-       (no-op in this state); `stale_lease` (or `conflict` from concurrent
-       settlement) triggers a fresh `message.get`. If the fresh read still
-       shows `uncertain` (closed lease after requeue that timed out before any
-       new lease, or a later epoch), release after B without a lookup.
-     - Another Driver principal (`marker.principalId` present and `!==
-       attachment.principalId`, e.g. after `swarm adopt` or credential
-       rotation/swap): no `driver.report` and no `driver.reconcile`; read as
-       Operator; every state except `dispatching` releases after B, also when
-       an outcome (`accepted`/`refused`) was saved; `dispatching` waits for
-       the lapse.
-     - Final states (`handed_off`, `failed`, `expired`) or pruned (`not_found`
-       from Operator `message.get` *with Swarm scope confirmed*, e.g.
-       `swarm.mode.get` succeeds): save the result (when final) and release
-       after B, without a Paseo lookup. Every other error (including
-       out-of-scope `not_found` or `internal`) keeps the block.
-     - `queued` or `admitted` (requeued by human or given back by kernel):
-       release after B.
+   - **A (Kernel read first, Operator `message.get`; `#2950` / `#2952`):**
+     - **A1 — Lease from the current attachment (`marker.driverEpoch === currentDriverEpoch`, same Driver principal):**
+       report `uncertain` (`driver.report({ kind: "uncertain" })`, only after
+       the native call in this worker is over when `dispatching`). `stale_lease`
+       or `conflict`: read `message.get` again (if `uncertain` with closed
+       lease, release after B without a lookup; if final, save and release;
+       if `queued`/`admitted`, release).
+     - **A2 — Lease from an older attachment, or of another Driver principal:**
+       no `driver.report` (an older-attachment `driver.report` fails with
+       `epoch_advanced` per `SPEC §14.2`). Read as Operator (`message.get`).
+       `dispatching` waits; every other state goes on to Rule B. For another
+       Driver principal (`marker.principalId` present and `!==
+       attachment.principalId`, e.g. after `swarm adopt` or credential swap):
+       no `driver.reconcile`; every state except `dispatching` releases after B,
+       also when `accepted`/`refused` was saved (`workerGeneration` same-process
+       vs superseded guards still enforced in B).
+     - **Final states / pruned / `queued` / `admitted` (under A1 or A2):**
+       - Final states (`handed_off`, `failed`, `expired`) or pruned (`not_found`
+         from Operator `message.get` *with Swarm scope confirmed*, e.g.
+         `swarm.mode.get` succeeds): save the result (when final) and release
+         after B, without a Paseo lookup. Every other error (including
+         out-of-scope `not_found` or `internal`) keeps the block.
+       - `queued` or `admitted` (requeued by human or given back by kernel):
+         release after B.
+     - **A3 — `uncertain`, same Driver principal, after B (`#2952` final text):**
+       look in Paseo (`marker.nativeHandle`, matching queue ID & structured
+       message ID only, Rule C):
+       - *Lookup failed:* the block stays.
+       - *Not found:* save the attempt durably (`effect-<hash>.json`, Rule D) and
+         release `pending-effect.json`. The kernel keeps `uncertain`.
+       - *Found in Paseo:* save `accepted` durably in `effect-<hash>.json`,
+         then call `driver.reconcile` with the marker's `leaseEpoch`:
+         - `handed_off` in reply: release `pending-effect.json`.
+         - Otherwise read as Operator (`message.get`) again:
+           - `dispatching`: the block stays;
+           - any state except `uncertain`: save result (when final) and release;
+           - still `uncertain`: call `swarm.mode.get` on the **Driver
+             connection**. If its `driver_epoch` equals this attachment's
+             `driver_epoch`, the kernel ignored the evidence because the lease is
+             closed or overtaken (`!lease_open` or newer `lease_epoch`): keep
+             `accepted` in `effect-<hash>.json` and release. If it does not (or
+             the call fails), the connection has lost the Swarm: the block stays.
+             (Order matters: `driver_epoch` only rises, so a current epoch after
+             `driver.reconcile` proves the attachment was current during it.)
    - **B (Native call over, no wall clock):** returned or threw in this
      worker; or, for another worker, `workerGeneration` is superseded and the
      kernel itself no longer shows `dispatching`. Wall clock is never used.
-   - **C (Paseo lookup when `uncertain`):** look up **only** in the session of
-     `marker.nativeHandle`, matching **only** queue ID and structured message
-     ID. A failed lookup keeps the block. If found: save `accepted` durably
-     and keep `pending-effect.json` until the kernel confirms `handed_off`
-     after `driver.reconcile`.
-   - **D (Not found):** save the attempt durably (`effect-<hash>.json`) before
-     releasing `pending-effect.json`.
+   - **C / D (Paseo lookup & durable save):** covered inside A3 above; lookup
+     scopes strictly to `marker.nativeHandle` + queue/message ID, and durable
+     write (`accepted` when found, attempt record when not found) completes
+     before releasing `pending-effect.json`.
    - **E (No automatic resend; requeue path):** nothing is sent again by itself.
      A leased delivery with `outcome_unknown` in the normal loop (from human
      `delivery.resolve(requeue, accept_duplicate: true)`) runs a fresh Paseo
@@ -88,29 +108,54 @@ rewritten Rules A–E (`#2880`, plus the three Rule A additions in `#2917`),
 
 ### 1.2 Unclear-send marker release & break attempts (Rules A–E)
 
-6. **Rule A (`dispatching`) — same worker vs superseded worker:**
-   - Same worker: after `adapter.send` throws without proof, this worker calls
+6. **Rule A1 vs A2 (`dispatching` and current vs older attachment):**
+   - *Current attachment (`marker.driverEpoch === currentDriverEpoch`), same
+     worker:* after `adapter.send` throws without proof, this worker calls
      `driver.report({ kind: "uncertain" })` for its own `leaseEpoch` before
      proceeding. If that report fails, kernel stays `dispatching` and marker
      stays blocked.
-   - Superseded worker (`workerGeneration` 1 → 2) while kernel still shows
-     `dispatching`: Worker 2 MUST **not** call `driver.report({ kind: "uncertain" })`
-     and MUST stay blocked until kernel moves off `dispatching`.
-7. **Rule A (`uncertain`) — epoch confirmation, `stale_lease`, `conflict`:**
-   - Kernel shows `uncertain` via Operator `message.get` (even when Driver has
-     no current `viewer` session, e.g. recipient terminated!) →
-     `driver.report({ kind: "uncertain", lease_epoch: marker.leaseEpoch })`
-     returns `"uncertain"` → proceeds to B/C/D.
-   - `driver.report` returns `stale_lease`:
-     - if a concurrent `requeue` + lease moved the delivery to `dispatching`,
-       the mandatory fresh `message.get` sees `dispatching` and **stays
-       blocked** (never releases on `stale_lease` without re-reading!);
-     - if the message was requeued and expired before any new lease (`uncertain`
-       again with closed lease `lease_open = false`), the fresh `message.get`
-       still shows `uncertain` → releases after B, without a lookup.
-   - `driver.report` returns `conflict` (settled to `failed` / `handed_off`
-     between `message.get` and `driver.report`) → re-reads Operator
-     `message.get` and handles as Final state.
+   - *Older attachment / superseded worker (`workerGeneration` 1 → 2 or
+     reconnect with higher `driver_epoch`) while kernel still shows
+     `dispatching`:* no `driver.report({ kind: "uncertain" })` is called, and
+     the marker stays blocked until Operator `message.get` moves off
+     `dispatching`.
+   - *Reconnect on older attachment (`#2950`):* connection drops after an
+     unclear send and the **same worker attaches again** (`driver_epoch` rises)
+     -> marker is released via A2 + A3 **without any `driver.report`** (never
+     hits `epoch_advanced` / reconnect loop), and the next message is delivered.
+     The same holds for **plugin reload with two processes** (`Worker 1` ->
+     `Worker 2`).
+7. **Rule A1 vs A3 (`uncertain`) — current confirmation, closed-lease reconnect guard:**
+   - *Current attachment (`A1`):*
+     - Kernel shows `uncertain` via Operator `message.get` (even when Driver has
+       no current `viewer` session, e.g. recipient terminated) →
+       `driver.report({ kind: "uncertain", lease_epoch: marker.leaseEpoch })`
+       returns `"uncertain"` → proceeds to B / A3.
+     - `driver.report` returns `stale_lease`:
+       - if a concurrent `requeue` + lease moved the delivery to `dispatching`,
+         the mandatory fresh `message.get` sees `dispatching` and **stays
+         blocked** (never releases on `stale_lease` without re-reading);
+       - if the message was requeued and expired before any new lease
+         (`uncertain` again with `lease_open = false`), the fresh `message.get`
+         still shows `uncertain` → releases after B, without a lookup.
+     - `driver.report` returns `conflict` (settled to `failed` / `handed_off`
+       between `message.get` and `driver.report`) → re-reads Operator
+       `message.get` and handles as Final state.
+   - *Older attachment (`A2 + A3`) — closed-lease `uncertain` with copy in
+     Paseo (`#2952`):*
+     - Requeue -> deadline expiry -> reconnect (`driver_epoch` advances), with
+       the first copy visible in Paseo (with the fake kernel only: a
+       message needs at least one minute to run out of time; the vector
+       `driver/reconcile-ignores-closed-lease.json` checks the kernel's
+       side): after one pass, `pending-effect.json` is gone,
+       `effect-<hash>.json` still records `accepted` (for D2-6 UI), and the
+       next message is delivered (no infinite `reconcile -> read` loop).
+     - Same with **member termination** (`member.terminate` on `queued` with
+       `outcome_unknown: true` -> `uncertain`, `lease_open = false`) instead of
+       the deadline.
+     - **Attachment lost between `driver.reconcile` and the second `message.get` /
+       `swarm.mode.get`:** `swarm.mode.get` shows a changed/lost `driver_epoch`
+       (or fails) → `pending-effect.json` **stays blocked**!
 7a. **Rule A (`#2917` additions — changed Driver principal & pruned message, plus early-release guards):**
    - *Another Driver principal:* `marker.principalId` is `drv_A` (`!== drv_B`),
      Operator `message.get` shows `dispatching` → **waits** for lapse (even
@@ -205,8 +250,11 @@ rewritten Rules A–E (`#2880`, plus the three Rule A additions in `#2917`),
 | Mutation | Intent | Detector |
 | --- | --- | --- |
 | `d22_release_while_dispatching` | Allow superseded worker to report `uncertain` or release while kernel shows `dispatching` | Superseded-worker-while-`dispatching` test |
-| `d22_skip_epoch_confirm` | Skip `driver.report({ kind: "uncertain" })` check after `message.get` | `stale_lease` / wrong-epoch test |
+| `d22_skip_epoch_confirm` | Skip `driver.report({ kind: "uncertain" })` under Rule A1 (current attachment) | Rule A1 `stale_lease` / wrong-epoch test |
+| `d22_report_on_older_attachment` | Call `driver.report` under the new attachment even though `marker.driverEpoch` is older | Same-worker reconnect & two-process reload tests (must hit endless reconnect `epoch_advanced` loop) |
 | `d22_skip_stale_reread` | Release on `stale_lease` / `conflict` without re-reading `message.get` | Concurrent requeue+lease `dispatching` test |
+| `d22_release_without_mode_get_check` | Release in A3 when `reconcile` omits `handed_off` and re-read is `uncertain` without checking `swarm.mode.get` `driver_epoch` | Attachment-lost-between-reconcile-and-read test |
+| `d22_never_release_closed_uncertain` | Never release in A3 while second `message.get` stays `uncertain` | Closed-lease requeue+expiry/termination reconnect tests |
 | `d22_not_found_without_scope` | Release on any `message.get` `not_found` without confirming Swarm is in Operator scope | Out-of-scope Operator `not_found` test |
 | `d22_foreign_principal_skips_b` | Bypass Rule B whenever `marker.principalId !== attachment.principalId` | Foreign principal with a call in flight, and with a newer or not yet superseded generation |
 | `d22_use_wall_clock` | Gate Rule B release on `now() >= marker.expiresAt` | Backward/forward clock-jump tests |
@@ -221,22 +269,34 @@ rewritten Rules A–E (`#2880`, plus the three Rule A additions in `#2917`),
 | `d22_fast_idle_poll` | Poll Paseo on every 1 s tick when idle instead of `>= 5 s` | Idle rate-cap test |
 | `d22_start_when_disabled` | Start Driver loop while `primaryActivationEnabled` is `false` | Activation-off test |
 
-## 3. Open question note (Rule E late superseded worker)
+## 3. Open question & security notes (`#2950` / `#2952`)
 
-Under Rules A–E, a superseded worker hanging inside `send` after human
-`delivery.resolve(requeue, accept_duplicate: true)` causes **at most that one
-duplicate** (and nothing worse): `operationId` differs (`${deliveryId}:1` vs
-`:2`), `Worker 1`'s `effect-<hash>.json` is already present (so `O_EXCL` fails)
-or blocked, `Worker 1`'s `driverEpoch` is revoked and `lease_epoch = 1` is
-`stale_lease`, and `finishEffectRelease` checks `journalId`. One minor nuance:
-if the recipient member was **reset/rebound** to a new session between lease 1
-and lease 2, `Worker 1`'s late `send` targets the old archived session (and
-Paseo reopens it because plugin `send` lacks `unarchive: false` — an existing
-residual in `phase3-activation.md` §3, not an infinite resend or gate wedge).
+- **Rule E late superseded worker:** under Rules A–E, a superseded worker hanging
+  inside `send` after human `delivery.resolve(requeue, accept_duplicate: true)`
+  causes **at most that one duplicate** (and nothing worse): `operationId` differs
+  (`${deliveryId}:1` vs `:2`), `Worker 1`'s `effect-<hash>.json` is already
+  present (so `O_EXCL` fails) or blocked, `Worker 1`'s `driverEpoch` is revoked
+  and `lease_epoch = 1` is `stale_lease`, and `finishEffectRelease` checks
+  `journalId`. One minor nuance: if the recipient member was **reset/rebound**
+  to a new session between lease 1 and lease 2, `Worker 1`'s late `send`
+  targets the old archived session (and Paseo reopens it because plugin `send`
+  lacks `unarchive: false` — an existing residual in `phase3-activation.md` §3,
+  not an infinite resend or gate wedge).
+- **Second Driver-token holder or copied state directory:** a second holder of
+  the same Driver credential or a copied/restored local state directory without
+  `pending-effect.json` is outside what single-device R1 protects against (same
+  OS user); even there, A3's `swarm.mode.get` closed/overtaken-lease guard
+  terminates without an infinite loop.
+- **Preserved `accepted` record:** after a later human requeue, Rule E finds
+  the message in Paseo itself; keeping `accepted` in `effect-<hash>.json` is
+  for the human UI (D2-6 shows it next to the requeue button).
 
 ## 4. Acceptance
 
-- All 17 unit and real-kernel cases pass (`npx vitest run` + real-kernel
+- All 17 numbered cases (`1`–`16` plus `7a`, including `#2950` / `#2952`
+  reconnect and closed-lease scenarios) pass (`npx vitest run` + real-kernel
   two-process reload, outage, and lease-expiry / requeue tests).
-- All 16 listed mutations are `CAUGHT`; existing Swarms behave identically while
+- The shared fake kernel of the unit tests agrees with SPEC §7.1, §14.2 and §14.7;
+  a wrong rule there hides defects in every test that uses it.
+- All 19 listed mutations are `CAUGHT`; existing Swarms behave identically while
   `primaryActivationEnabled` is `false`.
