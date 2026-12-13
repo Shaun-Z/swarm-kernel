@@ -1,6 +1,6 @@
 # P3-39 verification results — 2026-12-13
 
-Status: **Passed on remote build host (`x86_64-unknown-linux-gnu`)**; `aarch64-unknown-linux-gnu` pending agent-host run.
+Status: **Passed** on the remote build host (`x86_64-unknown-linux-gnu`) and on the agent host (`aarch64-unknown-linux-gnu`).
 
 - **Base:** `bdf0e1d06a92171fcde44490d9ac4b91e13c9fd1` (`com-kernel`)
 - **Kernel patch:** `/tmp/p339.patch` (SHA-256 `5f16cbc28b96e7ce13815734a57d5ed6fcef06364df99e52c9094004fe7a8dab`, `kernel` tree `6216986cd9c892e01c465fa6e80409982d6d94da`)
@@ -14,7 +14,9 @@ Status: **Passed on remote build host (`x86_64-unknown-linux-gnu`)**; `aarch64-u
   - `cargo clippy --workspace --all-targets --locked -- -D warnings`: **PASS**
   - `cargo test --workspace --locked`: **PASS** (0 failed, including `verifier_p339`, `offline_show_cli`, `read_only`, `e2e`, `vectors`)
   - `cargo test --locked -p swarm-kernel --test verifier_p339`: **3 passed / 0 failed** (`interleaved_attacker_across_four_step_order`, `wal_recovery_keeps_exact_bytes_and_subsequent_open_retains_rows`, `refusal_format_closed_codes_canary_absence_and_broken_stdout`)
-- **Agent host (`aarch64-unknown-linux-gnu`):** *pending — to be run in a later slot.*
+- **Agent host (`aarch64-unknown-linux-gnu`):** same `rustc` and `cargo` versions
+  - Run by `kernel-dev` on `75bc2f2` with both patches (`kernel` tree `21a6de10`): `cargo fmt` and `cargo clippy` **PASS**; `cargo test --workspace --locked` **726 passed / 0 failed / 2 ignored**; on disk: `e2e` 17/0, `offline_show_cli` 16/0, `verifier_p339` 3/0, `downgrade_prepare_cli` 14/0, `read_only` 9/0, `durability` 31/0 (2 ignored)
+  - Release binary: SHA-256 `448e5028551450527d19cda92f17c3a97d9c631c11d653544e2c26fef06394d3`; run by `lead`: the plugin's real-kernel suites pass with it (47 passed in two runs: 46 passed and 1 failed beside another test run, that file 11 of 11 on the idle host)
 
 Note: real `serve` restart after two reads with a live WAL is proved by `crates/kernel/tests/e2e.rs::the_reading_commands_beside_a_kernel_and_after_a_kill`; policy commit between steps 1 and 4 is proved by `crates/kernel/tests/offline_show_cli.rs::the_second_look_finds_a_change_in_between`.
 
