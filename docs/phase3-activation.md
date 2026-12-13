@@ -1,6 +1,6 @@
 # D2: from the merged switch code to the first switched Swarm
 
-**Status: accepted (2026-12-12, ADR 261212-193000).** Messages first (Q5), the recommended options of Q1a, Q1b and Q2, and Remove and Stop All without a passphrase (P3-29). Q3, Q4 and Q6 still wait for the human. No Swarm is approved for a switch.
+**Status: accepted (2026-12-12, ADR 261212-193000).** Messages first (Q5), the recommended options of Q1a, Q1b and Q2, and Remove and Stop All without a passphrase (P3-29). The recommended options of Q7, Q9 and Q10 (decided 2026-12-13, by the human). Q3, Q4 and Q6 still wait for the human. No Swarm is approved for a switch.
 
 Design note for P3-16 D2, on `com-kernel` 106d22b. It proposes slices; nothing here is implemented. ADR 261209-140000, 261211-040000, 261212-104500 and 261212-193000 are fixed inputs.
 
@@ -196,7 +196,7 @@ After `retry`, the loop leases the intent again. A session that has ended counts
 `memberPrompt` tells configured members to use native `send_agent_prompt` (`shared/research-team.ts:154` and `:160`), and the open hook names it as a fallback (`server/team-messenger.ts:143`). A session that keeps this wording can bypass the kernel after the switch.
 
 - **At open, while the kernel is in charge (D2-4).** The hook drops the fallback sentence and adds this last: "The swarm kernel is in charge of this swarm. This replaces every earlier instruction to use send_agent_prompt, including the one in your member prompt. Use only team_send_message to contact members. If it refuses or is unavailable, tell the user. Do not use send_agent_prompt instead." `memberPrompt` itself stays unchanged, so no prompt fingerprint changes and Apply sees no difference.
-- **After the switch commits (D2-6).** The plugin reloads every bound session once. Idle sessions reload at once; a running one reloads after its turn, as after an Apply today (`reloadPending`), because a reload interrupts a turn. A reload keeps the agent ID, so the kernel's binding stays valid (assumed; check C2 proves it). It sends no prompt. It must not come before the commit, because the switch can still be aborted.
+- **After the switch commits (D2-6).** The plugin reloads every bound session once. Idle sessions reload at once; a running one reloads after its turn, as after an Apply today (`reloadPending`), because a reload interrupts a turn. A session with background commands waits for them unless the user agreed to end them (D2-6). A reload keeps the agent ID, so the kernel's binding stays valid (assumed; check C2 proves it). It sends no prompt. It must not come before the commit, because the switch can still be aborted.
 - **Proof.** The open hook records the agent ID and the mode revision it wrote the text for. The panel lists every session without that record as "may still use Paseo messages", with a reload action. Sessions that cannot reload yet, such as a Pi or Codex session without a message, stay listed until they open again.
 - **After a hand-back.** The same reload once `finish` has succeeded; the hook then adds today's text again. A session that missed it keeps using only `team_send_message`, which works on the native path too, so this direction is harmless. It is listed all the same.
 - **Limit.** This is an instruction, not a lock. Native sends stay possible, and the Feed still detects them only as best effort (ADR 261209-140000 §8).
@@ -206,7 +206,7 @@ The reload changes a session without changing who is bound to it, so it needs no
 1. The agent ID is the same, and the member is still bound to it under the current session epoch. This is checked directly before the reload.
 2. Only the text of the open hook changes. A session with a pending prompt or launch change (`appliedPrompt`, `liveUpdates`) waits for an Apply instead.
 3. It takes the same effect permit as a send, never during a drain or an open transition, and only with the current worker generation.
-4. It never runs while a message lease for that session is open or uncertain. The other direction holds too: while a reload has not ended, messages for that session go back to the kernel unsent, and all others go on. The plugin tracks this itself, because Paseo shows a session as idle, or not at all, during most of its reload (read in `agent-manager.js` of Paseo 0.21.0: `reopenAgentSession` removes the old session, and only the new one is `initializing`). After 60 seconds the reload counts as failed, so one that hangs holds up only its own session.
+4. It never runs while a message lease for that session is open or uncertain. The other direction holds too: while a reload has not ended, messages for that session go back to the kernel unsent, and all others go on. The plugin tracks this itself, because Paseo shows a session as idle, or not at all, during most of its reload (read in `agent-manager.js` of Paseo 0.21.0: `reopenAgentSession` removes the old session, and only the new one is `initializing`). After 60 seconds the reload counts as failed, so one that hangs holds up only its own session. One pass holds back at most 64 messages; a message behind more than that waits. With a provider limit, the kernel counts a held message like one that is being sent (SPEC §7.1), so with a limit of 1 the idle sessions of the same provider wait too. Nothing is lost, and all go on when the reload has ended.
 5. If the agent ID or the labels differ afterwards, the plugin reports it, stops delivering to that member and does not bind again by itself.
 
 ### D2-5: Remove, terminate and Stop All
@@ -274,6 +274,229 @@ The stop does not run inside `finish`. One session that cannot be archived would
 **A defect that this needs fixed first.** `matchesReceipt` in `fence-store.ts` requires exactly the policy and lineage revisions of the commit result. A Stop All between the commit of a switch and `finish` raises both. `recover` and `finish` then answered `conflict` for good: no Driver loop, no hand-back, a closed Swarm. Found by reading, not yet seen in a run. The fix: for a switch to the kernel, accept a higher policy and lineage revision, never a lower one, and keep the operation, the transition, the mode revision, the Driver epoch, the worker generation and the placement exact. If the policy revision moved, or if a take-over builds the result itself, the digest of the kernel's policy must also equal the definition copy that the commit saved. Otherwise the reason is `policy_changed`. After a hand-back nothing may move.
 
 **Feed.** The mirror writes one entry for each member that ended while the kernel was in charge: "Recorded at the hand-back: {{member}} ended while the kernel was in charge". It carries the time of the hand-back and names no person and no cause. A failed write is logged and does not hold up the hand-back. The event ID comes from the hand-back, the member and the generation, so a repeated mirror writes it once. Until the hand-back, the Feed shows no entry.
+
+### D2-6: the switch and hand-back panel
+
+Status: design approved (#3144). 6a and 6b are merged, 6c and 6d are built behind the activation check. 6d-2, 6e and 6f are open. The list directly below describes the state before D2-6.
+
+**What is missing besides the panel.** D2-1 to D2-5 built the single steps of a switch, but no production code puts them together:
+
+- `withCutover` and `withHandback` (`runtime.ts`) have no caller. `index.server.ts` creates the runtime without the enrolment ports, so even the checks before a switch are not connected.
+- `NativeSettlementAdapter` (`settlement.ts:201`) has no implementation. Nothing lists or settles the waiting native messages.
+- Nothing writes the request file for `operator approve` (SPEC §12.4). The Shadow panel still shows the phase-2 `printf` command. Once the Operator has a passphrase, the kernel refuses every gated Shadow action without a grant: enrol, baseline, opening or closing a window, and the report. A new baseline after a hand-back needs a grant as well. The panel would then say "accept a new baseline", and no button could do it.
+- Nothing can name the kernel's current revisions for an offline downgrade, which needs them exactly (below).
+
+So D2-6 also builds the **switch run** on the server. The panel only shows it and starts it.
+
+#### The run
+
+A run is one switch or one hand-back of one Swarm. It belongs to the server: closing the app does not stop it. Its progress is the fence, the kernel's record and the files that D2-1 to D2-5 already write. The only new file holds what those cannot say: the request that waits for approval and the user's choices. Two things still run on their own, as today: a saved Stop All, and delivery after a finished switch.
+
+**After a plugin or daemon restart** (Lead, #3220), in both directions:
+
+| State | What happens |
+| --- | --- |
+| begin was certainly never sent | the run goes on for the rest of its 5 minutes, or cancels itself after them |
+| begin was sent or may have been sent, and nothing proves a commit, also when the outcome cannot be read | it waits for "Continue" or "Cancel", and sends no message and no settle meanwhile. The panel and the Swarm view show the open run clearly |
+| the kernel says now that exactly this operation has committed | it finishes by itself. Only `switchOutcome` after the restart counts as proof, never a file of the plugin |
+
+After a lost connection in the same process, the run goes on by itself. A downgrade in the terminal has no plan here, so it always waits for "Continue". `finish` never sends a message that the settlement left open.
+
+**One limit of "Cancel".** If the answer to begin was lost and the same kernel process still runs, the plugin cannot prove that begin will not arrive any more. "Cancel" then refuses with `begin_unresolved`, until "Continue" or a restart of the kernel settles it.
+
+**Worker numbers.** The first switch on a host creates them (`provisionWorkerGenerations`): only if no fence directory and no protected row exists. In every other case a missing number file stays an error, because a lower number could let an old worker act.
+
+**To the kernel:**
+
+| Step | What happens | Who waits | Cancel |
+| --- | --- | --- | --- |
+| 1 Check | Read-only. Collects every reason (below) and lists what the user confirms | nobody | – |
+| 2 Close | Protects the row and waits until running sends and setting updates have ended, 30 s. New messages are refused from here on | members | yes |
+| 3 Approve | Reads the last message number, freezes the list of waiting messages, writes the request file, shows the command. Goes on by itself when the receipt of the CLI is there | members, and the user | yes |
+| 4 Move | begin, deliver waiting messages for up to 60 s, settle, commit | members | until the commit is sent |
+| 5 Finish | recover, `finish`, start the Driver loop | members | no |
+| 6 Reload | open sessions read their new instructions (below) | one session at a time | – |
+
+If step 3 gets no approval within 5 minutes, the run cancels itself and Paseo opens again. The kernel has not been asked to begin then, so this is no fallback. The limit also holds across a restart: if the fence proves that begin was never sent, the next wake after the limit cancels the run. Without the limit, a forgotten terminal would keep the Swarm closed.
+
+**One rule must change for step 4.** The contract counts the 60 s from the moment the native path closes (`phase3-plugin-contracts.md` §2; `SettlementLane.freeze` requires `sample.wallMs === barrier.closedAt`). The approval covers that same time, so the user types the passphrase inside the 60 s. After a minute in the terminal, every waiting message would be given up. New rule (Lead, #3144): the cutoff is computed once, from the first known answer to begin, as the smallest of 60 s, the kernel's `drain_deadline_ms`, the expiry of the plan and the item's own deadline. It is saved before the first effect. If the reply to begin was lost, the period is at most what is left until `drain_deadline_ms`. A restart grants no second period. The plan stays valid for 1 minute longer than the request, so that an approval in the last second still gets its drain. The check in step 1 also names the waiting messages, so the user can let them arrive first. 6c changes the contract text in the same patch.
+
+**Back to Paseo:** check (`NativeMirror.check` and open publishes) → request file and approval, while the kernel keeps working → stop the loop → begin → drain → commit → consume, mirror, `finish` → save the Feed of the kernel period → reload. Nothing is closed before the approval, so a hand-back interrupts members only for the drain and the few seconds of the mirror. `closed_at_ms` in the request is therefore the time of the request, because the approval covers the exact value and the loop stops only afterwards.
+
+#### Screens and states
+
+One new Workspace panel, `client/KernelPanel.tsx`, beside the Shadow panel. It always shows the same four parts: **state** in one sentence, **next step** with at most one primary button, **details**, and **needs your decision** if there is anything. The Swarm view and the Feed keep their short `KernelNotice` and get a link to it.
+
+| State | Shown | Next step | Without the kernel |
+| --- | --- | --- | --- |
+| Not available | "Switching is not available in this version." Until D2-9 this is the only state: no kernel connection and no token read | – | yes |
+| Not set up | which of kernel home, binary with digest, Operator token and Driver token is missing, or that this host is not supported | open the plugin settings | yes |
+| Not enrolled | Paseo is in charge, and how to enrol in the Shadow panel | open the Shadow panel | yes |
+| Ready | Paseo is in charge, `kernel.check` returns no reason, and the confirmation of the Shadow report is saved; members and sessions, waiting messages, behaviour differences, risks, background work | "Switch to the kernel" | no, shows "The kernel does not answer" |
+| Refused | every reason that applies, each with what to do, and the members by name | "Check again" | partly: local reasons stay visible |
+| Closing, waiting for approval, moving, finishing | the step, since when, what is closed, the command with its time left | "Cancel", later "Continue" | step and time from the saved fence. Cancel works before begin only if the fence proves that nothing was sent |
+| Kernel in charge | last confirmed time, Driver connection with reason and since when, waiting and uncertain messages, ledger size, sessions that may still use Paseo messages | "Hand back" | last known values with their time, and the way out: start the kernel, or downgrade offline |
+| Draining | the time left, what is still open | "Finish now" is not offered: only the deadline ends a drain | last known |
+| Hand-back committed | the step of the mirror, and what it refuses with | "Finish hand-back" | yes, if the record is already saved; offline also the CLI commands `prepare` and `downgrade` |
+| Result | below | "Close" keeps it under "Last switch" | yes, it is a saved record |
+
+**Result of a switch:** messages that were not delivered, by sender, recipient, number and summary; uncertain ones; sessions still to reload. **Result of a hand-back** (`MirrorRecord` and the hand-back record): undelivered and uncertain messages, never resent; sessions that were archived; sessions that may still run, with a link; members that no record explains; sessions still in use, with wrong labels or without an approval; whether spawning was turned off, an Apply was never published, or the file was reformatted; local evidence that could not be read. An empty group is not shown. The hand-back record has no message text, so sender, number and summary come from the saved Feed of the period (below), or are given by ID if that is missing.
+
+**RPCs** (`shared/kernel-rpc.ts`, handlers in `server/primary/panel.ts`). All take the Workspace ID, or the enrolment key when the Workspace is gone.
+
+| RPC | Serves | Changes |
+| --- | --- | --- |
+| `kernel.state` | every state, the run, the result, the decisions. Polled every 5 s while the panel is open. Local files first; the kernel gets 2 s, then the last confirmed values | nothing |
+| `kernel.check` | Ready and Refused | nothing |
+| `kernel.start` | `to: kernel` or `native`, with the digest of what the user saw in the check | starts a run |
+| `kernel.run` | `continue` or `cancel` | the open run |
+| `kernel.reload` | reload named sessions, with `endBackgroundWork` for each | sessions |
+| `kernel.decide` | the decisions below; returns the request to approve where one is needed | one item |
+
+There is no agent tool for any of them. `kernel.start`, `kernel.run`, `kernel.reload` and `kernel.decide` refuse while `primaryActivationEnabled` is false, on the server and not only in the panel. `kernel.start` refuses if its digest no longer matches, so nobody confirms a list that has changed. Each RPC gets its row in `native-writers.test.ts`. A program of the same user that can call plugin RPCs can close a Swarm for 5 minutes with `kernel.start`. It cannot switch it, because the passphrase is missing. That belongs to the known residual R1.
+
+**Request files.** One helper writes format 1 exactly as it will be sent, owner-only, in the plugin's approvals directory. The file also names the receipt path. The panel shows `swarm-kernel --home <home> operator approve --request <path> --ttl-seconds <n>`; the plugin waits for the receipt and sends the same request once more. It asks for an approval only after the kernel has refused the request without one: with `forbidden` for the Shadow requests on protocol 0.2, and with `approval_required` for begin on 0.3. If the approval then runs out or was already used, the action ends and has to be started again. Only one Shadow approval waits at a time on the host, for all Swarms together; a switch waits for its own approval separately. A read approval covers the Shadow reads of one Swarm for 15 minutes. The helper serves begin, `delivery.resolve` and `intent.resolve`, and in the Shadow panel `swarm.register`, `policy.commit`, the window calls and the read grant. An Operator without a passphrase keeps today's Shadow flow. After a stop or crash while an approval waits, the file stays. At the next start it only allows the plugin to ask: a waiting baseline is cleared if `policy.get` shows that the kernel's revision has not changed. **Known gap:** if the plugin crashes after it deleted the file and before the kernel committed, the baseline stays pending, as it does today without a passphrase. A new Apply replaces it.
+
+#### Refusals before begin
+
+`kernel.check` runs all checks and returns all reasons, not the first one. Begin repeats the binding ones under the lock, as today. "New" means that no check or no own reason exists yet.
+
+| Reason | Found by | What the text tells the user |
+| --- | --- | --- |
+| `member_without_session` (new) | `paseoNativeReader`; today it hides in `settings_changed` | Name the members. Start them with Apply, or remove them, then accept a new baseline. The kernel would end such an imported member after 15 minutes (`never_bound`) |
+| `spawn_unfinished` (new) | a session of a spawn that was never approved still runs, because the plugin stopped halfway or could not clean up | Archive that session. The kernel would not import it, and Stop All does not end it |
+| `member_without_parent` (new) | live generated members whose approval names no valid parent | Remove or promote them. The kernel cannot check their rights |
+| `too_many_members` (new) | more than 256 live generated members, a chain deeper than 16, or more than 512 other members. Counted on the members, because lowering the setting does not end anybody | The number, the limit, and that members must end first |
+| `spawn_policy_limit`, `spawn_policy_outdated` | exists (`transition.ts`) | below |
+| `stop_unfinished` | exists (D2-5) | Names the sessions that still run. Switch again when they have ended, or click Stop All again |
+| `message_numbers_unreadable`, `message_numbers_exhausted` | exists (P3-36) | Which file cannot be read, and that a copy should be kept before repairing it. For the second: this Swarm cannot be switched |
+| `definition_changed`, no trusted baseline | exists; the second from the enrolment row | Accept a new baseline in the Shadow panel |
+| `update_pending`, `settings_changed` | exists | Names the members, and Apply or wait |
+| `comparison_missing` (new) | the enrolment row has no Shadow window for the current baseline | Turn Shadow on and let the Swarm work |
+| `comparison_unconfirmed` (new) | no saved confirmation for this window and baseline | Open the Shadow report, which needs one approval, and confirm it. Before saving, the server reads the report itself with that approval and takes no numbers from the client. It saves the window, the baseline digest, the time, the operations without pairs and the accepted ones. A new baseline or window makes all of it invalid |
+| `comparison_differs` (new) | the report has unexplained differences | Find the cause. Nobody can accept these (ADR 261208-034153, stage 3) |
+| `comparison_incomplete` (new), with the operations | a kind of critical operation has no pair and the user has not accepted that. An Apply before the window (`apply_before_window`) is one of them | Compare these operations in Shadow, or accept each one explicitly. The acceptance is the user's written waiver |
+| `credential_rejected` (new), `kernel_unavailable`, `unsupported_version`, `node_mismatch`, `kernel_configuration_invalid` | `runtime.ts` | below |
+| `placement_*`, `native_unverified`, `pending_effect`, a run that is already open | exists | The Workspace, file or session to repair |
+
+The kernel checks some of this again. `import_mismatch`, `parentless_member`, `depth_exceeded` and `busy` at begin mean that something changed after the check. The run then cancels, and the panel shows the fresh reasons. Waiting messages and background work are no refusals. They are listed, and the user decides.
+
+The five behaviour differences that begin records (`confirmed_differences`) are shown and confirmed on every switch. The ones that Shadow has seen in this Swarm are marked.
+
+#### Texts
+
+English here. Korean, Japanese and Chinese come with the code. Server errors stay English, and the panel translates by reason. An unknown reason shows a general text with its code, never an empty line.
+
+| Reason | Text | Button |
+| --- | --- | --- |
+| `credential_rejected` | The kernel runs, but it rejected the saved {{role}} token. The token was replaced or its principal was revoked. Put the current token into the configured file. If the Operator was revoked, give this Swarm to a new Operator with `swarm-kernel swarm adopt`. | Check again |
+| `foreign_operator` | Another Operator started this switch. Its approval cannot be used any more. Continue to accept what the kernel has recorded: an uncommitted switch is cancelled, a committed one is finished. | Continue with this Operator |
+| `handback_restart_required` | The Swarm moved to another Workspace while it was being handed back. Cancel this hand-back and start it again. You need to approve it again. The kernel stays in charge until then. | Cancel the hand-back |
+| `spawn_policy_limit` | The kernel allows at most {{limit}} for {{setting}}, and this Swarm uses {{value}}. Lower it, then accept a new baseline. | Open spawn settings |
+| `spawn_policy_outdated` | The kernel does not have the current spawn settings. Accept a new baseline. | Open the Shadow panel |
+| `policy_changed` | The kernel's configuration of this Swarm is not the one you approved. The switch was not finished, and no messages are delivered. Find out who changed it before you go on. Then hand the Swarm back offline. | Show the commands |
+
+- **`credential_rejected`** is `unauthenticated` from either connection, with the role in the text. If the kernel accepts the token but answers `not_found` for the Swarm, the Operator is the wrong one; that gets the text of `foreign_operator` without the button. Both replace today's "kernel unavailable" in `#withFence`, in the reason that the loop logs, and in the reasons of a Reset.
+- **`foreign_operator`** calls `takeOver`, then `finish` if something was committed. Nothing of the earlier approval is sent again.
+- **`policy_changed` has no complete way out today.** After an offline downgrade, `takeOver` accepts the result only from a stable fence or another Operator, but this fence still waits for its receipt. The kernel's record is then clear (`switchOutcome` answers `downgraded`), so `takeOver` will also accept it from the same Operator (#3144): only if `switchOutcome` says `downgraded` for exactly the operation of this fence, and the hand-back record passes its digest check. Nothing of the old approval is used again. It needs its own test. Only someone with the Operator token and passphrase can cause this state.
+
+#### Needs your decision
+
+Three kinds of items, each with member, session link, time and what the plugin knows. Nothing here is ever decided by a timer.
+
+| Item | Where member and session come from | Choices |
+| --- | --- | --- |
+| Uncertain message | while the kernel is in charge: its message list. After a hand-back: the saved Feed of the period | "It arrived or is not needed" (`abandon`); "Send it again" (`requeue` with `accept_duplicate`), only while the kernel is in charge, with the warning that it may arrive twice |
+| Uncertain `archive` or `cleanup` | `intent.list` with `state: uncertain`; after the commit, the hand-back record | "Try again" or "Leave it". "Leave it" names the session that may keep running. After a hand-back there is only the session link, because the kernel no longer takes a decision (SPEC §14.2) |
+| Earlier action without a result: a marker that blocks every step (`pending_effect`), for example of a revoked Driver | the marker | "Record as unknown and go on". `PendingMarkerSettlement` with `uncertain` |
+
+Each choice for the kernel is one approval with the passphrase. An approval covers one item, because the kernel has no method for several. The panel says so before the first one.
+
+**What may be said about an uncertain message.** One of three sentences, the first that fits:
+
+1. "This plugin recorded that Paseo accepted it." The journal has a saved `accepted` for the delivery while the kernel says `uncertain`. It stands directly next to "Send it again", because a repeat would very likely be a duplicate.
+2. "This plugin did not send it." Only if the delivery has at least one journal record, every record says `not_attempted` and no marker for it is pending. The sentence says "this plugin" because another installation could have sent it. `message.get` gives no lease epoch, so the records are found by the delivery ID inside them.
+3. "It is not known whether it arrived." Everything else, also when Paseo no longer shows it among its newest 400 timeline entries.
+
+**For the marker** the panel offers only `uncertain`. `abandoned` would record that a call did not happen, and nobody can know that. First `repair` runs, which finishes a decision that was already made. `quiesced` is the rule of D2-2: the call is over, or the kernel has replaced its worker. If it cannot be shown, the button is missing and the text says what to wait for. The approval is the phase-2 host receipt, because this changes only local records and no kernel method exists for it. Release recovery with `ExclusiveReleaseHost` has no host implementation; the panel shows that state as text with its owner.
+
+#### Reloading sessions after the switch
+
+The rules above (one reload after the commit, five conditions, the record of the open hook) stay. New is what happens to background work: a reload restarts the provider process and ends the shells and watchers that the session started (BUG-1).
+
+- **Before the switch** the check names every session with `backgroundWork.count` above 0, and how many commands it has. The user chooses for all of them: **wait until they have ended** (default) or **reload and end them**. The choice can be changed for each session later.
+- **After the commit** a session reloads when its turn is over, the five conditions hold, and its count is 0 or the user agreed. Status and count are read again directly before the reload. The Driver loop looks again whenever the kernel has nothing to deliver, at most every few seconds, and reloads one session at a time between two effects. A message of the same provider that is on its way holds the reload up until it has arrived.
+- **A waiting session** stays in the list "may still use Paseo messages", with the number of its commands and "Reload now and end them". It works normally: its `team_send_message` already goes through the kernel. Only its instructions are old.
+- **The list** is `session-reloads.json` beside the fence, written before the switch finishes. The open hook takes a session off it after it has written the new text. A reload that fails, or after which the hook did not run or the labels are wrong, stays in the list for the user and is not repeated by itself.
+- **An unclear message** can last until the user decides about it, so it holds up the reloads of its provider too, and every waiting session names the cause: a turn, background commands with their number, a message on its way, unclear messages with their numbers, an open Apply, a session that does not match its member, a session that Paseo cannot read, or a failed reload. "Reload now" beside an unclear message needs a warning that names it, and the session goes on waiting if another message becomes unclear meanwhile. A session that the unclear message was **for** stays until the user has decided about the message, because a reload could hide whether it arrived. The server applies this rule again directly before the reload (Lead, #3201).
+- **Only some providers report this.** In Paseo 0.21.0 I found reports for Claude and OMP. The field is absent when there is nothing to report, so the plugin cannot tell "none" from "not reported". The check names the sessions of other providers with "Paseo does not report background commands for this provider", and they reload as soon as they are idle.
+- **After the hand-back** the same reload is offered but does not start by itself. A session that missed it still uses `team_send_message`, which works, so nothing justifies ending commands.
+
+The Apply dialog has the same defect. It is not changed here, but `sessionsWithBackgroundWork` goes into `server/session-sync.ts`, so that a later fix can use it.
+
+#### A hand-back for recovery
+
+After `swarm adopt`, or with a new Driver, no Driver can lease messages for the old sessions (SPEC §12.6). Waiting for them is useless, and the drain would last the full minute. If **every** session in the kernel was bound by another Driver than the configured one, the plugin asks for `drain_timeout_ms` 5,000 instead of 60,000. Five seconds are enough for one complete pass, so saved outcomes are still offered. To know this, the switch saves the ID of the Driver that it names at the commit, beside the list of imported members. If that record is missing, or a single session belongs to the current Driver, the timeout stays at 60 s. The panel says before the approval that waiting messages cannot be delivered and will be listed. The user does not choose a number.
+
+**Offline.** `swarm downgrade` compares five revisions exactly, and every Driver connection raises `driver_epoch`. The fence keeps only minimum values, and a copy in the plugin would be out of date after a crash, so the plugin saves none. The kernel writes the request itself (P3-37, SPEC §12.5). `downgrade-commands.ts` chooses the operation ID and the paths and saves them before it shows anything. The panel lists these commands in this order, with `--home` and the binary from the settings:
+
+1. `swarm-kernel status` shows the process ID. Stop that process. The plugin does not show a `kill` command, because a saved process ID can belong to another program by now.
+2. `swarm-kernel swarm downgrade prepare …` writes the request with the current revisions. It asks for no passphrase and finds the Operator itself.
+3. `swarm-kernel swarm downgrade …` with that request asks for the passphrase.
+4. "Finish hand-back" in the panel.
+
+If the kernel ran again in between, step 3 answers `revision_mismatch` before the passphrase. "Prepare again" then shows steps 2 and 3 with a new, unused path and the same operation ID. The plugin reads neither the request nor the receipt: only the kernel's record counts.
+
+- **With a running kernel (6d):** after the downgrade, start the kernel and click "Finish hand-back". `settleAuthority` reads the kernel's record, checks it as before, and consumes it. It also serves another Operator after `swarm adopt`.
+- **If the kernel never starts again (6d-2, not built):** the plugin runs the reading commands of the pinned binary itself (`swarm show`, `receipt show`, `receipt consume`) and applies the same checks. Until then, the Swarm stays closed in this case.
+
+#### The Feed after a hand-back
+
+Today the messages of the kernel period disappear from the Feed when the hand-back finishes. The kernel still has them, and the Operator may still read them (SPEC §14.2). The hand-back record has no text, so it cannot be the source.
+
+| | Copy into `feed.jsonl` | Read from the kernel each time | **Own file (recommended)** |
+| --- | --- | --- | --- |
+| Visible without the kernel | yes | no, and a hand-back is often the end of that kernel | yes |
+| Effect on numbers and older plugin versions | writes thousands of records into the file that decides the next number; a repeat after a crash can double them | none | none, nobody else reads the file |
+| State `uncertain`, `failed`, `expired` | needs new record types | yes | yes |
+| A second switch | old messages come from the file and from the kernel | none | the live message wins, by delivery ID |
+| Cost | one full read; each Feed read parses more | kernel and token needed for good | one full read for each hand-back, and disk |
+
+**Recommendation:** `feed-kernel.jsonl` next to `feed.jsonl`, with the same access and the same ignore rule.
+
+- It is written after `finish` and never holds up the release. The numbers of messages that are not saved yet stand in `kernel-messages.json` beside the fence, from the moment the mirror starts. The plugin reads all pages of `message.list`, adds what an earlier file still has, and replaces the file in one step. A message that the kernel has pruned since stays.
+- If the kernel does not answer, for example after an offline downgrade, the Feed shows one line: "Messages #{{first}} to #{{last}} are still in the kernel. Start it to show them here." The numbers are known from the switch and the hand-back. Each later read of the Feed by the app tries again in the background, at most once a minute.
+- Agent IDs are resolved at the time of writing, so the links to conversations stay.
+- **Size:** this Swarm's ledger has 3,142 messages in 5.9 MB, about 1.9 KB each. A period of 1,000 messages would cost about 2 MB and a handful of requests.
+- **Who can read it:** every member with a shell, as with `feed.jsonl` today. That includes messages between other members, which the kernel did not show them before.
+- **Reading:** one read returns at most 200 saved messages, and `before` asks for older ones. The live message wins over a saved copy, by delivery ID.
+- **Not changed:** a native reply still cannot cite a kernel message. The Shadow comparison and the agents do not read this file. Deleting the Swarm's records deletes it too, and the delete dialog lists it.
+
+#### Patches
+
+Each can be merged alone and changes nothing while the constant is false, except the new panel with its one sentence.
+
+| # | Content | Tests |
+| --- | --- | --- |
+| **6a** Request files | The helper, `credential_rejected`, the Shadow panel with a passphrase | without a passphrase, requests and behaviour byte for byte as today; exact bytes and digest against the kernel's vectors; expired, used and foreign receipt; real kernel with a passphrase: enrol, baseline, window, report |
+| **6b** Checks | `kernel.check`, new reasons, ports connected in `index.server.ts`, background work helper | one test for each reason and one with several at once; reads only (fake host that fails on every write) |
+| **6c** The run to the kernel | the confirmation of the Shadow report, with one shared rule for the report in the panel and on the server; begin repeats every reason of `kernel.check` under the lock; closing, settlement adapter for outbox and direct sends, the new start of the 60 s, commit, reload | a test that fails if begin misses a reason of the check; a client cannot send report numbers; real kernel: full switch, lost answers at every step, crash and Continue at every step, no approval, Stop All in between, a message at each stage of the old queue |
+| **6d** The run back | hand-back, recovery timeout, offline commands (after P3-37), `takeOver`, the way out of `policy_changed`, `feed-kernel.jsonl` | real kernel: online, offline, adopted, second switch and second hand-back; one test that joins plugin runtime, real kernel and native path after `finish`, which D2-5 named as a gap |
+| **6e** Decisions | the three kinds of items, the sentences, `PendingMarkerSettlement` | each sentence with its counter-example; two items with one approval must fail; marker of a revoked Driver with the real kernel |
+| **6f** Panel | `KernelPanel.tsx`, `kernel.state`, texts in four languages, links from Swarm view and Feed; facts for `docs` | one render test for each state and reason; `messages.test.ts`; a test that every reason of the server has a text |
+
+**Before each handoff** (Lead, #3274): run the full suite once with 120 ms of delay in every private file write, on the remote host. It finds tests that look at a file too early. The first run found four.
+
+Order: 6a and 6b, then 6c, 6d, 6e, with 6f growing beside them. 6a to 6e need no Paseo daemon. Waiting for the passphrase cannot be tested automatically; the real-kernel tests create the grant with the test terminal of the kernel's own tests, and the human's terminal check stays in D2-7.
+
+**Check B: what the human looks at.** About 15 minutes, 0 tokens, on the development daemon. The merged version shows only "not available in this version". For the other states I prepare a worktree with one additional file that feeds the panel with fixed examples. It is never merged and has no kernel and no agent.
+
+1. Is it clear in each state who is in charge and what to do next, without knowing the words Driver, epoch or lease?
+2. The refused state with six reasons at once: readable, and is each way out possible from there?
+3. The approval step: command complete and selectable, time left visible, and what happens if you walk away.
+4. The warning before "Send it again" and before ending background commands: would you know what you lose?
+5. The hand-back result with every group filled: what is missing, what is too much?
+6. The same on a phone-sized window, in light and dark, and the Chinese texts.
 
 ### Stage 2 (D2-8, after the first Swarm has run)
 
@@ -390,6 +613,24 @@ The human chose the recommended option (1) for Q1a, Q1b and Q2 on 2026-12-12 (AD
 
 **Q3. Composer residual risk** (#2246) and **Q4. audit retention**, as already collected. **Q5. Messages first or everything at once** (§2); decided: messages first. **Q6.** Consent for the checks in §6: daemon, providers, model and budget.
 
+**Q7. Sessions with background commands when a Swarm switches.** **Decided 2026-12-13, by the human: option 1.** A reload ends them, and without a reload the session keeps its old instructions.
+
+1. **Wait until the commands have ended, with a button to reload now (recommended).** Nothing is lost. Until then the session may still send past the kernel. Sessions of providers that do not report background commands are named in the check and reload as soon as they are idle.
+2. **Always reload as soon as the session is idle.** The new instructions arrive everywhere at once, but running commands end, as with Apply today.
+3. **No switch while any session has background commands.** The strictest; a member with a permanent watcher blocks the switch.
+
+**Q8.** Not open: ADR 261208-034153, stage 3, requires a Shadow report without unexplained differences before a switch.
+
+**Q9. How long may a switch wait for the passphrase?** **Decided 2026-12-13, by the human: option 1.** The Swarm delivers no messages during this time.
+
+1. **5 minutes, then it cancels itself and Paseo continues (recommended).** The same as the lifetime of a grant.
+2. **No limit.** The user cancels. A forgotten terminal keeps the Swarm closed.
+
+**Q10. Messages of the kernel period after a hand-back.** **Decided 2026-12-13, by the human: option 1.**
+
+1. **Keep a copy in the Swarm's records, in a file of its own (recommended).** This is `feed-kernel.jsonl` beside `feed.jsonl`, with the same access and ignore rule. Visible without the kernel; about 2 MB for 1,000 messages. The text then exists in two places, as `feed.jsonl` does today beside Paseo's own history.
+2. **Read them from the kernel.** No copy, but the Feed has a gap whenever the kernel is stopped or removed.
+
 ## 8. D2-9: the activation itself
 
 **Who.** Only the human at the host. Agents cannot switch: no tool offers it, and the kernel accepts `swarm.mode.begin` only with a single-use grant that the human issues with the passphrase in a terminal. The Operator must be set to `token+passphrase`.
@@ -408,7 +649,7 @@ The human chose the recommended option (1) for Q1a, Q1b and Q2 on 2026-12-12 (AD
 **How the user goes back.**
 
 - **Kernel running:** "Hand back" with the same passphrase step. Waiting messages are delivered until the deadline; the rest is listed, never resent. The panel reports sessions that may still run, an unpublished Apply, and whether the definition file was reformatted.
-- **Kernel cannot run:** stop it, `swarm-kernel swarm downgrade` in the terminal, then "Finish hand-back" in the panel.
+- **Kernel cannot run:** stop it, run `swarm-kernel swarm downgrade prepare` and then `swarm-kernel swarm downgrade` in the terminal, then "Finish hand-back" in the panel.
 - **Operator revoked:** `swarm-kernel swarm adopt`, start the kernel, then the normal hand-back. Driver work of the old operator needs the user's decision in the panel first.
 
 **Never automatic.** If the kernel is unreachable, the Swarm refuses new work and says so. It does not fall back to Paseo.
