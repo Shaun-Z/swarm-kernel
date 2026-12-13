@@ -1,0 +1,365 @@
+{
+  "id": "intent-reconcile-uncertain",
+  "spec_section": "14.2, 14.7",
+  "applies_to": "kernel",
+  "description": "SPEC §14.2 & §14.7 (P3-34) — After a connection loss and reconnect (or Driver adoption), driver.reconcile settles uncertain intents at their current lease_epoch for lifecycle Drivers across older driver_epochs (archive/cleanup/publish done -> done, refused -> failed), leaves not_attempted/unknown unchanged (first matching entry decides), ignores+audits done on create/reset/rebind/workspace, keeps driver.intent_report returning stale_lease, and ignores pending(outcome_unknown).",
+  "input": {
+    "fixture": {
+      "policy": {
+        "format": 1,
+        "orchestrator_member_id": "lead",
+        "roles": [
+          {
+            "role_id": "worker",
+            "grants": [
+              {
+                "capability": "team.message",
+                "scope": "*"
+              }
+            ]
+          }
+        ],
+        "members": [
+          {
+            "member_id": "lead",
+            "role_id": "worker",
+            "provider": "claude"
+          },
+          {
+            "member_id": "alice",
+            "role_id": "worker",
+            "provider": "codex"
+          },
+          {
+            "member_id": "bob",
+            "role_id": "worker",
+            "provider": "codex"
+          }
+        ],
+        "concurrency": {
+          "per_provider": {
+            "codex": 4
+          },
+          "expiry_minutes": 30
+        }
+      },
+      "authority": {
+        "swarm_0123456789ABCDEFGHJKMNPQRS": {
+          "authority": "kernel",
+          "native_mode": "off",
+          "mode_revision": 1
+        }
+      },
+      "principals": {
+        "operator": {
+          "kind": "operator",
+          "id": "op_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ]
+        },
+        "driver_a": {
+          "kind": "driver",
+          "id": "drv_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ],
+          "operator": "op_0123456789ABCDEFGHJKMNPQRS",
+          "capabilities": [
+            "ack",
+            "lifecycle"
+          ]
+        },
+        "driver_b": {
+          "kind": "driver",
+          "id": "drv_1123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ],
+          "operator": "op_0123456789ABCDEFGHJKMNPQRS",
+          "capabilities": [
+            "ack",
+            "lifecycle"
+          ]
+        },
+        "driver_plain": {
+          "kind": "driver",
+          "id": "drv_2123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ],
+          "operator": "op_0123456789ABCDEFGHJKMNPQRS",
+          "capabilities": [
+            "ack"
+          ]
+        }
+      },
+      "sessions": [
+        {
+          "session_id": "sess_0123456789ABCDEFGHJKMNPQRS",
+          "member_id": "alice",
+          "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS",
+          "epoch": 1
+        },
+        {
+          "session_id": "sess_1123456789ABCDEFGHJKMNPQRS",
+          "member_id": "bob",
+          "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS",
+          "epoch": 1
+        },
+        {
+          "session_id": "sess_2123456789ABCDEFGHJKMNPQRS",
+          "member_id": "lead",
+          "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS",
+          "epoch": 1
+        }
+      ],
+      "intents": [
+        {
+          "intent_id": "int_1123456789ABCDEFGHJKMNPQRS",
+          "kind": "archive",
+          "member_id": "alice",
+          "origin": "apply",
+          "replay_key": "rk-v-1",
+          "expected_session": {
+            "session_id": "sess_0123456789ABCDEFGHJKMNPQRS",
+            "epoch": 1
+          },
+          "state": "uncertain",
+          "lease_epoch": 1,
+          "driver_epoch": 1,
+          "outcome_unknown": true
+        },
+        {
+          "intent_id": "int_2123456789ABCDEFGHJKMNPQRS",
+          "kind": "cleanup",
+          "member_id": "bob",
+          "origin": "terminate",
+          "replay_key": "rk-v-2",
+          "state": "uncertain",
+          "lease_epoch": 1,
+          "driver_epoch": 1,
+          "outcome_unknown": true
+        },
+        {
+          "intent_id": "int_3123456789ABCDEFGHJKMNPQRS",
+          "kind": "publish",
+          "origin": "apply",
+          "replay_key": "rk-v-3",
+          "publication_digest": "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+          "state": "uncertain",
+          "lease_epoch": 1,
+          "driver_epoch": 1,
+          "outcome_unknown": true
+        },
+        {
+          "intent_id": "int_4123456789ABCDEFGHJKMNPQRS",
+          "kind": "create",
+          "member_id": "lead",
+          "origin": "apply",
+          "replay_key": "rk-v-4",
+          "launch_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "prompt_digest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+          "state": "uncertain",
+          "lease_epoch": 1,
+          "driver_epoch": 1,
+          "outcome_unknown": true
+        },
+        {
+          "intent_id": "int_5123456789ABCDEFGHJKMNPQRS",
+          "kind": "archive",
+          "member_id": "lead",
+          "origin": "apply",
+          "replay_key": "rk-v-5",
+          "expected_session": {
+            "session_id": "sess_2123456789ABCDEFGHJKMNPQRS",
+            "epoch": 1
+          },
+          "state": "pending",
+          "lease_epoch": 1,
+          "driver_epoch": 1,
+          "outcome_unknown": true
+        }
+      ],
+      "grants": []
+    },
+    "steps": [
+      {
+        "name": "attach_plain",
+        "connection": "w_plain",
+        "caller": "driver_plain",
+        "method": "driver.attach",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "worker_generation": 1,
+          "expected_mode_revision": 1,
+          "operation_id": "op-a-plain"
+        }
+      },
+      {
+        "name": "reconcile_without_lifecycle",
+        "connection": "w_plain",
+        "caller": "driver_plain",
+        "method": "driver.reconcile",
+        "params": {
+          "sessions": [],
+          "deliveries": [],
+          "intents": [
+            {
+              "intent_id": "int_1123456789ABCDEFGHJKMNPQRS",
+              "lease_epoch": 1,
+              "evidence": "done"
+            }
+          ]
+        }
+      },
+      {
+        "name": "attach_adopted",
+        "connection": "w_adopted",
+        "caller": "driver_b",
+        "method": "driver.attach",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "worker_generation": 2,
+          "expected_mode_revision": 1,
+          "operation_id": "op-a-adopted"
+        }
+      },
+      {
+        "name": "late_report_stale",
+        "connection": "w_adopted",
+        "caller": "driver_b",
+        "method": "driver.intent_report",
+        "params": {
+          "intent_id": "int_1123456789ABCDEFGHJKMNPQRS",
+          "lease_epoch": 1,
+          "outcome": {
+            "kind": "done"
+          }
+        }
+      },
+      {
+        "name": "reconcile_adopted",
+        "connection": "w_adopted",
+        "caller": "driver_b",
+        "method": "driver.reconcile",
+        "params": {
+          "sessions": [],
+          "deliveries": [],
+          "intents": [
+            {
+              "intent_id": "int_1123456789ABCDEFGHJKMNPQRS",
+              "lease_epoch": 1,
+              "evidence": "done"
+            },
+            {
+              "intent_id": "int_2123456789ABCDEFGHJKMNPQRS",
+              "lease_epoch": 1,
+              "evidence": "refused"
+            },
+            {
+              "intent_id": "int_3123456789ABCDEFGHJKMNPQRS",
+              "lease_epoch": 1,
+              "evidence": "not_attempted"
+            },
+            {
+              "intent_id": "int_3123456789ABCDEFGHJKMNPQRS",
+              "lease_epoch": 1,
+              "evidence": "done"
+            },
+            {
+              "intent_id": "int_4123456789ABCDEFGHJKMNPQRS",
+              "lease_epoch": 1,
+              "evidence": "done"
+            },
+            {
+              "intent_id": "int_5123456789ABCDEFGHJKMNPQRS",
+              "lease_epoch": 1,
+              "evidence": "done"
+            }
+          ]
+        }
+      },
+      {
+        "name": "list_after",
+        "caller": "operator",
+        "method": "intent.list",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS"
+        }
+      }
+    ]
+  },
+  "expected": {
+    "step_expectations": [
+      {
+        "name": "attach_plain",
+        "result_fields": {
+          "driver_epoch": 1
+        }
+      },
+      {
+        "name": "reconcile_without_lifecycle",
+        "result": {
+          "resolved": [],
+          "stale_sessions": []
+        }
+      },
+      {
+        "name": "attach_adopted",
+        "result_fields": {
+          "driver_epoch": 2
+        }
+      },
+      {
+        "name": "late_report_stale",
+        "error_code": "stale_lease"
+      },
+      {
+        "name": "reconcile_adopted",
+        "result": {
+          "resolved": [],
+          "stale_sessions": []
+        }
+      }
+    ],
+    "intents_of": {
+      "alice": [
+        {
+          "kind": "archive",
+          "state": "done",
+          "outcome_unknown": true
+        }
+      ],
+      "bob": [
+        {
+          "kind": "cleanup",
+          "state": "failed",
+          "outcome_unknown": true
+        }
+      ],
+      "lead": [
+        {
+          "kind": "create",
+          "state": "uncertain",
+          "outcome_unknown": true
+        },
+        {
+          "kind": "archive",
+          "state": "pending",
+          "outcome_unknown": true
+        }
+      ]
+    },
+    "intent_counts": {
+      "done": 1,
+      "failed": 1,
+      "pending": 1,
+      "uncertain": 2
+    },
+    "audit_counts": {
+      "intent.reconcile": 2,
+      "intent.reconcile.ignored": 1
+    }
+  }
+}
