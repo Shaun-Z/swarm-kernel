@@ -232,11 +232,13 @@ All events record identifiers, never passphrases, recovery codes, hashes or salt
 
 ### 2.8 Plugin hand-off (no secret over RPC)
 
-- **Request file:** the plugin writes it (the new part) and shows the human the command `swarm-kernel operator approve --request <file>`. This replaces the phase-2 `printf` receipt command.
+- **Request file:** the plugin writes it (the new part) and shows the human the command `swarm-kernel operator approve --request <file>`. It adds to the phase-2 `printf` receipt command and does not replace it: that command guards local steps that the kernel never sees, such as Apply itself.
 - **Receipt:** the CLI writes it with the same `{operationId, digest}` plus `grantId`. The plugin's spent-record logic is unchanged.
 - **Sending:** the plugin then sends exactly the `{method, params}` from the request file on its operator connection. It does not need `grantId` on the wire; that field is only for its own log and UI.
 - **Detecting a bad receipt:** a forged receipt without a grant now fails at the kernel with `approval_required`, instead of being trusted by the plugin. That is the phase-3 improvement over phase 2.
 - **Integration work** (`integration-dev`): write the request file with the exact params, keep `operation_id` stable between approval and send, and map `approval_required` to a re-approval prompt.
+
+**Open, for after D2-6: one command when the Operator has a passphrase.** A new baseline takes three commands today: the `printf` receipt, then one approval each for `policy.commit` and `shadow.window.open`. One command would have to change three things. The plugin would write both kernel requests before Apply, so every value in them must be known by then, including the new policy revision and `observed_from`. One `operator approve` would cover both files with one passphrase entry and two grants. Its receipt would also start the local steps, which needs a rule for them, because that receipt proves nothing without a grant.
 
 ## 3. `argon2` crate evaluation
 
