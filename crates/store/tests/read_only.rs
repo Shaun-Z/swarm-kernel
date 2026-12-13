@@ -132,6 +132,35 @@ mod tests {
         s.create_principal(op(), None, [1; 32], WallMs(1)).unwrap();
     }
 
+    /// Beside a `serve` other commits go on: every read of one connection sees the ledger
+    /// as it was opened.
+    #[test]
+    fn every_read_sees_the_commit_at_the_open() {
+        let d = dir();
+        drop(open(&d.0).unwrap());
+        let c = Connection::open(file(&d.0, "")).unwrap();
+        c.execute_batch("PRAGMA busy_timeout=5000").unwrap();
+        set_failures(&c, 1);
+        let s = read_only(&d.0).unwrap();
+        // Before its first read, and between two reads.
+        for n in [2, 3] {
+            set_failures(&c, n);
+            assert_eq!(failures(&s), 1);
+        }
+        drop(s);
+        assert_eq!(failures(&read_only(&d.0).unwrap()), 3);
+    }
+
+    /// Two causes at once: a missing ledger is named, whatever is left beside it.
+    #[test]
+    fn a_missing_ledger_is_named_before_an_unsafe_file() {
+        let d = dir();
+        std::fs::write(file(&d.0, "-wal"), b"").unwrap();
+        mode(&file(&d.0, "-wal"), 0o644);
+        assert_eq!(refusal(&d.0), OpenError::Missing);
+        assert!(!file(&d.0, "").exists());
+    }
+
     #[test]
     fn every_write_fails() {
         let d = crashed(true);

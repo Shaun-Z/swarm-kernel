@@ -48,6 +48,16 @@ pub fn shell_word(word: &str) -> String {
     }
 }
 
+/// The refusal of a command that reads only: the ledger has the older schema version
+/// `v`, and which command upgrades it.
+pub fn older_schema(home: &Path, v: u32) -> String {
+    format!(
+        "the ledger has the older schema version {v}. With the kernel stopped, upgrade it \
+         with: swarm-kernel --home {} principal list. Then run this command again",
+        shell_word(&home.to_string_lossy())
+    )
+}
+
 /// What `swarm downgrade` adds on stderr when the request is out of date.
 pub fn stale_hint(home: &Path, p: &DowngradeRequest) -> String {
     format!(

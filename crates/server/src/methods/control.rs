@@ -212,19 +212,24 @@ impl<S: Store> Service<S> {
 
 /// The `policy.get` result for `record` and the length of its encoding.
 fn policy_get_result(record: PolicyRecord) -> Result<(Map<String, Value>, usize), KernelError> {
+    let result = to_object(&policy_view(record)?)?;
+    let size = serde_json::to_vec(&result)
+        .map_err(|_| KernelError::Internal)?
+        .len();
+    Ok((result, size))
+}
+
+/// The `policy.get` result for `record`.
+pub(super) fn policy_view(record: PolicyRecord) -> Result<PolicyGetResult, KernelError> {
     let corrupt = |_| KernelError::CorruptStore;
     let policy: PolicyWire =
         serde_json::from_slice(&record.policy).map_err(|_| KernelError::CorruptStore)?;
-    let result = to_object(&PolicyGetResult {
+    Ok(PolicyGetResult {
         revision: Positive::try_from(record.revision).map_err(corrupt)?,
         digest: Digest::try_from(record.digest).map_err(|_| KernelError::CorruptStore)?,
         policy_digest: Digest::try_from(record.policy_digest)
             .map_err(|_| KernelError::CorruptStore)?,
         policy,
         committed_at_ms: Uint53::try_from(record.committed_at.0).map_err(corrupt)?,
-    })?;
-    let size = serde_json::to_vec(&result)
-        .map_err(|_| KernelError::Internal)?
-        .len();
-    Ok((result, size))
+    })
 }

@@ -60,6 +60,8 @@
 //!   it): the step runs the pre-checks, then the transaction at the epoch they
 //!   read; a committed re-run answers from its record. The result is the printed
 //!   `handback_record`.
+//! - `{name, swarm_show: {params: {swarm_id}}}`: `swarm-kernel swarm show` (SPEC
+//!   §12.5); the result is the printed `swarm_show_record`.
 //! - `{name, receipt_show: {params: {handback_id}}}` and `{name, receipt_consume:
 //!   {params: {handback_id, swarm_id, operation_id, handback_digest,
 //!   consumer_operation_id}}}`: `swarm receipt show` and `swarm receipt consume`
@@ -451,11 +453,9 @@ impl<S: FixtureStore> Runner<S> {
 
 impl<S: FixtureStore> Runner<S> {
     /// The printed record of an offline step as a response (no frame, no events).
-    fn printed(
-        result: Result<swarm_kernel_proto::handback::HandbackRecordOutput, KernelError>,
-    ) -> Result<Response, String> {
+    fn printed(result: Result<serde_json::Result<Value>, KernelError>) -> Result<Response, String> {
         let result = match result {
-            Ok(record) => match serde_json::to_value(record) {
+            Ok(record) => match record {
                 Ok(Value::Object(map)) => Ok(map),
                 _ => return Err("the record does not encode as an object".into()),
             },
@@ -513,7 +513,19 @@ impl<S: FixtureStore> Runner<S> {
         if let Some(p) = point {
             self.h.faults.disarm(p);
         }
-        Self::printed(result)
+        Self::printed(result.map(serde_json::to_value))
+    }
+
+    /// `swarm_show`.
+    fn swarm_show(
+        &mut self,
+        spec: &Value,
+        results: &BTreeMap<String, Map<String, Value>>,
+    ) -> Result<Response, String> {
+        let mut params = spec.get("params").cloned().ok_or("params")?;
+        crate::vectors_lifecycle::substitute(&mut params, results)?;
+        let swarm: SwarmId = parse(text(&params, "swarm_id")?)?;
+        Self::printed(self.h.service.swarm_show(&swarm).map(serde_json::to_value))
     }
 
     /// `receipt_show` and `receipt_consume`.
@@ -527,7 +539,12 @@ impl<S: FixtureStore> Runner<S> {
         crate::vectors_lifecycle::substitute(&mut params, results)?;
         let id: HandbackId = parse(text(&params, "handback_id")?)?;
         if !consume {
-            return Self::printed(self.h.service.handback_record(&id));
+            return Self::printed(
+                self.h
+                    .service
+                    .handback_record(&id)
+                    .map(serde_json::to_value),
+            );
         }
         let swarm: SwarmId = parse(text(&params, "swarm_id")?)?;
         let operation: OperationId = parse(text(&params, "operation_id")?)?;
@@ -537,7 +554,8 @@ impl<S: FixtureStore> Runner<S> {
         Self::printed(
             self.h
                 .service
-                .handback_consume_local(&id, &swarm, &operation, &digest, &consumer),
+                .handback_consume_local(&id, &swarm, &operation, &digest, &consumer)
+                .map(serde_json::to_value),
         )
     }
 }
@@ -993,6 +1011,8 @@ fn run_one<S: FixtureStore>(
         let rows_before = runner.h.service.store().rows_read();
         let r = if let Some(spec) = step.get("offline_downgrade") {
             runner.offline_downgrade(step, spec, &results)
+        } else if let Some(spec) = step.get("swarm_show") {
+            runner.swarm_show(spec, &results)
         } else if let Some(spec) = step.get("receipt_show") {
             runner.receipt(spec, false, &results)
         } else if let Some(spec) = step.get("receipt_consume") {

@@ -18,10 +18,12 @@ use swarm_kernel_core::lineage::{
 };
 use swarm_kernel_core::traits::QueueLimits;
 
-use crate::authority::SettledCount;
+use crate::authority::{SettledCount, SwarmModeGetResult};
 use crate::canonical::CanonicalError;
 use crate::text::{Cursor, Digest, Positive, Str, Uint53, present};
-use crate::wire::{DriverBinding, GrantWire, MessageIdWire, PolicyWire, SessionRef, StateWire};
+use crate::wire::{
+    DriverBinding, GrantWire, MessageIdWire, PolicyGetResult, PolicyWire, SessionRef, StateWire,
+};
 
 // Hand-back caps (SPEC §14.10; Lead rulings #1510, #1516, #1519). They hold by
 // construction; the kernel checks them only defensively.
@@ -438,6 +440,25 @@ pub struct HandbackRecordOutput {
     pub consumed: Option<HandbackConsumedWire>,
 }
 
+/// What `swarm show` prints (`schema/authority.json` `swarm_show_record`, P3-39): the
+/// `swarm.mode.get` and `policy.get` results of one Swarm, read from the ledger.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SwarmShowOutput {
+    /// Always 1.
+    pub format: u8,
+    pub mode: SwarmModeGetResult,
+    /// `null` when no policy has been committed.
+    pub policy: Option<PolicyGetResult>,
+}
+
+/// The most bytes `swarm show` prints (SPEC §12.5): a committed policy fits a frame.
+pub const MAX_SWARM_SHOW_BYTES: usize = 1_114_112;
+
+/// The most bytes `swarm receipt show` and `swarm receipt consume` print (SPEC §12.5):
+/// the items of §14.10, one policy and the envelope.
+pub const MAX_RECEIPT_SHOW_BYTES: usize = 25_165_824;
+
 /// The receipt file `swarm downgrade` writes (SPEC §12.5 step 4).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -672,5 +693,49 @@ mod tests {
             total <= 21 * 1024 * 1024,
             "{lineage} {intent} {delivery} {total}"
         );
+        // What `swarm receipt show` prints: the record, one policy of at most a frame,
+        // and 64 KiB for the header and the names around them.
+        let printed = total + crate::frame::MAX_FRAME as usize + 65_536;
+        assert!(printed <= MAX_RECEIPT_SHOW_BYTES, "{printed}");
+    }
+
+    /// `swarm show` adds to a policy of at most a frame less than 64 KiB, with every
+    /// other field at its longest.
+    #[test]
+    fn the_largest_swarm_show_fits_the_documented_size() {
+        use swarm_kernel_core::authority::{AuthMethod, Authority, TransitionPhase};
+        let max = swarm_kernel_core::ids::MAX_SAFE_INTEGER;
+        let opaque = "r".repeat(128);
+        let transition = json!({"transition_id": "trn_0123456789ABCDEFGHJKMNPQRS",
+            "operation_id": "\\".repeat(128),
+            "from": longest(&[Authority::Native, Authority::Kernel], Authority::as_str),
+            "to": longest(&[Authority::Native, Authority::Kernel], Authority::as_str),
+            "phase": longest(&TransitionPhase::ALL, TransitionPhase::as_str),
+            "started_at_ms": max, "drain_deadline_ms": max, "committed_at_ms": max,
+            "auth_method": AuthMethod::TokenPassphrase.as_str()});
+        let digest = format!("sha256:{}", "ab".repeat(32));
+        let mut output: SwarmShowOutput = serde_json::from_value(json!({
+            "format": 1,
+            "mode": {"record": {"authority": "native", "native_mode": "shadow",
+                    "mode_revision": max, "driver_epoch": max, "worker_generation": max,
+                    "placement_revision": max, "transition": transition,
+                    "placement": {"project_ref": opaque, "workspace_ref": opaque}},
+                "policy_revision": max, "lineage_revision": max, "last_transition": transition,
+                "last_handback": {"handback_id": "hbk_0123456789ABCDEFGHJKMNPQRS",
+                    "handback_digest": digest}},
+            "policy": {"revision": max, "digest": digest, "policy_digest": digest,
+                "policy": record().policy, "committed_at_ms": max}
+        }))
+        .unwrap();
+        let size = |o: &SwarmShowOutput| serde_json::to_vec(o).unwrap().len();
+        let policy = serde_json::to_vec(&output.policy).unwrap().len();
+        let around = size(&output) - policy;
+        let limit = MAX_SWARM_SHOW_BYTES - crate::frame::MAX_FRAME as usize;
+        assert_eq!(limit, 65_536);
+        assert!(around < limit, "{around}");
+        // `policy` is there, also without one.
+        output.policy = None;
+        let text = serde_json::to_string(&output).unwrap();
+        assert!(text.ends_with(",\"policy\":null}"), "{text}");
     }
 }

@@ -420,21 +420,25 @@ impl<S: Store> Service<S> {
     pub(crate) fn swarm_mode_get(&mut self, caller: &Caller, p: SwarmModeGetParams) -> Outcome {
         let swarm = p.swarm_id.0;
         self.in_scope(caller, &swarm)?;
-        let record = self.authority_of(&swarm)?;
-        let policy_revision = self.store.policy(&swarm)?.map_or(0, |r| r.revision);
+        Ok((to_object(&self.mode_view(&swarm)?)?, Vec::new()))
+    }
+
+    /// The `swarm.mode.get` result of `swarm`, for the caller to authorize.
+    pub(crate) fn mode_view(&self, swarm: &SwarmId) -> Result<SwarmModeGetResult, KernelError> {
+        let record = self.authority_of(swarm)?;
+        let policy_revision = self.store.policy(swarm)?.map_or(0, |r| r.revision);
         let last_transition = self
             .store
-            .last_transition(&swarm)?
+            .last_transition(swarm)?
             .map(|t| TransitionView::from_core(&t).map_err(stored))
             .transpose()?;
-        let result = SwarmModeGetResult {
+        Ok(SwarmModeGetResult {
             record: AuthorityRecordWire::from_core(&record).map_err(stored)?,
             policy_revision: uint(policy_revision)?,
             lineage_revision: uint(record.lineage_revision)?,
             last_transition,
-            last_handback: self.last_handback(&swarm, &record)?,
-        };
-        Ok((to_object(&result)?, Vec::new()))
+            last_handback: self.last_handback(swarm, &record)?,
+        })
     }
 
     /// The hand-back record that made a managed `native` Swarm `native`: the one whose

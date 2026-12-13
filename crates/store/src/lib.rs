@@ -423,7 +423,10 @@ impl SqliteStore {
 
     /// Opens an existing ledger so that its bytes cannot change (SPEC §12.5, "What
     /// stays unchanged"): no creation, no migration, no checkpoint, and every write of
-    /// this store fails. The caller holds the instance lock.
+    /// this store fails. It may run beside a `serve`.
+    ///
+    /// One read transaction starts here and lasts as long as the store: every read, from
+    /// the schema version on, sees the same commit, whatever other processes write.
     ///
     /// After a crash the newest commits are only in the `-wal` file, and this reads
     /// them. (`immutable=1` would skip that file and read old values.) SQLite writes
@@ -433,8 +436,9 @@ impl SqliteStore {
     pub fn open_read_only(dir: &Path, faults: Arc<dyn FaultInjector>) -> Result<Self, OpenError> {
         check_directory(dir)?;
         let path = dir.join(DB_FILE);
-        check_files(&path)?;
+        // A missing ledger first: it says more than a leftover file beside it.
         check_writable(&path)?;
+        check_files(&path)?;
         let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
         let conn =
             Connection::open_with_flags(&path, flags).map_err(|e| OpenError::from(sql_err(&e)))?;
@@ -446,7 +450,7 @@ impl SqliteStore {
         };
         store
             .conn
-            .execute_batch("PRAGMA busy_timeout=5000; PRAGMA query_only=ON")
+            .execute_batch("PRAGMA busy_timeout=5000; PRAGMA query_only=ON; BEGIN")
             .map_err(|e| OpenError::from(sql_err(&e)))?;
         match store.schema_version()? {
             // An empty file: a kernel stopped before it wrote the first schema.

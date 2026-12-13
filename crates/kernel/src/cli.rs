@@ -54,6 +54,10 @@ pub enum Command {
         operator: String,
         swarm: String,
     },
+    /// `swarm show` (SPEC §12.5).
+    Show {
+        swarm: String,
+    },
     /// `swarm receipt show` (SPEC §12.5).
     ReceiptShow {
         receipt_id: String,
@@ -112,6 +116,7 @@ pub fn parse(args: &[String]) -> Result<Invocation, String> {
                 _ => (Some("downgrade"), opts),
             },
             Some((&"adopt", opts)) => (Some("adopt"), opts),
+            Some((&"show", opts)) => (Some("show"), opts),
             Some((&"receipt", rest)) => match rest.split_first() {
                 Some((&"show", opts)) => (Some("receipt show"), opts),
                 Some((&"consume", opts)) => (Some("receipt consume"), opts),
@@ -249,6 +254,12 @@ pub fn parse(args: &[String]) -> Result<Invocation, String> {
             allow(&["--operator", "--swarm"])?;
             Command::Adopt {
                 operator: get("--operator").ok_or("--operator is required")?,
+                swarm: get("--swarm").ok_or("--swarm is required")?,
+            }
+        }
+        ("swarm", Some("show")) => {
+            allow(&["--swarm"])?;
+            Command::Show {
                 swarm: get("--swarm").ok_or("--swarm is required")?,
             }
         }
@@ -411,6 +422,12 @@ mod tests {
                 .command,
             Command::Adopt {
                 operator: "op_x".into(),
+                swarm: "swarm_x".into()
+            }
+        );
+        assert_eq!(
+            p(&["swarm", "show", "--swarm", "swarm_x"]).unwrap().command,
+            Command::Show {
                 swarm: "swarm_x".into()
             }
         );
@@ -621,6 +638,11 @@ mod tests {
             &["swarm", "receipt"],
             &["swarm", "receipt", "delete", "--receipt-id", "x"],
             &["swarm", "receipt", "show"],
+            &["swarm", "show"],
+            &["swarm", "show", "--swarm"],
+            &["swarm", "show", "--receipt-id", "hbk_x"],
+            &["swarm", "show", "--swarm", "x", "--swarm", "y"],
+            &["swarm", "receipt", "show", "--swarm", "x"],
             &["swarm", "receipt", "consume", "--receipt-id", "x"],
             &["swarm", "downgrade", "--new-recovery-code"],
         ] {

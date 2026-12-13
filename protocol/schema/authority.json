@@ -1647,6 +1647,35 @@
       ],
       "additionalProperties": false
     },
+    "swarm_show_record": {
+      "x-since": "0.3",
+      "description": "Not a wire result. What `swarm show` prints: the current `swarm.mode.get` and `policy.get` results of one Swarm, read from the ledger in one read transaction while the kernel is stopped; `policy` is `null` when none has been committed (SPEC §12.5, P3-39).",
+      "type": "object",
+      "properties": {
+        "format": {
+          "const": 1
+        },
+        "mode": {
+          "$ref": "#/$defs/swarm.mode.get.result"
+        },
+        "policy": {
+          "oneOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "urn:swarm-kernel:0.1:policy#/$defs/policy.get.result"
+            }
+          ]
+        }
+      },
+      "required": [
+        "format",
+        "mode",
+        "policy"
+      ],
+      "additionalProperties": false
+    },
     "swarm.mode.abort.params": {
       "type": "object",
       "properties": {

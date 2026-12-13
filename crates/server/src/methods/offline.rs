@@ -1,6 +1,6 @@
 //! The offline downgrade and the local hand-back commands (SPEC §12.5): what
-//! `swarm-kernel swarm downgrade`, `swarm receipt show` and `swarm receipt consume`
-//! run over the store, with no transport, no attachment and no listener. The
+//! `swarm-kernel swarm downgrade`, `swarm show`, `swarm receipt show` and `swarm
+//! receipt consume` run over the store, with no transport, no attachment and no listener. The
 //! binary builds a [`Service`] over the store it opened (under the instance lock for
 //! the downgrade) and calls these entry points; nothing here reads a socket.
 //!
@@ -27,11 +27,12 @@ use swarm_kernel_proto::handback::{
     DOWNGRADE_METHOD, DowngradeRequest, HandbackConsumedWire, HandbackDeliveryWire,
     HandbackHeaderWire, HandbackIntentWire, HandbackRecordOutput, HandbackRecordWire,
     HandbackRevisions, LineageRecordWire, MAX_HANDBACK_DELIVERIES, MAX_OPEN_INTENTS,
-    handback_digest,
+    SwarmShowOutput, handback_digest,
 };
 use swarm_kernel_proto::text::{Digest, Str};
 use swarm_kernel_proto::wire::PolicyWire;
 
+use super::control::policy_view;
 use super::downgrade::{
     KERNEL_VERSION, OPEN_DELIVERY, Settled, before_after, canon, count_of, refused, stored_header,
     stored_place, uint,
@@ -559,6 +560,20 @@ impl<S: Store> Service<S> {
             return Err(KernelError::CorruptStore);
         }
         Ok(items)
+    }
+
+    /// `swarm show --swarm <id>` (SPEC §12.5): the `swarm.mode.get` and `policy.get`
+    /// results of any Swarm in the ledger. The caller's store gives one snapshot. Writes
+    /// nothing.
+    pub fn swarm_show(&self, swarm: &SwarmId) -> Result<SwarmShowOutput, KernelError> {
+        if self.store.swarm(swarm)?.is_none() {
+            return Err(not_found());
+        }
+        Ok(SwarmShowOutput {
+            format: 1,
+            mode: self.mode_view(swarm)?,
+            policy: self.store.policy(swarm)?.map(policy_view).transpose()?,
+        })
     }
 
     /// `swarm receipt show --receipt-id <id>` (SPEC §12.5): the whole record of any

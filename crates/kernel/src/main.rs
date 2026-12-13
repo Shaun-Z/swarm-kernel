@@ -15,7 +15,7 @@ use swarm_kernel_store::{OpenError, SqliteStore};
 
 use swarm_kernel::cli::{self, Command, Invocation, PassphraseAction};
 use swarm_kernel::home::{self, LockState};
-use swarm_kernel::{config, log, os};
+use swarm_kernel::{config, log, os, reading};
 use swarm_kernel::{operator, terminal};
 use swarm_kernel_core::ids::{NodeId, OperatorId};
 use swarm_kernel_core::traits::PrincipalStore;
@@ -34,7 +34,9 @@ fn main() -> ExitCode {
     match run(invocation) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("swarm-kernel: {e}");
+            // `eprintln!` would panic, and change the exit status, if stderr were
+            // unwritable.
+            let _ = writeln!(std::io::stderr(), "swarm-kernel: {e}");
             ExitCode::from(1)
         }
     }
@@ -199,19 +201,16 @@ fn run(inv: Invocation) -> Result<(), String> {
         Command::Adopt { operator, swarm } => {
             adopt(&home::resolve(inv.home.as_deref())?, &operator, &swarm)
         }
-        Command::ReceiptShow { receipt_id } => {
-            let home = home::resolve(inv.home.as_deref())?;
-            home::check_home(&home)?;
-            let id = receipt_id
-                .parse()
-                .map_err(|_| "--receipt-id is not a hand-back ID".to_owned())?;
-            let (store, _lock) = open_store(&home)?;
-            let service = local_service(store)?;
-            let record = service
-                .handback_record(&id)
-                .map_err(|e| swarm_kernel::downgrade::kernel_err(&e))?;
-            emit(&serde_json::to_value(record).map_err(|_| "cannot encode the record")?)
+        Command::Show { swarm } => {
+            reading::swarm_show(inv.home.as_deref(), &swarm, &mut std::io::stdout().lock())
+                .map_err(|e| e.to_string())
         }
+        Command::ReceiptShow { receipt_id } => reading::receipt_show(
+            inv.home.as_deref(),
+            &receipt_id,
+            &mut std::io::stdout().lock(),
+        )
+        .map_err(|e| e.to_string()),
         Command::ReceiptConsume {
             receipt_id,
             swarm,
@@ -311,8 +310,8 @@ fn approve(
     emit(&out)
 }
 
-/// A service over `store` for the receipt commands: no transport and no listener;
-/// they read and write only the hand-back record (SPEC §12.5).
+/// A service over `store` for `swarm receipt consume`: no transport and no listener;
+/// it reads and writes only the hand-back record (SPEC §12.5).
 fn local_service(store: SqliteStore) -> Result<Service<SqliteStore>, String> {
     service_over(store, Config::new(NodeId::from_u128(0)))
 }
@@ -434,12 +433,7 @@ fn prepare(
         }
     };
     let store = SqliteStore::open_read_only(home, Arc::new(NoFaults)).map_err(|e| match e {
-        OpenError::NeedsMigration(v) => format!(
-            "store: the ledger has the older schema version {v}. With the kernel stopped, \
-             upgrade it with: swarm-kernel --home {} principal list. Then run this command \
-             again",
-            steps::shell_word(&home.to_string_lossy())
-        ),
+        OpenError::NeedsMigration(v) => format!("store: {}", steps::older_schema(home, v)),
         OpenError::Corrupt => format!("corrupt_store: {e}"),
         e => format!("store: {e}"),
     })?;

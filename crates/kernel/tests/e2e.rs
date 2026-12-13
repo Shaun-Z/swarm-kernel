@@ -1071,6 +1071,158 @@ mod tests {
         assert!(!ok && next.iter().any(|n| stderr.contains(n)), "{stderr}");
     }
 
+    /// The two reading commands (SPEC §12.5, P3-39) beside the real kernel and after it
+    /// was killed: the output is what the kernel answered last. They leave the `-wal` to
+    /// the next `serve`, which starts as if nobody had read the ledger.
+    #[test]
+    fn the_reading_commands_beside_a_kernel_and_after_a_kill() {
+        const SWARM: &str = "swarm_0123456789ABCDEFGHJKMNPQRS";
+        const OP: &str = "op_0123456789ABCDEFGHJKMNPQRS";
+        // A hand-back record needs a passphrase, and this binary's commands a terminal:
+        // the test support crate makes the ledger, and the rest is the real binary.
+        let fixture = json!({"policy": policy(), "authority": {SWARM: {
+                "authority": "kernel", "native_mode": "off", "mode_revision": 1}},
+            "principals": {"operator": {"kind": "operator", "id": OP, "scopes": [SWARM]}}});
+        let mut made = swarm_kernel_testkit::vectors::authority_harness::<
+            swarm_kernel_store::SqliteStore,
+        >(&fixture)
+        .unwrap();
+        let request = swarm_kernel_server::OfflineRequest {
+            operator: OP.parse().unwrap(),
+            params: serde_json::from_value(json!({"swarm_id": SWARM, "operation_id": "op-d",
+                "native_mode": "off", "expected_mode_revision": 1,
+                "expected_policy_revision": 1, "expected_lineage_revision": 0,
+                "expected_placement_revision": 0, "expected_driver_epoch": 0}))
+            .unwrap(),
+            request_digest: [7; 32],
+        };
+        let operator = swarm_kernel_core::traits::PrincipalRef::Operator(request.operator);
+        let epoch =
+            swarm_kernel_core::traits::PrincipalStore::principal(made.service.store(), &operator)
+                .unwrap()
+                .unwrap()
+                .epoch;
+        let record = made.service.offline_downgrade(&request, epoch).unwrap();
+        let record = serde_json::to_value(record).unwrap();
+        made.service.store().checkpoint().unwrap();
+        let home = Home::new(None);
+        let ledger = home.path.join(swarm_kernel_store::DB_FILE);
+        std::fs::copy(made.service.store().path(), &ledger).unwrap();
+
+        let text = |v: &Value| v.as_str().unwrap().to_owned();
+        let id = text(&record["handback"]["header"]["handback_id"]);
+        let run = |args: &[&str]| {
+            let out = Command::new(BIN)
+                .arg("--home")
+                .arg(&home.path)
+                .args(args)
+                .env("XDG_RUNTIME_DIR", &home.root)
+                .stdin(Stdio::null())
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8(out.stderr).unwrap();
+            let stdout = serde_json::from_slice(&out.stdout).unwrap_or(Value::Null);
+            (out.status.code(), stderr, stdout)
+        };
+        let show = || run(&["swarm", "show", "--swarm", SWARM]);
+        let receipt = || run(&["swarm", "receipt", "show", "--receipt-id", &id]);
+        let token_file = text(&json!(home.root.join("token")));
+        let rotated = run(&[
+            "principal",
+            "rotate",
+            "--id",
+            OP,
+            "--token-file",
+            &token_file,
+        ]);
+        assert_eq!(rotated.0, Some(0), "{rotated:?}");
+        let token = std::fs::read_to_string(&token_file)
+            .unwrap()
+            .trim()
+            .to_owned();
+        let stopped = show();
+        assert_eq!(stopped.2["policy"]["revision"], json!(1), "{stopped:?}");
+
+        // Beside `serve`: only the record.
+        let kernel = home.serve();
+        let refused = (Some(1), Value::Null);
+        let (code, stderr, out) = show();
+        assert_eq!((code, out), refused);
+        assert!(
+            stderr.starts_with("swarm-kernel: kernel_running: "),
+            "{stderr}"
+        );
+        assert_eq!(receipt(), (Some(0), String::new(), record.clone()));
+        // The consume beside it commits a fact that only the `-wal` has after the kill.
+        let digest = text(&record["handback_digest"]);
+        let consumed = run(&[
+            "swarm",
+            "receipt",
+            "consume",
+            "--receipt-id",
+            &id,
+            "--swarm",
+            SWARM,
+            "--operation-id",
+            "op-d",
+            "--digest",
+            &digest,
+            "--consumer-operation-id",
+            "c-1",
+        ]);
+        assert_eq!(consumed.0, Some(0), "{consumed:?}");
+        assert_eq!(receipt(), consumed);
+        let mut client = Client::connect_at(&home, "operator", &token, "0.3").unwrap();
+        let mut answers = || {
+            let swarm = json!({"swarm_id": SWARM});
+            let mode = client.call("swarm.mode.get", swarm.clone()).unwrap();
+            let policy = client.call("policy.get", swarm).unwrap();
+            json!({"format": 1, "mode": mode, "policy": policy})
+        };
+        let answered = answers();
+        assert_eq!(answered["mode"]["last_handback"]["handback_id"], json!(id));
+        assert_eq!(answered, stopped.2);
+        kernel.signal("KILL");
+        assert!(!kernel.wait().0);
+
+        let files = || {
+            ["", "-wal"].map(|suffix| {
+                std::fs::read(format!("{}{suffix}", ledger.display())).unwrap_or_default()
+            })
+        };
+        let left = files();
+        assert!(!left[1].is_empty(), "the kill left no `-wal`");
+        for _ in 0..2 {
+            assert_eq!(show(), (Some(0), String::new(), answered.clone()));
+            assert_eq!(receipt(), consumed);
+        }
+        assert!(files() == left, "reading changed the ledger");
+
+        // The next kernel recovers the `-wal`: it has the same facts and can write.
+        let kernel = home.serve();
+        let mut client = Client::connect_at(&home, "operator", &token, "0.3").unwrap();
+        let swarm = json!({"swarm_id": SWARM});
+        let mode = client.call("swarm.mode.get", swarm).unwrap();
+        assert_eq!(Value::Object(mode), answered["mode"]);
+        assert_eq!(receipt(), consumed);
+        let registered = client
+            .call(
+                "swarm.register",
+                json!({"locator": "loc", "team_id": "t-new", "operation_id": "op-new"}),
+            )
+            .unwrap();
+        let new = text(&registered["swarm_id"]);
+        kernel.signal("TERM");
+        assert!(kernel.wait().0);
+        let (code, stderr, out) = run(&["swarm", "show", "--swarm", &new]);
+        assert_eq!(
+            (code, out["policy"].clone()),
+            (Some(0), Value::Null),
+            "{stderr}"
+        );
+        assert_eq!(receipt(), consumed);
+    }
+
     /// `swarm adopt` (SPEC §12.6) refuses with `kernel_running` while `serve` runs. With
     /// the kernel stopped, the operator that has the Swarm gets the current state, and
     /// another or a revoked one is refused; none of them is asked for a passphrase

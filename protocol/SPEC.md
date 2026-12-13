@@ -479,7 +479,8 @@ The form is `swarm-kernel [--home <absolute path>] <command> [<subcommand>] [opt
 | `swarm-kernel swarm downgrade prepare --swarm <swarm_id> --native-mode <off\|shadow> --operation-id <op> --out <path>` | 0.3. Writes the request file for `swarm downgrade` with the current revisions (§12.5). Needs the kernel stopped. Changes nothing in the ledger and asks for no passphrase. Prints a summary |
 | `swarm-kernel swarm downgrade --request <path> --receipt <path>` | 0.3. Offline downgrade (§12.5). Needs the kernel stopped. Prints the hand-back record (§14.10) |
 | `swarm-kernel swarm adopt --operator <op_id> --swarm <swarm_id>` | 0.3. Gives a Swarm without a live operator to this operator (§12.6). Needs the kernel stopped. Prints the adoption record |
-| `swarm-kernel swarm receipt show --receipt-id <id>` | 0.3. Prints a hand-back record (§14.10) and its consumption state without consuming it |
+| `swarm-kernel swarm show --swarm <swarm_id>` | 0.3. Prints the current authority state and policy of a Swarm from the ledger (§12.5). Needs the kernel stopped. Changes nothing |
+| `swarm-kernel swarm receipt show --receipt-id <id>` | 0.3. Prints a hand-back record (§14.10) and its consumption state without consuming it. Changes nothing (§12.5) |
 | `swarm-kernel swarm receipt consume --receipt-id <id> --swarm <swarm_id> --operation-id <op> --digest <d> --consumer-operation-id <c>` | 0.3. Consumes a hand-back record once per consumer operation and prints it (§12.5) |
 
 - The `principal` commands work whether or not `serve` is running: they write through the store's own transactions. They never migrate the schema while another process holds the lock. If the store has an older schema, the command takes the lock, migrates and proceeds; if `serve` holds the lock, the command fails and says the kernel must be stopped to upgrade.
@@ -487,7 +488,7 @@ The form is `swarm-kernel [--home <absolute path>] <command> [<subcommand>] [opt
 - `credential_epoch` starts at 1 and rises by one with every rotation and with the revocation. An epoch or a `set_at_ms` that the human cannot account for is a sign that someone else rotated the operator; §12.4 "Evidence after a rotation" then applies.
 - `status` creates nothing. `running` is true exactly when another process holds the instance lock, tested with a non-blocking lock attempt on an existing `lock` file; an absent home or lock file means `running: false`. `versions` comes from the binary. `kernel_instance_id` and `pid` are printed only when `running` is true and `discovery.json` passes the §11 checks. An invalid home exits non-zero. `status` connects to nothing and never prints the secret.
 - Windows: `serve` exits with an "unsupported platform" error until the platform crate provides named pipes and ACL checks. The other commands work.
-- The `operator passphrase`, `operator approve`, `swarm downgrade`, `swarm downgrade prepare` and `swarm adopt` commands are Unix-only and fail closed elsewhere (§12.4). `swarm receipt show` and `swarm receipt consume` read no secret and work on every platform (Lead ruling #1387). No `operator` command removes a passphrase, or replaces one without the current passphrase or the recovery code. When both are lost, use `principal rotate`, which deletes the passphrase, the recovery code and the grants, and then `operator passphrase set`. Both are audited and need only access to the kernel home. The operator keeps its `principal_id` and its Swarms; §12.4 "Evidence after a rotation" says which phase-3 evidence still counts. `principal revoke` and `principal create` is not a replacement: the new operator gets the old one's Swarms only by adopting them one by one with the kernel stopped (§12.6).
+- The `operator passphrase`, `operator approve`, `swarm downgrade`, `swarm downgrade prepare` and `swarm adopt` commands are Unix-only and fail closed elsewhere (§12.4). `swarm show`, `swarm receipt show` and `swarm receipt consume` read no secret and work on every platform (Lead ruling #1387). No `operator` command removes a passphrase, or replaces one without the current passphrase or the recovery code. When both are lost, use `principal rotate`, which deletes the passphrase, the recovery code and the grants, and then `operator passphrase set`. Both are audited and need only access to the kernel home. The operator keeps its `principal_id` and its Swarms; §12.4 "Evidence after a rotation" says which phase-3 evidence still counts. `principal revoke` and `principal create` is not a replacement: the new operator gets the old one's Swarms only by adopting them one by one with the kernel stopped (§12.6).
 
 ### 12.4 Operator passphrase and grants (version 0.3, draft)
 
@@ -619,10 +620,47 @@ It reads no secret, needs no terminal and writes no audit event, grant or operat
 
 **Consumption.** The plugin never trusts the receipt file alone. The pinned CLI needs no secret for these steps, and they accept the record of any downgrade, online or offline:
 
-- `swarm receipt show --receipt-id <id>` prints the whole hand-back record (§14.10) and its consumption state without changing anything.
+- `swarm receipt show --receipt-id <id>` prints the whole hand-back record (§14.10) and its consumption state. It changes nothing (see **Reading without a kernel** below) and works with `serve` stopped or running. It has no `--swarm`: it prints the record of any Swarm in the ledger, so the caller compares `header.swarm_id`.
 - `swarm receipt consume --receipt-id <id> --swarm <swarm_id> --operation-id <downgrade op> --digest <handback_digest> --consumer-operation-id <c>` runs the `swarm.handback.consume` transaction (§14.10) under the store's lock. `--operation-id` names the downgrade: the offline `operation_id`, or for an online record the `operation_id` of the `swarm.mode.begin` that opened its transition (Lead ruling #1504 item 9). The first consume records `c`; a retry with the same `c` prints the same result again and writes no second row or audit event, so a reply lost after the commit is recovered by retrying the same consume. Another `c` fails with `conflict` / `already_consumed`; an unknown ID or another Swarm with `not_found`; another operation with `conflict` / `operation_conflict`; another digest with `conflict` / `digest_differs`. Each failure exits non-zero and changes nothing. It works with `serve` stopped or running (beside `serve` the store is opened without migrating).
 - The CLI records the reserved consumer `local:cli` in the consumption and in the `swarm.handback.consumed` audit event. It can never parse as a principal ID. Idempotency is keyed on `consumer_operation_id` alone, across the CLI and the wire: a CLI consume with the `c` of an earlier wire consume returns that consumption, and the reverse (Lead ruling #1504 item 10).
 - The plugin aligns its policy, lineage, pending archives and Stop All policy with the record before it re-enables any native path, so that a stale saved configuration cannot revive retired members. The offline transaction never starts a Driver effect.
+
+**Reading without a kernel** (P3-39). A program that finishes an offline downgrade while the kernel cannot run needs more than the record: the record says what the downgrade wrote, not what holds now. `swarm show` gives the current state.
+
+- **Output of `swarm show`.** One object, `swarm_show_record` in `schema/authority.json` (not a wire result): `{"format": 1, "mode", "policy"}`. `mode` is a `swarm.mode.get` result and `policy` a `policy.get` result, both exactly as a running kernel would answer (§14.2, §7.1). `policy` is `null` when the Swarm has none. All of it is read in one read transaction. On a managed native Swarm `mode.last_handback` names the record for `swarm receipt show`, so nobody needs the receipt file to find it.
+- **Access.** Neither command asks for a token or passphrase, and neither prints one, a hash of one, or any text of a message. They show what the owner of the home can read anyway (R1). `swarm show` is not limited to the Swarms of one operator. It does not read `config.json`, because an invalid one may be the reason why the kernel does not start.
+- **What stays unchanged.** Both commands open the ledger as `swarm downgrade prepare` does: `ledger.sqlite3` and `ledger.sqlite3-wal` keep their exact bytes, also after a crash, and no ledger is created, upgraded or repaired. SQLite may write `ledger.sqlite3-shm` and create an empty `ledger.sqlite3-wal`, and taking the instance lock may create `lock`.
+- **Lock.** `swarm show` takes the instance lock and keeps it until it exits; beside `serve` it fails with `kernel_running`, because there the wire methods answer. `swarm receipt show` takes the lock when it is free and reads beside `serve` otherwise. A `serve` that starts while one of them holds the lock exits non-zero, so a caller does not start both at the same time.
+- **Size.** The output of `swarm show` is at most 1,114,112 bytes (1 MiB and 64 KiB): a committed policy fits a frame (§7.1), and `mode` is small. The output of `swarm receipt show` and `swarm receipt consume` is at most 25,165,824 bytes (24 MiB): the items of §14.10, one policy and the envelope. A reader may refuse more.
+
+**Refusals of the two reading commands.** They print nothing on stdout, exit with status 1 and write one line on stderr: `swarm-kernel: <code>: <text>`. The code is stable and is one of this table; the text is for humans and may change. A program reads the code up to the second colon and treats anything else (another status, another code, no line) as an unknown failure. They are checked in this order:
+
+| Code | Case | Way on |
+|---|---|---|
+| `invalid_params` | The ID has a wrong form | |
+| `home_unusable` | The home is missing, not a real directory, open to others, owned by another user or not writable, or its `lock` file is not usable | |
+| `kernel_running` | `swarm show` only: `serve` or another command holds the lock | Use the wire methods, or try again |
+| `ledger_missing` | There is no ledger, or its file is empty. None is created | |
+| `ledger_unusable` | A ledger file is a symlink, open to others or not writable by its owner, or SQLite cannot open it | |
+| `ledger_older` | The schema is older than the binary's | With the kernel stopped: `swarm-kernel principal list`, then again. The text names it with its `--home` |
+| `ledger_newer` | The schema is newer than the binary's | Use the newer binary |
+| `corrupt_store` | The integrity check fails, or the stored rows contradict each other | |
+| `not_found` | The ledger has no such Swarm or record | |
+| `conflict` | `swarm receipt show` only: an earlier kernel wrote the record without `last_origin_seq` (§14.10) | |
+| `output_failed` | stdout cannot be written. Part of the object may have arrived | Run it again |
+
+A wrong invocation exits with status 2, and its line has no code. An older binary without `swarm show` answers like that too.
+
+`principal list` upgrades the ledger under the instance lock (§12.3). It needs no terminal, token or passphrase and prints no secret. It cannot be undone: an older binary refuses the ledger afterwards. Reading therefore never does it unasked. `swarm receipt consume` and `swarm downgrade` still upgrade an older ledger themselves. `swarm receipt consume` keeps its messages; a refusal by the record starts with `not_found`, `conflict` or `corrupt_store` in the same form.
+
+**Order for a program.** With the kernel stopped and its own Driver path drained:
+
+1. `swarm show`: `mode.record.authority` is `native`, no transition is open, and `mode.last_handback` gives the ID and the digest.
+2. `swarm receipt show` with this ID: `handback_digest` is the same, `header.swarm_id` is the Swarm, and `revisions.mode_revision.after` is the `mode_revision` of step 1.
+3. `swarm receipt consume` with this digest.
+4. `swarm show` again: `mode` and `policy` equal step 1. Only then may the program act on the record.
+
+The second look is needed because each command releases the lock when it exits. In between somebody can start `serve` and switch the Swarm back to `kernel` or commit another policy. The consume does not notice that: it is bound to the immutable record, not to the current state. Consuming changes neither `mode` nor `policy`, so any difference in step 4 means that someone else changed the Swarm; the program then starts again with step 1, and a repeated consume with the same `consumer_operation_id` is harmless. The second look narrows this gap and does not close it: a change after step 4 is found only by the program's own checks when it next talks to a kernel.
 
 **After restart.** `serve` honours the committed authority record: the Swarm is `native`, every kernel-primary method for it is refused (§14.2), and nothing settled by the downgrade is replayed. A store whose integrity cannot be verified makes the command fail (`corrupt_store`) and changes nothing. Tampering with the store by a same-user process is the R1 residual.
 
