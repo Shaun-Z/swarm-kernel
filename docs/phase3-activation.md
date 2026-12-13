@@ -277,7 +277,7 @@ The stop does not run inside `finish`. One session that cannot be archived would
 
 ### D2-6: the switch and hand-back panel
 
-Status: design approved (#3144). 6a and 6b are merged, 6c, 6d and 6d-2 are built behind the activation check. 6e and 6f are open. The list directly below describes the state before D2-6.
+Status: design approved (#3144). 6a and 6b are merged, 6c, 6d, 6d-2 and 6e are built behind the activation check. 6f is open. The list directly below describes the state before D2-6.
 
 **What is missing besides the panel.** D2-1 to D2-5 built the single steps of a switch, but no production code puts them together:
 
@@ -346,7 +346,7 @@ One new Workspace panel, `client/KernelPanel.tsx`, beside the Shadow panel. It a
 
 | RPC | Serves | Changes |
 | --- | --- | --- |
-| `kernel.state` | every state, the run, the result, the decisions. Polled every 5 s while the panel is open. Local files first; the kernel gets 2 s, then the last confirmed values | nothing |
+| `kernel.state` | every state, the run, the result, the decisions. Polled every 5 s while the panel is open. Local files first; the kernel gets 2 s, then the last confirmed values. 6e serves only the decisions; 6f adds the rest | nothing |
 | `kernel.check` | Ready and Refused | nothing |
 | `kernel.start` | `to: kernel` or `native`, with the digest of what the user saw in the check | starts a run |
 | `kernel.run` | `continue` or `cancel` | the open run |
@@ -420,6 +420,18 @@ Each choice for the kernel is one approval with the passphrase. An approval cove
 
 **For the marker** the panel offers only `uncertain`. `abandoned` would record that a call did not happen, and nobody can know that. First `repair` runs, which finishes a decision that was already made. `quiesced` is the rule of D2-2: the call is over, or the kernel has replaced its worker. If it cannot be shown, the button is missing and the text says what to wait for. The approval is the phase-2 host receipt, because this changes only local records and no kernel method exists for it. Release recovery with `ExclusiveReleaseHost` has no host implementation; the panel shows that state as text with its owner.
 
+**As built in 6e** (`server/primary/decisions.ts`, `kernel.state` and `kernel.decide`):
+
+- Every item carries `state`, a digest of what was shown: the kernel's record, the journal's statement and the session. `kernel.decide` reads the item again from its source and compares it, before it asks for an approval and before it uses one. Any difference answers `changed`, drops the approval and shows the item again.
+- `kernel.decide` waits for nothing. The first call sends the request without an approval, and the kernel refuses it. The answer names the command. The same call after the approval sends the same bytes with the same operation ID. Another choice, another window or another item needs its own approval. A lost answer is `unanswered`, and a repeated call uses the same operation ID.
+- While a switch or a hand-back is open, only the earlier action is offered. After a hand-back, "Send it again" is gone, and "It arrived or is not needed" also corrects the saved Feed copy. If the plugin stops between the two, only the Feed keeps saying uncertain.
+- **Uncertain `create`, `reset`, `rebind`, `publish` and `workspace`** are listed without a choice. They may have started a session that nobody knows, and stage 1 makes none of them.
+- **`quiesced` has one more case:** the kernel's mode revision is higher than that of the marker, no newer worker holds the Swarm, and the process that made the call has ended. The marker now names that process (boot, PID namespace, PID and start time), and the same proof as for a release owner applies. If the process may still run, the item waits with `process_running` and its PID, and a click without a kernel is refused with the same reason. Without this, a marker that outlives an offline downgrade could never be settled, because no Driver attaches to a native Swarm.
+- **An earlier action without a kernel** (#3298). A marker blocks every step of a hand-back, and a kernel that dies during a send leaves one. If the kernel does not answer, the item carries `offline`, and the user's click decides alone, because nobody can check a passphrase. Before it records anything, the plugin reads the ledger once with the configured binary (`swarm show`). It goes on only if no kernel runs and the ledger shows the downgrade of exactly this fence, by the same `switchOutcome` check as `takeOverOffline`, with a mode revision above the marker's. That takes the downgrade in the terminal, with the passphrase. An earlier hand-back does not count. Otherwise it refuses with `downgrade_required`, `revision_mismatch`, `kernel_running` or the reason of the ledger. The click can only record `uncertain`. The resolution has the source `unverified` and names nobody, and a saved outcome stays. An item that was shown while the kernel answered needs a new click. The list itself never reads the ledger.
+- If a kernel runs again after the downgrade, the normal approval on this host is needed. A loop that still looks for its kernel no longer holds the item back, because the kernel's mode revision is higher.
+- A record of a call that the plugin still works on is shown only after 30 s. An approval for it survives the attempts of an open switch to go on by itself.
+- Sessions that the last hand-back left alone are listed until they have ended or were archived. They have no choice.
+
 #### Reloading sessions after the switch
 
 The rules above (one reload after the commit, five conditions, the record of the open hook) stay. New is what happens to background work: a reload restarts the provider process and ends the shells and watchers that the session started (BUG-1).
@@ -459,6 +471,7 @@ If the kernel ran again in between, step 3 answers `revision_mismatch` before th
   **Limits**
   - **An unfinished switch to the kernel** stops with `kernel_required`: the switch has committed, this host never finished it, and then came the downgrade. Paseo's queue still shows messages that the switch has settled, and only a kernel can name them. **Way out:** start a kernel once, with this ledger, and click "Finish hand-back". If no kernel ever runs again, the Swarm stays closed: its definition, sessions and `feed.jsonl` are still there, and the terminal downgrade stays valid, but the plugin sends nothing for it and changes none of its settings.
   - **A hand-back that the kernel itself committed** and that this host has not finished also needs a running kernel. Its record is not one of a terminal downgrade.
+  - **An open action of a dead kernel** blocks the hand-back until the user settles it (6e). Without a kernel, `uncertain` is the only possible answer. Nobody can check a passphrase then, nobody can offer the kernel evidence, and "it did not happen" or "send it again" would be a guess that could lose or repeat the action. The downgrade has already written into the hand-back record what became of it, and the plugin never sends it again. If the plugin process that made the call may still run, the plugin refuses even that and names the process. End it, or restart the host.
   - **The Feed** says that the messages of this period are only in the kernel, until a kernel runs again.
   - **The Operator** is the one that the fence names. A ledger has no session that could prove another one. Whoever can read the ledger as its owner can do this anyway (R1).
 
