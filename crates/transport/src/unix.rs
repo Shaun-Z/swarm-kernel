@@ -728,6 +728,16 @@ async fn writer(
     shared.closed.notify_one();
 }
 
+/// Gives `decoder` the frame limit in force now and returns it. The service raises it
+/// once, before it sends the `auth` reply.
+fn apply_limit(decoder: &mut FrameDecoder, shared: &Shared) -> Result<u32, frame::FrameError> {
+    let limit = shared.max_frame.load(Ordering::Acquire);
+    if decoder.limit() != limit {
+        decoder.set_limit(limit)?;
+    }
+    Ok(limit)
+}
+
 async fn reader(
     mut read: OwnedReadHalf,
     conn: u64,
@@ -741,12 +751,9 @@ async fn reader(
     let mut buf = vec![0u8; READ_CHUNK];
     let handshake = tokio::time::sleep(limits.handshake_deadline);
     tokio::pin!(handshake);
+    let mut handshaking = true;
     let budget = limits.outbound_bytes.max(twice(MAX_FRAME));
-    'conn: loop {
-        let limit = shared.max_frame.load(Ordering::Acquire);
-        if decoder.limit() != limit && decoder.set_limit(limit).is_err() {
-            break;
-        }
+    'conn: while let Ok(limit) = apply_limit(&mut decoder, &shared) {
         // Never buffer more than one maximal frame and its header.
         let room = usize::try_from(limit)
             .unwrap_or(0)
@@ -759,9 +766,13 @@ async fn reader(
         let Some(chunk) = buf.get_mut(..room) else {
             break;
         };
-        let authenticated = shared.authenticated.load(Ordering::Acquire);
         let n = tokio::select! {
-            () = &mut handshake, if !authenticated => {
+            () = &mut handshake, if handshaking => {
+                // The service can have authenticated the connection during this wait.
+                if shared.authenticated.load(Ordering::Acquire) {
+                    handshaking = false;
+                    continue;
+                }
                 log.info(&format!("conn {conn}: handshake deadline"));
                 break;
             }
@@ -772,7 +783,9 @@ async fn reader(
             },
         };
         let Some(data) = buf.get(..n) else { break };
-        if decoder.push(data).is_err() {
+        // The limit can have risen during this wait. A client sends its first long frame
+        // after it has read the `auth` reply, so the new limit is in place by now.
+        if apply_limit(&mut decoder, &shared).is_err() || decoder.push(data).is_err() {
             break;
         }
         loop {

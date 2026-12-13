@@ -11,7 +11,7 @@ mod tests {
     use std::io::{Read, Write};
     use std::os::unix::net::UnixStream;
     use std::sync::{Arc, Condvar, Mutex};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use serde_json::{Value, json};
     use swarm_kernel_core::ids::{KernelInstanceId, NodeId};
@@ -222,6 +222,14 @@ mod tests {
             self.send_raw(v.to_string().as_bytes());
         }
 
+        /// Sends `v`; the answer, or `None` if the kernel closed the connection.
+        fn ask(&mut self, v: Value) -> Option<Value> {
+            let payload = v.to_string();
+            let len = u32::try_from(payload.len()).unwrap().to_be_bytes();
+            let sent = self.0.write_all(&[&len, payload.as_bytes()].concat());
+            sent.ok().and_then(|()| self.read())
+        }
+
         fn read(&mut self) -> Option<Value> {
             let mut len = [0u8; 4];
             self.0.read_exact(&mut len).ok()?;
@@ -305,6 +313,66 @@ mod tests {
             assert_eq!(next["id"], json!(2));
             assert!(next.get("result").is_some(), "{next}");
         }
+    }
+
+    /// A connection of `k` that has sent nothing.
+    fn raw(k: &Kernel) -> UnixStream {
+        let s = UnixStream::connect(&k.path).unwrap();
+        let _ = s.set_read_timeout(Some(Duration::from_secs(10)));
+        s
+    }
+
+    /// Waits until the kernel closes `s` without a byte; how long that took.
+    fn closed_after(mut s: UnixStream) -> Duration {
+        let start = Instant::now();
+        match s.read(&mut [0u8; 1]) {
+            Ok(0) => start.elapsed(),
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => start.elapsed(),
+            other => panic!("not closed: {other:?}"),
+        }
+    }
+
+    /// The handshake deadline ends with the `auth` reply (SPEC §5, P3-33), although the
+    /// connection sends nothing afterwards. One that has not authenticated is closed.
+    #[test]
+    fn an_idle_connection_outlives_the_handshake_deadline() {
+        let deadline = Duration::from_secs(1);
+        let limits = Limits {
+            handshake_deadline: deadline,
+            ..Limits::default()
+        };
+        let k = start_with("idle", limits);
+        let mut idle: Vec<Client> = (0..10).map(|_| Client::connect(&k)).collect();
+        let waited = closed_after(raw(&k)).as_millis();
+        assert!((500..5_000).contains(&waited), "before auth: {waited} ms");
+        std::thread::sleep(deadline);
+        let closed = idle
+            .iter_mut()
+            .map(|c| c.ask(json!({"id": 1, "method": "policy.get", "params": {"swarm_id": SWARM}})))
+            .filter(Option::is_none)
+            .count();
+        assert_eq!(closed, 0, "idle connections closed, of 10");
+    }
+
+    /// `max_frame` applies to the first frame after the `auth` reply (SPEC §3, P3-33).
+    /// Before `auth` the limit stays 16,384 bytes: one more closes the connection.
+    #[test]
+    fn the_first_request_may_be_as_long_as_max_frame_allows() {
+        let k = start("first");
+        for size in [17_000, 60_000, 1_000_000] {
+            let request = json!({"id": 1, "method": "policy.get",
+                "params": {"swarm_id": SWARM, "pad": "x".repeat(size)}});
+            let answers: Vec<Option<Value>> = (0..10)
+                .map(|_| Client::connect(&k).ask(request.clone()))
+                .collect();
+            let code = |a: &Value| a["error"]["code"] == json!("invalid_params");
+            let answered = answers.iter().flatten().filter(|a| code(a)).count();
+            assert_eq!(answered, 10, "answers at {size} bytes: {answers:?}");
+        }
+        let mut early = raw(&k);
+        early.write_all(&16_385_u32.to_be_bytes()).unwrap();
+        let waited = closed_after(early);
+        assert!(waited < Duration::from_secs(4), "before auth: {waited:?}");
     }
 
     #[test]
