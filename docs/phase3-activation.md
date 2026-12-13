@@ -277,7 +277,7 @@ The stop does not run inside `finish`. One session that cannot be archived would
 
 ### D2-6: the switch and hand-back panel
 
-Status: design approved (#3144). 6a and 6b are merged, 6c and 6d are built behind the activation check. 6d-2, 6e and 6f are open. The list directly below describes the state before D2-6.
+Status: design approved (#3144). 6a and 6b are merged, 6c, 6d and 6d-2 are built behind the activation check. 6e and 6f are open. The list directly below describes the state before D2-6.
 
 **What is missing besides the panel.** D2-1 to D2-5 built the single steps of a switch, but no production code puts them together:
 
@@ -448,7 +448,19 @@ After `swarm adopt`, or with a new Driver, no Driver can lease messages for the 
 If the kernel ran again in between, step 3 answers `revision_mismatch` before the passphrase. "Prepare again" then shows steps 2 and 3 with a new, unused path and the same operation ID. The plugin reads neither the request nor the receipt: only the kernel's record counts.
 
 - **With a running kernel (6d):** after the downgrade, start the kernel and click "Finish hand-back". `settleAuthority` reads the kernel's record, checks it as before, and consumes it. It also serves another Operator after `swarm adopt`.
-- **If the kernel never starts again (6d-2, not built):** the plugin runs the reading commands of the pinned binary itself (`swarm show`, `receipt show`, `receipt consume`) and applies the same checks. Until then, the Swarm stays closed in this case.
+- **If the kernel cannot start (6d-2):** the same button. If no kernel answers, the plugin runs three commands of the pinned binary and nothing else (`offline-kernel.ts`): `swarm show`, `swarm receipt show` and `swarm receipt consume`. The user has asked for it with the click; after a restart, the plugin never starts them by itself.
+
+  - **Order:** `swarm show`, `swarm receipt show`, `swarm receipt consume`, then `swarm show` again before each change of the fence. Each `swarm show` must give the same `mode` **and** `policy` as the first one. If not, the plugin stops with `authority_changed`.
+  - **Same checks:** `PrimaryTransition` and the fence ask a narrow `Authority` (`authority.ts`), which a connection or the binary answers. So the record, its digest, its revisions and its consumer are checked by the same code.
+  - **Process:** the binary is checked like before every start (owner, SHA-256, safe directory) and started through its open descriptor, without a shell, with `--home` from the fence and no environment but `PATH`. Its output is limited to 1,114,112 bytes for `swarm show` and 25,165,824 for the other two, and its error text to 4 KiB.
+  - **Time:** each command has 120 seconds. `switchStep` names the command that runs. At the limit, on "Cancel" and when the plugin stops, the process is killed. If the plugin's own process is killed, a command that runs goes on until it has finished. Repeating is harmless, because the consumer ID stays the same.
+  - **Reasons:** the plugin reads only the code of a refusal (SPEC §12.5) and has its own text for each: `kernel_running`, `home_unusable`, `ledger_missing`, `ledger_unusable`, `ledger_older`, `ledger_newer`, `corrupt_store`, `not_found`, `output_failed`, `invalid_params`. Its own reasons are `binary_outdated`, `time_limit`, `stopped`, `command_failed`, `downgrade_required` (nobody has run the downgrade yet) and `kernel_required`. `ledger_older` also carries the `principal list` command for the terminal, which upgrades the ledger for good. The plugin never runs it.
+
+  **Limits**
+  - **An unfinished switch to the kernel** stops with `kernel_required`: the switch has committed, this host never finished it, and then came the downgrade. Paseo's queue still shows messages that the switch has settled, and only a kernel can name them. **Way out:** start a kernel once, with this ledger, and click "Finish hand-back". If no kernel ever runs again, the Swarm stays closed: its definition, sessions and `feed.jsonl` are still there, and the terminal downgrade stays valid, but the plugin sends nothing for it and changes none of its settings.
+  - **A hand-back that the kernel itself committed** and that this host has not finished also needs a running kernel. Its record is not one of a terminal downgrade.
+  - **The Feed** says that the messages of this period are only in the kernel, until a kernel runs again.
+  - **The Operator** is the one that the fence names. A ledger has no session that could prove another one. Whoever can read the ledger as its owner can do this anyway (R1).
 
 #### The Feed after a hand-back
 
@@ -469,6 +481,8 @@ Today the messages of the kernel period disappear from the Feed when the hand-ba
 - Agent IDs are resolved at the time of writing, so the links to conversations stay.
 - **Size:** this Swarm's ledger has 3,142 messages in 5.9 MB, about 1.9 KB each. A period of 1,000 messages would cost about 2 MB and a handful of requests.
 - **Who can read it:** every member with a shell, as with `feed.jsonl` today. That includes messages between other members, which the kernel did not show them before.
+- **Memory:** copying holds the whole period twice, as pages and as the merged file. `feed.jsonl` is read in the same way today.
+- **If the period cannot be noted,** the hand-back still finishes, and the plugin logs up to which number the messages stay in the kernel. Nothing copies them later.
 - **Reading:** one read returns at most 200 saved messages, and `before` asks for older ones. The live message wins over a saved copy, by delivery ID.
 - **Not changed:** a native reply still cannot cite a kernel message. The Shadow comparison and the agents do not read this file. Deleting the Swarm's records deletes it too, and the delete dialog lists it.
 
@@ -482,8 +496,23 @@ Each can be merged alone and changes nothing while the constant is false, except
 | **6b** Checks | `kernel.check`, new reasons, ports connected in `index.server.ts`, background work helper | one test for each reason and one with several at once; reads only (fake host that fails on every write) |
 | **6c** The run to the kernel | the confirmation of the Shadow report, with one shared rule for the report in the panel and on the server; begin repeats every reason of `kernel.check` under the lock; closing, settlement adapter for outbox and direct sends, the new start of the 60 s, commit, reload | a test that fails if begin misses a reason of the check; a client cannot send report numbers; real kernel: full switch, lost answers at every step, crash and Continue at every step, no approval, Stop All in between, a message at each stage of the old queue |
 | **6d** The run back | hand-back, recovery timeout, offline commands (after P3-37), `takeOver`, the way out of `policy_changed`, `feed-kernel.jsonl` | real kernel: online, offline, adopted, second switch and second hand-back; one test that joins plugin runtime, real kernel and native path after `finish`, which D2-5 named as a gap |
+| **6d-2** Finish without a kernel | the pinned binary reads the ledger; the path through files in the fence's directory is gone (`downgrade-files.ts`, `consumeOfflineDowngrade`, `planner.offline`, `reconcileOffline`, `awaitOfflineReceipt`, `acceptOffline`) | see the table below |
 | **6e** Decisions | the three kinds of items, the sentences, `PendingMarkerSettlement` | each sentence with its counter-example; two items with one approval must fail; marker of a revoked Driver with the real kernel |
 | **6f** Panel | `KernelPanel.tsx`, `kernel.state`, texts in four languages, links from Swarm view and Feed; facts for `docs` | one render test for each state and reason; `messages.test.ts`; a test that every reason of the server has a text |
+
+**6d-2: old and new tests.** `downgrade.test.ts` needs no real disk any more.
+
+| Old test | Now |
+| --- | --- |
+| quiesces the Driver, reuses the consume ID after a lost reply | "repeats the same consume after it was ended" and "starts no command while this process may still change a session" |
+| validates the request, refuses without quiescence | no request is read any more; `enrolment.test.ts`: "takes over nothing while this process may still change a session" |
+| fails closed before consume (5 cases) | "consumes nothing and stays closed when …" (19 cases) and "saves nothing if the consume prints …" (4 cases) |
+| reads the files of the human; keeps the fence closed without them | "finishes a downgrade from the ledger of a stopped kernel, with exactly these commands" |
+| refuses a foreign operator, a shared file and a symlink | another Operator: "also finishes it while an approved hand-back was open"; another home: "starts no command …"; the binary: `offline-kernel.test.ts` |
+| a record without the last number; the byte cap | two cases of "consumes nothing …"; "may print exactly its limit and nothing more" |
+| reconciles without reading the missing Workspace | part of "finishes a downgrade from the ledger …" |
+| the block about Stop All | the same checks, started with `takeOverOffline` |
+| `reset-wire.e2e.test.ts`, last part | the same record, accepted with `takeOver` after both files were deleted |
 
 **Before each handoff** (Lead, #3274): run the full suite once with 120 ms of delay in every private file write, on the remote host. It finds tests that look at a file too early. The first run found four.
 
