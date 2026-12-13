@@ -57,7 +57,7 @@ Today's native call is the model: `send(text, { sourceAgentId, activeTurnBehavio
 | Refused before the call: archived, wrong labels or provider, 100 queued messages | nothing was sent | our own `verify`; the limit is `MAX_AGENT_QUEUE_DEPTH` |
 
 - **Error texts are not proof.** The plugin gets only a string (`daemon-client-core.js`, `sendAgentMessage`). Every throw counts as unknown until a read proves otherwise.
-- **Repeats.** On 0.21.0 the same ID with the same content is not delivered twice (`message-receipts/index.js:29`, `sqlite-store.js:145`). We still never resend an uncertain message, and the Driver does not declare `idempotent_deliver` until check A has shown this in a run.
+- **Repeats.** On 0.21.0 the same ID with the same content is not delivered twice (`message-receipts/index.js:29`, `sqlite-store.js:145`). Check A has shown this for five providers within one daemon run (§6). We still never resend an uncertain message, and in stage 1 the Driver does not declare `idempotent_deliver`: a repeat after a daemon restart or after a long time has not been run. Check C2 can settle that.
 - **Residual race.** A plugin send cannot pass `unarchive: false`. If the session is archived between `verify` and `send`, Paseo reopens it (`agent-prompt.js:287`). `verify` runs directly before `send`; the remaining window goes into `docs/limitations.md`.
 
 ### Intents (`NativeIntentAdapter`, `server/primary/intent-executor.ts:54`)
@@ -66,14 +66,14 @@ Today's native call is the model: `send(text, { sourceAgentId, activeTurnBehavio
 | --- | --- | --- |
 | `create`, `reset` | The adapter derives the agent ID from the replay key and passes it as `agentId`, with the replay key as `idempotencyKey`. Paseo saves both before it starts work (`creation/index.js:26`). If `agents.ref(id)` finds the session with the right labels, it was created. This is also the native lookup by replay key that the hand-back mirror needs. | No session under that ID: the start may still be running, or may have failed. `not_attempted` needs our own marker from before the call. Paseo's `outcomeUnknown` is never retried (`creation/index.js:41`). |
 | `rebind` | The session is live, unarchived and has the member's labels in the new Workspace. | Moving a session: the plugin API has no call for it and cannot change labels. A session in another Workspace is refused, not moved. |
-| `archive` | `archive()` resolves, or a fresh read shows `archivedAt`. Repeating it is harmless (assumed). | A throw without a readable session. |
+| `archive` | `archive()` resolves, or a fresh read shows `archivedAt`. Repeating it is harmless (seen in check A), so `archive` and `cleanup` are repeatable. | A throw without a readable session. |
 | `cleanup` | The session under the derived ID, or the agent ID in the completion receipt. | Sessions created before this rule and without a receipt. They are listed, never archived. |
 | `publish` | Every file has the approved digest afterwards. | A partial write: some files have the new digest, some the old. The content bundle allows a safe repeat. |
 | `workspace` | The same key mechanism as `create` (`kind: "workspace"`), and the result carries the Workspace ID. | As for `create`; the plugin cannot read a creation record by key, only repeat the call. |
 
 Rules for `archive` and `cleanup` (SPEC §14.7): never archive a session that a current session is bound to; report `done` when nothing is left; `refused, retryable: false` when it can never be archived; `refused, retryable: true` when the adapter cannot tell. The adapter's `target` reads the current policy revision, because Stop All raises it.
 
-`idempotent_lifecycle` stays undeclared until check A and check D have shown it in a run.
+`idempotent_lifecycle` stays undeclared until check D has shown it in a run. Check A has shown only the `archive` part.
 
 ### Oldest supported daemon
 
@@ -195,6 +195,27 @@ Creating, reloading and archiving idle sessions sends no prompt and costs no tok
 Use the cheapest model the human names. An option with no token cost: a small local ACP agent that only echoes, set up as a custom provider on the development daemon. It covers check A and most of C2, but says nothing about which real providers keep the message ID. It is not tried, and one real provider would still be needed.
 
 Restarting the development daemon is part of check A and C2 and also needs the human's consent.
+
+### Result of check A (2026-12-12, development daemon 0.21.0)
+
+Claude (`claude-sonnet-5-5`), Pi and OpenCode (`deepseek/deepseek-flash`), Codex (`gpt-6-luna`) and Antigravity (`gemini-4-hydrogen`) proved the same facts:
+
+- An unknown session ID reads as gone.
+- The delivery ID shows in the queue while the message waits, and in the timeline afterwards.
+- A message sent during a turn waits in the queue, and the session reads as running.
+- The same ID and text sent again arrives once, both while the first copy waits and after it has arrived.
+- An archive shows on the next read. A second archive is accepted and changes nothing.
+- The adapter refuses an archived session.
+- A plain send to an archived session reopens it, so the residual race in §3 is real.
+- Archiving clears the queue.
+
+With Claude only: a queued message survives a restart of the daemon and arrives once. The queue belongs to the daemon and not to the provider.
+
+The check found two defects in the adapter, both fixed before the merge. Paseo refuses to list the queue of an archived session, so a message to one would have gone back to the kernel again and again. The lookup also took an unreadable queue for "not there".
+
+Not covered: other Paseo versions, a repeated send after a restart, a `cleanup` intent (it makes the same call as `archive`), and a delivery older than the newest 400 timeline entries, which the lookup reports as not found.
+
+Cost: 25 prompts, about 0.5 million input tokens for five providers (estimated from the context size; the counter of the script reads too low).
 
 ## 7. Questions for the human
 
