@@ -126,7 +126,7 @@ Approved design (#2874, #2875). `server/primary/driver-loop.ts`, one loop for ea
 - **Lost connection.** `kernel_unavailable`, and `protocol_error` after a close without an answer, count the same: the outcome is unknown unless a lookup proves it. New work is refused and never goes to the native path.
 - **Retryable refusals.** A refusal after which the kernel offers the work again (message `queued`, intent `pending`) counts like a pause, in the loop and in the drain. Final for a message are only: session archived or gone, wrong labels, wrong provider, other Workspace, sender ended.
 
-**A send with an unknown outcome** does not stop the Swarm (`MessageExecutor.settleUnknown`, also used by the drain; rules from #2879 and #2949). This holds for `delivery` markers only. Intents keep blocking.
+**A send with an unknown outcome** does not stop the Swarm (`MessageExecutor.settleUnknown`, also used by the drain; rules from #2879 and #2949). This holds for `delivery` markers only. Intents follow D2-2c.
 
 1. **Read the kernel first** (`message.get`, Operator):
 
@@ -146,7 +146,23 @@ Approved design (#2874, #2875). `server/primary/driver-loop.ts`, one loop for ea
 4. **Release.** The attempt is on disk before the marker goes. Compaction keeps it until the kernel shows a final state.
 5. **Nothing is sent again by itself.** In the loop, a leased delivery with `outcome_unknown` can only be a human's requeue. It is looked up once more: if found, it is `handed_off` without a send; after a failed lookup it goes back unsent; otherwise it is sent once under the same delivery ID. A drain never sends it.
 
-**Residuals**, for `docs/limitations.md`: a superseded worker that still hangs inside a native call can deliver that one message late, even after a hand-back or a requeue. The worker asks the kernel directly before each send whether it is still in charge; the time between that answer and Paseo's call cannot be closed. One recipient with a full queue can delay messages to others by up to 30 s. After a plugin or daemon restart, delivery starts again when the app opens the plugin or an agent session runs.
+#### D2-2c: intents that cannot be reported any more
+
+Rules from #2924 (`IntentExecutor.settleEnded`, in the loop and in the drain). A report needs the attachment that leased the intent, so after any reconnect only `driver.reconcile` can still deliver a saved outcome. Rule 2 above (the native call is over) always applies, and so does this: the kernel must not show the intent as `dispatching` under the marker's lease epoch. The Driver principal does not matter.
+
+| Intent | Saved outcome | What the worker does |
+| --- | --- | --- |
+| `archive`, `cleanup` | done, or refused for good | Offers it through `driver.reconcile`, then releases the marker. From P3-34 on the kernel closes the intent with it. |
+| `archive`, `cleanup` | refused for now | Releases the marker. The human decides with `intent.resolve`. |
+| `archive`, `cleanup` | unknown | Looks at the session. Archived or gone: saves that as done, as above. Still there: releases the marker, and the human decides. Not readable: the marker stays. |
+| `create`, `reset`, `rebind` | any | Releases only if the intent is `done` under the marker's lease epoch, because only its own bind can have done that. |
+| everything else | any | The marker stays. |
+
+After `retry`, the loop leases the intent again. A session that has ended counts as done; otherwise it is archived again, which is harmless with all five providers (check A).
+
+**For D2-6:** the frozen manifest names an uncertain `archive` or `cleanup` only by its intent ID. The panel takes the member and the session from the hand-back record or from `intent.list`. A message that Paseo no longer shows in its newest 400 timeline entries counts as "not found": it stays `uncertain`, and only a human can send it again.
+
+**Residuals**, for `docs/limitations.md`: a superseded worker that still hangs inside a native call can deliver that one message late, or archive that one session late, even after a hand-back or a requeue. The worker asks the kernel directly before each send whether it is still in charge; the time between that answer and Paseo's call cannot be closed. One recipient with a full queue can delay messages to others by up to 30 s. After a plugin or daemon restart, delivery starts again when the app opens the plugin or an agent session runs.
 
 ### Sessions opened before the switch
 
@@ -170,7 +186,7 @@ The reload changes a session without changing who is bound to it, so it needs no
 
 Each part merges alone; until then its action keeps the hand-back hint.
 
-- **8a Create and Reset.** Adapter for `create` and `reset`; Reset through a gated plan, because of `launch_unknown`; the bind writes the new agent ID to the runtime file and calls `saveGeneratedSession`. Dev daemon.
+- **8a Create and Reset.** Adapter for `create` and `reset`; Reset through a gated plan, because of `launch_unknown`; the bind writes the new agent ID to the runtime file and calls `saveGeneratedSession`. Dev daemon. **Condition:** the adapter may not accept `create`, `reset` or `rebind` before `decideSessions` goes through every completion receipt of a session that no current member uses. The hand-back record holds only intents that were open at begin, so after the human abandoned a `cleanup`, nothing else names its session. A live one goes into `mayStillRun` with its agent ID and is not archived. The confirmation of `abandon` already names that session if a receipt knows it (#2929).
 - **8b Spawn.** `swarm_spawn_member` through `member.spawn`; `spawn_refused` becomes main's `refused` with its reasons; the neutral Feed entry. Dev daemon.
 - **8c Apply and settings.** `policy.commit` with plan and `publish`, then `markPublished`; spawn policy and concurrency; an unconfirmed baseline commit. Dev daemon.
 - **8d Restore and Reconnect.** `workspace` and `rebind`. Restore first; Reconnect only if a session can be verified in the new Workspace.
