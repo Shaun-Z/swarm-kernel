@@ -108,6 +108,46 @@ The plugin allows Paseo 0.19.0 and later (`paseo-plugin.json`). I compared the p
 
 D2-1 and D2-3 can be written in parallel. D2-7 needs the constant on: it runs a worktree with that one-line change, which is never merged. The report names both tree hashes.
 
+### D2-2: the Driver loop
+
+Approved design (#2874, #2875). `server/primary/driver-loop.ts`, one loop for each switched Swarm, with its own Driver connection. It performs one effect at a time through the same step as the drain (`effect-step.ts`).
+
+| State | Meaning | Leaves it |
+| --- | --- | --- |
+| `connecting` | open, attach, finish recorded effects | after the first pass |
+| `running` | the last pass had no refusal | – |
+| `waiting` | a refusal that can pass, or a lost connection | by itself, after 1 s doubling to 30 s |
+| `blocked` | an intent with an unknown outcome, a changed fence, or a newer worker | tries again at the same pace; after `stale_worker` never |
+| `stopped` | the loop has ended and its connection is closed | `serve` |
+
+- **Visible reason.** `waiting` and `blocked` keep their reason and since when. The log gets one line for each change, not for each attempt.
+- **Start and stop.** Start only on a `stable`, `kernel_primary` fence without an open `release`. `quiesce` ends the loop before a hand-back or a Reset and waits until the kernel shows no attached Driver. The planner, the drain and Reset refuse while a loop runs. Plugin cleanup waits 5 s at most. A native call that still runs then keeps its marker, and the next worker settles it.
+- **Cost of idling.** While the kernel has nothing queued, a pass is one `swarm.status` request, at most every 5 s or on an event. It reads nothing from Paseo, so one idle minute costs **0 Paseo reads per member** and about 12 kernel requests per Swarm. While work is queued but cannot be leased (no free provider slot, or no session), each pass reads every bound session and its queue: 2 reads per member, every 2 to 5 s, so about 24 per member and minute.
+- **Lost connection.** `kernel_unavailable`, and `protocol_error` after a close without an answer, count the same: the outcome is unknown unless a lookup proves it. New work is refused and never goes to the native path.
+- **Retryable refusals.** A refusal after which the kernel offers the work again (message `queued`, intent `pending`) counts like a pause, in the loop and in the drain. Final for a message are only: session archived or gone, wrong labels, wrong provider, other Workspace, sender ended.
+
+**A send with an unknown outcome** does not stop the Swarm (`MessageExecutor.settleUnknown`, also used by the drain; rules from #2879 and #2949). This holds for `delivery` markers only. Intents keep blocking.
+
+1. **Read the kernel first** (`message.get`, Operator):
+
+   | Kernel state | What the worker does |
+   | --- | --- |
+   | `dispatching` | The attachment that leased the delivery reports `uncertain`. Any other attachment waits until the kernel moves the delivery. |
+   | `uncertain` | Under the attachment that leased the delivery, it reports `uncertain` again. The reply proves that the doubt is about this lease. `stale_lease` or `conflict`: read again. Under a later attachment the kernel refuses every such report with `epoch_advanced` (SPEC §14.2), so the worker reports nothing and goes to step 2. That is safe: no other effect could start while the marker was there, and the kernel ignores evidence for a lease that is no longer the open one. |
+   | `uncertain` after `stale_lease` | A human requeued the message and it then ran out of time. The kernel holds the doubt and takes no evidence for the old lease, so the marker is released without a lookup. |
+   | `handed_off`, `failed`, `expired` | Final. Release without a lookup. |
+   | `not_found` | Counts as final if the same Operator can still read the Swarm and its `driver_epoch` is not older than the marker's: the kernel removes only final messages. Otherwise the marker stays. |
+   | `queued`, `admitted` | Requeued, or given back by the kernel. Release; step 5 looks again before it sends. |
+
+   **Another Driver made the call** (adoption, or a new Driver credential): the kernel takes no evidence from the attached Driver, so it reports and reconciles nothing. Every state except `dispatching` releases the marker after step 2, also if the outcome was saved. The saved outcome stays in the journal. If it says `accepted` while the kernel says `uncertain`, D2-6 shows that next to the requeue button.
+
+2. **The native call is over.** In the same worker it has returned or thrown. Another worker must be superseded in the kernel's record, and the kernel must no longer show `dispatching`. No clock is involved.
+3. **Look it up in Paseo**, only in the session of the marker and only by queue ID and message ID. A failed lookup keeps the marker. If the message is there, the worker saves that proof and offers it with `driver.reconcile`. If the kernel does not answer `handed_off` and still shows `uncertain`, its record must name this attachment's `driver_epoch`. Then the evidence was ignored because the lease is closed, and the marker is released. The journal keeps "accepted". A lost connection only repeats the saved proof.
+4. **Release.** The attempt is on disk before the marker goes. Compaction keeps it until the kernel shows a final state.
+5. **Nothing is sent again by itself.** In the loop, a leased delivery with `outcome_unknown` can only be a human's requeue. It is looked up once more: if found, it is `handed_off` without a send; after a failed lookup it goes back unsent; otherwise it is sent once under the same delivery ID. A drain never sends it.
+
+**Residuals**, for `docs/limitations.md`: a superseded worker that still hangs inside a native call can deliver that one message late, even after a hand-back or a requeue. The worker asks the kernel directly before each send whether it is still in charge; the time between that answer and Paseo's call cannot be closed. One recipient with a full queue can delay messages to others by up to 30 s. After a plugin or daemon restart, delivery starts again when the app opens the plugin or an agent session runs.
+
 ### Sessions opened before the switch
 
 `memberPrompt` tells configured members to use native `send_agent_prompt` (`shared/research-team.ts:154` and `:160`), and the open hook names it as a fallback (`server/team-messenger.ts:143`). A session that keeps this wording can bypass the kernel after the switch.
