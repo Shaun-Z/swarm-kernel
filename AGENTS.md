@@ -51,6 +51,22 @@ All four must pass after the final edit of any kernel change. Cross checks of cr
 - The agent host is a shared Raspberry Pi (aarch64, 16 KiB pages, little free memory). `kernel/.cargo/config.toml` caps builds at 2 parallel jobs. Do not override it with `-j` or `CARGO_BUILD_JOBS` on this host. CI may raise it.
 - Iterate with `cargo check` and focused tests (`cargo test -p <crate> <filter>`). Announce long or release builds to the other members first; one target directory (`kernel/target/`) is shared and Cargo serializes concurrent builds on its lock.
 
+## Second build host (x86_64)
+
+The human provides a second, much faster Linux machine for kernel builds and tests. Its login, directory layout and limits are in the swarm's instructions, not in this repository. It is optional: without it, everything runs on the agent host.
+
+| Check | Where |
+|-------|-------|
+| Format, lint, focused tests, controls with old code, deliberate faults, repeated runs, the workspace suite while developing | Second host. Counts as a gate result |
+| Workspace suite, `e2e` and `durability` on the disk, once on the final tree of a merge | Agent host (aarch64) |
+| Release build of the binary that the plugin pins | Agent host |
+| Plugin type check, `npm test` and every test file that starts a real kernel from the plugin | Agent host |
+
+- Compare the tree hash on both hosts before a run. Report host, target, toolchain version and tree hash with each result.
+- Build with `CARGO_BUILD_JOBS=16` there; the limit of 2 jobs is for the agent host only.
+- A test that fails on one host only is a finding. Do not repeat it until it passes.
+- A fault that is caught only by a kernel that did not start, or by a timeout, does not count on either host.
+
 ## Safety policy
 
 - Every crate forbids `unsafe` (`unsafe_code = "forbid"` in the workspace lints). The single exception is one designated platform crate for OS FFI (for example Windows pipe ACLs and peer SIDs), where each `unsafe` block carries a `// SAFETY:` justification approved by the Lead.
@@ -71,7 +87,7 @@ Report every platform at one of these levels, with the evidence:
 | Built | A binary was linked for that target, not run. |
 | Unverified | None of the above. |
 
-Only `aarch64-unknown-linux-gnu` can reach Tested on this host. Never describe a platform above the level its evidence supports.
+Only `aarch64-unknown-linux-gnu` can reach Tested on the agent host. A full run on the second build host is evidence for `x86_64-unknown-linux-gnu` and never for aarch64. Never describe a platform above the level its evidence supports.
 
 CI (`.github/workflows/kernel.yml`, once the human enables it) counts as evidence only for the targets its jobs ran: a passing `test` job is Tested for that runner's target, a passing `cross-check` job is Checked for its `--target`. Cite the run. A skipped, cancelled or failed job is no evidence, and no runner implies anything about targets it did not run.
 
