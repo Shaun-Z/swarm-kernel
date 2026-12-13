@@ -1256,7 +1256,7 @@ impl ControlStore for MemoryStore {
         operation: OperationRecord,
     ) -> Result<(), StoreError> {
         self.write(points::COMMIT_POLICY, |t| {
-            commit_policy_in(t, policy, operation.at, operation.key.principal)?;
+            commit_policy_in(t, policy, operation.at, Some(operation.key.principal))?;
             record_operation(t, operation)
         })
     }
@@ -1336,7 +1336,7 @@ fn commit_policy_in(
     t: &mut Tables,
     policy: PolicyRecord,
     at: WallMs,
-    by: PrincipalRef,
+    by: Option<PrincipalRef>,
 ) -> Result<(), StoreError> {
     let current = t.policies.get(&policy.swarm).map_or(0, |p| p.revision);
     if current.checked_add(1) != Some(policy.revision) {
@@ -1349,7 +1349,9 @@ fn commit_policy_in(
         "policy.committed",
         format!("{} revision {}", policy.swarm, policy.revision),
     ));
-    t.shadow.committers.insert(policy.swarm, by);
+    if let Some(by) = by {
+        t.shadow.committers.insert(policy.swarm, by);
+    }
     t.policies.insert(policy.swarm, policy);
     Ok(())
 }
@@ -2202,6 +2204,7 @@ fn commit_lifecycle_in(t: &mut Tables, w: &LifecycleWrite) -> Result<(), StoreEr
             .as_ref()
             .map(|o| o.key.principal)
             .ok_or(StoreError::Conflict)?;
+        let by = (!w.keep_policy_committer).then_some(by);
         commit_policy_in(t, policy.clone(), w.at, by)?;
     }
     for event in &w.audit {

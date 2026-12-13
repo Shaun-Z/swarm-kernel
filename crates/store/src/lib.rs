@@ -1396,7 +1396,8 @@ impl ControlStore for SqliteStore {
             points::COMMIT_POLICY,
             points::POLICY_COMMIT,
             |tx, faults| {
-                commit_policy_in(tx, faults, &policy, operation.at, &operation.key.principal)?;
+                let by = Some(&operation.key.principal);
+                commit_policy_in(tx, faults, &policy, operation.at, by)?;
                 record_operation(tx, &operation)
             },
         )
@@ -1503,13 +1504,14 @@ pub(crate) fn apply_transitions(
 }
 
 /// The compare-and-set policy write of [`ControlStore::commit_policy`], inside a
-/// caller's transaction (also used by `member.terminate` `stop_all`).
+/// caller's transaction (also used by `member.terminate` `stop_all`). Without `by` the
+/// revision keeps the committer of the one it replaces.
 pub(crate) fn commit_policy_in(
     tx: &Transaction<'_>,
     faults: &dyn FaultInjector,
     policy: &PolicyRecord,
     at: WallMs,
-    by: &PrincipalRef,
+    by: Option<&PrincipalRef>,
 ) -> Result<(), StoreError> {
     let current: Option<i64> = tx
         .query_row(
@@ -1531,7 +1533,7 @@ pub(crate) fn commit_policy_in(
          ON CONFLICT (swarm_id) DO UPDATE SET revision = excluded.revision,
            digest = excluded.digest, policy_digest = excluded.policy_digest,
            policy = excluded.policy, committed_at = excluded.committed_at,
-           committed_by = excluded.committed_by",
+           committed_by = COALESCE(excluded.committed_by, policies.committed_by)",
         params![
             policy.swarm.to_string(),
             int(policy.revision)?,
@@ -1539,7 +1541,7 @@ pub(crate) fn commit_policy_in(
             policy.policy_digest,
             policy.policy,
             int(policy.committed_at.0)?,
-            principal(by)
+            by.map(principal)
         ],
     )
     .map_err(|e| sql_err(&e))?;

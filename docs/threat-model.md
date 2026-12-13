@@ -803,7 +803,7 @@ Interfaces reserved now (under `R1`–`R4`) so `v1` does not become multi-device
 - **Preconditions**: The audit record lacks `auth_method`; the gate accepts any successful baseline/mode change; the plugin can self-declare the method; a fallback path exists.
 - **Current Status in Plugin**: **N/A** today; phase-3 design only.
 - **Kernel Property Allocation**:
-  - **`v1 kernel` (phase 3)**: every Operator audit event records `auth_method` (`token` or `token+passphrase`); baseline and mode changes required for phase-3 evidence are refused with a token-only session; reports and provenance expose the method; the plugin cannot declare it. Token-only remains valid only for phase-2/shadow operations.
+  - **`v1 kernel` (phase 3)**: every Operator audit event records `auth_method` (`token` or `token+passphrase`); baseline and mode changes required for phase-3 evidence are refused with a token-only session; reports and provenance expose the method; the plugin cannot declare it. Token-only remains valid only for phase-2/shadow operations and for the methods that SPEC §12.4 lists as not gated. One of them is the Operator's `member.terminate` (`remove`, `stop_all`; ADR 261212-193000 §3): its operation and audit event record `token`, and the policy revision that `stop_all` writes keeps the committer of the revision it replaces, so it never makes an untrusted baseline trusted.
   - **Residual accepted under `R1`**: a same-UID attacker who replaces the kernel binary or the audit store can forge the method (ATK-019, ATK-008); the release SHA-256 and a non-agent-writable launch path are the mitigation, and OS isolation closes the rest.
 - **Conformance Vector Testable**: **Yes** (token-only phase-3 refusal, audit method, report provenance).
 - **Multi-Device Impact**: The method is part of the per-node audit and is replicated with it.
@@ -1042,6 +1042,9 @@ Interfaces reserved now (under `R1`–`R4`) so `v1` does not become multi-device
   single-use grant bound to the canonical `{method, params}`, consumed before the
   operation, audited as `token+passphrase`, no session. Token-only switch/downgrade
   is refused; a downgrade is visible and revokes the kernel-primary evidence.
+  Remove and Stop All are not behind this gate (ADR 261212-193000 §3): a stolen
+  operator token cannot move authority, but it can end every generated member
+  (ATK-039). Turning automatic spawning on again is gated (`policy.commit`).
   Residual: a same-UID process can replace the binary or insert a grant row (`R1`,
   ATK-019/020–025); OS isolation closes the rest.
 - **Human Decision**: **Decided** (ADR 261209-140000, `ee08764`): A — both directions are passphrase-gated, including the offline rollback escape hatch.
@@ -1128,11 +1131,20 @@ Interfaces reserved now (under `R1`–`R4`) so `v1` does not become multi-device
   does not undo the kernel revocation; one audit event per member plus a summary.
   Residual: native `send_agent_prompt` from a surviving native session remains a
   bypass (ATK-035); an archive failure is visible but the native session may still
-  exist; same-UID.
-- **Human Decision**: None.
-- **Phase-3 Closing Evidence**: Cascade/`stop_all`, configured target, non-ancestor,
-  self-target, queued/dispatching delivery states, bind/terminate interleavings in
-  both orders, archive failure, mutation retry.
+  exist; same-UID. `remove` and `stop_all` need only the operator token: whoever
+  holds it can end every generated member without a human present, which expires
+  their queued messages and cannot be undone. Configured members are not affected,
+  and automatic spawning can only be turned off this way. The audit event names the
+  caller and `auth_method: token`. A call that changes nothing still writes one
+  operation and one audit event, without a limit on their number.
+  `principal rotate` ends the use of a stolen token.
+- **Human Decision**: **Decided** (ADR 261212-193000 §3, 2026-12-12): `remove` and
+  `stop_all` run with the operator token alone, so that an emergency stop never waits
+  for a passphrase. The residual above is accepted.
+- **Phase-3 Closing Evidence**: Token-only `remove`/`stop_all` recorded as `token` with
+  an unused grant left unconsumed, the kept policy committer, cascade/`stop_all`,
+  configured target, non-ancestor, self-target, queued/dispatching delivery states,
+  bind/terminate interleavings in both orders, archive failure, mutation retry.
 
 #### `ATK-040`: Admission deadline `never_bound` and cap release
 - **Risk**: Medium.

@@ -224,7 +224,6 @@ pub fn gate_kind(method: &str) -> Option<GateKind> {
         | "shadow.window.close"
         | "shadow.window.discard"
         | "member.approve"
-        | "member.terminate"
         | "placement.change"
         | "intent.resolve"
         | "swarm.mode.begin" => Some(GateKind::Operation),
@@ -249,14 +248,11 @@ pub fn needs_grant(
         return true;
     }
     let switched = authority.is_some_and(|a| a.is_kernel() || a.is_managed_native());
-    // `member.terminate` reaches the gate only as an operator call (`remove`,
-    // `stop_all`); scope `one` is a driver call.
     let always = matches!(
         method,
         "policy.commit"
             | "delivery.resolve"
             | "member.approve"
-            | "member.terminate"
             | "placement.change"
             | "intent.resolve"
     );
@@ -469,9 +465,15 @@ mod tests {
             ("shadow.stages", Some(&native), false, false),
             ("message.list", Some(&kernel), true, false),
             ("driver.attach", Some(&kernel), true, false),
+            // Remove and Stop All run with the token alone (§14.6).
+            ("member.terminate", Some(&kernel), false, false),
+            ("member.terminate", Some(&kernel), true, false),
+            ("member.terminate", Some(&managed), true, false),
+            ("member.approve", Some(&kernel), false, true),
         ] {
             assert_eq!(needs_grant(method, a, pass), want, "{method} {pass}");
         }
+        assert_eq!(gate_kind("member.terminate"), None);
         assert_eq!(gate_kind("shadow.windows"), Some(GateKind::Read));
         assert_eq!(gate_kind("shadow.window.close"), Some(GateKind::Operation));
     }

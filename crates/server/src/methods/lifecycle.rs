@@ -884,6 +884,7 @@ impl<S: Store> Service<S> {
         {
             policy_revision = policy.revision;
             write.policy = Some(policy);
+            write.keep_policy_committer = true;
         }
         let result = to_object(&MemberTerminateResult {
             terminated: settled.terminated,
@@ -894,11 +895,13 @@ impl<S: Store> Service<S> {
         write.audit.push(audit(
             "member.terminate",
             format!(
-                "scope {scope} target {} terminated {} by {by} lineage_revision {} policy_revision {policy_revision}",
+                "scope {scope} target {} terminated {} by {by} auth_method {} \
+                 lineage_revision {} policy_revision {policy_revision}",
                 p.target_member_id
                     .as_ref()
                     .map_or_else(|| "-".to_owned(), |t| t.0.to_string()),
                 targets.len(),
+                self.auth.map_or("-", |a| a.method.as_str()),
                 write.lineage_revision
             ),
         ));

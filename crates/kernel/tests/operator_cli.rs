@@ -374,6 +374,17 @@ mod tests {
                 "{b}"
             );
         }
+        // Remove and Stop All need no grant (SPEC §14.6), so none can be approved.
+        for scope in ["remove", "stop_all"] {
+            let mut params = json!({"swarm_id": SWARM, "scope": scope, "operation_id": "op-x"});
+            if scope == "remove" {
+                params["target_member_id"] = json!("kid");
+            }
+            let stop = json!({"format": 1, "operator": OP, "kind": "operation",
+                "method": "member.terminate", "params": params});
+            let refused = operator::parse_request(stop.to_string().as_bytes()).unwrap_err();
+            assert!(refused.contains("not a gated method"), "{refused}");
+        }
         let dup = format!(
             r#"{{"format":1,"format":1,"operator":"{OP}","kind":"read","method":"shadow.report","params":{{"swarm_id":"{SWARM}"}}}}"#
         );

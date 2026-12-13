@@ -657,8 +657,13 @@ mod tests {
                     "grandkid": {"state": "terminated", "terminated_reason": "stop_all"}
                 },
                 "proposals_by_member": {"p1": ["superseded"], "kid3": []},
+                // The token is enough: the grant for this request is not used (P3-29).
                 "operation_auth": [{"caller": "operator", "method": "member.terminate",
-                    "operation_id": "op-stop", "auth_method": "token+passphrase", "grant_id": G1}]
+                    "operation_id": "op-stop", "auth_method": "token", "grant_id": null}],
+                "grants": {G1: {"exists": true, "consumed": false}},
+                "audit_counts": {"operator.grant.consumed": 0},
+                "audit_details": {"member.terminate": {"count": 1,
+                    "includes": [" auth_method token "]}}
             }),
         );
     }

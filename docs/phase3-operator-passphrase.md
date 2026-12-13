@@ -191,7 +191,7 @@ Grant contents and rules:
   - For a Swarm in `kernel_primary` or a later mode, and for the mode switch itself, every gated method needs a grant, whichever operator calls it. An operator without a passphrase cannot perform these operations (ATK-025).
   - For `off` and `shadow` Swarms, gating applies only to operators that have a passphrase row. Operators without one behave exactly as today, so tests, phase-2 deployments and automation are unchanged.
   - Token-only operations record `auth_method: "token"` and never count as phase-3 evidence.
-- **Gated methods:** `swarm.register`, `policy.commit`, `delivery.resolve`, `shadow.window.open`, `shadow.window.close`, `shadow.window.discard`, the reads `shadow.report.*` and `shadow.stage.*`, and the future mode switch. The Lead should confirm this list against SPEC §7.
+- **Gated methods:** `swarm.register`, `policy.commit`, `delivery.resolve`, `shadow.window.open`, `shadow.window.close`, `shadow.window.discard`, the reads `shadow.report.*` and `shadow.stage.*`, and the future mode switch. SPEC §12.4 holds the current list. `member.terminate` with scope `remove` or `stop_all` was on it for `kernel_primary` Swarms and was removed by ADR 261212-193000 §3: the Operator token alone is enough, and the operation and its audit event record `auth_method: "token"`.
 - **Check order:**
   1. Role authorization (§7).
   2. Grant lookup.

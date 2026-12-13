@@ -558,7 +558,8 @@ pub(crate) fn commit_in(
             .as_ref()
             .map(|o| o.key.principal)
             .ok_or(StoreError::Conflict)?;
-        commit_policy_in(tx, faults, policy, w.at, &by)?;
+        let by = (!w.keep_policy_committer).then_some(&by);
+        commit_policy_in(tx, faults, policy, w.at, by)?;
     }
     for event in &w.audit {
         push_audit(

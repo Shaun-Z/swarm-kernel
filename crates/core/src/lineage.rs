@@ -665,6 +665,9 @@ pub struct LifecycleWrite {
     pub session: Option<crate::traits::SessionRecord>,
     /// A policy revision (`stop_all`): must be the current revision + 1.
     pub policy: Option<crate::traits::PolicyRecord>,
+    /// Keep the committer of the current revision for `policy`. Stop All runs with the
+    /// token alone, so its revision must not count as one its caller approved (§14.6).
+    pub keep_policy_committer: bool,
     pub launch: Option<ApprovedLaunch>,
     pub placement: Option<PlacementWrite>,
     pub audit: Vec<crate::traits::AuditEvent>,
@@ -685,6 +688,7 @@ impl LifecycleWrite {
             deliveries: Vec::new(),
             session: None,
             policy: None,
+            keep_policy_committer: false,
             launch: None,
             placement: None,
             audit: Vec::new(),

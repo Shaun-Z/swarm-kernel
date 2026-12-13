@@ -164,7 +164,7 @@ Result: `{"proposal": <proposal view>}`.
 There are two principal forms:
 
 - **Driver, attesting the actor's session:** `scope: "one"`.
-- **Operator:** `scope: "remove"` or `"stop_all"`, passphrase-gated on `kernel_primary`.
+- **Operator:** `scope: "remove"` or `"stop_all"`, with the Operator token alone (ADR 261212-193000 §3; earlier drafts gated them).
 
 ```json
 { "swarm_id": "swarm_…", "actor": {"session_id": "sess_…", "epoch": 3},
@@ -268,10 +268,10 @@ Each changed delivery writes one audit event. A large cascade writes one summary
 | `member.approve` | Operator | Yes: the Lead's recommendation, pending the human's decision (#901) |
 | `member.reject` | Operator | No (§3.3) |
 | `member.terminate` `one` | Driver, attesting the actor | No |
-| `member.terminate` `remove`, `stop_all` | Operator | Yes |
+| `member.terminate` `remove`, `stop_all` | Operator | No: they only take authority away (ADR 261212-193000 §3) |
 | `lineage.get`, `member.proposals` | Operator, Driver | No |
 
-- **Audit.** Each gated call records `auth_method` and `grant_id`.
+- **Audit.** Each gated call records `auth_method` and `grant_id`. An operator's `member.terminate` records `auth_method: token`. The policy revision that `stop_all` writes keeps the committer of the revision it replaces, so it never makes an untrusted baseline trusted.
 - **`off` and `shadow` Swarms.** These methods are not used; the native path decides. Whether the methods are callable before the switch is a Lead decision (§7).
 
 ## 5. Store
@@ -366,7 +366,7 @@ Core and server, on both stores:
 1. **Spawn.** Admitted with no reasons; pending with each single reason; identical repeat → the same proposal; a different repeat → `proposal_exists`; `member_exists`; delegation beyond any chain link → `delegation_exceeds`; a non-live chain link → `not_live`; an unknown or stale parent session → `not_live`.
 2. **Spawn policy from kernel state.** Count counts `admitted` + `active` only; depth from the chain; provider allow-list; rate window on a fake clock, including that manual approvals don't count; absent `spawn_policy` → every spawn pending.
 3. **Approve.** A digest mismatch → `digest_differs`; closed proposals → `proposal_closed`; a parent that changed or died → `forbidden`; `member_id` taken → `superseded` + `member_exists`; hard limits → `busy`; reasons ignored; a gated `kernel_primary` call without a grant → `forbidden`/`approval_required`; `auth_method` recorded.
-4. **Terminate.** Descendant cascade across policy → lineage → lineage; `stop_all` covers all lineage and no configured member; `configured_target`; `not_ancestor`; `self_target`; an unknown or terminated target → `not_found`; `remove`/`stop_all` refused for a Driver and gated for an Operator; pending proposals of a terminated parent → `superseded`.
+4. **Terminate.** Descendant cascade across policy → lineage → lineage; `stop_all` covers all lineage and no configured member; `configured_target`; `not_ancestor`; `self_target`; an unknown or terminated target → `not_found`; `remove`/`stop_all` refused for a Driver and allowed for an Operator with the token alone, recorded as `token`, with an unused grant left unconsumed; pending proposals of a terminated parent → `superseded`.
 5. **Deliveries on termination.** `queued` → `expired` (`uncertain` when `outcome_unknown`), reason `member_terminated`, in both directions; `dispatching` → `uncertain`; queue counters released; audit counts.
 6. **Bind.** An `admitted` member binds → `active` and the revision rises; a terminated or unknown member → `not_found`; bind and terminate interleavings in both orders; admission-deadline expiry → `never_bound`.
 7. **Recipient liveness.** A send to `admitted` or `terminated` → `not_found`; to an `active` member without a current session → queued.
@@ -375,7 +375,7 @@ Core and server, on both stores:
 10. **Switch import.** Live generated members become lineage; a parentless member blocks the switch; the policy digest changes; the operation is gated.
 11. **Durability.** Lineage, proposals and history survive a restart; the tick-driven expiries resume after a restart.
 12. **Separation** (#900 item 2, #901 items 2–3). No authoritative path calls the shadow comparator or reads shadow tables or facts:
-    - Terminate `remove`/`stop_all` requires a gated Operator, never "allow with no principal" (compare.rs `terminate`).
+    - Terminate `remove`/`stop_all` requires an Operator, never "allow with no principal" (compare.rs `terminate`).
     - Approval checks the approver, the stored-proposal digest and current authorization, never "allow if a proposal is pending" (compare.rs `spawn_approval`).
     - Drain and expiry decide from kernel delivery state and the kernel clock, never from plugin-reported `cap`/`running`/`position`/`now_ms`.
     - An Observer principal calling any member method gets `forbidden`. Its facts never change liveness or lineage, enforced by a test that submits contrary facts and checks the authoritative decision is unchanged.

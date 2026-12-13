@@ -27,7 +27,6 @@ fn operation_id(params: &Params) -> Option<&OperationId> {
         Params::ShadowWindowClose(p) => Some(&p.operation_id.0),
         Params::ShadowWindowDiscard(p) => Some(&p.operation_id.0),
         Params::MemberApprove(p) => Some(&p.operation_id.0),
-        Params::MemberTerminate(p) => Some(&p.operation_id.0),
         Params::PlacementChange(p) => Some(&p.operation_id.0),
         Params::IntentResolve(p) => Some(&p.operation_id.0),
         Params::SwarmModeBegin(p) => Some(&p.operation_id.0),
@@ -69,7 +68,8 @@ impl<S: Store> Service<S> {
 
     /// SPEC §12.4 "When a request needs a grant". Sets `self.auth` for the
     /// request's operation record: `token` when a gated method needed no grant,
-    /// `token+passphrase` with the grant when it used one.
+    /// `token+passphrase` with the grant when it used one. `member.terminate` is not
+    /// gated, but it changes a `kernel` Swarm, so it records `token` too (§14.6).
     pub(crate) fn operator_gate(
         &mut self,
         caller: &Caller,
@@ -80,7 +80,14 @@ impl<S: Store> Service<S> {
         let PrincipalRef::Operator(operator) = caller.principal else {
             return Ok(());
         };
+        let token = Some(Auth {
+            method: AuthMethod::Token,
+            grant: None,
+        });
         let Some(kind) = gate_kind(method.as_str()) else {
+            if method == Method::MemberTerminate {
+                self.auth = token;
+            }
             return Ok(());
         };
         let named = self.gated_swarm(caller, params)?;
@@ -91,10 +98,7 @@ impl<S: Store> Service<S> {
             has_passphrase,
         ) {
             if kind == GateKind::Operation {
-                self.auth = Some(Auth {
-                    method: AuthMethod::Token,
-                    grant: None,
-                });
+                self.auth = token;
             }
             return Ok(());
         }
