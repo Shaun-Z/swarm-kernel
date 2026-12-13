@@ -1124,8 +1124,9 @@ Interfaces reserved now (under `R1`–`R4`) so `v1` does not become multi-device
 - **Proposed Mitigation / Residual**: The actor session must be current; the target
   must be a non-terminated lineage member (configured target forbidden); the actor is
   authorized (Orchestrator or an ancestor with `swarm.spawn`); target and descendants
-  are terminated in one transaction; `queued` deliveries become `failed`
-  `member_terminated`, `dispatching` becomes `uncertain`, `uncertain`/terminal stay;
+  are terminated in one transaction; `queued` deliveries become `expired` with reason
+  `member_terminated` (`uncertain` when an earlier outcome is unknown), `dispatching`
+  becomes `uncertain`, `uncertain`/terminal stay;
   pending proposals with a terminated parent are superseded; the single writer
   serializes bind/terminate and each transaction re-reads state; an archive failure
   does not undo the kernel revocation; one audit event per member plus a summary.
