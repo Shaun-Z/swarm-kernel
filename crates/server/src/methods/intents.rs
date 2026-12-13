@@ -586,10 +586,16 @@ impl<S: Store> Service<S> {
 
     // ------------------------------------------------------------ driver.reconcile
 
-    /// The `intents` evidence of `driver.reconcile` (SPEC §14.7): applied only to a
-    /// `dispatching` intent of a `kernel` Swarm the caller's connection is attached
-    /// to, leased at the current `driver_epoch` with the entry's `lease_epoch`;
-    /// other entries are ignored. One transaction per Swarm, after the deliveries.
+    /// The `intents` evidence of `driver.reconcile` (SPEC §14.7): applied only for a
+    /// `kernel` Swarm the caller's connection is attached to, and only with the
+    /// intent's current `lease_epoch`, to
+    ///
+    /// - a `dispatching` intent leased at the current `driver_epoch`;
+    /// - an `uncertain` one, whatever `driver_epoch` and Driver leased it: a lost
+    ///   connection has already lapsed the lease when the Driver reconnects. Every
+    ///   new lease raises `lease_epoch`, so a matching one names the lapsed lease.
+    ///
+    /// Other entries are ignored. One transaction per Swarm, after the deliveries.
     pub(crate) fn reconcile_intents(
         &mut self,
         caller: &Caller,
@@ -606,9 +612,13 @@ impl<S: Store> Service<S> {
             let Ok(epoch) = self.check_attached(caller, &record) else {
                 continue;
             };
-            let live = i.state == IntentState::Dispatching
-                && i.lease_epoch == e.lease_epoch.get()
-                && i.lease.map(|l| l.driver_epoch) == Some(epoch);
+            let live = i.lease_epoch == e.lease_epoch.get()
+                && match i.state {
+                    IntentState::Dispatching => i.lease.map(|l| l.driver_epoch) == Some(epoch),
+                    // Only a Driver that can lease intents can have evidence for one.
+                    IntentState::Uncertain => caller.lifecycle,
+                    _ => false,
+                };
             let entry = by_swarm
                 .entry(i.swarm)
                 .or_insert_with(|| (record, Vec::new()));
@@ -619,6 +629,7 @@ impl<S: Store> Service<S> {
         }
         for (swarm, (record, items)) in by_swarm {
             let mut write = LifecycleWrite::new(swarm, now, record.lineage_revision);
+            let mut ended: Vec<IntentId> = Vec::new();
             for (i, evidence) in items {
                 let next = match evidence {
                     IntentEvidence::Done
@@ -639,6 +650,13 @@ impl<S: Store> Service<S> {
                         continue;
                     }
                     IntentEvidence::Refused => settle(&i, IntentState::Failed, None, now),
+                    // `not_attempted` speaks for this lease only, `unknown` for none:
+                    // the outcome stays unknown, and only the operator can retry.
+                    IntentEvidence::NotAttempted | IntentEvidence::Unknown
+                        if i.state == IntentState::Uncertain =>
+                    {
+                        continue;
+                    }
                     IntentEvidence::NotAttempted => {
                         let mut next = i.clone();
                         next.state = IntentState::Pending;
@@ -653,12 +671,15 @@ impl<S: Store> Service<S> {
                         i.intent_id, i.kind, i.lease_epoch, next.state
                     ),
                 ));
-                let id = i.intent_id;
+                ended.push(i.intent_id);
                 write.intents.push(upsert(next, &i));
-                self.intent_leases.remove(&id);
             }
             if !write.intents.is_empty() || !write.audit.is_empty() {
                 self.commit_intents(write)?;
+            }
+            // Only now: a lease whose evidence was not stored still has to lapse.
+            for id in ended {
+                self.intent_leases.remove(&id);
             }
         }
         Ok(())
