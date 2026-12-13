@@ -35,13 +35,14 @@ use crate::wire::{DriverBinding, GrantWire, MessageIdWire, PolicyWire, SessionRe
 //   approve, member.reset, placement.change, a policy.commit plan).
 // - L <= MAX_LINEAGE (256): checked at every member addition (spawn, approve, the
 //   to: kernel import).
-// - Every member addition and counted issuance requires X <= EXEMPT_INTENT_GATE - 1
-//   (511) before the operation (`exempt_gate_closed`).
-// - Exempt intents arise in exactly two ways. A `cleanup` (termination, removal
-//   from the policy, bind supersession or expiry) settles one open create/reset/rebind that may have run
-//   (dispatching, uncertain, or pending with `outcome_unknown`) and replaces it: T and
-//   L stay the same. An `archive` belongs to a generation terminated in the same
-//   write, at most one per generation: T + 1 and L - 1.
+// - Every spawn, approval and counted issuance requires X <= EXEMPT_INTENT_GATE - 1
+//   (511) before the operation (`exempt_gate_closed`). The import needs no such
+//   check: its commit ends every open intent, so T = 0 and L <= 256 after it.
+// - Exempt intents arise in exactly two ways. A `cleanup` (termination, removal from
+//   the policy, bind supersession or expiry) settles one open create/reset/rebind that
+//   may have run (dispatching, uncertain, or pending with `outcome_unknown`) and
+//   replaces it: T and L stay the same. An `archive` belongs to a generation
+//   terminated in the same write, at most one per generation: T + 1 and L - 1.
 // - Everything else settles intents or terminates members: T or L only decreases.
 //
 // Invariant: T + L <= 1,024 + 511 + 256 = 1,791. While X <= 511, T <= 1,535 and
@@ -55,9 +56,8 @@ use crate::wire::{DriverBinding, GrantWire, MessageIdWire, PolicyWire, SessionRe
 // begin (F = T_b, all of them, terminal or not by the commit), plus every intent
 // issued during the drain: K cleanups and A archives. Admission is closed during the
 // drain, so a cleanup can only convert a frozen create/reset/rebind, once (a cleanup
-// is not bind-completing): K <= C_b <= 1,024, and the converted intent
-// appears twice (the failed original and its cleanup). Archives belong to members
-// live at begin: A <= L_b. So entries <= (T_b + L_b) + C_b <= 1,791 + 1,024 = 2,815.
+// is not bind-completing): K <= C_b <= 1,024, and the converted intent appears twice
+// (the failed original and its cleanup). Archives belong to members live at begin: A <= L_b. So entries <= (T_b + L_b) + C_b <= 1,791 + 1,024 = 2,815.
 // This cap rests only on the counted cap and the gate (Lead ruling #1527).
 //
 // One member can hold several intents that may have run (an `uncertain` one does not

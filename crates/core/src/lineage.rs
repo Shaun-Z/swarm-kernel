@@ -49,10 +49,10 @@ pub const MAX_INTENTS_PER_MEMBER: usize = 8;
 /// Non-terminal intents per Swarm (same exemption).
 pub const MAX_INTENTS_PER_SWARM: usize = 1024;
 /// Open cap-exempt intents (every `cleanup`, and the `archive` of a termination, in any
-/// non-terminal state) at which every operation that adds a member
-/// or issues a counted intent answers `busy` (Lead rulings #1510, #1516). Terminations,
-/// binds, reports, resolutions and the drain stay unrefusable. The bounds this gate
-/// gives are derived next to `MAX_HANDBACK_INTENTS` in `swarm_kernel_proto::handback`.
+/// non-terminal state) at which every spawn, approval and counted issuance answers
+/// `busy` (Lead rulings #1510, #1516). Terminations, binds, reports, resolutions, the
+/// drain and a switch to `kernel` stay unrefusable. The bounds this gate gives are
+/// derived next to `MAX_HANDBACK_INTENTS` in `swarm_kernel_proto::handback`.
 pub const EXEMPT_INTENT_GATE: usize = 512;
 
 /// Whether the open cap-exempt intents among `intents` reached [`EXEMPT_INTENT_GATE`].

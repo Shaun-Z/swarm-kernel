@@ -19,10 +19,9 @@ use swarm_kernel_core::ids::{
     DriverId, Epoch, MemberId, OperatorId, RoleId, SessionId, SwarmId, TransitionId,
 };
 use swarm_kernel_core::lineage::{
-    LifecycleWrite, LineageMember, LineageState, PlacementWrite, TerminationReason,
-};
-use swarm_kernel_core::lineage::{
-    MAX_EFFECTIVE, MAX_LINEAGE, MAX_LINEAGE_DEPTH, MAX_LINEAGE_GRANTS_BYTES, exempt_gate_closed,
+    IntentState, LifecycleWrite, LineageMember, LineageState, MAX_EFFECTIVE, MAX_LINEAGE,
+    MAX_LINEAGE_DEPTH, MAX_LINEAGE_GRANTS_BYTES, PlacementWrite, SettlementReason,
+    TerminationReason,
 };
 use swarm_kernel_core::traits::{PolicyRecord, PrincipalRef, SessionRecord, WallMs};
 use swarm_kernel_proto::authority::{
@@ -35,6 +34,7 @@ use swarm_kernel_proto::text::{Str, Uint53};
 use swarm_kernel_proto::wire::{MemberWire, PolicyWire};
 
 use super::Outcome;
+use super::intents::{settle, upsert};
 use super::lifecycle::session_wire;
 use crate::caller::Caller;
 use crate::service::{Service, Store, audit, invalid, not_found, to_object};
@@ -189,10 +189,8 @@ impl<S: Store> Service<S> {
         {
             return Err(self.busy());
         }
-        // Imports add members: the exempt-intent gate applies (Lead ruling #1516).
-        if !import.is_empty() && exempt_gate_closed(&self.store.open_intents(&swarm)?) {
-            return Err(self.busy());
-        }
+        // No exempt-intent gate here or at the commit: every open intent is of an
+        // earlier kernel period, and the commit ends it (Lead ruling #2594).
         let resulting_digest = resulting.digest().map_err(|_| KernelError::Internal)?;
         if &resulting_digest != k.resulting_policy_digest {
             return Err(refused(Reason::DigestDiffers));
@@ -439,7 +437,8 @@ impl<S: Store> Service<S> {
     /// `swarm.mode.commit` (SPEC §14.9). Toward `kernel`: the recorded settlement
     /// must match the begin manifest; then one transaction commits the policy
     /// without the imported members, retires every earlier lineage generation
-    /// (`switch_retired`), imports the members as new generations, binds the given
+    /// (`switch_retired`), ends every open intent of an earlier kernel period
+    /// (`switch_abandoned`), imports the members as new generations, binds the given
     /// sessions, sets the placement, raises `mode_revision` and `driver_epoch`, closes
     /// any open shadow window and closes the transition.
     pub(crate) fn swarm_mode_commit(
@@ -524,11 +523,6 @@ impl<S: Store> Service<S> {
             self.check_switch_driver(&detail.principal, &b.driver_id.0)?;
         }
         let depths = import_depths(&policy).ok_or(KernelError::CorruptStore)?;
-        // Imports add members: the exempt-intent gate is checked again at commit
-        // (Lead ruling #1516; intents may have changed since begin).
-        if !imported.is_empty() && exempt_gate_closed(&self.store.open_intents(&swarm)?) {
-            return Err(self.busy());
-        }
         // The transaction.
         let now = self.now();
         let by = Self::who(caller);
@@ -558,6 +552,26 @@ impl<S: Store> Service<S> {
         // Deliveries of retired members that are neither kept nor imported lose
         // authorization (deny by default; none normally exist on a native Swarm).
         let mut settled: BTreeMap<(SettledKind, String, Option<String>), u64> = BTreeMap::new();
+        // Every open intent is of an earlier kernel period: a `native` Swarm issues
+        // none, and this commit has issued none yet. The hand-back gave them to the
+        // native host, so they end without a `cleanup` (SPEC §14.9, Lead ruling #2594).
+        let old = self.store.open_intents(&swarm)?;
+        let abandoned = SettlementReason::SwitchAbandoned;
+        for i in &old {
+            let mut next = settle(i, IntentState::Failed, Some(abandoned), now);
+            next.outcome_unknown |= i.state == IntentState::Dispatching;
+            write.intents.push(upsert(next, i));
+        }
+        if !old.is_empty() {
+            settled.insert(
+                (
+                    SettledKind::Intent,
+                    IntentState::Failed.as_str().to_owned(),
+                    Some(abandoned.as_str().to_owned()),
+                ),
+                u64::try_from(old.len()).map_err(|_| KernelError::Internal)?,
+            );
+        }
         let gone: BTreeSet<&MemberId> = retired
             .iter()
             .filter(|id| {
@@ -716,7 +730,7 @@ impl<S: Store> Service<S> {
                 "transition {} to kernel by {by} auth_method {} grant {} mode_revision {mode_revision} \
                  policy_revision {policy_revision} lineage_revision {} placement_revision {} \
                  driver_epoch {driver_epoch} manifest {} count {count} settled {:?} \
-                 imported {} retired {} sessions {} confirmed [{}] control_revision {} worker {} \
+                 imported {} retired {} ended_intents {} sessions {} confirmed [{}] control_revision {} worker {} \
                  closed_at {} quiesced {}",
                 p.transition_id.0,
                 detail.record.auth_method.map_or("-", |a| a.as_str()),
@@ -729,6 +743,7 @@ impl<S: Store> Service<S> {
                 dispositions,
                 imported.len(),
                 retired.len(),
+                old.len(),
                 sessions.len(),
                 confirmed.join(","),
                 begin.host.control_revision.get(),

@@ -514,29 +514,16 @@ mod tests {
         )
     }
 
-    /// The import adds members, so the exempt-intent gate applies to the `to: kernel`
-    /// begin (Lead ruling #1516): `busy` at 512 open exempt intents (the grant is
-    /// consumed), admitted at 511 and committed. The commit re-checks the gate; on a
-    /// `native` Swarm no method can raise the count between begin and commit, so that
-    /// re-check is defensive.
+    /// Open exempt intents never refuse a switch to `kernel` with an import, however
+    /// many there are: they are of an earlier kernel period, and the commit ends all of
+    /// them (Lead ruling #2594, which replaces the import part of #1516).
     #[test]
-    fn the_exempt_gate_applies_to_the_import() {
+    fn old_exempt_intents_never_refuse_the_import() {
         let items = manifest();
         let m = manifest_of(&items);
-        let closed = begin_params("op-closed", json!(["kid"]), &m, 2);
-        let mut f = fixture();
-        f["intents"] = exempt_intents(512);
-        grant(&mut f, "operator", &closed);
-        run(
-            json!({"fixture": f, "steps": [step("b", "operator", "swarm.mode.begin", closed)]}),
-            json!({
-                "step_expectations": [{"name": "b", "error_code": "busy"}],
-                "authority": {SWARM: {"authority": "native", "mode_revision": 0}}
-            }),
-        );
         let open = begin_params("op-b", json!(["kid"]), &m, 2);
         let mut f = fixture();
-        f["intents"] = exempt_intents(511);
+        f["intents"] = exempt_intents(600);
         grant(&mut f, "operator", &open);
         run(
             json!({"fixture": f, "steps": [
@@ -547,7 +534,9 @@ mod tests {
             json!({
                 "step_expectations": [
                     {"name": "b", "result_has": ["transition_id"]},
-                    {"name": "c", "result_fields": {"mode_revision": 1}}
+                    {"name": "c", "result_fields": {"mode_revision": 1, "settled": [
+                        {"kind": "intent", "state": "failed", "reason": "switch_abandoned",
+                            "count": 600}]}}
                 ],
                 "authority": {SWARM: {"authority": "kernel", "mode_revision": 1}},
                 "lineage": {"kid": {"state": "active", "generation": 1}}

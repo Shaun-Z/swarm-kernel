@@ -688,6 +688,10 @@ impl<S: Store> Service<S> {
                 }
                 let mut next = i.clone();
                 next.state = IntentState::Pending;
+                // A new lifetime, except where the admission deadline decides (§14.4).
+                if i.kind != IntentKind::Create || i.generation.is_none() {
+                    next.expires_at = after(now, i.kind.ttl_ms());
+                }
                 next
             }
         };
