@@ -1,8 +1,8 @@
 # D2: from the merged switch code to the first switched Swarm
 
-**Status: Proposed; §7 waits for the human.**
+**Status: accepted (2026-12-12, ADR 261212-193000).** Messages first (Q5), the recommended options of Q1a, Q1b and Q2, and Remove and Stop All without a passphrase (P3-29). Q3, Q4 and Q6 still wait for the human. No Swarm is approved for a switch.
 
-Design note for P3-16 D2, on `com-kernel` 106d22b. It proposes slices; nothing here is implemented. ADR 261209-140000, 261211-040000 and 261212-104500 are fixed inputs.
+Design note for P3-16 D2, on `com-kernel` 106d22b. It proposes slices; nothing here is implemented. ADR 261209-140000, 261211-040000, 261212-104500 and 261212-193000 are fixed inputs.
 
 Evidence labels: **read** = read in code, not run. **assumed** = expected, not checked. Paseo daemon facts were read in the installed daemon **0.21.0** and compared with the published packages 0.19.0, 0.19.3, 0.20.0 and 0.20.3 (§3). Paseo `.js` paths below are relative to its `dist/server/server/` directory, shortened to the file name where it is unique.
 
@@ -17,7 +17,7 @@ D1 can switch a Swarm to the kernel and back. Nothing exists for the time in bet
 
 The collected list does not contain this work. It is the largest part of D2.
 
-## 2. Recommendation: switch messages first
+## 2. Decision: switch messages first
 
 Two stages. Stage 1 is the smallest Swarm that can work a day under the kernel. Every other managed action is refused with one clear sentence: "Hand this Swarm back to Paseo first." Going back stays possible, so no action is lost, only slower.
 
@@ -29,7 +29,7 @@ Two stages. Stage 1 is the smallest Swarm that can work a day under the kernel. 
 
 Stage 1 accepts a Swarm only if every imported generated member has a live session. Otherwise the kernel would end that member as `never_bound` after 15 minutes, and stage 1 cannot create its session.
 
-**Stage 1 narrows an accepted ADR.** ADR 261209-140000 §1 puts spawn, approval, termination and the policy commit of Apply under the kernel for every `kernel_primary` Swarm. Stage 1 leaves spawn, approval and Apply out, for the trial Swarm only. That needs the human's decision and a new ADR. Phase 3 is closed only after stage 2.
+**Stage 1 narrows an accepted ADR.** ADR 261209-140000 §1 puts spawn, approval, termination and the policy commit of Apply under the kernel for every `kernel_primary` Swarm. Stage 1 leaves spawn, approval and Apply out, for the trial Swarm only. The human decided this in ADR 261212-193000. Phase 3 is closed only after stage 2.
 
 **What it costs on the trial Swarm:**
 
@@ -38,9 +38,9 @@ Stage 1 accepts a Swarm only if every imported generated member has a live sessi
 | Apply; spawn policy or concurrency | 2 passphrase entries and 2 drains (hand back, switch again) | 1 passphrase entry, no drain |
 | Reset | 2 entries and 2 drains | none; the first Reset of an imported session needs 1 entry |
 | Spawn | not while the kernel is in charge | none inside the spawn policy; outside it the request is refused |
-| Remove, Stop All | 1 entry | 1 entry |
+| Remove, Stop All | none (P3-29) | none (P3-29) |
 
-The alternative is one stage with everything. It avoids the extra hand-backs but roughly doubles the work before the first real evidence. **This is a question for the human (Q5).** D2-1 and D2-3 are needed either way.
+The alternative is one stage with everything. It avoids the extra hand-backs but roughly doubles the work before the first real evidence. The human chose messages first (Q5). D2-1 and D2-3 are needed either way.
 
 ## 3. What the Paseo adapters can prove
 
@@ -118,7 +118,13 @@ D2-1 and D2-3 can be written in parallel. D2-7 needs the constant on: it runs a 
 - **After a hand-back.** The same reload once `finish` has succeeded; the hook then adds today's text again. A session that missed it keeps using only `team_send_message`, which works on the native path too, so this direction is harmless. It is listed all the same.
 - **Limit.** This is an instruction, not a lock. Native sends stay possible, and the Feed still detects them only as best effort (ADR 261209-140000 §8).
 
-The reload changes a session without changing who is bound to it, so I propose that it needs no kernel intent. It runs under the same effect permit as a send. **The Lead should confirm this.**
+The reload changes a session without changing who is bound to it, so it needs no kernel intent (Lead ruling #2740), if all of these hold:
+
+1. The agent ID is the same, and the member is still bound to it under the current session epoch. This is checked directly before the reload.
+2. Only the text of the open hook changes. A session with a pending prompt or launch change (`appliedPrompt`, `liveUpdates`) waits for an Apply instead.
+3. It takes the same effect permit as a send, never during a drain or an open transition, and only with the current worker generation.
+4. It never runs while a message lease for that session is open or uncertain.
+5. If the agent ID or the labels differ afterwards, the plugin reports it, stops delivering to that member and does not bind again by itself.
 
 ### Stage 2 (D2-8, after the first Swarm has run)
 
@@ -192,11 +198,11 @@ Restarting the development daemon is part of check A and C2 and also needs the h
 
 ## 7. Questions for the human
 
-While the kernel is in charge, Remove and Stop All each need a passphrase entry in the terminal (ADR 261209-140000 §2, SPEC §14.6). Only the terminate tool of the Orchestrator and of parent members works without one. Paseo's own controls on a single session never need it.
+The human chose the recommended option (1) for Q1a, Q1b and Q2 on 2026-12-12 (ADR 261212-193000). P3-29 removes the passphrase from Remove and Stop All; until it is merged, the kernel still asks for one (SPEC §14.6).
 
 **Q1a. Stop All while a switch to the kernel is open, before its commit.** The native path is closed and the kernel is not in charge yet.
 
-1. **Abort, then stop natively (recommended).** The button first reads the kernel's state. Still open: abort, then today's Stop All. Already committed: Stop All in the kernel, which needs the passphrase. Otherwise one click, and the switch must be started again. If the kernel does not answer, nothing can be aborted safely: the user sees the sessions with links and stops them in Paseo.
+1. **Abort, then stop natively (recommended).** The button first reads the kernel's state. Still open: abort, then today's Stop All. Already committed: Stop All in the kernel. One click, and the switch must be started again. If the kernel does not answer, nothing can be aborted safely: the user sees the sessions with links and stops them in Paseo.
 2. **No Stop All, only the session list.** Simplest. The user must stop each session by hand during a switch, which normally takes about a minute.
 3. **Stop natively under the open switch.** No abort needed, but archiving changes the sessions that the switch is about to bind. The commit then fails or binds a dead session. Not advised.
 
@@ -212,7 +218,7 @@ While the kernel is in charge, Remove and Stop All each need a passphrase entry 
 2. **Let the kernel lease these archives during the drain.** The plugin would archive at once, fully recorded, but it changes the SPEC, the kernel and the drain (ruling #1387 Q5), and needs a new verified kernel.
 3. **Let the plugin archive it directly.** Also at once and without a kernel change, but it breaks the rule that every lifecycle effect has a kernel intent (SPEC §14.7, ATK-034). Not advised.
 
-**Q3. Composer residual risk** (#2246) and **Q4. audit retention**, as already collected. **Q5. Messages first or everything at once** (§2); recommended: messages first. **Q6.** Consent for the checks in §6: daemon, providers, model and budget.
+**Q3. Composer residual risk** (#2246) and **Q4. audit retention**, as already collected. **Q5. Messages first or everything at once** (§2); decided: messages first. **Q6.** Consent for the checks in §6: daemon, providers, model and budget.
 
 ## 8. D2-9: the activation itself
 
