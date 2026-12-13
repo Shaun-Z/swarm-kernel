@@ -476,6 +476,7 @@ The form is `swarm-kernel [--home <absolute path>] <command> [<subcommand>] [opt
 | `swarm-kernel operator passphrase recover --id <op_id>` | 0.3. Reads the recovery code (subject to backoff), then a new passphrase twice; replaces both hashes, shows a new recovery code, deletes the operator's unconsumed grants. Audited as `recovered` |
 | `swarm-kernel operator passphrase status --id <op_id>` | 0.3. Prints `{"principal_id", "passphrase_set", "failures", "set_at_ms"?, "changed_at_ms"?, "next_attempt_at_ms"?}`; never a hash. `set_at_ms` and `changed_at_ms` are present only while a passphrase is set: `change` and `recover` move only `changed_at_ms`, and a `set` after a rotation starts both again |
 | `swarm-kernel operator approve --request <path> [--receipt <path>] [--ttl-seconds <n>]` | 0.3. Issues one grant for the request (§12.4). Needs a running kernel. Prints `{"grant_id", "expires_at_ms"}` |
+| `swarm-kernel swarm downgrade prepare --swarm <swarm_id> --native-mode <off\|shadow> --operation-id <op> --out <path>` | 0.3. Writes the request file for `swarm downgrade` with the current revisions (§12.5). Needs the kernel stopped. Changes nothing in the ledger and asks for no passphrase. Prints a summary |
 | `swarm-kernel swarm downgrade --request <path> --receipt <path>` | 0.3. Offline downgrade (§12.5). Needs the kernel stopped. Prints the hand-back record (§14.10) |
 | `swarm-kernel swarm adopt --operator <op_id> --swarm <swarm_id>` | 0.3. Gives a Swarm without a live operator to this operator (§12.6). Needs the kernel stopped. Prints the adoption record |
 | `swarm-kernel swarm receipt show --receipt-id <id>` | 0.3. Prints a hand-back record (§14.10) and its consumption state without consuming it |
@@ -486,7 +487,7 @@ The form is `swarm-kernel [--home <absolute path>] <command> [<subcommand>] [opt
 - `credential_epoch` starts at 1 and rises by one with every rotation and with the revocation. An epoch or a `set_at_ms` that the human cannot account for is a sign that someone else rotated the operator; §12.4 "Evidence after a rotation" then applies.
 - `status` creates nothing. `running` is true exactly when another process holds the instance lock, tested with a non-blocking lock attempt on an existing `lock` file; an absent home or lock file means `running: false`. `versions` comes from the binary. `kernel_instance_id` and `pid` are printed only when `running` is true and `discovery.json` passes the §11 checks. An invalid home exits non-zero. `status` connects to nothing and never prints the secret.
 - Windows: `serve` exits with an "unsupported platform" error until the platform crate provides named pipes and ACL checks. The other commands work.
-- The `operator passphrase`, `operator approve`, `swarm downgrade` and `swarm adopt` commands are Unix-only and fail closed elsewhere (§12.4). `swarm receipt show` and `swarm receipt consume` read no secret and work on every platform (Lead ruling #1387). No `operator` command removes a passphrase, or replaces one without the current passphrase or the recovery code. When both are lost, use `principal rotate`, which deletes the passphrase, the recovery code and the grants, and then `operator passphrase set`. Both are audited and need only access to the kernel home. The operator keeps its `principal_id` and its Swarms; §12.4 "Evidence after a rotation" says which phase-3 evidence still counts. `principal revoke` and `principal create` is not a replacement: the new operator gets the old one's Swarms only by adopting them one by one with the kernel stopped (§12.6).
+- The `operator passphrase`, `operator approve`, `swarm downgrade`, `swarm downgrade prepare` and `swarm adopt` commands are Unix-only and fail closed elsewhere (§12.4). `swarm receipt show` and `swarm receipt consume` read no secret and work on every platform (Lead ruling #1387). No `operator` command removes a passphrase, or replaces one without the current passphrase or the recovery code. When both are lost, use `principal rotate`, which deletes the passphrase, the recovery code and the grants, and then `operator passphrase set`. Both are audited and need only access to the kernel home. The operator keeps its `principal_id` and its Swarms; §12.4 "Evidence after a rotation" says which phase-3 evidence still counts. `principal revoke` and `principal create` is not a replacement: the new operator gets the old one's Swarms only by adopting them one by one with the kernel stopped (§12.6).
 
 ### 12.4 Operator passphrase and grants (version 0.3, draft)
 
@@ -573,6 +574,47 @@ ADR 261209-140000 §6.7 item 2 and §10 Q2-A. When the kernel cannot answer, the
 
 **Request params** (`swarm.downgrade`, `schema/authority.json` `downgrade_request`; not a wire method, and `operator approve` refuses it): `swarm_id`, `operation_id`, `native_mode` (`off` | `shadow`), `expected_mode_revision`, `expected_policy_revision`, `expected_lineage_revision`, `expected_placement_revision`, `expected_driver_epoch`. Unknown members are rejected. A run is keyed by (`operator`, `swarm.downgrade`, `operation_id`). The same `operation_id` with the same request digest re-run after a commit prints the stored record without asking for the passphrase, writes the receipt file only when its path is free, and changes nothing else; with another request digest it fails with `conflict` / `operation_conflict`.
 
+**Preparing the request** (P3-37). The compare-and-set needs five exact values, and `driver_epoch` rises with every Driver connection. Nobody outside the store can know them after a crash. `swarm downgrade prepare` reads them and writes the request file, so that a human whose kernel cannot start always has a valid request. It decides nothing: `swarm downgrade` repeats every check, asks for the passphrase and compares the same five values.
+
+The command:
+
+1. Checks the home and takes the instance lock exactly as `swarm downgrade` does, and keeps the lock until it exits. If `serve` holds it, the command fails with `kernel_running`.
+2. Opens the ledger on a read-only connection and runs the integrity check. It creates no ledger, upgrades no schema and repairs nothing (see **What stays unchanged**).
+3. Finds the operator: the one live operator that has the Swarm in its scopes (§12.2). The caller does not name it.
+4. Builds the request from the current `mode_revision`, `policy_revision`, `lineage_revision`, `placement_revision` and `driver_epoch` and the given `native_mode` and `operation_id`. It then runs on this request every check that `swarm downgrade` runs before the passphrase: `config.json`, the re-run lookup, the operator, the compare-and-set and the caps. A request that the command writes is therefore refused later only if something has changed in between.
+5. Writes the file of §12.4 (`format`, `operator`, `kind`, `method`, `params`; no `receipt`) as a token file is written (§12.2): created exclusively, so an existing path or a symlink is refused, owner-only and synced. A failed write removes the file. After a crash during the write an incomplete file can remain; `swarm downgrade` refuses it as invalid.
+6. Prints the summary.
+
+It reads no secret, needs no terminal and writes no audit event, grant or operation record. The file gives no authority: it holds only values that the owner of the home can read anyway (R1).
+
+**What stays unchanged.** `ledger.sqlite3` and `ledger.sqlite3-wal` keep their exact bytes.
+
+- **After a crash** the newest transactions may exist only in `ledger.sqlite3-wal`. The command reads them, ignores an unfinished transaction at the end, and does not move anything into the ledger file. The next command that opens the ledger for writing does that. A kernel must not read the ledger file alone here: it would find an old `driver_epoch`.
+- **Index file.** SQLite may create or rewrite `ledger.sqlite3-shm`, and create an empty `ledger.sqlite3-wal` when there was none. Both hold no ledger data of their own, are owner-only and may remain.
+- **Older schema:** the command refuses and names the way on. With the kernel stopped, `swarm-kernel principal list` upgrades the ledger (§12.3); then run `prepare` again. A newer schema needs the newer binary.
+- **Not writable:** a home that its owner cannot write is refused by the home check, as by every command. A `ledger.sqlite3`, `-wal` or `-shm` that its owner cannot write is refused too. The downgrade could not commit there, and SQLite would create the index files with the same mode.
+- **Damaged ledger:** refused with `corrupt_store`. A home without a ledger is refused, and none is created.
+
+**Summary.** On stdout one object: `{"format": 1, "request", "operator", "passphrase_set", "swarm_id", "operation_id", "native_mode", "request_digest", "authority", "mode_revision", "policy_revision", "lineage_revision", "placement_revision", "driver_epoch", "open_transition"?: {"transition_id", "to", "phase", "operation_id"}, "open_deliveries", "open_intents"}`. `request` is the absolute path of the file, as for a token file. `open_transition` is present only when a switch is open; the downgrade will abort it. `open_deliveries` and `open_intents` count the non-terminal items, which the downgrade settles and reports in its hand-back record. `request_digest` is the one that `swarm downgrade` shows before the passphrase. On stderr the same facts follow as text with the team title (JSON-encoded, as in §12.6), then the next command with its `--home` and `--request`; the human chooses the `--receipt` path. When the operator has no passphrase, the text names `operator passphrase set` as the step before. Nothing printed contains a secret, a hash of one or any text of a message. If stdout cannot be written, the file stands: the command says so on stderr and exits 0.
+
+**Refusals,** checked in this order. Every refusal exits non-zero and writes no file.
+
+| Case | Answer |
+|---|---|
+| Not a Unix platform | `unsupported_platform`, before the home is touched |
+| `serve` is running | `kernel_running` |
+| No ledger, an older or a newer schema, a damaged ledger | As above |
+| Invalid `config.json` | The message names the member, as `serve` does |
+| Unknown Swarm | `not_found` |
+| No live operator has the Swarm | `forbidden`; the message names `swarm adopt` (§12.6) |
+| Two live operators have the Swarm | `corrupt_store` (the invariant of §12.2 is broken) |
+| This operator already committed a downgrade with this `operation_id` | `conflict` / `operation_conflict`; the message gives the `handback_id` for `swarm receipt show` |
+| The Swarm is `native`, also with an open `fencing_in` transition | `conflict` / `already_in_mode` |
+| A cap of §14.10 is exceeded | `invalid_params` with the counts, as `swarm downgrade` |
+| `--out` exists or cannot be written | The message names the path |
+
+**A stale request.** While the command holds the lock, the five values cannot change: only `serve` and `swarm downgrade` change them, and both need the lock. Afterwards they can, for example when `serve` ran again and a Driver connected. `swarm downgrade` then answers `conflict` / `revision_mismatch` before the passphrase, and the human runs `prepare` again with another `--out`. For this refusal `swarm downgrade` adds one line on stderr that names the `prepare` command; the error line, the exit status and stdout stay as they are. The same `operation_id` may be used again as long as no downgrade has committed under it.
+
 **Output.** `swarm downgrade`, `swarm receipt show` and `swarm receipt consume` print one object, `handback_record` in `schema/authority.json`: `{"format": 1, "handback": {header, policy, lineage, intents, deliveries}, "handback_digest", "consumed": null | {consumed_at_ms, consumer_operation_id}}`. The items are exactly the `swarm.handback.get` part items. Before printing, the CLI recomputes `handback_digest` from the stored rows; a mismatch fails with `corrupt_store`.
 
 **Consumption.** The plugin never trusts the receipt file alone. The pinned CLI needs no secret for these steps, and they accept the record of any downgrade, online or offline:
@@ -601,6 +643,8 @@ The command:
    - closes an open transition, `fencing_in` or `draining_out`, as `aborted` with reason `operator_adopted`, audited as `swarm.mode.abort`. The effect is that of `swarm.mode.abort` (§14.9): the authority stays, and a `draining_out` Swarm admits again once a Driver attaches;
    - resets the passphrase attempt counter and writes the audit event `swarm.adopted`.
 5. Prints the adoption record.
+
+The command takes no expected values from the caller. It reads, shows and compares the current ones itself, so it needs no `prepare` step.
 
 It changes no authority, revision, `driver_epoch`, policy, lineage, session, delivery, intent or registration, and no revoked principal. It writes no grant row and no operation record. The `principal` commands need no lock, so another terminal can revoke or rotate the adopter, or create a driver under it, while the prompt is open; step 4 sees the result.
 

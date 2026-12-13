@@ -15,12 +15,14 @@ use serde_json::{Value, json};
 use swarm_kernel_core::authority::{
     AuthMethod, Authority, AuthorityRecord, HandbackMeta, HandbackPart as StorePart,
     HandbackRecord, ModeChange, OfflineDowngrade, OwnCounter, Revisions, SwitchStep, SwitchWrite,
-    TransitionPhase,
+    TransitionPhase, TransitionRecord,
 };
 use swarm_kernel_core::error::{KernelError, Reason};
 use swarm_kernel_core::ids::{HandbackId, OperationId, OperatorId, SwarmId, TransitionId};
 use swarm_kernel_core::lineage::{MAX_LINEAGE_GRANTS_BYTES, ProposalState, SettlementReason};
-use swarm_kernel_core::traits::{OperationKey, OperationRecord, PolicyRecord, PrincipalRef};
+use swarm_kernel_core::traits::{
+    OperationKey, OperationRecord, PolicyRecord, PrincipalRef, SwarmRecord,
+};
 use swarm_kernel_proto::handback::{
     DOWNGRADE_METHOD, DowngradeRequest, HandbackConsumedWire, HandbackDeliveryWire,
     HandbackHeaderWire, HandbackIntentWire, HandbackRecordOutput, HandbackRecordWire,
@@ -61,6 +63,36 @@ pub enum OfflineCheck {
     Replay(Box<HandbackRecordOutput>),
 }
 
+/// What `swarm downgrade prepare` finds for a Swarm and an `operation_id` (SPEC §12.5
+/// "Preparing the request").
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OfflineView {
+    /// A `kernel` Swarm of one live operator.
+    State(Box<OfflineState>),
+    /// No live operator has the Swarm.
+    NoOperator,
+    /// The operator already committed a downgrade with this `operation_id`.
+    Committed(HandbackId),
+}
+
+/// The current state of the Swarm: what the request must expect, and what the human
+/// sees.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OfflineState {
+    /// The one live operator that has the Swarm in its scopes.
+    pub operator: OperatorId,
+    pub swarm: SwarmRecord,
+    /// The title given at registration (0.3), if any.
+    pub team_title: Option<String>,
+    pub revisions: Revisions,
+    pub driver_epoch: u64,
+    /// The open transition, which the downgrade aborts.
+    pub transition: Option<TransitionRecord>,
+    /// Non-terminal deliveries and lifecycle intents.
+    pub open_deliveries: usize,
+    pub open_intents: usize,
+}
+
 /// The Swarm as the offline downgrade finds it.
 struct Found {
     record: AuthorityRecord,
@@ -68,6 +100,17 @@ struct Found {
     current: Revisions,
     /// The open `draining_out` transition the downgrade closes.
     abort: Option<TransitionId>,
+}
+
+/// The hand-back a committed offline downgrade names in its operation record.
+fn stored_handback(op: &OperationRecord) -> Result<HandbackId, KernelError> {
+    let stored: Value =
+        serde_json::from_slice(&op.result).map_err(|_| KernelError::CorruptStore)?;
+    stored
+        .get("handback_id")
+        .and_then(Value::as_str)
+        .and_then(|s| s.parse().ok())
+        .ok_or(KernelError::CorruptStore)
 }
 
 impl<S: Store> Service<S> {
@@ -107,36 +150,77 @@ impl<S: Store> Service<S> {
         if op.params_digest != r.request_digest {
             return Err(refused(Reason::OperationConflict));
         }
-        let stored: Value =
-            serde_json::from_slice(&op.result).map_err(|_| KernelError::CorruptStore)?;
-        stored
-            .get("handback_id")
-            .and_then(Value::as_str)
-            .and_then(|s| s.parse().ok())
-            .map(Some)
-            .ok_or(KernelError::CorruptStore)
+        stored_handback(&op).map(Some)
     }
 
-    /// The compare-and-set (SPEC §12.5 step 3): a registered `kernel` Swarm at the
-    /// expected revisions and epoch. A `native` Swarm (also one with an open
-    /// `fencing_in` transition) is `already_in_mode` (ruling #1506 item 2).
-    fn offline_find(&self, p: &DowngradeRequest) -> Result<Found, KernelError> {
-        let swarm = p.swarm_id.0;
-        let record = self.store.authority(&swarm)?.ok_or_else(not_found)?;
+    /// `swarm downgrade prepare`: the operator, an earlier commit of `operation`, and
+    /// the state the request must expect, in the order of the SPEC §12.5 refusals.
+    /// The caller still runs [`Service::offline_check`] on the request it builds.
+    /// Writes nothing.
+    pub fn offline_view(
+        &self,
+        swarm: &SwarmId,
+        operation: &OperationId,
+    ) -> Result<OfflineView, KernelError> {
+        let record = self.store.swarm(swarm)?.ok_or_else(not_found)?;
+        let principals = self.store.principals()?;
+        let mut live = principals.iter().filter_map(|p| match p.id {
+            PrincipalRef::Operator(id) if !p.revoked && p.scopes.contains(swarm) => Some(id),
+            _ => None,
+        });
+        let Some(operator) = live.next() else {
+            return Ok(OfflineView::NoOperator);
+        };
+        // At most one live operator has a Swarm (SPEC §12.2).
+        if live.next().is_some() {
+            return Err(KernelError::CorruptStore);
+        }
+        let key = OperationKey {
+            principal: PrincipalRef::Operator(operator),
+            method: DOWNGRADE_METHOD,
+            operation_id: operation.clone(),
+        };
+        if let Some(op) = self.store.operation(&key)? {
+            return stored_handback(&op).map(OfflineView::Committed);
+        }
+        let (authority, _, revisions) = self.offline_now(swarm)?;
+        Ok(OfflineView::State(Box::new(OfflineState {
+            operator,
+            swarm: record,
+            team_title: authority.registration.map(|r| r.team_title),
+            revisions,
+            driver_epoch: authority.driver_epoch,
+            transition: authority.transition,
+            open_deliveries: self.store.deliveries_in(swarm, &OPEN_DELIVERY)?.len(),
+            open_intents: self.store.open_intents(swarm)?.len(),
+        })))
+    }
+
+    /// The authority, the policy and the revisions of a `kernel` Swarm as they are now.
+    fn offline_now(
+        &self,
+        swarm: &SwarmId,
+    ) -> Result<(AuthorityRecord, PolicyRecord, Revisions), KernelError> {
+        let record = self.store.authority(swarm)?.ok_or_else(not_found)?;
         if record.authority != Authority::Kernel {
             return Err(refused(Reason::AlreadyInMode));
         }
         // A `kernel` Swarm always has a committed policy; the hand-back needs it.
-        let policy = self
-            .store
-            .policy(&swarm)?
-            .ok_or(KernelError::CorruptStore)?;
+        let policy = self.store.policy(swarm)?.ok_or(KernelError::CorruptStore)?;
         let current = Revisions {
             mode: record.mode_revision,
             policy: policy.revision,
             lineage: record.lineage_revision,
             placement: record.placement_revision,
         };
+        Ok((record, policy, current))
+    }
+
+    /// The compare-and-set (SPEC §12.5 step 3): a registered `kernel` Swarm at the
+    /// expected revisions and epoch. A `native` Swarm (also one with an open
+    /// `fencing_in` transition) is `already_in_mode` (ruling #1506 item 2).
+    fn offline_find(&self, p: &DowngradeRequest) -> Result<Found, KernelError> {
+        let (record, policy, current) = self.offline_now(&p.swarm_id.0)?;
         let expected = Revisions {
             mode: p.expected_mode_revision.get(),
             policy: p.expected_policy_revision.get(),

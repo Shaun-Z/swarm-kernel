@@ -42,6 +42,13 @@ pub enum Command {
         request: PathBuf,
         receipt: PathBuf,
     },
+    /// `swarm downgrade prepare` (SPEC §12.5): writes the request file.
+    Prepare {
+        swarm: String,
+        native_mode: String,
+        operation_id: String,
+        out: PathBuf,
+    },
     /// `swarm adopt` (SPEC §12.6): the offline adoption.
     Adopt {
         operator: String,
@@ -100,7 +107,10 @@ pub fn parse(args: &[String]) -> Result<Invocation, String> {
             None => return Err("missing operator subcommand".into()),
         },
         "swarm" => match words.split_first() {
-            Some((&"downgrade", opts)) => (Some("downgrade"), opts),
+            Some((&"downgrade", opts)) => match opts.split_first() {
+                Some((&"prepare", opts)) => (Some("downgrade prepare"), opts),
+                _ => (Some("downgrade"), opts),
+            },
             Some((&"adopt", opts)) => (Some("adopt"), opts),
             Some((&"receipt", rest)) => match rest.split_first() {
                 Some((&"show", opts)) => (Some("receipt show"), opts),
@@ -224,6 +234,15 @@ pub fn parse(args: &[String]) -> Result<Invocation, String> {
             Command::Downgrade {
                 request: get("--request").ok_or("--request is required")?.into(),
                 receipt: get("--receipt").ok_or("--receipt is required")?.into(),
+            }
+        }
+        ("swarm", Some("downgrade prepare")) => {
+            allow(&["--swarm", "--native-mode", "--operation-id", "--out"])?;
+            Command::Prepare {
+                swarm: get("--swarm").ok_or("--swarm is required")?,
+                native_mode: get("--native-mode").ok_or("--native-mode is required")?,
+                operation_id: get("--operation-id").ok_or("--operation-id is required")?,
+                out: get("--out").ok_or("--out is required")?.into(),
             }
         }
         ("swarm", Some("adopt")) => {
@@ -355,6 +374,29 @@ mod tests {
             }
         );
         assert_eq!(
+            p(&[
+                "swarm",
+                "downgrade",
+                "prepare",
+                "--swarm",
+                "s",
+                "--native-mode",
+                "off",
+                "--operation-id",
+                "o",
+                "--out",
+                "/o"
+            ])
+            .unwrap()
+            .command,
+            Command::Prepare {
+                swarm: "s".into(),
+                native_mode: "off".into(),
+                operation_id: "o".into(),
+                out: "/o".into(),
+            }
+        );
+        assert_eq!(
             p(&["swarm", "downgrade", "--request", "/r", "--receipt", "/c"])
                 .unwrap()
                 .command,
@@ -480,6 +522,89 @@ mod tests {
                 "swarm_x",
                 "--request",
                 "/r",
+            ],
+            &[
+                "swarm",
+                "downgrade",
+                "prepare",
+                "--native-mode",
+                "off",
+                "--operation-id",
+                "o",
+                "--out",
+                "/o",
+            ],
+            &[
+                "swarm",
+                "downgrade",
+                "prepare",
+                "--swarm",
+                "s",
+                "--operation-id",
+                "o",
+                "--out",
+                "/o",
+            ],
+            &[
+                "swarm",
+                "downgrade",
+                "prepare",
+                "--swarm",
+                "s",
+                "--native-mode",
+                "off",
+                "--out",
+                "/o",
+            ],
+            &[
+                "swarm",
+                "downgrade",
+                "prepare",
+                "--swarm",
+                "s",
+                "--native-mode",
+                "off",
+                "--operation-id",
+                "o",
+            ],
+            &[
+                "swarm",
+                "downgrade",
+                "prepare",
+                "--swarm",
+                "s",
+                "--native-mode",
+                "off",
+                "--operation-id",
+                "o",
+                "--out",
+                "/o",
+                "--out",
+                "/p",
+            ],
+            &[
+                "swarm",
+                "downgrade",
+                "prepare",
+                "--swarm",
+                "s",
+                "--native-mode",
+                "off",
+                "--operation-id",
+                "o",
+                "--out",
+                "/o",
+                "--request",
+                "/r",
+            ],
+            &[
+                "swarm",
+                "downgrade",
+                "prepare",
+                "--request",
+                "/r",
+                "--receipt",
+                "/c",
             ],
             &["swarm", "downgrade", "--request", "/r"],
             &["swarm", "downgrade", "--receipt", "/c"],

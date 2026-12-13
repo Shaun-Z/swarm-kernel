@@ -427,6 +427,12 @@ pub fn write_receipt_file(path: &Path, body: &str) -> Result<PathBuf, String> {
     create_private(path, body, "receipt file")
 }
 
+/// Writes the request file of `swarm downgrade prepare`, exactly as a token file
+/// (SPEC §12.5).
+pub fn write_request_file(path: &Path, body: &str) -> Result<PathBuf, String> {
+    create_private(path, body, "request file")
+}
+
 /// Creates `path` exclusively (`O_CREAT | O_EXCL`: an existing path, including a
 /// symlink, fails), owner-only, writes `body` and a newline and syncs it; a failed
 /// write removes the file.
@@ -446,7 +452,7 @@ fn create_private(path: &Path, body: &str, what: &str) -> Result<PathBuf, String
         .and_then(|()| f.sync_all())
         .map_err(|_| {
             let _ = std::fs::remove_file(path);
-            format!("cannot write the {what}")
+            format!("cannot write the {what} {}", path.display())
         })?;
     std::path::absolute(path).map_err(|_| format!("cannot resolve the {what} path"))
 }

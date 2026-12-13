@@ -11,4 +11,5 @@ pub mod log;
 pub mod operator;
 pub mod os;
 pub mod passphrase;
+pub mod prepare;
 pub mod terminal;

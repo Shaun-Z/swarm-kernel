@@ -24,7 +24,9 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use rusqlite::{
+    Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
+};
 use swarm_kernel_core::authority::{AuthMethod, AuthorityRecord, Registration};
 use swarm_kernel_core::delivery::{DeliveryState, DeliveryStatus, lease_open_after};
 use swarm_kernel_core::ids::{
@@ -210,6 +212,8 @@ pub mod points {
 /// Why the store could not be opened.
 #[derive(Debug, PartialEq, Eq)]
 pub enum OpenError {
+    /// [`SqliteStore::open_read_only`] found no ledger; it creates none.
+    Missing,
     /// The directory is missing, not a directory, a symlink, or not owner-only.
     UnsafeDirectory(&'static str),
     /// An existing database file (or its `-wal`/`-shm`) is a symlink, not a regular
@@ -229,6 +233,7 @@ pub enum OpenError {
 impl std::fmt::Display for OpenError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            OpenError::Missing => f.write_str("there is no ledger"),
             OpenError::UnsafeDirectory(why) => write!(f, "unsafe store directory: {why}"),
             OpenError::UnsafeFile(why) => write!(f, "unsafe database file: {why}"),
             OpenError::NewerVersion(v) => write!(f, "database schema version {v} is newer"),
@@ -348,6 +353,26 @@ fn check_files(db: &Path) -> Result<(), OpenError> {
     Ok(())
 }
 
+/// For [`SqliteStore::open_read_only`]: the ledger exists, and its owner can write it
+/// and its existing `-wal` and `-shm`.
+fn check_writable(db: &Path) -> Result<(), OpenError> {
+    for suffix in ["", "-wal", "-shm"] {
+        match std::fs::symlink_metadata(format!("{}{suffix}", db.display())) {
+            Ok(meta) if meta.permissions().readonly() => {
+                return Err(OpenError::UnsafeFile("not writable by its owner"));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if suffix.is_empty() {
+                    return Err(OpenError::Missing);
+                }
+            }
+            Err(_) => return Err(OpenError::Unavailable),
+        }
+    }
+    Ok(())
+}
+
 #[cfg(unix)]
 fn create_owner_only(path: &Path) -> Result<(), OpenError> {
     use std::os::unix::fs::OpenOptionsExt;
@@ -396,6 +421,44 @@ impl SqliteStore {
         Ok(store)
     }
 
+    /// Opens an existing ledger so that its bytes cannot change (SPEC §12.5, "What
+    /// stays unchanged"): no creation, no migration, no checkpoint, and every write of
+    /// this store fails. The caller holds the instance lock.
+    ///
+    /// After a crash the newest commits are only in the `-wal` file, and this reads
+    /// them. (`immutable=1` would skip that file and read old values.) SQLite writes
+    /// only the index, `-shm`, and creates an empty `-wal` when there is none. Both get
+    /// the ledger's mode, so a file that its owner cannot write is refused: it would
+    /// leave a `-wal` that no later kernel can write either.
+    pub fn open_read_only(dir: &Path, faults: Arc<dyn FaultInjector>) -> Result<Self, OpenError> {
+        check_directory(dir)?;
+        let path = dir.join(DB_FILE);
+        check_files(&path)?;
+        check_writable(&path)?;
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let conn =
+            Connection::open_with_flags(&path, flags).map_err(|e| OpenError::from(sql_err(&e)))?;
+        let store = Self {
+            conn,
+            faults,
+            path,
+            rows_counter: std::sync::atomic::AtomicU64::new(0),
+        };
+        store
+            .conn
+            .execute_batch("PRAGMA busy_timeout=5000; PRAGMA query_only=ON")
+            .map_err(|e| OpenError::from(sql_err(&e)))?;
+        match store.schema_version()? {
+            // An empty file: a kernel stopped before it wrote the first schema.
+            0 => return Err(OpenError::Missing),
+            v if v > schema::VERSION => return Err(OpenError::NewerVersion(v)),
+            v if v < schema::VERSION => return Err(OpenError::NeedsMigration(v)),
+            _ => {}
+        }
+        store.integrity()?;
+        Ok(store)
+    }
+
     /// The database file.
     pub fn path(&self) -> &Path {
         &self.path
@@ -435,11 +498,14 @@ impl SqliteStore {
         Ok(())
     }
 
-    fn migrate(&mut self, allowed: bool) -> Result<(), OpenError> {
-        let version: u32 = self
-            .conn
+    fn schema_version(&self) -> Result<u32, OpenError> {
+        self.conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
-            .map_err(|e| OpenError::from(sql_err(&e)))?;
+            .map_err(|e| OpenError::from(sql_err(&e)))
+    }
+
+    fn migrate(&mut self, allowed: bool) -> Result<(), OpenError> {
+        let version = self.schema_version()?;
         if version > schema::VERSION {
             return Err(OpenError::NewerVersion(version));
         }
@@ -2224,6 +2290,17 @@ impl SqliteStore {
         let terminal = d.status.state.is_terminal().then_some(admitted_at);
         insert_delivery(&tx, &d, terminal)?;
         tx.commit().map_err(|e| sql_err(&e))
+    }
+
+    /// Takes the ledger back to schema 11, which V12 only adds indexes to, with its
+    /// rows: an older ledger that holds a Swarm. Test fixtures only.
+    pub fn back_to_v11(self) -> Result<(), StoreError> {
+        self.conn
+            .execute_batch(
+                "DROP INDEX intents_by_state; DROP INDEX intents_by_member;
+                 DROP INDEX intents_by_member_state; PRAGMA user_version=11",
+            )
+            .map_err(|e| sql_err(&e))
     }
 
     /// Every row of every table, in a fixed order, for before/after comparisons.

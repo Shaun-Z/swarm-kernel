@@ -184,6 +184,18 @@ fn run(inv: Invocation) -> Result<(), String> {
         Command::Downgrade { request, receipt } => {
             downgrade(&home::resolve(inv.home.as_deref())?, &request, &receipt)
         }
+        Command::Prepare {
+            swarm,
+            native_mode,
+            operation_id,
+            out,
+        } => prepare(
+            &home::resolve(inv.home.as_deref())?,
+            &swarm,
+            &native_mode,
+            &operation_id,
+            out,
+        ),
         Command::Adopt { operator, swarm } => {
             adopt(&home::resolve(inv.home.as_deref())?, &operator, &swarm)
         }
@@ -302,12 +314,16 @@ fn approve(
 /// A service over `store` for the receipt commands: no transport and no listener;
 /// they read and write only the hand-back record (SPEC §12.5).
 fn local_service(store: SqliteStore) -> Result<Service<SqliteStore>, String> {
+    service_over(store, Config::new(NodeId::from_u128(0)))
+}
+
+fn service_over(store: SqliteStore, config: Config) -> Result<Service<SqliteStore>, String> {
     Service::new(
         store,
         Arc::new(os::SystemClock::new()),
         Arc::new(os::OsRandom),
         Arc::new(NoFaults),
-        Config::new(NodeId::from_u128(0)),
+        config,
     )
     .map_err(|e| format!("service: {}", e.code().as_str()))
 }
@@ -321,14 +337,7 @@ fn offline_service(home: &Path, mut store: SqliteStore) -> Result<Service<Sqlite
     settings.config.node_id = store
         .node_id(fresh)
         .map_err(|_| "cannot read the node identity")?;
-    Service::new(
-        store,
-        Arc::new(os::SystemClock::new()),
-        Arc::new(os::OsRandom),
-        Arc::new(NoFaults),
-        settings.config,
-    )
-    .map_err(|e| format!("service: {}", e.code().as_str()))
+    service_over(store, settings.config)
 }
 
 /// `swarm adopt` is Unix-only, as `swarm downgrade`.
@@ -381,6 +390,77 @@ fn adopt(home: &Path, operator: &str, swarm: &str) -> Result<(), String> {
     }
 }
 
+/// `swarm downgrade prepare` is Unix-only, as `swarm downgrade`.
+#[cfg(not(unix))]
+fn prepare(
+    _home: &Path,
+    _swarm: &str,
+    _native_mode: &str,
+    _operation_id: &str,
+    _out: std::path::PathBuf,
+) -> Result<(), String> {
+    Err("unsupported_platform: swarm downgrade prepare is Unix-only".into())
+}
+
+/// `swarm downgrade prepare` (SPEC §12.5): the home, the instance lock (held until this
+/// returns), the ledger on a read-only connection, the configuration, then
+/// [`swarm_kernel::prepare::prepare`]. The node identity is not needed, and reading it
+/// would write one into a store that has none.
+#[cfg(unix)]
+fn prepare(
+    home: &Path,
+    swarm: &str,
+    native_mode: &str,
+    operation_id: &str,
+    out: std::path::PathBuf,
+) -> Result<(), String> {
+    use swarm_kernel::prepare as steps;
+
+    let args = steps::Args {
+        home: home.to_path_buf(),
+        swarm: swarm.parse().map_err(|_| "--swarm is not a Swarm ID")?,
+        native_mode: swarm_kernel_core::authority::NativeMode::parse(native_mode)
+            .ok_or("--native-mode is off or shadow")?,
+        operation: operation_id
+            .parse()
+            .map_err(|_| "--operation-id is not an operation ID")?,
+        out,
+    };
+    home::check_home(home)?;
+    let _lock = match home::lock(home, true)? {
+        LockState::Held(l) => l,
+        LockState::Busy => {
+            return Err("kernel_running: stop `swarm-kernel serve` first".into());
+        }
+    };
+    let store = SqliteStore::open_read_only(home, Arc::new(NoFaults)).map_err(|e| match e {
+        OpenError::NeedsMigration(v) => format!(
+            "store: the ledger has the older schema version {v}. With the kernel stopped, \
+             upgrade it with: swarm-kernel --home {} principal list. Then run this command \
+             again",
+            steps::shell_word(&home.to_string_lossy())
+        ),
+        OpenError::Corrupt => format!("corrupt_store: {e}"),
+        e => format!("store: {e}"),
+    })?;
+    let settings = config::load(home, Config::new(NodeId::from_u128(0)))?;
+    let mut service = service_over(store, settings.config)?;
+    let done = steps::prepare(&mut service, &args, &mut |path, body| {
+        home::write_request_file(path, body)
+    })?;
+    let mut err = std::io::stderr();
+    // The file is written: failing to print is not failing to prepare.
+    if let Err(e) = emit(&done.summary) {
+        let _ = writeln!(
+            err,
+            "swarm-kernel: {} is written, but {e}",
+            done.path.display()
+        );
+    }
+    let _ = writeln!(err, "{}", done.text);
+    Ok(())
+}
+
 /// `swarm downgrade` is Unix-only (SPEC §12.3): it reads a passphrase. Fails closed
 /// before touching the home. Code-reviewed only: no non-Unix build is checked.
 #[cfg(not(unix))]
@@ -422,7 +502,16 @@ fn downgrade(home: &Path, request_path: &Path, receipt: &Path) -> Result<(), Str
         &receipt,
         os::now(),
         &mut |path, body| home::write_receipt_file(path, body).map(drop),
-    )?;
+    )
+    .map_err(|e| {
+        // One more line after the unchanged error line (SPEC §12.5 "A stale request").
+        if e == offline::STALE {
+            let hint = swarm_kernel::prepare::stale_hint(home, &request.offline.params);
+            format!("{e}\nswarm-kernel: {hint}")
+        } else {
+            e
+        }
+    })?;
     if let Some(note) = &out.note {
         eprintln!("swarm-kernel: {note}");
     }

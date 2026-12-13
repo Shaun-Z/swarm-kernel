@@ -963,6 +963,114 @@ mod tests {
         );
     }
 
+    /// `swarm downgrade prepare` (SPEC §12.5) beside the real kernel: a Driver attaches,
+    /// which raises `driver_epoch`, and the kernel is killed. An earlier request is out
+    /// of date, and a new one has the epoch that the Driver got.
+    #[test]
+    fn a_prepared_downgrade_has_the_values_of_a_killed_kernel() {
+        const SWARM: &str = "swarm_0123456789ABCDEFGHJKMNPQRS";
+        const OP: &str = "op_0123456789ABCDEFGHJKMNPQRS";
+        const DRV: &str = "drv_0123456789ABCDEFGHJKMNPQRS";
+        // `kernel` authority needs a switch with a passphrase: the test support crate
+        // makes the ledger, and the rest is the real binary.
+        let fixture = json!({"policy": policy(), "authority": {SWARM: {
+                "authority": "kernel", "native_mode": "off", "mode_revision": 1,
+                "driver_epoch": 4,
+                "registration": {"project_ref": "p", "workspace_ref": "w",
+                    "team_title": "T"}}},
+            "principals": {
+                "operator": {"kind": "operator", "id": OP, "scopes": [SWARM]},
+                "driver": {"kind": "driver", "id": DRV, "scopes": [SWARM], "operator": OP,
+                    "capabilities": ["ack"]}}});
+        let home = Home::new(None);
+        let mut made = swarm_kernel_testkit::vectors::authority_harness::<
+            swarm_kernel_store::SqliteStore,
+        >(&fixture)
+        .unwrap();
+        // The fixture's driver scopes are not in the store, but the binary reads them.
+        let driver = swarm_kernel_core::traits::PrincipalRef::Driver(DRV.parse().unwrap());
+        let swarm = SWARM.parse().unwrap();
+        made.service
+            .store_mut()
+            .seed_scope(&driver, &swarm)
+            .unwrap();
+        made.service.store().checkpoint().unwrap();
+        let ledger = home.path.join(swarm_kernel_store::DB_FILE);
+        std::fs::copy(made.service.store().path(), &ledger).unwrap();
+
+        let run = |args: &[&str]| {
+            let out = Command::new(BIN)
+                .arg("--home")
+                .arg(&home.path)
+                .args(args)
+                .env("XDG_RUNTIME_DIR", &home.root)
+                .stdin(Stdio::null())
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+            let stdout = serde_json::from_slice(&out.stdout).unwrap_or(Value::Null);
+            (out.status.success(), stderr, stdout)
+        };
+        let path = |name: &str| home.root.join(name).to_str().unwrap().to_owned();
+        let prepare = |out: &str| {
+            let options = ["--swarm", SWARM, "--native-mode", "off"];
+            let mut args = vec!["swarm", "downgrade", "prepare"];
+            args.extend(options);
+            let out = path(out);
+            args.extend(["--operation-id", "op-d", "--out", &out]);
+            run(&args)
+        };
+        let (ok, stderr, old) = prepare("old.json");
+        assert!(ok && old["driver_epoch"] == json!(4), "{stderr}");
+
+        let token = path("driver-token");
+        assert!(run(&["principal", "rotate", "--id", DRV, "--token-file", &token]).0);
+        let token = std::fs::read_to_string(&token).unwrap().trim().to_owned();
+        let kernel = home.serve();
+        let mut driver = Client::connect_at(&home, "driver", &token, "0.3").unwrap();
+        let attached = driver
+            .call(
+                "driver.attach",
+                json!({"swarm_id": SWARM, "worker_generation": 1,
+                    "expected_mode_revision": 1, "operation_id": "op-attach"}),
+            )
+            .unwrap();
+        assert_eq!(attached["driver_epoch"], json!(5), "{attached:?}");
+        let (ok, stderr, out) = prepare("busy.json");
+        assert!(!ok && stderr.contains("kernel_running"), "{stderr}");
+        assert_eq!(out, Value::Null);
+        assert!(!home.root.join("busy.json").exists());
+        kernel.signal("KILL");
+        assert!(!kernel.wait().0);
+
+        let downgrade = |request: &str| {
+            let (request, receipt) = (path(request), path("receipt.json"));
+            run(&[
+                "swarm",
+                "downgrade",
+                "--request",
+                &request,
+                "--receipt",
+                &receipt,
+            ])
+        };
+        let (ok, stderr, _) = downgrade("old.json");
+        assert!(!ok && stderr.contains("revision_mismatch"), "{stderr}");
+        assert!(
+            stderr.contains("swarm downgrade prepare --swarm"),
+            "{stderr}"
+        );
+        let (ok, stderr, new) = prepare("new.json");
+        assert!(ok, "{stderr}");
+        assert_eq!(new["driver_epoch"], json!(5));
+        assert_eq!(new["authority"], json!("kernel"));
+        // The compare-and-set is passed. The next step needs a terminal and the
+        // passphrase, and this operator has none (`downgrade_prepare_cli.rs` has both).
+        let (ok, stderr, _) = downgrade("new.json");
+        let next = ["no_terminal", "passphrase_not_set"];
+        assert!(!ok && next.iter().any(|n| stderr.contains(n)), "{stderr}");
+    }
+
     /// `swarm adopt` (SPEC §12.6) refuses with `kernel_running` while `serve` runs. With
     /// the kernel stopped, the operator that has the Swarm gets the current state, and
     /// another or a revoked one is refused; none of them is asked for a passphrase

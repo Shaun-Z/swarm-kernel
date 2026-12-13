@@ -22,6 +22,9 @@ use crate::terminal::{Terminal, TerminalError};
 /// Lead ruling #1504 item 7).
 pub const COMMAND: &str = "swarm downgrade";
 
+/// [`kernel_err`] of a request whose expected values are out of date.
+pub const STALE: &str = "conflict: revision_mismatch";
+
 /// A validated offline downgrade request file (SPEC §12.4 "Request file" with
 /// `kind: "operation"` and `method: "swarm.downgrade"`).
 #[derive(Debug, Clone, PartialEq, Eq)]

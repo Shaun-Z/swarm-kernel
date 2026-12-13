@@ -23,5 +23,7 @@ pub use caller::Caller;
 pub use config::Config;
 pub use event::{Event, Reply};
 pub use methods::adopt::{AdoptCheck, AdoptView};
-pub use methods::offline::{LOCAL_CLI_CONSUMER, OfflineCheck, OfflineRequest};
+pub use methods::offline::{
+    LOCAL_CLI_CONSUMER, OfflineCheck, OfflineRequest, OfflineState, OfflineView,
+};
 pub use service::{Service, Store};
