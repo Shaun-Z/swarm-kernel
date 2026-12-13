@@ -17,6 +17,8 @@ mod tests {
 
     const BIN: &str = env!("CARGO_BIN_EXE_swarm-kernel");
     const SWARM_TEAM: &str = "core";
+    /// Only ends a wait that would never end; no test is about this limit.
+    const HANG_LIMIT: Duration = Duration::from_secs(60);
 
     // ------------------------------------------------------------ harness
 
@@ -30,8 +32,11 @@ mod tests {
             use std::os::unix::fs::DirBuilderExt;
             static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            // Short paths: the socket path limit is 103 bytes.
-            let root = PathBuf::from(format!("/tmp/skt{}-{n}", std::process::id()));
+            // Short paths: the socket path limit is 103 bytes, so not temp_dir(), which
+            // is long on macOS. A start writes durably: on slow storage, point
+            // SWARM_KERNEL_TEST_ROOT at a memory file system, such as /dev/shm.
+            let base = std::env::var_os("SWARM_KERNEL_TEST_ROOT").unwrap_or("/tmp".into());
+            let root = PathBuf::from(base).join(format!("skt{}-{n}", std::process::id()));
             let _ = std::fs::remove_dir_all(&root);
             std::fs::DirBuilder::new()
                 .mode(0o700)
@@ -90,6 +95,9 @@ mod tests {
         }
 
         fn serve(&self) -> Kernel {
+            // A killed kernel may have left its discovery file. Read it before this
+            // start: the new kernel can write its own at any time after the spawn.
+            let previous = self.instance();
             let child = Command::new(BIN)
                 .arg("--home")
                 .arg(&self.path)
@@ -99,15 +107,16 @@ mod tests {
                 .stderr(Stdio::piped())
                 .spawn()
                 .unwrap();
-            // Wait for a discovery file written by this start (a stale one from a
-            // killed kernel may still be there).
-            let previous = self.instance();
-            let deadline = Instant::now().checked_add(Duration::from_secs(20)).unwrap();
+            let mut kernel = Kernel { child: Some(child) };
+            let started = Instant::now();
             while self.instance().is_none() || self.instance() == previous {
-                assert!(Instant::now() < deadline, "kernel did not start");
+                let exited = kernel.child.as_mut().unwrap().try_wait().unwrap();
+                assert!(exited.is_none(), "kernel ended at start: {exited:?}");
+                let waited = started.elapsed();
+                assert!(waited < HANG_LIMIT, "kernel did not start in {waited:?}");
                 std::thread::sleep(Duration::from_millis(20));
             }
-            Kernel { child: Some(child) }
+            kernel
         }
 
         fn instance(&self) -> Option<String> {
@@ -195,7 +204,7 @@ mod tests {
             // On Darwin, setsockopt can fail with EINVAL once the peer has closed the
             // socket (the kernel may close at once, e.g. at a connection cap). Reads
             // then return end-of-file immediately, so the timeout is not needed.
-            let _ = s.set_read_timeout(Some(Duration::from_secs(10)));
+            let _ = s.set_read_timeout(Some(HANG_LIMIT));
             s
         }
 
