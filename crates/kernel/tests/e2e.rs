@@ -257,6 +257,17 @@ mod tests {
             serde_json::from_slice(&buf).map_err(|_| "malformed")
         }
 
+        /// Sends nothing and reads until there is no next frame: how it ended. Events
+        /// sent earlier can still arrive.
+        fn end(&mut self) -> &'static str {
+            loop {
+                match self.read_frame() {
+                    Ok(v) => assert!(v.get("event").is_some(), "{v}"),
+                    Err(end) => return end,
+                }
+            }
+        }
+
         /// One request; events received meanwhile are kept. `Err` holds the error.
         fn call(
             &mut self,
@@ -631,40 +642,41 @@ mod tests {
         assert_eq!(list["principals"][0]["revoked"], json!(true));
     }
 
+    /// A rotation or revocation closes the principal's connections although they send
+    /// nothing, and frees their slots (SPEC §12.2). With two slots, the new token can
+    /// connect only when the old connection is gone. A request on such a connection
+    /// is answered `unauthenticated`: see `ended_credentials` in the transport.
     #[test]
     fn rotation_and_revocation_end_live_connections() {
-        let home = Home::new(None);
+        let home = Home::new(Some(json!({"format": 1, "authenticated_connections": 2})));
         let _kernel = home.serve();
         let mut s = setup(&home);
         // principal commands work while serve runs (a second process).
         let (ok, v) = home.cli(&["principal", "rotate", "--id", &s.driver_id]);
         assert!(ok, "{v}");
         let new_token = v["token"].as_str().unwrap().to_owned();
-        let err = s.drv.call("driver.lease", json!({})).err().unwrap();
-        assert_eq!(code(&err), "unauthenticated");
-        assert!(s.drv.closed());
-        let mut drv = Client::connect(&home, "driver", &new_token).unwrap();
+        assert_eq!(s.drv.end(), "closed");
+        let started = Instant::now();
+        let mut drv = loop {
+            match Client::connect(&home, "driver", &new_token) {
+                Ok(c) => break c,
+                // The client can see the end before the kernel has counted it.
+                Err(e) if code(&e) == "busy" && started.elapsed() < HANG_LIMIT => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(e) => panic!("{e}"),
+            }
+        };
         drv.call("driver.lease", json!({})).unwrap();
-        assert!(Client::connect(&home, "driver", &s.driver_token).is_err());
+        let old = Client::connect(&home, "driver", &s.driver_token).err();
+        assert_eq!(code(&old.unwrap()), "unauthenticated");
+        // The operator's own connection was not affected.
+        let policy = json!({"swarm_id": s.swarm});
+        s.op.call("policy.get", policy).unwrap();
         // Revoking the operator revokes its driver too.
-        let op_id = home.cli(&["principal", "list"]).1["principals"][0]["principal_id"]
-            .as_str()
-            .unwrap()
-            .to_owned();
-        assert!(home.cli(&["principal", "revoke", "--id", &op_id]).0);
-        assert_eq!(
-            code(&drv.call("driver.lease", json!({})).err().unwrap()),
-            "unauthenticated"
-        );
-        assert_eq!(
-            code(
-                &s.op
-                    .call("policy.get", json!({"swarm_id": s.swarm}))
-                    .err()
-                    .unwrap()
-            ),
-            "unauthenticated"
-        );
+        assert!(home.cli(&["principal", "revoke", "--id", &s.op_id]).0);
+        assert_eq!(drv.end(), "closed");
+        assert_eq!(s.op.end(), "closed");
     }
 
     #[test]

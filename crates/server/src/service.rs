@@ -399,15 +399,10 @@ impl<S: Store> Service<S> {
         });
         // The principal's credential must still be current (SPEC §12.2): a rotated
         // or revoked principal gets `unauthenticated`, and the connection closes.
-        if let Some(epoch) = caller.credential_epoch {
-            let live = match self.store.principal(&caller.principal) {
-                Ok(Some(p)) => !p.revoked && p.epoch == epoch,
-                Ok(None) => false,
-                Err(e) => return Reply::error(e.into()),
-            };
-            if !live {
-                return Reply::error(KernelError::Unauthenticated);
-            }
+        match self.credential_current(caller) {
+            Ok(true) => {}
+            Ok(false) => return Reply::error(KernelError::Unauthenticated),
+            Err(e) => return Reply::error(e),
         }
         // Observe the clock once, so every write of this request carries its time.
         self.now();
@@ -526,6 +521,16 @@ impl<S: Store> Service<S> {
             message.delivery_id,
             self.config.max_frame
         ));
+    }
+
+    /// Whether the credential `caller` authenticated with is still the principal's
+    /// current one: neither rotated nor revoked since (SPEC §12.2).
+    pub fn credential_current(&self, caller: &Caller) -> Result<bool, KernelError> {
+        let Some(epoch) = caller.credential_epoch else {
+            return Ok(true);
+        };
+        let principal = self.store.principal(&caller.principal)?;
+        Ok(principal.is_some_and(|p| !p.revoked && p.epoch == epoch))
     }
 
     /// Whether `caller` may see events of `swarm` (event routing, SPEC §7.1).

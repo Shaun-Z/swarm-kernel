@@ -142,6 +142,12 @@ impl Connection {
         matches!(self.phase, Phase::Closed)
     }
 
+    /// Ends the connection without a reply: it has no caller any more and answers
+    /// nothing (SPEC §12.2, a rotated or revoked principal).
+    pub fn end(&mut self) {
+        self.phase = Phase::Closed;
+    }
+
     fn close_with(&mut self, id: Option<u64>, error: &KernelError) -> Step {
         self.phase = Phase::Closed;
         let reply = id.and_then(|id| self.encode_error(id, error));

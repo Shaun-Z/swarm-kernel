@@ -340,7 +340,7 @@ impl<S: Store> Engine<S> {
     /// connections; `message.state` to operators scoped to the swarm and to the
     /// driver that attested the sender. A connection negotiated below an event's
     /// `min_version` (set by the service from the Swarm's authority) never receives
-    /// it (SPEC §14.1); no store is read here. Events never displace responses.
+    /// it (SPEC §14.1). Events never displace responses.
     /// The authenticated connections that receive a `delivery.available` or
     /// `message.state` event (see [`receives`]).
     fn audience(&self, event: &Event) -> Vec<&ConnState> {
@@ -350,10 +350,36 @@ impl<S: Store> Engine<S> {
                 c.conn.caller().is_some_and(|k| {
                     receives(c.conn.version(), k, event, |k, s| {
                         self.service.caller_sees_swarm(k, s)
-                    })
+                    }) && self.may_receive(k)
                 })
             })
             .collect()
+    }
+
+    /// No event goes to a connection whose principal was rotated or revoked, or whose
+    /// credential cannot be read (SPEC §12.2).
+    fn may_receive(&self, caller: &Caller) -> bool {
+        self.service.credential_current(caller).unwrap_or(false)
+    }
+
+    /// Closes the connections whose principal was rotated or revoked since they
+    /// authenticated (SPEC §12.2). One with a request in flight is left to that
+    /// request, which is answered `unauthenticated` and closes it. After a failed read
+    /// the next tick checks again.
+    fn close_stale(&mut self) {
+        for (conn, state) in &mut self.conns {
+            let stale = state
+                .conn
+                .caller()
+                .is_some_and(|k| matches!(self.service.credential_current(k), Ok(false)));
+            if stale && lock(&state.shared.in_flight).is_empty() {
+                self.log
+                    .info(&format!("conn {conn}: principal rotated or revoked"));
+                // Once only: the reader task may report the end after the next tick.
+                state.conn.end();
+                close(&state.shared);
+            }
+        }
     }
 
     fn route(&self, events: &[Event]) {
@@ -370,7 +396,11 @@ impl<S: Store> Engine<S> {
                         .unwrap_or_default(),
                     self.conns
                         .get(&connection.0)
-                        .filter(|c| c.conn.caller().is_some_and(|k| k.lifecycle))
+                        .filter(|c| {
+                            c.conn
+                                .caller()
+                                .is_some_and(|k| k.lifecycle && self.may_receive(k))
+                        })
                         .into_iter()
                         .collect(),
                 ),
@@ -407,6 +437,7 @@ impl<S: Store> Engine<S> {
                 .log
                 .warn(&format!("tick failed: {}", e.code().as_str())),
         }
+        self.close_stale();
     }
 
     /// Answers a frame still queued after the drain deadline: `internal`.
@@ -1078,6 +1109,265 @@ mod tests {
                 &lifecycle,
                 |_, _| true
             ));
+        }
+    }
+
+    // ------------------------------------------------ ended credentials (P3-30)
+
+    mod ended_credentials {
+        use super::super::*;
+        use super::global;
+        use swarm_kernel_core::ids::{KernelInstanceId, NodeId};
+        use swarm_kernel_core::traits::WallMs;
+        use swarm_kernel_server::auth::{revoke_principal, rotate_principal};
+        use swarm_kernel_testkit::fakes::SeededRandom;
+        use swarm_kernel_testkit::harness::{Harness, SWARM};
+        use swarm_kernel_testkit::store::MemoryStore;
+
+        const AT: WallMs = WallMs(1_700_000_000_000);
+        const OPERATOR: u64 = 1;
+        const DRIVER: u64 = 2;
+        const OBSERVER: u64 = 3;
+
+        struct Kit {
+            engine: Engine<MemoryStore>,
+            principals: BTreeMap<u64, Caller>,
+            received: BTreeMap<u64, amsc::UnboundedReceiver<Out>>,
+        }
+
+        impl Kit {
+            /// An operator, its driver and its observer, each with one idle connection.
+            fn new() -> Self {
+                let op = "op_0123456789ABCDEFGHJKMNPQRS";
+                let h = Harness::<MemoryStore>::from_fixture(&serde_json::json!({"principals": {
+                    "op": {"kind": "operator", "id": op, "scopes": [SWARM]},
+                    "drv": {"kind": "driver", "id": "drv_0123456789ABCDEFGHJKMNPQRS",
+                        "operator": op, "scopes": [SWARM], "capabilities": ["lifecycle"]},
+                    "obs": {"kind": "observer", "id": "obs_0123456789ABCDEFGHJKMNPQRS",
+                        "operator": op, "scopes": [SWARM]}}}))
+                .unwrap();
+                let principals: BTreeMap<u64, Caller> =
+                    [(OPERATOR, "op"), (DRIVER, "drv"), (OBSERVER, "obs")]
+                        .map(|(conn, label)| (conn, h.caller(label).unwrap()))
+                        .into();
+                let mut kit = Self {
+                    engine: Engine {
+                        service: h.service,
+                        hello: KernelHello {
+                            versions: vec![Version::V0_3],
+                            instance: KernelInstanceId::from_u128(2),
+                            node: NodeId::from_u128(1),
+                            max_frame: MAX_FRAME,
+                            secret: [3; 32],
+                        },
+                        limits: Limits::default(),
+                        conns: BTreeMap::new(),
+                        authenticated: 0,
+                        global: Arc::new(global()),
+                        log: Arc::new(crate::NoLog),
+                    },
+                    principals,
+                    received: BTreeMap::new(),
+                };
+                for conn in [OPERATOR, DRIVER, OBSERVER] {
+                    kit.connect(conn, conn, 1);
+                }
+                kit
+            }
+
+            /// An authenticated connection `conn` of `who` at credential epoch `epoch`.
+            fn connect(&mut self, conn: u64, who: u64, epoch: u64) {
+                let (out, received) = amsc::unbounded_channel();
+                let shared = Arc::new(Shared {
+                    authenticated: AtomicBool::new(true),
+                    counts_unauthenticated: AtomicBool::new(false),
+                    max_frame: AtomicU32::new(MAX_FRAME),
+                    in_flight: Mutex::new(BTreeSet::new()),
+                    preauth_pending: AtomicBool::new(false),
+                    out,
+                    out_bytes: AtomicUsize::new(0),
+                    closed: Notify::new(),
+                    observer: Mutex::new(None),
+                });
+                let mut connection =
+                    Connection::authenticated_at(self.principals[&who].clone(), Version::V0_3)
+                        .with_id(ConnectionId(conn));
+                connection.set_credential_epoch(Some(epoch));
+                let state = ConnState {
+                    conn: connection,
+                    shared,
+                };
+                self.engine.conns.insert(conn, state);
+                self.engine.authenticated = self.engine.authenticated.saturating_add(1);
+                self.received.insert(conn, received);
+            }
+
+            fn rotate(&mut self, who: u64) {
+                let id = self.principals[&who].principal;
+                let random = SeededRandom::new(who);
+                rotate_principal(self.engine.service.store_mut(), &random, &id, AT).unwrap();
+            }
+
+            fn revoke(&mut self, who: u64) {
+                let id = self.principals[&who].principal;
+                revoke_principal(self.engine.service.store_mut(), &id, AT).unwrap();
+            }
+
+            /// Routes one event of each kind, the lifecycle hint to connection `hinted`.
+            fn route_all(&mut self, hinted: u64) {
+                let driver = self.principals[&DRIVER].driver_id().unwrap();
+                let params = serde_json::from_value(serde_json::json!({
+                    "message_id": {"swarm_id": SWARM,
+                        "origin_node": "node_0123456789ABCDEFGHJKMNPQRS", "origin_seq": 1},
+                    "delivery_id": "dlv_0123456789ABCDEFGHJKMNPQRS",
+                    "state": "queued", "outcome_unknown": false}))
+                .unwrap();
+                self.engine.route(&[
+                    Event::DeliveryAvailable {
+                        driver,
+                        min_version: Version::V0_3,
+                    },
+                    Event::LifecycleAvailable {
+                        connection: ConnectionId(hinted),
+                    },
+                    Event::MessageState {
+                        swarm: SWARM.parse().unwrap(),
+                        driver,
+                        params,
+                        min_version: Version::V0_3,
+                    },
+                ]);
+            }
+
+            /// What `conn` was sent since the last call: event names, error codes and
+            /// `closed`.
+            fn take(&mut self, conn: u64) -> Vec<String> {
+                let received = self.received.get_mut(&conn).unwrap();
+                let mut out = Vec::new();
+                while let Ok(item) = received.try_recv() {
+                    out.push(match item {
+                        Out::Close => "closed".to_owned(),
+                        Out::Frame(bytes) => {
+                            let v: serde_json::Value =
+                                serde_json::from_slice(bytes.get(4..).unwrap()).unwrap();
+                            let name = v.get("event").unwrap_or(&v["error"]["code"]);
+                            name.as_str().unwrap().to_owned()
+                        }
+                    });
+                }
+                out
+            }
+        }
+
+        fn events_of(who: u64) -> &'static [&'static str] {
+            match who {
+                OPERATOR => &["message.state"],
+                DRIVER => &["delivery.available", "lifecycle.available", "message.state"],
+                _ => &[],
+            }
+        }
+
+        /// SPEC §12.2: after a rotation or a revocation, an idle connection of that
+        /// principal gets no event of any kind; the next tick closes it and its slot is
+        /// free. The other connections go on as before. Revoking an operator also ends
+        /// the principals created under it; rotating one does not.
+        #[test]
+        fn an_idle_connection_gets_no_events_and_is_closed() {
+            type End = fn(&mut Kit, u64);
+            let all = [OPERATOR, DRIVER, OBSERVER];
+            let cases: [(&str, End, u64, &[u64]); 5] = [
+                ("rotated operator", Kit::rotate, OPERATOR, &[OPERATOR]),
+                ("rotated driver", Kit::rotate, DRIVER, &[DRIVER]),
+                ("rotated observer", Kit::rotate, OBSERVER, &[OBSERVER]),
+                ("revoked driver", Kit::revoke, DRIVER, &[DRIVER]),
+                ("revoked operator", Kit::revoke, OPERATOR, &all),
+            ];
+            for (name, end, who, ended) in cases {
+                let mut kit = Kit::new();
+                kit.route_all(DRIVER);
+                kit.engine.tick();
+                for conn in all {
+                    assert_eq!(kit.take(conn), events_of(conn), "{name}: {conn} before");
+                }
+
+                end(&mut kit, who);
+                kit.route_all(DRIVER);
+                for conn in all {
+                    let want: &[&str] = if ended.contains(&conn) {
+                        &[]
+                    } else {
+                        events_of(conn)
+                    };
+                    assert_eq!(kit.take(conn), want, "{name}: {conn} events");
+                }
+
+                kit.engine.tick();
+                for conn in all {
+                    let want: &[&str] = if ended.contains(&conn) {
+                        &["closed"]
+                    } else {
+                        &[]
+                    };
+                    assert_eq!(kit.take(conn), want, "{name}: {conn} tick");
+                }
+                // A further tick before the reader task reports does not close it again.
+                kit.engine.tick();
+                for conn in ended {
+                    assert!(kit.take(*conn).is_empty(), "{name}: {conn} closed twice");
+                }
+                // The reader task reports the closed connection; its slot is free then.
+                for conn in ended {
+                    kit.engine.closed(*conn);
+                }
+                let open = all.len().saturating_sub(ended.len());
+                assert_eq!(kit.engine.authenticated, open, "{name}: slots");
+            }
+        }
+
+        /// The new token's connection works while the old one ends.
+        #[test]
+        fn a_connection_with_the_new_token_goes_on() {
+            let mut kit = Kit::new();
+            kit.rotate(DRIVER);
+            kit.connect(9, DRIVER, 2);
+            kit.route_all(9);
+            kit.engine.tick();
+            assert_eq!(kit.take(DRIVER), ["closed"]);
+            assert_eq!(kit.take(9), events_of(DRIVER));
+        }
+
+        /// A request that arrived before the tick is answered `unauthenticated`; the
+        /// tick does not close the connection under it.
+        #[test]
+        fn a_request_in_flight_gets_its_answer_first() {
+            let mut kit = Kit::new();
+            kit.rotate(DRIVER);
+            let shared = kit.engine.conns[&DRIVER].shared.clone();
+            lock(&shared.in_flight).insert(7);
+            kit.engine.tick();
+            assert!(kit.take(DRIVER).is_empty());
+            let request = br#"{"id":7,"method":"driver.lease","params":{}}"#;
+            kit.engine.frame(DRIVER, request, Some(7));
+            assert_eq!(kit.take(DRIVER), ["unauthenticated", "closed"]);
+        }
+
+        /// While credentials cannot be read, no event is sent and no connection is
+        /// closed; afterwards both go on as before.
+        #[test]
+        fn an_unreadable_credential_gets_no_events_and_stays_open() {
+            let mut kit = Kit::new();
+            kit.engine.service.store_mut().set_corrupt(true);
+            kit.route_all(DRIVER);
+            kit.engine.tick();
+            for conn in [OPERATOR, DRIVER, OBSERVER] {
+                assert!(kit.take(conn).is_empty(), "{conn}");
+            }
+            kit.engine.service.store_mut().set_corrupt(false);
+            kit.route_all(DRIVER);
+            kit.engine.tick();
+            for conn in [OPERATOR, DRIVER, OBSERVER] {
+                assert_eq!(kit.take(conn), events_of(conn), "{conn}");
+            }
         }
     }
 }
