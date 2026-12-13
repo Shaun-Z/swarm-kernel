@@ -11,6 +11,7 @@ use swarm_kernel_core::ids::{
     DeliveryId, Epoch, IdempotencyKey, MemberId, MessageId, NodeId, OperationId, ProjectId,
     ProviderId, RoleId, Seq, SessionId, SwarmId, TeamId, ThreadId,
 };
+use swarm_kernel_core::lineage::OutOfPolicy;
 use swarm_kernel_core::policy::{
     Concurrency, Grant, Member, MemberOrigin, MessageScope, PaseoReadTool, Policy, PolicyError,
     PolicyParts, Role,
@@ -346,6 +347,13 @@ pub struct SpawnPolicyWire {
         skip_serializing_if = "Option::is_none"
     )]
     pub rate: Option<SpawnRateWire>,
+    /// Absent means `refuse`; kept absent, so stored digests do not change.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub out_of_policy: Option<Str<OutOfPolicy>>,
 }
 
 impl SpawnPolicyWire {
@@ -375,6 +383,9 @@ impl SpawnPolicyWire {
             max_depth: self.max_depth,
             allowed_providers: self.allowed_providers.iter().map(|p| p.0.clone()).collect(),
             rate,
+            out_of_policy: self
+                .out_of_policy
+                .map_or(OutOfPolicy::Refuse, |choice| choice.0),
         })
     }
 }

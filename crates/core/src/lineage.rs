@@ -131,7 +131,7 @@ wire_enum!(
 );
 
 wire_enum!(
-    /// Why a spawn became a proposal instead of an automatic admission (§14.5).
+    /// Why a spawn is outside `spawn_policy` (§14.5), in wire order.
     SpawnReason {
         Disabled => "disabled",
         Count => "count",
@@ -410,6 +410,15 @@ impl Intent {
 
 // ------------------------------------------------------------------ spawn_policy
 
+wire_enum!(
+    /// `spawn_policy.out_of_policy` (§14.5): what happens to an authorized spawn
+    /// that has at least one [`SpawnReason`]. Absent means `refuse`.
+    OutOfPolicy {
+        Refuse => "refuse",
+        Propose => "propose",
+    }
+);
+
 /// `rate` (§14.5): automatic admissions in a sliding window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SpawnRate {
@@ -431,10 +440,11 @@ pub struct SpawnPolicy {
     pub max_depth: u32,
     pub allowed_providers: BTreeSet<ProviderId>,
     pub rate: Option<SpawnRate>,
+    pub out_of_policy: OutOfPolicy,
 }
 
 impl Default for SpawnPolicy {
-    /// Absent `spawn_policy`: `auto_approve: false`, 6, 2, `[]`, no rate.
+    /// Absent `spawn_policy`: `auto_approve: false`, 6, 2, `[]`, no rate, `refuse`.
     fn default() -> Self {
         Self {
             auto_approve: false,
@@ -442,13 +452,15 @@ impl Default for SpawnPolicy {
             max_depth: 2,
             allowed_providers: BTreeSet::new(),
             rate: None,
+            out_of_policy: OutOfPolicy::Refuse,
         }
     }
 }
 
 impl SpawnPolicy {
-    /// The routing reasons of a spawn (`spawnPolicyReasons` in the plugin). Empty:
-    /// automatic admission. They never deny; an approval overrides them.
+    /// Every reason a spawn is outside the policy (`spawnPolicyReasons` in the
+    /// plugin), in the order of [`SpawnReason::ALL`]. Empty: automatic admission.
+    /// [`Self::out_of_policy`] decides what a reason leads to.
     pub fn reasons(
         &self,
         provider: &ProviderId,
@@ -762,6 +774,14 @@ pub trait LifecycleStore {
         swarm: &SwarmId,
         since: WallMs,
     ) -> Result<usize, crate::traits::StoreError>;
+    /// The time of the automatic admission at or after `since` that has exactly
+    /// `older` earlier ones in that range.
+    fn spawn_since_at(
+        &self,
+        swarm: &SwarmId,
+        since: WallMs,
+        older: usize,
+    ) -> Result<Option<WallMs>, crate::traits::StoreError>;
     /// The non-terminal intents of the Swarm, in issue order (bounded by the §14.7
     /// caps and the exempt-intent gate: at most `MAX_OPEN_INTENTS`).
     fn open_intents(&self, swarm: &SwarmId) -> Result<Vec<Intent>, crate::traits::StoreError>;
@@ -804,8 +824,9 @@ mod tests {
     }
 
     #[test]
-    fn absent_spawn_policy_routes_every_spawn_to_a_proposal() {
+    fn absent_spawn_policy_refuses_every_spawn() {
         let p = SpawnPolicy::default();
+        assert_eq!(p.out_of_policy, OutOfPolicy::Refuse);
         assert_eq!(
             p.reasons(&provider("claude"), 1, 0, 0),
             vec![SpawnReason::Disabled, SpawnReason::Provider]
@@ -823,6 +844,7 @@ mod tests {
                 window_minutes: 10,
                 max_spawns: 1,
             }),
+            out_of_policy: OutOfPolicy::Refuse,
         };
         assert!(p.reasons(&provider("codex"), 1, 1, 0).is_empty());
         assert_eq!(

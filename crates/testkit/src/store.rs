@@ -1901,6 +1901,23 @@ impl LifecycleStore for MemoryStore {
             .count())
     }
 
+    fn spawn_since_at(
+        &self,
+        swarm: &SwarmId,
+        since: WallMs,
+        older: usize,
+    ) -> Result<Option<WallMs>, StoreError> {
+        let mut times: Vec<WallMs> = self
+            .read()?
+            .spawn_history
+            .iter()
+            .filter(|h| &h.swarm == swarm && h.at >= since)
+            .map(|h| h.at)
+            .collect();
+        times.sort_unstable();
+        Ok(times.get(older).copied())
+    }
+
     fn open_intents(&self, swarm: &SwarmId) -> Result<Vec<Intent>, StoreError> {
         let mut out: Vec<Intent> = self
             .read()?

@@ -147,7 +147,7 @@
 
     "spawn_policy": {
       "x-since": "0.3",
-      "description": "Optional in every version; enforced only for kernel-authority Swarms (SPEC §14.5). Part of the policy digest. Absent = auto_approve false, 6, 2, [], no rate.",
+      "description": "Optional in every version; enforced only for kernel-authority Swarms (SPEC §14.5). Part of the policy digest. Absent = auto_approve false, 6, 2, [], no rate, out_of_policy refuse.",
       "type": "object",
       "properties": {
         "auto_approve": { "type": "boolean" },
@@ -167,6 +167,10 @@
           },
           "required": ["window_minutes", "max_spawns"],
           "additionalProperties": false
+        },
+        "out_of_policy": {
+          "description": "What an authorized spawn outside this policy leads to: refused with every reason, or a proposal. Absent = refuse (SPEC §14.5).",
+          "enum": ["refuse", "propose"]
         }
       },
       "required": ["auto_approve", "max_generated_members", "max_depth", "allowed_providers"],

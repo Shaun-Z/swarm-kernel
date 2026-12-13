@@ -40,7 +40,7 @@
   "$defs": {
     "error_v0_3": {
       "x-since": "0.3",
-      "description": "The error object in sessions negotiated at 0.3 (SPEC §14.1, §14.13). As the root schema, except that forbidden, conflict and invalid_params may carry data {reason} from the closed enums below; errors produced by 0.1/0.2 rules may omit data. Lower sessions use the root schema, which forbids data on these codes.",
+      "description": "The error object in sessions negotiated at 0.3 (SPEC §14.1, §14.13). As the root schema, except that forbidden, conflict and invalid_params may carry data {reason} from the closed enums below, and spawn_refused also its reasons; errors produced by 0.1/0.2 rules may omit data. Lower sessions use the root schema, which forbids data on these codes.",
       "type": "object",
       "properties": {
         "code": { "$ref": "#/properties/code" },
@@ -78,16 +78,39 @@
     },
     "forbidden_data": {
       "x-since": "0.3",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "reason": {
+              "enum": [
+                "approval_required", "not_live", "not_granted", "delegation_exceeds", "invalid_chain",
+                "not_ancestor", "configured_target"
+              ]
+            }
+          },
+          "required": ["reason"],
+          "additionalProperties": false
+        },
+        { "$ref": "#/$defs/spawn_refused_data" }
+      ]
+    },
+    "spawn_refused_data": {
+      "x-since": "0.3",
+      "description": "member.spawn outside spawn_policy with out_of_policy refuse (SPEC §14.6). `reasons` holds every reason, in the order of the enum. `next_available_at_ms` is present only with the reason rate and max_spawns above 0.",
       "type": "object",
       "properties": {
-        "reason": {
-          "enum": [
-            "approval_required", "not_live", "not_granted", "delegation_exceeds", "invalid_chain",
-            "not_ancestor", "configured_target"
-          ]
-        }
+        "reason": { "const": "spawn_refused" },
+        "reasons": {
+          "type": "array",
+          "items": { "enum": ["disabled", "count", "depth", "provider", "rate"] },
+          "minItems": 1,
+          "maxItems": 5,
+          "uniqueItems": true
+        },
+        "next_available_at_ms": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/timestamp_ms" }
       },
-      "required": ["reason"],
+      "required": ["reason", "reasons"],
       "additionalProperties": false
     },
     "conflict_data": {

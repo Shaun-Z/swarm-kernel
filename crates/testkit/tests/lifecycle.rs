@@ -108,6 +108,19 @@ mod tests {
         f
     }
 
+    /// Spawns outside the policy become proposals instead of being refused.
+    fn proposing(base: Value) -> Value {
+        let mut f = base;
+        f["policy"]["spawn_policy"]["out_of_policy"] = json!("propose");
+        f
+    }
+
+    /// `expected` for a refused spawn.
+    fn refused(name: &str, reasons: &[&str]) -> Value {
+        json!({"name": name, "error_code": "forbidden", "error_reason": "spawn_refused",
+            "error_data": {"reason": "spawn_refused", "reasons": reasons}})
+    }
+
     fn attach() -> Value {
         json!({"name": "attach", "connection": "w", "caller": "driver_a", "method": "driver.attach",
             "params": {"swarm_id": SWARM, "worker_generation": 1, "expected_mode_revision": 1,
@@ -277,7 +290,7 @@ mod tests {
 
     #[test]
     fn reasons_route_to_proposals_which_repeat_conflict_and_close() {
-        let f = auto_approve(fixture(), false);
+        let f = proposing(auto_approve(fixture(), false));
         run(
             json!({"fixture": f, "steps": [
                 attach(),
@@ -315,6 +328,190 @@ mod tests {
                 "spawn_history": 0,
                 "authority": {SWARM: {"lineage_revision": 0}},
                 "audit_counts": {"member.spawn": 2, "member.reject": 1}
+            }),
+        );
+    }
+
+    /// Without `out_of_policy` a spawn outside the policy is refused with every reason
+    /// in order, and only its audit event is stored (SPEC §14.6, P3-21).
+    #[test]
+    fn an_out_of_policy_spawn_is_refused_with_every_reason_and_stores_nothing() {
+        let mut limited = with_lineage(fixture());
+        limited["policy"]["spawn_policy"] = json!({"auto_approve": false, "max_generated_members": 2,
+            "max_depth": 1, "allowed_providers": [],
+            "rate": {"window_minutes": 10, "max_spawns": 0}});
+        let mut absent = fixture();
+        absent["policy"]
+            .as_object_mut()
+            .unwrap()
+            .remove("spawn_policy");
+        let mut explicit = fixture();
+        explicit["policy"]["spawn_policy"]["allowed_providers"] = json!([]);
+        explicit["policy"]["spawn_policy"]["out_of_policy"] = json!("refuse");
+        for (f, parent, reasons, revision) in [
+            (
+                limited,
+                KID,
+                &["disabled", "count", "depth", "provider", "rate"][..],
+                1,
+            ),
+            (absent, LEAD, &["disabled", "provider"][..], 0),
+            (explicit, LEAD, &["provider"][..], 0),
+        ] {
+            run(
+                json!({"fixture": f, "steps": [
+                    attach(),
+                    spawn("s", parent, "x1"),
+                    // The same operation again: evaluated afresh, no stored result.
+                    {"name": "again", "connection": "w", "caller": "driver_a", "method": "member.spawn",
+                        "params": spawn_params(parent, "x1", "rk-x1", "op-s")},
+                    {"name": "lookup", "caller": "driver_a", "method": "operation.lookup",
+                        "params": {"method": "member.spawn", "operation_id": "op-s"}}
+                ]}),
+                json!({
+                    "step_expectations": [
+                        refused("s", reasons),
+                        refused("again", reasons),
+                        {"name": "lookup", "result": {"status": "absent"}}
+                    ],
+                    "lineage": {"x1": {"absent": true}},
+                    "proposals_by_member": {"x1": []},
+                    "spawn_history": 0,
+                    "authority": {SWARM: {"lineage_revision": revision}},
+                    "audit_counts": {"member.spawn": 2},
+                    "audit_details": {"member.spawn": {"count": 2, "includes": [
+                        "outcome refused", &reasons.join(","), "policy_revision 1"]}}
+                }),
+            );
+        }
+    }
+
+    /// Authorization and the taken `member_id` are decided before the policy.
+    #[test]
+    fn an_unauthorized_spawn_never_learns_the_policy_reasons() {
+        run(
+            json!({"fixture": auto_approve(fixture(), false), "steps": [
+                attach(),
+                spawn("not_granted", ALICE, "kid"),
+                spawn("taken", LEAD, "bob")
+            ]}),
+            json!({
+                "step_expectations": [
+                    {"name": "not_granted", "error_code": "forbidden",
+                        "error_data": {"reason": "not_granted"}},
+                    {"name": "taken", "error_code": "conflict",
+                        "error_data": {"reason": "member_exists"}}
+                ],
+                "audit_counts": {"member.spawn": 0}
+            }),
+        );
+    }
+
+    /// `rate`: the refusal names when the window has room, a refused spawn does not
+    /// count, and the same operation is admitted once there is room.
+    #[test]
+    fn a_rate_refusal_names_the_next_slot_and_the_same_operation_then_succeeds() {
+        let mut f = fixture();
+        f["policy"]["spawn_policy"]["rate"] = json!({"window_minutes": 10, "max_spawns": 2});
+        let retry = |name: &str, advance: u64| {
+            json!({"name": name, "connection": "w", "caller": "driver_a", "method": "member.spawn",
+                "advance_ms": advance, "params": spawn_params(LEAD, "c", "rk-c", "op-c")})
+        };
+        let rate = |name: &str| {
+            json!({"name": name, "error_code": "forbidden", "error_data": {
+                "reason": "spawn_refused", "reasons": ["rate"],
+                "next_available_at_ms": NOW + 600_000}})
+        };
+        run(
+            json!({"fixture": f, "steps": [
+                attach(),
+                spawn("a", LEAD, "a"),
+                {"name": "b", "connection": "w", "caller": "driver_a", "method": "member.spawn",
+                    "advance_ms": 1_000, "params": spawn_params(LEAD, "b", "rk-b", "op-b")},
+                retry("full", 1_000),
+                // One millisecond before the first admission leaves the window.
+                retry("still_full", 597_999),
+                retry("room", 1),
+                retry("replayed", 0)
+            ]}),
+            json!({
+                "step_expectations": [
+                    {"name": "a", "result_fields": {"outcome": "admitted"}},
+                    {"name": "b", "result_fields": {"outcome": "admitted"}},
+                    rate("full"),
+                    rate("still_full"),
+                    {"name": "room", "result_fields": {"outcome": "admitted"}},
+                    {"name": "replayed", "same_result_as": "room"}
+                ],
+                "spawn_history": 3
+            }),
+        );
+    }
+
+    /// A policy that refuses closes the pending proposals in its own commit; `propose`
+    /// keeps them (SPEC §14.6, §14.8).
+    #[test]
+    fn a_policy_commit_to_refuse_supersedes_pending_proposals() {
+        for (choice, state) in [
+            (json!("propose"), "pending"),
+            (json!("refuse"), "superseded"),
+            (Value::Null, "superseded"),
+        ] {
+            let mut f = proposing(with_lineage(fixture()));
+            let mut policy = f["policy"].clone();
+            let spawn_policy = policy["spawn_policy"].as_object_mut().unwrap();
+            if choice.is_null() {
+                spawn_policy.remove("out_of_policy");
+            } else {
+                spawn_policy.insert("out_of_policy".into(), choice.clone());
+            }
+            let params = json!({"swarm_id": SWARM, "expected_revision": 1, "digest": d("dd"),
+                "policy": policy, "plan": [], "operation_id": "op-commit"});
+            f["passphrases"] = json!(["operator"]);
+            f["grants"] = json!([{"operator": "operator", "kind": "operation", "method": "policy.commit",
+                "swarm_id": SWARM, "operation_id": "op-commit",
+                "request": {"method": "policy.commit", "params": params}}]);
+            run(
+                json!({"fixture": f, "steps": [
+                    {"name": "commit", "caller": "operator", "method": "policy.commit", "params": params}
+                ]}),
+                json!({
+                    "step_expectations": [{"name": "commit", "result_fields": {"revision": 2}}],
+                    "proposals_by_member": {"p1": [state]},
+                    "audit_counts": {"member.proposal_superseded": u64::from(state == "superseded")}
+                }),
+            );
+        }
+    }
+
+    /// A proposal whose parent the same commit removes is closed once, not twice.
+    #[test]
+    fn a_proposal_closed_with_its_parent_is_not_closed_again_by_the_policy() {
+        let mut f = proposing(with_lineage(fixture()));
+        f["lineage"][0]["parent_member_id"] = json!("alice");
+        let mut policy = f["policy"].clone();
+        policy["members"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|m| m["member_id"] != "alice");
+        policy["spawn_policy"]["out_of_policy"] = json!("refuse");
+        let params = json!({"swarm_id": SWARM, "expected_revision": 1, "digest": d("dd"),
+            "policy": policy, "operation_id": "op-commit",
+            "plan": [{"action": "archive", "member_id": "alice",
+                "expected_session": {"session_id": ALICE, "epoch": 1}, "replay_key": "rk-arch-alice"}]});
+        f["passphrases"] = json!(["operator"]);
+        f["grants"] = json!([{"operator": "operator", "kind": "operation", "method": "policy.commit",
+            "swarm_id": SWARM, "operation_id": "op-commit",
+            "request": {"method": "policy.commit", "params": params}}]);
+        run(
+            json!({"fixture": f, "steps": [
+                {"name": "commit", "caller": "operator", "method": "policy.commit", "params": params}
+            ]}),
+            json!({
+                "step_expectations": [{"name": "commit", "result_fields": {"revision": 2}}],
+                "lineage": {"kid": {"state": "terminated", "terminated_reason": "parent_removed"}},
+                "proposals_by_member": {"p1": ["superseded"]},
+                "audit_counts": {"member.proposal_superseded": 1}
             }),
         );
     }
@@ -452,13 +649,14 @@ mod tests {
                     {"name": "driver_stop", "error_code": "forbidden"},
                     {"name": "stop", "result_fields": {"policy_revision": 2, "lineage_revision": 2}},
                     {"name": "policy", "result_fields": {"revision": 2}},
-                    {"name": "after", "result_fields": {"outcome": "pending"}}
+                    // `out_of_policy` is absent: refused, as main does after Stop All.
+                    refused("after", &["disabled"])
                 ],
                 "lineage": {
                     "kid": {"state": "terminated", "terminated_reason": "stop_all"},
                     "grandkid": {"state": "terminated", "terminated_reason": "stop_all"}
                 },
-                "proposals_by_member": {"p1": ["superseded"], "kid3": ["pending"]},
+                "proposals_by_member": {"p1": ["superseded"], "kid3": []},
                 "operation_auth": [{"caller": "operator", "method": "member.terminate",
                     "operation_id": "op-stop", "auth_method": "token+passphrase", "grant_id": G1}]
             }),
@@ -609,7 +807,8 @@ mod tests {
     #[test]
     fn spawning_below_depth_sixteen_is_refused_as_depth_exceeded() {
         let deep = "sess_4123456789ABCDEFGHJKMNPQRS";
-        let mut f = fixture();
+        // The hard cap shows only with `propose`: otherwise `depth` refuses first.
+        let mut f = proposing(fixture());
         f["sessions"]
             .as_array_mut()
             .unwrap()

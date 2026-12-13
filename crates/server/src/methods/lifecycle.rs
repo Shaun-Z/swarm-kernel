@@ -13,16 +13,16 @@ use swarm_kernel_core::authz::{Action, Decision, DenyReason, authorize};
 use swarm_kernel_core::delivery::{DeliveryState, LossReason};
 use swarm_kernel_core::error::{KernelError, Reason};
 use swarm_kernel_core::ids::{
-    Epoch, IntentId, MemberId, ProposalId, ReplayKey, SessionId, SwarmId,
+    Epoch, IntentId, MemberId, ProposalId, ProviderId, ReplayKey, SessionId, SwarmId,
 };
 use swarm_kernel_core::lineage::{
     ADMISSION_DEADLINE_MS, ApprovedLaunch, DEFAULT_INTENT_BATCH, Intent, IntentKind, IntentLease,
     IntentOrigin, IntentState, IntentUpsert, LINEAGE_RETENTION_MS, LaunchDigests, LifecycleWrite,
     LineageMember, LineageState, MAX_EFFECTIVE, MAX_INTENT_BATCH, MAX_INTENTS_PER_MEMBER,
     MAX_INTENTS_PER_SWARM, MAX_LINEAGE, MAX_LINEAGE_DEPTH, MAX_LINEAGE_GRANTS_BYTES,
-    MAX_PENDING_PER_PARENT, MAX_PENDING_PROPOSALS, PROPOSAL_LIFETIME_MS, Proposal, ProposalState,
-    SPAWN_HISTORY_MS, SettlementReason, SpawnHistoryRow, TerminateScope, TerminationReason,
-    exempt_gate_closed,
+    MAX_PENDING_PER_PARENT, MAX_PENDING_PROPOSALS, OutOfPolicy, PROPOSAL_LIFETIME_MS, Proposal,
+    ProposalState, SPAWN_HISTORY_MS, SettlementReason, SpawnHistoryRow, SpawnPolicy, SpawnReason,
+    TerminateScope, TerminationReason, exempt_gate_closed,
 };
 use swarm_kernel_core::policy::{Grant, Policy};
 use swarm_kernel_core::traits::{PolicyRecord, SessionRecord, WallMs};
@@ -406,6 +406,38 @@ impl<S: Store> Service<S> {
 
     // ------------------------------------------------------------ member.spawn
 
+    /// Every reason the spawn is outside `spawn_policy` (SPEC §14.5), from kernel
+    /// state, and with `rate` the time at which the window has room again.
+    fn spawn_reasons(
+        &self,
+        swarm: &SwarmId,
+        policy: &SpawnPolicy,
+        provider: &ProviderId,
+        depth: u32,
+        members: &Members,
+        now: WallMs,
+    ) -> Result<(Vec<SpawnReason>, Option<WallMs>), KernelError> {
+        let mut recent = 0;
+        let mut room_at = None;
+        if let Some(rate) = policy.rate {
+            // An admission leaves the window when it is exactly one window old.
+            let since = WallMs(now.0.saturating_sub(rate.window_ms()).saturating_add(1));
+            recent = self.store.spawns_since(swarm, since)?;
+            let max = usize::try_from(rate.max_spawns).unwrap_or(usize::MAX);
+            if max > 0
+                && let Some(older) = recent.checked_sub(max)
+            {
+                // There is room once every admission up to this one has left.
+                room_at = self
+                    .store
+                    .spawn_since_at(swarm, since, older)?
+                    .map(|at| after(at, rate.window_ms()));
+            }
+        }
+        let reasons = policy.reasons(provider, depth, members.entries.len(), recent);
+        Ok((reasons, room_at))
+    }
+
     pub(crate) fn member_spawn(&mut self, caller: &Caller, p: MemberSpawnParams) -> Outcome {
         let swarm = p.swarm_id.0;
         self.in_scope(caller, &swarm)?;
@@ -443,6 +475,33 @@ impl<S: Store> Service<S> {
         let replay_key = p.replay_key.0.clone();
         let provider = p.provider.0.clone();
         let mut write = LifecycleWrite::new(swarm, now, record.lineage_revision);
+        let depth = members
+            .effective()
+            .depth(&parent)
+            .ok_or(KernelError::Internal)?
+            .saturating_add(1);
+        let spawn_policy = members.policy.spawn_policy().cloned().unwrap_or_default();
+        let (reasons, next_available_at) =
+            self.spawn_reasons(&swarm, &spawn_policy, &provider, depth, &members, now)?;
+        // `refuse`: every reason at once, before the hard caps. Nothing but the audit
+        // event is stored, so the same `operation_id` is evaluated afresh.
+        if !reasons.is_empty() && spawn_policy.out_of_policy == OutOfPolicy::Refuse {
+            let policy_revision = self.store.policy(&swarm)?.map_or(0, |r| r.revision);
+            let names: Vec<&str> = reasons.iter().map(|r| r.as_str()).collect();
+            write.audit.push(audit(
+                "member.spawn",
+                format!(
+                    "parent {parent} member {member_id} outcome refused reasons {} policy_revision {policy_revision} lineage_revision {}",
+                    names.join(","),
+                    record.lineage_revision
+                ),
+            ));
+            self.commit_lifecycle_write(write)?;
+            return Err(KernelError::SpawnRefused {
+                reasons,
+                next_available_at,
+            });
+        }
         // 4. An identical pending proposal is returned unchanged.
         let proposals = self.store.pending_proposals(&swarm)?;
         let pending: Vec<&Proposal> = proposals.iter().filter(|x| is_pending(x, now)).collect();
@@ -472,21 +531,8 @@ impl<S: Store> Service<S> {
             return Ok((result, Vec::new()));
         }
         // 5. Hard caps.
-        let depth = members
-            .effective()
-            .depth(&parent)
-            .ok_or(KernelError::Internal)?
-            .saturating_add(1);
         self.hard_caps(&members, depth)?;
-        // 6. Routing by spawn_policy.
-        let spawn_policy = members.policy.spawn_policy().cloned().unwrap_or_default();
-        let recent = match spawn_policy.rate {
-            Some(rate) => self
-                .store
-                .spawns_since(&swarm, WallMs(now.0.saturating_sub(rate.window_ms())))?,
-            None => 0,
-        };
-        let reasons = spawn_policy.reasons(&provider, depth, members.entries.len(), recent);
+        // 6. No reason: admitted. Otherwise (`propose`) a proposal.
         let result = if reasons.is_empty() {
             let intents = self.store.open_intents(&swarm)?;
             self.intent_caps(&intents, None)?;
@@ -1021,8 +1067,8 @@ impl<S: Store> Service<S> {
     }
 
     /// `stop_all`: the current policy with `spawn_policy.auto_approve: false` as the
-    /// next revision, when it is `true` (SPEC §14.6). The plugin's definition digest is
-    /// carried over unchanged.
+    /// next revision, when it is `true` (SPEC §14.6); `out_of_policy` stays. The plugin's
+    /// definition digest is carried over unchanged.
     fn stop_all_policy(
         &self,
         swarm: &SwarmId,
@@ -1056,6 +1102,39 @@ impl<S: Store> Service<S> {
     }
 
     // ------------------------------------------------------------ policy.commit
+
+    /// A policy that refuses out-of-policy spawns leaves no proposal pending (SPEC
+    /// §14.6): the rest, at most [`MAX_PENDING_PROPOSALS`], become `superseded`.
+    fn close_refused_proposals(
+        &self,
+        write: &mut LifecycleWrite,
+        next: &Policy,
+    ) -> Result<(), KernelError> {
+        let out_of_policy = next
+            .spawn_policy()
+            .map_or(OutOfPolicy::Refuse, |p| p.out_of_policy);
+        if out_of_policy == OutOfPolicy::Propose {
+            return Ok(());
+        }
+        // Those of terminated parents are already closed in this write.
+        let closed: BTreeSet<ProposalId> = write.proposals.iter().map(|p| p.proposal_id).collect();
+        for mut proposal in self.store.pending_proposals(&write.swarm)? {
+            if proposal.state != ProposalState::Pending || closed.contains(&proposal.proposal_id) {
+                continue;
+            }
+            proposal.state = ProposalState::Superseded;
+            proposal.decided_at = Some(write.at);
+            write.audit.push(audit(
+                "member.proposal_superseded",
+                format!(
+                    "proposal {} member {} out_of_policy refuse",
+                    proposal.proposal_id, proposal.member_id
+                ),
+            ));
+            write.proposals.push(proposal);
+        }
+        Ok(())
+    }
 
     /// The lineage rules of `policy.commit` on a `kernel` Swarm (SPEC §14.5, design
     /// §4.4): no generated members in the policy, and the non-terminated lineage
@@ -1116,6 +1195,7 @@ impl<S: Store> Service<S> {
                 false,
             )?;
         }
+        self.close_refused_proposals(&mut write, next)?;
         self.apply_plan(&mut write, members.as_ref(), next, p)?;
         let deliveries = write.deliveries.clone();
         let intents = super::intents::member_intents(&write);

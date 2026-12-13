@@ -812,6 +812,27 @@ impl LifecycleStore for SqliteStore {
         })
     }
 
+    fn spawn_since_at(
+        &self,
+        swarm: &SwarmId,
+        since: WallMs,
+        older: usize,
+    ) -> Result<Option<WallMs>, StoreError> {
+        let older = i64::try_from(older).map_err(|_| StoreError::Exhausted)?;
+        self.read(|c| {
+            let at: Option<i64> = c
+                .query_row(
+                    "SELECT at FROM spawn_history WHERE swarm_id = ?1 AND at >= ?2
+                     ORDER BY at LIMIT 1 OFFSET ?3",
+                    params![swarm.to_string(), int(since.0)?, older],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| sql_err(&e))?;
+            at.map(|at| uint(at).map(WallMs)).transpose()
+        })
+    }
+
     fn open_intents(&self, swarm: &SwarmId) -> Result<Vec<Intent>, StoreError> {
         // `intents_open` (V11) holds only non-terminal rows.
         self.intent_query(

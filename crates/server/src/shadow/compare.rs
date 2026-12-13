@@ -5,6 +5,7 @@
 
 use swarm_kernel_core::authz::{Action, Decision as CoreDecision, DenyReason, Liveness, authorize};
 use swarm_kernel_core::ids::MemberId;
+use swarm_kernel_core::lineage::OutOfPolicy;
 use swarm_kernel_core::policy::{Grant, Policy};
 use swarm_kernel_core::shadow::{CapturePoint, WindowScope};
 use swarm_kernel_proto::shadow::{
@@ -19,7 +20,7 @@ use crate::shadow::lineage::Overlay;
 
 /// Identifies the evaluation code; stored with every comparison so a later
 /// comparator can re-classify without new input (SPEC §13.5).
-pub const COMPARATOR_VERSION: &str = "kernel-0.2.0/2";
+pub const COMPARATOR_VERSION: &str = "kernel-0.2.0/3";
 
 /// What the comparator knows about a member from facts before the stage.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -268,13 +269,72 @@ fn spawn(policy: &Policy, facts: &dyn Facts, at: &CapturePoint, d: &Spawn) -> Dr
     let Some(requested) = grants(&d.requested_grants) else {
         return Draft::unavailable("requested_grants");
     };
-    authz(
+    let parent = &d.parent_member_id.0;
+    let mut draft = authz(
         policy,
         facts,
         at,
-        d.parent_member_id.0.as_str(),
+        parent.as_str(),
         Action::MemberSpawn { grants: &requested },
-    )
+    );
+    if draft.outcome != KernelOutcome::Allow {
+        return draft;
+    }
+    match spawn_limits(policy, parent, d) {
+        Ok(None) => {}
+        Ok(Some(reason)) => {
+            draft.outcome = KernelOutcome::Deny;
+            draft.cause = Some(reason);
+        }
+        // Authorized, but the limits cannot be checked: the decision stays `allow`,
+        // so the window keeps following the lineage, and the comparison is incomplete.
+        Err(missing) => draft.missing.push(missing),
+    }
+    draft
+}
+
+/// The `spawn_policy` limits of an authorized spawn (SPEC §13.5, §14.5): the first
+/// reason when the policy refuses, or the input that is missing to decide.
+fn spawn_limits(
+    policy: &Policy,
+    parent: &MemberId,
+    d: &Spawn,
+) -> Result<Option<&'static str>, &'static str> {
+    let Some(limits) = policy.spawn_policy() else {
+        return Err("spawn_policy_missing");
+    };
+    if limits.out_of_policy == OutOfPolicy::Propose {
+        return Ok(None);
+    }
+    // An identical request re-opens the member natively, any other is refused; the
+    // stage does not say which it was.
+    if member(&d.new_member_id)
+        .and_then(|id| policy.member(id))
+        .is_some_and(|m| m.parent() == Some(parent))
+    {
+        return Err("spawn_request_unknown");
+    }
+    let provider = d.provider.as_ref().ok_or("provider")?;
+    let recent = match (limits.rate, d.spawned_in_window) {
+        (None, _) => 0,
+        (Some(_), Some(n)) => usize::try_from(n.get()).unwrap_or(usize::MAX),
+        (Some(_), None) => return Err("spawned_in_window"),
+    };
+    // The kernel's own chain and count, never the stage's `depth`.
+    let generated = policy.members().filter(|m| m.is_generated()).count();
+    let mut depth: u32 = 1;
+    let mut at = policy.member(parent);
+    while let Some(next) = at.and_then(|m| m.parent()) {
+        depth = depth.saturating_add(1);
+        if usize::try_from(depth).unwrap_or(usize::MAX) > generated.saturating_add(1) {
+            return Err("lineage_unknown");
+        }
+        at = policy.member(next);
+    }
+    Ok(limits
+        .reasons(&provider.0, depth, generated, recent)
+        .first()
+        .map(|r| r.as_str()))
 }
 
 fn spawn_approval(facts: &dyn Facts, at: &CapturePoint, d: &SpawnApproval) -> Draft {
@@ -1002,6 +1062,136 @@ mod tests {
         assert_eq!(
             expected_difference(&s, &kernel(KernelOutcome::Queued)),
             None
+        );
+    }
+
+    #[test]
+    fn a_spawn_is_checked_against_the_windows_spawn_policy() {
+        // lead → g0 (generated, may spawn).
+        let policy = |spawn_policy: Option<serde_json::Value>| -> Policy {
+            let mut p = json!({
+                "format": 1, "orchestrator_member_id": "lead",
+                "roles": [{"role_id": "r", "grants": [{"capability": "swarm.spawn"}]}],
+                "members": [
+                    {"member_id": "lead", "role_id": "r", "provider": "codex"},
+                    {"member_id": "g0", "role_id": "r", "provider": "codex",
+                        "parent_member_id": "lead"}],
+                "concurrency": {"per_provider": {}, "expiry_minutes": 30}});
+            if let Some(s) = spawn_policy {
+                p["spawn_policy"] = s;
+            }
+            serde_json::from_value::<PolicyWire>(p)
+                .unwrap()
+                .to_core()
+                .unwrap()
+        };
+        let limits = |change: serde_json::Value| {
+            let mut s = json!({"auto_approve": true, "max_generated_members": 2, "max_depth": 2,
+                "allowed_providers": ["codex"]});
+            for (k, v) in change.as_object().unwrap() {
+                s[k] = v.clone();
+            }
+            Some(s)
+        };
+        let at = CapturePoint {
+            run_id: "run-1".into(),
+            ordinal: 5,
+            observed_at: swarm_kernel_core::traits::WallMs(1_000),
+        };
+        let facts = LiveFacts(Overlay::default());
+        let check = |policy: &Policy, native: &str, change: serde_json::Value| {
+            let mut data = json!({"parent_member_id": "lead", "new_member_id": "m1",
+                "provider": "codex", "requested_grants": []});
+            for (k, v) in change.as_object().unwrap() {
+                if v.is_null() {
+                    data.as_object_mut().unwrap().remove(k);
+                } else {
+                    data[k] = v.clone();
+                }
+            }
+            evaluate(
+                policy,
+                &facts,
+                &at,
+                &stage("spawn", "submit", native, data),
+                false,
+            )
+        };
+        let denied = |e: &Evaluation, cause: &'static str| {
+            assert_eq!(e.kernel.outcome, KernelOutcome::Deny);
+            assert_eq!(e.kernel.cause, Some(code(cause)));
+            assert_eq!(e.classification, Classification::Match, "{cause}");
+        };
+        let incomplete = |e: &Evaluation, missing: &'static str| {
+            assert_eq!(e.kernel.outcome, KernelOutcome::Allow, "{missing}");
+            assert_eq!(
+                e.classification,
+                Classification::incomplete([code(missing)])
+            );
+        };
+        let inside = policy(limits(json!({})));
+        assert_eq!(
+            check(&inside, "allow", json!({})).classification,
+            Classification::Match
+        );
+        for (change, data, cause) in [
+            (json!({"auto_approve": false}), json!({}), "disabled"),
+            (json!({"max_generated_members": 1}), json!({}), "count"),
+            // The kernel's own chain decides, whatever `depth` the stage names.
+            (
+                json!({"max_depth": 1}),
+                json!({"parent_member_id": "g0", "depth": 1}),
+                "depth",
+            ),
+            (json!({}), json!({"provider": "claude"}), "provider"),
+            (
+                json!({"rate": {"window_minutes": 10, "max_spawns": 1}}),
+                json!({"spawned_in_window": 1}),
+                "rate",
+            ),
+            // Several reasons: the first in order is the cause.
+            (
+                json!({"max_depth": 0, "allowed_providers": []}),
+                json!({}),
+                "depth",
+            ),
+        ] {
+            denied(&check(&policy(limits(change)), "deny", data), cause);
+        }
+        // Missing inputs, and a repeat for a live child of the same parent.
+        incomplete(
+            &check(&policy(None), "allow", json!({})),
+            "spawn_policy_missing",
+        );
+        incomplete(
+            &check(&inside, "allow", json!({"provider": null})),
+            "provider",
+        );
+        incomplete(
+            &check(&inside, "allow", json!({"new_member_id": "g0"})),
+            "spawn_request_unknown",
+        );
+        let rated = policy(limits(
+            json!({"rate": {"window_minutes": 10, "max_spawns": 1}}),
+        ));
+        incomplete(&check(&rated, "allow", json!({})), "spawned_in_window");
+        // Authorization comes first, also without a spawn_policy.
+        let e = check(
+            &policy(None),
+            "deny",
+            json!({"requested_grants": [{"capability": "team.message", "scope": "*"}]}),
+        );
+        assert_eq!(e.kernel.outcome, KernelOutcome::Deny);
+        assert_eq!(e.classification, Classification::Match);
+        // `propose` keeps the decision of an authorized spawn, whatever the limits say.
+        let propose = policy(limits(
+            json!({"auto_approve": false, "out_of_policy": "propose"}),
+        ));
+        assert_eq!(
+            check(&propose, "queued", json!({})).classification,
+            Classification::ExpectedDifference {
+                code: code("manual_approval_pending")
+            }
         );
     }
 

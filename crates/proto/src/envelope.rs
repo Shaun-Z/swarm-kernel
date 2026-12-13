@@ -8,8 +8,9 @@
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value};
-use swarm_kernel_core::error::{ErrorCode, KernelError};
+use swarm_kernel_core::error::{ErrorCode, KernelError, Reason};
 use swarm_kernel_core::ids::MAX_SAFE_INTEGER;
+use swarm_kernel_core::lineage::SpawnReason;
 
 use crate::authority;
 use crate::handback;
@@ -366,6 +367,24 @@ impl ErrorWire {
                 data.insert("reason".into(), Value::from(reason.as_str()));
                 Some(data)
             }
+            KernelError::SpawnRefused {
+                reasons,
+                next_available_at,
+            } if version >= Version::V0_3 => {
+                let mut data = Object::new();
+                data.insert("reason".into(), Value::from(Reason::SpawnRefused.as_str()));
+                data.insert(
+                    "reasons".into(),
+                    reasons.iter().map(|r| Value::from(r.as_str())).collect(),
+                );
+                if let Some(at) = next_available_at {
+                    data.insert(
+                        "next_available_at_ms".into(),
+                        Value::from(at.0.min(MAX_SAFE_INTEGER)),
+                    );
+                }
+                Some(data)
+            }
             KernelError::UnsupportedVersion { supported } => {
                 let mut data = Object::new();
                 data.insert("supported".into(), Value::from(supported.clone()));
@@ -403,7 +422,8 @@ impl ErrorWire {
 
     /// [`Self::data_valid`] for a session negotiated at `version`: from 0.3,
     /// `forbidden`, `conflict` and `invalid_params` may also carry `{"reason"}` from
-    /// their closed enum (`error.json#/$defs/error_v0_3`).
+    /// their closed enum, and `spawn_refused` its reasons
+    /// (`error.json#/$defs/error_v0_3`).
     pub fn data_valid_at(&self, version: Version) -> bool {
         let data = self.data.as_ref();
         let reasoned = matches!(
@@ -412,11 +432,16 @@ impl ErrorWire {
         );
         if version >= Version::V0_3 && reasoned {
             return data.is_none_or(|d| {
-                d.len() == 1
-                    && d.get("reason")
-                        .and_then(Value::as_str)
-                        .and_then(swarm_kernel_core::error::Reason::parse)
-                        .is_some_and(|r| r.code() == self.code.0)
+                d.get("reason")
+                    .and_then(Value::as_str)
+                    .and_then(Reason::parse)
+                    .is_some_and(|r| {
+                        r.code() == self.code.0
+                            && match r {
+                                Reason::SpawnRefused => spawn_refused_valid(d),
+                                _ => d.len() == 1,
+                            }
+                    })
             });
         }
         match self.code.0 {
@@ -442,6 +467,30 @@ impl ErrorWire {
             _ => data.is_none(),
         }
     }
+}
+
+/// `data` of `spawn_refused` (`error.json#/$defs/forbidden_data`): 1 to 5 reasons in
+/// the order of [`SpawnReason::ALL`], and `next_available_at_ms` only with `rate`.
+fn spawn_refused_valid(data: &Object) -> bool {
+    let Some(reasons) = data.get("reasons").and_then(Value::as_array) else {
+        return false;
+    };
+    let parsed: Option<Vec<SpawnReason>> = reasons
+        .iter()
+        .map(|r| r.as_str().and_then(SpawnReason::parse))
+        .collect();
+    let Some(parsed) = parsed.filter(|r| !r.is_empty()) else {
+        return false;
+    };
+    let next_valid = match data.get("next_available_at_ms") {
+        None => data.len() == 2,
+        Some(at) => {
+            data.len() == 3
+                && parsed.contains(&SpawnReason::Rate)
+                && at.as_u64().is_some_and(|at| at <= MAX_SAFE_INTEGER)
+        }
+    };
+    next_valid && parsed.is_sorted_by(|a, b| a < b)
 }
 
 fn fallback_message(code: ErrorCode) -> ErrorMessage {
@@ -957,7 +1006,6 @@ mod tests {
 
     #[test]
     fn reason_data_only_in_0_3_sessions() {
-        use swarm_kernel_core::error::Reason;
         let refused = KernelError::Refused(Reason::NotAttached);
         let low = ErrorWire::from_error_at(&refused, Version::V0_2);
         assert_eq!((low.code.0, low.data.as_ref()), (ErrorCode::Conflict, None));
@@ -990,6 +1038,52 @@ mod tests {
             )
             .is_ok()
         );
+    }
+
+    #[test]
+    fn spawn_refused_carries_every_reason_in_order() {
+        use swarm_kernel_core::traits::WallMs;
+        let refused = KernelError::SpawnRefused {
+            reasons: vec![SpawnReason::Count, SpawnReason::Rate],
+            next_available_at: Some(WallMs(7)),
+        };
+        let wire = ErrorWire::from_error_at(&refused, Version::V0_3);
+        assert_eq!(wire.code.0, ErrorCode::Forbidden);
+        assert_eq!(
+            wire.data.clone().map(Value::Object),
+            Some(
+                serde_json::json!({"reason": "spawn_refused", "reasons": ["count", "rate"],
+                "next_available_at_ms": 7})
+            )
+        );
+        assert!(wire.data_valid_at(Version::V0_3));
+        assert!(
+            ErrorWire::from_error_at(&refused, Version::V0_2)
+                .data
+                .is_none()
+        );
+        let valid = |data: Value| {
+            let frame = serde_json::json!({"id": 1, "error": {"code": "forbidden", "message": "m",
+                "data": data}});
+            decode_at(frame.to_string().as_bytes(), Version::V0_3).is_ok()
+        };
+        assert!(valid(
+            serde_json::json!({"reason": "spawn_refused", "reasons": ["disabled", "count",
+                "depth", "provider", "rate"]})
+        ));
+        for bad in [
+            serde_json::json!({"reason": "spawn_refused"}),
+            serde_json::json!({"reason": "spawn_refused", "reasons": []}),
+            serde_json::json!({"reason": "spawn_refused", "reasons": ["rate", "count"]}),
+            serde_json::json!({"reason": "spawn_refused", "reasons": ["count", "count"]}),
+            serde_json::json!({"reason": "spawn_refused", "reasons": ["other"]}),
+            serde_json::json!({"reason": "spawn_refused", "reasons": ["rate"], "x": 1}),
+            serde_json::json!({"reason": "spawn_refused", "reasons": ["count"],
+                "next_available_at_ms": 7}),
+            serde_json::json!({"reason": "not_granted", "reasons": ["count"]}),
+        ] {
+            assert!(!valid(bad.clone()), "{bad}");
+        }
     }
 
     #[test]

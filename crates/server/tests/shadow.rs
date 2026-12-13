@@ -27,7 +27,9 @@ macro_rules! shadow_tests {
                 {"member_id": "lead", "role_id": "orchestrator", "provider": "claude"},
                 {"member_id": "alice", "role_id": "worker", "provider": "codex"},
                 {"member_id": "bob", "role_id": "worker", "provider": "codex"}],
-            "concurrency": {"per_provider": {"codex": 8}, "expiry_minutes": 30}})
+            "concurrency": {"per_provider": {"codex": 8}, "expiry_minutes": 30},
+            "spawn_policy": {"auto_approve": true, "max_generated_members": 6, "max_depth": 2,
+                "allowed_providers": ["codex"], "out_of_policy": "propose"}})
     }
 
     fn fixture() -> Value {
@@ -1201,7 +1203,9 @@ macro_rules! shadow_tests {
                 {"member_id": "alice", "role_id": "worker", "provider": "codex"},
                 {"member_id": "bob", "role_id": "worker", "provider": "codex"},
                 {"member_id": "g0", "role_id": "gen-g0", "provider": "codex", "parent_member_id": "lead"}],
-            "concurrency": {"per_provider": {"codex": 8}, "expiry_minutes": 30}})
+            "concurrency": {"per_provider": {"codex": 8}, "expiry_minutes": 30},
+            "spawn_policy": {"auto_approve": true, "max_generated_members": 6, "max_depth": 2,
+                "allowed_providers": ["codex"], "out_of_policy": "propose"}})
     }
 
     fn lineage_commit(h: &mut Harness<S>) {

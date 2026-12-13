@@ -501,6 +501,15 @@
             "codex": 8
           },
           "expiry_minutes": 30
+        },
+        "spawn_policy": {
+          "auto_approve": true,
+          "max_generated_members": 6,
+          "max_depth": 2,
+          "allowed_providers": [
+            "codex"
+          ],
+          "out_of_policy": "propose"
         }
       },
       "policy_revision": 3,

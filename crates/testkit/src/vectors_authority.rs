@@ -68,7 +68,8 @@
 //! `expected`:
 //!
 //! - `step_expectations: [{name, ...}]` with any of `closed`, `error_code`,
-//!   `error_reason` (the 0.3 `data.reason`), `error_data_absent`, `result` (exact),
+//!   `error_reason` (the 0.3 `data.reason`), `error_data` (the whole `data` object,
+//!   exact; P3-21), `error_data_absent`, `result` (exact),
 //!   `result_fields` (subset; a dotted key walks into the result and a numeric
 //!   segment indexes an array, e.g. `handback.header.offline`), `result_has` /
 //!   `result_absent` (keys), `same_result_as` (another step's result), `swarm_ids` (`swarm.list` order), `leases` (leased
@@ -562,6 +563,10 @@ fn check_step(w: &Value, r: &Response, results: &BTreeMap<String, Map<String, Va
                 .and_then(|d| d.get("reason"))
                 .and_then(Value::as_str);
             check("error_reason", got, Some(reason))?;
+        }
+        if let Some(want) = e.get("error_data") {
+            let got = err.data.clone().map(Value::Object);
+            check("error_data", got.as_ref(), Some(want))?;
         }
         if e.bool("error_data_absent") == Some(true) {
             check("error data", err.data.as_ref(), None)?;

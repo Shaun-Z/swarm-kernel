@@ -3,6 +3,9 @@
 
 use std::fmt;
 
+use crate::lineage::SpawnReason;
+use crate::traits::WallMs;
+
 /// Wire error codes, exactly the SPEC §6 table.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ErrorCode {
@@ -84,6 +87,8 @@ pub enum Reason {
     InvalidChain,
     NotAncestor,
     ConfiguredTarget,
+    /// Only with its reasons: [`KernelError::SpawnRefused`], never `Refused`.
+    SpawnRefused,
     NotKernelPrimary,
     NotNative,
     TransitionInProgress,
@@ -121,7 +126,7 @@ pub enum Reason {
 }
 
 impl Reason {
-    pub const ALL: [Reason; 41] = [
+    pub const ALL: [Reason; 42] = [
         Reason::ApprovalRequired,
         Reason::NotLive,
         Reason::NotGranted,
@@ -129,6 +134,7 @@ impl Reason {
         Reason::InvalidChain,
         Reason::NotAncestor,
         Reason::ConfiguredTarget,
+        Reason::SpawnRefused,
         Reason::NotKernelPrimary,
         Reason::NotNative,
         Reason::TransitionInProgress,
@@ -174,6 +180,7 @@ impl Reason {
             Reason::InvalidChain => "invalid_chain",
             Reason::NotAncestor => "not_ancestor",
             Reason::ConfiguredTarget => "configured_target",
+            Reason::SpawnRefused => "spawn_refused",
             Reason::NotKernelPrimary => "not_kernel_primary",
             Reason::NotNative => "not_native",
             Reason::TransitionInProgress => "transition_in_progress",
@@ -224,7 +231,8 @@ impl Reason {
             | Reason::DelegationExceeds
             | Reason::InvalidChain
             | Reason::NotAncestor
-            | Reason::ConfiguredTarget => ErrorCode::Forbidden,
+            | Reason::ConfiguredTarget
+            | Reason::SpawnRefused => ErrorCode::Forbidden,
             Reason::SelfTarget
             | Reason::GeneratedMemberInPolicy
             | Reason::PlanIncomplete
@@ -272,6 +280,14 @@ pub enum KernelError {
     /// `forbidden`, `conflict` or `invalid_params` by [`Reason::code`].
     #[error("{}", refusal_message(*.0))]
     Refused(Reason),
+    /// `member.spawn` outside `spawn_policy` (SPEC §14.6): `forbidden` /
+    /// `spawn_refused` with every reason, in the order of [`SpawnReason::ALL`].
+    #[error("the operation is not permitted")]
+    SpawnRefused {
+        reasons: Vec<SpawnReason>,
+        /// With `rate` and `max_spawns` above 0: when the window has room again.
+        next_available_at: Option<WallMs>,
+    },
 }
 
 fn refusal_message(reason: Reason) -> String {
@@ -298,6 +314,7 @@ impl KernelError {
             KernelError::CorruptStore => ErrorCode::CorruptStore,
             KernelError::Internal => ErrorCode::Internal,
             KernelError::Refused(reason) => reason.code(),
+            KernelError::SpawnRefused { .. } => Reason::SpawnRefused.code(),
         }
     }
 }
