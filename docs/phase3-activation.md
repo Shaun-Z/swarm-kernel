@@ -177,6 +177,16 @@ After `retry`, the loop leases the intent again. A session that has ended counts
 
 **Condition for 8a:** a Reset or rebind by the kernel must write the new agent ID to the runtime file. Until then the adapter refuses messages to that member with `binding_unknown`.
 
+### D2-4: messages, Feed and status
+
+- **One way in.** `SwitchedSwarms` (`server/primary/switched.ts`) is all that the rest of the plugin sees of a switched Swarm. It answers nothing while activation is off, and nothing while a switch is open; `team_send_message` then refuses.
+- **Every send.** The tool checks on each call who is in charge, so a session that opened before the switch uses the kernel too. All native sender, membership and grant checks run first. Then the plugin compares the calling session with the one the kernel has bound, and the kernel checks grants again.
+- **A lost answer.** The plugin asks again with the same idempotency key for up to 10 seconds. After that, or after any refusal of a repeated request, the tool says that the kernel may have the message, because the kernel checks sessions, grants and an open switch before it looks for a repeated key. It never sends through Paseo instead.
+- **Numbers.** `#N` is the kernel's `origin_seq`. Until P3-36 carries the native number over, the numbers start at 1 again after a switch, so no Swarm may be switched before it.
+- **Feed.** The native ledger is shown as history, followed by the kernel's messages. Only the app reads it, through the Operator connection (Lead, 2026-12-12); no agent tool returns it.
+- **Outage.** Feed and status say that the kernel does not answer. The Feed keeps the last confirmed messages of this plugin process. Nothing is read from the native outbox instead.
+- **Model guide.** Both tools refuse a protected Swarm, because the kernel cannot decide about their grants yet.
+
 ### Sessions opened before the switch
 
 `memberPrompt` tells configured members to use native `send_agent_prompt` (`shared/research-team.ts:154` and `:160`), and the open hook names it as a fallback (`server/team-messenger.ts:143`). A session that keeps this wording can bypass the kernel after the switch.
