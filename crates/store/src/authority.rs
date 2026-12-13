@@ -10,9 +10,9 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use swarm_kernel_core::authority::{
     ADOPTED_ABORT_REASON, ADOPTED_EVENT, Adoption, AuthMethod, Authority, AuthorityRecord,
     Disposition, HandbackConsume, HandbackConsumption, HandbackMeta, HandbackPart, HandbackRecord,
-    ManifestItem, NativeMode, OFFLINE_ABORT_REASON, OfflineDowngrade, Placement, Registration,
-    Revisions, SettlementKind, SettlementRecord, SwitchCommit, SwitchStep, SwitchWrite,
-    TransitionDetail, TransitionPhase, TransitionRecord, adopter_in,
+    ManifestItem, NativeMode, OFFLINE_ABORT_REASON, OfflineDowngrade, OwnCounter, Placement,
+    Registration, Revisions, SettlementKind, SettlementRecord, SwitchCommit, SwitchStep,
+    SwitchWrite, TransitionDetail, TransitionPhase, TransitionRecord, adopter_in,
 };
 use swarm_kernel_core::ids::{
     HandbackId, MAX_SAFE_INTEGER, OperationId, OperatorId, SwarmId, TransitionId,
@@ -792,6 +792,30 @@ fn close_transition(
     }
 }
 
+/// Checks and raises the own node's message counter (SPEC §14.9), see [`OwnCounter`].
+fn counter_in(tx: &Transaction<'_>, swarm: &SwarmId, c: &OwnCounter) -> Result<(), StoreError> {
+    let last: Option<i64> = tx
+        .query_row(
+            "SELECT last FROM seqs WHERE swarm = ?1 AND node = ?2",
+            params![swarm.to_string(), c.node.to_string()],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| sql_err(&e))?;
+    if last.map(uint).transpose()?.unwrap_or(0) != c.before || c.after < c.before {
+        return Err(StoreError::Conflict);
+    }
+    if c.after > c.before {
+        tx.execute(
+            "INSERT INTO seqs (swarm, node, last) VALUES (?1, ?2, ?3)
+             ON CONFLICT (swarm, node) DO UPDATE SET last = excluded.last",
+            params![swarm.to_string(), c.node.to_string(), int(c.after)?],
+        )
+        .map_err(|e| sql_err(&e))?;
+    }
+    Ok(())
+}
+
 fn commit_in(
     tx: &Transaction<'_>,
     faults: &dyn FaultInjector,
@@ -815,6 +839,7 @@ fn commit_in(
         }
         bind_session_in(tx, faults, session, w.at)?;
     }
+    counter_in(tx, &w.swarm, &c.counter)?;
     tx.execute(
         "UPDATE swarm_authority SET authority = ?2, native_mode = ?3, mode_revision = ?4,
            driver_epoch = ?5 WHERE swarm_id = ?1",
@@ -889,6 +914,7 @@ fn offline_in(
     // The passphrase was verified: the attempt counter resets, as for a grant.
     crate::operator::reset_attempts(tx)?;
     crate::lifecycle::commit_in(tx, faults, &o.lifecycle)?;
+    counter_in(tx, &w.swarm, &o.counter)?;
     tx.execute(
         "UPDATE swarm_authority SET authority = ?2, native_mode = ?3, mode_revision = ?4,
            driver_epoch = ?5 WHERE swarm_id = ?1",
@@ -1103,6 +1129,40 @@ impl SqliteStore {
     ) -> Result<(), StoreError> {
         let tx = self.conn.transaction().map_err(|e| sql_err(&e))?;
         insert_transition(&tx, swarm, t)?;
+        tx.commit().map_err(|e| sql_err(&e))
+    }
+
+    /// Replaces the stored begin params of a switch (test-only: a transition begun by
+    /// an earlier kernel).
+    pub fn set_begin_params(&mut self, id: &TransitionId, params: &[u8]) -> Result<(), StoreError> {
+        self.conn
+            .execute(
+                "UPDATE swarm_transitions SET begin_params = ?2 WHERE transition_id = ?1",
+                params![id.to_string(), params],
+            )
+            .map_err(|e| sql_err(&e))
+            .map(drop)
+    }
+
+    /// Replaces the stored header of a hand-back record and its digest (test-only: a
+    /// record written by an earlier kernel).
+    pub fn set_handback_header(
+        &mut self,
+        id: &HandbackId,
+        header: &[u8],
+        digest: &str,
+    ) -> Result<(), StoreError> {
+        let tx = self.conn.transaction().map_err(|e| sql_err(&e))?;
+        tx.execute(
+            "UPDATE handback_items SET canonical = ?2 WHERE handback_id = ?1 AND part = 'header'",
+            params![id.to_string(), header],
+        )
+        .map_err(|e| sql_err(&e))?;
+        tx.execute(
+            "UPDATE handbacks SET digest = ?2 WHERE handback_id = ?1",
+            params![id.to_string(), digest],
+        )
+        .map_err(|e| sql_err(&e))?;
         tx.commit().map_err(|e| sql_err(&e))
     }
 

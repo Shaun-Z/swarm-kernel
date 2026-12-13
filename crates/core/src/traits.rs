@@ -184,7 +184,9 @@ pub trait LedgerStore {
     /// is written and no `origin_seq` is used.
     fn admit(&mut self, admission: Admission) -> Result<AdmitOutcome, StoreError>;
 
-    /// The highest allocated `origin_seq` for (swarm, node), if any.
+    /// The (swarm, node) sequence counter: the highest allocated `origin_seq`, or the
+    /// host's number the node's kernel took over at a switch when that is higher
+    /// (SPEC §14.9), if any.
     fn last_seq(&self, swarm: &SwarmId, node: &NodeId) -> Result<Option<Seq>, StoreError>;
 
     /// One bounded retention pass (SPEC §8, 20fa43a), in one transaction. Deletes at

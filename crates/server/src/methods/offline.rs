@@ -14,7 +14,7 @@
 use serde_json::{Value, json};
 use swarm_kernel_core::authority::{
     AuthMethod, Authority, AuthorityRecord, HandbackMeta, HandbackPart as StorePart,
-    HandbackRecord, ModeChange, OfflineDowngrade, Revisions, SwitchStep, SwitchWrite,
+    HandbackRecord, ModeChange, OfflineDowngrade, OwnCounter, Revisions, SwitchStep, SwitchWrite,
     TransitionPhase,
 };
 use swarm_kernel_core::error::{KernelError, Reason};
@@ -31,7 +31,8 @@ use swarm_kernel_proto::text::{Digest, Str};
 use swarm_kernel_proto::wire::PolicyWire;
 
 use super::downgrade::{
-    KERNEL_VERSION, OPEN_DELIVERY, Settled, before_after, canon, count_of, refused, uint,
+    KERNEL_VERSION, OPEN_DELIVERY, Settled, before_after, canon, count_of, refused, stored_header,
+    stored_place, uint,
 };
 use crate::service::{Service, Store, audit, not_found};
 
@@ -283,6 +284,7 @@ impl<S: Store> Service<S> {
             .ok_or(KernelError::Internal)?;
         let policy: PolicyWire =
             serde_json::from_slice(&policy_record.policy).map_err(|_| KernelError::CorruptStore)?;
+        let counter = OwnCounter::keep(self.config.node_id, self.own_seq(&swarm)?);
         let header = HandbackHeaderWire {
             handback_id: Str(handback_id),
             node_id: Str(self.config.node_id),
@@ -300,6 +302,7 @@ impl<S: Store> Service<S> {
                 driver_epoch: before_after(record.driver_epoch, driver_epoch)?,
             },
             settled,
+            last_origin_seq: uint(counter.after)?,
             policy_digest: Digest::try_from(policy_record.policy_digest.clone())
                 .map_err(|_| KernelError::CorruptStore)?,
             handback_digest: None,
@@ -331,13 +334,14 @@ impl<S: Store> Service<S> {
             format!(
                 "operation {} to native native_mode {native_mode} by {by} auth_method {} \
                  grant - offline true mode_revision {mode_revision} driver_epoch \
-                 {driver_epoch} aborted_transition {} intents {} deliveries {} handback \
-                 {handback_id} digest {}",
+                 {driver_epoch} aborted_transition {} intents {} deliveries {} \
+                 last_origin_seq {} handback {handback_id} digest {}",
                 p.operation_id.0.as_str(),
                 AuthMethod::TokenPassphrase.as_str(),
                 abort.map_or_else(|| "-".to_owned(), |t| t.to_string()),
                 intent_items.len(),
                 delivery_items.len(),
+                counter.after,
                 digest.as_str(),
             ),
         ));
@@ -395,6 +399,7 @@ impl<S: Store> Service<S> {
                     intents: intent_items,
                     deliveries: delivery_items,
                 },
+                counter,
             })),
             audit: Vec::new(),
             operation: None,
@@ -413,27 +418,48 @@ impl<S: Store> Service<S> {
 
     // ------------------------------------------------------------ receipts
 
-    /// The stored header of record `id` and its metadata, whatever its Swarm.
-    pub(super) fn local_handback(
-        &self,
-        id: &HandbackId,
-    ) -> Result<(HandbackHeaderWire, HandbackMeta), KernelError> {
-        let bytes = self
-            .store
+    fn header_bytes(&self, id: &HandbackId) -> Result<Vec<u8>, KernelError> {
+        self.store
             .handback_items(id, StorePart::Header, 0, 1)?
             .into_iter()
             .next()
-            .ok_or_else(not_found)?;
-        let header: HandbackHeaderWire =
-            serde_json::from_slice(&bytes).map_err(|_| KernelError::CorruptStore)?;
-        if header.handback_id.0 != *id {
+            .ok_or_else(not_found)
+    }
+
+    /// The metadata of record `id`, whose stored header names `found` and `swarm`.
+    fn meta_of(
+        &self,
+        id: &HandbackId,
+        found: HandbackId,
+        swarm: &SwarmId,
+    ) -> Result<HandbackMeta, KernelError> {
+        if found != *id {
             return Err(KernelError::CorruptStore);
         }
-        let meta = self
-            .store
-            .handback(&header.swarm_id.0, id)?
-            .ok_or(KernelError::CorruptStore)?;
+        self.store
+            .handback(swarm, id)?
+            .ok_or(KernelError::CorruptStore)
+    }
+
+    /// The stored header of record `id` and its metadata, whatever its Swarm.
+    fn local_handback(
+        &self,
+        id: &HandbackId,
+    ) -> Result<(HandbackHeaderWire, HandbackMeta), KernelError> {
+        let header = stored_header(&self.header_bytes(id)?)?;
+        let meta = self.meta_of(id, header.handback_id.0, &header.swarm_id.0)?;
         Ok((header, meta))
+    }
+
+    /// The revisions and the metadata of record `id`, also of one an earlier kernel
+    /// wrote without `last_origin_seq`.
+    pub(super) fn handback_place(
+        &self,
+        id: &HandbackId,
+    ) -> Result<(HandbackRevisions, HandbackMeta), KernelError> {
+        let (found, swarm, revisions) = stored_place(&self.header_bytes(id)?)?;
+        let meta = self.meta_of(id, found, &swarm)?;
+        Ok((revisions, meta))
     }
 
     /// Every item of `part`, exactly `n` of them.
@@ -497,7 +523,7 @@ impl<S: Store> Service<S> {
             .transpose()?;
         // The header as `swarm.handback.get` serves it: with its digest and
         // consumption state, which the stored canonical form leaves out.
-        let mut header: HandbackHeaderWire = parse(&header)?;
+        let mut header = stored_header(&header)?;
         header.handback_digest = Some(digest.clone());
         header.consumed = consumed.clone();
         Ok(HandbackRecordOutput {

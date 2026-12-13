@@ -151,7 +151,8 @@
               ],
               "drivers": [
                 "drv_0123456789ABCDEFGHJKMNPQRS"
-              ]
+              ],
+              "last_native_seq": 0
             }
           }
         },
@@ -197,7 +198,8 @@
               ],
               "drivers": [
                 "drv_0123456789ABCDEFGHJKMNPQRS"
-              ]
+              ],
+              "last_native_seq": 0
             }
           }
         },
@@ -243,7 +245,8 @@
               ],
               "drivers": [
                 "drv_0123456789ABCDEFGHJKMNPQRS"
-              ]
+              ],
+              "last_native_seq": 0
             }
           }
         },
@@ -291,7 +294,8 @@
               ],
               "drivers": [
                 "drv_0123456789ABCDEFGHJKMNPQRS"
-              ]
+              ],
+              "last_native_seq": 0
             }
           }
         },
@@ -338,7 +342,8 @@
               "drivers": [
                 "drv_0123456789ABCDEFGHJKMNPQRS",
                 "drv_1123456789ABCDEFGHJKMNPQRS"
-              ]
+              ],
+              "last_native_seq": 0
             }
           }
         },
@@ -384,7 +389,8 @@
               ],
               "drivers": [
                 "drv_2123456789ABCDEFGHJKMNPQRS"
-              ]
+              ],
+              "last_native_seq": 0
             }
           }
         },
@@ -461,7 +467,8 @@
               "drivers": [
                 "drv_0123456789ABCDEFGHJKMNPQRS",
                 "drv_0123456789ABCDEFGHJKMNPQRS"
-              ]
+              ],
+              "last_native_seq": 0
             }
           }
         },
@@ -508,7 +515,8 @@
               ],
               "drivers": [
                 "drv_0123456789ABCDEFGHJKMNPQRS"
-              ]
+              ],
+              "last_native_seq": 0
             }
           }
         },
@@ -554,7 +562,8 @@
               ],
               "drivers": [
                 "drv_0123456789ABCDEFGHJKMNPQRS"
-              ]
+              ],
+              "last_native_seq": 0
             }
           }
         }
@@ -599,7 +608,8 @@
           ],
           "drivers": [
             "drv_0123456789ABCDEFGHJKMNPQRS"
-          ]
+          ],
+          "last_native_seq": 0
         }
       },
       {
@@ -641,7 +651,8 @@
           ],
           "drivers": [
             "drv_0123456789ABCDEFGHJKMNPQRS"
-          ]
+          ],
+          "last_native_seq": 0
         }
       },
       {
@@ -680,7 +691,8 @@
           "confirmed_differences": [
             "round_robin_order"
           ],
-          "drivers": []
+          "drivers": [],
+          "last_native_seq": 0
         }
       },
       {
@@ -722,7 +734,8 @@
           "drivers": [
             "drv_0123456789ABCDEFGHJKMNPQRS",
             "drv_0123456789ABCDEFGHJKMNPQRS"
-          ]
+          ],
+          "last_native_seq": 0
         }
       },
       {
@@ -763,7 +776,8 @@
           ],
           "drivers": [
             "drv_0123456789ABCDEFGHJKMNPQRS"
-          ]
+          ],
+          "last_native_seq": 0
         }
       },
       {
@@ -830,7 +844,8 @@
           "drivers": [
             "drv_0123456789ABCDEFGHJKMNPQRS",
             "drv_1123456789ABCDEFGHJKMNPQRS"
-          ]
+          ],
+          "last_native_seq": 0
         }
       },
       {
@@ -871,7 +886,8 @@
           ],
           "drivers": [
             "drv_2123456789ABCDEFGHJKMNPQRS"
-          ]
+          ],
+          "last_native_seq": 0
         }
       },
       {
@@ -912,7 +928,8 @@
           ],
           "drivers": [
             "drv_0123456789ABCDEFGHJKMNPQRS"
-          ]
+          ],
+          "last_native_seq": 0
         }
       },
       {
@@ -955,7 +972,8 @@
           ],
           "drivers": [
             "drv_0123456789ABCDEFGHJKMNPQRS"
-          ]
+          ],
+          "last_native_seq": 0
         }
       },
       {
@@ -996,7 +1014,8 @@
           ],
           "drivers": [
             "drv_0123456789ABCDEFGHJKMNPQRS"
-          ]
+          ],
+          "last_native_seq": 0
         }
       },
       {
@@ -1037,7 +1056,8 @@
           ],
           "drivers": [
             "drv_0123456789ABCDEFGHJKMNPQRS"
-          ]
+          ],
+          "last_native_seq": 0
         }
       },
       {
@@ -1078,7 +1098,8 @@
           ],
           "drivers": [
             "drv_0123456789ABCDEFGHJKMNPQRS"
-          ]
+          ],
+          "last_native_seq": 0
         }
       }
     ]

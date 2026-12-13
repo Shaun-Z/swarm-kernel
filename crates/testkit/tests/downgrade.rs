@@ -655,7 +655,7 @@ mod tests {
             "placement": {"project_ref": "proj-1", "workspace_ref": "ws-1"},
             "import": ["kid"], "parentless_generated": [],
             "resulting_policy_digest": wire.digest().unwrap().as_str(),
-            "confirmed_differences": [], "drivers": [DRV]});
+            "confirmed_differences": [], "drivers": [DRV], "last_native_seq": 0});
             grant(&mut f, &b);
             run(
                 json!({"fixture": f, "steps": [step("b", "operator", "swarm.mode.begin", b)]}),

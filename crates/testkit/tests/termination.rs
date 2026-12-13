@@ -349,7 +349,8 @@ mod tests {
                     "placement": {"project_ref": "proj-1", "workspace_ref": "ws-1"},
                     "import": ["kid"], "parentless_generated": [],
                     "resulting_policy_digest": resulting.digest().unwrap().as_str(),
-                    "confirmed_differences": [], "drivers": [DRV]}),
+                    "confirmed_differences": [], "drivers": [DRV],
+                    "last_native_seq": 0}),
             );
             begin["transition_id"].clone()
         }

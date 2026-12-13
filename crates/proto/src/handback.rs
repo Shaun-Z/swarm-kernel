@@ -142,6 +142,9 @@ pub struct HandbackHeaderWire {
     pub committed_at_ms: Uint53,
     pub revisions: HandbackRevisions,
     pub settled: Vec<SettledCount>,
+    /// The highest number of this kernel's own node in the Swarm, used or taken over
+    /// from the host at a switch; 0 for none (SPEC §14.10).
+    pub last_origin_seq: Uint53,
     pub policy_digest: Digest,
     #[serde(
         default,
@@ -472,6 +475,7 @@ mod tests {
                     "driver_epoch": rev(1, 2)},
                 "settled": [{"kind": "delivery", "state": "expired",
                     "reason": "switch_abandoned", "count": 2}],
+                "last_origin_seq": 2,
                 "policy_digest": format!("sha256:{}", "ab".repeat(32))
             },
             "policy": {"format": 1, "orchestrator_member_id": "lead",

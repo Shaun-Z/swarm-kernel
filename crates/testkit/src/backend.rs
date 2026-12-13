@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use swarm_kernel_core::authority::{AuthorityRecord, TransitionRecord};
-use swarm_kernel_core::ids::{MemberId, SwarmId};
+use swarm_kernel_core::ids::{HandbackId, MemberId, SwarmId, TransitionId};
 use swarm_kernel_core::lineage::{Intent, LineageMember, Proposal};
 use swarm_kernel_core::traits::{
     DeliveryRecord, FaultInjector, OperationRecord, PolicyRecord, PrincipalRef, SessionRecord,
@@ -61,6 +61,16 @@ pub trait FixtureStore: Store + Sized {
     fn seed_authority(&mut self, r: AuthorityRecord) -> Result<(), String>;
     /// Records a closed switch (`last_transition` fixtures).
     fn seed_transition(&mut self, swarm: &SwarmId, t: TransitionRecord) -> Result<(), String>;
+    /// Replaces the stored begin params of a switch (a transition of an earlier kernel).
+    fn set_begin_params(&mut self, id: &TransitionId, params: Vec<u8>) -> Result<(), String>;
+    /// Replaces the stored header and digest of a hand-back record (a record of an
+    /// earlier kernel).
+    fn set_handback_header(
+        &mut self,
+        id: &HandbackId,
+        header: Vec<u8>,
+        digest: &str,
+    ) -> Result<(), String>;
     /// Deletes a registered Swarm's authority record (fail-closed fixtures).
     fn remove_authority(&mut self, swarm: &SwarmId) -> Result<(), String>;
     /// Makes a registered Swarm's authority record unreadable (fail-closed fixtures).
@@ -168,6 +178,19 @@ impl FixtureStore for MemoryStore {
     }
     fn seed_transition(&mut self, swarm: &SwarmId, t: TransitionRecord) -> Result<(), String> {
         MemoryStore::seed_transition(self, *swarm, t);
+        Ok(())
+    }
+    fn set_begin_params(&mut self, id: &TransitionId, params: Vec<u8>) -> Result<(), String> {
+        MemoryStore::set_begin_params(self, id, params);
+        Ok(())
+    }
+    fn set_handback_header(
+        &mut self,
+        id: &HandbackId,
+        header: Vec<u8>,
+        digest: &str,
+    ) -> Result<(), String> {
+        MemoryStore::set_handback_header(self, id, header, digest);
         Ok(())
     }
     fn remove_authority(&mut self, swarm: &SwarmId) -> Result<(), String> {
@@ -429,6 +452,17 @@ impl FixtureStore for SqliteStore {
     }
     fn seed_transition(&mut self, swarm: &SwarmId, t: TransitionRecord) -> Result<(), String> {
         SqliteStore::seed_transition(self, swarm, &t).map_err(err)
+    }
+    fn set_begin_params(&mut self, id: &TransitionId, params: Vec<u8>) -> Result<(), String> {
+        SqliteStore::set_begin_params(self, id, &params).map_err(err)
+    }
+    fn set_handback_header(
+        &mut self,
+        id: &HandbackId,
+        header: Vec<u8>,
+        digest: &str,
+    ) -> Result<(), String> {
+        SqliteStore::set_handback_header(self, id, &header, digest).map_err(err)
     }
     fn remove_authority(&mut self, swarm: &SwarmId) -> Result<(), String> {
         SqliteStore::remove_authority(self, swarm).map_err(err)

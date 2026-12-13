@@ -4,7 +4,7 @@
 //! attached connection per Swarm, and [`decide_attach`] / [`admission`] decide.
 
 use crate::error::Reason;
-use crate::ids::{MAX_SAFE_INTEGER, OperationId, OperatorId, SwarmId, TransitionId};
+use crate::ids::{MAX_SAFE_INTEGER, NodeId, OperationId, OperatorId, SwarmId, TransitionId};
 use crate::operator::GrantId;
 use crate::traits::WallMs;
 
@@ -375,6 +375,8 @@ pub struct OfflineDowngrade {
     pub change: ModeChange,
     pub lifecycle: crate::lineage::LifecycleWrite,
     pub handback: HandbackRecord,
+    /// Kept, and reported by the hand-back.
+    pub counter: OwnCounter,
 }
 
 /// The audit reason of an open transition the offline adoption closes (SPEC §12.6).
@@ -409,6 +411,39 @@ pub struct Adoption {
     pub granted: std::collections::BTreeSet<crate::traits::PrincipalRef>,
 }
 
+/// The Swarm's message counter of the kernel's own node at a switch (SPEC §14.9
+/// message numbers). In the step's transaction the store checks that the counter is
+/// `before` (0 for a node without one) and raises it to `after`; a different value,
+/// or `after` below `before`, is [`crate::traits::StoreError::Conflict`] and changes
+/// nothing. Other nodes' counters are never read or written.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OwnCounter {
+    pub node: NodeId,
+    pub before: u64,
+    pub after: u64,
+}
+
+impl OwnCounter {
+    /// Toward `kernel`: continue after the host's highest number, never below the
+    /// kernel's own.
+    pub fn take_over(node: NodeId, own: u64, last_native: u64) -> Self {
+        Self {
+            node,
+            before: own,
+            after: own.max(last_native),
+        }
+    }
+
+    /// Toward `native`: the number the hand-back reports, unchanged.
+    pub fn keep(node: NodeId, own: u64) -> Self {
+        Self {
+            node,
+            before: own,
+            after: own,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SwitchCommit {
     pub transition: TransitionId,
@@ -422,6 +457,8 @@ pub struct SwitchCommit {
     pub close_window: Option<String>,
     /// `to: native`: the hand-back record, inserted unconsumed.
     pub handback: Option<HandbackRecord>,
+    /// Raised toward `kernel`, kept and reported toward `native`.
+    pub counter: OwnCounter,
 }
 
 /// A switch step for `swarm` at `at`. `operation` is `None` only for a commit or an

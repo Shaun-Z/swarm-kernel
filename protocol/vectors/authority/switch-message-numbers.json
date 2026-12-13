@@ -1,0 +1,3657 @@
+{
+  "id": "switch-message-numbers",
+  "spec_section": "14.9",
+  "applies_to": "kernel",
+  "description": "SPEC §14.9 message numbers and §14.10 last_origin_seq: a switch to kernel continues after the higher of the host's last_native_seq and the own node's counter; begin, abort, a refused and a repeated commit change nothing; the value is required toward kernel, 0 to 2^40, refused toward native and covered by the approval; every hand-back, online and offline, reports the own node's highest number; another node's counter stays its own.",
+  "input": {
+    "fixture": {
+      "policy": {
+        "format": 1,
+        "orchestrator_member_id": "lead",
+        "roles": [
+          {
+            "role_id": "orchestrator",
+            "grants": [
+              {
+                "capability": "swarm.spawn"
+              },
+              {
+                "capability": "team.message",
+                "scope": "*"
+              }
+            ]
+          },
+          {
+            "role_id": "worker",
+            "grants": [
+              {
+                "capability": "team.message",
+                "scope": "*"
+              }
+            ]
+          }
+        ],
+        "members": [
+          {
+            "member_id": "lead",
+            "role_id": "orchestrator",
+            "provider": "claude"
+          },
+          {
+            "member_id": "alice",
+            "role_id": "worker",
+            "provider": "codex"
+          },
+          {
+            "member_id": "bob",
+            "role_id": "worker",
+            "provider": "codex"
+          }
+        ],
+        "concurrency": {
+          "per_provider": {
+            "claude": 1,
+            "codex": 4
+          },
+          "expiry_minutes": 30
+        },
+        "spawn_policy": {
+          "auto_approve": true,
+          "max_generated_members": 6,
+          "max_depth": 2,
+          "allowed_providers": [
+            "codex"
+          ]
+        }
+      },
+      "authority": {
+        "swarm_0123456789ABCDEFGHJKMNPQRS": {
+          "authority": "native",
+          "native_mode": "shadow",
+          "mode_revision": 0
+        }
+      },
+      "principals": {
+        "operator": {
+          "kind": "operator",
+          "id": "op_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ]
+        },
+        "driver_a": {
+          "kind": "driver",
+          "id": "drv_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ],
+          "operator": "op_0123456789ABCDEFGHJKMNPQRS",
+          "capabilities": [
+            "ack",
+            "lifecycle"
+          ]
+        }
+      },
+      "passphrases": [
+        "operator"
+      ]
+    },
+    "cases": [
+      {
+        "name": "kernel counter lower: continues after the host",
+        "fixture": {
+          "grants": [
+            {
+              "operator": "operator",
+              "kind": "operation",
+              "method": "swarm.mode.begin",
+              "operation_id": "op-b",
+              "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+              "request": {
+                "method": "swarm.mode.begin",
+                "params": {
+                  "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+                  "operation_id": "op-b",
+                  "to": "kernel",
+                  "expected_mode_revision": 0,
+                  "expected_policy_revision": 1,
+                  "expected_lineage_revision": 0,
+                  "expected_placement_revision": 0,
+                  "expected_driver_epoch": 0,
+                  "drain_timeout_ms": 60000,
+                  "host": {
+                    "control_revision": 7,
+                    "worker_ref": "worker-1",
+                    "barrier": {
+                      "closed_at_ms": 1700000000000,
+                      "workers_quiesced": true
+                    }
+                  },
+                  "manifest_digest": "sha256:4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+                  "manifest_count": 0,
+                  "placement": {
+                    "project_ref": "proj-1",
+                    "workspace_ref": "ws-1"
+                  },
+                  "import": [],
+                  "parentless_generated": [],
+                  "resulting_policy_digest": "sha256:351e2dd61028ce5836d77067ba2975306e1ef30987c16899bfa42b065bb7e687",
+                  "confirmed_differences": [],
+                  "drivers": [
+                    "drv_0123456789ABCDEFGHJKMNPQRS"
+                  ],
+                  "last_native_seq": 41
+                }
+              }
+            }
+          ],
+          "messages": [
+            {
+              "message_id": {
+                "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+                "origin_node": "node_0123456789ABCDEFGHJKMNPQRS",
+                "origin_seq": 7
+              },
+              "thread_id": "t1",
+              "summary": "s",
+              "body": "b",
+              "from_member_id": "lead",
+              "to_member_id": "alice",
+              "admitted_at_utc_ms": 1700000000000
+            }
+          ]
+        },
+        "steps": [
+          {
+            "name": "b",
+            "caller": "operator",
+            "method": "swarm.mode.begin",
+            "params": {
+              "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+              "operation_id": "op-b",
+              "to": "kernel",
+              "expected_mode_revision": 0,
+              "expected_policy_revision": 1,
+              "expected_lineage_revision": 0,
+              "expected_placement_revision": 0,
+              "expected_driver_epoch": 0,
+              "drain_timeout_ms": 60000,
+              "host": {
+                "control_revision": 7,
+                "worker_ref": "worker-1",
+                "barrier": {
+                  "closed_at_ms": 1700000000000,
+                  "workers_quiesced": true
+                }
+              },
+              "manifest_digest": "sha256:4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+              "manifest_count": 0,
+              "placement": {
+                "project_ref": "proj-1",
+                "workspace_ref": "ws-1"
+              },
+              "import": [],
+              "parentless_generated": [],
+              "resulting_policy_digest": "sha256:351e2dd61028ce5836d77067ba2975306e1ef30987c16899bfa42b065bb7e687",
+              "confirmed_differences": [],
+              "drivers": [
+                "drv_0123456789ABCDEFGHJKMNPQRS"
+              ],
+              "last_native_seq": 41
+            }
+          },
+          {
+            "name": "c",
+            "caller": "operator",
+            "method": "swarm.mode.commit",
+            "params": {
+              "operation_id": "op-c",
+              "bindings": [
+                {
+                  "member_id": "lead",
+                  "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS",
+                  "binding": {
+                    "kind": "paseo",
+                    "agent_id": "agent-lead"
+                  }
+                },
+                {
+                  "member_id": "alice",
+                  "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS",
+                  "binding": {
+                    "kind": "paseo",
+                    "agent_id": "agent-alice"
+                  }
+                }
+              ],
+              "use_results": {
+                "transition_id": "b.transition_id"
+              }
+            }
+          },
+          {
+            "name": "a",
+            "connection": "w1",
+            "caller": "driver_a",
+            "method": "driver.attach",
+            "params": {
+              "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+              "worker_generation": 1,
+              "expected_mode_revision": 1,
+              "operation_id": "op-a"
+            }
+          },
+          {
+            "name": "m1",
+            "connection": "w1",
+            "caller": "driver_a",
+            "method": "message.send",
+            "params": {
+              "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+              "to": "alice",
+              "thread_id": "t1",
+              "summary": "s",
+              "body": "b",
+              "idempotency_key": "k-m1",
+              "use_results": {
+                "from": "c.sessions.1.session"
+              }
+            }
+          },
+          {
+            "name": "m2",
+            "connection": "w1",
+            "caller": "driver_a",
+            "method": "message.send",
+            "params": {
+              "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+              "to": "alice",
+              "thread_id": "t1",
+              "summary": "s",
+              "body": "b",
+              "idempotency_key": "k-m2",
+              "use_results": {
+                "from": "c.sessions.1.session"
+              }
+            }
+          }
+        ],
+        "expected": {
+          "step_expectations": [
+            {
+              "name": "b",
+              "result_has": [
+                "transition_id"
+              ]
+            },
+            {
+              "name": "c",
+              "result_fields": {
+                "mode_revision": 1
+              }
+            },
+            {
+              "name": "m1",
+              "result_fields": {
+                "message_id.origin_seq": 42,
+                "message_id.origin_node": "node_0123456789ABCDEFGHJKMNPQRS"
+              }
+            },
+            {
+              "name": "m2",
+              "result_fields": {
+                "message_id.origin_seq": 43,
+                "message_id.origin_node": "node_0123456789ABCDEFGHJKMNPQRS"
+              }
+            }
+          ],
+          "audit_details": {
+            "swarm.mode.commit": {
+              "count": 1,
+              "includes": [
+                "last_native_seq 41 ",
+                "message_counter 41 "
+              ]
+            }
+          }
+        }
+      },
+      {
+        "name": "kernel counter higher: never goes down",
+        "fixture": {
+          "grants": [
+            {
+              "operator": "operator",
+              "kind": "operation",
+              "method": "swarm.mode.begin",
+              "operation_id": "op-b",
+              "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+              "request": {
+                "method": "swarm.mode.begin",
+                "params": {
+                  "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+                  "operation_id": "op-b",
+                  "to": "kernel",
+                  "expected_mode_revision": 0,
+                  "expected_policy_revision": 1,
+                  "expected_lineage_revision": 0,
+                  "expected_placement_revision": 0,
+                  "expected_driver_epoch": 0,
+                  "drain_timeout_ms": 60000,
+                  "host": {
+                    "control_revision": 7,
+                    "worker_ref": "worker-1",
+                    "barrier": {
+                      "closed_at_ms": 1700000000000,
+                      "workers_quiesced": true
+                    }
+                  },
+                  "manifest_digest": "sha256:4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+                  "manifest_count": 0,
+                  "placement": {
+                    "project_ref": "proj-1",
+                    "workspace_ref": "ws-1"
+                  },
+                  "import": [],
+                  "parentless_generated": [],
+                  "resulting_policy_digest": "sha256:351e2dd61028ce5836d77067ba2975306e1ef30987c16899bfa42b065bb7e687",
+                  "confirmed_differences": [],
+                  "drivers": [
+                    "drv_0123456789ABCDEFGHJKMNPQRS"
+                  ],
+                  "last_native_seq": 41
+                }
+              }
+            }
+          ],
+          "messages": [
+            {
+              "message_id": {
+                "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+                "origin_node": "node_0123456789ABCDEFGHJKMNPQRS",
+                "origin_seq": 50
+              },
+              "thread_id": "t1",
+              "summary": "s",
+              "body": "b",
+              "from_member_id": "lead",
+              "to_member_id": "alice",
+              "admitted_at_utc_ms": 1700000000000
+            }
+          ]
+        },
+        "steps": [
+          {
+            "name": "b",
+            "caller": "operator",
+            "method": "swarm.mode.begin",
+            "params": {
+              "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+              "operation_id": "op-b",
+              "to": "kernel",
+              "expected_mode_revision": 0,
+              "expected_policy_revision": 1,
+              "expected_lineage_revision": 0,
+              "expected_placement_revision": 0,
+              "expected_driver_epoch": 0,
+              "drain_timeout_ms": 60000,
+              "host": {
+                "control_revision": 7,
+                "worker_ref": "worker-1",
+                "barrier": {
+                  "closed_at_ms": 1700000000000,
+                  "workers_quiesced": true
+                }
+              },
+              "manifest_digest": "sha256:4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+              "manifest_count": 0,
+              "placement": {
+                "project_ref": "proj-1",
+                "workspace_ref": "ws-1"
+              },
+              "import": [],
+              "parentless_generated": [],
+              "resulting_policy_digest": "sha256:351e2dd61028ce5836d77067ba2975306e1ef30987c16899bfa42b065bb7e687",
+              "confirmed_differences": [],
+              "drivers": [
+                "drv_0123456789ABCDEFGHJKMNPQRS"
+              ],
+              "last_native_seq": 41
+            }
+          },
+          {
+            "name": "c",
+            "caller": "operator",
+            "method": "swarm.mode.commit",
+            "params": {
+              "operation_id": "op-c",
+              "bindings": [
+                {
+                  "member_id": "lead",
+                  "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS",
+                  "binding": {
+                    "kind": "paseo",
+                    "agent_id": "agent-lead"
+                  }
+                },
+                {
+                  "member_id": "alice",
+                  "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS",
+                  "binding": {
+                    "kind": "paseo",
+                    "agent_id": "agent-alice"
+                  }
+                }
+              ],
+              "use_results": {
+                "transition_id": "b.transition_id"
+              }
+            }
+          },
+          {
+            "name": "a",
+            "connection": "w1",
+            "caller": "driver_a",
+            "method": "driver.attach",
+            "params": {
+              "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+              "worker_generation": 1,
+              "expected_mode_revision": 1,
+              "operation_id": "op-a"
+            }
+          },
+          {
+            "name": "m1",
+            "connection": "w1",
+            "caller": "driver_a",
+            "method": "message.send",
+            "params": {
+              "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+              "to": "alice",
+              "thread_id": "t1",
+              "summary": "s",
+              "body": "b",
+              "idempotency_key": "k-m1",
+              "use_results": {
+                "from": "c.sessions.1.session"
+              }
+            }
+          },
+          {
+            "name": "m2",
+            "connection": "w1",
+            "caller": "driver_a",
+            "method": "message.send",
+            "params": {
+              "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+              "to": "alice",
+              "thread_id": "t1",
+              "summary": "s",
+              "body": "b",
+              "idempotency_key": "k-m2",
+              "use_results": {
+                "from": "c.sessions.1.session"
+              }
+            }
+          }
+        ],
+        "expected": {
+          "step_expectations": [
+            {
+              "name": "b",
+              "result_has": [
+                "transition_id"
+              ]
+            },
+            {
+              "name": "c",
+              "result_fields": {
+                "mode_revision": 1
+              }
+            },
+            {
+              "name": "m1",
+              "result_fields": {
+                "message_id.origin_seq": 51,
+                "message_id.origin_node": "node_0123456789ABCDEFGHJKMNPQRS"
+              }
+            },
+            {
+              "name": "m2",
+              "result_fields": {
+                "message_id.origin_seq": 52,
+                "message_id.origin_node": "node_0123456789ABCDEFGHJKMNPQRS"
+              }
+            }
+          ],
+          "audit_details": {
+            "swarm.mode.commit": {
+              "count": 1,
+              "includes": [
+                "last_native_seq 41 ",
+                "message_counter 50 "
+              ]
+            }
+          }
+        }
+      },
+      {
+        "name": "equal counters",
+        "fixture": {
+          "grants": [
+            {
+              "operator": "operator",
+              "kind": "operation",
+              "method": "swarm.mode.begin",
+              "operation_id": "op-b",
+              "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+              "request": {
+                "method": "swarm.mode.begin",
+                "params": {
+                  "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+                  "operation_id": "op-b",
+                  "to": "kernel",
+                  "expected_mode_revision": 0,
+                  "expected_policy_revision": 1,
+                  "expected_lineage_revision": 0,
+                  "expected_placement_revision": 0,
+                  "expected_driver_epoch": 0,
+                  "drain_timeout_ms": 60000,
+                  "host": {
+                    "control_revision": 7,
+                    "worker_ref": "worker-1",
+                    "barrier": {
+                      "closed_at_ms": 1700000000000,
+                      "workers_quiesced": true
+                    }
+                  },
+                  "manifest_digest": "sha256:4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+                  "manifest_count": 0,
+                  "placement": {
+                    "project_ref": "proj-1",
+                    "workspace_ref": "ws-1"
+                  },
+                  "import": [],
+                  "parentless_generated": [],
+                  "resulting_policy_digest": "sha256:351e2dd61028ce5836d77067ba2975306e1ef30987c16899bfa42b065bb7e687",
+                  "confirmed_differences": [],
+                  "drivers": [
+                    "drv_0123456789ABCDEFGHJKMNPQRS"
+                  ],
+                  "last_native_seq": 50
+                }
+              }
+            }
+          ],
+          "messages": [
+            {
+              "message_id": {
+                "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+                "origin_node": "node_0123456789ABCDEFGHJKMNPQRS",
+                "origin_seq": 50
+              },
+              "thread_id": "t1",
+              "summary": "s",
+              "body": "b",
+              "from_member_id": "lead",
+              "to_member_id": "alice",
+              "admitted_at_utc_ms": 1700000000000
+            }
+          ]
+        },
+        "steps": [
+          {
+            "name": "b",
+            "caller": "operator",
+            "method": "swarm.mode.begin",
+            "params": {
+              "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+              "operation_id": "op-b",
+              "to": "kernel",
+              "expected_mode_revision": 0,
+              "expected_policy_revision": 1,
+              "expected_lineage_revision": 0,
+              "expected_placement_revision": 0,
+              "expected_driver_epoch": 0,
+              "drain_timeout_ms": 60000,
+              "host": {
+                "control_revision": 7,
+                "worker_ref": "worker-1",
+                "barrier": {
+                  "closed_at_ms": 1700000000000,
+                  "workers_quiesced": true
+                }
+              },
+              "manifest_digest": "sha256:4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+              "manifest_count": 0,
+              "placement": {
+                "project_ref": "proj-1",
+                "workspace_ref": "ws-1"
+              },
+              "import": [],
+              "parentless_generated": [],
+              "resulting_policy_digest": "sha256:351e2dd61028ce5836d77067ba2975306e1ef30987c16899bfa42b065bb7e687",
+              "confirmed_differences": [],
+              "drivers": [
+                "drv_0123456789ABCDEFGHJKMNPQRS"
+              ],
+              "last_native_seq": 50
+            }
+          },
+          {
+            "name": "c",
+            "caller": "operator",
+            "method": "swarm.mode.commit",
+            "params": {
+              "operation_id": "op-c",
+              "bindings": [
+                {
+                  "member_id": "lead",
+                  "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS",
+                  "binding": {
+                    "kind": "paseo",
+                    "agent_id": "agent-lead"
+                  }
+                },
+                {
+                  "member_id": "alice",
+                  "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS",
+                  "binding": {
+                    "kind": "paseo",
+                    "agent_id": "agent-alice"
+                  }
+                }
+              ],
+              "use_results": {
+                "transition_id": "b.transition_id"
+              }
+            }
+          },
+          {
+            "name": "a",
+            "connection": "w1",
+            "caller": "driver_a",
+            "method": "driver.attach",
+            "params": {
+              "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+              "worker_generation": 1,
+              "expected_mode_revision": 1,
+              "operation_id": "op-a"
+            }
+          },
+          {
+            "name": "m1",
+            "connection": "w1",
+            "caller": "driver_a",
+            "method": "message.send",
+            "params": {
+              "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+              "to": "alice",
+              "thread_id": "t1",
+              "summary": "s",
+              "body": "b",
+              "idempotency_key": "k-m1",
+              "use_results": {
+                "from": "c.sessions.1.session"
+              }
+            }
+          },
+          {
+            "name": "m2",
+            "connection": "w1",
+            "caller": "driver_a",
+            "method": "message.send",
+            "params": {
+              "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+              "to": "alice",
+              "thread_id": "t1",
+              "summary": "s",
+              "body": "b",
+              "idempotency_key": "k-m2",
+              "use_results": {
+                "from": "c.sessions.1.session"
+              }
+            }
+          }
+        ],
+        "expected": {
+          "step_expectations": [
+            {
+              "name": "b",
+              "result_has": [
+                "transition_id"
+              ]
+            },
+            {
+              "name": "c",
+              "result_fields": {
+                "mode_revision": 1
+              }
+            },
+            {
+              "name": "m1",
+              "result_fields": {
+                "message_id.origin_seq": 51,
+                "message_id.origin_node": "node_0123456789ABCDEFGHJKMNPQRS"
+              }
+            },
+            {
+              "name": "m2",
+              "result_fields": {
+                "message_id.origin_seq": 52,
+                "message_id.origin_node": "node_0123456789ABCDEFGHJKMNPQRS"
+              }
+            }
+          ],
+          "audit_details": {
+            "swarm.mode.commit": {
+              "count": 1,
+              "includes": [
+                "last_native_seq 50 ",
+                "message_counter 50 "
+              ]
+            }
+          }
+        }
+      },
+      {
+        "name": "no native message, no kernel message: starts at 1",
+        "fixture": {
+          "grants": [
+            {
+              "operator": "operator",
+              "kind": "operation",
+              "method": "swarm.mode.begin",
+              "operation_id": "op-b",
+              "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+              "request": {
+                "method": "swarm.mode.begin",
+                "params": {
+                  "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+                  "operation_id": "op-b",
+                  "to": "kernel",
+                  "expected_mode_revision": 0,
+                  "expected_policy_revision": 1,
+                  "expected_lineage_revision": 0,
+                  "expected_placement_revision": 0,
+                  "expected_driver_epoch": 0,
+                  "drain_timeout_ms": 60000,
+                  "host": {
+                    "control_revision": 7,
+                    "worker_ref": "worker-1",
+                    "barrier": {
+                      "closed_at_ms": 1700000000000,
+                      "workers_quiesced": true
+                    }
+                  },
+                  "manifest_digest": "sha256:4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+                  "manifest_count": 0,
+                  "placement": {
+                    "project_ref": "proj-1",
+                    "workspace_ref": "ws-1"
+                  },
+                  "import": [],
+                  "parentless_generated": [],
+                  "resulting_policy_digest": "sha256:351e2dd61028ce5836d77067ba2975306e1ef30987c16899bfa42b065bb7e687",
+                  "confirmed_differences": [],
+                  "drivers": [
+                    "drv_0123456789ABCDEFGHJKMNPQRS"
+                  ],
+                  "last_native_seq": 0
+                }
+              }
+            }
+          ],
+          "messages": []
+        },
+        "steps": [
+          {
+            "name": "b",
+            "caller": "operator",
+            "method": "swarm.mode.begin",
+            "params": {
+              "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+              "operation_id": "op-b",
+              "to": "kernel",
+              "expected_mode_revision": 0,
+              "expected_policy_revision": 1,
+              "expected_lineage_revision": 0,
+              "expected_placement_revision": 0,
+              "expected_driver_epoch": 0,
+              "drain_timeout_ms": 60000,
+              "host": {
+                "control_revision": 7,
+                "worker_ref": "worker-1",
+                "barrier": {
+                  "closed_at_ms": 1700000000000,
+                  "workers_quiesced": true
+                }
+              },
+              "manifest_digest": "sha256:4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+              "manifest_count": 0,
+              "placement": {
+                "project_ref": "proj-1",
+                "workspace_ref": "ws-1"
+              },
+              "import": [],
+              "parentless_generated": [],
+              "resulting_policy_digest": "sha256:351e2dd61028ce5836d77067ba2975306e1ef30987c16899bfa42b065bb7e687",
+              "confirmed_differences": [],
+              "drivers": [
+                "drv_0123456789ABCDEFGHJKMNPQRS"
+              ],
+              "last_native_seq": 0
+            }
+          },
+          {
+            "name": "c",
+            "caller": "operator",
+            "method": "swarm.mode.commit",
+            "params": {
+              "operation_id": "op-c",
+              "bindings": [
+                {
+                  "member_id": "lead",
+                  "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS",
+                  "binding": {
+                    "kind": "paseo",
+                    "agent_id": "agent-lead"
+                  }
+                },
+                {
+                  "member_id": "alice",
+                  "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS",
+                  "binding": {
+                    "kind": "paseo",
+                    "agent_id": "agent-alice"
+                  }
+                }
+              ],
+              "use_results": {
+                "transition_id": "b.transition_id"
+              }
+            }
+          },
+          {
+            "name": "a",
+            "connection": "w1",
+            "caller": "driver_a",
+            "method": "driver.attach",
+            "params": {
+              "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+              "worker_generation": 1,
+              "expected_mode_revision": 1,
+              "operation_id": "op-a"
+            }
+          },
+          {
+            "name": "m1",
+            "connection": "w1",
+            "caller": "driver_a",
+            "method": "message.send",
+            "params": {
+              "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+              "to": "alice",
+              "thread_id": "t1",
+              "summary": "s",
+              "body": "b",
+              "idempotency_key": "k-m1",
+              "use_results": {
+                "from": "c.sessions.1.session"
+              }
+            }
+          },
+          {
+            "name": "m2",
+            "connection": "w1",
+            "caller": "driver_a",
+            "method": "message.send",
+            "params": {
+              "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+              "to": "alice",
+              "thread_id": "t1",
+              "summary": "s",
+              "body": "b",
+              "idempotency_key": "k-m2",
+              "use_results": {
+                "from": "c.sessions.1.session"
+              }
+            }
+          }
+        ],
+        "expected": {
+          "step_expectations": [
+            {
+              "name": "b",
+              "result_has": [
+                "transition_id"
+              ]
+            },
+            {
+              "name": "c",
+              "result_fields": {
+                "mode_revision": 1
+              }
+            },
+            {
+              "name": "m1",
+              "result_fields": {
+                "message_id.origin_seq": 1,
+                "message_id.origin_node": "node_0123456789ABCDEFGHJKMNPQRS"
+              }
+            },
+            {
+              "name": "m2",
+              "result_fields": {
+                "message_id.origin_seq": 2,
+                "message_id.origin_node": "node_0123456789ABCDEFGHJKMNPQRS"
+              }
+            }
+          ],
+          "audit_details": {
+            "swarm.mode.commit": {
+              "count": 1,
+              "includes": [
+                "last_native_seq 0 ",
+                "message_counter 0 "
+              ]
+            }
+          }
+        }
+      },
+      {
+        "name": "no native message keeps the kernel counter",
+        "fixture": {
+          "grants": [
+            {
+              "operator": "operator",
+              "kind": "operation",
+              "method": "swarm.mode.begin",
+              "operation_id": "op-b",
+              "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+              "request": {
+                "method": "swarm.mode.begin",
+                "params": {
+                  "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+                  "operation_id": "op-b",
+                  "to": "kernel",
+                  "expected_mode_revision": 0,
+                  "expected_policy_revision": 1,
+                  "expected_lineage_revision": 0,
+                  "expected_placement_revision": 0,
+                  "expected_driver_epoch": 0,
+                  "drain_timeout_ms": 60000,
+                  "host": {
+                    "control_revision": 7,
+                    "worker_ref": "worker-1",
+                    "barrier": {
+                      "closed_at_ms": 1700000000000,
+                      "workers_quiesced": true
+                    }
+                  },
+                  "manifest_digest": "sha256:4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+                  "manifest_count": 0,
+                  "placement": {
+                    "project_ref": "proj-1",
+                    "workspace_ref": "ws-1"
+                  },
+                  "import": [],
+                  "parentless_generated": [],
+                  "resulting_policy_digest": "sha256:351e2dd61028ce5836d77067ba2975306e1ef30987c16899bfa42b065bb7e687",
+                  "confirmed_differences": [],
+                  "drivers": [
+                    "drv_0123456789ABCDEFGHJKMNPQRS"
+                  ],
+                  "last_native_seq": 0
+                }
+              }
+            }
+          ],
+          "messages": [
+            {
+              "message_id": {
+                "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+                "origin_node": "node_0123456789ABCDEFGHJKMNPQRS",
+                "origin_seq": 50
+              },
+              "thread_id": "t1",
+              "summary": "s",
+              "body": "b",
+              "from_member_id": "lead",
+              "to_member_id": "alice",
+              "admitted_at_utc_ms": 1700000000000
+            }
+          ]
+        },
+        "steps": [
+          {
+            "name": "b",
+            "caller": "operator",
+            "method": "swarm.mode.begin",
+            "params": {
+              "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+              "operation_id": "op-b",
+              "to": "kernel",
+              "expected_mode_revision": 0,
+              "expected_policy_revision": 1,
+              "expected_lineage_revision": 0,
+              "expected_placement_revision": 0,
+              "expected_driver_epoch": 0,
+              "drain_timeout_ms": 60000,
+              "host": {
+                "control_revision": 7,
+                "worker_ref": "worker-1",
+                "barrier": {
+                  "closed_at_ms": 1700000000000,
+                  "workers_quiesced": true
+                }
+              },
+              "manifest_digest": "sha256:4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+              "manifest_count": 0,
+              "placement": {
+                "project_ref": "proj-1",
+                "workspace_ref": "ws-1"
+              },
+              "import": [],
+              "parentless_generated": [],
+              "resulting_policy_digest": "sha256:351e2dd61028ce5836d77067ba2975306e1ef30987c16899bfa42b065bb7e687",
+              "confirmed_differences": [],
+              "drivers": [
+                "drv_0123456789ABCDEFGHJKMNPQRS"
+              ],
+              "last_native_seq": 0
+            }
+          },
+          {
+            "name": "c",
+            "caller": "operator",
+            "method": "swarm.mode.commit",
+            "params": {
+              "operation_id": "op-c",
+              "bindings": [
+                {
+                  "member_id": "lead",
+                  "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS",
+                  "binding": {
+                    "kind": "paseo",
+                    "agent_id": "agent-lead"
+                  }
+                },
+                {
+                  "member_id": "alice",
+                  "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS",
+                  "binding": {
+                    "kind": "paseo",
+                    "agent_id": "agent-alice"
+                  }
+                }
+              ],
+              "use_results": {
+                "transition_id": "b.transition_id"
+              }
+            }
+          },
+          {
+            "name": "a",
+            "connection": "w1",
+            "caller": "driver_a",
+            "method": "driver.attach",
+            "params": {
+              "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+              "worker_generation": 1,
+              "expected_mode_revision": 1,
+              "operation_id": "op-a"
+            }
+          },
+          {
+            "name": "m1",
+            "connection": "w1",
+            "caller": "driver_a",
+            "method": "message.send",
+            "params": {
+              "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+              "to": "alice",
+              "thread_id": "t1",
+              "summary": "s",
+              "body": "b",
+              "idempotency_key": "k-m1",
+              "use_results": {
+                "from": "c.sessions.1.session"
+              }
+            }
+          },
+          {
+            "name": "m2",
+            "connection": "w1",
+            "caller": "driver_a",
+            "method": "message.send",
+            "params": {
+              "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+              "to": "alice",
+              "thread_id": "t1",
+              "summary": "s",
+              "body": "b",
+              "idempotency_key": "k-m2",
+              "use_results": {
+                "from": "c.sessions.1.session"
+              }
+            }
+          }
+        ],
+        "expected": {
+          "step_expectations": [
+            {
+              "name": "b",
+              "result_has": [
+                "transition_id"
+              ]
+            },
+            {
+              "name": "c",
+              "result_fields": {
+                "mode_revision": 1
+              }
+            },
+            {
+              "name": "m1",
+              "result_fields": {
+                "message_id.origin_seq": 51,
+                "message_id.origin_node": "node_0123456789ABCDEFGHJKMNPQRS"
+              }
+            },
+            {
+              "name": "m2",
+              "result_fields": {
+                "message_id.origin_seq": 52,
+                "message_id.origin_node": "node_0123456789ABCDEFGHJKMNPQRS"
+              }
+            }
+          ],
+          "audit_details": {
+            "swarm.mode.commit": {
+              "count": 1,
+              "includes": [
+                "last_native_seq 0 ",
+                "message_counter 50 "
+              ]
+            }
+          }
+        }
+      },
+      {
+        "name": "upper limit is accepted",
+        "fixture": {
+          "grants": [
+            {
+              "operator": "operator",
+              "kind": "operation",
+              "method": "swarm.mode.begin",
+              "operation_id": "op-b",
+              "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+              "request": {
+                "method": "swarm.mode.begin",
+                "params": {
+                  "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+                  "operation_id": "op-b",
+                  "to": "kernel",
+                  "expected_mode_revision": 0,
+                  "expected_policy_revision": 1,
+                  "expected_lineage_revision": 0,
+                  "expected_placement_revision": 0,
+                  "expected_driver_epoch": 0,
+                  "drain_timeout_ms": 60000,
+                  "host": {
+                    "control_revision": 7,
+                    "worker_ref": "worker-1",
+                    "barrier": {
+                      "closed_at_ms": 1700000000000,
+                      "workers_quiesced": true
+                    }
+                  },
+                  "manifest_digest": "sha256:4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+                  "manifest_count": 0,
+                  "placement": {
+                    "project_ref": "proj-1",
+                    "workspace_ref": "ws-1"
+                  },
+                  "import": [],
+                  "parentless_generated": [],
+                  "resulting_policy_digest": "sha256:351e2dd61028ce5836d77067ba2975306e1ef30987c16899bfa42b065bb7e687",
+                  "confirmed_differences": [],
+                  "drivers": [
+                    "drv_0123456789ABCDEFGHJKMNPQRS"
+                  ],
+                  "last_native_seq": 1099511627776
+                }
+              }
+            }
+          ],
+          "messages": []
+        },
+        "steps": [
+          {
+            "name": "b",
+            "caller": "operator",
+            "method": "swarm.mode.begin",
+            "params": {
+              "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+              "operation_id": "op-b",
+              "to": "kernel",
+              "expected_mode_revision": 0,
+              "expected_policy_revision": 1,
+              "expected_lineage_revision": 0,
+              "expected_placement_revision": 0,
+              "expected_driver_epoch": 0,
+              "drain_timeout_ms": 60000,
+              "host": {
+                "control_revision": 7,
+                "worker_ref": "worker-1",
+                "barrier": {
+                  "closed_at_ms": 1700000000000,
+                  "workers_quiesced": true
+                }
+              },
+              "manifest_digest": "sha256:4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+              "manifest_count": 0,
+              "placement": {
+                "project_ref": "proj-1",
+                "workspace_ref": "ws-1"
+              },
+              "import": [],
+              "parentless_generated": [],
+              "resulting_policy_digest": "sha256:351e2dd61028ce5836d77067ba2975306e1ef30987c16899bfa42b065bb7e687",
+              "confirmed_differences": [],
+              "drivers": [
+                "drv_0123456789ABCDEFGHJKMNPQRS"
+              ],
+              "last_native_seq": 1099511627776
+            }
+          },
+          {
+            "name": "c",
+            "caller": "operator",
+            "method": "swarm.mode.commit",
+            "params": {
+              "operation_id": "op-c",
+              "bindings": [
+                {
+                  "member_id": "lead",
+                  "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS",
+                  "binding": {
+                    "kind": "paseo",
+                    "agent_id": "agent-lead"
+                  }
+                },
+                {
+                  "member_id": "alice",
+                  "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS",
+                  "binding": {
+                    "kind": "paseo",
+                    "agent_id": "agent-alice"
+                  }
+                }
+              ],
+              "use_results": {
+                "transition_id": "b.transition_id"
+              }
+            }
+          },
+          {
+            "name": "a",
+            "connection": "w1",
+            "caller": "driver_a",
+            "method": "driver.attach",
+            "params": {
+              "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+              "worker_generation": 1,
+              "expected_mode_revision": 1,
+              "operation_id": "op-a"
+            }
+          },
+          {
+            "name": "m1",
+            "connection": "w1",
+            "caller": "driver_a",
+            "method": "message.send",
+            "params": {
+              "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+              "to": "alice",
+              "thread_id": "t1",
+              "summary": "s",
+              "body": "b",
+              "idempotency_key": "k-m1",
+              "use_results": {
+                "from": "c.sessions.1.session"
+              }
+            }
+          },
+          {
+            "name": "m2",
+            "connection": "w1",
+            "caller": "driver_a",
+            "method": "message.send",
+            "params": {
+              "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+              "to": "alice",
+              "thread_id": "t1",
+              "summary": "s",
+              "body": "b",
+              "idempotency_key": "k-m2",
+              "use_results": {
+                "from": "c.sessions.1.session"
+              }
+            }
+          }
+        ],
+        "expected": {
+          "step_expectations": [
+            {
+              "name": "b",
+              "result_has": [
+                "transition_id"
+              ]
+            },
+            {
+              "name": "c",
+              "result_fields": {
+                "mode_revision": 1
+              }
+            },
+            {
+              "name": "m1",
+              "result_fields": {
+                "message_id.origin_seq": 1099511627777,
+                "message_id.origin_node": "node_0123456789ABCDEFGHJKMNPQRS"
+              }
+            },
+            {
+              "name": "m2",
+              "result_fields": {
+                "message_id.origin_seq": 1099511627778,
+                "message_id.origin_node": "node_0123456789ABCDEFGHJKMNPQRS"
+              }
+            }
+          ],
+          "audit_details": {
+            "swarm.mode.commit": {
+              "count": 1,
+              "includes": [
+                "last_native_seq 1099511627776 ",
+                "message_counter 1099511627776 "
+              ]
+            }
+          }
+        }
+      },
+      {
+        "name": "another node's counter stays its own",
+        "fixture": {
+          "grants": [
+            {
+              "operator": "operator",
+              "kind": "operation",
+              "method": "swarm.mode.begin",
+              "operation_id": "op-b",
+              "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+              "request": {
+                "method": "swarm.mode.begin",
+                "params": {
+                  "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+                  "operation_id": "op-b",
+                  "to": "kernel",
+                  "expected_mode_revision": 0,
+                  "expected_policy_revision": 1,
+                  "expected_lineage_revision": 0,
+                  "expected_placement_revision": 0,
+                  "expected_driver_epoch": 0,
+                  "drain_timeout_ms": 60000,
+                  "host": {
+                    "control_revision": 7,
+                    "worker_ref": "worker-1",
+                    "barrier": {
+                      "closed_at_ms": 1700000000000,
+                      "workers_quiesced": true
+                    }
+                  },
+                  "manifest_digest": "sha256:4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+                  "manifest_count": 0,
+                  "placement": {
+                    "project_ref": "proj-1",
+                    "workspace_ref": "ws-1"
+                  },
+                  "import": [],
+                  "parentless_generated": [],
+                  "resulting_policy_digest": "sha256:351e2dd61028ce5836d77067ba2975306e1ef30987c16899bfa42b065bb7e687",
+                  "confirmed_differences": [],
+                  "drivers": [
+                    "drv_0123456789ABCDEFGHJKMNPQRS"
+                  ],
+                  "last_native_seq": 5
+                }
+              }
+            }
+          ],
+          "messages": [
+            {
+              "message_id": {
+                "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+                "origin_node": "node_1123456789ABCDEFGHJKMNPQRS",
+                "origin_seq": 900
+              },
+              "thread_id": "t1",
+              "summary": "s",
+              "body": "b",
+              "from_member_id": "lead",
+              "to_member_id": "alice",
+              "admitted_at_utc_ms": 1700000000000
+            }
+          ]
+        },
+        "steps": [
+          {
+            "name": "b",
+            "caller": "operator",
+            "method": "swarm.mode.begin",
+            "params": {
+              "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+              "operation_id": "op-b",
+              "to": "kernel",
+              "expected_mode_revision": 0,
+              "expected_policy_revision": 1,
+              "expected_lineage_revision": 0,
+              "expected_placement_revision": 0,
+              "expected_driver_epoch": 0,
+              "drain_timeout_ms": 60000,
+              "host": {
+                "control_revision": 7,
+                "worker_ref": "worker-1",
+                "barrier": {
+                  "closed_at_ms": 1700000000000,
+                  "workers_quiesced": true
+                }
+              },
+              "manifest_digest": "sha256:4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+              "manifest_count": 0,
+              "placement": {
+                "project_ref": "proj-1",
+                "workspace_ref": "ws-1"
+              },
+              "import": [],
+              "parentless_generated": [],
+              "resulting_policy_digest": "sha256:351e2dd61028ce5836d77067ba2975306e1ef30987c16899bfa42b065bb7e687",
+              "confirmed_differences": [],
+              "drivers": [
+                "drv_0123456789ABCDEFGHJKMNPQRS"
+              ],
+              "last_native_seq": 5
+            }
+          },
+          {
+            "name": "c",
+            "caller": "operator",
+            "method": "swarm.mode.commit",
+            "params": {
+              "operation_id": "op-c",
+              "bindings": [
+                {
+                  "member_id": "lead",
+                  "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS",
+                  "binding": {
+                    "kind": "paseo",
+                    "agent_id": "agent-lead"
+                  }
+                },
+                {
+                  "member_id": "alice",
+                  "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS",
+                  "binding": {
+                    "kind": "paseo",
+                    "agent_id": "agent-alice"
+                  }
+                }
+              ],
+              "use_results": {
+                "transition_id": "b.transition_id"
+              }
+            }
+          },
+          {
+            "name": "a",
+            "connection": "w1",
+            "caller": "driver_a",
+            "method": "driver.attach",
+            "params": {
+              "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+              "worker_generation": 1,
+              "expected_mode_revision": 1,
+              "operation_id": "op-a"
+            }
+          },
+          {
+            "name": "m1",
+            "connection": "w1",
+            "caller": "driver_a",
+            "method": "message.send",
+            "params": {
+              "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+              "to": "alice",
+              "thread_id": "t1",
+              "summary": "s",
+              "body": "b",
+              "idempotency_key": "k-m1",
+              "use_results": {
+                "from": "c.sessions.1.session"
+              }
+            }
+          },
+          {
+            "name": "down",
+            "offline_downgrade": {
+              "operator": "operator",
+              "params": {
+                "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+                "operation_id": "op-down",
+                "native_mode": "off",
+                "expected_mode_revision": 1,
+                "expected_policy_revision": 2,
+                "expected_lineage_revision": 0,
+                "expected_placement_revision": 1,
+                "expected_driver_epoch": 2
+              }
+            }
+          }
+        ],
+        "expected": {
+          "step_expectations": [
+            {
+              "name": "b",
+              "result_has": [
+                "transition_id"
+              ]
+            },
+            {
+              "name": "c",
+              "result_fields": {
+                "mode_revision": 1
+              }
+            },
+            {
+              "name": "m1",
+              "result_fields": {
+                "message_id.origin_seq": 6,
+                "message_id.origin_node": "node_0123456789ABCDEFGHJKMNPQRS"
+              }
+            },
+            {
+              "name": "down",
+              "result_fields": {
+                "handback.header.last_origin_seq": 6
+              }
+            }
+          ]
+        }
+      },
+      {
+        "name": "refused values",
+        "fixture": {
+          "grants": [],
+          "messages": []
+        },
+        "steps": [
+          {
+            "name": "missing",
+            "caller": "operator",
+            "method": "swarm.mode.begin",
+            "params": {
+              "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+              "operation_id": "op-missing",
+              "to": "kernel",
+              "expected_mode_revision": 0,
+              "expected_policy_revision": 1,
+              "expected_lineage_revision": 0,
+              "expected_placement_revision": 0,
+              "expected_driver_epoch": 0,
+              "drain_timeout_ms": 60000,
+              "host": {
+                "control_revision": 7,
+                "worker_ref": "worker-1",
+                "barrier": {
+                  "closed_at_ms": 1700000000000,
+                  "workers_quiesced": true
+                }
+              },
+              "manifest_digest": "sha256:4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+              "manifest_count": 0,
+              "placement": {
+                "project_ref": "proj-1",
+                "workspace_ref": "ws-1"
+              },
+              "import": [],
+              "parentless_generated": [],
+              "resulting_policy_digest": "sha256:351e2dd61028ce5836d77067ba2975306e1ef30987c16899bfa42b065bb7e687",
+              "confirmed_differences": [],
+              "drivers": [
+                "drv_0123456789ABCDEFGHJKMNPQRS"
+              ]
+            }
+          },
+          {
+            "name": "above",
+            "caller": "operator",
+            "method": "swarm.mode.begin",
+            "params": {
+              "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+              "operation_id": "op-above",
+              "to": "kernel",
+              "expected_mode_revision": 0,
+              "expected_policy_revision": 1,
+              "expected_lineage_revision": 0,
+              "expected_placement_revision": 0,
+              "expected_driver_epoch": 0,
+              "drain_timeout_ms": 60000,
+              "host": {
+                "control_revision": 7,
+                "worker_ref": "worker-1",
+                "barrier": {
+                  "closed_at_ms": 1700000000000,
+                  "workers_quiesced": true
+                }
+              },
+              "manifest_digest": "sha256:4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+              "manifest_count": 0,
+              "placement": {
+                "project_ref": "proj-1",
+                "workspace_ref": "ws-1"
+              },
+              "import": [],
+              "parentless_generated": [],
+              "resulting_policy_digest": "sha256:351e2dd61028ce5836d77067ba2975306e1ef30987c16899bfa42b065bb7e687",
+              "confirmed_differences": [],
+              "drivers": [
+                "drv_0123456789ABCDEFGHJKMNPQRS"
+              ],
+              "last_native_seq": 1099511627777
+            }
+          },
+          {
+            "name": "negative",
+            "caller": "operator",
+            "method": "swarm.mode.begin",
+            "params": {
+              "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+              "operation_id": "op-negative",
+              "to": "kernel",
+              "expected_mode_revision": 0,
+              "expected_policy_revision": 1,
+              "expected_lineage_revision": 0,
+              "expected_placement_revision": 0,
+              "expected_driver_epoch": 0,
+              "drain_timeout_ms": 60000,
+              "host": {
+                "control_revision": 7,
+                "worker_ref": "worker-1",
+                "barrier": {
+                  "closed_at_ms": 1700000000000,
+                  "workers_quiesced": true
+                }
+              },
+              "manifest_digest": "sha256:4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+              "manifest_count": 0,
+              "placement": {
+                "project_ref": "proj-1",
+                "workspace_ref": "ws-1"
+              },
+              "import": [],
+              "parentless_generated": [],
+              "resulting_policy_digest": "sha256:351e2dd61028ce5836d77067ba2975306e1ef30987c16899bfa42b065bb7e687",
+              "confirmed_differences": [],
+              "drivers": [
+                "drv_0123456789ABCDEFGHJKMNPQRS"
+              ],
+              "last_native_seq": -1
+            }
+          },
+          {
+            "name": "fraction",
+            "caller": "operator",
+            "method": "swarm.mode.begin",
+            "params": {
+              "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+              "operation_id": "op-fraction",
+              "to": "kernel",
+              "expected_mode_revision": 0,
+              "expected_policy_revision": 1,
+              "expected_lineage_revision": 0,
+              "expected_placement_revision": 0,
+              "expected_driver_epoch": 0,
+              "drain_timeout_ms": 60000,
+              "host": {
+                "control_revision": 7,
+                "worker_ref": "worker-1",
+                "barrier": {
+                  "closed_at_ms": 1700000000000,
+                  "workers_quiesced": true
+                }
+              },
+              "manifest_digest": "sha256:4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+              "manifest_count": 0,
+              "placement": {
+                "project_ref": "proj-1",
+                "workspace_ref": "ws-1"
+              },
+              "import": [],
+              "parentless_generated": [],
+              "resulting_policy_digest": "sha256:351e2dd61028ce5836d77067ba2975306e1ef30987c16899bfa42b065bb7e687",
+              "confirmed_differences": [],
+              "drivers": [
+                "drv_0123456789ABCDEFGHJKMNPQRS"
+              ],
+              "last_native_seq": 1.5
+            }
+          },
+          {
+            "name": "text",
+            "caller": "operator",
+            "method": "swarm.mode.begin",
+            "params": {
+              "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+              "operation_id": "op-text",
+              "to": "kernel",
+              "expected_mode_revision": 0,
+              "expected_policy_revision": 1,
+              "expected_lineage_revision": 0,
+              "expected_placement_revision": 0,
+              "expected_driver_epoch": 0,
+              "drain_timeout_ms": 60000,
+              "host": {
+                "control_revision": 7,
+                "worker_ref": "worker-1",
+                "barrier": {
+                  "closed_at_ms": 1700000000000,
+                  "workers_quiesced": true
+                }
+              },
+              "manifest_digest": "sha256:4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+              "manifest_count": 0,
+              "placement": {
+                "project_ref": "proj-1",
+                "workspace_ref": "ws-1"
+              },
+              "import": [],
+              "parentless_generated": [],
+              "resulting_policy_digest": "sha256:351e2dd61028ce5836d77067ba2975306e1ef30987c16899bfa42b065bb7e687",
+              "confirmed_differences": [],
+              "drivers": [
+                "drv_0123456789ABCDEFGHJKMNPQRS"
+              ],
+              "last_native_seq": "41"
+            }
+          },
+          {
+            "name": "null",
+            "caller": "operator",
+            "method": "swarm.mode.begin",
+            "params": {
+              "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+              "operation_id": "op-null",
+              "to": "kernel",
+              "expected_mode_revision": 0,
+              "expected_policy_revision": 1,
+              "expected_lineage_revision": 0,
+              "expected_placement_revision": 0,
+              "expected_driver_epoch": 0,
+              "drain_timeout_ms": 60000,
+              "host": {
+                "control_revision": 7,
+                "worker_ref": "worker-1",
+                "barrier": {
+                  "closed_at_ms": 1700000000000,
+                  "workers_quiesced": true
+                }
+              },
+              "manifest_digest": "sha256:4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+              "manifest_count": 0,
+              "placement": {
+                "project_ref": "proj-1",
+                "workspace_ref": "ws-1"
+              },
+              "import": [],
+              "parentless_generated": [],
+              "resulting_policy_digest": "sha256:351e2dd61028ce5836d77067ba2975306e1ef30987c16899bfa42b065bb7e687",
+              "confirmed_differences": [],
+              "drivers": [
+                "drv_0123456789ABCDEFGHJKMNPQRS"
+              ],
+              "last_native_seq": null
+            }
+          },
+          {
+            "name": "to_native",
+            "caller": "operator",
+            "method": "swarm.mode.begin",
+            "params": {
+              "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+              "operation_id": "op-native",
+              "to": "native",
+              "native_mode": "off",
+              "expected_mode_revision": 0,
+              "expected_policy_revision": 1,
+              "expected_lineage_revision": 0,
+              "expected_placement_revision": 0,
+              "expected_driver_epoch": 0,
+              "drain_timeout_ms": 60000,
+              "host": {
+                "control_revision": 7,
+                "worker_ref": "worker-1",
+                "barrier": {
+                  "closed_at_ms": 1700000000000,
+                  "workers_quiesced": true
+                }
+              },
+              "last_native_seq": 0
+            }
+          }
+        ],
+        "expected": {
+          "step_expectations": [
+            {
+              "name": "missing",
+              "error_code": "invalid_params"
+            },
+            {
+              "name": "above",
+              "error_code": "invalid_params"
+            },
+            {
+              "name": "negative",
+              "error_code": "invalid_params"
+            },
+            {
+              "name": "fraction",
+              "error_code": "invalid_params"
+            },
+            {
+              "name": "text",
+              "error_code": "invalid_params"
+            },
+            {
+              "name": "null",
+              "error_code": "invalid_params"
+            },
+            {
+              "name": "to_native",
+              "error_code": "invalid_params"
+            }
+          ],
+          "audit_counts": {
+            "swarm.mode.begin": 0
+          },
+          "authority": {
+            "swarm_0123456789ABCDEFGHJKMNPQRS": {
+              "authority": "native",
+              "mode_revision": 0
+            }
+          }
+        }
+      },
+      {
+        "name": "the approval covers the number",
+        "fixture": {
+          "grants": [
+            {
+              "operator": "operator",
+              "kind": "operation",
+              "method": "swarm.mode.begin",
+              "operation_id": "op-b",
+              "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+              "request": {
+                "method": "swarm.mode.begin",
+                "params": {
+                  "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+                  "operation_id": "op-b",
+                  "to": "kernel",
+                  "expected_mode_revision": 0,
+                  "expected_policy_revision": 1,
+                  "expected_lineage_revision": 0,
+                  "expected_placement_revision": 0,
+                  "expected_driver_epoch": 0,
+                  "drain_timeout_ms": 60000,
+                  "host": {
+                    "control_revision": 7,
+                    "worker_ref": "worker-1",
+                    "barrier": {
+                      "closed_at_ms": 1700000000000,
+                      "workers_quiesced": true
+                    }
+                  },
+                  "manifest_digest": "sha256:4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+                  "manifest_count": 0,
+                  "placement": {
+                    "project_ref": "proj-1",
+                    "workspace_ref": "ws-1"
+                  },
+                  "import": [],
+                  "parentless_generated": [],
+                  "resulting_policy_digest": "sha256:351e2dd61028ce5836d77067ba2975306e1ef30987c16899bfa42b065bb7e687",
+                  "confirmed_differences": [],
+                  "drivers": [
+                    "drv_0123456789ABCDEFGHJKMNPQRS"
+                  ],
+                  "last_native_seq": 41
+                }
+              }
+            }
+          ],
+          "messages": []
+        },
+        "steps": [
+          {
+            "name": "changed",
+            "caller": "operator",
+            "method": "swarm.mode.begin",
+            "params": {
+              "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+              "operation_id": "op-b",
+              "to": "kernel",
+              "expected_mode_revision": 0,
+              "expected_policy_revision": 1,
+              "expected_lineage_revision": 0,
+              "expected_placement_revision": 0,
+              "expected_driver_epoch": 0,
+              "drain_timeout_ms": 60000,
+              "host": {
+                "control_revision": 7,
+                "worker_ref": "worker-1",
+                "barrier": {
+                  "closed_at_ms": 1700000000000,
+                  "workers_quiesced": true
+                }
+              },
+              "manifest_digest": "sha256:4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+              "manifest_count": 0,
+              "placement": {
+                "project_ref": "proj-1",
+                "workspace_ref": "ws-1"
+              },
+              "import": [],
+              "parentless_generated": [],
+              "resulting_policy_digest": "sha256:351e2dd61028ce5836d77067ba2975306e1ef30987c16899bfa42b065bb7e687",
+              "confirmed_differences": [],
+              "drivers": [
+                "drv_0123456789ABCDEFGHJKMNPQRS"
+              ],
+              "last_native_seq": 40
+            }
+          },
+          {
+            "name": "b",
+            "caller": "operator",
+            "method": "swarm.mode.begin",
+            "params": {
+              "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+              "operation_id": "op-b",
+              "to": "kernel",
+              "expected_mode_revision": 0,
+              "expected_policy_revision": 1,
+              "expected_lineage_revision": 0,
+              "expected_placement_revision": 0,
+              "expected_driver_epoch": 0,
+              "drain_timeout_ms": 60000,
+              "host": {
+                "control_revision": 7,
+                "worker_ref": "worker-1",
+                "barrier": {
+                  "closed_at_ms": 1700000000000,
+                  "workers_quiesced": true
+                }
+              },
+              "manifest_digest": "sha256:4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+              "manifest_count": 0,
+              "placement": {
+                "project_ref": "proj-1",
+                "workspace_ref": "ws-1"
+              },
+              "import": [],
+              "parentless_generated": [],
+              "resulting_policy_digest": "sha256:351e2dd61028ce5836d77067ba2975306e1ef30987c16899bfa42b065bb7e687",
+              "confirmed_differences": [],
+              "drivers": [
+                "drv_0123456789ABCDEFGHJKMNPQRS"
+              ],
+              "last_native_seq": 41
+            }
+          }
+        ],
+        "expected": {
+          "step_expectations": [
+            {
+              "name": "changed",
+              "error_code": "forbidden",
+              "error_reason": "approval_required"
+            },
+            {
+              "name": "b",
+              "result_has": [
+                "transition_id"
+              ]
+            }
+          ],
+          "audit_counts": {
+            "swarm.mode.begin": 1
+          }
+        }
+      },
+      {
+        "name": "begin and abort leave the counter",
+        "fixture": {
+          "grants": [
+            {
+              "operator": "operator",
+              "kind": "operation",
+              "method": "swarm.mode.begin",
+              "operation_id": "op-b",
+              "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+              "request": {
+                "method": "swarm.mode.begin",
+                "params": {
+                  "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+                  "operation_id": "op-b",
+                  "to": "kernel",
+                  "expected_mode_revision": 0,
+                  "expected_policy_revision": 1,
+                  "expected_lineage_revision": 0,
+                  "expected_placement_revision": 0,
+                  "expected_driver_epoch": 0,
+                  "drain_timeout_ms": 60000,
+                  "host": {
+                    "control_revision": 7,
+                    "worker_ref": "worker-1",
+                    "barrier": {
+                      "closed_at_ms": 1700000000000,
+                      "workers_quiesced": true
+                    }
+                  },
+                  "manifest_digest": "sha256:4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+                  "manifest_count": 0,
+                  "placement": {
+                    "project_ref": "proj-1",
+                    "workspace_ref": "ws-1"
+                  },
+                  "import": [],
+                  "parentless_generated": [],
+                  "resulting_policy_digest": "sha256:351e2dd61028ce5836d77067ba2975306e1ef30987c16899bfa42b065bb7e687",
+                  "confirmed_differences": [],
+                  "drivers": [
+                    "drv_0123456789ABCDEFGHJKMNPQRS"
+                  ],
+                  "last_native_seq": 41
+                }
+              }
+            },
+            {
+              "operator": "operator",
+              "kind": "operation",
+              "method": "swarm.mode.begin",
+              "operation_id": "op-b2",
+              "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+              "request": {
+                "method": "swarm.mode.begin",
+                "params": {
+                  "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+                  "operation_id": "op-b2",
+                  "to": "kernel",
+                  "expected_mode_revision": 0,
+                  "expected_policy_revision": 1,
+                  "expected_lineage_revision": 0,
+                  "expected_placement_revision": 0,
+                  "expected_driver_epoch": 0,
+                  "drain_timeout_ms": 60000,
+                  "host": {
+                    "control_revision": 7,
+                    "worker_ref": "worker-1",
+                    "barrier": {
+                      "closed_at_ms": 1700000000000,
+                      "workers_quiesced": true
+                    }
+                  },
+                  "manifest_digest": "sha256:4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+                  "manifest_count": 0,
+                  "placement": {
+                    "project_ref": "proj-1",
+                    "workspace_ref": "ws-1"
+                  },
+                  "import": [],
+                  "parentless_generated": [],
+                  "resulting_policy_digest": "sha256:351e2dd61028ce5836d77067ba2975306e1ef30987c16899bfa42b065bb7e687",
+                  "confirmed_differences": [],
+                  "drivers": [
+                    "drv_0123456789ABCDEFGHJKMNPQRS"
+                  ],
+                  "last_native_seq": 0
+                }
+              }
+            }
+          ],
+          "messages": []
+        },
+        "steps": [
+          {
+            "name": "b",
+            "caller": "operator",
+            "method": "swarm.mode.begin",
+            "params": {
+              "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+              "operation_id": "op-b",
+              "to": "kernel",
+              "expected_mode_revision": 0,
+              "expected_policy_revision": 1,
+              "expected_lineage_revision": 0,
+              "expected_placement_revision": 0,
+              "expected_driver_epoch": 0,
+              "drain_timeout_ms": 60000,
+              "host": {
+                "control_revision": 7,
+                "worker_ref": "worker-1",
+                "barrier": {
+                  "closed_at_ms": 1700000000000,
+                  "workers_quiesced": true
+                }
+              },
+              "manifest_digest": "sha256:4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+              "manifest_count": 0,
+              "placement": {
+                "project_ref": "proj-1",
+                "workspace_ref": "ws-1"
+              },
+              "import": [],
+              "parentless_generated": [],
+              "resulting_policy_digest": "sha256:351e2dd61028ce5836d77067ba2975306e1ef30987c16899bfa42b065bb7e687",
+              "confirmed_differences": [],
+              "drivers": [
+                "drv_0123456789ABCDEFGHJKMNPQRS"
+              ],
+              "last_native_seq": 41
+            }
+          },
+          {
+            "name": "x",
+            "caller": "operator",
+            "method": "swarm.mode.abort",
+            "params": {
+              "operation_id": "op-x",
+              "reason": "cancelled",
+              "use_results": {
+                "transition_id": "b.transition_id"
+              }
+            }
+          },
+          {
+            "name": "b2",
+            "caller": "operator",
+            "method": "swarm.mode.begin",
+            "params": {
+              "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+              "operation_id": "op-b2",
+              "to": "kernel",
+              "expected_mode_revision": 0,
+              "expected_policy_revision": 1,
+              "expected_lineage_revision": 0,
+              "expected_placement_revision": 0,
+              "expected_driver_epoch": 0,
+              "drain_timeout_ms": 60000,
+              "host": {
+                "control_revision": 7,
+                "worker_ref": "worker-1",
+                "barrier": {
+                  "closed_at_ms": 1700000000000,
+                  "workers_quiesced": true
+                }
+              },
+              "manifest_digest": "sha256:4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+              "manifest_count": 0,
+              "placement": {
+                "project_ref": "proj-1",
+                "workspace_ref": "ws-1"
+              },
+              "import": [],
+              "parentless_generated": [],
+              "resulting_policy_digest": "sha256:351e2dd61028ce5836d77067ba2975306e1ef30987c16899bfa42b065bb7e687",
+              "confirmed_differences": [],
+              "drivers": [
+                "drv_0123456789ABCDEFGHJKMNPQRS"
+              ],
+              "last_native_seq": 0
+            }
+          },
+          {
+            "name": "c",
+            "caller": "operator",
+            "method": "swarm.mode.commit",
+            "params": {
+              "operation_id": "op-c",
+              "bindings": [
+                {
+                  "member_id": "lead",
+                  "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS",
+                  "binding": {
+                    "kind": "paseo",
+                    "agent_id": "agent-lead"
+                  }
+                },
+                {
+                  "member_id": "alice",
+                  "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS",
+                  "binding": {
+                    "kind": "paseo",
+                    "agent_id": "agent-alice"
+                  }
+                }
+              ],
+              "use_results": {
+                "transition_id": "b2.transition_id"
+              }
+            }
+          },
+          {
+            "name": "a",
+            "connection": "w1",
+            "caller": "driver_a",
+            "method": "driver.attach",
+            "params": {
+              "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+              "worker_generation": 1,
+              "expected_mode_revision": 1,
+              "operation_id": "op-a"
+            }
+          },
+          {
+            "name": "m1",
+            "connection": "w1",
+            "caller": "driver_a",
+            "method": "message.send",
+            "params": {
+              "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+              "to": "alice",
+              "thread_id": "t1",
+              "summary": "s",
+              "body": "b",
+              "idempotency_key": "k-m1",
+              "use_results": {
+                "from": "c.sessions.1.session"
+              }
+            }
+          }
+        ],
+        "expected": {
+          "step_expectations": [
+            {
+              "name": "b",
+              "result_has": [
+                "transition_id"
+              ]
+            },
+            {
+              "name": "x",
+              "result_fields": {
+                "mode_revision": 0
+              }
+            },
+            {
+              "name": "b2",
+              "result_has": [
+                "transition_id"
+              ]
+            },
+            {
+              "name": "c",
+              "result_fields": {
+                "mode_revision": 1
+              }
+            },
+            {
+              "name": "m1",
+              "result_fields": {
+                "message_id.origin_seq": 1,
+                "message_id.origin_node": "node_0123456789ABCDEFGHJKMNPQRS"
+              }
+            }
+          ]
+        }
+      },
+      {
+        "name": "a refused commit leaves the counter",
+        "fixture": {
+          "grants": [
+            {
+              "operator": "operator",
+              "kind": "operation",
+              "method": "swarm.mode.begin",
+              "operation_id": "op-b",
+              "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+              "request": {
+                "method": "swarm.mode.begin",
+                "params": {
+                  "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+                  "operation_id": "op-b",
+                  "to": "kernel",
+                  "expected_mode_revision": 0,
+                  "expected_policy_revision": 1,
+                  "expected_lineage_revision": 0,
+                  "expected_placement_revision": 0,
+                  "expected_driver_epoch": 0,
+                  "drain_timeout_ms": 60000,
+                  "host": {
+                    "control_revision": 7,
+                    "worker_ref": "worker-1",
+                    "barrier": {
+                      "closed_at_ms": 1700000000000,
+                      "workers_quiesced": true
+                    }
+                  },
+                  "manifest_digest": "sha256:4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+                  "manifest_count": 1,
+                  "placement": {
+                    "project_ref": "proj-1",
+                    "workspace_ref": "ws-1"
+                  },
+                  "import": [],
+                  "parentless_generated": [],
+                  "resulting_policy_digest": "sha256:351e2dd61028ce5836d77067ba2975306e1ef30987c16899bfa42b065bb7e687",
+                  "confirmed_differences": [],
+                  "drivers": [
+                    "drv_0123456789ABCDEFGHJKMNPQRS"
+                  ],
+                  "last_native_seq": 41
+                }
+              }
+            },
+            {
+              "operator": "operator",
+              "kind": "operation",
+              "method": "swarm.mode.begin",
+              "operation_id": "op-b2",
+              "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+              "request": {
+                "method": "swarm.mode.begin",
+                "params": {
+                  "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+                  "operation_id": "op-b2",
+                  "to": "kernel",
+                  "expected_mode_revision": 0,
+                  "expected_policy_revision": 1,
+                  "expected_lineage_revision": 0,
+                  "expected_placement_revision": 0,
+                  "expected_driver_epoch": 0,
+                  "drain_timeout_ms": 60000,
+                  "host": {
+                    "control_revision": 7,
+                    "worker_ref": "worker-1",
+                    "barrier": {
+                      "closed_at_ms": 1700000000000,
+                      "workers_quiesced": true
+                    }
+                  },
+                  "manifest_digest": "sha256:4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+                  "manifest_count": 0,
+                  "placement": {
+                    "project_ref": "proj-1",
+                    "workspace_ref": "ws-1"
+                  },
+                  "import": [],
+                  "parentless_generated": [],
+                  "resulting_policy_digest": "sha256:351e2dd61028ce5836d77067ba2975306e1ef30987c16899bfa42b065bb7e687",
+                  "confirmed_differences": [],
+                  "drivers": [
+                    "drv_0123456789ABCDEFGHJKMNPQRS"
+                  ],
+                  "last_native_seq": 10
+                }
+              }
+            }
+          ],
+          "messages": []
+        },
+        "steps": [
+          {
+            "name": "b",
+            "caller": "operator",
+            "method": "swarm.mode.begin",
+            "params": {
+              "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+              "operation_id": "op-b",
+              "to": "kernel",
+              "expected_mode_revision": 0,
+              "expected_policy_revision": 1,
+              "expected_lineage_revision": 0,
+              "expected_placement_revision": 0,
+              "expected_driver_epoch": 0,
+              "drain_timeout_ms": 60000,
+              "host": {
+                "control_revision": 7,
+                "worker_ref": "worker-1",
+                "barrier": {
+                  "closed_at_ms": 1700000000000,
+                  "workers_quiesced": true
+                }
+              },
+              "manifest_digest": "sha256:4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+              "manifest_count": 1,
+              "placement": {
+                "project_ref": "proj-1",
+                "workspace_ref": "ws-1"
+              },
+              "import": [],
+              "parentless_generated": [],
+              "resulting_policy_digest": "sha256:351e2dd61028ce5836d77067ba2975306e1ef30987c16899bfa42b065bb7e687",
+              "confirmed_differences": [],
+              "drivers": [
+                "drv_0123456789ABCDEFGHJKMNPQRS"
+              ],
+              "last_native_seq": 41
+            }
+          },
+          {
+            "name": "c1",
+            "caller": "operator",
+            "method": "swarm.mode.commit",
+            "params": {
+              "operation_id": "op-c1",
+              "bindings": [
+                {
+                  "member_id": "lead",
+                  "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS",
+                  "binding": {
+                    "kind": "paseo",
+                    "agent_id": "agent-lead"
+                  }
+                },
+                {
+                  "member_id": "alice",
+                  "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS",
+                  "binding": {
+                    "kind": "paseo",
+                    "agent_id": "agent-alice"
+                  }
+                }
+              ],
+              "use_results": {
+                "transition_id": "b.transition_id"
+              }
+            }
+          },
+          {
+            "name": "x",
+            "caller": "operator",
+            "method": "swarm.mode.abort",
+            "params": {
+              "operation_id": "op-x",
+              "reason": "cancelled",
+              "use_results": {
+                "transition_id": "b.transition_id"
+              }
+            }
+          },
+          {
+            "name": "b2",
+            "caller": "operator",
+            "method": "swarm.mode.begin",
+            "params": {
+              "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+              "operation_id": "op-b2",
+              "to": "kernel",
+              "expected_mode_revision": 0,
+              "expected_policy_revision": 1,
+              "expected_lineage_revision": 0,
+              "expected_placement_revision": 0,
+              "expected_driver_epoch": 0,
+              "drain_timeout_ms": 60000,
+              "host": {
+                "control_revision": 7,
+                "worker_ref": "worker-1",
+                "barrier": {
+                  "closed_at_ms": 1700000000000,
+                  "workers_quiesced": true
+                }
+              },
+              "manifest_digest": "sha256:4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+              "manifest_count": 0,
+              "placement": {
+                "project_ref": "proj-1",
+                "workspace_ref": "ws-1"
+              },
+              "import": [],
+              "parentless_generated": [],
+              "resulting_policy_digest": "sha256:351e2dd61028ce5836d77067ba2975306e1ef30987c16899bfa42b065bb7e687",
+              "confirmed_differences": [],
+              "drivers": [
+                "drv_0123456789ABCDEFGHJKMNPQRS"
+              ],
+              "last_native_seq": 10
+            }
+          },
+          {
+            "name": "c",
+            "caller": "operator",
+            "method": "swarm.mode.commit",
+            "params": {
+              "operation_id": "op-c",
+              "bindings": [
+                {
+                  "member_id": "lead",
+                  "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS",
+                  "binding": {
+                    "kind": "paseo",
+                    "agent_id": "agent-lead"
+                  }
+                },
+                {
+                  "member_id": "alice",
+                  "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS",
+                  "binding": {
+                    "kind": "paseo",
+                    "agent_id": "agent-alice"
+                  }
+                }
+              ],
+              "use_results": {
+                "transition_id": "b2.transition_id"
+              }
+            }
+          },
+          {
+            "name": "a",
+            "connection": "w1",
+            "caller": "driver_a",
+            "method": "driver.attach",
+            "params": {
+              "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+              "worker_generation": 1,
+              "expected_mode_revision": 1,
+              "operation_id": "op-a"
+            }
+          },
+          {
+            "name": "m1",
+            "connection": "w1",
+            "caller": "driver_a",
+            "method": "message.send",
+            "params": {
+              "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+              "to": "alice",
+              "thread_id": "t1",
+              "summary": "s",
+              "body": "b",
+              "idempotency_key": "k-m1",
+              "use_results": {
+                "from": "c.sessions.1.session"
+              }
+            }
+          },
+          {
+            "name": "again",
+            "caller": "operator",
+            "method": "swarm.mode.commit",
+            "params": {
+              "operation_id": "op-c",
+              "bindings": [
+                {
+                  "member_id": "lead",
+                  "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS",
+                  "binding": {
+                    "kind": "paseo",
+                    "agent_id": "agent-lead"
+                  }
+                },
+                {
+                  "member_id": "alice",
+                  "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS",
+                  "binding": {
+                    "kind": "paseo",
+                    "agent_id": "agent-alice"
+                  }
+                }
+              ],
+              "use_results": {
+                "transition_id": "b2.transition_id"
+              }
+            }
+          },
+          {
+            "name": "m2",
+            "connection": "w1",
+            "caller": "driver_a",
+            "method": "message.send",
+            "params": {
+              "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+              "to": "alice",
+              "thread_id": "t1",
+              "summary": "s",
+              "body": "b",
+              "idempotency_key": "k-m2",
+              "use_results": {
+                "from": "c.sessions.1.session"
+              }
+            }
+          }
+        ],
+        "expected": {
+          "step_expectations": [
+            {
+              "name": "b",
+              "result_has": [
+                "transition_id"
+              ]
+            },
+            {
+              "name": "c1",
+              "error_code": "conflict",
+              "error_reason": "settlement_incomplete"
+            },
+            {
+              "name": "x",
+              "result_fields": {
+                "mode_revision": 0
+              }
+            },
+            {
+              "name": "b2",
+              "result_has": [
+                "transition_id"
+              ]
+            },
+            {
+              "name": "c",
+              "result_fields": {
+                "mode_revision": 1
+              }
+            },
+            {
+              "name": "m1",
+              "result_fields": {
+                "message_id.origin_seq": 11,
+                "message_id.origin_node": "node_0123456789ABCDEFGHJKMNPQRS"
+              }
+            },
+            {
+              "name": "again",
+              "same_result_as": "c"
+            },
+            {
+              "name": "m2",
+              "result_fields": {
+                "message_id.origin_seq": 12,
+                "message_id.origin_node": "node_0123456789ABCDEFGHJKMNPQRS"
+              }
+            }
+          ],
+          "audit_counts": {
+            "swarm.mode.commit": 1
+          }
+        }
+      },
+      {
+        "name": "switch, messages, hand-back, second switch, offline hand-back",
+        "fixture": {
+          "grants": [
+            {
+              "operator": "operator",
+              "kind": "operation",
+              "method": "swarm.mode.begin",
+              "operation_id": "op-b",
+              "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+              "request": {
+                "method": "swarm.mode.begin",
+                "params": {
+                  "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+                  "operation_id": "op-b",
+                  "to": "kernel",
+                  "expected_mode_revision": 0,
+                  "expected_policy_revision": 1,
+                  "expected_lineage_revision": 0,
+                  "expected_placement_revision": 0,
+                  "expected_driver_epoch": 0,
+                  "drain_timeout_ms": 60000,
+                  "host": {
+                    "control_revision": 7,
+                    "worker_ref": "worker-1",
+                    "barrier": {
+                      "closed_at_ms": 1700000000000,
+                      "workers_quiesced": true
+                    }
+                  },
+                  "manifest_digest": "sha256:4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+                  "manifest_count": 0,
+                  "placement": {
+                    "project_ref": "proj-1",
+                    "workspace_ref": "ws-1"
+                  },
+                  "import": [],
+                  "parentless_generated": [],
+                  "resulting_policy_digest": "sha256:351e2dd61028ce5836d77067ba2975306e1ef30987c16899bfa42b065bb7e687",
+                  "confirmed_differences": [],
+                  "drivers": [
+                    "drv_0123456789ABCDEFGHJKMNPQRS"
+                  ],
+                  "last_native_seq": 41
+                }
+              }
+            },
+            {
+              "operator": "operator",
+              "kind": "operation",
+              "method": "swarm.mode.begin",
+              "operation_id": "op-o",
+              "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+              "request": {
+                "method": "swarm.mode.begin",
+                "params": {
+                  "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+                  "operation_id": "op-o",
+                  "to": "native",
+                  "native_mode": "off",
+                  "expected_mode_revision": 1,
+                  "expected_policy_revision": 2,
+                  "expected_lineage_revision": 0,
+                  "expected_placement_revision": 1,
+                  "expected_driver_epoch": 2,
+                  "drain_timeout_ms": 60000,
+                  "host": {
+                    "control_revision": 7,
+                    "worker_ref": "worker-1",
+                    "barrier": {
+                      "closed_at_ms": 1700000000000,
+                      "workers_quiesced": true
+                    }
+                  }
+                }
+              }
+            },
+            {
+              "operator": "operator",
+              "kind": "operation",
+              "method": "swarm.mode.begin",
+              "operation_id": "op-b2",
+              "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+              "request": {
+                "method": "swarm.mode.begin",
+                "params": {
+                  "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+                  "operation_id": "op-b2",
+                  "to": "kernel",
+                  "expected_mode_revision": 2,
+                  "expected_policy_revision": 2,
+                  "expected_lineage_revision": 0,
+                  "expected_placement_revision": 1,
+                  "expected_driver_epoch": 3,
+                  "drain_timeout_ms": 60000,
+                  "host": {
+                    "control_revision": 7,
+                    "worker_ref": "worker-1",
+                    "barrier": {
+                      "closed_at_ms": 1700000000000,
+                      "workers_quiesced": true
+                    }
+                  },
+                  "manifest_digest": "sha256:4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+                  "manifest_count": 0,
+                  "placement": {
+                    "project_ref": "proj-1",
+                    "workspace_ref": "ws-1"
+                  },
+                  "import": [],
+                  "parentless_generated": [],
+                  "resulting_policy_digest": "sha256:351e2dd61028ce5836d77067ba2975306e1ef30987c16899bfa42b065bb7e687",
+                  "confirmed_differences": [],
+                  "drivers": [
+                    "drv_0123456789ABCDEFGHJKMNPQRS"
+                  ],
+                  "last_native_seq": 47
+                }
+              }
+            }
+          ],
+          "messages": []
+        },
+        "steps": [
+          {
+            "name": "b",
+            "caller": "operator",
+            "method": "swarm.mode.begin",
+            "params": {
+              "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+              "operation_id": "op-b",
+              "to": "kernel",
+              "expected_mode_revision": 0,
+              "expected_policy_revision": 1,
+              "expected_lineage_revision": 0,
+              "expected_placement_revision": 0,
+              "expected_driver_epoch": 0,
+              "drain_timeout_ms": 60000,
+              "host": {
+                "control_revision": 7,
+                "worker_ref": "worker-1",
+                "barrier": {
+                  "closed_at_ms": 1700000000000,
+                  "workers_quiesced": true
+                }
+              },
+              "manifest_digest": "sha256:4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+              "manifest_count": 0,
+              "placement": {
+                "project_ref": "proj-1",
+                "workspace_ref": "ws-1"
+              },
+              "import": [],
+              "parentless_generated": [],
+              "resulting_policy_digest": "sha256:351e2dd61028ce5836d77067ba2975306e1ef30987c16899bfa42b065bb7e687",
+              "confirmed_differences": [],
+              "drivers": [
+                "drv_0123456789ABCDEFGHJKMNPQRS"
+              ],
+              "last_native_seq": 41
+            }
+          },
+          {
+            "name": "c",
+            "caller": "operator",
+            "method": "swarm.mode.commit",
+            "params": {
+              "operation_id": "op-c",
+              "bindings": [
+                {
+                  "member_id": "lead",
+                  "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS",
+                  "binding": {
+                    "kind": "paseo",
+                    "agent_id": "agent-lead"
+                  }
+                },
+                {
+                  "member_id": "alice",
+                  "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS",
+                  "binding": {
+                    "kind": "paseo",
+                    "agent_id": "agent-alice"
+                  }
+                }
+              ],
+              "use_results": {
+                "transition_id": "b.transition_id"
+              }
+            }
+          },
+          {
+            "name": "a1",
+            "connection": "w1",
+            "caller": "driver_a",
+            "method": "driver.attach",
+            "params": {
+              "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+              "worker_generation": 1,
+              "expected_mode_revision": 1,
+              "operation_id": "op-a1"
+            }
+          },
+          {
+            "name": "m1",
+            "connection": "w1",
+            "caller": "driver_a",
+            "method": "message.send",
+            "params": {
+              "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+              "to": "alice",
+              "thread_id": "t1",
+              "summary": "s",
+              "body": "b",
+              "idempotency_key": "k-m1",
+              "use_results": {
+                "from": "c.sessions.1.session"
+              }
+            }
+          },
+          {
+            "name": "m2",
+            "connection": "w1",
+            "caller": "driver_a",
+            "method": "message.send",
+            "params": {
+              "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+              "to": "alice",
+              "thread_id": "t1",
+              "summary": "s",
+              "body": "b",
+              "idempotency_key": "k-m2",
+              "use_results": {
+                "from": "c.sessions.1.session"
+              }
+            }
+          },
+          {
+            "name": "o",
+            "caller": "operator",
+            "method": "swarm.mode.begin",
+            "params": {
+              "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+              "operation_id": "op-o",
+              "to": "native",
+              "native_mode": "off",
+              "expected_mode_revision": 1,
+              "expected_policy_revision": 2,
+              "expected_lineage_revision": 0,
+              "expected_placement_revision": 1,
+              "expected_driver_epoch": 2,
+              "drain_timeout_ms": 60000,
+              "host": {
+                "control_revision": 7,
+                "worker_ref": "worker-1",
+                "barrier": {
+                  "closed_at_ms": 1700000000000,
+                  "workers_quiesced": true
+                }
+              }
+            }
+          },
+          {
+            "name": "t",
+            "tick": true,
+            "advance_ms": 60000
+          },
+          {
+            "name": "oc",
+            "caller": "operator",
+            "method": "swarm.mode.commit",
+            "params": {
+              "operation_id": "op-oc",
+              "use_results": {
+                "transition_id": "o.transition_id"
+              }
+            }
+          },
+          {
+            "name": "header",
+            "caller": "operator",
+            "method": "swarm.handback.get",
+            "params": {
+              "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+              "part": "header",
+              "use_results": {
+                "handback_id": "oc.handback_id"
+              }
+            }
+          },
+          {
+            "name": "printed",
+            "receipt_show": {
+              "params": {
+                "use_results": {
+                  "handback_id": "oc.handback_id"
+                }
+              }
+            }
+          },
+          {
+            "name": "b2",
+            "caller": "operator",
+            "method": "swarm.mode.begin",
+            "params": {
+              "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+              "operation_id": "op-b2",
+              "to": "kernel",
+              "expected_mode_revision": 2,
+              "expected_policy_revision": 2,
+              "expected_lineage_revision": 0,
+              "expected_placement_revision": 1,
+              "expected_driver_epoch": 3,
+              "drain_timeout_ms": 60000,
+              "host": {
+                "control_revision": 7,
+                "worker_ref": "worker-1",
+                "barrier": {
+                  "closed_at_ms": 1700000000000,
+                  "workers_quiesced": true
+                }
+              },
+              "manifest_digest": "sha256:4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+              "manifest_count": 0,
+              "placement": {
+                "project_ref": "proj-1",
+                "workspace_ref": "ws-1"
+              },
+              "import": [],
+              "parentless_generated": [],
+              "resulting_policy_digest": "sha256:351e2dd61028ce5836d77067ba2975306e1ef30987c16899bfa42b065bb7e687",
+              "confirmed_differences": [],
+              "drivers": [
+                "drv_0123456789ABCDEFGHJKMNPQRS"
+              ],
+              "last_native_seq": 47
+            }
+          },
+          {
+            "name": "c2",
+            "caller": "operator",
+            "method": "swarm.mode.commit",
+            "params": {
+              "operation_id": "op-c2",
+              "bindings": [
+                {
+                  "member_id": "lead",
+                  "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS",
+                  "binding": {
+                    "kind": "paseo",
+                    "agent_id": "agent-lead"
+                  }
+                },
+                {
+                  "member_id": "alice",
+                  "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS",
+                  "binding": {
+                    "kind": "paseo",
+                    "agent_id": "agent-alice"
+                  }
+                }
+              ],
+              "use_results": {
+                "transition_id": "b2.transition_id"
+              }
+            }
+          },
+          {
+            "name": "a2",
+            "connection": "w2",
+            "caller": "driver_a",
+            "method": "driver.attach",
+            "params": {
+              "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+              "worker_generation": 2,
+              "expected_mode_revision": 3,
+              "operation_id": "op-a2"
+            }
+          },
+          {
+            "name": "m3",
+            "connection": "w2",
+            "caller": "driver_a",
+            "method": "message.send",
+            "params": {
+              "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+              "to": "alice",
+              "thread_id": "t1",
+              "summary": "s",
+              "body": "b",
+              "idempotency_key": "k-m3",
+              "use_results": {
+                "from": "c2.sessions.1.session"
+              }
+            }
+          },
+          {
+            "name": "down",
+            "offline_downgrade": {
+              "operator": "operator",
+              "params": {
+                "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+                "operation_id": "op-down",
+                "native_mode": "off",
+                "expected_mode_revision": 3,
+                "expected_policy_revision": 3,
+                "expected_lineage_revision": 0,
+                "expected_placement_revision": 2,
+                "expected_driver_epoch": 5
+              }
+            }
+          }
+        ],
+        "expected": {
+          "step_expectations": [
+            {
+              "name": "b",
+              "result_has": [
+                "transition_id"
+              ]
+            },
+            {
+              "name": "c",
+              "result_fields": {
+                "mode_revision": 1
+              }
+            },
+            {
+              "name": "m1",
+              "result_fields": {
+                "message_id.origin_seq": 42,
+                "message_id.origin_node": "node_0123456789ABCDEFGHJKMNPQRS"
+              }
+            },
+            {
+              "name": "m2",
+              "result_fields": {
+                "message_id.origin_seq": 43,
+                "message_id.origin_node": "node_0123456789ABCDEFGHJKMNPQRS"
+              }
+            },
+            {
+              "name": "o",
+              "result_has": [
+                "transition_id"
+              ]
+            },
+            {
+              "name": "oc",
+              "result_fields": {
+                "mode_revision": 2
+              }
+            },
+            {
+              "name": "header",
+              "result_fields": {
+                "header.last_origin_seq": 43
+              }
+            },
+            {
+              "name": "printed",
+              "result_fields": {
+                "handback.header.last_origin_seq": 43
+              }
+            },
+            {
+              "name": "b2",
+              "result_has": [
+                "transition_id"
+              ]
+            },
+            {
+              "name": "c2",
+              "result_fields": {
+                "mode_revision": 3
+              }
+            },
+            {
+              "name": "m3",
+              "result_fields": {
+                "message_id.origin_seq": 48,
+                "message_id.origin_node": "node_0123456789ABCDEFGHJKMNPQRS"
+              }
+            },
+            {
+              "name": "down",
+              "result_fields": {
+                "handback.header.last_origin_seq": 48,
+                "handback.header.offline": true
+              }
+            }
+          ],
+          "authority": {
+            "swarm_0123456789ABCDEFGHJKMNPQRS": {
+              "authority": "native",
+              "mode_revision": 4
+            }
+          }
+        }
+      },
+      {
+        "name": "a hand-back without kernel messages reports the number taken over",
+        "fixture": {
+          "grants": [
+            {
+              "operator": "operator",
+              "kind": "operation",
+              "method": "swarm.mode.begin",
+              "operation_id": "op-b",
+              "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+              "request": {
+                "method": "swarm.mode.begin",
+                "params": {
+                  "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+                  "operation_id": "op-b",
+                  "to": "kernel",
+                  "expected_mode_revision": 0,
+                  "expected_policy_revision": 1,
+                  "expected_lineage_revision": 0,
+                  "expected_placement_revision": 0,
+                  "expected_driver_epoch": 0,
+                  "drain_timeout_ms": 60000,
+                  "host": {
+                    "control_revision": 7,
+                    "worker_ref": "worker-1",
+                    "barrier": {
+                      "closed_at_ms": 1700000000000,
+                      "workers_quiesced": true
+                    }
+                  },
+                  "manifest_digest": "sha256:4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+                  "manifest_count": 0,
+                  "placement": {
+                    "project_ref": "proj-1",
+                    "workspace_ref": "ws-1"
+                  },
+                  "import": [],
+                  "parentless_generated": [],
+                  "resulting_policy_digest": "sha256:351e2dd61028ce5836d77067ba2975306e1ef30987c16899bfa42b065bb7e687",
+                  "confirmed_differences": [],
+                  "drivers": [
+                    "drv_0123456789ABCDEFGHJKMNPQRS"
+                  ],
+                  "last_native_seq": 41
+                }
+              }
+            },
+            {
+              "operator": "operator",
+              "kind": "operation",
+              "method": "swarm.mode.begin",
+              "operation_id": "op-o",
+              "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+              "request": {
+                "method": "swarm.mode.begin",
+                "params": {
+                  "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+                  "operation_id": "op-o",
+                  "to": "native",
+                  "native_mode": "off",
+                  "expected_mode_revision": 1,
+                  "expected_policy_revision": 2,
+                  "expected_lineage_revision": 0,
+                  "expected_placement_revision": 1,
+                  "expected_driver_epoch": 1,
+                  "drain_timeout_ms": 60000,
+                  "host": {
+                    "control_revision": 7,
+                    "worker_ref": "worker-1",
+                    "barrier": {
+                      "closed_at_ms": 1700000000000,
+                      "workers_quiesced": true
+                    }
+                  }
+                }
+              }
+            }
+          ],
+          "messages": []
+        },
+        "steps": [
+          {
+            "name": "b",
+            "caller": "operator",
+            "method": "swarm.mode.begin",
+            "params": {
+              "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+              "operation_id": "op-b",
+              "to": "kernel",
+              "expected_mode_revision": 0,
+              "expected_policy_revision": 1,
+              "expected_lineage_revision": 0,
+              "expected_placement_revision": 0,
+              "expected_driver_epoch": 0,
+              "drain_timeout_ms": 60000,
+              "host": {
+                "control_revision": 7,
+                "worker_ref": "worker-1",
+                "barrier": {
+                  "closed_at_ms": 1700000000000,
+                  "workers_quiesced": true
+                }
+              },
+              "manifest_digest": "sha256:4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+              "manifest_count": 0,
+              "placement": {
+                "project_ref": "proj-1",
+                "workspace_ref": "ws-1"
+              },
+              "import": [],
+              "parentless_generated": [],
+              "resulting_policy_digest": "sha256:351e2dd61028ce5836d77067ba2975306e1ef30987c16899bfa42b065bb7e687",
+              "confirmed_differences": [],
+              "drivers": [
+                "drv_0123456789ABCDEFGHJKMNPQRS"
+              ],
+              "last_native_seq": 41
+            }
+          },
+          {
+            "name": "c",
+            "caller": "operator",
+            "method": "swarm.mode.commit",
+            "params": {
+              "operation_id": "op-c",
+              "bindings": [
+                {
+                  "member_id": "lead",
+                  "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS",
+                  "binding": {
+                    "kind": "paseo",
+                    "agent_id": "agent-lead"
+                  }
+                },
+                {
+                  "member_id": "alice",
+                  "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS",
+                  "binding": {
+                    "kind": "paseo",
+                    "agent_id": "agent-alice"
+                  }
+                }
+              ],
+              "use_results": {
+                "transition_id": "b.transition_id"
+              }
+            }
+          },
+          {
+            "name": "o",
+            "caller": "operator",
+            "method": "swarm.mode.begin",
+            "params": {
+              "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+              "operation_id": "op-o",
+              "to": "native",
+              "native_mode": "off",
+              "expected_mode_revision": 1,
+              "expected_policy_revision": 2,
+              "expected_lineage_revision": 0,
+              "expected_placement_revision": 1,
+              "expected_driver_epoch": 1,
+              "drain_timeout_ms": 60000,
+              "host": {
+                "control_revision": 7,
+                "worker_ref": "worker-1",
+                "barrier": {
+                  "closed_at_ms": 1700000000000,
+                  "workers_quiesced": true
+                }
+              }
+            }
+          },
+          {
+            "name": "oc",
+            "caller": "operator",
+            "method": "swarm.mode.commit",
+            "params": {
+              "operation_id": "op-oc",
+              "use_results": {
+                "transition_id": "o.transition_id"
+              }
+            }
+          },
+          {
+            "name": "printed",
+            "receipt_show": {
+              "params": {
+                "use_results": {
+                  "handback_id": "oc.handback_id"
+                }
+              }
+            }
+          }
+        ],
+        "expected": {
+          "step_expectations": [
+            {
+              "name": "b",
+              "result_has": [
+                "transition_id"
+              ]
+            },
+            {
+              "name": "c",
+              "result_fields": {
+                "mode_revision": 1
+              }
+            },
+            {
+              "name": "o",
+              "result_has": [
+                "transition_id"
+              ]
+            },
+            {
+              "name": "oc",
+              "result_fields": {
+                "mode_revision": 2
+              }
+            },
+            {
+              "name": "printed",
+              "result_fields": {
+                "handback.header.last_origin_seq": 41
+              }
+            }
+          ]
+        }
+      },
+      {
+        "name": "a hand-back with no message at all reports 0",
+        "fixture": {
+          "grants": [
+            {
+              "operator": "operator",
+              "kind": "operation",
+              "method": "swarm.mode.begin",
+              "operation_id": "op-b",
+              "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+              "request": {
+                "method": "swarm.mode.begin",
+                "params": {
+                  "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+                  "operation_id": "op-b",
+                  "to": "kernel",
+                  "expected_mode_revision": 0,
+                  "expected_policy_revision": 1,
+                  "expected_lineage_revision": 0,
+                  "expected_placement_revision": 0,
+                  "expected_driver_epoch": 0,
+                  "drain_timeout_ms": 60000,
+                  "host": {
+                    "control_revision": 7,
+                    "worker_ref": "worker-1",
+                    "barrier": {
+                      "closed_at_ms": 1700000000000,
+                      "workers_quiesced": true
+                    }
+                  },
+                  "manifest_digest": "sha256:4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+                  "manifest_count": 0,
+                  "placement": {
+                    "project_ref": "proj-1",
+                    "workspace_ref": "ws-1"
+                  },
+                  "import": [],
+                  "parentless_generated": [],
+                  "resulting_policy_digest": "sha256:351e2dd61028ce5836d77067ba2975306e1ef30987c16899bfa42b065bb7e687",
+                  "confirmed_differences": [],
+                  "drivers": [
+                    "drv_0123456789ABCDEFGHJKMNPQRS"
+                  ],
+                  "last_native_seq": 0
+                }
+              }
+            },
+            {
+              "operator": "operator",
+              "kind": "operation",
+              "method": "swarm.mode.begin",
+              "operation_id": "op-o",
+              "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+              "request": {
+                "method": "swarm.mode.begin",
+                "params": {
+                  "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+                  "operation_id": "op-o",
+                  "to": "native",
+                  "native_mode": "off",
+                  "expected_mode_revision": 1,
+                  "expected_policy_revision": 2,
+                  "expected_lineage_revision": 0,
+                  "expected_placement_revision": 1,
+                  "expected_driver_epoch": 1,
+                  "drain_timeout_ms": 60000,
+                  "host": {
+                    "control_revision": 7,
+                    "worker_ref": "worker-1",
+                    "barrier": {
+                      "closed_at_ms": 1700000000000,
+                      "workers_quiesced": true
+                    }
+                  }
+                }
+              }
+            }
+          ],
+          "messages": []
+        },
+        "steps": [
+          {
+            "name": "b",
+            "caller": "operator",
+            "method": "swarm.mode.begin",
+            "params": {
+              "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+              "operation_id": "op-b",
+              "to": "kernel",
+              "expected_mode_revision": 0,
+              "expected_policy_revision": 1,
+              "expected_lineage_revision": 0,
+              "expected_placement_revision": 0,
+              "expected_driver_epoch": 0,
+              "drain_timeout_ms": 60000,
+              "host": {
+                "control_revision": 7,
+                "worker_ref": "worker-1",
+                "barrier": {
+                  "closed_at_ms": 1700000000000,
+                  "workers_quiesced": true
+                }
+              },
+              "manifest_digest": "sha256:4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+              "manifest_count": 0,
+              "placement": {
+                "project_ref": "proj-1",
+                "workspace_ref": "ws-1"
+              },
+              "import": [],
+              "parentless_generated": [],
+              "resulting_policy_digest": "sha256:351e2dd61028ce5836d77067ba2975306e1ef30987c16899bfa42b065bb7e687",
+              "confirmed_differences": [],
+              "drivers": [
+                "drv_0123456789ABCDEFGHJKMNPQRS"
+              ],
+              "last_native_seq": 0
+            }
+          },
+          {
+            "name": "c",
+            "caller": "operator",
+            "method": "swarm.mode.commit",
+            "params": {
+              "operation_id": "op-c",
+              "bindings": [
+                {
+                  "member_id": "lead",
+                  "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS",
+                  "binding": {
+                    "kind": "paseo",
+                    "agent_id": "agent-lead"
+                  }
+                },
+                {
+                  "member_id": "alice",
+                  "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS",
+                  "binding": {
+                    "kind": "paseo",
+                    "agent_id": "agent-alice"
+                  }
+                }
+              ],
+              "use_results": {
+                "transition_id": "b.transition_id"
+              }
+            }
+          },
+          {
+            "name": "o",
+            "caller": "operator",
+            "method": "swarm.mode.begin",
+            "params": {
+              "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+              "operation_id": "op-o",
+              "to": "native",
+              "native_mode": "off",
+              "expected_mode_revision": 1,
+              "expected_policy_revision": 2,
+              "expected_lineage_revision": 0,
+              "expected_placement_revision": 1,
+              "expected_driver_epoch": 1,
+              "drain_timeout_ms": 60000,
+              "host": {
+                "control_revision": 7,
+                "worker_ref": "worker-1",
+                "barrier": {
+                  "closed_at_ms": 1700000000000,
+                  "workers_quiesced": true
+                }
+              }
+            }
+          },
+          {
+            "name": "oc",
+            "caller": "operator",
+            "method": "swarm.mode.commit",
+            "params": {
+              "operation_id": "op-oc",
+              "use_results": {
+                "transition_id": "o.transition_id"
+              }
+            }
+          },
+          {
+            "name": "printed",
+            "receipt_show": {
+              "params": {
+                "use_results": {
+                  "handback_id": "oc.handback_id"
+                }
+              }
+            }
+          }
+        ],
+        "expected": {
+          "step_expectations": [
+            {
+              "name": "b",
+              "result_has": [
+                "transition_id"
+              ]
+            },
+            {
+              "name": "c",
+              "result_fields": {
+                "mode_revision": 1
+              }
+            },
+            {
+              "name": "o",
+              "result_has": [
+                "transition_id"
+              ]
+            },
+            {
+              "name": "oc",
+              "result_fields": {
+                "mode_revision": 2
+              }
+            },
+            {
+              "name": "printed",
+              "result_fields": {
+                "handback.header.last_origin_seq": 0
+              }
+            }
+          ]
+        }
+      }
+    ]
+  },
+  "expected": {
+    "all_cases_match": true
+  }
+}

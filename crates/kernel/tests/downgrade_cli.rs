@@ -230,6 +230,7 @@ mod tests {
         assert_eq!(record["consumed"], Value::Null);
         assert_eq!(record["handback"]["header"]["offline"], json!(true));
         assert_eq!(record["handback"]["header"]["operation_id"], json!("op-d"));
+        assert_eq!(record["handback"]["header"]["last_origin_seq"], json!(0));
         let id = record["handback"]["header"]["handback_id"].clone();
 
         let meta = std::fs::symlink_metadata(&receipt).unwrap();

@@ -126,7 +126,7 @@ mod tests {
             "import": import, "parentless_generated": [],
             "resulting_policy_digest": resulting_digest(&policy()),
             "confirmed_differences": ["round_robin_order"],
-            "drivers": [DRV]})
+            "drivers": [DRV], "last_native_seq": 0})
     }
 
     /// Adds a single-use `swarm.mode.begin` grant for `params` to `f`.

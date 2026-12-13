@@ -67,7 +67,7 @@ mod tests {
                 "placement": {"project_ref": "proj-1", "workspace_ref": "ws-1"},
                 "import": [], "parentless_generated": [],
                 "resulting_policy_digest": wire.digest().unwrap().as_str(),
-                "confirmed_differences": [], "drivers": [DRV]})
+                "confirmed_differences": [], "drivers": [DRV], "last_native_seq": 0})
         };
         p.as_object_mut()
             .unwrap()
@@ -310,6 +310,42 @@ mod tests {
             assert_eq!(aborted.len(), 1);
             assert!(aborted[0].contains("reason operator_adopted offline true"));
         }
+    }
+
+    /// An adoption that closes a switch to `kernel` does not take over the number its
+    /// begin carried: the kernel's own message counter stays (SPEC §14.9).
+    fn an_adoption_leaves_the_message_counter<S: FixtureStore>() {
+        let mut f = fixture("native");
+        f["grants"] = json!([]);
+        f["messages"] = json!([{"message_id":
+                {"swarm_id": SWARM, "origin_node": NODE, "origin_seq": 7},
+            "thread_id": "t1", "summary": "s", "body": "b", "from_member_id": "lead",
+            "to_member_id": "lead", "admitted_at_utc_ms": NOW}]);
+        let mut k = Kit::<S>::of(&f);
+        let counter = |k: &Kit<S>| {
+            swarm_kernel_core::traits::LedgerStore::last_seq(
+                k.h.service.store(),
+                &swarm(),
+                &NODE.parse().unwrap(),
+            )
+            .unwrap()
+            .map(|s| s.get())
+        };
+        assert_eq!(counter(&k), Some(7));
+        let owner: OperatorId = OP.parse().unwrap();
+        let who = Caller::operator(owner, [])
+            .on(ConnectionId(1))
+            .at(Version::V0_3);
+        let mut begun = begin("native");
+        begun["last_native_seq"] = json!(41);
+        let begun = k.grant(owner, "swarm.mode.begin", begun);
+        k.ask(&who, "swarm.mode.begin", &begun).unwrap();
+        assert_eq!(counter(&k), Some(7));
+        k.revoke(owner);
+        let op = k.operator();
+        assert!(k.adopt(op, &swarm()).unwrap().adopted);
+        assert!(k.record().transition.is_none());
+        assert_eq!(counter(&k), Some(7));
     }
 
     /// Every refusal, in order of precedence, changes nothing.
@@ -753,7 +789,8 @@ mod tests {
                 "placement": {"project_ref": "proj-1", "workspace_ref": "ws-1"},
                 "import": [], "parentless_generated": [],
                 "resulting_policy_digest": wire.digest().unwrap().as_str(),
-                "confirmed_differences": [], "drivers": [drv.to_string()]}),
+                "confirmed_differences": [], "drivers": [drv.to_string()],
+                "last_native_seq": 1}),
         );
         let back = k.ask(&operator, "swarm.mode.begin", &back).unwrap();
         let bound = |member: &str| {
@@ -925,6 +962,7 @@ mod tests {
     both_stores!(
         adoption_gives_the_swarm_and_changes_nothing_else,
         an_open_transition_is_aborted,
+        an_adoption_leaves_the_message_counter,
         refusals_change_nothing,
         a_change_while_the_prompt_is_open_is_seen,
         the_transaction_sees_principals_that_changed_since_the_view,

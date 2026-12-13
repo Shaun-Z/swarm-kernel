@@ -10,8 +10,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use swarm_kernel_core::authority::{
-    Authority, ModeChange, Revisions, SettlementRecord, SwitchCommit, SwitchStep, SwitchWrite,
-    TransitionDetail, TransitionPhase, TransitionRecord,
+    Authority, ModeChange, OwnCounter, Revisions, SettlementRecord, SwitchCommit, SwitchStep,
+    SwitchWrite, TransitionDetail, TransitionPhase, TransitionRecord,
 };
 use swarm_kernel_core::delivery::{DeliveryState, LossReason};
 use swarm_kernel_core::error::{KernelError, Reason};
@@ -248,7 +248,7 @@ impl<S: Store> Service<S> {
                 "transition {transition_id} to {} by {operator} auth_method {} grant {} \
                  mode_revision {} policy_revision {} lineage_revision {} placement_revision {} \
                  driver_epoch {} manifest {} count {} import {} confirmed [{}] \
-                 control_revision {} worker {} closed_at {} quiesced {}",
+                 last_native_seq {} control_revision {} worker {} closed_at {} quiesced {}",
                 p.to.0,
                 auth.map_or("-", |a| a.method.as_str()),
                 auth.and_then(|a| a.grant)
@@ -262,6 +262,7 @@ impl<S: Store> Service<S> {
                 k.manifest_count,
                 import.len(),
                 confirmed.join(","),
+                k.last_native_seq,
                 p.host.control_revision.get(),
                 p.host.worker_ref.as_str(),
                 p.host.barrier.closed_at_ms.get(),
@@ -476,6 +477,13 @@ impl<S: Store> Service<S> {
         }
         let begin: SwarmModeBeginParams =
             serde_json::from_slice(&detail.begin_params).map_err(|_| KernelError::CorruptStore)?;
+        if begin.last_native_seq.is_none() {
+            // Begun by a kernel that did not ask for the host's number: continuing at
+            // the kernel's own counter could repeat a native one. An abort still works.
+            return Err(KernelError::Conflict(
+                "this transition began without last_native_seq; abort it and begin again",
+            ));
+        }
         let k = begin.kernel_fields().ok_or(KernelError::CorruptStore)?;
         // 2. The settlement matches the manifest the human approved.
         let rows = self.store.settlements(&p.transition_id.0)?;
@@ -692,6 +700,12 @@ impl<S: Store> Service<S> {
             .driver_epoch
             .checked_add(1)
             .ok_or(KernelError::Internal)?;
+        // Message numbers go on after both the host's and this node's highest.
+        let counter = OwnCounter::take_over(
+            self.config.node_id,
+            self.own_seq(&swarm)?,
+            k.last_native_seq,
+        );
         let window = self.store.open_window_of(&swarm)?;
         let settled: Vec<SettledCount> = settled
             .into_iter()
@@ -730,7 +744,8 @@ impl<S: Store> Service<S> {
                 "transition {} to kernel by {by} auth_method {} grant {} mode_revision {mode_revision} \
                  policy_revision {policy_revision} lineage_revision {} placement_revision {} \
                  driver_epoch {driver_epoch} manifest {} count {count} settled {:?} \
-                 imported {} retired {} ended_intents {} sessions {} confirmed [{}] control_revision {} worker {} \
+                 imported {} retired {} ended_intents {} sessions {} confirmed [{}] \
+                 last_native_seq {} message_counter {} control_revision {} worker {} \
                  closed_at {} quiesced {}",
                 p.transition_id.0,
                 detail.record.auth_method.map_or("-", |a| a.as_str()),
@@ -746,6 +761,8 @@ impl<S: Store> Service<S> {
                 old.len(),
                 sessions.len(),
                 confirmed.join(","),
+                k.last_native_seq,
+                counter.after,
                 begin.host.control_revision.get(),
                 begin.host.worker_ref.as_str(),
                 begin.host.barrier.closed_at_ms.get(),
@@ -776,6 +793,7 @@ impl<S: Store> Service<S> {
                 sessions,
                 close_window: window.map(|_| p.operation_id.0.as_str().to_owned()),
                 handback: None,
+                counter,
             })),
             audit: events,
             operation: None,
@@ -787,6 +805,15 @@ impl<S: Store> Service<S> {
         self.committed()?;
         let events = self.committed_events(&deliveries)?;
         Ok((result, events))
+    }
+
+    /// This node's message counter in `swarm`: its highest number, used or taken over
+    /// at a switch, 0 for none (SPEC §14.9).
+    pub(super) fn own_seq(&self, swarm: &SwarmId) -> Result<u64, KernelError> {
+        Ok(self
+            .store
+            .last_seq(swarm, &self.config.node_id)?
+            .map_or(0, |s| s.get()))
     }
 
     /// A switch Driver (begin `drivers`, commit `driver_id`) is a live Driver created

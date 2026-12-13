@@ -449,11 +449,11 @@ impl<S: Store> Service<S> {
             return Ok(None);
         }
         for id in self.store.handbacks_of(swarm)? {
-            let (header, meta) = self.local_handback(&id).map_err(|e| match e {
+            let (revisions, meta) = self.handback_place(&id).map_err(|e| match e {
                 KernelError::NotFound => KernelError::CorruptStore,
                 e => e,
             })?;
-            if header.revisions.mode_revision.after.get() == record.mode_revision {
+            if revisions.mode_revision.after.get() == record.mode_revision {
                 let digest =
                     Digest::try_from(meta.digest).map_err(|_| KernelError::CorruptStore)?;
                 return Ok(Some(HandbackRefWire {

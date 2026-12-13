@@ -469,7 +469,20 @@ pub struct SwarmModeBeginParams {
         skip_serializing_if = "Option::is_none"
     )]
     pub drivers: Option<Vec<Str<DriverId>>>,
+    /// The highest number the host assigned to a message of this Swarm on its native
+    /// path, 0 for none (SPEC §14.9 message numbers). Absent in transitions an earlier
+    /// kernel began; a commit refuses those.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub last_native_seq: Option<Uint53>,
 }
+
+/// The highest `last_native_seq` a begin may give: far above any real ledger, and low
+/// enough that the numbers after it stay exact in JSON.
+pub const MAX_LAST_NATIVE_SEQ: u64 = 1 << 40;
 
 /// At most this many Drivers in `swarm.mode.begin` `drivers`.
 pub const MAX_BEGIN_DRIVERS: usize = 16;
@@ -486,6 +499,7 @@ impl SwarmModeBeginParams {
             resulting_policy_digest: self.resulting_policy_digest.as_ref()?,
             confirmed_differences: self.confirmed_differences.as_deref()?,
             drivers: self.drivers.as_deref()?,
+            last_native_seq: self.last_native_seq?.get(),
         })
     }
 
@@ -498,6 +512,7 @@ impl SwarmModeBeginParams {
             || self.resulting_policy_digest.is_some()
             || self.confirmed_differences.is_some()
             || self.drivers.is_some()
+            || self.last_native_seq.is_some()
     }
 }
 
@@ -512,6 +527,7 @@ pub struct KernelBegin<'a> {
     pub resulting_policy_digest: &'a Digest,
     pub confirmed_differences: &'a [Str<ConfirmedDifference>],
     pub drivers: &'a [Str<DriverId>],
+    pub last_native_seq: u64,
 }
 
 impl crate::wire::Limits for SwarmModeBeginParams {
@@ -519,7 +535,10 @@ impl crate::wire::Limits for SwarmModeBeginParams {
     /// every `to: kernel` field and no `native_mode`; `native` the reverse.
     fn within_limits(&self) -> bool {
         let ranged = DRAIN_TIMEOUT_MS.contains(&self.drain_timeout_ms.get())
-            && self.manifest_count.is_none_or(|c| c.get() <= MAX_MANIFEST);
+            && self.manifest_count.is_none_or(|c| c.get() <= MAX_MANIFEST)
+            && self
+                .last_native_seq
+                .is_none_or(|s| s.get() <= MAX_LAST_NATIVE_SEQ);
         let lists = self.import.as_ref().is_none_or(|l| l.len() <= 256 && unique(l))
             && self
                 .parentless_generated

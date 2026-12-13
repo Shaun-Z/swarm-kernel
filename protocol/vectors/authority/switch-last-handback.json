@@ -184,7 +184,8 @@
               "confirmed_differences": [],
               "drivers": [
                 "drv_0123456789ABCDEFGHJKMNPQRS"
-              ]
+              ],
+              "last_native_seq": 0
             }
           }
         }
@@ -324,7 +325,8 @@
           "confirmed_differences": [],
           "drivers": [
             "drv_0123456789ABCDEFGHJKMNPQRS"
-          ]
+          ],
+          "last_native_seq": 0
         }
       },
       {

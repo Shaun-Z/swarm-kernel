@@ -173,7 +173,8 @@
               ],
               "drivers": [
                 "drv_0123456789ABCDEFGHJKMNPQRS"
-              ]
+              ],
+              "last_native_seq": 0
             }
           }
         }
@@ -218,7 +219,8 @@
           ],
           "drivers": [
             "drv_0123456789ABCDEFGHJKMNPQRS"
-          ]
+          ],
+          "last_native_seq": 0
         }
       },
       {

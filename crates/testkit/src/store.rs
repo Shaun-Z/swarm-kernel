@@ -9,9 +9,9 @@ use std::sync::Arc;
 
 use swarm_kernel_core::authority::{
     ADOPTED_ABORT_REASON, ADOPTED_EVENT, Authority, AuthorityRecord, HandbackConsume, HandbackMeta,
-    HandbackPart, HandbackRecord, ManifestItem, OFFLINE_ABORT_REASON, Registration, Revisions,
-    SettlementRecord, SwitchStep, SwitchWrite, TransitionDetail, TransitionPhase, TransitionRecord,
-    adopter_in,
+    HandbackPart, HandbackRecord, ManifestItem, OFFLINE_ABORT_REASON, OwnCounter, Registration,
+    Revisions, SettlementRecord, SwitchStep, SwitchWrite, TransitionDetail, TransitionPhase,
+    TransitionRecord, adopter_in,
 };
 use swarm_kernel_core::delivery::{DeliveryState, DeliveryStatus, lease_open_after};
 use swarm_kernel_core::fingerprint::Fingerprint;
@@ -345,6 +345,22 @@ impl MemoryStore {
     /// Records a closed switch (fixtures for `last_transition`).
     pub fn seed_transition(&mut self, swarm: SwarmId, t: TransitionRecord) {
         self.t.transitions.push((swarm, t));
+    }
+
+    /// Replaces the stored begin params of a switch (a transition of an earlier kernel).
+    pub fn set_begin_params(&mut self, id: &TransitionId, params: Vec<u8>) {
+        if let Some(d) = self.t.switch_details.get_mut(id) {
+            d.begin_params = params;
+        }
+    }
+
+    /// Replaces the stored header of a hand-back record and its digest (a record of an
+    /// earlier kernel).
+    pub fn set_handback_header(&mut self, id: &HandbackId, header: Vec<u8>, digest: &str) {
+        if let Some(h) = self.t.handbacks.get_mut(id) {
+            h.header = header;
+            digest.clone_into(&mut h.meta.digest);
+        }
     }
 
     /// Deletes the Swarm's record, leaving it registered (missing-row case).
@@ -941,6 +957,19 @@ fn close_switch(
     Ok(())
 }
 
+/// As the SQLite `counter_in`.
+fn counter_in(t: &mut Tables, swarm: &SwarmId, c: &OwnCounter) -> Result<(), StoreError> {
+    let key = (*swarm, c.node);
+    if t.seqs.get(&key).map_or(0, |s| s.get()) != c.before || c.after < c.before {
+        return Err(StoreError::Conflict);
+    }
+    if c.after > c.before {
+        let after = Seq::new(c.after).map_err(|_| StoreError::Corrupt)?;
+        t.seqs.insert(key, after);
+    }
+    Ok(())
+}
+
 fn switch_in(t: &mut Tables, w: &SwitchWrite) -> Result<(), StoreError> {
     match &w.step {
         SwitchStep::Begin {
@@ -1013,6 +1042,7 @@ fn switch_in(t: &mut Tables, w: &SwitchWrite) -> Result<(), StoreError> {
                 }
                 bind_in(t, session.clone(), w.at)?;
             }
+            counter_in(t, &w.swarm, &c.counter)?;
             let a = t.authority.get_mut(&w.swarm).ok_or(StoreError::Conflict)?;
             a.authority = c.change.authority;
             a.native_mode = c.change.native_mode;
@@ -1073,6 +1103,7 @@ fn switch_in(t: &mut Tables, w: &SwitchWrite) -> Result<(), StoreError> {
             }
             t.attempts = Attempts::default();
             commit_lifecycle_in(t, &o.lifecycle)?;
+            counter_in(t, &w.swarm, &o.counter)?;
             let a = t.authority.get_mut(&w.swarm).ok_or(StoreError::Conflict)?;
             a.authority = o.change.authority;
             a.native_mode = o.change.native_mode;

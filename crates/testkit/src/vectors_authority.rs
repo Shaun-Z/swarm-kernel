@@ -49,6 +49,10 @@
 //! - `{name, policy_tamper: true}`: a fault outside every kernel path rewrites the
 //!   harness Swarm's stored policy with the next revision and the plugin definition
 //!   digest `sha256:ee…ee`.
+//! - `{name, forget_message_numbers: true}`: the open switch of the harness Swarm and
+//!   its hand-back records are rewritten as a kernel before P3-36 stored them: no
+//!   `last_native_seq` in the begin params, no `last_origin_seq` in the headers, each
+//!   record's digest recomputed over what is left.
 //! - `{name, offline_downgrade: {operator, params}, fail_point?}`: `swarm-kernel
 //!   swarm downgrade` (SPEC §12.5) for the principal labelled `operator`, with the
 //!   request file's `params` (`use_results` allowed), over the service's store
@@ -91,8 +95,8 @@ use std::collections::BTreeMap;
 
 use serde_json::{Map, Value, json};
 use swarm_kernel_core::authority::{
-    AuthMethod, Authority, AuthorityRecord, NativeMode, Placement, Registration, TransitionPhase,
-    TransitionRecord,
+    AuthMethod, Authority, AuthorityRecord, HandbackPart as StorePart, NativeMode, Placement,
+    Registration, TransitionPhase, TransitionRecord,
 };
 use swarm_kernel_core::error::KernelError;
 use swarm_kernel_core::ids::{HandbackId, OperationId, SwarmId, TransitionId};
@@ -918,6 +922,11 @@ fn run_one<S: FixtureStore>(
                 .map_err(|e| format!("{name}: policy_tamper: {e}"))?;
             continue;
         }
+        if step.get("forget_message_numbers").and_then(Value::as_bool) == Some(true) {
+            forget_message_numbers(&mut runner.h)
+                .map_err(|e| format!("{name}: forget_message_numbers: {e}"))?;
+            continue;
+        }
         // `seed_authority: {swarm_id: partial record}` rewrites authority records
         // mid-run, in the fixture `authority` form (test-only; P3-11a): it reaches
         // states the protocol never leaves, such as an open window on a `kernel`
@@ -1017,6 +1026,47 @@ fn run_one<S: FixtureStore>(
     check_final(&runner.h, &exp)?;
     check_handback_counts(&runner.h, &exp, &results)?;
     exp.finish()
+}
+
+/// `forget_message_numbers`: see the module documentation.
+fn forget_message_numbers<S: FixtureStore>(h: &mut Harness<S>) -> R {
+    let without = |bytes: &[u8], field: &str| -> Result<Vec<u8>, String> {
+        let mut v: Value = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+        v.as_object_mut()
+            .and_then(|o| o.remove(field))
+            .ok_or(format!("{field} is not stored"))?;
+        swarm_kernel_proto::canonical::to_vec(&v).map_err(|e| format!("{e:?}"))
+    };
+    let swarm = h.swarm;
+    let store = h.service.store_mut();
+    let open = AuthorityStore::authority(&*store, &swarm)
+        .map_err(|e| e.to_string())?
+        .and_then(|r| r.transition);
+    if let Some(t) = open {
+        let d = AuthorityStore::transition_detail(&*store, &t.transition_id)
+            .map_err(|e| e.to_string())?
+            .ok_or("no transition detail")?;
+        store.set_begin_params(
+            &t.transition_id,
+            without(&d.begin_params, "last_native_seq")?,
+        )?;
+    }
+    for id in AuthorityStore::handbacks_of(&*store, &swarm).map_err(|e| e.to_string())? {
+        let items = |part| {
+            AuthorityStore::handback_items(&*store, &id, part, 0, 10_000).map_err(|e| e.to_string())
+        };
+        let header = items(StorePart::Header)?.pop().ok_or("no header")?;
+        let header = without(&header, "last_origin_seq")?;
+        let digest = swarm_kernel_proto::handback::handback_digest(
+            &header,
+            &items(StorePart::Policy)?.pop().ok_or("no policy")?,
+            items(StorePart::Lineage)?.iter().map(Vec::as_slice),
+            items(StorePart::Intents)?.iter().map(Vec::as_slice),
+            items(StorePart::Deliveries)?.iter().map(Vec::as_slice),
+        );
+        store.set_handback_header(&id, header, digest.as_str())?;
+    }
+    Ok(())
 }
 
 /// `handback_counts: {step: {lineage, intents, deliveries}}`: the stored item counts
