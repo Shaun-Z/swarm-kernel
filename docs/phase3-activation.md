@@ -164,6 +164,19 @@ After `retry`, the loop leases the intent again. A session that has ended counts
 
 **Residuals**, for `docs/limitations.md`: a superseded worker that still hangs inside a native call can deliver that one message late, or archive that one session late, even after a hand-back or a requeue. The worker asks the kernel directly before each send whether it is still in charge; the time between that answer and Paseo's call cannot be closed. One recipient with a full queue can delay messages to others by up to 30 s. After a plugin or daemon restart, delivery starts again when the app opens the plugin or an agent session runs.
 
+#### D2-2b: starting and stopping the loops
+
+`PrimaryRuntime.wake` is the only entry, and it returns at once while `primaryActivationEnabled` is false.
+
+- **Who calls it:** every finished turn, every opened session and every read of a Swarm by the app. It wakes the running loops. At most every 5 s it also looks for switched Swarms without a running loop, so delivery resumes after a plugin or daemon restart.
+- **Before a loop starts,** the same checks as for Reset apply: the protected row, the fence (`stable`, `kernel_primary`, no release), the node, the kernel's record and the worker generation. A protected Swarm that Paseo serves, or one in a transition, is skipped silently. Any other refusal is logged once per reason, and the next wake tries again.
+- **Each connection** reads the settings and both tokens again and opens its own Operator and Driver clients.
+- **Sessions:** `swarmBindings` takes the agent ID from the Swarm's runtime file. For a generated member, the saved list must name that exact generation and agent. Otherwise the member has no binding, and the adapter refuses to use its session.
+- **Hand-back, cutover and Reset** end the loop first, wait up to 5 s and check that the kernel shows no attached Driver. No loop starts until they have finished. If a native call still runs after 5 s, they refuse with `driver_not_quiesced`. A Reset still shows every such reason as `kernel_unavailable`; 8a gives it its own text.
+- **Plugin cleanup** waits up to 5 s. A native call that still runs keeps its marker, and the next worker settles it.
+
+**Condition for 8a:** a Reset or rebind by the kernel must write the new agent ID to the runtime file. Until then the adapter refuses messages to that member with `binding_unknown`.
+
 ### Sessions opened before the switch
 
 `memberPrompt` tells configured members to use native `send_agent_prompt` (`shared/research-team.ts:154` and `:160`), and the open hook names it as a fallback (`server/team-messenger.ts:143`). A session that keeps this wording can bypass the kernel after the switch.
