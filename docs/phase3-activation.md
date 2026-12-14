@@ -1,6 +1,6 @@
 # D2: from the merged switch code to the first switched Swarm
 
-**Status: accepted (2026-12-12, ADR 261212-193000).** Messages first (Q5), the recommended options of Q1a, Q1b and Q2, and Remove and Stop All without a passphrase (P3-29). The recommended options of Q7, Q9 and Q10 (decided 2026-12-13, by the human). Q3, Q4 and Q6 still wait for the human. No Swarm is approved for a switch.
+**Status: accepted (2026-12-12, ADR 261212-193000).** Messages first (Q5), the recommended options of Q1a, Q1b and Q2, and Remove and Stop All without a passphrase (P3-29). The recommended options of Q7, Q9 and Q10 (decided 2026-12-13, by the human). The recommended options of Q3 and Q4 (decided 2026-12-14, by the human). The consents of Q6 are given check by check; 8a to 8c still need theirs. No Swarm is approved for a switch.
 
 Design note for P3-16 D2, on `com-kernel` 106d22b. It proposes slices; nothing here is implemented. ADR 261209-140000, 261211-040000, 261212-104500 and 261212-193000 are fixed inputs.
 
@@ -570,8 +570,8 @@ Stage 2 does not need the activation constant, because each part has its own ref
 | Item in PROJECT_STATE.md | Where |
 | --- | --- |
 | Two periods without Stop All; revoked session during a drain | §7 for the human, then D2-5 |
-| Composer residual risk | human (Q3), before D2-9 |
-| Audit retention policy | human (Q4), before D2-9. A trial Swarm can start with "keep everything" and a size shown in the panel |
+| Composer residual risk | accepted by the human (Q3, 2026-12-14); D2-9 names it in the switch question and in `docs/limitations.md` |
+| Audit retention policy | decided by the human (Q4, 2026-12-14): keep everything during the trial; D2-9 shows the size in the panel. A rule for deleting follows with real data |
 | ATK-041 with real sessions; memory and stress tests; terminal check | D2-7 |
 | Production Paseo adapters | D2-1 (messages, `archive`, `cleanup`), 8a–8d (others) |
 | Production Reset target; `reset_not_wired` | 8a. Stage 1 keeps the refusal |
@@ -666,7 +666,7 @@ The human chose the recommended option (1) for Q1a, Q1b and Q2 on 2026-12-12 (AD
 2. **Let the kernel lease these archives during the drain.** The plugin would archive at once, fully recorded, but it changes the SPEC, the kernel and the drain (ruling #1387 Q5), and needs a new verified kernel.
 3. **Let the plugin archive it directly.** Also at once and without a kernel change, but it breaks the rule that every lifecycle effect has a kernel intent (SPEC §14.7, ATK-034). Not advised.
 
-**Q3. Composer residual risk** (#2246) and **Q4. audit retention**, as already collected. **Q5. Messages first or everything at once** (§2); decided: messages first. **Q6.** Consent for the checks in §6: daemon, providers, model and budget.
+**Q3. Composer residual risk** (#2246). **Decided 2026-12-14, by the human: accept it** and name it before a switch and in the limitations. **Q4. Audit retention.** **Decided 2026-12-14, by the human: keep all audit records during the trial**, show the ledger size in the panel, and set a rule for deleting once there is real data. **Q5. Messages first or everything at once** (§2); decided: messages first. **Q6.** Consent for the checks in §6: daemon, providers, model and budget.
 
 **Q7. Sessions with background commands when a Swarm switches.** **Decided 2026-12-13, by the human: option 1.** A reload ends them, and without a reload the session keeps its old instructions.
 
