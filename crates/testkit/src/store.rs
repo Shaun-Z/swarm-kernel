@@ -257,7 +257,8 @@ impl MemoryStore {
     }
 
     fn read(&self) -> Result<&Tables, StoreError> {
-        if self.corrupt {
+        let fault = self.faults.check(swarm_kernel_store::points::INTEGRITY);
+        if self.corrupt || fault.is_err() {
             Err(StoreError::Corrupt)
         } else {
             Ok(&self.t)

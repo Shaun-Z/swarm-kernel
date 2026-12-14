@@ -42,7 +42,8 @@
 //!   steps; after `close` the same name reopens as a new connection (a reconnect).
 //!   Without `connection` every request gets a fresh one. `fail_point` arms one
 //!   store write point (SQLite names; the memory store maps them to its own).
-//!   `service.after_commit` fails the answer after the write is stored.
+//!   `service.after_commit` fails the answer after the write is stored, and
+//!   `store.reads_after_commit` every later read of the same request.
 //!   `advance_ms` advances the clock (without a tick) just before the request, so
 //!   `delivery.available` that came due is routed with its reply.
 //! - `{name, close: "<connection>"}`: the connection closes (its attachment ends).
@@ -131,6 +132,7 @@ use swarm_kernel_server::conn::{Connection, Step};
 use swarm_kernel_server::event::Event;
 use swarm_kernel_server::service::AFTER_COMMIT;
 use swarm_kernel_server::{Caller, OfflineCheck, OfflineRequest};
+use swarm_kernel_store::points::INTEGRITY;
 
 use crate::backend::FixtureStore;
 use crate::fakes::SeededRandom;
@@ -423,6 +425,8 @@ impl<S: FixtureStore> Runner<S> {
         let point = match step.get("fail_point").and_then(Value::as_str) {
             // The write is stored and only its answer is lost.
             Some(AFTER_COMMIT) => Some(AFTER_COMMIT),
+            // The write is stored and every later read of this request fails.
+            Some("store.reads_after_commit") => Some(INTEGRITY),
             Some(name) => Some(S::write_point(name).ok_or(format!("unknown write point {name}"))?),
             None => None,
         };
@@ -439,8 +443,10 @@ impl<S: FixtureStore> Runner<S> {
                     params,
                 } => {
                     let digest = conn.request_digest(rid);
-                    if let Some(p) = point {
-                        self.h.faults.arm(p, 1);
+                    match point {
+                        Some(INTEGRITY) => self.h.faults.arm_after(AFTER_COMMIT, INTEGRITY),
+                        Some(p) => self.h.faults.arm(p, 1),
+                        None => {}
                     }
                     let reply = self
                         .h

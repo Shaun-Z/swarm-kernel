@@ -867,23 +867,28 @@ impl<S: Store> Service<S> {
     ) -> Outcome {
         // Entries for stale or unknown sessions are ignored (SPEC §7.1).
         // The only store write ends an open probe (SPEC §14.15); the occupancy is
-        // applied after it, never for a failed call.
+        // applied after it, never for a failed call. Every read that can fail the call
+        // comes before the write, so a stored change is never answered with an error.
         let occupancy = self.plan_occupancy(caller, &p.sessions)?;
         let closed = self.probes_closed_by_idle(&occupancy.idle, &[])?;
+        // A session that became idle may take queued work: the hint is tagged by
+        // the Swarm of each current idle session (stale entries name no Swarm the
+        // caller may act in, so they raise none), unless its member cannot work. A
+        // member whose probe ends here can get one more.
+        let mut idle: BTreeSet<SwarmId> = BTreeSet::new();
+        for (swarm, member) in &occupancy.idle {
+            let ends = closed
+                .iter()
+                .any(|w| w.swarm == *swarm && w.member == *member);
+            if ends || !self.is_blocked(swarm, member)? {
+                idle.insert(*swarm);
+            }
+        }
         if !closed.is_empty() {
             self.commit_transitions(&[], closed, None)?;
             self.committed()?;
         }
         self.apply_occupancy(occupancy.updates);
-        // A session that became idle may take queued work: the hint is tagged by
-        // the Swarm of each current idle session (stale entries name no Swarm the
-        // caller may act in, so they raise none), unless its member cannot work.
-        let mut idle: BTreeSet<SwarmId> = BTreeSet::new();
-        for (swarm, member) in &occupancy.idle {
-            if !self.is_blocked(swarm, member)? {
-                idle.insert(*swarm);
-            }
-        }
         if let Some(driver) = caller.driver_id() {
             for swarm in &idle {
                 self.mark_available_for(driver, swarm);

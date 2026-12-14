@@ -1063,6 +1063,28 @@ mod tests {
         );
     }
 
+    /// The end of a probe is stored with the report of the idle session. When the
+    /// ledger cannot be read after that, the call still succeeds and the hint is sent.
+    #[test]
+    fn an_idle_that_ended_a_probe_is_never_answered_with_an_error() {
+        let mut idle = occupancy("idle", ALICE, "idle");
+        idle["fail_point"] = json!("store.reads_after_commit");
+        // Past the pacing interval of one second.
+        idle["advance_ms"] = json!(2_000);
+        run(
+            json!({"fixture": probing(), "steps": [
+                attach(), lease("first"), handed_off("handoff", D1), idle, lease("second")]}),
+            json!({"step_expectations": [
+                leased("first", &[D1, D3]),
+                at("handoff", json!({"alice": {"probe": D1}})),
+                {"name": "idle", "result": {}, "events": ["delivery.available"],
+                    "availability": {"alice": {"state": "probing", "probe": null}}},
+                // The sender that waited longest comes first.
+                leased("second", &[D4])
+            ]}),
+        );
+    }
+
     /// `probing` lets one delivery through, over a restart too. It closes at the first
     /// `idle` after the handoff and not at one before it.
     #[test]

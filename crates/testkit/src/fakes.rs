@@ -117,6 +117,8 @@ pub struct Failpoints {
 struct FailState {
     armed: BTreeMap<&'static str, u32>,
     hits: BTreeMap<&'static str, u64>,
+    /// Trigger → the point that fails from then on.
+    after: BTreeMap<&'static str, &'static str>,
 }
 
 impl Failpoints {
@@ -128,8 +130,15 @@ impl Failpoints {
         lock(&self.inner).armed.insert(point, times);
     }
 
+    /// Every check of `point` fails once `trigger` was checked without a fault.
+    pub fn arm_after(&self, trigger: &'static str, point: &'static str) {
+        lock(&self.inner).after.insert(trigger, point);
+    }
+
     pub fn disarm(&self, point: &'static str) {
-        lock(&self.inner).armed.remove(point);
+        let mut g = lock(&self.inner);
+        g.armed.remove(point);
+        g.after.retain(|_, p| *p != point);
     }
 
     /// How often `point` was checked.
@@ -148,7 +157,12 @@ impl FaultInjector for Failpoints {
                 *left = left.saturating_sub(1);
                 Err(InjectedFault { point })
             }
-            _ => Ok(()),
+            _ => {
+                if let Some(next) = g.after.get(point).copied() {
+                    g.armed.insert(next, u32::MAX);
+                }
+                Ok(())
+            }
         }
     }
 }
