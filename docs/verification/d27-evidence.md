@@ -79,3 +79,17 @@ Each of #1–#16 occurred once across those sessions. #17 and the two refused ma
 ### Full run by `lead` on the agent host, D2-7c
 - First verifier patch (tree `cb91439c`): types **PASS**, real kernel **100 passed, 1 failed (101)** in 12 files, full `npm test` in memory **3466 passed, 126 skipped (3592)**. The failure was the verifier's first version of its test, which expected trust in the baseline after an edit. It was replaced.
 - Final verifier patch (tree `4513f140`, only that test file differs): types **PASS**, the replaced file with the real kernel **2 passed (2)**.
+
+### D2-7e and D2-7g: start the delivery, finish a decided switch (recorded by `lead` from the reports)
+- **Verifier.** Remote build host (x86_64), Node 20.20.2, pinned kernel, verification tree `bde63e8a`. Typecheck clean, 207 focused tests and three independent real-kernel cases passed (switch, hand-back, passphrase with expiry). Six deliberate faults were caught. Verifier patches `51516813` and `61593a4e`.
+- **Timing gap in `decisions.e2e.test.ts`.** The first run on the agent host failed there with an extra item of kind `earlier`. The test read the list again in the milliseconds between the end of an unclear send and the settling of its record. With that gap widened (400 ms and 250 ms) the old test failed in every run, with and without the product patch: integration-dev 16 of 16 each, verifier 4 of 4. With the corrected test (`ab1fd330`) integration-dev saw 16 of 16 runs pass and the verifier 8 of 8. A record that never settles still fails the test. The unchanged test never failed on the remote build host.
+
+### Full run by `lead` on the agent host, D2-7e and D2-7g (tree `b2ac4525`)
+- Types **PASS**, real kernel **108 passed (108)** in 12 files, full `npm test` in memory **3514 passed, 133 skipped (3647)**. No failure and no repeat.
+- An earlier run without the corrected test (tree `c2d6ca0b`) had types **PASS** and real kernel **107 passed, 1 failed (108)**, see above. It was stopped before the full run ended.
+
+### Part 4: the human used the panel (2026-12-14, build 4, tree `45895676`)
+- **Seen in the records:** passphrase set, kernel paths saved, switch approved and in charge at 07:27:41 UTC, hand-back approved at 07:30:43 and finished at 07:30:51. The final mode was `shadow`, `stable`. The human reported no major problem.
+- **Asked for by the human (D2-7h):** commands in a framed code box, and "Cancel" instead of "Back" on buttons that cancel.
+- **Not shown:** a hand-back cancelled before its approval (step 6a) leaves no record, so it is unknown whether it was tried. The same holds for phone width and the dark theme. No Swarm message was sent while the kernel was in charge.
+- The development daemon was put back afterwards without a restart. A search for seven known tokens and for token and hash patterns in the evidence found nothing.
