@@ -91,7 +91,7 @@ The plugin allows Paseo 0.19.0 and later (`paseo-plugin.json`). I compared the p
 
 ## 4. Slices
 
-`primaryActivationEnabled` (`server/primary/runtime.ts:35`) stays `false` on the branch in every slice except D2-9. "Real kernel" means the opt-in files with the pinned binary. "Dev daemon" means `~/.paseo-dev` with a throwaway Project, only after the human agrees.
+The constant `primaryActivationEnabled` stayed `false` on the branch in every slice until D2-9 removed it. "Real kernel" means the opt-in files with the pinned binary. "Dev daemon" means `~/.paseo-dev` with a throwaway Project, only after the human agrees.
 
 ### Stage 1
 
@@ -166,7 +166,7 @@ After `retry`, the loop leases the intent again. A session that has ended counts
 
 #### D2-2b: starting and stopping the loops
 
-`PrimaryRuntime.wake` is the only entry, and it returns at once while `primaryActivationEnabled` is false.
+`PrimaryRuntime.wake` and `PrimaryRuntime.called` are the only entries. A Swarm without a fence starts nothing.
 
 - **Who calls it:** every finished turn, every opened session and every read of a Swarm by the app. It wakes the running loops. At most every 5 s it also looks for switched Swarms without a running loop, so delivery resumes after a plugin or daemon restart.
 - **Before a loop starts,** the same checks as for Reset apply: the protected row, the fence (`stable`, `kernel_primary`, no release), the node, the kernel's record and the worker generation. A protected Swarm that Paseo serves, or one in a transition, is skipped silently. Any other refusal is logged once per reason, and the next wake tries again.
@@ -329,7 +329,6 @@ One new Workspace panel, `client/KernelPanel.tsx`, beside the Shadow panel. It a
 
 | State | Shown | Next step | Without the kernel |
 | --- | --- | --- | --- |
-| Not available | "Switching is not available in this version." Until D2-9 this is the only state: no kernel connection and no token read | – | yes |
 | Not set up | which of kernel home, binary with digest, Operator token and Driver token is missing, or that this host is not supported | open the plugin settings | yes |
 | Not enrolled | Paseo is in charge, and how to enrol in the Shadow panel | open the Shadow panel | yes |
 | Ready | Paseo is in charge, `kernel.check` returns no reason, and the confirmation of the Shadow report is saved; members and sessions, waiting messages, behaviour differences, risks, background work | "Switch to the kernel" | no, shows "The kernel does not answer" |
@@ -353,7 +352,7 @@ One new Workspace panel, `client/KernelPanel.tsx`, beside the Shadow panel. It a
 | `kernel.reload` | reload named sessions, with `endBackgroundWork` for each | sessions |
 | `kernel.decide` | the decisions below; returns the request to approve where one is needed | one item |
 
-There is no agent tool for any of them. `kernel.start`, `kernel.run`, `kernel.reload` and `kernel.decide` refuse while `primaryActivationEnabled` is false, on the server and not only in the panel. `kernel.start` refuses if its digest no longer matches, so nobody confirms a list that has changed. Each RPC gets its row in `native-writers.test.ts`. A program of the same user that can call plugin RPCs can close a Swarm for 5 minutes with `kernel.start`. It cannot switch it, because the passphrase is missing. That belongs to the known residual R1.
+There is no agent tool for any of them. Every refusal happens on the server and not only in the panel. `kernel.start` refuses if its digest no longer matches, so nobody confirms a list that has changed. Each RPC gets its row in `native-writers.test.ts`. A program of the same user that can call plugin RPCs can close a Swarm for 5 minutes with `kernel.start`. It cannot switch it, because the passphrase is missing. That belongs to the known residual R1.
 
 **Request files.** One helper writes format 1 exactly as it will be sent, owner-only, in the plugin's approvals directory. The file also names the receipt path. The panel shows `swarm-kernel --home <home> operator approve --request <path> --ttl-seconds <n>`; the plugin waits for the receipt and sends the same request once more. It asks for an approval only after the kernel has refused the request without one: with `forbidden` for the Shadow requests on protocol 0.2, and with `approval_required` for begin on 0.3. If the approval then runs out or was already used, the action ends and has to be started again. Only one Shadow approval waits at a time on the host, for all Swarms together; a switch waits for its own approval separately. A read approval covers the Shadow reads of one Swarm for 15 minutes. The helper serves begin, `delivery.resolve` and `intent.resolve`, and in the Shadow panel `swarm.register`, `policy.commit`, the window calls and the read grant. An Operator without a passphrase keeps today's Shadow flow. After a stop or crash while an approval waits, the file stays. At the next start it only allows the plugin to ask: a waiting baseline is cleared if `policy.get` shows that the kernel's revision has not changed. **Known gap:** if the plugin crashes after it deleted the file and before the kernel committed, the baseline stays pending, as it does today without a passphrase. A new Apply replaces it.
 
@@ -434,7 +433,7 @@ Each choice for the kernel is one approval with the passphrase. An approval cove
 
 **As built in 6f** (`client/KernelPanel.tsx`, `client/kernel-texts.ts`, `server/primary/panel.ts`, `server/primary/settings-check.ts`):
 
-- The panel reads `kernel.state` every 5 s while it is open, and once before activation. Then only "Not available" can be reached, and every other RPC refuses on the server.
+- The panel reads `kernel.state` every 5 s while it is open: the settings, the control records and the size of the ledger file, without a token, a connection or a process. The switch check reads both token files and the binary and opens one Operator and one Driver connection; it runs only for an enrolled Swarm with complete settings.
 - Every RPC takes the Workspace ID, also for a Workspace that is gone. `kernel.state` names the protected Swarms of the same Project whose Workspace is gone or archived (`stranded`), each with the name of that Workspace, or its ID if Paseo no longer knows it. The panels of that Project show them with their state, the hand-back and the decisions. A Workspace that cannot be read is not taken for gone.
 - `kernel.start` for a switch needs the digest of the check that the user saw and all five behaviour differences. The digest covers the reasons, the waiting messages, the confirmation, and the sessions with whether background commands run, but not their number, which changes all the time. Another digest answers `changed`, and nothing has started. `started` only says that the run goes on.
 - `kernel.run` also answers `commands` and `prepare_again` for a hand-back without a kernel. The plugin runs none of these commands.
@@ -544,7 +543,7 @@ Each can be merged alone and changes nothing while the constant is false, except
 
 Order: 6a and 6b, then 6c, 6d, 6e, with 6f growing beside them. 6a to 6e need no Paseo daemon. Waiting for the passphrase cannot be tested automatically; the real-kernel tests create the grant with the test terminal of the kernel's own tests, and the human's terminal check stays in D2-7.
 
-**Check B: what the human looks at.** About 15 minutes, 0 tokens, on the development daemon. The merged version shows only "not available in this version". For the other states I prepare a worktree with one additional file that feeds the panel with fixed examples. It is never merged and has no kernel and no agent.
+**Check B: what the human looks at.** About 15 minutes, 0 tokens, on the development daemon. The version merged at that time showed only "not available in this version". For the other states I prepare a worktree with one additional file that feeds the panel with fixed examples. It is never merged and has no kernel and no agent.
 
 1. Is it clear in each state who is in charge and what to do next, without knowing the words Driver, epoch or lease?
 2. The refused state with six reasons at once: readable, and is each way out possible from there?
@@ -563,7 +562,7 @@ Each part merges alone; until then its action keeps the hand-back hint.
 - **8d Restore and Reconnect.** `workspace` and `rebind`. Restore first; Reconnect only if a session can be verified in the new Workspace.
 - **8e Model guide.** `capability.check` before every read and proposal.
 
-Stage 2 does not need the activation constant, because each part has its own refusal. From the first switch on, a defect here reaches a live Swarm, so each part gets the full gate.
+Stage 2 needs no constant of its own, because each part has its own refusal. From the first switch on, a defect here reaches a live Swarm, so each part gets the full gate.
 
 ## 5. The collected list, item by item
 
@@ -690,7 +689,7 @@ The human chose the recommended option (1) for Q1a, Q1b and Q2 on 2026-12-12 (AD
 
 **Who.** Only the human at the host. Agents cannot switch: no tool offers it, and the kernel accepts `swarm.mode.begin` only with a single-use grant that the human issues with the passphrase in a terminal. The Operator must be set to `token+passphrase`.
 
-**What the constant means then.** It allows switching on this version of the plugin. It switches nothing. Without kernel settings and an enrolled Swarm the panel only explains the requirements. Every Swarm stays on Paseo until its own approval.
+**What the activation means.** D2-9c removes the constant `primaryActivationEnabled`, so this version of the plugin can switch. It switches nothing by itself. Without kernel settings and an enrolled Swarm the panel only explains the requirements. Every Swarm stays on Paseo until its own approval.
 
 **What the panel shows, per Swarm.** Authority (Paseo, Shadow, switching, kernel, handing back, kernel unreachable), the last verified time, Driver connection, counts of waiting and uncertain messages, the size of the ledger, and the reasons why a switch is not possible now. These include a missing Shadow comparison, unexplained differences, a wrong binary digest, a generated member without a parent or session, spawn limits that the kernel cannot represent, and pending live settings.
 
