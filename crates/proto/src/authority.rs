@@ -865,6 +865,13 @@ pub struct MemberStatus {
     pub occupancy: Option<crate::wire::OccupancyState>,
     pub queued_in: Uint53,
     pub queued_out: Uint53,
+    /// SPEC §14.15: not for an `available` member, and only with the capability.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub availability: Option<crate::availability::MemberAvailability>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

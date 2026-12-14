@@ -169,6 +169,13 @@ impl AvailabilityRecord {
         self.wait_end.is_some_and(|end| now.0 >= end.0)
     }
 
+    /// The rest of the wait, or `None` when nothing but another event ends it. Never
+    /// more than the wait itself, also when a stored end could not be corrected yet.
+    pub fn wait_left(&self, now: WallMs) -> Option<u64> {
+        let left = self.wait_end?.0.saturating_sub(now.0);
+        Some(left.min(self.retry_after_ms?))
+    }
+
     /// For the first pass over an opened ledger: the record with an end no further
     /// away than the wait itself, when the stored end is further away because the wall
     /// clock went back while the kernel was stopped.

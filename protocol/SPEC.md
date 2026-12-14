@@ -1240,9 +1240,9 @@ For the verifier to derive (areas under `vectors/`; this list is the obligation,
 11. **Separation** (server tests): contrary observer facts and shadow stage data never change an authoritative decision; each row of the §14.12 fail-closed table.
 12. **Availability** (`availability/`): every row of the §14.15 change table; each check in order; repeated, late and old-epoch reports; the budget; one probe, its closing by refusal, lapse and `idle`, and its state over a restart; other members of the provider unaffected; FIFO kept; holding, release, hard end and "out, back, out again" with a fake clock, also with a policy of more than 24 hours and with `outcome_unknown`; a wall clock that went back over a restart; `member.release`; `swarm.status`, `message.send` and the audit events; sessions without the capability, which see the 0.3 fields of before; attach without it; a hand-back with held messages before its deadline, online and offline.
 
-### 14.15 Member availability (draft, REQ-1k)
+### 14.15 Member availability
 
-Status: draft (ADR 261214-014600, accepted 2026-12-14). `kernel` Swarms only. Every message here needs the capability `availability` (§14.1).
+Decision: ADR 261214-014600 (accepted 2026-12-14). `kernel` Swarms only. Every message here needs the capability `availability` (§14.1).
 
 A session can be idle and still unable to work, for example while its account is at a usage limit. Every message handed to it then starts a turn that fails. The Driver therefore reports that a member cannot work, and the kernel keeps its messages. Availability is separate from occupancy (§7.1), from member state (§14.3) and from the state of a delivery (§8).
 

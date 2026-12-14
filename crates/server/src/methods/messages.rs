@@ -13,6 +13,7 @@ use swarm_kernel_proto::wire::{
 };
 
 use super::Outcome;
+use super::availability::recipient_availability;
 
 /// Bytes reserved for `"as_of":{…}` in a 0.3 `message.list` page: six uint53
 /// fields with their names encode in under 260 bytes.
@@ -141,9 +142,12 @@ impl<S: Store> Service<S> {
             expires_at: WallMs(expires_at),
             hold: None,
         };
-        if self.store.availability(&swarm, &to)?.is_some() {
+        let outage = self.store.availability(&swarm, &to)?;
+        if outage.is_some() {
             deadline = deadline.held(now, now).unwrap_or(deadline);
         }
+        // Not part of the stored result: a repeat shows the state of now.
+        let recipient_availability = recipient_availability(caller, outage.as_ref(), now)?;
         let delivery_id =
             DeliveryId::generate(self.random.as_ref()).map_err(|_| KernelError::Internal)?;
         let admission = Admission {
@@ -196,6 +200,7 @@ impl<S: Store> Service<S> {
             delivery_id: Str(delivery_id),
             state: AdmittedState::Admitted,
             duplicate,
+            recipient_availability,
         })?;
         Ok((result, events))
     }

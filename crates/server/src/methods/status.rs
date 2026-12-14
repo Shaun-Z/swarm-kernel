@@ -16,6 +16,7 @@ use swarm_kernel_proto::authority::{
     IntentCounts, MemberOrigin, MemberStatus, MemberStatusState, ProviderStatus, SwarmStatusParams,
     SwarmStatusResult,
 };
+use swarm_kernel_proto::availability::MemberAvailability;
 use swarm_kernel_proto::text::{Positive, Str, Uint53};
 use swarm_kernel_proto::wire::SessionRef;
 
@@ -218,11 +219,15 @@ impl<S: Store> Service<S> {
 
         // Per member and per provider counts over the non-terminal deliveries.
         let mut inbound: BTreeMap<MemberId, u64> = BTreeMap::new();
+        let mut held: BTreeMap<MemberId, u64> = BTreeMap::new();
         let mut outbound: BTreeMap<MemberId, u64> = BTreeMap::new();
         let mut by_provider: BTreeMap<ProviderId, Counts> = BTreeMap::new();
         let mut retired: BTreeMap<MemberId, Option<ProviderId>> = BTreeMap::new();
         for d in &open {
             bump(&mut inbound, d.recipient.clone());
+            if d.status.state == DeliveryState::Queued {
+                bump(&mut held, d.recipient.clone());
+            }
             bump(&mut outbound, d.sender.clone());
             let provider = match members.provider(&d.recipient) {
                 Some(p) => Some(p),
@@ -306,6 +311,22 @@ impl<S: Store> Service<S> {
             members_next_cursor: None,
         };
 
+        // Members that cannot work, for a session that knows the capability (§14.15).
+        let mut outages: BTreeMap<MemberId, MemberAvailability> = BTreeMap::new();
+        if caller.availability {
+            for r in self.store.availabilities(&swarm)? {
+                let waiting = held.get(&r.member).copied().unwrap_or(0);
+                let row = MemberAvailability {
+                    state: Str(r.state),
+                    reason: Str(r.reason),
+                    for_ms: uint(now.0.saturating_sub(r.since.0))?,
+                    retry_after_ms: r.wait_left(now).map(uint).transpose()?,
+                    held: uint(waiting)?,
+                };
+                outages.insert(r.member, row);
+            }
+        }
+
         // The member page: policy members and live lineage members, by ID.
         let ids: BTreeSet<&MemberId> = members
             .policy
@@ -327,7 +348,8 @@ impl<S: Store> Service<S> {
                 more = true;
                 break;
             }
-            let row = self.member_status(&swarm, &members, id, &inbound, &outbound)?;
+            let mut row = self.member_status(&swarm, &members, id, &inbound, &outbound)?;
+            row.availability = outages.remove(id);
             let size = serde_json::to_vec(&row)
                 .map_err(|_| KernelError::Internal)?
                 .len()
@@ -413,6 +435,7 @@ impl<S: Store> Service<S> {
             occupancy,
             queued_in: uint(inbound.get(id).copied().unwrap_or(0))?,
             queued_out: uint(outbound.get(id).copied().unwrap_or(0))?,
+            availability: None,
         })
     }
 }

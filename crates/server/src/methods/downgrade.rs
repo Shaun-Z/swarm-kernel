@@ -18,7 +18,7 @@ use swarm_kernel_core::authority::{
     SettlementKind, SwitchCommit, SwitchStep, SwitchWrite, TransitionDetail, TransitionPhase,
     TransitionRecord,
 };
-use swarm_kernel_core::availability::AvailableCause;
+use swarm_kernel_core::availability::{AvailableCause, OutageState};
 use swarm_kernel_core::delivery::{DeliveryState, LossReason};
 use swarm_kernel_core::error::{KernelError, Reason};
 use swarm_kernel_core::ids::{
@@ -469,9 +469,19 @@ impl<S: Store> Service<S> {
         let now = self.now();
         // 2. Before the deadline the drain must be complete.
         if now.0 < detail.record.drain_deadline.0 {
-            let pending_delivery = frozen_deliveries
-                .iter()
-                .any(|d| draining(d.status.state.as_str()));
+            // A message for a member that is out cannot be delivered now, so the commit
+            // does not wait for it (SPEC §14.9).
+            let out: BTreeSet<MemberId> = self
+                .store
+                .availabilities(&swarm)?
+                .into_iter()
+                .filter(|r| r.state == OutageState::Unavailable)
+                .map(|r| r.member)
+                .collect();
+            let pending_delivery = frozen_deliveries.iter().any(|d| {
+                draining(d.status.state.as_str())
+                    && !(d.status.state == DeliveryState::Queued && out.contains(&d.recipient))
+            });
             let pending_intent = intents.iter().any(|i| {
                 frozen.contains_key(i.intent_id.to_string().as_str()) && draining(i.state.as_str())
             });

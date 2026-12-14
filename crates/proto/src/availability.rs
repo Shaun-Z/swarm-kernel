@@ -1,8 +1,10 @@
 //! Wire types of member availability (SPEC §14.15, `schema/availability.json`).
 
 use serde::{Deserialize, Serialize};
-use swarm_kernel_core::availability::{AvailabilityState, MAX_RETRY_AFTER_MS, OutageReason};
-use swarm_kernel_core::ids::{ReportId, SwarmId};
+use swarm_kernel_core::availability::{
+    AvailabilityState, MAX_RETRY_AFTER_MS, OutageReason, OutageState,
+};
+use swarm_kernel_core::ids::{MemberId, OperationId, ReportId, SwarmId};
 
 use crate::text::{Str, Uint53, present};
 use crate::wire::{Limits, SessionRef};
@@ -58,6 +60,55 @@ pub struct DriverAvailabilityResult {
     /// The member's state after the call.
     pub state: Str<AvailabilityState>,
     pub duplicate: bool,
+}
+
+/// `member.release` (operator, token-only).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MemberReleaseParams {
+    pub swarm_id: Str<SwarmId>,
+    pub member_id: Str<MemberId>,
+    pub operation_id: Str<OperationId>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MemberReleaseResult {
+    /// Whether the call ended a wait.
+    pub released: bool,
+}
+
+/// The `availability` of a `swarm.status` row: only for a member that is not
+/// `available`, and only in a session with the capability.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MemberAvailability {
+    pub state: Str<OutageState>,
+    pub reason: Str<OutageReason>,
+    /// The time since the member went out.
+    pub for_ms: Uint53,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub retry_after_ms: Option<Uint53>,
+    /// The `queued` deliveries to the member.
+    pub held: Uint53,
+}
+
+/// What `message.send` says about a recipient that is not `available`. It names no
+/// reason: that can tell one member about the account of another.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecipientAvailability {
+    pub state: Str<OutageState>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub retry_after_ms: Option<Uint53>,
 }
 
 #[cfg(test)]

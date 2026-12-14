@@ -32,6 +32,10 @@
         "duplicate": {
           "description": "true when this is the original result returned for a retried idempotency key.",
           "type": "boolean"
+        },
+        "recipient_availability": {
+          "description": "0.3, SPEC §14.15: only in a session with the capability `availability`, and only when the recipient is not `available`.",
+          "$ref": "urn:swarm-kernel:0.3:availability#/$defs/recipient_availability"
         }
       },
       "required": ["message_id", "delivery_id", "state", "duplicate"],

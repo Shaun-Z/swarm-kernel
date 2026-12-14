@@ -1878,6 +1878,10 @@
               "queued_out": {
                 "description": "Non-terminal deliveries (queued, dispatching, uncertain) with this member as sender; the SPEC §7.1 message.send rule 6 counting.",
                 "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+              },
+              "availability": {
+                "description": "SPEC §14.15: only in a session with the capability `availability`, and only when the member is not `available`.",
+                "$ref": "urn:swarm-kernel:0.3:availability#/$defs/member_availability"
               }
             },
             "required": [

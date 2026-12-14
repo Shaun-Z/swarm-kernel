@@ -410,7 +410,7 @@ impl<S: Store> Service<S> {
     /// A policy member or a lineage member with any retained generation, live or
     /// terminated (the `not_found` / `revision_mismatch` split of reset and
     /// placement). A live member needs no read; otherwise one indexed point read.
-    fn known_member(
+    pub(super) fn known_member(
         &self,
         swarm: &SwarmId,
         members: &Members,

@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "urn:swarm-kernel:0.3:availability",
-  "title": "Swarm Kernel Protocol 0.3 — member availability (SPEC §14.15). DRAFT (REQ-1k); not normative until the Lead accepts it.",
+  "title": "Swarm Kernel Protocol 0.3 — member availability (SPEC §14.15).",
   "description": "Every method needs the capability `availability` (SPEC §14.1). Times are durations on the kernel's clock. No object carries a provider text. Every object denies unknown members. `x-methods` lists each method's first protocol version and the roles that may call it; SPEC §14.15 is normative.",
   "$defs": {
     "report_id": {
@@ -109,6 +109,133 @@
         "duplicate"
       ],
       "additionalProperties": false
+    },
+    "member_availability": {
+      "description": "`availability` of a `swarm.status` member row. Durations at `as_of.read_at_ms`.",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "state": {
+              "const": "unavailable"
+            },
+            "reason": {
+              "$ref": "#/$defs/outage_reason"
+            },
+            "for_ms": {
+              "description": "The time since the member went out.",
+              "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+            },
+            "retry_after_ms": {
+              "description": "The rest of the wait. Absent when the report gave no time.",
+              "$ref": "#/$defs/retry_after_ms"
+            },
+            "held": {
+              "description": "The `queued` deliveries to the member.",
+              "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+            }
+          },
+          "required": [
+            "state",
+            "reason",
+            "for_ms",
+            "held"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "state": {
+              "const": "probing"
+            },
+            "reason": {
+              "$ref": "#/$defs/outage_reason"
+            },
+            "for_ms": {
+              "description": "The time since the member went out.",
+              "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+            },
+            "held": {
+              "description": "The `queued` deliveries to the member.",
+              "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+            }
+          },
+          "required": [
+            "state",
+            "reason",
+            "for_ms",
+            "held"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "recipient_availability": {
+      "description": "`recipient_availability` of a `message.send` result. It names no reason.",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "state": {
+              "const": "unavailable"
+            },
+            "retry_after_ms": {
+              "description": "The rest of the wait. Absent when the report gave no time.",
+              "$ref": "#/$defs/retry_after_ms"
+            }
+          },
+          "required": [
+            "state"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "state": {
+              "const": "probing"
+            }
+          },
+          "required": [
+            "state"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "member.release.params": {
+      "type": "object",
+      "properties": {
+        "swarm_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/swarm_id"
+        },
+        "member_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/member_id"
+        },
+        "operation_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/operation_id"
+        }
+      },
+      "required": [
+        "swarm_id",
+        "member_id",
+        "operation_id"
+      ],
+      "additionalProperties": false
+    },
+    "member.release.result": {
+      "type": "object",
+      "properties": {
+        "released": {
+          "description": "Whether the call ended a wait.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "released"
+      ],
+      "additionalProperties": false
     }
   },
   "x-methods": {
@@ -116,6 +243,12 @@
       "since": "0.3",
       "roles": [
         "driver"
+      ]
+    },
+    "member.release": {
+      "since": "0.3",
+      "roles": [
+        "operator"
       ]
     }
   }

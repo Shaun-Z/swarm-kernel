@@ -745,6 +745,13 @@ pub struct MessageSendResult {
     pub delivery_id: Str<DeliveryId>,
     pub state: AdmittedState,
     pub duplicate: bool,
+    /// SPEC §14.15: not for an `available` recipient, and only with the capability.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub recipient_availability: Option<crate::availability::RecipientAvailability>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

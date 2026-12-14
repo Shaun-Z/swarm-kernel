@@ -1,6 +1,6 @@
-//! Member availability (SPEC §14.15), part (a): the record, `driver.availability` and
-//! every other event that changes the record, through the step runner on both store
-//! backends. The verifier's language-neutral vectors live in
+//! Member availability (SPEC §14.15): the record and every event that changes it, the
+//! effect on leases and deadlines, and what others see. Through the step runner on both
+//! store backends. The verifier's language-neutral vectors live in
 //! `protocol/vectors/availability/`; these are the implementation's own.
 
 #[cfg(test)]
@@ -1485,5 +1485,349 @@ mod tests {
                 "delivery_states": {D1: {"state": "expired", "held_remaining_ms": null},
                     D2: free("uncertain")}}),
         );
+    }
+
+    // ------------------------------------------------------------ member.release
+
+    fn release(name: &str, caller: &str, member: &str, op: &str) -> Value {
+        json!({"name": name, "caller": caller, "method": "member.release",
+            "params": {"swarm_id": SWARM, "member_id": member, "operation_id": op}})
+    }
+
+    fn released(name: &str, released: bool) -> Value {
+        json!({"name": name, "result": {"released": released}})
+    }
+
+    /// An Operator lets one message through and nothing more. The same call later
+    /// returns its stored result and does not act on a new outage.
+    #[test]
+    fn a_release_lets_one_message_through() {
+        run(
+            json!({"fixture": with(fixture(), "availability", waiting()), "steps": [
+                attach(),
+                release("free", "operator", "alice", "op-1"),
+                lease("one"),
+                lease("no_more"),
+                release("already", "operator", "alice", "op-2"),
+                out("again", ALICE, "turn-2", None),
+                release("repeat", "operator", "alice", "op-1"),
+                release("new", "operator", "alice", "op-3"),
+                back("good", ALICE),
+                release("works", "operator", "alice", "op-4"),
+                release("never_out", "operator", "carol", "op-5")
+            ]}),
+            json!({
+                "step_expectations": [
+                    leaves(released("free", true), json!({"state": "probing",
+                        "reason": "usage_limit", "wait_end_ms": null, "probe": null})),
+                    leased("one", &[D1, D3]),
+                    leased("no_more", &[]),
+                    leaves(released("already", false), json!({"probe": D1})),
+                    answered("again", "unavailable", false),
+                    leaves(released("repeat", true), json!({"state": "unavailable"})),
+                    leaves(released("new", true), json!({"state": "probing"})),
+                    leaves(released("works", false), Value::Null),
+                    released("never_out", false)
+                ],
+                "audit_counts": {"member.probing": 2},
+                "audit_details": {"member.probing": {
+                    "includes": [format!("member alice epoch 1 cause operator by {OP}")]}}
+            }),
+        );
+    }
+
+    /// SPEC §14.15: scope, capability, an earlier call, authority, member.
+    #[test]
+    fn a_release_is_checked_in_order() {
+        let mut f = with(fixture(), "availability", waiting());
+        f["principals"]["viewer"] = json!({"kind": "operator",
+            "id": "op_1123456789ABCDEFGHJKMNPQRS", "scopes": [SWARM]});
+        f["authority"][FOREIGN] = json!({"authority": "kernel", "native_mode": "off",
+            "mode_revision": 1});
+        let elsewhere = |name: &str, caller: &str, swarm: &str, op: &str| {
+            let mut step = release(name, caller, "nobody", op);
+            step["params"]["swarm_id"] = json!(swarm);
+            step
+        };
+        let mut native = f.clone();
+        native["authority"][SWARM] =
+            json!({"authority": "native", "native_mode": "off", "mode_revision": 2});
+        native.as_object_mut().unwrap().remove("availability");
+        native.as_object_mut().unwrap().remove("lineage");
+        run(
+            json!({"fixture": f, "steps": [
+                elsewhere("scope", "viewer", FOREIGN, "op-0"),
+                release("capability", "viewer", "nobody", "op-0"),
+                release("role", "driver_a", "alice", "op-0"),
+                release("member", "operator", "nobody", "op-0"),
+                release("free", "operator", "alice", "op-1"),
+                release("other_request", "operator", "bob", "op-1")
+            ]}),
+            json!({
+                "step_expectations": [
+                    failed("scope", "not_found"),
+                    failed("capability", "forbidden"),
+                    failed("role", "forbidden"),
+                    leaves(failed("member", "not_found"), json!({"state": "unavailable"})),
+                    released("free", true),
+                    failed("other_request", "conflict")
+                ],
+                "audit_counts": {"member.probing": 1}
+            }),
+        );
+        run(
+            json!({"fixture": native, "steps": [
+                release("capability", "viewer", "alice", "op-0"),
+                release("authority", "operator", "nobody", "op-0")
+            ]}),
+            json!({"step_expectations": [
+                failed("capability", "forbidden"),
+                refused("authority", "conflict", "not_kernel_primary")
+            ]}),
+        );
+    }
+
+    /// The record and the stored result of the call commit together.
+    #[test]
+    fn a_failed_release_changes_nothing() {
+        for (point, stored) in [(points::APPLY_COMMIT, false), (AFTER_COMMIT, true)] {
+            let mut faulty = release("fault", "operator", "alice", "op-1");
+            faulty["fail_point"] = json!(point);
+            run(
+                json!({"fixture": with(fixture(), "availability", waiting()), "steps": [
+                    faulty, release("retry", "operator", "alice", "op-1")]}),
+                json!({
+                    "step_expectations": [
+                        leaves(failed("fault", "internal"), json!({
+                            "state": if stored { "probing" } else { "unavailable" }})),
+                        leaves(released("retry", true), json!({"state": "probing"}))
+                    ],
+                    "audit_counts": {"member.probing": 1}
+                }),
+            );
+        }
+    }
+
+    // ------------------------------------------------------------ what others see
+
+    fn status(name: &str, conn: &str, caller: &str) -> Value {
+        json!({"name": name, "connection": conn, "caller": caller, "method": "swarm.status",
+            "params": {"swarm_id": SWARM}})
+    }
+
+    /// The whole row of a configured member without `availability`.
+    fn row(member: &str, session: &str, queued_in: u64, queued_out: u64) -> Value {
+        json!({"member_id": member, "origin": "configured", "state": "configured",
+            "session": {"session_id": session, "epoch": 1}, "queued_in": queued_in,
+            "queued_out": queued_out})
+    }
+
+    /// Members are listed by ID: `alice`, `bob`, `carol`, `kid`, `lead`.
+    #[test]
+    fn the_status_shows_who_is_out() {
+        let mut f = fixture();
+        f["principals"]["viewer"] = json!({"kind": "operator",
+            "id": "op_1123456789ABCDEFGHJKMNPQRS", "scopes": [SWARM]});
+        run(
+            json!({"fixture": f, "steps": [
+                attach(),
+                out("timed", ALICE, "turn-1", Some(10 * MINUTE)),
+                out("open", BOB, "turn-1", None),
+                {"name": "later", "tick": true, "advance_ms": 4 * MINUTE},
+                status("operator", "o", "operator"),
+                status("driver", "w", "driver_a"),
+                status("no_capability", "v", "viewer"),
+                {"name": "not_settled_yet", "connection": "o", "caller": "operator",
+                    "method": "swarm.status", "params": {"swarm_id": SWARM},
+                    "advance_ms": 7 * MINUTE},
+                {"name": "pass", "tick": true},
+                lease("probe"),
+                status("probing", "o", "operator"),
+                back("good", ALICE),
+                status("works", "o", "operator")
+            ]}),
+            json!({"step_expectations": [
+                {"name": "operator", "result_fields": {
+                    "members.0.availability": {"state": "unavailable", "reason": "usage_limit",
+                        "for_ms": 4 * MINUTE, "retry_after_ms": 6 * MINUTE, "held": 2},
+                    "members.1.availability": {"state": "unavailable", "reason": "usage_limit",
+                        "for_ms": 4 * MINUTE, "held": 1},
+                    "members.2": row("carol", CAROL, 0, 0)}},
+                {"name": "driver", "result_fields": {
+                    "members.0.availability.retry_after_ms": 6 * MINUTE}},
+                {"name": "no_capability", "result_fields": {
+                    "members.0": row("alice", ALICE, 2, 0),
+                    "members.1": row("bob", BOB, 1, 0)}},
+                {"name": "not_settled_yet", "result_fields": {
+                    "members.0.availability": {"state": "unavailable", "reason": "usage_limit",
+                        "for_ms": 11 * MINUTE, "retry_after_ms": 0, "held": 2}}},
+                {"name": "probing", "result_fields": {
+                    "members.0.queued_in": 2,
+                    "members.0.availability": {"state": "probing", "reason": "usage_limit",
+                        "for_ms": 11 * MINUTE, "held": 1}}},
+                {"name": "works", "result_fields": {"members.0": row("alice", ALICE, 2, 0)}}
+            ]}),
+        );
+    }
+
+    /// The wall clock went back by an hour while the kernel was stopped. A read before
+    /// the first timer pass shows at most the wait itself, and no negative time.
+    #[test]
+    fn the_first_read_after_a_start_shows_no_stretched_wait() {
+        let mut f = fixture();
+        f["availability"] = json!({"alice": {"state": "unavailable",
+            "retry_after_ms": 10 * MINUTE, "reported_at_ms": NOW, "since_ms": NOW,
+            "wait_end_ms": NOW + 10 * MINUTE}});
+        let mut later = status("later", "o", "operator");
+        later["advance_ms"] = json!(MINUTE);
+        run(
+            json!({"fixture": f, "steps": [
+                {"name": "back", "restart": true, "wall_back_ms": 60 * MINUTE},
+                status("first", "o", "operator"),
+                later
+            ]}),
+            json!({"step_expectations": [
+                {"name": "first", "result_fields": {"members.0.availability": {
+                    "state": "unavailable", "reason": "unknown", "for_ms": 0,
+                    "retry_after_ms": 10 * MINUTE, "held": 2}}},
+                {"name": "later", "result_fields": {
+                    "members.0.availability.retry_after_ms": 9 * MINUTE}}
+            ]}),
+        );
+    }
+
+    /// At the smallest frame, with 64 providers and the longest IDs, a page still holds
+    /// a member that is out.
+    #[test]
+    fn the_longest_status_row_fits_the_smallest_frame() {
+        let long = |prefix: &str, i: usize| format!("{prefix}{i:02}{}", "x".repeat(61));
+        let mut f = fixture();
+        f["config"] = json!({"max_frame": 16_384});
+        let caps: serde_json::Map<String, Value> =
+            (0..64).map(|i| (long("p", i), json!(1))).collect();
+        f["policy"]["concurrency"]["per_provider"] = Value::Object(caps);
+        for m in f["policy"]["members"].as_array_mut().unwrap() {
+            m["provider"] = json!(long("p", 0));
+        }
+        let member = long("a", 0);
+        f["policy"]["members"][1]["member_id"] = json!(member);
+        f["sessions"][0]["member_id"] = json!(member);
+        f["sessions"].as_array_mut().unwrap().pop();
+        f["lineage"][0]["provider"] = json!(long("p", 1));
+        f["messages"] = json!([]);
+        f["deliveries"] = json!([]);
+        f["availability"] = json!({member.clone(): {"state": "unavailable",
+            "reason": "content_refused", "retry_after_ms": 604_800_000_u64,
+            "since_ms": 1, "wait_end_ms": NOW + 604_800_000}});
+        run(
+            json!({"fixture": f, "steps": [status("page", "o", "operator")]}),
+            json!({"step_expectations": [{"name": "page", "result_fields": {
+                "providers.63.provider": long("p", 63),
+                "members.0.member_id": member,
+                "members.0.availability": {"state": "unavailable", "reason": "content_refused",
+                    "for_ms": NOW - 1, "retry_after_ms": 604_800_000_u64, "held": 0}}}]}),
+        );
+    }
+
+    /// The answer to a send names the state and the rest of the wait, never the reason.
+    /// A repeat shows the state of now, and a Driver without the capability nothing.
+    #[test]
+    fn a_send_says_that_the_recipient_is_out() {
+        let send = |name: &str, key: &str| {
+            json!({"name": name, "connection": "w", "caller": "driver_a",
+                "method": "message.send", "params": {"swarm_id": SWARM,
+                    "from": {"session_id": BOB, "epoch": 1}, "to": "alice", "thread_id": "t1",
+                    "summary": "s", "body": "b", "idempotency_key": key}})
+        };
+        let mut later = send("repeat", "k2");
+        later["advance_ms"] = json!(MINUTE);
+        run(
+            json!({"fixture": fixture(), "steps": [
+                attach(),
+                send("works", "k1"),
+                out("timed", ALICE, "turn-1", Some(10 * MINUTE)),
+                send("out", "k2"),
+                later,
+                out("open", ALICE, "turn-2", None),
+                send("no_time", "k3"),
+                out("probe", ALICE, "turn-3", Some(0)),
+                send("probing", "k4"),
+                back("good", ALICE),
+                send("repeat_after", "k2")
+            ]}),
+            json!({"step_expectations": [
+                {"name": "works", "result_fields": {"duplicate": false},
+                    "result_absent": ["recipient_availability"]},
+                {"name": "out", "result_fields": {"duplicate": false, "recipient_availability":
+                    {"state": "unavailable", "retry_after_ms": 10 * MINUTE}}},
+                {"name": "repeat", "result_fields": {"duplicate": true, "recipient_availability":
+                    {"state": "unavailable", "retry_after_ms": 9 * MINUTE}}},
+                {"name": "no_time", "result_fields": {
+                    "recipient_availability": {"state": "unavailable"}}},
+                {"name": "probing", "result_fields": {
+                    "recipient_availability": {"state": "probing"}}},
+                {"name": "repeat_after", "result_fields": {"duplicate": true},
+                    "result_absent": ["recipient_availability"]}
+            ]}),
+        );
+    }
+
+    // ------------------------------------------------------------ the hand-back
+
+    /// Before its deadline a drain does not wait for a message to a member that is
+    /// `unavailable`. It waits for everything that can still end by itself.
+    #[test]
+    fn a_drain_does_not_wait_for_a_member_that_is_out() {
+        for (name, alice, bob, state, commits) in [
+            ("out", "unavailable", "unavailable", "queued", true),
+            ("probing", "probing", "unavailable", "queued", false),
+            ("other member works", "unavailable", "", "queued", false),
+            (
+                "handed to the Driver",
+                "unavailable",
+                "unavailable",
+                "dispatching",
+                false,
+            ),
+        ] {
+            let mut f = granted(fixture(), "swarm.mode.begin", &begin());
+            f["principals"]["driver_a"]["operator"] = json!(OP);
+            f["availability"] = json!({"alice": {"state": alice}});
+            if !bob.is_empty() {
+                f["availability"]["bob"] = json!({"state": bob});
+            }
+            if state == "dispatching" {
+                f["deliveries"][0]["state"] = json!(state);
+                f["deliveries"][0]["lease_epoch"] = json!(1);
+                f["deliveries"][0]["lease_open"] = json!(true);
+            }
+            f["deliveries"][1]["outcome_unknown"] = json!(true);
+            let end = if commits {
+                json!({"name": "end", "result_has": ["handback_id"]})
+            } else {
+                refused("end", "conflict", "drain_pending")
+            };
+            let mut expected = json!({"step_expectations": [
+                {"name": "b", "result_has": ["transition_id"]}, end]});
+            if commits {
+                expected["delivery_states"] =
+                    states(&[(D1, "expired"), (D2, "uncertain"), (D3, "expired")]);
+            } else {
+                expected["delivery_states"] = states(&[(D1, state), (D3, "queued")]);
+            }
+            // Shown only when the case fails.
+            println!("{name}");
+            run(
+                json!({"fixture": f, "steps": [
+                    attach(),
+                    {"name": "b", "caller": "operator", "method": "swarm.mode.begin",
+                        "params": begin()},
+                    {"name": "end", "caller": "operator", "method": "swarm.mode.commit",
+                        "params": {"operation_id": "op-end",
+                            "use_results": {"transition_id": "b.transition_id"}}}
+                ]}),
+                expected,
+            );
+        }
     }
 }

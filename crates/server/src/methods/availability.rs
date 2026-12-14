@@ -1,4 +1,5 @@
-//! Member availability (SPEC §14.15): `driver.availability`, the end of a wait, and
+//! Member availability (SPEC §14.15): `driver.availability`, `member.release`, the
+//! end of a wait, and
 //! the changes other transactions cause (a new session, a termination, a removal, a
 //! Driver without the capability, the end of kernel authority).
 //!
@@ -18,14 +19,16 @@ use swarm_kernel_core::traits::{
     AuditEvent, DeliveryRecord, OperationRecord, QueueLimits, TransitionWrite, WallMs,
 };
 use swarm_kernel_proto::availability::{
-    DriverAvailabilityParams, DriverAvailabilityResult, ReportedState,
+    DriverAvailabilityParams, DriverAvailabilityResult, MemberReleaseParams, MemberReleaseResult,
+    RecipientAvailability, ReportedState,
 };
+use swarm_kernel_proto::envelope::Method;
 use swarm_kernel_proto::text::{Str, Uint53};
 
 use super::Outcome;
 use crate::caller::Caller;
 use crate::rate::CheckRate;
-use crate::service::{Service, Store, audit, invalid, to_object};
+use crate::service::{Service, Store, audit, invalid, not_found, to_object};
 
 fn result(state: AvailabilityState, duplicate: bool) -> Outcome {
     let result = to_object(&DriverAvailabilityResult {
@@ -38,6 +41,22 @@ fn result(state: AvailabilityState, duplicate: bool) -> Outcome {
 /// The states in which the delivery of a probe ends it without an `idle` session.
 const fn ends_probe(state: DeliveryState) -> bool {
     matches!(state, DeliveryState::Queued | DeliveryState::Failed)
+}
+
+/// What `message.send` tells `caller` about a recipient with the record `r`.
+pub(super) fn recipient_availability(
+    caller: &Caller,
+    r: Option<&AvailabilityRecord>,
+    now: WallMs,
+) -> Result<Option<RecipientAvailability>, KernelError> {
+    let Some(r) = r.filter(|_| caller.availability) else {
+        return Ok(None);
+    };
+    let left = r.wait_left(now).map(Uint53::try_from);
+    Ok(Some(RecipientAvailability {
+        state: Str(r.state),
+        retry_after_ms: left.transpose().map_err(|_| KernelError::CorruptStore)?,
+    }))
 }
 
 fn probing_event(r: &AvailabilityRecord, cause: ProbingCause) -> AuditEvent {
@@ -191,6 +210,46 @@ impl<S: Store> Service<S> {
                 result(state.into(), false)
             }
         }
+    }
+
+    // ------------------------------------------------------------ member.release
+
+    /// SPEC §14.15. Order: scope, capability, repeat, authority, member.
+    pub(crate) fn member_release(&mut self, caller: &Caller, p: MemberReleaseParams) -> Outcome {
+        let swarm = p.swarm_id.0;
+        self.in_scope(caller, &swarm)?;
+        if !caller.availability {
+            return Err(KernelError::Forbidden);
+        }
+        let operator = caller.operator_id().ok_or(KernelError::Forbidden)?;
+        let key = Self::op_key(caller, Method::MemberRelease, &p.operation_id.0);
+        let digest = Self::params_digest(&p)?;
+        if let Some(result) = self.replay(&key, &digest)? {
+            return Ok((result, Vec::new()));
+        }
+        self.kernel_record(&swarm)?;
+        let members = self.members(&swarm)?.ok_or_else(not_found)?;
+        if !self.known_member(&swarm, &members, &p.member_id.0)? {
+            return Err(not_found());
+        }
+        let record = self.store.availability(&swarm, &p.member_id.0)?;
+        let write = record
+            .filter(|r| r.state == OutageState::Unavailable)
+            .map(|r| {
+                let next = r.probing();
+                let mut write = to_probing(r, next, ProbingCause::Operator, self.wall_now());
+                for event in &mut write.audit {
+                    event.detail.push_str(&format!(" by {operator}"));
+                }
+                write
+            });
+        let result = to_object(&MemberReleaseResult {
+            released: write.is_some(),
+        })?;
+        let op = self.operation(key, digest, &result)?;
+        self.commit_transitions(&[], write.into_iter().collect(), Some(op))?;
+        self.committed()?;
+        Ok((result, Vec::new()))
     }
 
     /// The deliveries to `member` in `states`, in admission order.

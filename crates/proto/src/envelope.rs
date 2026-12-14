@@ -66,6 +66,7 @@ pub enum Method {
     IntentResolve,
     IntentList,
     MemberReset,
+    MemberRelease,
     PlacementChange,
     SwarmModeBegin,
     SwarmModeSettle,
@@ -79,7 +80,7 @@ pub enum Method {
 }
 
 impl Method {
-    pub const ALL: [Method; 48] = [
+    pub const ALL: [Method; 49] = [
         Method::Hello,
         Method::Auth,
         Method::PolicyCommit,
@@ -118,6 +119,7 @@ impl Method {
         Method::IntentResolve,
         Method::IntentList,
         Method::MemberReset,
+        Method::MemberRelease,
         Method::PlacementChange,
         Method::SwarmModeBegin,
         Method::SwarmModeSettle,
@@ -170,6 +172,7 @@ impl Method {
             Method::IntentResolve => "intent.resolve",
             Method::IntentList => "intent.list",
             Method::MemberReset => "member.reset",
+            Method::MemberRelease => "member.release",
             Method::PlacementChange => "placement.change",
             Method::SwarmModeBegin => "swarm.mode.begin",
             Method::SwarmModeSettle => "swarm.mode.settle",
@@ -220,7 +223,8 @@ impl Method {
             | Method::CapabilityCheck
             | Method::SwarmStatus
             | Method::SwarmModeManifest
-            | Method::DriverAvailability => Version::V0_3,
+            | Method::DriverAvailability
+            | Method::MemberRelease => Version::V0_3,
             _ => Version::V0_1,
         }
     }
@@ -269,6 +273,7 @@ impl Method {
             Method::DriverAttach => role == ClientRole::Driver,
             // SPEC §14.15, `availability.json` `x-methods`.
             Method::DriverAvailability => role == ClientRole::Driver,
+            Method::MemberRelease => role == ClientRole::Operator,
             // SPEC §14.6–§14.7, `lifecycle.json` `x-methods`.
             Method::MemberSpawn | Method::DriverIntents | Method::DriverIntentReport => {
                 role == ClientRole::Driver
@@ -688,6 +693,7 @@ pub enum Params {
     IntentResolve(lifecycle::IntentResolveParams),
     IntentList(lifecycle::IntentListParams),
     MemberReset(lifecycle::MemberResetParams),
+    MemberRelease(availability::MemberReleaseParams),
     PlacementChange(Box<lifecycle::PlacementChangeParams>),
     SwarmModeBegin(Box<authority::SwarmModeBeginParams>),
     SwarmModeSettle(authority::SwarmModeSettleParams),
@@ -737,6 +743,7 @@ impl Params {
             Params::DriverIntents(p) => Named::Swarm(p.swarm_id.0),
             Params::IntentList(p) => Named::Swarm(p.swarm_id.0),
             Params::MemberReset(p) => Named::Swarm(p.swarm_id.0),
+            Params::MemberRelease(p) => Named::Swarm(p.swarm_id.0),
             Params::PlacementChange(p) => Named::Swarm(p.swarm_id.0),
             Params::SwarmModeBegin(p) => Named::Swarm(p.swarm_id.0),
             Params::SwarmHandbackGet(p) => Named::Swarm(p.swarm_id.0),
@@ -822,6 +829,7 @@ pub fn parse_params(method: Method, params: Object) -> Result<Params, KernelErro
         Method::IntentResolve => Params::IntentResolve(typed(params)?),
         Method::IntentList => Params::IntentList(typed_checked(params)?),
         Method::MemberReset => Params::MemberReset(typed(params)?),
+        Method::MemberRelease => Params::MemberRelease(typed(params)?),
         Method::PlacementChange => Params::PlacementChange(Box::new(typed_checked(params)?)),
         Method::SwarmModeBegin => Params::SwarmModeBegin(Box::new(typed_checked(params)?)),
         Method::SwarmModeSettle => Params::SwarmModeSettle(typed_checked(params)?),
