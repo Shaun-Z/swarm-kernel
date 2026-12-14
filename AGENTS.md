@@ -24,6 +24,7 @@ Planned crates (transport, binary, and the single platform crate that may use `u
 
 - The exact toolchain version and components are pinned in `kernel/rust-toolchain.toml`. It lists no targets, so building from source fetches only the host's standard library. Edition 2024; `rust-version` (MSRV) equals the pinned version; `Cargo.lock` is committed.
 - Install: rustup at user level (`~/.rustup`, `~/.cargo`), then run `rustup toolchain install` from `kernel/` to install the pinned version and components. Developers who run cross checks also add the targets listed under Commands. Shells need `. "$HOME/.cargo/env"` (rustup was installed without editing shell profiles).
+- Cross-building for the agent host (optional): on the second build host, `rustup target add aarch64-unknown-linux-gnu` for the pinned toolchain and the Arm GNU Toolchain 12.2.Rel1 (`aarch64-none-linux-gnu`, GCC 12.2.1, glibc 2.36) as C compiler, linker and sysroot. Its glibc must not be newer than the one on the agent host (2.36). The setup script fixes the SHA-256 of the archive. Changing this toolchain needs the human's approval.
 - Bumping the toolchain is a reviewed change that updates `rust-toolchain.toml` and `rust-version` together and passes every command below.
 - Installing other toolchains or system packages (cross C compilers, zig, qemu, wine) needs the human's approval.
 
@@ -49,19 +50,23 @@ All four must pass after the final edit of any kernel change. Cross checks of cr
 ## Shared host limits
 
 - The agent host is a shared Raspberry Pi (aarch64, 16 KiB pages, little free memory). `kernel/.cargo/config.toml` caps builds at 2 parallel jobs. Do not override it with `-j` or `CARGO_BUILD_JOBS` on this host. CI may raise it.
-- Iterate with `cargo check` and focused tests (`cargo test -p <crate> <filter>`). Announce long or release builds to the other members first; one target directory (`kernel/target/`) is shared and Cargo serializes concurrent builds on its lock.
+- Compile on this host only when there is no other way; use the second build host. If you must, iterate with `cargo check` and focused tests (`cargo test -p <crate> <filter>`). Announce long or release builds to the other members first; one target directory (`kernel/target/`) is shared and Cargo serializes concurrent builds on its lock.
 
 ## Second build host (x86_64)
 
-The human provides a second, much faster Linux machine for kernel builds and tests. Its login, directory layout and limits are in the swarm's instructions, not in this repository. It is optional: without it, everything runs on the agent host.
+The human provides a second, much faster Linux machine for kernel builds and tests. Its login, directory layout and limits are in the swarm's instructions, not in this repository. It is optional: without it, everything runs on the agent host. The scripts for cross-building are in the swarm's state directory (`tools/kernel-cross/`).
 
 | Check | Where |
 |-------|-------|
-| Format, lint, focused tests, controls with old code, deliberate faults, repeated runs, the workspace suite while developing | Second host. Counts as a gate result |
-| Workspace suite, `e2e` and `durability` on the disk, once on the final tree of a merge | Agent host (aarch64) |
-| Release build of the binary that the plugin pins | Agent host |
-| Plugin type check, `npm test` and every test file that starts a real kernel from the plugin | Agent host |
+| Format, lint (also with `--target aarch64-unknown-linux-gnu`), focused tests, controls with old code, deliberate faults, repeated runs, the workspace suite while developing | Second host (x86_64). Counts as a gate result |
+| Compiling the workspace tests and the release binary that the plugin pins, for aarch64 | Second host, cross-compiled |
+| Running all these test binaries, with `e2e` and `durability` on the disk, once on the final tree of a merge | Agent host (aarch64) |
+| Plugin type check, `npm test` and every test file that starts a real kernel from the plugin | Agent host, with the cross-built binary |
 
+- A cross-built run counts only if the source and target directories have the same absolute path on both hosts (the tests contain it), the Git tree and the SHA-256 of every binary match on both, and every test binary reports a result. A focused run is never a gate result.
+- Doc tests cannot be carried over. None exist; the build stops if one is added.
+- Building needs no slot on the agent host. Fetching the binaries (about 0.7 GB) and running them does. Copying large files to the agent host or deleting them there uses its slot like a build: it stalls the SD card and spoils running tests.
+- Pin a binary only with the script that checks its tree and hash, never by hand.
 - Compare the tree hash on both hosts before a run. Report host, target, toolchain version and tree hash with each result.
 - Build with `CARGO_BUILD_JOBS=16` there; the limit of 2 jobs is for the agent host only.
 - A test that fails on one host only is a finding. Do not repeat it until it passes.
@@ -88,11 +93,12 @@ Report every platform at one of these levels, with the evidence:
 | Level | Meaning |
 |-------|---------|
 | Tested | Format, lint and the full test suite ran on that OS and architecture. |
+| Cross-compiled, tested | Format and lint ran on another architecture; the full test suite was cross-compiled and ran on that OS and architecture. |
 | Checked | `cargo check` and `cargo clippy` passed for that target. |
 | Built | A binary was linked for that target, not run. |
 | Unverified | None of the above. |
 
-Only `aarch64-unknown-linux-gnu` can reach Tested on the agent host. A full run on the second build host is evidence for `x86_64-unknown-linux-gnu` and never for aarch64. Never describe a platform above the level its evidence supports.
+On the agent host, `aarch64-unknown-linux-gnu` reaches Tested with a native build and "Cross-compiled, tested" with binaries from the second build host. Name the cross compiler in the evidence. A full run on the second build host is evidence for `x86_64-unknown-linux-gnu` and never for aarch64. Never describe a platform above the level its evidence supports.
 
 CI (`.github/workflows/kernel.yml`, once the human enables it) counts as evidence only for the targets its jobs ran: a passing `test` job is Tested for that runner's target, a passing `cross-check` job is Checked for its `--target`. Cite the run. A skipped, cancelled or failed job is no evidence, and no runner implies anything about targets it did not run.
 

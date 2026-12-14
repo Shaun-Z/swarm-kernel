@@ -713,7 +713,7 @@ The human chose the recommended option (1) for Q1a, Q1b and Q2 on 2026-12-12 (AD
 - From then on the older binary refuses this ledger and changes nothing in it (`ledger_newer` in the panel). There is no command that changes it back. Setting the old pin again is therefore not a way back; the way back for a Swarm is the hand-back above, with the new binary.
 - `swarm show`, `swarm receipt show` and `swarm downgrade prepare` only read. With the new binary they refuse a ledger that is still at schema 12 (`ledger_older`) and name the command that would change it. To stay with the old binary, run every command with the old binary.
 - To be able to return to the old binary, stop the kernel and copy the whole kernel home before the first command of the new binary, with the same permissions: it holds tokens. The copy is usable only as long as no Swarm has worked with the new kernel. Everything that happened after the copy is missing in it, and a message that is still waiting in the copy would be delivered a second time.
-- The trial with a throwaway Swarm uses the old pin and its own kernel home.
+- The trial with a throwaway Swarm uses the new binary and a fresh kernel home of its own, so no ledger has to change its schema. (Earlier plan: the old pin. Changed because member outages need the new kernel.)
 
 **Never automatic.** If the kernel is unreachable, the Swarm refuses new work and says so. It does not fall back to Paseo.
 
