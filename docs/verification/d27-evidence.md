@@ -67,6 +67,11 @@ Each of #1–#16 occurred once across those sessions. #17 and the two refused ma
 
 - **D2-7b.** Remote build host (x86_64), Node 20.20.2, base `ab170c7` plus `3a217260`. Typecheck clean, 187 focused tests and four real-kernel hand-back cases passed. All five deliberate faults were caught. Verifier patch `df253114`.
 - **D2-7d.** Remote build host (x86_64), Node 20.20.2, combined verification tree `aefa56ad`. Typecheck clean, 164 focused tests and all three selected real-kernel cases passed. Eight deliberate faults were caught. The real-kernel control failed at the second-switch Feed assertion when a placeholder replaced the historical recipient session. Verifier patch `9f0b3f55`.
+- **D2-7c.** Remote build host (x86_64), Node 20.20.2, Rust 1.100.1 and the pinned kernel. Typecheck clean, 249 focused tests and both independent real-kernel cases passed on `f531448f` (verifier patch `e603de35`). All 12 cases in `runtime.e2e.test.ts` passed in the preceding run on the same product tree. One Apply sufficed after Stop All. An edit before kernel commit produced `definition_changed` and `baseline_missing`. Restoring the bytes removed the former and a fresh Apply cleared the latter. The pre-Apply digest, unchecked edit, and mismatched recovery digest controls each failed at their intended assertion after the unchanged case passed.
 
 ### Full run by `lead` on the agent host (tree `5b297236`)
 - D2-7b, D2-7d, the verifier's tests and the changed ATK-041 test together: types **PASS**, real kernel **100 passed (100)** in 12 files, full `npm test` in memory **3461 passed, 125 skipped (3586)**. No failure and no repeat.
+
+### Full run by `lead` on the agent host, D2-7c
+- First verifier patch (tree `cb91439c`): types **PASS**, real kernel **100 passed, 1 failed (101)** in 12 files, full `npm test` in memory **3466 passed, 126 skipped (3592)**. The failure was the verifier's first version of its test, which expected trust in the baseline after an edit. It was replaced.
+- Final verifier patch (tree `4513f140`, only that test file differs): types **PASS**, the replaced file with the real kernel **2 passed (2)**.
