@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use swarm_kernel_core::authz::{Action, authorize};
+use swarm_kernel_core::deadline::passed;
 use swarm_kernel_core::delivery::{
     DeliveryEvent, DeliveryState, DeliveryStatus, DriverTraits, ReportContext, ReportGate,
     gate_report, transition,
@@ -78,7 +79,8 @@ struct SwarmView {
     in_run: BTreeSet<SessionId>,
     /// Lease service order per recipient: sender → position (higher is more recent).
     lanes: BTreeMap<MemberId, BTreeMap<MemberId, u64>>,
-    /// Indexes into `pending` skipped in this call because they can never fit.
+    /// Indexes into `pending` skipped in this call: they can never fit, are outside a
+    /// drain's manifest, or reached their deadline.
     skipped: BTreeSet<usize>,
 }
 
@@ -568,6 +570,14 @@ impl<S: Store> Service<S> {
                 if !frozen.contains(&d.delivery_id.to_string()) {
                     skipped.insert(i);
                 }
+            }
+        }
+        // A delivery whose time is over goes to nobody, also before the timer pass has
+        // settled it (SPEC §7.1). Until then it stays at the head of its pair.
+        let now = self.wall_now();
+        for (i, d) in pending.iter().enumerate() {
+            if d.status.state == DeliveryState::Queued && passed(now, d.expires_at) {
+                skipped.insert(i);
             }
         }
         Ok(Some(SwarmView {
