@@ -1,0 +1,282 @@
+{
+  "id": "availability-requeued-probe-at-hard-end",
+  "spec_section": "7.1, 8, 14.15",
+  "applies_to": "kernel",
+  "description": "Requeueing a held uncertain delivery at its hard end succeeds, but it stays ineligible and retains its FIFO position until the deadline tick restores uncertain. No probe opens for it.",
+  "input": {
+    "fixture": {
+      "clock": {
+        "now_utc_ms": 1700000000000
+      },
+      "policy": {
+        "format": 1,
+        "orchestrator_member_id": "lead",
+        "roles": [
+          {
+            "role_id": "worker",
+            "grants": [
+              {
+                "capability": "team.message",
+                "scope": "*"
+              }
+            ]
+          }
+        ],
+        "members": [
+          {
+            "member_id": "lead",
+            "role_id": "worker",
+            "provider": "codex"
+          },
+          {
+            "member_id": "alice",
+            "role_id": "worker",
+            "provider": "codex"
+          }
+        ],
+        "concurrency": {
+          "per_provider": {},
+          "expiry_minutes": 30
+        }
+      },
+      "authority": {
+        "swarm_0123456789ABCDEFGHJKMNPQRS": {
+          "authority": "kernel",
+          "native_mode": "off",
+          "mode_revision": 1
+        }
+      },
+      "principals": {
+        "operator": {
+          "kind": "operator",
+          "id": "op_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ],
+          "capabilities": [
+            "availability"
+          ]
+        },
+        "driver": {
+          "kind": "driver",
+          "id": "drv_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ],
+          "capabilities": [
+            "ack",
+            "availability"
+          ]
+        }
+      },
+      "passphrases": [
+        "operator"
+      ],
+      "grants": [
+        {
+          "operator": "operator",
+          "kind": "operation",
+          "method": "delivery.resolve",
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "operation_id": "op-requeue",
+          "request": {
+            "method": "delivery.resolve",
+            "params": {
+              "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+              "delivery_id": "dlv_0123456789ABCDEFGHJKMNPQRS",
+              "operation_id": "op-requeue",
+              "action": "requeue",
+              "accept_duplicate": true
+            }
+          }
+        }
+      ],
+      "sessions": [
+        {
+          "session_id": "sess_0123456789ABCDEFGHJKMNPQRS",
+          "member_id": "alice",
+          "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS",
+          "epoch": 1
+        }
+      ],
+      "availability": {
+        "alice": {
+          "state": "probing",
+          "reason": "network",
+          "epoch": 1,
+          "probe": null
+        }
+      },
+      "messages": [
+        {
+          "message_id": {
+            "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+            "origin_node": "node_0123456789ABCDEFGHJKMNPQRS",
+            "origin_seq": 1
+          },
+          "thread_id": "test",
+          "summary": "1",
+          "body": "Fixture",
+          "from_member_id": "lead",
+          "to_member_id": "alice",
+          "admitted_at_utc_ms": 1699913600000
+        },
+        {
+          "message_id": {
+            "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+            "origin_node": "node_0123456789ABCDEFGHJKMNPQRS",
+            "origin_seq": 2
+          },
+          "thread_id": "test",
+          "summary": "2",
+          "body": "Fixture",
+          "from_member_id": "lead",
+          "to_member_id": "alice",
+          "admitted_at_utc_ms": 1699913660000
+        }
+      ],
+      "deliveries": [
+        {
+          "delivery_id": "dlv_0123456789ABCDEFGHJKMNPQRS",
+          "message_id": {
+            "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+            "origin_node": "node_0123456789ABCDEFGHJKMNPQRS",
+            "origin_seq": 1
+          },
+          "state": "uncertain",
+          "outcome_unknown": true,
+          "lease_epoch": 1,
+          "lease_open": false,
+          "expires_at_utc_ms": 1700000000000,
+          "hard_end_ms": 1700000000000,
+          "held_remaining_ms": 60000
+        },
+        {
+          "delivery_id": "dlv_1123456789ABCDEFGHJKMNPQRS",
+          "message_id": {
+            "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+            "origin_node": "node_0123456789ABCDEFGHJKMNPQRS",
+            "origin_seq": 2
+          },
+          "state": "queued",
+          "outcome_unknown": false,
+          "lease_epoch": 0,
+          "lease_open": false,
+          "expires_at_utc_ms": 1700000060000,
+          "hard_end_ms": 1700000060000,
+          "held_remaining_ms": 60000
+        }
+      ]
+    },
+    "steps": [
+      {
+        "name": "attach",
+        "connection": "w",
+        "caller": "driver",
+        "method": "driver.attach",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "worker_generation": 1,
+          "expected_mode_revision": 1,
+          "operation_id": "op-attach"
+        }
+      },
+      {
+        "name": "requeue-at-hard-end",
+        "caller": "operator",
+        "method": "delivery.resolve",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "delivery_id": "dlv_0123456789ABCDEFGHJKMNPQRS",
+          "operation_id": "op-requeue",
+          "action": "requeue",
+          "accept_duplicate": true
+        }
+      },
+      {
+        "name": "before-timer",
+        "connection": "w",
+        "caller": "driver",
+        "method": "driver.lease",
+        "params": {}
+      },
+      {
+        "name": "timer",
+        "tick": true
+      },
+      {
+        "name": "after-timer",
+        "connection": "w",
+        "caller": "driver",
+        "method": "driver.lease",
+        "params": {}
+      }
+    ]
+  },
+  "expected": {
+    "step_expectations": [
+      {
+        "name": "requeue-at-hard-end",
+        "result": {
+          "state": "queued"
+        },
+        "delivery_states": {
+          "dlv_0123456789ABCDEFGHJKMNPQRS": {
+            "state": "queued",
+            "lease_epoch": 1,
+            "expires_at_ms": 1700000000000,
+            "hard_end_ms": 1700000000000
+          }
+        }
+      },
+      {
+        "name": "before-timer",
+        "leases": [],
+        "delivery_states": {
+          "dlv_0123456789ABCDEFGHJKMNPQRS": {
+            "state": "queued",
+            "lease_epoch": 1,
+            "expires_at_ms": 1700000000000,
+            "hard_end_ms": 1700000000000
+          },
+          "dlv_1123456789ABCDEFGHJKMNPQRS": {
+            "state": "queued",
+            "lease_epoch": 0
+          }
+        },
+        "availability": {
+          "alice": {
+            "state": "probing",
+            "probe": null
+          }
+        }
+      },
+      {
+        "name": "timer",
+        "delivery_states": {
+          "dlv_0123456789ABCDEFGHJKMNPQRS": {
+            "state": "uncertain",
+            "lease_epoch": 1,
+            "expires_at_ms": 1700000000000,
+            "hard_end_ms": 1700000000000
+          }
+        }
+      },
+      {
+        "name": "after-timer",
+        "leases": [
+          "dlv_1123456789ABCDEFGHJKMNPQRS"
+        ],
+        "availability": {
+          "alice": {
+            "state": "probing",
+            "probe": "dlv_1123456789ABCDEFGHJKMNPQRS"
+          }
+        }
+      }
+    ],
+    "audit_counts": {
+      "delivery.deadline": 1
+    }
+  }
+}
