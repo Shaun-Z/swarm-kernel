@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use serde_json::{Map, Value, json};
+use swarm_kernel_core::availability::Hold;
 use swarm_kernel_core::delivery::{DeliveryState, DeliveryStatus};
 use swarm_kernel_core::ids::{
     DeliveryId, DriverId, Epoch, MessageId, NodeId, ObserverId, OperatorId, ProjectId, Seq,
@@ -108,6 +109,19 @@ fn list<'a>(v: &'a Value, key: &str) -> &'a [Value] {
 
 pub fn parse<T: std::str::FromStr>(t: &str) -> Result<T, String> {
     t.parse().map_err(|_| format!("bad identifier `{t}`"))
+}
+
+/// `hard_end_ms` and `held_remaining_ms` of a fixture delivery (SPEC §14.15).
+fn hold(d: &Value) -> Result<Option<Hold>, String> {
+    let get = |key: &str| d.get(key).map(|_| uint(d, key)).transpose();
+    match (get("hard_end_ms")?, get("held_remaining_ms")?) {
+        (None, None) => Ok(None),
+        (Some(end), remaining_ms) => Ok(Some(Hold {
+            hard_end: WallMs(end),
+            remaining_ms,
+        })),
+        (None, Some(_)) => Err("fixture: held_remaining_ms without hard_end_ms".into()),
+    }
 }
 
 fn message_id(v: &Value) -> Result<MessageId, String> {
@@ -474,6 +488,7 @@ impl<S: FixtureStore> Harness<S> {
                         lease_holder: holder,
                         admission_order: 0, // assigned by seed_message
                         expires_at: WallMs(uint(d, "expires_at_utc_ms")?),
+                        hold: hold(d)?,
                     }
                 }
                 None => DeliveryRecord {
@@ -493,6 +508,7 @@ impl<S: FixtureStore> Harness<S> {
                     }),
                     admission_order: 0, // assigned by seed_message
                     expires_at: WallMs(admitted_at.0.saturating_add(1_800_000)),
+                    hold: None,
                 },
             };
             let bytes = serde_json::to_vec(&content).map_err(|e| e.to_string())?;

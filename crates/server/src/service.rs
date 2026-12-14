@@ -751,12 +751,14 @@ impl<S: Store> Service<S> {
         if t.next == record.status {
             return Ok(None);
         }
+        let deadline = self.deadline_after(record, t.next.state)?;
         Ok(Some(TransitionWrite {
             delivery_id: record.delivery_id,
             expected: record.status,
             expected_lease: record.lease_epoch,
             next: t.next,
             lease: None,
+            deadline,
             audit: audit_event,
             at: self.wall.now(),
         }))
@@ -833,10 +835,21 @@ impl<S: Store> Service<S> {
     }
 
     /// Marks `delivery.available` pending for the driver of the recipient's session.
+    /// Not for a recipient that cannot get a message now (SPEC §14.15).
     pub(crate) fn mark_available(&mut self, delivery: &DeliveryRecord) -> Result<(), KernelError> {
-        let swarm = delivery.message_id.swarm;
-        if let Some(session) = self.store.current_session(&swarm, &delivery.recipient)? {
-            self.mark_available_for(session.driver, &swarm);
+        self.mark_member(&delivery.message_id.swarm, &delivery.recipient)
+    }
+
+    pub(crate) fn mark_member(
+        &mut self,
+        swarm: &SwarmId,
+        member: &MemberId,
+    ) -> Result<(), KernelError> {
+        if self.is_blocked(swarm, member)? {
+            return Ok(());
+        }
+        if let Some(session) = self.store.current_session(swarm, member)? {
+            self.mark_available_for(session.driver, swarm);
         }
         Ok(())
     }
@@ -930,7 +943,9 @@ impl<S: Store> Service<S> {
                 // The lease already ended another way: the timer is spent.
                 Ok(None) => true,
                 Ok(Some(w)) => {
-                    let ok = self.store.apply(std::slice::from_ref(&w), None).is_ok();
+                    let ok = self
+                        .commit_transitions(std::slice::from_ref(&w), Vec::new(), None)
+                        .is_ok();
                     if ok {
                         lapsed.insert(id);
                         events.extend(self.committed_events(std::slice::from_ref(&w))?);
@@ -964,7 +979,10 @@ impl<S: Store> Service<S> {
             if let Some(w) = self.plan(&d, DeliveryEvent::Deadline, holder_traits(&d), note)? {
                 // Deadlines are re-derived from the store each tick, so a failed
                 // write is simply tried again.
-                if self.store.apply(std::slice::from_ref(&w), None).is_ok() {
+                if self
+                    .commit_transitions(std::slice::from_ref(&w), Vec::new(), None)
+                    .is_ok()
+                {
                     events.extend(self.committed_events(std::slice::from_ref(&w))?);
                 }
             }

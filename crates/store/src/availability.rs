@@ -2,9 +2,9 @@
 
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 use swarm_kernel_core::availability::{
-    AvailabilityRecord, AvailabilityStore, AvailabilityWrite, ReportRef,
+    AvailabilityRecord, AvailabilityStore, AvailabilityWrite, Deadline, ReportRef,
 };
-use swarm_kernel_core::ids::{MemberId, SwarmId};
+use swarm_kernel_core::ids::{DeliveryId, MemberId, SwarmId};
 use swarm_kernel_core::traits::{StoreError, WallMs};
 
 use crate::codec::{corrupt, int, parse, sql_err, uint};
@@ -82,12 +82,35 @@ fn list(
         .collect()
 }
 
+/// Stores the deadline of one delivery.
+pub(crate) fn set_deadline(
+    tx: &Transaction<'_>,
+    delivery: &DeliveryId,
+    d: &Deadline,
+) -> Result<(), StoreError> {
+    if !d.is_consistent() {
+        return Err(StoreError::Conflict);
+    }
+    let remaining = d.hold.and_then(|h| h.remaining_ms);
+    tx.execute(
+        "UPDATE deliveries SET expires_at = ?2, held_remaining = ?3, hard_end = ?4
+         WHERE delivery_id = ?1",
+        params![
+            delivery.to_string(),
+            int(d.expires_at.0)?,
+            remaining.map(int).transpose()?,
+            d.hold.map(|h| int(h.hard_end.0)).transpose()?,
+        ],
+    )
+    .map_err(|e| sql_err(&e))
+    .map(drop)
+}
+
 /// Applies `writes` inside a caller's transaction, each as a compare-and-set on the
-/// whole record, with their audit events.
+/// whole record and on the deadlines it changes, with their audit events.
 pub(crate) fn write_in(
     tx: &Transaction<'_>,
     writes: &[AvailabilityWrite],
-    at: WallMs,
 ) -> Result<(), StoreError> {
     for w in writes {
         if read(tx, &w.swarm, &w.member)? != w.expected {
@@ -125,9 +148,16 @@ pub(crate) fn write_in(
             ),
         }
         .map_err(|e| sql_err(&e))?;
+        for d in &w.deadlines {
+            let stored = crate::delivery_by_id(tx, &d.delivery)?.ok_or(StoreError::Conflict)?;
+            if stored.deadline() != d.expected {
+                return Err(StoreError::Conflict);
+            }
+            set_deadline(tx, &d.delivery, &d.next)?;
+        }
         for event in &w.audit {
             let ctx = AuditCtx {
-                at,
+                at: w.at,
                 swarm: Some(&w.swarm),
                 delivery: None,
             };
@@ -168,16 +198,12 @@ impl AvailabilityStore for SqliteStore {
         })
     }
 
-    fn write_availability(
-        &mut self,
-        write: AvailabilityWrite,
-        at: WallMs,
-    ) -> Result<(), StoreError> {
+    fn write_availability(&mut self, write: AvailabilityWrite) -> Result<(), StoreError> {
         self.write(
             points::AVAILABILITY,
             points::AVAILABILITY_COMMIT,
             |tx, faults| {
-                write_in(tx, std::slice::from_ref(&write), at)?;
+                write_in(tx, std::slice::from_ref(&write))?;
                 faults.check(points::AVAILABILITY_AFTER_ROW)?;
                 Ok(())
             },

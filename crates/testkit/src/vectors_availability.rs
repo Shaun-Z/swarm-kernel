@@ -69,16 +69,15 @@ pub(crate) fn seed<S: FixtureStore>(h: &mut Harness<S>, fixture: &Value) -> R {
         let next = record(swarm, member.clone(), now, v)?;
         h.service
             .store_mut()
-            .write_availability(
-                AvailabilityWrite {
-                    swarm,
-                    member,
-                    expected: None,
-                    next: Some(next),
-                    audit: Vec::new(),
-                },
-                now,
-            )
+            .write_availability(AvailabilityWrite {
+                swarm,
+                member,
+                expected: None,
+                next: Some(next),
+                deadlines: Vec::new(),
+                audit: Vec::new(),
+                at: now,
+            })
             .map_err(|e| format!("fixture availability {key}: {e}"))?;
     }
     Ok(())

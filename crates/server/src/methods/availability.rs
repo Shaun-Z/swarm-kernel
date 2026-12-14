@@ -5,14 +5,18 @@
 //! The service decides every change and hands it to the store as a compare-and-set,
 //! in the transaction of its cause, so no cause commits without it.
 
+use std::collections::BTreeSet;
+
 use swarm_kernel_core::availability::{
-    AvailabilityRecord, AvailabilityState, AvailabilityWrite, AvailableCause, OutageReport,
-    OutageState, ProbingCause, ReportRef,
+    AvailabilityRecord, AvailabilityState, AvailabilityWrite, AvailableCause, Deadline,
+    DeadlineWrite, OutageReport, OutageState, ProbingCause, ReportRef,
 };
 use swarm_kernel_core::delivery::DeliveryState;
 use swarm_kernel_core::error::{KernelError, Reason};
 use swarm_kernel_core::ids::{MemberId, SwarmId};
-use swarm_kernel_core::traits::{AuditEvent, WallMs};
+use swarm_kernel_core::traits::{
+    AuditEvent, DeliveryRecord, OperationRecord, QueueLimits, TransitionWrite, WallMs,
+};
 use swarm_kernel_proto::availability::{
     DriverAvailabilityParams, DriverAvailabilityResult, ReportedState,
 };
@@ -31,6 +35,11 @@ fn result(state: AvailabilityState, duplicate: bool) -> Outcome {
     Ok((result, Vec::new()))
 }
 
+/// The states in which the delivery of a probe ends it without an `idle` session.
+const fn ends_probe(state: DeliveryState) -> bool {
+    matches!(state, DeliveryState::Queued | DeliveryState::Failed)
+}
+
 fn probing_event(r: &AvailabilityRecord, cause: ProbingCause) -> AuditEvent {
     audit(
         "member.probing",
@@ -38,11 +47,13 @@ fn probing_event(r: &AvailabilityRecord, cause: ProbingCause) -> AuditEvent {
     )
 }
 
-/// The change of `previous` to `next`, which is `probing` for `cause`.
+/// The change of `previous` to `next`, which is `probing` for `cause`. It moves no
+/// deadline.
 fn to_probing(
     previous: AvailabilityRecord,
     next: AvailabilityRecord,
     cause: ProbingCause,
+    at: WallMs,
 ) -> AvailabilityWrite {
     AvailabilityWrite {
         swarm: next.swarm,
@@ -50,23 +61,22 @@ fn to_probing(
         audit: vec![probing_event(&next, cause)],
         expected: Some(previous),
         next: Some(next),
+        deadlines: Vec::new(),
+        at,
     }
 }
 
-/// The end of `record`: its member is `available`.
-fn ended(record: AvailabilityRecord, cause: AvailableCause) -> AvailabilityWrite {
+/// `record` with no probe open: the next lease may give one more.
+fn probe_closed(record: AvailabilityRecord, at: WallMs) -> AvailabilityWrite {
+    let next = record.probing();
     AvailabilityWrite {
-        swarm: record.swarm,
-        member: record.member.clone(),
-        audit: vec![audit(
-            "member.available",
-            format!(
-                "member {} epoch {} cause {cause}",
-                record.member, record.epoch
-            ),
-        )],
+        swarm: next.swarm,
+        member: next.member.clone(),
         expected: Some(record),
-        next: None,
+        next: Some(next),
+        deadlines: Vec::new(),
+        audit: Vec::new(),
+        at,
     }
 }
 
@@ -105,9 +115,10 @@ impl<S: Store> Service<S> {
             ReportedState::Available => {
                 // Nothing to end: no write and no audit event.
                 if let Some(r) = previous {
-                    self.store
-                        .write_availability(ended(r, AvailableCause::Turn), now)?;
+                    let write = self.ended(r, AvailableCause::Turn)?;
+                    self.store.write_availability(write.clone())?;
                     self.committed()?;
+                    self.mark_leasable(&[write]);
                 }
                 result(AvailabilityState::Available, false)
             }
@@ -136,7 +147,19 @@ impl<S: Store> Service<S> {
                         at: now,
                     },
                 );
-                let held = self.queued_for(&swarm, &session.member)?;
+                let queued =
+                    self.deliveries_to(&swarm, &session.member, &[DeliveryState::Queued])?;
+                let held = queued.len();
+                let mut deadlines = Vec::new();
+                for d in queued {
+                    if let Some(next) = self.hold(&d)? {
+                        deadlines.push(DeadlineWrite {
+                            delivery: d.delivery_id,
+                            expected: d.deadline(),
+                            next,
+                        });
+                    }
+                }
                 let mut events = vec![audit(
                     "member.unavailable",
                     format!(
@@ -150,29 +173,216 @@ impl<S: Store> Service<S> {
                 if state == OutageState::Probing {
                     events.push(probing_event(&next, ProbingCause::Time));
                 }
-                self.store.write_availability(
-                    AvailabilityWrite {
-                        swarm,
-                        member: session.member,
-                        expected: previous,
-                        next: Some(next),
-                        audit: events,
-                    },
-                    now,
-                )?;
+                let write = AvailabilityWrite {
+                    swarm,
+                    member: session.member,
+                    expected: previous,
+                    next: Some(next),
+                    deadlines,
+                    audit: events,
+                    at: now,
+                };
+                self.store.write_availability(write.clone())?;
                 // Only a stored change costs a call. It does so also when the answer
                 // is lost after the commit: the retry is then a repeat.
                 let _ = self.report_budget.take(CheckRate::AVAILABILITY, key, mono);
                 self.committed()?;
+                self.mark_leasable(&[write]);
                 result(state.into(), false)
             }
         }
     }
 
-    /// The number of `queued` deliveries to `member`.
-    fn queued_for(&self, swarm: &SwarmId, member: &MemberId) -> Result<usize, KernelError> {
-        let queued = self.store.deliveries_in(swarm, &[DeliveryState::Queued])?;
-        Ok(queued.iter().filter(|d| d.recipient == *member).count())
+    /// The deliveries to `member` in `states`, in admission order.
+    fn deliveries_to(
+        &self,
+        swarm: &SwarmId,
+        member: &MemberId,
+        states: &[DeliveryState],
+    ) -> Result<Vec<DeliveryRecord>, KernelError> {
+        let mut found = self.store.deliveries_in(swarm, states)?;
+        found.retain(|d| d.recipient == *member);
+        Ok(found)
+    }
+
+    // ------------------------------------------------------------ deadlines
+
+    /// The deadline of `d` while its recipient cannot work; `None` when nothing
+    /// changes.
+    fn hold(&self, d: &DeliveryRecord) -> Result<Option<Deadline>, KernelError> {
+        if d.deadline().is_held() {
+            return Ok(None);
+        }
+        let admitted_at = self
+            .store
+            .admitted_at(&d.message_id)?
+            .ok_or(KernelError::CorruptStore)?;
+        Ok(d.deadline().held(admitted_at, self.wall_now()))
+    }
+
+    /// The new deadline of `d` when it moves to `next`: it is held when it returns to
+    /// the queue of a member that cannot work.
+    pub(crate) fn deadline_after(
+        &self,
+        d: &DeliveryRecord,
+        next: DeliveryState,
+    ) -> Result<Option<Deadline>, KernelError> {
+        if next != DeliveryState::Queued
+            || d.status.state == DeliveryState::Queued
+            || self
+                .store
+                .availability(&d.message_id.swarm, &d.recipient)?
+                .is_none()
+        {
+            return Ok(None);
+        }
+        self.hold(d)
+    }
+
+    /// The end of `record`: its member is `available`, and the time of its held
+    /// deliveries runs again.
+    fn ended(
+        &self,
+        record: AvailabilityRecord,
+        cause: AvailableCause,
+    ) -> Result<AvailabilityWrite, KernelError> {
+        let now = self.wall_now();
+        let open = QueueLimits::OCCUPYING;
+        let deadlines = self
+            .deliveries_to(&record.swarm, &record.member, &open)?
+            .iter()
+            .filter_map(|d| {
+                Some(DeadlineWrite {
+                    delivery: d.delivery_id,
+                    expected: d.deadline(),
+                    next: d.deadline().released(now)?,
+                })
+            })
+            .collect();
+        Ok(AvailabilityWrite {
+            swarm: record.swarm,
+            member: record.member.clone(),
+            audit: vec![audit(
+                "member.available",
+                format!(
+                    "member {} epoch {} cause {cause}",
+                    record.member, record.epoch
+                ),
+            )],
+            expected: Some(record),
+            next: None,
+            deadlines,
+            at: now,
+        })
+    }
+
+    // ------------------------------------------------------------ the probe
+
+    /// Whether `member` cannot get a delivery now.
+    pub(crate) fn is_blocked(
+        &self,
+        swarm: &SwarmId,
+        member: &MemberId,
+    ) -> Result<bool, KernelError> {
+        let record = self.store.availability(swarm, member)?;
+        Ok(record.is_some_and(|r| !r.may_lease()))
+    }
+
+    /// The open probes that the leases of `records` start.
+    pub(super) fn probes_of<'a>(
+        &self,
+        records: impl Iterator<Item = &'a DeliveryRecord>,
+    ) -> Result<Vec<AvailabilityWrite>, KernelError> {
+        let mut writes = Vec::new();
+        for d in records {
+            if let Some(r) = self.store.availability(&d.message_id.swarm, &d.recipient)? {
+                writes.push(AvailabilityWrite {
+                    swarm: r.swarm,
+                    member: r.member.clone(),
+                    next: Some(r.with_probe(d.delivery_id)),
+                    expected: Some(r),
+                    deadlines: Vec::new(),
+                    audit: Vec::new(),
+                    at: self.wall_now(),
+                });
+            }
+        }
+        Ok(writes)
+    }
+
+    /// The probes that end because `writes` takes their delivery back to `queued` or
+    /// to `failed`.
+    fn probes_closed_by(
+        &self,
+        writes: &[TransitionWrite],
+    ) -> Result<Vec<AvailabilityWrite>, KernelError> {
+        let mut closed = Vec::new();
+        for w in writes.iter().filter(|w| ends_probe(w.next.state)) {
+            let d = self.store.delivery(&w.delivery_id)?;
+            let d = d.ok_or(KernelError::CorruptStore)?;
+            let record = self.store.availability(&d.message_id.swarm, &d.recipient)?;
+            if let Some(r) = record.filter(|r| r.probe == Some(w.delivery_id)) {
+                closed.push(probe_closed(r, self.wall_now()));
+            }
+        }
+        Ok(closed)
+    }
+
+    /// The probes that end because the sessions of `idle` are idle after their
+    /// delivery left `dispatching`, with `writes` applied. Those that
+    /// [`Self::probes_closed_by`] ends are left out.
+    pub(super) fn probes_closed_by_idle(
+        &self,
+        idle: &BTreeSet<(SwarmId, MemberId)>,
+        writes: &[TransitionWrite],
+    ) -> Result<Vec<AvailabilityWrite>, KernelError> {
+        let mut closed = Vec::new();
+        for (swarm, member) in idle {
+            let Some(r) = self.store.availability(swarm, member)? else {
+                continue;
+            };
+            let Some(probe) = r.probe else {
+                continue;
+            };
+            let open = match writes.iter().find(|w| w.delivery_id == probe) {
+                Some(w) => w.next.state == DeliveryState::Dispatching || ends_probe(w.next.state),
+                // A retention pass may have removed a delivery handed off long ago.
+                None => self
+                    .store
+                    .delivery(&probe)?
+                    .is_some_and(|d| d.status.state == DeliveryState::Dispatching),
+            };
+            if !open {
+                closed.push(probe_closed(r, self.wall_now()));
+            }
+        }
+        Ok(closed)
+    }
+
+    /// Commits delivery changes with the availability changes they cause: every
+    /// transition outside a lifecycle or switch write goes through here.
+    pub(crate) fn commit_transitions(
+        &mut self,
+        writes: &[TransitionWrite],
+        mut availability: Vec<AvailabilityWrite>,
+        operation: Option<OperationRecord>,
+    ) -> Result<(), KernelError> {
+        availability.extend(self.probes_closed_by(writes)?);
+        self.store.apply(writes, &availability, operation)?;
+        self.mark_leasable(&availability);
+        Ok(())
+    }
+
+    /// `delivery.available` for the members that may get a delivery after `writes`
+    /// committed and have one waiting (SPEC §14.15). Only a hint, so a failed read
+    /// never turns a committed change into an error: the Driver also polls.
+    pub(super) fn mark_leasable(&mut self, writes: &[AvailabilityWrite]) {
+        for w in writes {
+            let waiting = self.deliveries_to(&w.swarm, &w.member, &[DeliveryState::Queued]);
+            if waiting.is_ok_and(|d| !d.is_empty()) {
+                let _ = self.mark_member(&w.swarm, &w.member);
+            }
+        }
     }
 
     // ------------------------------------------------------------ other causes
@@ -187,7 +397,7 @@ impl<S: Store> Service<S> {
     ) -> Result<Option<AvailabilityWrite>, KernelError> {
         Ok(self.store.availability(swarm, member)?.map(|r| {
             let next = r.rebound(epoch);
-            to_probing(r, next, ProbingCause::NewSession)
+            to_probing(r, next, ProbingCause::NewSession, self.wall_now())
         }))
     }
 
@@ -199,7 +409,7 @@ impl<S: Store> Service<S> {
         cause: AvailableCause,
     ) -> Result<Option<AvailabilityWrite>, KernelError> {
         let record = self.store.availability(swarm, member)?;
-        Ok(record.map(|r| ended(r, cause)))
+        record.map(|r| self.ended(r, cause)).transpose()
     }
 
     /// The end of every record of `swarm`.
@@ -209,7 +419,7 @@ impl<S: Store> Service<S> {
         cause: AvailableCause,
     ) -> Result<Vec<AvailabilityWrite>, KernelError> {
         let records = self.store.availabilities(swarm)?;
-        Ok(records.into_iter().map(|r| ended(r, cause)).collect())
+        records.into_iter().map(|r| self.ended(r, cause)).collect()
     }
 
     // ------------------------------------------------------------ timer
@@ -234,11 +444,12 @@ impl<S: Store> Service<S> {
         };
         for r in due {
             let next = r.probing();
-            let write = to_probing(r, next, ProbingCause::Time);
-            if let Err(e) = self.store.write_availability(write, now) {
-                self.notes.push(format!(
+            let write = to_probing(r, next, ProbingCause::Time, now);
+            match self.store.write_availability(write.clone()) {
+                Ok(()) => self.mark_leasable(&[write]),
+                Err(e) => self.notes.push(format!(
                     "the end of a wait was not written ({e}); retried by the timer"
-                ));
+                )),
             }
         }
     }
@@ -251,9 +462,11 @@ impl<S: Store> Service<S> {
                     member: r.member.clone(),
                     expected: Some(r),
                     next: Some(next),
+                    deadlines: Vec::new(),
                     audit: Vec::new(),
+                    at: now,
                 };
-                self.store.write_availability(write, now)?;
+                self.store.write_availability(write)?;
             }
         }
         Ok(())

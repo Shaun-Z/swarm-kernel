@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use swarm_kernel_core::authz::{Action, authorize};
+use swarm_kernel_core::availability::AvailabilityRecord;
 use swarm_kernel_core::deadline::passed;
 use swarm_kernel_core::delivery::{
     DeliveryEvent, DeliveryState, DeliveryStatus, DriverTraits, ReportContext, ReportGate,
@@ -82,6 +83,8 @@ struct SwarmView {
     /// Indexes into `pending` skipped in this call: they can never fit, are outside a
     /// drain's manifest, or reached their deadline.
     skipped: BTreeSet<usize>,
+    /// The records of members that cannot work (SPEC §14.15).
+    outages: BTreeMap<MemberId, AvailabilityRecord>,
 }
 
 impl SwarmView {
@@ -169,6 +172,15 @@ impl SwarmView {
 /// Occupancy to record per session once the request's transaction has committed.
 type OccupancyUpdates = Vec<(SessionId, Occupancy)>;
 
+/// What [`Service::plan_occupancy`] found in the entries of one request.
+struct OccupancyPlan {
+    updates: OccupancyUpdates,
+    /// The entries that are no current session of the caller.
+    stale: Vec<SessionRef>,
+    /// The members whose current session is reported `idle`.
+    idle: BTreeSet<(SwarmId, MemberId)>,
+}
+
 /// A delivery chosen for a lease, before the transaction.
 struct Grant {
     record: DeliveryRecord,
@@ -232,6 +244,7 @@ impl<S: Store> Service<S> {
                 expected_lease: record.lease_epoch,
                 next: *next,
                 lease: Some((*epoch, holder)),
+                deadline: None,
                 at: self.wall_now(),
                 audit: audit(
                     "delivery.leased",
@@ -242,7 +255,8 @@ impl<S: Store> Service<S> {
         // Lost authorization and new leases commit together, before the response.
         let all: Vec<TransitionWrite> = lost.iter().chain(writes.iter()).cloned().collect();
         if !all.is_empty() {
-            self.store.apply(&all, None)?;
+            let probes = self.probes_of(leases.iter().map(|(.., record)| record))?;
+            self.commit_transitions(&all, probes, None)?;
         }
         // Timers start with the commit, not with the response: a lease whose response
         // is lost still lapses after its TTL.
@@ -366,6 +380,11 @@ impl<S: Store> Service<S> {
                     if Some(session.driver) != driver || !v.has_slot(session) {
                         continue;
                     }
+                    // A member that cannot work, or whose one probe is open, has no
+                    // eligible delivery (SPEC §14.15).
+                    if v.outages.get(recipient).is_some_and(|r| !r.may_lease()) {
+                        continue;
+                    }
                     let lane = v.lanes.get(recipient);
                     let Some((di, d)) = heads
                         .iter()
@@ -430,6 +449,9 @@ impl<S: Store> Service<S> {
                 .or_default()
                 .insert(d.sender.clone(), served);
             v.occupied.insert(session.session_id);
+            if let Some(r) = v.outages.get_mut(&d.recipient) {
+                *r = r.with_probe(d.delivery_id);
+            }
             if let Some(slot) = v.pending.get_mut(di) {
                 slot.status =
                     DeliveryStatus::new(DeliveryState::Dispatching, d.status.outcome_unknown);
@@ -580,6 +602,12 @@ impl<S: Store> Service<S> {
                 skipped.insert(i);
             }
         }
+        let outages = self
+            .store
+            .availabilities(&swarm)?
+            .into_iter()
+            .map(|r| (r.member.clone(), r))
+            .collect();
         Ok(Some(SwarmView {
             members,
             sessions,
@@ -589,6 +617,7 @@ impl<S: Store> Service<S> {
             in_run,
             lanes,
             skipped,
+            outages,
         }))
     }
 
@@ -622,7 +651,7 @@ impl<S: Store> Service<S> {
                 let Some(w) = self.plan(&d, event, leased_traits(&d), note)? else {
                     return Ok((state(d.status)?, Vec::new()));
                 };
-                self.store.apply(std::slice::from_ref(&w), None)?;
+                self.commit_transitions(std::slice::from_ref(&w), Vec::new(), None)?;
                 if w.next.state == DeliveryState::HandedOff {
                     self.hold_after_handoff(&d)?;
                 }
@@ -681,7 +710,8 @@ impl<S: Store> Service<S> {
         &self,
         caller: &Caller,
         entries: &[SessionOccupancy],
-    ) -> Result<(OccupancyUpdates, Vec<SessionRef>), KernelError> {
+    ) -> Result<OccupancyPlan, KernelError> {
+        let mut idle = BTreeSet::new();
         let mut updates = Vec::new();
         let mut stale = Vec::new();
         for e in entries {
@@ -704,19 +734,28 @@ impl<S: Store> Service<S> {
                 _ => None,
             };
             match current {
-                Some(s) => updates.push((
-                    s.session_id,
-                    Occupancy {
-                        swarm: s.swarm,
-                        epoch: s.epoch,
-                        state: e.state,
-                        held: false,
-                    },
-                )),
+                Some(s) => {
+                    if e.state == swarm_kernel_proto::wire::OccupancyState::Idle {
+                        idle.insert((s.swarm, s.member.clone()));
+                    }
+                    updates.push((
+                        s.session_id,
+                        Occupancy {
+                            swarm: s.swarm,
+                            epoch: s.epoch,
+                            state: e.state,
+                            held: false,
+                        },
+                    ));
+                }
                 None => stale.push(e.session),
             }
         }
-        Ok((updates, stale))
+        Ok(OccupancyPlan {
+            updates,
+            stale,
+            idle,
+        })
     }
 
     fn apply_occupancy(&mut self, updates: OccupancyUpdates) {
@@ -736,7 +775,7 @@ impl<S: Store> Service<S> {
         caller: &Caller,
         p: DriverReconcileParams,
     ) -> Outcome {
-        let (occupancy, stale_sessions) = self.plan_occupancy(caller, &p.sessions)?;
+        let occupancy = self.plan_occupancy(caller, &p.sessions)?;
         // Apply entries in order on a working copy, so two entries for one delivery
         // compose; all changes then commit in one transaction.
         let mut working: BTreeMap<_, DeliveryRecord> = BTreeMap::new();
@@ -783,20 +822,26 @@ impl<S: Store> Service<S> {
                 working.insert(id, next);
                 match writes.iter_mut().find(|x| x.delivery_id == id) {
                     // A second change to one delivery: keep the first expectation.
-                    Some(existing) => existing.next = w.next,
+                    Some(existing) => {
+                        existing.next = w.next;
+                        existing.deadline = w.deadline.or(existing.deadline);
+                    }
                     None => writes.push(w),
                 }
             }
         }
-        if !writes.is_empty() {
-            self.store.apply(&writes, None)?;
+        // Deliveries first, then sessions: an `idle` in the same call as the evidence
+        // of a probe closes it (SPEC §14.15).
+        let closed = self.probes_closed_by_idle(&occupancy.idle, &writes)?;
+        if !writes.is_empty() || !closed.is_empty() {
+            self.commit_transitions(&writes, closed, None)?;
         }
         // 0.3: intent evidence, one lifecycle transaction per `kernel` Swarm.
         if let Some(intents) = &p.intents {
             self.reconcile_intents(caller, intents)?;
         }
         // Occupancy and timers follow the committed state, never a failed call.
-        self.apply_occupancy(occupancy);
+        self.apply_occupancy(occupancy.updates);
         self.committed()?;
         let events = self.committed_events(&writes)?;
         let resolved = writes
@@ -808,7 +853,7 @@ impl<S: Store> Service<S> {
             .collect();
         let result = DriverReconcileResult {
             resolved,
-            stale_sessions,
+            stale_sessions: occupancy.stale,
         };
         Ok((to_object(&result)?, events))
     }
@@ -821,17 +866,24 @@ impl<S: Store> Service<S> {
         p: DriverOccupancyParams,
     ) -> Outcome {
         // Entries for stale or unknown sessions are ignored (SPEC §7.1).
-        // No store write: every read succeeded before anything is applied.
-        let (occupancy, _stale) = self.plan_occupancy(caller, &p.sessions)?;
+        // The only store write ends an open probe (SPEC §14.15); the occupancy is
+        // applied after it, never for a failed call.
+        let occupancy = self.plan_occupancy(caller, &p.sessions)?;
+        let closed = self.probes_closed_by_idle(&occupancy.idle, &[])?;
+        if !closed.is_empty() {
+            self.commit_transitions(&[], closed, None)?;
+            self.committed()?;
+        }
+        self.apply_occupancy(occupancy.updates);
         // A session that became idle may take queued work: the hint is tagged by
         // the Swarm of each current idle session (stale entries name no Swarm the
-        // caller may act in, so they raise none).
-        let idle: BTreeSet<SwarmId> = occupancy
-            .iter()
-            .filter(|(_, o)| o.state == swarm_kernel_proto::wire::OccupancyState::Idle)
-            .map(|(_, o)| o.swarm)
-            .collect();
-        self.apply_occupancy(occupancy);
+        // caller may act in, so they raise none), unless its member cannot work.
+        let mut idle: BTreeSet<SwarmId> = BTreeSet::new();
+        for (swarm, member) in &occupancy.idle {
+            if !self.is_blocked(swarm, member)? {
+                idle.insert(*swarm);
+            }
+        }
         if let Some(driver) = caller.driver_id() {
             for swarm in &idle {
                 self.mark_available_for(driver, swarm);
@@ -885,6 +937,7 @@ impl<S: Store> Service<S> {
             expected_lease: d.lease_epoch,
             next: next.next,
             lease: None,
+            deadline: self.deadline_after(&d, next.next.state)?,
             at: self.wall_now(),
             audit: audit(
                 "delivery.resolved",
@@ -895,7 +948,7 @@ impl<S: Store> Service<S> {
             state: StateWire::from(w.next.state),
         })?;
         let op = self.operation(key, digest, &result)?;
-        self.store.apply(std::slice::from_ref(&w), Some(op))?;
+        self.commit_transitions(std::slice::from_ref(&w), Vec::new(), Some(op))?;
         self.committed()?;
         let events = self.committed_events(std::slice::from_ref(&w))?;
         Ok((result, events))

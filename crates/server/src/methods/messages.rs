@@ -1,6 +1,7 @@
 //! `message.send`, `message.get`, `message.list` (SPEC §7.1, ADR 034151 §7).
 
 use swarm_kernel_core::authz::{Action, Decision, DenyReason, authorize};
+use swarm_kernel_core::availability::Deadline;
 use swarm_kernel_core::error::KernelError;
 use swarm_kernel_core::fingerprint::{SendFields, send_fingerprint};
 use swarm_kernel_core::ids::{DeliveryId, MemberId, SwarmId};
@@ -134,6 +135,15 @@ impl<S: Store> Service<S> {
             body: p.body.clone(),
             attested_by: Str(driver),
         };
+        // A recipient that cannot work: the message waits, and its time stands still
+        // (SPEC §14.15).
+        let mut deadline = Deadline {
+            expires_at: WallMs(expires_at),
+            hold: None,
+        };
+        if self.store.availability(&swarm, &to)?.is_some() {
+            deadline = deadline.held(now, now).unwrap_or(deadline);
+        }
         let delivery_id =
             DeliveryId::generate(self.random.as_ref()).map_err(|_| KernelError::Internal)?;
         let admission = Admission {
@@ -145,7 +155,8 @@ impl<S: Store> Service<S> {
             fingerprint,
             delivery_id,
             admitted_at: now,
-            expires_at: WallMs(expires_at),
+            expires_at: deadline.expires_at,
+            hold: deadline.hold,
             content: content.encode()?,
             limits: self.config.queue,
             remember_since: WallMs(now.0.saturating_sub(self.config.idempotency_window_ms)),

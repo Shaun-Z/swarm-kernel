@@ -373,7 +373,7 @@ impl<S: Store> Service<S> {
         if writes.is_empty() {
             return Ok(Vec::new());
         }
-        self.store.apply(&writes, None)?;
+        self.commit_transitions(&writes, Vec::new(), None)?;
         self.committed_events(&writes)
     }
 
@@ -650,7 +650,7 @@ impl<S: Store> Service<S> {
             expected_mode_revision: record.mode_revision,
             driver_epoch: attach.driver_epoch,
             worker_generation: attach.worker_generation,
-            availability,
+            availability: availability.clone(),
             audit: audit(
                 "driver.attached",
                 format!(
@@ -687,6 +687,7 @@ impl<S: Store> Service<S> {
                 Vec::new()
             }
         };
+        self.mark_leasable(&availability);
         self.committed()?;
         Ok((result, events))
     }

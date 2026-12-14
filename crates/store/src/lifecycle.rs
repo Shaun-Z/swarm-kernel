@@ -561,7 +561,7 @@ pub(crate) fn commit_in(
         let by = (!w.keep_policy_committer).then_some(&by);
         commit_policy_in(tx, faults, policy, w.at, by)?;
     }
-    crate::availability::write_in(tx, &w.availability, w.at)?;
+    crate::availability::write_in(tx, &w.availability)?;
     for event in &w.audit {
         push_audit(
             tx,

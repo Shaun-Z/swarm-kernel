@@ -254,6 +254,7 @@ mod tests {
                 lease_holder: None,
                 admission_order: 0,
                 expires_at: WallMs(NOW),
+                hold: None,
             };
             store.seed_message(d, WallMs(NOW), body.clone()).unwrap();
         }
@@ -2026,12 +2027,104 @@ mod tests {
             member: member.clone(),
             expected: None,
             next: None,
+            deadlines: Vec::new(),
             audit: Vec::new(),
+            at: WallMs(NOW),
         };
         assert_eq!(
-            store.write_availability(write, WallMs(NOW)).err(),
+            store.write_availability(write).err(),
             Some(StoreError::Conflict)
         );
         assert_eq!(store.availability(&swarm, &member).unwrap(), Some(read));
+    }
+
+    /// A delivery whose hold cannot be right is corrupt, and a deadline changes only
+    /// from the one that was read.
+    #[test]
+    fn a_hold_that_cannot_be_right_is_corrupt() {
+        use swarm_kernel_core::availability::{
+            AvailabilityStore, AvailabilityWrite, Deadline, DeadlineWrite, Hold,
+        };
+        use swarm_kernel_core::traits::{OutboxStore, StoreError};
+        let mut h = H::from_fixture(&json!({
+            "policy": policy(), "principals": fixture()["principals"],
+            "messages": [msg(1, "alice", "bob")],
+            "deliveries": [dlv(D1, 1, "queued", 0)]}))
+        .unwrap();
+        let path = h.service.store().dir().unwrap().join(DB_FILE);
+        let id = D1.parse().unwrap();
+        let set = |expires: u64, remaining: &str, hard: &str| {
+            Connection::open(&path)
+                .unwrap()
+                .execute(
+                    &format!(
+                        "UPDATE deliveries SET expires_at = {expires}, \
+                         held_remaining = {remaining}, hard_end = {hard}"
+                    ),
+                    [],
+                )
+                .unwrap();
+        };
+        let end = NOW + 86_400_000;
+        let hard = end.to_string();
+        for (expires, remaining, hard) in [
+            (end, "5", "NULL"),
+            (end - 1, "5", hard.as_str()),
+            (end + 1, "NULL", hard.as_str()),
+            (end, "-1", hard.as_str()),
+            (end, "NULL", "-1"),
+        ] {
+            set(expires, remaining, hard);
+            let read = h.service.store().delivery(&id);
+            assert_eq!(
+                read.err(),
+                Some(StoreError::Corrupt),
+                "{expires} {remaining}"
+            );
+        }
+        set(end, "5", &hard);
+        let held = h.service.store().delivery(&id).unwrap().unwrap().deadline();
+        let hold = |remaining_ms| {
+            Some(Hold {
+                hard_end: WallMs(end),
+                remaining_ms,
+            })
+        };
+        assert_eq!(held.hold, hold(Some(5)));
+        let free = Deadline {
+            expires_at: WallMs(NOW),
+            hold: hold(None),
+        };
+        let write = |expected, next| AvailabilityWrite {
+            swarm: SWARM.parse().unwrap(),
+            member: "bob".parse().unwrap(),
+            expected: None,
+            next: None,
+            deadlines: vec![DeadlineWrite {
+                delivery: id,
+                expected,
+                next,
+            }],
+            audit: Vec::new(),
+            at: WallMs(NOW),
+        };
+        let store = h.service.store_mut();
+        assert_eq!(
+            store.write_availability(write(free, held)).err(),
+            Some(StoreError::Conflict),
+            "not the deadline that is stored"
+        );
+        let bad = Deadline {
+            expires_at: WallMs(end + 1),
+            ..free
+        };
+        assert_eq!(
+            store.write_availability(write(held, bad)).err(),
+            Some(StoreError::Conflict),
+            "after the hard end"
+        );
+        assert_eq!(store.delivery(&id).unwrap().unwrap().deadline(), held);
+        store.write_availability(write(held, free)).unwrap();
+        assert_eq!(store.delivery(&id).unwrap().unwrap().deadline(), free);
     }
 }

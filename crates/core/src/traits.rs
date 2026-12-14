@@ -2,6 +2,7 @@
 //! the store, transport and binary crates, and deterministic ones in `testkit`.
 
 use crate::authority::{AuthorityRecord, Registration, TransitionRecord};
+use crate::availability::{AvailabilityWrite, Deadline, Hold};
 use crate::delivery::{DeliveryState, DeliveryStatus};
 use crate::fingerprint::Fingerprint;
 use crate::ids::{
@@ -90,6 +91,8 @@ pub struct Admission {
     pub delivery_id: DeliveryId,
     pub admitted_at: WallMs,
     pub expires_at: WallMs,
+    /// The recipient cannot work: the message starts held (SPEC §14.15).
+    pub hold: Option<Hold>,
     /// Opaque, already-validated message content as the store should keep it.
     pub content: Vec<u8>,
     /// Queue caps checked in the admission transaction, after the idempotency lookup.
@@ -164,6 +167,18 @@ pub struct DeliveryRecord {
     /// (swarm, origin node).
     pub admission_order: u64,
     pub expires_at: WallMs,
+    /// Set from the first time the message waited for a member that cannot work (SPEC
+    /// §14.15).
+    pub hold: Option<Hold>,
+}
+
+impl DeliveryRecord {
+    pub fn deadline(&self) -> Deadline {
+        Deadline {
+            expires_at: self.expires_at,
+            hold: self.hold,
+        }
+    }
 }
 
 /// An audit line written in the same transaction as a state change. Stores persist it
@@ -225,6 +240,8 @@ pub struct TransitionWrite {
     pub next: DeliveryStatus,
     /// A new lease: the epoch (current + 1) and the driver that holds it.
     pub lease: Option<(LeaseEpoch, DriverRef)>,
+    /// The delivery returns to a queue that is held (SPEC §14.15): its new deadline.
+    pub deadline: Option<Deadline>,
     pub audit: AuditEvent,
     /// Effective wall time of the change; stores record it as the time a delivery
     /// became terminal (retention, SPEC §8).
@@ -249,11 +266,13 @@ pub trait OutboxStore {
     /// Applies every write in one transaction, all or nothing: each is a compare-and-set
     /// on status and lease epoch (any mismatch fails the whole call with
     /// [`StoreError::Conflict`]), maintains `lease_open` with
-    /// [`crate::delivery::lease_open_after`], and writes its audit event. `operation`, if
-    /// given, is recorded in the same transaction.
+    /// [`crate::delivery::lease_open_after`], and writes its audit event. The
+    /// `availability` changes (SPEC §14.15) and `operation`, if given, are recorded in
+    /// the same transaction.
     fn apply(
         &mut self,
         writes: &[TransitionWrite],
+        availability: &[AvailabilityWrite],
         operation: Option<OperationRecord>,
     ) -> Result<(), StoreError>;
 
@@ -298,6 +317,9 @@ pub struct StoredMessage {
 /// Reads of the ledger (committed data only). Separate from [`LedgerStore`] so read
 /// paths need no `&mut`.
 pub trait MessageStore {
+    /// When the message was admitted, without reading its content.
+    fn admitted_at(&self, id: &MessageId) -> Result<Option<WallMs>, StoreError>;
+
     fn message(&self, id: &MessageId) -> Result<Option<StoredMessage>, StoreError>;
 
     /// Messages of a swarm ordered by (`origin_node`, `origin_seq`), starting after

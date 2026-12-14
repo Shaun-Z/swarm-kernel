@@ -212,6 +212,17 @@ pub(crate) fn check_states<S: FixtureStore>(h: &Harness<S>, want: &Value) -> R {
         if let Some(n) = e.get("lease_epoch").and_then(Value::as_u64) {
             check(&format!("{id}: lease_epoch"), rec.lease_epoch, n)?;
         }
+        // SPEC §14.15; a field named as null must be absent.
+        let hold = [
+            ("expires_at_ms", Some(rec.expires_at.0)),
+            ("hard_end_ms", rec.hold.map(|h| h.hard_end.0)),
+            ("held_remaining_ms", rec.hold.and_then(|h| h.remaining_ms)),
+        ];
+        for (key, got) in hold {
+            if let Some(n) = e.get(key) {
+                check(&format!("{id}: {key}"), got, n.as_u64())?;
+            }
+        }
         e.finish().map_err(|m| format!("{id}: {m}"))?;
     }
     Ok(())

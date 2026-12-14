@@ -23,6 +23,8 @@
 //! - `transitions`: `[{swarm_id, ...transition}]`, extra (e.g. committed) history.
 //! - `operations[].pre_v6: true` stores the operation without a request digest;
 //!   `deliveries[].driver_epoch` sets the lease holder's attachment epoch.
+//! - `deliveries[].hard_end_ms` and `held_remaining_ms` (SPEC §14.15): the hold of a
+//!   delivery; with `held_remaining_ms` its `expires_at_utc_ms` must be the hard end.
 //! - `sessions[].swarm_id`: the session's Swarm, the harness Swarm when absent.
 //! - `availability`: `{member: {state, reason?, epoch?, report_id?, since_ms?,
 //!   reported_at_ms?, retry_after_ms?, wait_end_ms?, probe?}}` (SPEC §14.15): stored
@@ -97,7 +99,10 @@
 //! - `availability: {member: partial record | null}` (SPEC §14.15) with the fields of
 //!   the fixture key, read back from the store; `null` means no record, and a field
 //!   named as null must be absent.
-//! - `audit_counts: {kind: n}` and `delivery_states: {delivery_id: partial state}`.
+//! - `audit_counts: {kind: n}` and `delivery_states: {delivery_id: partial state}`,
+//!   a state with `state`, `outcome_unknown`, `lease_epoch`, `expires_at_ms`,
+//!   `hard_end_ms` and `held_remaining_ms` (null: absent). `delivery_states` is also
+//!   allowed wherever a step expectation has `availability`.
 //! - `audit_details: {kind: {count?, includes?: [..], excludes?: [..],
 //!   max_detail_bytes?}}`: every audit row of `kind` contains each `includes`
 //!   string, none of the `excludes` strings, and at most `max_detail_bytes` bytes
@@ -588,7 +593,12 @@ fn error_of<'a>(r: &'a Response, what: &str) -> Result<&'a ErrorWire, String> {
 
 fn check_step(w: &Value, r: &Response, results: &BTreeMap<String, Map<String, Value>>) -> R {
     let e = Expect::new(w)?;
-    e.ignore(&["name", "rows_read_at_most", "availability"]);
+    e.ignore(&[
+        "name",
+        "rows_read_at_most",
+        "availability",
+        "delivery_states",
+    ]);
     if let Some(want) = e.bool("closed") {
         check("closed", r.closed, want)?;
     }
@@ -1049,6 +1059,10 @@ fn run_one<S: FixtureStore>(
                     crate::vectors_availability::check_records(&runner.h, records)
                         .map_err(|m| format!("{name}: {m}"))?;
                 }
+                if let Some(states) = e.get("delivery_states") {
+                    crate::vectors_service::check_states(&runner.h, states)
+                        .map_err(|m| format!("{name}: {m}"))?;
+                }
                 e.finish().map_err(|m| format!("{name}: {m}"))?;
             }
             continue;
@@ -1090,6 +1104,10 @@ fn run_one<S: FixtureStore>(
             check_step(w, &r, &results).map_err(|m| format!("{name}: {m}"))?;
             if let Some(records) = w.get("availability") {
                 crate::vectors_availability::check_records(&runner.h, records)
+                    .map_err(|m| format!("{name}: {m}"))?;
+            }
+            if let Some(states) = w.get("delivery_states") {
+                crate::vectors_service::check_states(&runner.h, states)
                     .map_err(|m| format!("{name}: {m}"))?;
             }
         }

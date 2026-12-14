@@ -180,6 +180,20 @@ impl AvailabilityRecord {
         })
     }
 
+    /// The record with `delivery` as its open probe.
+    pub fn with_probe(&self, delivery: DeliveryId) -> Self {
+        Self {
+            probe: Some(delivery),
+            ..self.clone()
+        }
+    }
+
+    /// Whether the member may get a delivery: only a `probing` one without an open
+    /// probe, and then one.
+    pub fn may_lease(&self) -> bool {
+        self.state == OutageState::Probing && self.probe.is_none()
+    }
+
     /// What the types cannot say. A store refuses a row that breaks it as corrupt.
     pub fn is_consistent(&self) -> bool {
         let waits = self.wait_end.is_some();
@@ -187,6 +201,82 @@ impl AvailabilityRecord {
             && (!waits || self.state == OutageState::Unavailable && self.retry_after_ms.is_some())
             && (self.probe.is_none() || self.state == OutageState::Probing)
     }
+}
+
+/// How long a held message may wait at least: 24 hours from its admission.
+pub const HOLD_MS: u64 = 86_400_000;
+
+/// What holding a message has fixed. A message that was never held has none.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Hold {
+    /// The latest end the message may ever get: the later of 24 hours after its
+    /// admission and the deadline it got there. Set once.
+    pub hard_end: WallMs,
+    /// The time it had left when it was held; `None` once it is released.
+    pub remaining_ms: Option<u64>,
+}
+
+/// The current deadline of a delivery and what is known about its holding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Deadline {
+    pub expires_at: WallMs,
+    pub hold: Option<Hold>,
+}
+
+impl Deadline {
+    pub fn is_held(&self) -> bool {
+        self.hold.is_some_and(|h| h.remaining_ms.is_some())
+    }
+
+    /// The deadline while the recipient cannot work: the clock of the message stops.
+    /// `None` when the message is held already or its time is over.
+    pub fn held(&self, admitted_at: WallMs, now: WallMs) -> Option<Self> {
+        if self.is_held() || now.0 >= self.expires_at.0 {
+            return None;
+        }
+        // Before the first hold `expires_at` is the deadline set at admission.
+        let hard_end = self.hold.map_or_else(
+            || WallMs(admitted_at.0.saturating_add(HOLD_MS).max(self.expires_at.0)),
+            |h| h.hard_end,
+        );
+        Some(Self {
+            expires_at: hard_end,
+            hold: Some(Hold {
+                hard_end,
+                remaining_ms: Some(self.expires_at.0.saturating_sub(now.0)),
+            }),
+        })
+    }
+
+    /// The deadline after the recipient's record ended: the time that was left runs
+    /// again, up to the hard end. `None` when the message is not held.
+    pub fn released(&self, now: WallMs) -> Option<Self> {
+        let hold = self.hold?;
+        let remaining = hold.remaining_ms?;
+        Some(Self {
+            expires_at: WallMs(now.0.saturating_add(remaining).min(hold.hard_end.0)),
+            hold: Some(Hold {
+                remaining_ms: None,
+                ..hold
+            }),
+        })
+    }
+
+    /// A held message ends at its hard end, and no message ends after it.
+    pub fn is_consistent(&self) -> bool {
+        self.hold.is_none_or(|h| {
+            self.expires_at.0 <= h.hard_end.0
+                && (h.remaining_ms.is_none() || self.expires_at == h.hard_end)
+        })
+    }
+}
+
+/// A compare-and-set change of one delivery's deadline. Its state does not change.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeadlineWrite {
+    pub delivery: DeliveryId,
+    pub expected: Deadline,
+    pub next: Deadline,
 }
 
 /// One compare-and-set change of a member's record, with its audit events.
@@ -198,7 +288,11 @@ pub struct AvailabilityWrite {
     pub expected: Option<AvailabilityRecord>,
     /// `None` ends the record: the member is `available`.
     pub next: Option<AvailabilityRecord>,
+    /// The deadlines of the member's deliveries that change with the record.
+    pub deadlines: Vec<DeadlineWrite>,
     pub audit: Vec<AuditEvent>,
+    /// Wall time of the audit events.
+    pub at: WallMs,
 }
 
 /// The availability records (SPEC §14.15), at most one per member.
@@ -214,12 +308,8 @@ pub trait AvailabilityStore {
     /// `due`, only those that end at or before it.
     fn waiting(&self, due: Option<WallMs>) -> Result<Vec<AvailabilityRecord>, StoreError>;
     /// Applies one change in its own transaction; [`StoreError::Conflict`] when the
-    /// record changed.
-    fn write_availability(
-        &mut self,
-        write: AvailabilityWrite,
-        at: WallMs,
-    ) -> Result<(), StoreError>;
+    /// record or a deadline changed.
+    fn write_availability(&mut self, write: AvailabilityWrite) -> Result<(), StoreError>;
 }
 
 #[cfg(test)]
@@ -301,6 +391,58 @@ mod tests {
         // A second start at the same time changes nothing more.
         assert_eq!(back.clamped(WallMs(9_999)), None);
         assert_eq!(record(None, report(None, 1, "a")).clamped(WallMs(0)), None);
+    }
+
+    const MINUTE: u64 = 60_000;
+
+    fn deadline(minutes: u64) -> Deadline {
+        Deadline {
+            expires_at: WallMs(minutes.saturating_mul(MINUTE)),
+            hold: None,
+        }
+    }
+
+    /// The example of SPEC §14.15, in minutes since the admission at 10:00.
+    #[test]
+    fn only_time_in_which_a_message_is_not_held_is_used_up() {
+        let at = |minutes: u64| WallMs(minutes * MINUTE);
+        let end = |d: &Deadline| d.expires_at.0 / MINUTE;
+        let day = 24 * 60;
+        let first = deadline(30).held(WallMs(0), at(10)).unwrap();
+        assert_eq!(end(&first), day);
+        assert_eq!(first.hold.unwrap().remaining_ms, Some(20 * MINUTE));
+        assert_eq!(first.held(WallMs(0), at(11)), None, "held once only");
+        let back = first.released(at(180)).unwrap();
+        assert_eq!(end(&back), 200);
+        assert_eq!(back.released(at(181)), None, "released once only");
+        let again = back.held(WallMs(0), at(185)).unwrap();
+        assert_eq!(again.hold.unwrap().remaining_ms, Some(15 * MINUTE));
+        assert_eq!(end(&again), day);
+        assert_eq!(end(&again.released(at(300)).unwrap()), 315);
+        // Back just before the hard end: the rest is cut off there.
+        let late = again.released(at(day - 5)).unwrap();
+        assert_eq!(end(&late), day);
+        for d in [first, back, again, late] {
+            assert!(d.is_consistent(), "{d:?}");
+        }
+    }
+
+    #[test]
+    fn a_longer_policy_deadline_is_the_hard_end_and_never_moves() {
+        let two_days = 2 * 24 * 60;
+        let held = deadline(two_days).held(WallMs(0), WallMs(MINUTE)).unwrap();
+        assert_eq!(held.expires_at, WallMs(two_days * MINUTE));
+        let back = held.released(WallMs(2 * MINUTE)).unwrap();
+        assert_eq!(back.expires_at, WallMs(two_days * MINUTE));
+        let again = back.held(WallMs(0), WallMs(3 * MINUTE)).unwrap();
+        assert_eq!(again.hold.unwrap().hard_end, held.hold.unwrap().hard_end);
+    }
+
+    #[test]
+    fn a_message_whose_time_is_over_is_not_held() {
+        assert_eq!(deadline(30).held(WallMs(0), WallMs(30 * MINUTE)), None);
+        let last = deadline(30).held(WallMs(0), WallMs(30 * MINUTE - 1));
+        assert_eq!(last.unwrap().hold.unwrap().remaining_ms, Some(1));
     }
 
     #[test]

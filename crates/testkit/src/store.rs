@@ -13,7 +13,9 @@ use swarm_kernel_core::authority::{
     Revisions, SettlementRecord, SwitchStep, SwitchWrite, TransitionDetail, TransitionPhase,
     TransitionRecord, adopter_in,
 };
-use swarm_kernel_core::availability::{AvailabilityRecord, AvailabilityStore, AvailabilityWrite};
+use swarm_kernel_core::availability::{
+    AvailabilityRecord, AvailabilityStore, AvailabilityWrite, Deadline,
+};
 use swarm_kernel_core::delivery::{DeliveryState, DeliveryStatus, lease_open_after};
 use swarm_kernel_core::fingerprint::Fingerprint;
 use swarm_kernel_core::ids::{
@@ -505,6 +507,7 @@ impl LedgerStore for MemoryStore {
                         .checked_add(1)
                         .ok_or(StoreError::Exhausted)?,
                     expires_at: a.expires_at,
+                    hold: a.hold,
                 },
             );
             t.admission_counter = t.admission_counter.saturating_add(1);
@@ -593,6 +596,10 @@ impl LedgerStore for MemoryStore {
 }
 
 impl MessageStore for MemoryStore {
+    fn admitted_at(&self, id: &MessageId) -> Result<Option<WallMs>, StoreError> {
+        Ok(self.read()?.messages.get(id).map(|(_, at, _)| *at))
+    }
+
     fn message(&self, id: &MessageId) -> Result<Option<StoredMessage>, StoreError> {
         let t = self.read()?;
         let Some((dlv, admitted_at, content)) = t.messages.get(id) else {
@@ -665,10 +672,12 @@ impl OutboxStore for MemoryStore {
     fn apply(
         &mut self,
         writes: &[TransitionWrite],
+        availability: &[AvailabilityWrite],
         operation: Option<OperationRecord>,
     ) -> Result<(), StoreError> {
         self.write(points::APPLY, |t| {
             apply_transitions(t, writes)?;
+            availability_in(t, availability)?;
             if let Some(op) = operation {
                 record_operation(t, op)?;
             }
@@ -748,7 +757,7 @@ impl AuthorityStore for MemoryStore {
                 delivery: None,
                 event: w.audit,
             });
-            availability_in(t, &w.availability, w.operation.at)?;
+            availability_in(t, &w.availability)?;
             upsert_operation(t, w.operation)
         })
     }
@@ -1346,6 +1355,9 @@ fn apply_transitions(t: &mut Tables, writes: &[TransitionWrite]) -> Result<(), S
             t.terminal_at.insert(w.delivery_id, w.at);
         }
         record.status = w.next;
+        if let Some(d) = &w.deadline {
+            set_deadline(record, d)?;
+        }
         if let Some((epoch, holder)) = w.lease {
             record.lease_epoch = epoch.get();
             record.lease_holder = Some(holder);
@@ -1370,12 +1382,17 @@ fn apply_transitions(t: &mut Tables, writes: &[TransitionWrite]) -> Result<(), S
     Ok(())
 }
 
+fn set_deadline(record: &mut DeliveryRecord, d: &Deadline) -> Result<(), StoreError> {
+    if !d.is_consistent() {
+        return Err(StoreError::Conflict);
+    }
+    record.expires_at = d.expires_at;
+    record.hold = d.hold;
+    Ok(())
+}
+
 /// The compare-and-set record writes of SPEC §14.15 with their audit events.
-fn availability_in(
-    t: &mut Tables,
-    writes: &[AvailabilityWrite],
-    at: WallMs,
-) -> Result<(), StoreError> {
+fn availability_in(t: &mut Tables, writes: &[AvailabilityWrite]) -> Result<(), StoreError> {
     for w in writes {
         let key = (w.swarm, w.member.clone());
         if t.availability.get(&key) != w.expected.as_ref() {
@@ -1392,8 +1409,18 @@ fn availability_in(
                 t.availability.remove(&key);
             }
         }
+        for d in &w.deadlines {
+            let record = t
+                .deliveries
+                .get_mut(&d.delivery)
+                .ok_or(StoreError::Conflict)?;
+            if record.deadline() != d.expected {
+                return Err(StoreError::Conflict);
+            }
+            set_deadline(record, &d.next)?;
+        }
         t.audit.extend(w.audit.iter().map(|event| AuditRow {
-            at,
+            at: w.at,
             swarm: Some(w.swarm),
             delivery: None,
             event: event.clone(),
@@ -1430,13 +1457,9 @@ impl AvailabilityStore for MemoryStore {
         Ok(rows.into_iter().map(|(_, r)| r).collect())
     }
 
-    fn write_availability(
-        &mut self,
-        write: AvailabilityWrite,
-        at: WallMs,
-    ) -> Result<(), StoreError> {
+    fn write_availability(&mut self, write: AvailabilityWrite) -> Result<(), StoreError> {
         self.write(points::AVAILABILITY, |t| {
-            availability_in(t, std::slice::from_ref(&write), at)
+            availability_in(t, std::slice::from_ref(&write))
         })
     }
 }
@@ -2316,7 +2339,7 @@ fn commit_lifecycle_in(t: &mut Tables, w: &LifecycleWrite) -> Result<(), StoreEr
         let by = (!w.keep_policy_committer).then_some(by);
         commit_policy_in(t, policy.clone(), w.at, by)?;
     }
-    availability_in(t, &w.availability, w.at)?;
+    availability_in(t, &w.availability)?;
     for event in &w.audit {
         t.audit.push(AuditRow {
             at: w.at,
@@ -2381,6 +2404,7 @@ mod tests {
             delivery_id: DeliveryId::from_u128(dlv),
             admitted_at: WallMs(0),
             expires_at: WallMs(1_800_000),
+            hold: None,
             content: body.as_bytes().to_vec(),
             limits: QueueLimits {
                 per_sender: 100,
@@ -2419,6 +2443,7 @@ mod tests {
             expected_lease: from.1,
             next: DeliveryStatus::new(to, true),
             lease: lease.map(|e| (e, holder())),
+            deadline: None,
             audit: audit("t"),
             at: WallMs(0),
         }
@@ -2482,7 +2507,7 @@ mod tests {
                 None,
             ),
         ];
-        assert_eq!(s.apply(&bad, None), Err(StoreError::Conflict));
+        assert_eq!(s.apply(&bad, &[], None), Err(StoreError::Conflict));
         assert_eq!(s.snapshot(), before);
         let good = [
             write(
@@ -2498,11 +2523,11 @@ mod tests {
                 lease,
             ),
         ];
-        s.apply(&good, None).unwrap();
+        s.apply(&good, &[], None).unwrap();
         let rec = s.delivery(&one).unwrap().unwrap();
         assert_eq!((rec.lease_epoch, rec.lease_open), (1, true));
         assert_eq!(rec.lease_holder, Some(holder()));
-        assert_eq!(s.apply(&good, None), Err(StoreError::Conflict));
+        assert_eq!(s.apply(&good, &[], None), Err(StoreError::Conflict));
     }
 
     #[test]
@@ -2555,6 +2580,7 @@ mod tests {
                 DeliveryState::Dispatching,
                 lease,
             )],
+            &[],
             None,
         )
         .unwrap();
@@ -2567,7 +2593,7 @@ mod tests {
         for (from, to, open) in steps {
             let mut w = write(id, (from, 1), to, None);
             w.expected = DeliveryStatus::new(from, true);
-            s.apply(&[w], None).unwrap();
+            s.apply(&[w], &[], None).unwrap();
             assert_eq!(s.delivery(&id).unwrap().unwrap().lease_open, open);
         }
         let before = s.delivery(&id).unwrap();

@@ -973,4 +973,517 @@ mod tests {
                 "audit_counts": {"member.available": 0, "member.terminate": 0}}),
         );
     }
+
+    // ------------------------------------------------------------ leases and the probe
+
+    const D1: &str = "dlv_1123456789ABCDEFGHJKMNPQRS";
+    const D2: &str = "dlv_2123456789ABCDEFGHJKMNPQRS";
+    const D3: &str = "dlv_3123456789ABCDEFGHJKMNPQRS";
+    const D4: &str = "dlv_4123456789ABCDEFGHJKMNPQRS";
+    const TTL: u64 = 2 * MINUTE;
+    const DAY: u64 = 24 * 60 * MINUTE;
+
+    fn driver(name: &str, method: &str, params: Value) -> Value {
+        json!({"name": name, "connection": "w", "caller": "driver_a", "method": method,
+            "params": params})
+    }
+
+    fn lease(name: &str) -> Value {
+        driver(name, "driver.lease", json!({"max": 8}))
+    }
+
+    fn leased(name: &str, ids: &[&str]) -> Value {
+        json!({"name": name, "leases": ids})
+    }
+
+    fn report(name: &str, id: &str, epoch: u64, outcome: Value) -> Value {
+        let p = json!({"delivery_id": id, "lease_epoch": epoch, "outcome": outcome});
+        driver(name, "driver.report", p)
+    }
+
+    fn handed_off(name: &str, id: &str) -> Value {
+        report(name, id, 1, json!({"kind": "handed_off"}))
+    }
+
+    fn occupancy(name: &str, session: &str, state: &str) -> Value {
+        driver(
+            name,
+            "driver.occupancy",
+            json!({"sessions": [{"session": {"session_id": session, "epoch": 1}, "state": state}]}),
+        )
+    }
+
+    fn tick(name: &str, ms: u64) -> Value {
+        json!({"name": name, "tick": true, "advance_ms": ms})
+    }
+
+    fn at(name: &str, records: Value) -> Value {
+        json!({"name": name, "availability": records})
+    }
+
+    /// `alice` is `probing`; a third message for it comes from another sender, `bob`.
+    fn probing() -> Value {
+        let mut f = fixture();
+        let (mut m, dl) = message(4, "alice", "queued");
+        m["from_member_id"] = json!("bob");
+        f["messages"].as_array_mut().unwrap().push(m);
+        f["deliveries"].as_array_mut().unwrap().push(dl);
+        with(f, "availability", json!({"alice": {"state": "probing"}}))
+    }
+
+    fn states(pairs: &[(&str, &str)]) -> Value {
+        pairs
+            .iter()
+            .map(|(id, s)| ((*id).to_owned(), json!({"state": s})))
+            .collect::<serde_json::Map<_, _>>()
+            .into()
+    }
+
+    /// Nothing is leased to a member that is out; `bob`, with the same provider, gets
+    /// its message. After a good turn the queue goes on in its order.
+    #[test]
+    fn an_unavailable_member_gets_nothing_and_keeps_its_queue() {
+        run(
+            json!({"fixture": fixture(), "steps": [
+                attach(),
+                out("out", ALICE, "turn-1", None),
+                lease("while_out"),
+                lease("still_out"),
+                back("good", ALICE),
+                lease("after")
+            ]}),
+            json!({
+                "step_expectations": [
+                    leased("while_out", &[D3]),
+                    leased("still_out", &[]),
+                    leased("after", &[D1])
+                ],
+                "delivery_states": states(&[(D1, "dispatching"), (D2, "queued")])
+            }),
+        );
+    }
+
+    /// `probing` lets one delivery through, over a restart too. It closes at the first
+    /// `idle` after the handoff and not at one before it.
+    #[test]
+    fn a_probe_closes_at_the_first_idle_after_the_handoff() {
+        run(
+            json!({"fixture": probing(), "steps": [
+                attach(),
+                lease("first"),
+                lease("one_only"),
+                occupancy("too_early", ALICE, "idle"),
+                lease("still_open"),
+                handed_off("handoff", D1),
+                occupancy("running", ALICE, "running"),
+                lease("after_handoff"),
+                {"name": "restart", "restart": true},
+                {"name": "again", "connection": "w", "caller": "driver_a",
+                    "method": "driver.attach", "params": {"swarm_id": SWARM,
+                        "worker_generation": 1, "expected_mode_revision": 1,
+                        "operation_id": "op-attach-2"}},
+                lease("after_restart"),
+                occupancy("idle", ALICE, "idle"),
+                lease("second"),
+                lease("one_again")
+            ]}),
+            json!({
+                "step_expectations": [
+                    {"name": "first", "leases": [D1, D3],
+                        "availability": {"alice": {"state": "probing", "probe": D1}}},
+                    leased("one_only", &[]),
+                    at("too_early", json!({"alice": {"probe": D1}})),
+                    leased("still_open", &[]),
+                    at("handoff", json!({"alice": {"probe": D1}})),
+                    leased("after_handoff", &[]),
+                    leased("after_restart", &[]),
+                    at("idle", json!({"alice": {"state": "probing", "probe": null}})),
+                    // The sender that waited longest comes first, as always.
+                    {"name": "second", "leases": [D4], "availability": {"alice": {"probe": D4}}},
+                    leased("one_again", &[])
+                ],
+                "audit_counts": {"member.probing": 0, "member.available": 0}
+            }),
+        );
+    }
+
+    /// A probe whose delivery goes back to the queue or fails is over at once.
+    #[test]
+    fn a_refused_probe_closes_at_once() {
+        for (retryable, state) in [(true, "queued"), (false, "failed")] {
+            let outcome = json!({"kind": "refused", "retryable": retryable, "reason": "busy"});
+            let mut lead_only = probing();
+            lead_only["messages"].as_array_mut().unwrap().pop();
+            lead_only["deliveries"].as_array_mut().unwrap().pop();
+            run(
+                json!({"fixture": lead_only, "steps": [
+                    attach(), lease("first"), report("refused", D1, 1, outcome), lease("next")]}),
+                json!({
+                    "step_expectations": [
+                        {"name": "refused", "result": {"state": state},
+                            "availability": {"alice": {"state": "probing", "probe": null}}},
+                        leased("next", &[if retryable { D1 } else { D2 }])
+                    ]
+                }),
+            );
+        }
+    }
+
+    /// A lease that lapses leaves the probe open until the session is idle. After that
+    /// nothing that happens to the old delivery touches the new probe.
+    #[test]
+    fn only_the_open_probe_closes_it() {
+        let resolve = |op: &str, action: Value| {
+            let mut p = json!({"swarm_id": SWARM, "delivery_id": D1, "operation_id": op});
+            for (k, v) in action.as_object().unwrap() {
+                p[k] = v.clone();
+            }
+            p
+        };
+        let requeue = resolve(
+            "op-r",
+            json!({"action": "requeue", "accept_duplicate": true}),
+        );
+        let f = granted(probing(), "delivery.resolve", &requeue);
+        run(
+            json!({"fixture": f, "steps": [
+                attach(),
+                lease("first"),
+                tick("lapse", TTL),
+                lease("uncertain_blocks"),
+                occupancy("idle", ALICE, "idle"),
+                lease("second"),
+                // Late evidence for the first one, and an Operator.
+                {"name": "requeue", "caller": "operator", "method": "delivery.resolve",
+                    "params": requeue},
+                lease("second_still_open"),
+                handed_off("handoff", D4),
+                occupancy("idle_again", ALICE, "idle"),
+                lease("third")
+            ]}),
+            json!({
+                "step_expectations": [
+                    {"name": "lapse", "availability": {"alice": {"probe": D1}},
+                        "delivery_states": {D1: {"state": "uncertain"}}},
+                    leased("uncertain_blocks", &[]),
+                    at("idle", json!({"alice": {"probe": null}})),
+                    leased("second", &[D4]),
+                    {"name": "requeue", "result": {"state": "queued"},
+                        "availability": {"alice": {"probe": D4}}},
+                    leased("second_still_open", &[]),
+                    at("idle_again", json!({"alice": {"probe": null}})),
+                    leased("third", &[D1])
+                ]
+            }),
+        );
+    }
+
+    /// `driver.reconcile` applies the evidence before the session: both in one call
+    /// close the probe; an `idle` with a lease that still runs does not.
+    #[test]
+    fn a_reconcile_applies_evidence_before_sessions() {
+        let call = |name: &str, deliveries: Value| {
+            driver(
+                name,
+                "driver.reconcile",
+                json!({"sessions": [{"session": {"session_id": ALICE, "epoch": 1},
+                    "state": "idle"}], "deliveries": deliveries}),
+            )
+        };
+        run(
+            json!({"fixture": probing(), "steps": [
+                attach(),
+                lease("first"),
+                call("no_evidence", json!([])),
+                call("both", json!([{"delivery_id": D1, "lease_epoch": 1,
+                    "evidence": "handed_off"}]))
+            ]}),
+            json!({
+                "step_expectations": [
+                    at("no_evidence", json!({"alice": {"probe": D1}})),
+                    {"name": "both", "availability": {"alice": {"state": "probing",
+                        "probe": null}}, "delivery_states": {D1: {"state": "handed_off"}}}
+                ]
+            }),
+        );
+    }
+
+    /// Reports and a new session end an open probe; its delivery keeps its own rules.
+    #[test]
+    fn a_report_or_a_new_session_ends_the_probe() {
+        run(
+            json!({"fixture": creating(probing()), "steps": [
+                attach(),
+                lease("first"),
+                out("failed", ALICE, "turn-1", Some(0)),
+                lease("another"),
+                {"name": "bind", "connection": "w", "caller": "driver_a",
+                    "method": "session.bind", "params": {"swarm_id": SWARM,
+                        "member_id": "alice", "binding": {"kind": "paseo", "agent_id": "a-2"},
+                        "operation_id": "op-bind", "intent_id": INTENT}},
+                lease("new_session")
+            ]}),
+            json!({
+                "step_expectations": [
+                    at("failed", json!({"alice": {"state": "probing", "probe": null}})),
+                    leased("another", &[D4]),
+                    at("bind", json!({"alice": {"state": "probing", "probe": null, "epoch": 2}})),
+                    // Both pairs wait for their first delivery.
+                    leased("new_session", &[])
+                ],
+                "delivery_states": states(&[(D1, "dispatching"), (D4, "dispatching"),
+                    (D2, "queued")])
+            }),
+        );
+    }
+
+    /// The probe is recorded in the transaction of its lease.
+    #[test]
+    fn a_failed_lease_opens_no_probe() {
+        for point in [
+            points::APPLY,
+            points::APPLY_AFTER_AUDIT,
+            points::APPLY_COMMIT,
+        ] {
+            let mut fault = lease("fault");
+            fault["fail_point"] = json!(point);
+            run(
+                json!({"fixture": probing(), "steps": [attach(), fault, lease("retry")]}),
+                json!({"step_expectations": [
+                    {"name": "fault", "error_code": "internal",
+                        "availability": {"alice": {"probe": null}},
+                        "delivery_states": {D1: {"state": "queued", "lease_epoch": 0}}},
+                    leased("retry", &[D1, D3])
+                ]}),
+            );
+        }
+    }
+
+    /// `delivery.available` announces work that can be leased: not for a member that is
+    /// out or whose probe is open, but when the wait, the probe or the record ends.
+    #[test]
+    fn delivery_available_is_sent_only_for_messages_that_can_be_leased() {
+        let send = |name: &str, key: &str| {
+            driver(
+                name,
+                "message.send",
+                json!({"swarm_id": SWARM, "from": {"session_id": LEAD, "epoch": 1},
+                    "to": "alice", "thread_id": "t", "summary": "s", "body": "b",
+                    "idempotency_key": key}),
+            )
+        };
+        // Past the pacing interval of one second.
+        let later = |mut step: Value| {
+            step["advance_ms"] = json!(2_000);
+            step
+        };
+        let mut f = fixture();
+        f["deliveries"][2]["state"] = json!("expired");
+        run(
+            json!({"fixture": f, "steps": [
+                attach(),
+                later(lease("flush")),
+                later(out("out", ALICE, "turn-1", None)),
+                later(send("sent_while_out", "k1")),
+                later(occupancy("idle_while_out", ALICE, "idle")),
+                later(out("probing", ALICE, "turn-2", Some(0))),
+                later(lease("probe")),
+                later(send("sent_while_probe_open", "k2")),
+                later(back("good", ALICE))
+            ]}),
+            json!({"step_expectations": [
+                leased("flush", &[D1]),
+                {"name": "out", "events": []},
+                {"name": "sent_while_out", "events": ["message.state"]},
+                {"name": "idle_while_out", "events": []},
+                // D1 still runs, so its pair has no eligible message; the hint is
+                // only a hint and says that the member may be served again.
+                {"name": "probing", "events": ["delivery.available"]},
+                {"name": "sent_while_probe_open", "result_has": ["delivery_id"]},
+                {"name": "good", "events": ["delivery.available"]}
+            ]}),
+        );
+    }
+
+    // ------------------------------------------------------------ deadlines
+
+    /// The example of SPEC §14.15: only time in which a message is not held is used up.
+    #[test]
+    fn the_time_of_a_waiting_message_stands_still() {
+        let end = |minutes: u64| NOW + minutes * MINUTE;
+        let d1 = |expires: u64, hard: Value, remaining: Value| {
+            json!({D1: {"state": "queued", "expires_at_ms": expires, "hard_end_ms": hard,
+                "held_remaining_ms": remaining}})
+        };
+        let step = |name: &str, states: Value| json!({"name": name, "delivery_states": states});
+        run(
+            json!({"fixture": fixture(), "steps": [
+                attach(),
+                tick("t10", 10 * MINUTE),
+                out("out", ALICE, "turn-1", Some(5 * MINUTE)),
+                // A further report and the end of the wait move nothing.
+                tick("t20", 10 * MINUTE),
+                out("out_again", ALICE, "turn-2", None),
+                tick("t180", 160 * MINUTE),
+                back("good", ALICE),
+                tick("t185", 5 * MINUTE),
+                out("out_third", ALICE, "turn-3", None),
+                tick("t300", 115 * MINUTE),
+                back("good_again", ALICE),
+                tick("t314", 15 * MINUTE - 1),
+                tick("t315", 1)
+            ]}),
+            json!({
+                "step_expectations": [
+                    step("t10", d1(end(30), Value::Null, Value::Null)),
+                    step("out", d1(NOW + DAY, json!(NOW + DAY), json!(20 * MINUTE))),
+                    step("t20", d1(NOW + DAY, json!(NOW + DAY), json!(20 * MINUTE))),
+                    step("out_again", d1(NOW + DAY, json!(NOW + DAY), json!(20 * MINUTE))),
+                    step("good", d1(end(200), json!(NOW + DAY), Value::Null)),
+                    step("out_third", d1(NOW + DAY, json!(NOW + DAY), json!(15 * MINUTE))),
+                    step("good_again", d1(end(315), json!(NOW + DAY), Value::Null)),
+                    step("t314", states(&[(D1, "queued")])),
+                    step("t315", states(&[(D1, "expired"), (D2, "expired")]))
+                ],
+                // `bob` was never out: its message ended after 30 minutes.
+                "delivery_states": {D3: {"state": "expired", "hard_end_ms": null,
+                    "expires_at_ms": end(30)}}
+            }),
+        );
+    }
+
+    /// Without a good turn a message ends at its hard end: `expired`, or `uncertain`
+    /// when an earlier attempt may have arrived. At the same instant the deadline
+    /// comes before the end of the wait.
+    #[test]
+    fn a_held_message_ends_at_its_hard_end() {
+        let mut f = fixture();
+        f["deliveries"][1]["outcome_unknown"] = json!(true);
+        run(
+            json!({"fixture": f, "steps": [
+                attach(),
+                out("out", ALICE, "turn-1", Some(DAY)),
+                tick("before", DAY - 1),
+                tick("end", 1)
+            ]}),
+            json!({
+                "step_expectations": [
+                    {"name": "before", "delivery_states": states(&[(D1, "queued"),
+                        (D2, "queued")]), "availability": {"alice": {"state": "unavailable"}}},
+                    {"name": "end", "delivery_states": states(&[(D1, "expired"),
+                        (D2, "uncertain")]), "availability": {"alice": {"state": "probing"}}}
+                ],
+                "audit_counts": {"delivery.deadline": 3}
+            }),
+        );
+    }
+
+    /// With a policy of more than 24 hours the deadline set at admission is the hard
+    /// end: holding never shortens it.
+    #[test]
+    fn a_longer_deadline_of_the_policy_is_kept() {
+        let mut f = fixture();
+        f["deliveries"][0]["expires_at_utc_ms"] = json!(NOW + 2 * DAY);
+        run(
+            json!({"fixture": f, "steps": [
+                attach(), out("out", ALICE, "turn-1", None), back("good", ALICE)]}),
+            json!({"step_expectations": [
+                {"name": "out", "delivery_states": {D1: {"expires_at_ms": NOW + 2 * DAY,
+                    "hard_end_ms": NOW + 2 * DAY, "held_remaining_ms": 2 * DAY}}},
+                {"name": "good", "delivery_states": {D1: {"expires_at_ms": NOW + 2 * DAY}}}
+            ]}),
+        );
+    }
+
+    /// A message sent to a member that is out starts held; one that returns to its queue
+    /// is held then; a probe stays held and keeps what it had left.
+    #[test]
+    fn a_message_is_held_when_it_enters_the_queue_of_a_member_that_is_out() {
+        let refused = json!({"kind": "refused", "retryable": true, "reason": "busy"});
+        let send = driver(
+            "send",
+            "message.send",
+            json!({"swarm_id": SWARM, "from": {"session_id": LEAD, "epoch": 1}, "to": "bob",
+                "thread_id": "t", "summary": "s", "body": "b", "idempotency_key": "k1"}),
+        );
+        run(
+            json!({"fixture": fixture(), "steps": [
+                attach(),
+                lease("leased"),
+                tick("minute", MINUTE),
+                // D1 is `dispatching`: it is not held yet, D2 is.
+                out("out", ALICE, "turn-1", None),
+                report("back", D1, 1, refused.clone()),
+                out("at_once", ALICE, "turn-2", Some(0)),
+                tick("later", MINUTE),
+                lease("probe"),
+                report("back_again", D1, 2, refused),
+                out("bob_out", BOB, "turn-1", None),
+                send,
+                {"name": "view", "caller": "operator", "method": "message.list",
+                    "params": {"swarm_id": SWARM}}
+            ]}),
+            json!({
+                "step_expectations": [
+                    leased("leased", &[D1, D3]),
+                    {"name": "out", "delivery_states": {
+                        D1: {"expires_at_ms": NOW + 30 * MINUTE, "hard_end_ms": null},
+                        D2: {"expires_at_ms": NOW + DAY, "held_remaining_ms": 29 * MINUTE}}},
+                    {"name": "back", "delivery_states": {D1: {"state": "queued",
+                        "expires_at_ms": NOW + DAY, "held_remaining_ms": 29 * MINUTE}}},
+                    {"name": "probe", "leases": [D1], "delivery_states": {D1: {
+                        "state": "dispatching", "held_remaining_ms": 29 * MINUTE}}},
+                    {"name": "back_again", "delivery_states": {D1: {"state": "queued",
+                        "expires_at_ms": NOW + DAY, "held_remaining_ms": 29 * MINUTE}}},
+                    // The fourth message, with the latest end it can get.
+                    {"name": "view", "result_fields": {
+                        "messages.3.delivery.expires_at_ms": NOW + 2 * MINUTE + DAY}}
+                ],
+                // Its lease lapsed after two minutes; it was never held.
+                "delivery_states": {D3: {"state": "uncertain", "hard_end_ms": null}}
+            }),
+        );
+    }
+
+    /// Every held delivery that is not terminal is released, whatever ends the record:
+    /// here an attached Driver without the capability, and the end of the member.
+    #[test]
+    fn the_end_of_a_record_releases_every_open_delivery() {
+        let held = json!(20 * MINUTE);
+        let mut f = fixture();
+        for (i, state) in ["queued", "uncertain"].iter().enumerate() {
+            let d = &mut f["deliveries"][i];
+            d["state"] = json!(state);
+            d["expires_at_utc_ms"] = json!(NOW + DAY);
+            d["hard_end_ms"] = json!(NOW + DAY);
+            d["held_remaining_ms"] = held.clone();
+        }
+        f["deliveries"][1]["lease_epoch"] = json!(1);
+        f["deliveries"][1]["outcome_unknown"] = json!(true);
+        f["deliveries"][1]["lease_holder"] = json!("driver_a");
+        f["availability"] = json!({"alice": {"state": "unavailable"}});
+        let free = |state: &str| {
+            json!({"state": state, "expires_at_ms": NOW + 20 * MINUTE,
+                "hard_end_ms": NOW + DAY, "held_remaining_ms": null})
+        };
+        run(
+            json!({"fixture": f, "steps": [attach_on("old", "driver_old", SWARM)]}),
+            json!({"availability": {"alice": null},
+                "delivery_states": {D1: free("queued"), D2: free("uncertain")}}),
+        );
+        for d in 0..2 {
+            let m = &mut f["messages"][d];
+            m["to_member_id"] = json!("kid");
+        }
+        f["availability"] = json!({"kid": {"state": "unavailable"}});
+        run(
+            json!({"fixture": f, "steps": [attach(), driver("end", "member.terminate",
+                json!({"swarm_id": SWARM, "scope": "one",
+                    "actor": {"session_id": LEAD, "epoch": 1}, "target_member_id": "kid",
+                    "operation_id": "op-end"}))]}),
+            json!({"availability": {"kid": null},
+                "delivery_states": {D1: {"state": "expired", "held_remaining_ms": null},
+                    D2: free("uncertain")}}),
+        );
+    }
 }

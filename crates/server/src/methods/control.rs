@@ -38,7 +38,7 @@ impl<S: Store> Service<S> {
             })?;
             // Record the operation so a reuse with other params is a conflict.
             let op = self.operation(key, digest, &result)?;
-            self.store.apply(&[], Some(op))?;
+            self.store.apply(&[], &[], Some(op))?;
             self.committed()?;
             return Ok((result, Vec::new()));
         }

@@ -3,6 +3,7 @@
 //! exposing SQL, paths or content.
 
 use rusqlite::ErrorCode;
+use swarm_kernel_core::availability::Hold;
 use swarm_kernel_core::delivery::{DeliveryState, DeliveryStatus};
 use swarm_kernel_core::ids::{DriverId, MessageId, Seq};
 use swarm_kernel_core::traits::{DeliveryRecord, DriverRef, PrincipalRef, StoreError, WallMs};
@@ -67,7 +68,20 @@ impl Row {
                 })
             })
             .transpose()?;
-        Ok(DeliveryRecord {
+        let optional = |i: usize| {
+            r.get::<_, Option<i64>>(i)
+                .map_err(g)
+                .and_then(|v| v.map(uint).transpose())
+        };
+        let hold = match (optional(15)?, optional(16)?) {
+            (None, None) => None,
+            (remaining_ms, Some(end)) => Some(Hold {
+                hard_end: WallMs(end),
+                remaining_ms,
+            }),
+            (Some(_), None) => return Err(StoreError::Corrupt),
+        };
+        let record = DeliveryRecord {
             delivery_id: parse(&text(0)?)?,
             message_id: MessageId {
                 swarm: parse(&text(1)?)?,
@@ -82,6 +96,12 @@ impl Row {
             lease_holder: holder,
             expires_at: WallMs(num(12)?),
             admission_order: num(13)?,
-        })
+            hold,
+        };
+        if record.deadline().is_consistent() {
+            Ok(record)
+        } else {
+            Err(StoreError::Corrupt)
+        }
     }
 }

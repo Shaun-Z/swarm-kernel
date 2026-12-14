@@ -29,6 +29,7 @@ use rusqlite::{
     Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
 };
 use swarm_kernel_core::authority::{AuthMethod, AuthorityRecord, Registration};
+use swarm_kernel_core::availability::AvailabilityWrite;
 use swarm_kernel_core::delivery::{DeliveryState, DeliveryStatus, lease_open_after};
 use swarm_kernel_core::ids::{
     DeliveryId, MemberId, MessageId, NodeId, ProjectId, Seq, SessionId, SwarmId, TeamId,
@@ -736,7 +737,7 @@ fn record_operation(tx: &Transaction<'_>, op: &OperationRecord) -> Result<(), St
 
 const DELIVERY_COLUMNS: &str = "delivery_id, swarm, node, seq, sender, recipient, state,
     outcome_unknown, lease_epoch, lease_open, holder, holder_idempotent, expires_at,
-    admission_order, holder_driver_epoch";
+    admission_order, holder_driver_epoch, held_remaining, hard_end";
 
 fn query_deliveries(
     c: &Connection,
@@ -792,7 +793,7 @@ fn insert_delivery(
     tx.execute(
         &format!(
             "INSERT INTO deliveries ({DELIVERY_COLUMNS}, terminal_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)"
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)"
         ),
         params![
             d.delivery_id.to_string(),
@@ -813,6 +814,11 @@ fn insert_delivery(
                 .and_then(|h| h.driver_epoch)
                 .map(int)
                 .transpose()?,
+            d.hold
+                .and_then(|h| h.remaining_ms)
+                .map(int)
+                .transpose()?,
+            d.hold.map(|h| int(h.hard_end.0)).transpose()?,
             terminal_at.map(|t| int(t.0)).transpose()?,
         ],
     )
@@ -909,6 +915,7 @@ impl LedgerStore for SqliteStore {
                 lease_holder: None,
                 admission_order: order,
                 expires_at: a.expires_at,
+                hold: a.hold,
             };
             insert_delivery(tx, &record, None)?;
             faults.check(points::ADMIT_AFTER_DELIVERY)?;
@@ -1094,6 +1101,24 @@ fn within_limits(tx: &Transaction<'_>, a: &Admission) -> Result<bool, StoreError
 }
 
 impl MessageStore for SqliteStore {
+    fn admitted_at(&self, id: &MessageId) -> Result<Option<WallMs>, StoreError> {
+        self.read(|c| {
+            c.query_row(
+                "SELECT admitted_at FROM messages WHERE swarm = ?1 AND node = ?2 AND seq = ?3",
+                params![
+                    id.swarm.to_string(),
+                    id.origin_node.to_string(),
+                    int(id.origin_seq.get())?
+                ],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()
+            .map_err(|e| sql_err(&e))?
+            .map(|at| uint(at).map(WallMs))
+            .transpose()
+        })
+    }
+
     fn message(&self, id: &MessageId) -> Result<Option<StoredMessage>, StoreError> {
         self.read(|c| {
             let d = query_deliveries(
@@ -1195,10 +1220,12 @@ impl OutboxStore for SqliteStore {
     fn apply(
         &mut self,
         writes: &[TransitionWrite],
+        availability: &[AvailabilityWrite],
         operation: Option<OperationRecord>,
     ) -> Result<(), StoreError> {
         self.write(points::APPLY, points::APPLY_COMMIT, |tx, faults| {
             apply_transitions(tx, faults, writes)?;
+            availability::write_in(tx, availability)?;
             if let Some(op) = &operation {
                 record_operation(tx, op)?;
             }
@@ -1553,6 +1580,9 @@ pub(crate) fn apply_transitions(
             ],
         )
         .map_err(|e| sql_err(&e))?;
+        if let Some(d) = &w.deadline {
+            availability::set_deadline(tx, &w.delivery_id, d)?;
+        }
         if w.lease.is_some() {
             let position = counter_next(tx, "lease_order")?;
             let m = record.message_id;
