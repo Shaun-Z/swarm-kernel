@@ -1,5 +1,9 @@
-//! The `capability.check` budget (SPEC §14.11; Lead rulings #1693 D2, #1699, #1709):
-//! one token bucket per (principal, Swarm), in memory only.
+//! Token buckets, in memory only: the `capability.check` budget (SPEC §14.11; Lead
+//! rulings #1693 D2, #1699, #1709), one per (principal, Swarm), and the budget of
+//! `unavailable` reports (SPEC §14.15), one per (Swarm, member).
+//!
+//! The rest of this text is about `capability.check`; the same holds for the reports,
+//! where every accepted one can rewrite the messages that wait for its member.
 //!
 //! Every allowed call writes one audit row, and audit rows are never pruned (§8), so
 //! the bucket bounds the ledger growth one principal can cause in one Swarm: at most
@@ -17,8 +21,11 @@
 
 use std::collections::BTreeMap;
 
+#[cfg(test)]
 use swarm_kernel_core::ids::SwarmId;
-use swarm_kernel_core::traits::{MonoMs, PrincipalRef};
+use swarm_kernel_core::traits::MonoMs;
+#[cfg(test)]
+use swarm_kernel_core::traits::PrincipalRef;
 
 /// Units per call: a refill of `per_minute` units per millisecond adds `per_minute`
 /// calls per 60,000 ms, so the arithmetic stays in integers.
@@ -37,6 +44,11 @@ impl CheckRate {
     pub const DEFAULT: Self = Self {
         burst: 60,
         per_minute: 10,
+    };
+    /// `unavailable` reports of one member (SPEC §14.15); not configurable.
+    pub const AVAILABILITY: Self = Self {
+        burst: 20,
+        per_minute: 1,
     };
     pub const MAX_BURST: u32 = 10_000;
     pub const MAX_PER_MINUTE: u32 = 6_000;
@@ -57,12 +69,20 @@ struct Bucket {
     at: MonoMs,
 }
 
-#[derive(Debug, Default)]
-pub(crate) struct CheckBudget {
-    buckets: BTreeMap<(PrincipalRef, SwarmId), Bucket>,
+#[derive(Debug)]
+pub(crate) struct Budget<K> {
+    buckets: BTreeMap<K, Bucket>,
 }
 
-impl CheckBudget {
+impl<K> Default for Budget<K> {
+    fn default() -> Self {
+        Self {
+            buckets: BTreeMap::new(),
+        }
+    }
+}
+
+impl<K: Ord> Budget<K> {
     fn refilled(rate: CheckRate, b: Bucket, now: MonoMs) -> u64 {
         let elapsed = now.0.saturating_sub(b.at.0);
         b.units
@@ -70,20 +90,33 @@ impl CheckBudget {
             .min(rate.capacity())
     }
 
-    /// Takes one call from the pair's budget, or returns the milliseconds until one
-    /// call is available.
-    pub fn take(
-        &mut self,
-        rate: CheckRate,
-        principal: PrincipalRef,
-        swarm: SwarmId,
-        now: MonoMs,
-    ) -> Result<(), u64> {
-        let key = (principal, swarm);
-        let units = match self.buckets.get(&key) {
+    fn units(&self, rate: CheckRate, key: &K, now: MonoMs) -> u64 {
+        match self.buckets.get(key) {
             Some(b) => Self::refilled(rate, *b, now),
             None => rate.capacity(),
-        };
+        }
+    }
+
+    /// The milliseconds until one call is available.
+    fn wait(rate: CheckRate, units: u64) -> u64 {
+        let missing = UNITS_PER_CALL.saturating_sub(units);
+        missing.div_ceil(u64::from(rate.per_minute).max(1))
+    }
+
+    /// Whether a call is available, without taking it: `Err` as [`Self::take`].
+    pub fn check(&self, rate: CheckRate, key: &K, now: MonoMs) -> Result<(), u64> {
+        let units = self.units(rate, key, now);
+        if units >= UNITS_PER_CALL {
+            Ok(())
+        } else {
+            Err(Self::wait(rate, units))
+        }
+    }
+
+    /// Takes one call from the budget of `key`, or returns the milliseconds until one
+    /// call is available.
+    pub fn take(&mut self, rate: CheckRate, key: K, now: MonoMs) -> Result<(), u64> {
+        let units = self.units(rate, &key, now);
         if units >= UNITS_PER_CALL {
             self.buckets.insert(
                 key,
@@ -95,9 +128,7 @@ impl CheckBudget {
             Ok(())
         } else {
             self.buckets.insert(key, Bucket { units, at: now });
-            let missing = UNITS_PER_CALL.saturating_sub(units);
-            let per_ms = u64::from(rate.per_minute).max(1);
-            Err(missing.div_ceil(per_ms))
+            Err(Self::wait(rate, units))
         }
     }
 
@@ -132,16 +163,16 @@ mod tests {
             burst: 3,
             per_minute: 10,
         };
-        let mut b = CheckBudget::default();
+        let mut b = Budget::default();
         let (p, s) = key(1);
         for _ in 0..3 {
-            assert_eq!(b.take(rate, p, s, MonoMs(0)), Ok(()));
+            assert_eq!(b.take(rate, (p, s), MonoMs(0)), Ok(()));
         }
         // One call per 6,000 ms at 10/min.
-        assert_eq!(b.take(rate, p, s, MonoMs(0)), Err(6_000));
-        assert_eq!(b.take(rate, p, s, MonoMs(5_999)), Err(1));
-        assert_eq!(b.take(rate, p, s, MonoMs(6_000)), Ok(()));
-        assert_eq!(b.take(rate, p, s, MonoMs(6_000)), Err(6_000));
+        assert_eq!(b.take(rate, (p, s), MonoMs(0)), Err(6_000));
+        assert_eq!(b.take(rate, (p, s), MonoMs(5_999)), Err(1));
+        assert_eq!(b.take(rate, (p, s), MonoMs(6_000)), Ok(()));
+        assert_eq!(b.take(rate, (p, s), MonoMs(6_000)), Err(6_000));
     }
 
     #[test]
@@ -150,14 +181,14 @@ mod tests {
             burst: 1,
             per_minute: 1,
         };
-        let mut b = CheckBudget::default();
+        let mut b = Budget::default();
         let (p1, s) = key(1);
         let (p2, _) = key(2);
-        assert_eq!(b.take(rate, p1, s, MonoMs(0)), Ok(()));
-        assert!(b.take(rate, p1, s, MonoMs(0)).is_err());
-        assert_eq!(b.take(rate, p2, s, MonoMs(0)), Ok(()));
+        assert_eq!(b.take(rate, (p1, s), MonoMs(0)), Ok(()));
+        assert!(b.take(rate, (p1, s), MonoMs(0)).is_err());
+        assert_eq!(b.take(rate, (p2, s), MonoMs(0)), Ok(()));
         let other = SwarmId::from_u128(8);
-        assert_eq!(b.take(rate, p1, other, MonoMs(0)), Ok(()));
+        assert_eq!(b.take(rate, (p1, other), MonoMs(0)), Ok(()));
     }
 
     #[test]
@@ -166,14 +197,14 @@ mod tests {
             burst: 2,
             per_minute: 60,
         };
-        let mut b = CheckBudget::default();
+        let mut b = Budget::default();
         let (p, s) = key(1);
-        assert_eq!(b.take(rate, p, s, MonoMs(0)), Ok(()));
-        assert_eq!(b.take(rate, p, s, MonoMs(0)), Ok(()));
+        assert_eq!(b.take(rate, (p, s), MonoMs(0)), Ok(()));
+        assert_eq!(b.take(rate, (p, s), MonoMs(0)), Ok(()));
         // In debt: kept, and a refused call does not reset the debt.
         b.evict_full(rate, MonoMs(500));
         assert_eq!(b.len(), 1);
-        assert!(b.take(rate, p, s, MonoMs(500)).is_err());
+        assert!(b.take(rate, (p, s), MonoMs(500)).is_err());
         // 2 calls at 60/min refill in 2,000 ms: full, evicted.
         b.evict_full(rate, MonoMs(1_999));
         assert_eq!(b.len(), 1);

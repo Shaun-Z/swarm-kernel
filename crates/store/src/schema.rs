@@ -5,10 +5,10 @@
 
 /// The schema version this build writes. A database with a higher version was
 /// written by a newer kernel and is refused (no downgrade).
-pub const VERSION: u32 = 12;
+pub const VERSION: u32 = 13;
 
 /// Migration `n` (index `n - 1`) moves the schema from version `n - 1` to `n`.
-pub const MIGRATIONS: [&str; 12] = [V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12];
+pub const MIGRATIONS: [&str; 13] = [V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13];
 
 const V1: &str = r"
 CREATE TABLE counters (
@@ -672,4 +672,32 @@ const V12: &str = r"
 CREATE INDEX intents_by_state ON intents (swarm_id, state, seq);
 CREATE INDEX intents_by_member ON intents (swarm_id, member_id, seq);
 CREATE INDEX intents_by_member_state ON intents (swarm_id, member_id, state, seq);
+";
+
+/// Member availability (SPEC §14.15): at most one row per member that is not
+/// `available`, and for a message held meanwhile the time it had left
+/// (`held_remaining`) and the latest time it may get (`hard_end`). Both are NULL for
+/// a message that was never held, so existing rows keep their meaning.
+const V13: &str = r"
+CREATE TABLE availability (
+    swarm_id TEXT NOT NULL,
+    member_id TEXT NOT NULL,
+    epoch INTEGER NOT NULL,
+    state TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    report_id TEXT,
+    report_digest BLOB,
+    since INTEGER NOT NULL,
+    reported_at INTEGER NOT NULL,
+    retry_after INTEGER,
+    wait_end INTEGER,
+    probe TEXT,
+    PRIMARY KEY (swarm_id, member_id)
+) STRICT;
+
+CREATE INDEX availability_waiting ON availability (wait_end)
+    WHERE wait_end IS NOT NULL;
+
+ALTER TABLE deliveries ADD COLUMN held_remaining INTEGER;
+ALTER TABLE deliveries ADD COLUMN hard_end INTEGER;
 ";

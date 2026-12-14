@@ -23,6 +23,12 @@
 //! - `transitions`: `[{swarm_id, ...transition}]`, extra (e.g. committed) history.
 //! - `operations[].pre_v6: true` stores the operation without a request digest;
 //!   `deliveries[].driver_epoch` sets the lease holder's attachment epoch.
+//! - `sessions[].swarm_id`: the session's Swarm, the harness Swarm when absent.
+//! - `availability`: `{member: {state, reason?, epoch?, report_id?, since_ms?,
+//!   reported_at_ms?, retry_after_ms?, wait_end_ms?, probe?}}` (SPEC §14.15): stored
+//!   records, written without an audit event. `member` is a member of the harness
+//!   Swarm or `swarm_id/member_id`. Defaults: `unknown`, epoch 1, the fixture time,
+//!   otherwise absent. No request digest matches a seeded `report_id`.
 //!
 //! `input.steps` run in order; each is one of:
 //!
@@ -34,13 +40,15 @@
 //!   steps; after `close` the same name reopens as a new connection (a reconnect).
 //!   Without `connection` every request gets a fresh one. `fail_point` arms one
 //!   store write point (SQLite names; the memory store maps them to its own).
+//!   `service.after_commit` fails the answer after the write is stored.
 //!   `advance_ms` advances the clock (without a tick) just before the request, so
 //!   `delivery.available` that came due is routed with its reply.
 //! - `{name, close: "<connection>"}`: the connection closes (its attachment ends).
 //! - `{name, tick: true, advance_ms?}`: the clock advances, then one service tick.
-//! - `{name, restart: true, max_frame?}`: the service restarts on the same store; all
-//!   attachments and connections are gone. `max_frame` restarts with that frame limit
-//!   (configuration lowered after data was stored).
+//! - `{name, restart: true, max_frame?, wall_back_ms?}`: the service restarts on the
+//!   same store; all attachments and connections are gone. `max_frame` restarts with
+//!   that frame limit (configuration lowered after data was stored). `wall_back_ms`
+//!   sets the wall clock back by that much while the service is stopped.
 //! - `{name, seed_authority: {swarm_id: partial record}}`: authority records are
 //!   rewritten in the fixture `authority` form (test-only; reaches states the
 //!   protocol never leaves, e.g. an open window on a `kernel` Swarm).
@@ -82,8 +90,13 @@
 //!   delivery IDs in order), `events` (the names of the events routed with a
 //!   successful reply, in order), `event_versions` (the same events with their
 //!   internal routing tag, e.g. `message.state 0.3`; P3-11a), `rows_read_at_most` (the lineage,
-//!   proposal, intent and session rows the step's store reads returned; P3-10b3).
+//!   proposal, intent and session rows the step's store reads returned; P3-10b3),
+//!   `availability` (as below, right after the step). An expectation that names a
+//!   `tick`, `restart` or other step without a response may hold only `availability`.
 //! - `authority: {swarm_id: partial record}` read back from the store at the end.
+//! - `availability: {member: partial record | null}` (SPEC §14.15) with the fields of
+//!   the fixture key, read back from the store; `null` means no record, and a field
+//!   named as null must be absent.
 //! - `audit_counts: {kind: n}` and `delivery_states: {delivery_id: partial state}`.
 //! - `audit_details: {kind: {count?, includes?: [..], excludes?: [..],
 //!   max_detail_bytes?}}`: every audit row of `kind` contains each `includes`
@@ -111,6 +124,7 @@ use swarm_kernel_proto::text::Digest;
 use swarm_kernel_server::caller::ConnectionId;
 use swarm_kernel_server::conn::{Connection, Step};
 use swarm_kernel_server::event::Event;
+use swarm_kernel_server::service::AFTER_COMMIT;
 use swarm_kernel_server::{Caller, OfflineCheck, OfflineRequest};
 
 use crate::backend::FixtureStore;
@@ -261,7 +275,8 @@ fn seed<S: FixtureStore>(h: &mut Harness<S>, fixture: &Value) -> R {
             .store_mut()
             .seed_transition(&swarm, transition(t)?)?;
     }
-    crate::vectors_lifecycle::seed(h, fixture)
+    crate::vectors_lifecycle::seed(h, fixture)?;
+    crate::vectors_availability::seed(h, fixture)
 }
 
 // ---------------------------------------------------------------- connections
@@ -401,6 +416,8 @@ impl<S: FixtureStore> Runner<S> {
         }
         crate::vectors_lifecycle::substitute(&mut params, results)?;
         let point = match step.get("fail_point").and_then(Value::as_str) {
+            // The write is stored and only its answer is lost.
+            Some(AFTER_COMMIT) => Some(AFTER_COMMIT),
             Some(name) => Some(S::write_point(name).ok_or(format!("unknown write point {name}"))?),
             None => None,
         };
@@ -571,7 +588,7 @@ fn error_of<'a>(r: &'a Response, what: &str) -> Result<&'a ErrorWire, String> {
 
 fn check_step(w: &Value, r: &Response, results: &BTreeMap<String, Map<String, Value>>) -> R {
     let e = Expect::new(w)?;
-    e.ignore(&["name", "rows_read_at_most"]);
+    e.ignore(&["name", "rows_read_at_most", "availability"]);
     if let Some(want) = e.bool("closed") {
         check("closed", r.closed, want)?;
     }
@@ -798,6 +815,9 @@ fn check_final<S: FixtureStore>(h: &Harness<S>, e: &Expect<'_>) -> R {
         }
     }
     crate::vectors_lifecycle::check_final(h, e)?;
+    if let Some(want) = e.get("availability") {
+        crate::vectors_availability::check_records(h, want)?;
+    }
     if let Some(states) = e.get("delivery_states") {
         crate::vectors_service::check_states(h, states)?;
     }
@@ -869,6 +889,110 @@ fn check_final<S: FixtureStore>(h: &Harness<S>, e: &Expect<'_>) -> R {
 
 // ---------------------------------------------------------------- engine
 
+/// Runs a step that gives no response; `false` when `step` is another kind of step.
+/// A restart replaces the runner, so it goes in and out by value.
+fn silent_step<S: FixtureStore>(
+    mut runner: Runner<S>,
+    step: &Value,
+) -> Result<(Runner<S>, bool), String> {
+    let name = text(step, "name")?;
+    if let Some(conn) = step.get("close").and_then(Value::as_str) {
+        runner.close(conn)?;
+        return Ok((runner, true));
+    }
+    if step.get("tick").and_then(Value::as_bool) == Some(true) {
+        let ms = opt_uint(step, "advance_ms", 0);
+        runner.h.clock.advance(ms);
+        runner.h.tick()?;
+        return Ok((runner, true));
+    }
+    if step.get("policy_tamper").and_then(Value::as_bool) == Some(true) {
+        // A fault outside every kernel path: the stored policy gets the next
+        // revision and another plugin definition digest (Lead ruling #1434).
+        let swarm = runner.h.swarm;
+        let store = runner.h.service.store_mut();
+        let mut p = swarm_kernel_core::traits::ControlStore::policy(&*store, &swarm)
+            .map_err(|e| format!("{name}: policy_tamper: {e}"))?
+            .ok_or(format!("{name}: policy_tamper: no policy"))?;
+        p.revision = p.revision.saturating_add(1);
+        p.digest = format!("sha256:{}", "ee".repeat(32));
+        store
+            .seed_policy(p)
+            .map_err(|e| format!("{name}: policy_tamper: {e}"))?;
+        return Ok((runner, true));
+    }
+    if step.get("forget_message_numbers").and_then(Value::as_bool) == Some(true) {
+        forget_message_numbers(&mut runner.h)
+            .map_err(|e| format!("{name}: forget_message_numbers: {e}"))?;
+        return Ok((runner, true));
+    }
+    // `seed_authority: {swarm_id: partial record}` rewrites authority records
+    // mid-run, in the fixture `authority` form (test-only; P3-11a): it reaches
+    // states the protocol never leaves, such as an open window on a `kernel`
+    // Swarm.
+    if let Some(map) = step.get("seed_authority").and_then(Value::as_object) {
+        for (id, v) in map {
+            let swarm: SwarmId = parse(id)?;
+            let r = record(swarm, v).map_err(|e| format!("{name}: seed_authority: {e}"))?;
+            runner
+                .h
+                .service
+                .store_mut()
+                .seed_authority(r)
+                .map_err(|e| format!("{name}: seed_authority: {e}"))?;
+        }
+        return Ok((runner, true));
+    }
+    if let Some(label) = step.get("revoke").and_then(Value::as_str) {
+        let id = runner
+            .h
+            .principals
+            .get(label)
+            .ok_or_else(|| format!("{name}: revoke names no principal `{label}`"))?
+            .principal;
+        let at = swarm_kernel_core::traits::Clock::wall(&*runner.h.clock);
+        let revoked = swarm_kernel_core::traits::PrincipalStore::revoke_principal(
+            runner.h.service.store_mut(),
+            &id,
+            at,
+        )
+        .map_err(|e| format!("{name}: revoke: {e}"))?;
+        if revoked.is_none() {
+            return Err(format!("{name}: revoke: `{label}` is not stored"));
+        }
+        return Ok((runner, true));
+    }
+    if step.get("restart").and_then(Value::as_bool) == Some(true) {
+        // A restart drops every connection with the process.
+        for c in runner.conns.values_mut() {
+            c.open = false;
+        }
+        let Runner {
+            h, default_version, ..
+        } = runner;
+        if let Some(ms) = step.get("wall_back_ms").and_then(Value::as_u64) {
+            let now = swarm_kernel_core::traits::Clock::wall(&*h.clock);
+            h.clock.set_wall(WallMs(now.0.saturating_sub(ms)));
+        }
+        let h = match step.get("max_frame").and_then(Value::as_u64) {
+            Some(m) => {
+                let m = usize::try_from(m).map_err(|_| format!("{name}: max_frame"))?;
+                h.restart_with(|c| c.max_frame = m)?
+            }
+            None => h.restart()?,
+        };
+        runner = Runner {
+            h,
+            default_version,
+            conns: BTreeMap::new(),
+            next_conn: 1_000_000,
+            next_request: 0,
+        };
+        return Ok((runner, true));
+    }
+    Ok((runner, false))
+}
+
 fn run_one<S: FixtureStore>(
     fixture: &Value,
     input: &Value,
@@ -915,92 +1039,18 @@ fn run_one<S: FixtureStore>(
     let mut results: BTreeMap<String, Map<String, Value>> = BTreeMap::new();
     for step in steps {
         let name = text(step, "name")?;
-        if let Some(conn) = step.get("close").and_then(Value::as_str) {
-            runner.close(conn)?;
-            continue;
-        }
-        if step.get("tick").and_then(Value::as_bool) == Some(true) {
-            let ms = opt_uint(step, "advance_ms", 0);
-            runner.h.clock.advance(ms);
-            runner.h.tick()?;
-            continue;
-        }
-        if step.get("policy_tamper").and_then(Value::as_bool) == Some(true) {
-            // A fault outside every kernel path: the stored policy gets the next
-            // revision and another plugin definition digest (Lead ruling #1434).
-            let swarm = runner.h.swarm;
-            let store = runner.h.service.store_mut();
-            let mut p = swarm_kernel_core::traits::ControlStore::policy(&*store, &swarm)
-                .map_err(|e| format!("{name}: policy_tamper: {e}"))?
-                .ok_or(format!("{name}: policy_tamper: no policy"))?;
-            p.revision = p.revision.saturating_add(1);
-            p.digest = format!("sha256:{}", "ee".repeat(32));
-            store
-                .seed_policy(p)
-                .map_err(|e| format!("{name}: policy_tamper: {e}"))?;
-            continue;
-        }
-        if step.get("forget_message_numbers").and_then(Value::as_bool) == Some(true) {
-            forget_message_numbers(&mut runner.h)
-                .map_err(|e| format!("{name}: forget_message_numbers: {e}"))?;
-            continue;
-        }
-        // `seed_authority: {swarm_id: partial record}` rewrites authority records
-        // mid-run, in the fixture `authority` form (test-only; P3-11a): it reaches
-        // states the protocol never leaves, such as an open window on a `kernel`
-        // Swarm.
-        if let Some(map) = step.get("seed_authority").and_then(Value::as_object) {
-            for (id, v) in map {
-                let swarm: SwarmId = parse(id)?;
-                let r = record(swarm, v).map_err(|e| format!("{name}: seed_authority: {e}"))?;
-                runner
-                    .h
-                    .service
-                    .store_mut()
-                    .seed_authority(r)
-                    .map_err(|e| format!("{name}: seed_authority: {e}"))?;
-            }
-            continue;
-        }
-        if let Some(label) = step.get("revoke").and_then(Value::as_str) {
-            let id = runner
-                .h
-                .principals
-                .get(label)
-                .ok_or_else(|| format!("{name}: revoke names no principal `{label}`"))?
-                .principal;
-            let at = swarm_kernel_core::traits::Clock::wall(&*runner.h.clock);
-            let revoked = swarm_kernel_core::traits::PrincipalStore::revoke_principal(
-                runner.h.service.store_mut(),
-                &id,
-                at,
-            )
-            .map_err(|e| format!("{name}: revoke: {e}"))?;
-            if revoked.is_none() {
-                return Err(format!("{name}: revoke: `{label}` is not stored"));
-            }
-            continue;
-        }
-        if step.get("restart").and_then(Value::as_bool) == Some(true) {
-            // A restart drops every connection with the process.
-            for c in runner.conns.values_mut() {
-                c.open = false;
-            }
-            let Runner { h, .. } = runner;
-            let h = match step.get("max_frame").and_then(Value::as_u64) {
-                Some(m) => {
-                    let m = usize::try_from(m).map_err(|_| format!("{name}: max_frame"))?;
-                    h.restart_with(|c| c.max_frame = m)?
+        let silent;
+        (runner, silent) = silent_step(runner, step)?;
+        if silent {
+            if let Some(w) = want.get(name) {
+                let e = Expect::new(w)?;
+                e.ignore(&["name"]);
+                if let Some(records) = e.get("availability") {
+                    crate::vectors_availability::check_records(&runner.h, records)
+                        .map_err(|m| format!("{name}: {m}"))?;
                 }
-                None => h.restart()?,
-            };
-            runner = Runner {
-                h,
-                default_version,
-                conns: BTreeMap::new(),
-                next_conn: 1_000_000,
-                next_request: 0,
-            };
+                e.finish().map_err(|m| format!("{name}: {m}"))?;
+            }
             continue;
         }
         // `advance_ms` on a request: the clock advances (no tick) just before it,
@@ -1038,6 +1088,10 @@ fn run_one<S: FixtureStore>(
                 }
             }
             check_step(w, &r, &results).map_err(|m| format!("{name}: {m}"))?;
+            if let Some(records) = w.get("availability") {
+                crate::vectors_availability::check_records(&runner.h, records)
+                    .map_err(|m| format!("{name}: {m}"))?;
+            }
         }
         if let Some(map) = r.ok() {
             results.insert(name.to_owned(), map.clone());

@@ -14,6 +14,7 @@
 //! Calls are blocking; the threading model belongs to the transport (P1-8).
 
 mod authority;
+mod availability;
 mod codec;
 mod lifecycle;
 mod operator;
@@ -114,6 +115,12 @@ pub mod points {
     pub const SWITCH_COMMIT: &str = "store.switch.commit";
     pub const HANDBACK_CONSUME: &str = "store.handback_consume";
     pub const HANDBACK_CONSUME_COMMIT: &str = "store.handback_consume.commit";
+    pub const AVAILABILITY: &str = "store.availability";
+    pub const AVAILABILITY_AFTER_ROW: &str = "store.availability.after_row";
+    pub const AVAILABILITY_COMMIT: &str = "store.availability.commit";
+    /// Every point inside the write of one availability record (SPEC §14.15).
+    pub const AVAILABILITY_WRITE_POINTS: [&str; 3] =
+        [AVAILABILITY, AVAILABILITY_AFTER_ROW, AVAILABILITY_COMMIT];
     /// Simulated integrity failure: when it fires, the call fails with `Corrupt`.
     pub const INTEGRITY: &str = "store.integrity";
 
@@ -2117,6 +2124,21 @@ pub fn create_v11_database(dir: &Path) -> Result<PathBuf, StoreError> {
     Ok(path)
 }
 
+/// Creates `<dir>/ledger.sqlite3` with exactly the v12 schema (the last before member
+/// availability), for migration tests. Test fixtures only.
+#[cfg(feature = "test-fixtures")]
+pub fn create_v12_database(dir: &Path) -> Result<PathBuf, StoreError> {
+    let path = dir.join(DB_FILE);
+    create_owner_only(&path).map_err(|_| StoreError::Unavailable)?;
+    let conn = Connection::open(&path).map_err(|e| sql_err(&e))?;
+    for migration in schema::MIGRATIONS.get(..12).unwrap_or_default() {
+        conn.execute_batch(migration).map_err(|e| sql_err(&e))?;
+    }
+    conn.execute_batch("PRAGMA user_version=12")
+        .map_err(|e| sql_err(&e))?;
+    Ok(path)
+}
+
 #[cfg(feature = "test-fixtures")]
 impl SqliteStore {
     /// Grants `swarm` to the stored principal `who`, as registration does (test-only).
@@ -2296,12 +2318,16 @@ impl SqliteStore {
         tx.commit().map_err(|e| sql_err(&e))
     }
 
-    /// Takes the ledger back to schema 11, which V12 only adds indexes to, with its
-    /// rows: an older ledger that holds a Swarm. Test fixtures only.
+    /// Takes the ledger back to schema 11 with its rows: an older ledger that holds a
+    /// Swarm. V12 only adds indexes; the availability records of V13 are lost. Test
+    /// fixtures only.
     pub fn back_to_v11(self) -> Result<(), StoreError> {
         self.conn
             .execute_batch(
-                "DROP INDEX intents_by_state; DROP INDEX intents_by_member;
+                "DROP TABLE availability;
+                 ALTER TABLE deliveries DROP COLUMN held_remaining;
+                 ALTER TABLE deliveries DROP COLUMN hard_end;
+                 DROP INDEX intents_by_state; DROP INDEX intents_by_member;
                  DROP INDEX intents_by_member_state; PRAGMA user_version=11",
             )
             .map_err(|e| sql_err(&e))
@@ -2347,6 +2373,7 @@ impl SqliteStore {
             "lanes",
             "swarm_authority",
             "swarm_transitions",
+            "availability",
         ])
     }
 

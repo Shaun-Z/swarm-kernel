@@ -13,6 +13,7 @@ use swarm_kernel_core::authority::{
     Revisions, SettlementRecord, SwitchStep, SwitchWrite, TransitionDetail, TransitionPhase,
     TransitionRecord, adopter_in,
 };
+use swarm_kernel_core::availability::{AvailabilityRecord, AvailabilityStore, AvailabilityWrite};
 use swarm_kernel_core::delivery::{DeliveryState, DeliveryStatus, lease_open_after};
 use swarm_kernel_core::fingerprint::Fingerprint;
 use swarm_kernel_core::ids::{
@@ -60,6 +61,9 @@ pub mod points {
     pub const LIFECYCLE_PRUNE: &str = "store.lifecycle_prune";
     pub const SWITCH: &str = "store.switch";
     pub const HANDBACK_CONSUME: &str = "store.handback_consume";
+    /// The write of one availability record (SPEC §14.15).
+    pub const AVAILABILITY: &str = "store.availability";
+    pub const AVAILABILITY_POINTS: [&str; 1] = [AVAILABILITY];
     /// The lifecycle write points (SPEC §14.4–§14.7).
     pub const LIFECYCLE_POINTS: [&str; 2] = [LIFECYCLE, LIFECYCLE_PRUNE];
     /// The switch write point (SPEC §14.9).
@@ -162,6 +166,8 @@ pub struct Tables {
     settlement_rows: BTreeMap<(TransitionId, String), SettlementRecord>,
     manifest_rows: BTreeMap<(TransitionId, String), ManifestItem>,
     handbacks: BTreeMap<HandbackId, HandbackRecord>,
+    /// Availability records (SPEC §14.15).
+    availability: BTreeMap<(SwarmId, MemberId), AvailabilityRecord>,
 }
 
 /// The authority record of a registered Swarm; corrupt when it is missing, made
@@ -742,6 +748,7 @@ impl AuthorityStore for MemoryStore {
                 delivery: None,
                 event: w.audit,
             });
+            availability_in(t, &w.availability, w.operation.at)?;
             upsert_operation(t, w.operation)
         })
     }
@@ -1361,6 +1368,77 @@ fn apply_transitions(t: &mut Tables, writes: &[TransitionWrite]) -> Result<(), S
         });
     }
     Ok(())
+}
+
+/// The compare-and-set record writes of SPEC §14.15 with their audit events.
+fn availability_in(
+    t: &mut Tables,
+    writes: &[AvailabilityWrite],
+    at: WallMs,
+) -> Result<(), StoreError> {
+    for w in writes {
+        let key = (w.swarm, w.member.clone());
+        if t.availability.get(&key) != w.expected.as_ref() {
+            return Err(StoreError::Conflict);
+        }
+        match &w.next {
+            Some(n) => {
+                if n.swarm != w.swarm || n.member != w.member || !n.is_consistent() {
+                    return Err(StoreError::Conflict);
+                }
+                t.availability.insert(key, n.clone());
+            }
+            None => {
+                t.availability.remove(&key);
+            }
+        }
+        t.audit.extend(w.audit.iter().map(|event| AuditRow {
+            at,
+            swarm: Some(w.swarm),
+            delivery: None,
+            event: event.clone(),
+        }));
+    }
+    Ok(())
+}
+
+impl AvailabilityStore for MemoryStore {
+    fn availability(
+        &self,
+        swarm: &SwarmId,
+        member: &MemberId,
+    ) -> Result<Option<AvailabilityRecord>, StoreError> {
+        let key = (*swarm, member.clone());
+        Ok(self.read()?.availability.get(&key).cloned())
+    }
+
+    fn availabilities(&self, swarm: &SwarmId) -> Result<Vec<AvailabilityRecord>, StoreError> {
+        let rows = self.read()?.availability.values();
+        Ok(rows.filter(|r| r.swarm == *swarm).cloned().collect())
+    }
+
+    fn waiting(&self, due: Option<WallMs>) -> Result<Vec<AvailabilityRecord>, StoreError> {
+        let mut rows: Vec<(WallMs, AvailabilityRecord)> = self
+            .read()?
+            .availability
+            .values()
+            .filter_map(|r| Some((r.wait_end?, r.clone())))
+            .filter(|(end, _)| due.is_none_or(|d| *end <= d))
+            .collect();
+        // Stable: equal ends stay in (Swarm, member) order.
+        rows.sort_by_key(|(end, _)| *end);
+        Ok(rows.into_iter().map(|(_, r)| r).collect())
+    }
+
+    fn write_availability(
+        &mut self,
+        write: AvailabilityWrite,
+        at: WallMs,
+    ) -> Result<(), StoreError> {
+        self.write(points::AVAILABILITY, |t| {
+            availability_in(t, std::slice::from_ref(&write), at)
+        })
+    }
 }
 
 fn commit_policy_in(
@@ -2238,6 +2316,7 @@ fn commit_lifecycle_in(t: &mut Tables, w: &LifecycleWrite) -> Result<(), StoreEr
         let by = (!w.keep_policy_committer).then_some(by);
         commit_policy_in(t, policy.clone(), w.at, by)?;
     }
+    availability_in(t, &w.availability, w.at)?;
     for event in &w.audit {
         t.audit.push(AuditRow {
             at: w.at,

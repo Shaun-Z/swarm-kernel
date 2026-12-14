@@ -3,6 +3,7 @@
 
 pub(crate) mod adopt;
 pub(crate) mod authority;
+mod availability;
 mod control;
 mod downgrade;
 pub(crate) mod driver;

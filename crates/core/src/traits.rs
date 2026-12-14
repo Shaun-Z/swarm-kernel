@@ -471,6 +471,8 @@ pub struct AttachWrite {
     pub expected_mode_revision: u64,
     pub driver_epoch: u64,
     pub worker_generation: u64,
+    /// Records that end because the Driver cannot report availability (SPEC §14.15).
+    pub availability: Vec<crate::availability::AvailabilityWrite>,
     pub audit: AuditEvent,
     pub operation: OperationRecord,
 }

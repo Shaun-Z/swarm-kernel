@@ -277,6 +277,7 @@ fn attach_in(
         delivery: None,
     };
     push_audit(tx, ctx, &w.audit)?;
+    crate::availability::write_in(tx, &w.availability, w.operation.at)?;
     faults.check(points::ATTACH_AFTER_AUDIT)?;
     upsert_operation(tx, &w.operation)
 }

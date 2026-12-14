@@ -1,0 +1,325 @@
+//! Member availability (SPEC §14.15): whether a member's turns can work at all.
+//!
+//! The Driver reports that a member cannot work and the kernel keeps its messages.
+//! A member without a record is `available`; a record is `unavailable` or `probing`.
+//! Everything here is pure: the service decides the next record and the store writes
+//! it as a compare-and-set, in the transaction of the change that caused it.
+
+use std::fmt;
+
+use crate::ids::{DeliveryId, MemberId, ReportId, SwarmId};
+use crate::lineage::wire_enum;
+use crate::traits::{AuditEvent, StoreError, WallMs};
+
+/// The longest wait a report may ask for: 7 days.
+pub const MAX_RETRY_AFTER_MS: u64 = 604_800_000;
+
+wire_enum!(
+    /// The state of a member as others see it.
+    AvailabilityState {
+        Available => "available",
+        Unavailable => "unavailable",
+        Probing => "probing",
+    }
+);
+
+wire_enum!(
+    /// The state of a stored record: there is none for an `available` member.
+    OutageState {
+        Unavailable => "unavailable",
+        Probing => "probing",
+    }
+);
+
+impl From<OutageState> for AvailabilityState {
+    fn from(s: OutageState) -> Self {
+        match s {
+            OutageState::Unavailable => AvailabilityState::Unavailable,
+            OutageState::Probing => AvailabilityState::Probing,
+        }
+    }
+}
+
+wire_enum!(
+    /// Why the turns of a member fail. Recorded and returned; no rule depends on it.
+    OutageReason {
+        UsageLimit => "usage_limit",
+        ContentRefused => "content_refused",
+        Overloaded => "overloaded",
+        Network => "network",
+        SignedOut => "signed_out",
+        RuntimeLost => "runtime_lost",
+        Unknown => "unknown",
+    }
+);
+
+wire_enum!(
+    /// Why a record moved to `probing` (audit).
+    ProbingCause {
+        Time => "time",
+        Operator => "operator",
+        NewSession => "new_session",
+    }
+);
+
+wire_enum!(
+    /// Why a record ended (audit).
+    AvailableCause {
+        Turn => "turn",
+        DriverWithoutAvailability => "driver_without_availability",
+        Switched => "switched",
+        Downgraded => "downgraded",
+        Terminated => "terminated",
+        Removed => "removed",
+    }
+);
+
+/// The last `unavailable` report of a record: its ID and the digest of its params,
+/// which tells a repeat from another report under the same ID.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReportRef {
+    pub id: ReportId,
+    pub digest: [u8; 32],
+}
+
+/// The one record of a member that is not `available`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AvailabilityRecord {
+    pub swarm: SwarmId,
+    pub member: MemberId,
+    /// The epoch of the member's current session.
+    pub epoch: u64,
+    pub state: OutageState,
+    pub reason: OutageReason,
+    /// `None` after the member got a new session: no report names that one yet.
+    pub report: Option<ReportRef>,
+    /// When the member went out: the first report of this record.
+    pub since: WallMs,
+    /// When the kernel committed the last report.
+    pub reported_at: WallMs,
+    /// The wait the last report asked for.
+    pub retry_after_ms: Option<u64>,
+    /// When the wait is over. Only with `unavailable`, and only when the report gave
+    /// a time.
+    pub wait_end: Option<WallMs>,
+    /// The delivery that is the open probe. Only with `probing`.
+    pub probe: Option<DeliveryId>,
+}
+
+/// An `unavailable` report as the record keeps it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OutageReport {
+    pub epoch: u64,
+    pub report: ReportRef,
+    pub reason: OutageReason,
+    pub retry_after_ms: Option<u64>,
+    pub at: WallMs,
+}
+
+impl AvailabilityRecord {
+    /// The record after an `unavailable` report. `previous` keeps its `since`. With
+    /// `retry_after_ms: 0` the member is `probing` at once.
+    pub fn reported(
+        swarm: SwarmId,
+        member: MemberId,
+        previous: Option<&Self>,
+        r: OutageReport,
+    ) -> Self {
+        let wait = r.retry_after_ms.filter(|ms| *ms > 0);
+        Self {
+            swarm,
+            member,
+            epoch: r.epoch,
+            state: if r.retry_after_ms == Some(0) {
+                OutageState::Probing
+            } else {
+                OutageState::Unavailable
+            },
+            reason: r.reason,
+            report: Some(r.report),
+            since: previous.map_or(r.at, |p| p.since),
+            reported_at: r.at,
+            retry_after_ms: r.retry_after_ms,
+            wait_end: wait.map(|ms| WallMs(r.at.0.saturating_add(ms))),
+            probe: None,
+        }
+    }
+
+    /// The record once the wait ended: `probing`, with no probe open.
+    pub fn probing(&self) -> Self {
+        Self {
+            state: OutageState::Probing,
+            wait_end: None,
+            probe: None,
+            ..self.clone()
+        }
+    }
+
+    /// The record after the member got the session of `epoch`.
+    pub fn rebound(&self, epoch: u64) -> Self {
+        Self {
+            epoch,
+            report: None,
+            ..self.probing()
+        }
+    }
+
+    /// The wait is over: `now` is at or after its end.
+    pub fn wait_over(&self, now: WallMs) -> bool {
+        self.wait_end.is_some_and(|end| now.0 >= end.0)
+    }
+
+    /// For the first pass over an opened ledger: the record with an end no further
+    /// away than the wait itself, when the stored end is further away because the wall
+    /// clock went back while the kernel was stopped.
+    pub fn clamped(&self, now: WallMs) -> Option<Self> {
+        let latest = WallMs(now.0.saturating_add(self.retry_after_ms?));
+        (self.wait_end?.0 > latest.0).then(|| Self {
+            wait_end: Some(latest),
+            ..self.clone()
+        })
+    }
+
+    /// What the types cannot say. A store refuses a row that breaks it as corrupt.
+    pub fn is_consistent(&self) -> bool {
+        let waits = self.wait_end.is_some();
+        self.epoch > 0
+            && (!waits || self.state == OutageState::Unavailable && self.retry_after_ms.is_some())
+            && (self.probe.is_none() || self.state == OutageState::Probing)
+    }
+}
+
+/// One compare-and-set change of a member's record, with its audit events.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AvailabilityWrite {
+    pub swarm: SwarmId,
+    pub member: MemberId,
+    /// The stored record must still equal this.
+    pub expected: Option<AvailabilityRecord>,
+    /// `None` ends the record: the member is `available`.
+    pub next: Option<AvailabilityRecord>,
+    pub audit: Vec<AuditEvent>,
+}
+
+/// The availability records (SPEC §14.15), at most one per member.
+pub trait AvailabilityStore {
+    fn availability(
+        &self,
+        swarm: &SwarmId,
+        member: &MemberId,
+    ) -> Result<Option<AvailabilityRecord>, StoreError>;
+    /// The records of the Swarm, by member.
+    fn availabilities(&self, swarm: &SwarmId) -> Result<Vec<AvailabilityRecord>, StoreError>;
+    /// The records of every Swarm whose wait has an end, earliest end first. With
+    /// `due`, only those that end at or before it.
+    fn waiting(&self, due: Option<WallMs>) -> Result<Vec<AvailabilityRecord>, StoreError>;
+    /// Applies one change in its own transaction; [`StoreError::Conflict`] when the
+    /// record changed.
+    fn write_availability(
+        &mut self,
+        write: AvailabilityWrite,
+        at: WallMs,
+    ) -> Result<(), StoreError>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn report(retry_after_ms: Option<u64>, at: u64, id: &str) -> OutageReport {
+        OutageReport {
+            epoch: 3,
+            report: ReportRef {
+                id: ReportId::parse(id).unwrap(),
+                digest: [1; 32],
+            },
+            reason: OutageReason::UsageLimit,
+            retry_after_ms,
+            at: WallMs(at),
+        }
+    }
+
+    fn record(previous: Option<&AvailabilityRecord>, r: OutageReport) -> AvailabilityRecord {
+        AvailabilityRecord::reported(
+            SwarmId::from_u128(1),
+            MemberId::parse("dev").unwrap(),
+            previous,
+            r,
+        )
+    }
+
+    #[test]
+    fn a_report_waits_probes_at_once_or_waits_without_an_end() {
+        let timed = record(None, report(Some(500), 1_000, "a"));
+        assert_eq!(timed.state, OutageState::Unavailable);
+        assert_eq!(timed.wait_end, Some(WallMs(1_500)));
+        assert!(!timed.wait_over(WallMs(1_499)));
+        assert!(timed.wait_over(WallMs(1_500)));
+
+        let now = record(None, report(Some(0), 1_000, "a"));
+        assert_eq!((now.state, now.wait_end), (OutageState::Probing, None));
+
+        let open = record(None, report(None, 1_000, "a"));
+        assert_eq!(
+            (open.state, open.wait_end),
+            (OutageState::Unavailable, None)
+        );
+        assert!(!open.wait_over(WallMs(u64::MAX)));
+        for r in [&timed, &now, &open] {
+            assert!(r.is_consistent(), "{r:?}");
+        }
+    }
+
+    #[test]
+    fn a_further_report_keeps_since_and_closes_the_probe() {
+        let mut first = record(None, report(Some(0), 1_000, "a"));
+        first.probe = Some(DeliveryId::from_u128(9));
+        assert!(first.is_consistent());
+        let next = record(Some(&first), report(Some(50), 2_000, "b"));
+        assert_eq!(next.since, WallMs(1_000));
+        assert_eq!(next.reported_at, WallMs(2_000));
+        assert_eq!(next.wait_end, Some(WallMs(2_050)));
+        assert_eq!(next.probe, None);
+    }
+
+    #[test]
+    fn a_new_session_probes_without_a_report_id() {
+        let r = record(None, report(None, 1_000, "a")).rebound(4);
+        assert_eq!((r.state, r.epoch), (OutageState::Probing, 4));
+        assert_eq!(r.report, None);
+        assert_eq!(r.since, WallMs(1_000));
+        assert!(r.is_consistent());
+    }
+
+    #[test]
+    fn an_end_is_clamped_only_when_it_is_further_away_than_the_wait() {
+        let r = record(None, report(Some(500), 10_000, "a"));
+        assert_eq!(r.clamped(WallMs(10_000)), None);
+        assert_eq!(r.clamped(WallMs(10_400)), None);
+        let back = r.clamped(WallMs(9_999)).unwrap();
+        assert_eq!(back.wait_end, Some(WallMs(10_499)));
+        // A second start at the same time changes nothing more.
+        assert_eq!(back.clamped(WallMs(9_999)), None);
+        assert_eq!(record(None, report(None, 1, "a")).clamped(WallMs(0)), None);
+    }
+
+    #[test]
+    fn inconsistent_records_are_detected() {
+        let good = record(None, report(Some(500), 1_000, "a"));
+        let probing_with_end = AvailabilityRecord {
+            state: OutageState::Probing,
+            ..good.clone()
+        };
+        let waiting_with_probe = AvailabilityRecord {
+            probe: Some(DeliveryId::from_u128(1)),
+            ..good.clone()
+        };
+        let end_without_wait = AvailabilityRecord {
+            retry_after_ms: None,
+            ..good.clone()
+        };
+        for bad in [probing_with_end, waiting_with_probe, end_without_wait] {
+            assert!(!bad.is_consistent(), "{bad:?}");
+        }
+    }
+}

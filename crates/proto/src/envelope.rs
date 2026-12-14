@@ -13,6 +13,7 @@ use swarm_kernel_core::ids::MAX_SAFE_INTEGER;
 use swarm_kernel_core::lineage::SpawnReason;
 
 use crate::authority;
+use crate::availability;
 use crate::handback;
 use crate::handshake::{ClientRole, Version};
 use crate::lifecycle;
@@ -40,6 +41,7 @@ pub enum Method {
     DriverReport,
     DriverReconcile,
     DriverOccupancy,
+    DriverAvailability,
     DeliveryResolve,
     ShadowWindowOpen,
     ShadowWindowClose,
@@ -77,7 +79,7 @@ pub enum Method {
 }
 
 impl Method {
-    pub const ALL: [Method; 47] = [
+    pub const ALL: [Method; 48] = [
         Method::Hello,
         Method::Auth,
         Method::PolicyCommit,
@@ -91,6 +93,7 @@ impl Method {
         Method::DriverReport,
         Method::DriverReconcile,
         Method::DriverOccupancy,
+        Method::DriverAvailability,
         Method::DeliveryResolve,
         Method::ShadowWindowOpen,
         Method::ShadowWindowClose,
@@ -142,6 +145,7 @@ impl Method {
             Method::DriverReport => "driver.report",
             Method::DriverReconcile => "driver.reconcile",
             Method::DriverOccupancy => "driver.occupancy",
+            Method::DriverAvailability => "driver.availability",
             Method::DeliveryResolve => "delivery.resolve",
             Method::ShadowWindowOpen => "shadow.window.open",
             Method::ShadowWindowClose => "shadow.window.close",
@@ -215,7 +219,8 @@ impl Method {
             | Method::SwarmHandbackConsume
             | Method::CapabilityCheck
             | Method::SwarmStatus
-            | Method::SwarmModeManifest => Version::V0_3,
+            | Method::SwarmModeManifest
+            | Method::DriverAvailability => Version::V0_3,
             _ => Version::V0_1,
         }
     }
@@ -262,6 +267,8 @@ impl Method {
             }
             Method::SwarmList => role == ClientRole::Operator,
             Method::DriverAttach => role == ClientRole::Driver,
+            // SPEC §14.15, `availability.json` `x-methods`.
+            Method::DriverAvailability => role == ClientRole::Driver,
             // SPEC §14.6–§14.7, `lifecycle.json` `x-methods`.
             Method::MemberSpawn | Method::DriverIntents | Method::DriverIntentReport => {
                 role == ClientRole::Driver
@@ -656,6 +663,7 @@ pub enum Params {
     DriverReport(wire::DriverReportParams),
     DriverReconcile(wire::DriverReconcileParams),
     DriverOccupancy(wire::DriverOccupancyParams),
+    DriverAvailability(availability::DriverAvailabilityParams),
     DeliveryResolve(wire::DeliveryResolveParams),
     ShadowWindowOpen(shadow::ShadowWindowOpenParams),
     ShadowWindowClose(shadow::ShadowWindowCloseParams),
@@ -719,6 +727,7 @@ impl Params {
             Params::ShadowStages(p) => Named::Swarm(p.swarm_id.0),
             Params::SwarmModeGet(p) => Named::Swarm(p.swarm_id.0),
             Params::DriverAttach(p) => Named::Swarm(p.swarm_id.0),
+            Params::DriverAvailability(p) => Named::Swarm(p.swarm_id.0),
             Params::MemberSpawn(p) => Named::Swarm(p.swarm_id.0),
             Params::MemberApprove(p) => Named::Swarm(p.swarm_id.0),
             Params::MemberReject(p) => Named::Swarm(p.swarm_id.0),
@@ -788,6 +797,7 @@ pub fn parse_params(method: Method, params: Object) -> Result<Params, KernelErro
         Method::DriverReport => Params::DriverReport(typed(params)?),
         Method::DriverReconcile => Params::DriverReconcile(typed_checked(params)?),
         Method::DriverOccupancy => Params::DriverOccupancy(typed_checked(params)?),
+        Method::DriverAvailability => Params::DriverAvailability(typed_checked(params)?),
         Method::DeliveryResolve => Params::DeliveryResolve(typed_checked(params)?),
         Method::ShadowWindowOpen => Params::ShadowWindowOpen(bounded(params)?),
         Method::ShadowWindowClose => Params::ShadowWindowClose(bounded(params)?),

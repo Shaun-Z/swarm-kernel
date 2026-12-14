@@ -421,7 +421,7 @@ mod tests {
             pragmas["user_version"],
             format!("Integer({SCHEMA_VERSION})")
         );
-        assert_eq!(SCHEMA_VERSION, 12);
+        assert_eq!(SCHEMA_VERSION, 13);
         use swarm_kernel_core::traits::{ControlStore, OutboxStore, PrincipalRef, PrincipalStore};
         assert!(store.swarm(&SWARM.parse().unwrap()).unwrap().is_some());
         assert!(store.delivery(&D1.parse().unwrap()).unwrap().is_some());
@@ -1872,5 +1872,166 @@ mod tests {
         );
         drop(c);
         check_invariants(&path, None);
+    }
+
+    /// V13 (REQ-1k) adds the availability records and the two hold columns: the rows of
+    /// a v12 ledger keep every value, no delivery is held and no member is out.
+    #[test]
+    fn a_v12_database_migrates_to_v13_with_its_deliveries_untouched() {
+        use swarm_kernel_core::availability::AvailabilityStore;
+        const V12_COLUMNS: [&str; 16] = [
+            "delivery_id",
+            "swarm",
+            "node",
+            "seq",
+            "sender",
+            "recipient",
+            "state",
+            "outcome_unknown",
+            "lease_epoch",
+            "lease_open",
+            "holder",
+            "holder_idempotent",
+            "expires_at",
+            "admission_order",
+            "terminal_at",
+            "holder_driver_epoch",
+        ];
+        let dir = temp_store_dir().unwrap();
+        let _guard = DirGuard(dir.clone());
+        let path = swarm_kernel_store::create_v12_database(&dir).unwrap();
+        let rows = |extra: &str| -> Vec<String> {
+            let c = Connection::open(&path).unwrap();
+            let sql = format!(
+                "SELECT concat_ws(' ', {}) {extra} \
+                 FROM deliveries ORDER BY delivery_id",
+                V12_COLUMNS.map(|c| format!("quote({c})")).join(", ")
+            );
+            let mut stmt = c.prepare(&sql).unwrap();
+            let rows = stmt.query_map([], |r| r.get(0)).unwrap();
+            rows.collect::<Result<_, _>>().unwrap()
+        };
+        {
+            let c = Connection::open(&path).unwrap();
+            let expires_at = i64::try_from(NOW + 1_800_000).unwrap();
+            let columns = "delivery_id, swarm, node, seq, sender, recipient, state, \
+                outcome_unknown, lease_epoch, lease_open, holder_idempotent, expires_at, \
+                admission_order";
+            c.execute(
+                &format!("INSERT INTO seqs VALUES ('{SWARM}', '{NODE}', 3)"),
+                [],
+            )
+            .unwrap();
+            for (id, seq, state, unknown, epoch) in [
+                (D1, 1, "queued", 0, 0),
+                (D2, 2, "queued", 1, 3),
+                (D3, 3, "uncertain", 1, 1),
+            ] {
+                c.execute(
+                    &format!(
+                        "INSERT INTO messages VALUES ('{SWARM}', '{NODE}', ?1, ?2, {NOW}, X'7B7D')"
+                    ),
+                    rusqlite::params![seq, id],
+                )
+                .unwrap();
+                c.execute(
+                    &format!(
+                        "INSERT INTO deliveries ({columns}) VALUES \
+                         (?1, '{SWARM}', '{NODE}', ?2, 'alice', 'bob', ?3, ?4, ?5, 0, 0, ?6, ?2)"
+                    ),
+                    rusqlite::params![id, seq, state, unknown, epoch, expires_at],
+                )
+                .unwrap();
+            }
+        }
+        let before = rows("");
+        assert_eq!(before.len(), 3);
+        assert_eq!(
+            SqliteStore::open_with(&dir, Arc::new(NoFaults), false).err(),
+            Some(OpenError::NeedsMigration(12))
+        );
+        let store = SqliteStore::open(&dir, Arc::new(NoFaults)).unwrap();
+        let swarm = SWARM.parse().unwrap();
+        assert!(store.availabilities(&swarm).unwrap().is_empty());
+        assert!(store.waiting(None).unwrap().is_empty());
+        drop(store);
+        assert_eq!(rows(""), before);
+        let held = rows("|| ' ' || quote(held_remaining) || quote(hard_end)");
+        assert!(held.iter().all(|r| r.ends_with(" NULLNULL")), "{held:?}");
+        let version: u32 = Connection::open(&path)
+            .unwrap()
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, 13);
+        check_invariants(&path, None);
+    }
+
+    /// An availability row that no kernel writes is reported as corrupt and never
+    /// read as "available"; a good row reads back as written.
+    #[test]
+    fn an_availability_row_that_cannot_be_right_is_corrupt() {
+        use swarm_kernel_core::availability::AvailabilityStore;
+        use swarm_kernel_core::traits::StoreError;
+        let dir = temp_store_dir().unwrap();
+        let _guard = DirGuard(dir.clone());
+        let mut store = SqliteStore::open(&dir, Arc::new(NoFaults)).unwrap();
+        let swarm = SWARM.parse().unwrap();
+        let member = "bob".parse().unwrap();
+        let good = format!(
+            "'{SWARM}', 'bob', 1, 'unavailable', 'network', 'turn-1', zeroblob(32), 5, 5, 10, 15, NULL"
+        );
+        let put = |row: &str| {
+            let c = Connection::open(dir.join(DB_FILE)).unwrap();
+            c.execute(
+                &format!("INSERT OR REPLACE INTO availability VALUES ({row})"),
+                [],
+            )
+            .unwrap();
+        };
+        put(&good);
+        let read = store.availability(&swarm, &member).unwrap().unwrap();
+        assert_eq!(read.wait_end, Some(WallMs(15)));
+        assert_eq!(store.waiting(Some(WallMs(14))).unwrap(), []);
+        assert_eq!(
+            store.waiting(Some(WallMs(15))).unwrap(),
+            std::slice::from_ref(&read)
+        );
+        for (from, to) in [
+            ("'unavailable'", "'available'"),
+            ("'unavailable'", "'probing'"),
+            ("'network'", "'tired'"),
+            ("'turn-1'", "NULL"),
+            ("'turn-1'", "''"),
+            ("zeroblob(32)", "zeroblob(31)"),
+            ("'bob', 1,", "'bob', 0,"),
+            ("'bob', 1,", "'bob', -1,"),
+            ("10, 15, NULL", "NULL, 15, NULL"),
+            ("10, 15, NULL", "10, 15, 'dlv'"),
+            ("10, 15, NULL", &format!("10, 15, '{D1}'")),
+        ] {
+            let bad = good.replacen(from, to, 1);
+            assert_ne!(bad, good);
+            put(&bad);
+            assert_eq!(
+                store.availability(&swarm, &member).err(),
+                Some(StoreError::Corrupt),
+                "{bad}"
+            );
+            assert!(store.availabilities(&swarm).is_err(), "{bad}");
+        }
+        // A write that does not expect the stored record changes nothing.
+        put(&good);
+        let write = swarm_kernel_core::availability::AvailabilityWrite {
+            swarm,
+            member: member.clone(),
+            expected: None,
+            next: None,
+            audit: Vec::new(),
+        };
+        assert_eq!(
+            store.write_availability(write, WallMs(NOW)).err(),
+            Some(StoreError::Conflict)
+        );
+        assert_eq!(store.availability(&swarm, &member).unwrap(), Some(read));
     }
 }

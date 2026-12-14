@@ -4,6 +4,7 @@
 
 pub mod adopt;
 pub mod authority;
+pub mod availability;
 pub mod b64;
 pub mod canonical;
 pub mod envelope;

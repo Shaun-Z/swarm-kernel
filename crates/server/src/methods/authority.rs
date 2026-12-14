@@ -8,6 +8,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use swarm_kernel_core::authority::{AttachRefusal, AuthorityRecord, decide_attach};
+use swarm_kernel_core::availability::AvailableCause;
 use swarm_kernel_core::delivery::{DeliveryEvent, DeliveryState};
 use swarm_kernel_core::error::{KernelError, Reason};
 use swarm_kernel_core::ids::SwarmId;
@@ -92,6 +93,7 @@ fn is_kernel_only(method: Method) -> bool {
             // SPEC §14.11 reads of kernel state (P3-11b: fail closed on `native`).
             | Method::CapabilityCheck
             | Method::SwarmStatus
+            | Method::DriverAvailability
     )
 }
 
@@ -119,7 +121,8 @@ fn is_attached_only(params: &Params) -> bool {
         Params::SessionBind(_)
         | Params::MessageSend(_)
         | Params::MemberSpawn(_)
-        | Params::DriverIntents(_) => true,
+        | Params::DriverIntents(_)
+        | Params::DriverAvailability(_) => true,
         Params::MemberTerminate(p) => p.scope.0 == TerminateScope::One,
         Params::MessageGet(p) => p.viewer.is_some(),
         Params::MessageList(p) => p.viewer.is_some(),
@@ -634,6 +637,12 @@ impl<S: Store> Service<S> {
             mode_revision: uint(record.mode_revision)?,
         })?;
         let op = self.operation(key, digest, &result)?;
+        // This Driver cannot report that a member works again, so none may wait for it.
+        let availability = if caller.availability {
+            Vec::new()
+        } else {
+            self.availability_end_all(&swarm, AvailableCause::DriverWithoutAvailability)?
+        };
         self.store.attach(AttachWrite {
             swarm,
             expected_driver_epoch: record.driver_epoch,
@@ -641,6 +650,7 @@ impl<S: Store> Service<S> {
             expected_mode_revision: record.mode_revision,
             driver_epoch: attach.driver_epoch,
             worker_generation: attach.worker_generation,
+            availability,
             audit: audit(
                 "driver.attached",
                 format!(

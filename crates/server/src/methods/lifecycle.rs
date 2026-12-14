@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use swarm_kernel_core::authority::AuthorityRecord;
 use swarm_kernel_core::authz::{Action, Decision, DenyReason, authorize};
+use swarm_kernel_core::availability::AvailableCause;
 use swarm_kernel_core::delivery::{DeliveryState, LossReason};
 use swarm_kernel_core::error::{KernelError, Reason};
 use swarm_kernel_core::ids::{
@@ -1048,6 +1049,11 @@ impl<S: Store> Service<S> {
                 generation: positive(m.generation)?,
                 reason: Str(*reason),
             });
+            write.availability.extend(self.availability_end(
+                &swarm,
+                id,
+                AvailableCause::Terminated,
+            )?);
             write.lineage.push(ended);
         }
         // Proposals of terminated parents.
@@ -1174,6 +1180,11 @@ impl<S: Store> Service<S> {
                 .members()
                 .filter(|m| next.member(&m.id).is_none())
             {
+                write.availability.extend(self.availability_end(
+                    swarm,
+                    &removed.id,
+                    AvailableCause::Removed,
+                )?);
                 for id in effective.descendants(&removed.id) {
                     let depth = effective.depth(&id).unwrap_or(0);
                     if !targets.iter().any(|(_, t)| *t == id) {
@@ -1584,6 +1595,9 @@ impl<S: Store> Service<S> {
                 write.lineage_revision
             ),
         ));
+        write
+            .availability
+            .extend(self.availability_after_bind(&swarm, &member, epoch.get())?);
         write.session = Some(SessionRecord {
             session_id,
             swarm,

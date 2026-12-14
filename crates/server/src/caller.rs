@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 
 use swarm_kernel_core::ids::{DriverId, ObserverId, OperatorId, SwarmId};
 use swarm_kernel_core::traits::PrincipalRef;
-use swarm_kernel_proto::handshake::{ClientRole, PrincipalKind, Version};
+use swarm_kernel_proto::handshake::{AVAILABILITY, ClientRole, PrincipalKind, Version};
 use swarm_kernel_proto::preauth::Authenticated;
 
 /// Who is calling, as established by `auth` (SPEC §5).
@@ -20,6 +20,9 @@ pub struct Caller {
     pub lifecycle: bool,
     /// The driver declared `idempotent_lifecycle`, accepted from 0.3 (SPEC §14.7).
     pub idempotent_lifecycle: bool,
+    /// The caller declared `availability`, accepted from 0.3 for drivers and operators
+    /// (SPEC §14.15).
+    pub availability: bool,
     /// The principal's credential epoch at authentication; re-validated on every
     /// request when set (SPEC §12.2). `None` only for in-process callers in tests.
     pub credential_epoch: Option<u64>,
@@ -43,6 +46,7 @@ impl Caller {
             idempotent_deliver: false,
             lifecycle: false,
             idempotent_lifecycle: false,
+            availability: false,
             credential_epoch: None,
             version: Version::V0_2,
             connection: None,
@@ -60,6 +64,7 @@ impl Caller {
             idempotent_deliver,
             lifecycle: false,
             idempotent_lifecycle: false,
+            availability: false,
             credential_epoch: None,
             version: Version::V0_2,
             connection: None,
@@ -73,6 +78,7 @@ impl Caller {
             idempotent_deliver: false,
             lifecycle: false,
             idempotent_lifecycle: false,
+            availability: false,
             credential_epoch: None,
             version: Version::V0_2,
             connection: None,
@@ -84,29 +90,27 @@ impl Caller {
     pub fn from_authenticated(auth: &Authenticated) -> Option<Self> {
         let scopes = auth.auth.scopes.iter().map(|s| s.0);
         let principal = &auth.auth.principal;
+        let has = |name: &str| auth.capabilities.iter().any(|c| c.0.as_str() == name);
         match (auth.role, principal.kind) {
             (ClientRole::Operator, PrincipalKind::Operator) => Some(Self::operator(
                 OperatorId::parse(&principal.id).ok()?,
                 scopes,
             )),
-            (ClientRole::Driver, PrincipalKind::Driver) => {
-                let has = |name: &str| auth.capabilities.iter().any(|c| c.0.to_string() == name);
-                Some(
-                    Self::driver(
-                        DriverId::parse(&principal.id).ok()?,
-                        scopes,
-                        has("idempotent_deliver"),
-                    )
-                    .with_lifecycle(has("lifecycle"), has("idempotent_lifecycle")),
+            (ClientRole::Driver, PrincipalKind::Driver) => Some(
+                Self::driver(
+                    DriverId::parse(&principal.id).ok()?,
+                    scopes,
+                    has("idempotent_deliver"),
                 )
-            }
+                .with_lifecycle(has("lifecycle"), has("idempotent_lifecycle")),
+            ),
             (ClientRole::Observer, PrincipalKind::Observer) => Some(Self::observer(
                 ObserverId::parse(&principal.id).ok()?,
                 scopes,
             )),
             _ => None,
         }
-        .map(|caller| caller.at(auth.version))
+        .map(|caller| caller.at(auth.version).with_availability(has(AVAILABILITY)))
     }
 
     /// The same caller in a session negotiated at `version`.
@@ -120,6 +124,12 @@ impl Caller {
     pub fn with_lifecycle(mut self, lifecycle: bool, idempotent_lifecycle: bool) -> Self {
         self.lifecycle = lifecycle;
         self.idempotent_lifecycle = idempotent_lifecycle;
+        self
+    }
+
+    /// The same caller with or without the `availability` capability.
+    pub fn with_availability(mut self, availability: bool) -> Self {
+        self.availability = availability;
         self
     }
 

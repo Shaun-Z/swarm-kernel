@@ -163,13 +163,14 @@ fn principal(label: &str, p: &Value) -> Result<Caller, String> {
     };
     let idempotent = has("idempotent_deliver");
     match text(p, "kind")? {
-        "operator" => Ok(Caller::operator(
-            parse::<OperatorId>(text(p, "id")?)?,
-            scopes,
-        )),
+        "operator" => Ok(
+            Caller::operator(parse::<OperatorId>(text(p, "id")?)?, scopes)
+                .with_availability(has("availability")),
+        ),
         "driver" => Ok(
             Caller::driver(parse::<DriverId>(text(p, "id")?)?, scopes, idempotent)
-                .with_lifecycle(has("lifecycle"), has("idempotent_lifecycle")),
+                .with_lifecycle(has("lifecycle"), has("idempotent_lifecycle"))
+                .with_availability(has("availability")),
         ),
         "observer" => Ok(Caller::observer(
             parse::<ObserverId>(text(p, "id")?)?,
@@ -383,7 +384,10 @@ impl<S: FixtureStore> Harness<S> {
             session_driver.insert(member.to_owned(), driver);
             store.seed_session(SessionRecord {
                 session_id: parse(text(s, "session_id")?)?,
-                swarm,
+                swarm: match s.get("swarm_id") {
+                    Some(id) => parse(id.as_str().ok_or("session swarm_id")?)?,
+                    None => swarm,
+                },
                 member: parse(member)?,
                 epoch: Epoch::new(uint(s, "epoch")?).map_err(|_| "epoch")?,
                 driver,

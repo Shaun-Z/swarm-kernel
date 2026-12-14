@@ -18,6 +18,7 @@ use swarm_kernel_core::authority::{
     SettlementKind, SwitchCommit, SwitchStep, SwitchWrite, TransitionDetail, TransitionPhase,
     TransitionRecord,
 };
+use swarm_kernel_core::availability::AvailableCause;
 use swarm_kernel_core::delivery::{DeliveryState, LossReason};
 use swarm_kernel_core::error::{KernelError, Reason};
 use swarm_kernel_core::ids::{
@@ -646,11 +647,17 @@ impl<S: Store> Service<S> {
         frozen: Option<&BTreeMap<&str, &ManifestItem>>,
         reason: SettlementReason,
     ) -> Result<Settled, KernelError> {
-        let (loss, note_kind) = match reason {
-            SettlementReason::SwitchAbandoned => {
-                (LossReason::SwitchAbandoned, "delivery.switch_abandoned")
-            }
-            SettlementReason::Downgraded => (LossReason::Downgraded, "delivery.downgraded"),
+        let (loss, note_kind, cause) = match reason {
+            SettlementReason::SwitchAbandoned => (
+                LossReason::SwitchAbandoned,
+                "delivery.switch_abandoned",
+                AvailableCause::Switched,
+            ),
+            SettlementReason::Downgraded => (
+                LossReason::Downgraded,
+                "delivery.downgraded",
+                AvailableCause::Downgraded,
+            ),
             _ => return Err(KernelError::Internal),
         };
         let frozen_state = |item_ref: &str| {
@@ -659,6 +666,8 @@ impl<S: Store> Service<S> {
                 .map(|m| m.state.as_str())
         };
         let mut write = LifecycleWrite::new(swarm, now, lineage_revision);
+        // A `native` Swarm has no availability records (SPEC §14.15).
+        write.availability = self.availability_end_all(&swarm, cause)?;
         let mut settled: BTreeMap<(SettledKind, String, Option<String>), u64> = BTreeMap::new();
         let mut abandoned: BTreeSet<DeliveryId> = BTreeSet::new();
         let mut count = |kind: SettledKind, state: &str| {

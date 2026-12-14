@@ -15,6 +15,7 @@ use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use swarm_kernel_core::authority::Authority;
 use swarm_kernel_core::authz::Liveness;
+use swarm_kernel_core::availability::AvailabilityStore;
 use swarm_kernel_core::deadline::{EffectiveWall, passed};
 use swarm_kernel_core::delivery::{
     DeliveryEvent, DeliveryState, DeliveryStatus, DriverTraits, LossReason, transition,
@@ -70,11 +71,13 @@ pub trait Store:
     + AuthorityStore
     + OperatorStore
     + LifecycleStore
+    + AvailabilityStore
 {
 }
 impl<
     T: LedgerStore
         + LifecycleStore
+        + AvailabilityStore
         + MessageStore
         + OutboxStore
         + ControlStore
@@ -219,7 +222,12 @@ pub struct Service<S: Store> {
     /// operation.
     pub(crate) auth: Option<swarm_kernel_core::operator::Auth>,
     /// `capability.check` budgets per (principal, Swarm) (SPEC §14.11).
-    pub(crate) check_budget: crate::rate::CheckBudget,
+    pub(crate) check_budget:
+        crate::rate::Budget<(swarm_kernel_core::traits::PrincipalRef, SwarmId)>,
+    /// `unavailable` reports per (Swarm, member) (SPEC §14.15).
+    pub(crate) report_budget: crate::rate::Budget<(SwarmId, MemberId)>,
+    /// The first timer pass checked the stored waits against the clock (SPEC §14.15).
+    pub(crate) waits_checked: bool,
 }
 
 impl<S: Store> std::fmt::Debug for Service<S> {
@@ -292,6 +300,8 @@ impl<S: Store> Service<S> {
             request_digest: None,
             auth: None,
             check_budget: Default::default(),
+            report_budget: Default::default(),
+            waits_checked: false,
         };
         let mut pending = BTreeMap::new();
         for swarm in service.store.swarms()? {
@@ -405,7 +415,8 @@ impl<S: Store> Service<S> {
             Err(e) => return Reply::error(e),
         }
         // Observe the clock once, so every write of this request carries its time.
-        self.now();
+        let now = self.now();
+        self.correct_waits(now);
         if let Err(e) = self.authority_gate(caller, method, &params) {
             return Reply::error(e);
         }
@@ -427,6 +438,7 @@ impl<S: Store> Service<S> {
             Params::DriverReport(p) => self.driver_report(caller, p),
             Params::DriverReconcile(p) => self.driver_reconcile(caller, p),
             Params::DriverOccupancy(p) => self.driver_occupancy(caller, p),
+            Params::DriverAvailability(p) => self.driver_availability(caller, p),
             Params::DeliveryResolve(p) => self.delivery_resolve(caller, p),
             Params::ShadowWindowOpen(p) => self.shadow_window_open(caller, p),
             Params::ShadowWindowClose(p) => self.shadow_window_close(caller, p),
@@ -957,6 +969,8 @@ impl<S: Store> Service<S> {
                 }
             }
         }
+        // After the deadlines (SPEC §14.15): at the same instant a deadline wins.
+        self.availability_tick(now);
         events.extend(self.revoke_tick());
         self.intent_lease_tick(now, mono);
         events.extend(self.lifecycle_tick(now));
@@ -964,6 +978,8 @@ impl<S: Store> Service<S> {
         // Full capability.check buckets carry no debt (Lead ruling #1709).
         self.check_budget
             .evict_full(self.config.capability_check, mono);
+        self.report_budget
+            .evict_full(crate::rate::CheckRate::AVAILABILITY, mono);
         self.shadow_tick(now, mono);
         events.extend(self.flush_available());
         Ok(events)

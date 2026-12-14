@@ -97,10 +97,11 @@ impl<S: Store> Service<S> {
             return Err(invalid("swarm.propose takes no scope"));
         }
         let mono = self.mono();
-        if let Err(wait) =
-            self.check_budget
-                .take(self.config.capability_check, caller.principal, swarm, mono)
-        {
+        if let Err(wait) = self.check_budget.take(
+            self.config.capability_check,
+            (caller.principal, swarm),
+            mono,
+        ) {
             return Err(KernelError::Busy {
                 retry_after_ms: wait.max(1),
             });

@@ -105,6 +105,8 @@ macro_rules! wire_enum {
     };
 }
 
+pub(crate) use wire_enum;
+
 wire_enum!(
     /// `lineage_state` (§14.4): `admitted` → `active` → `terminated`;
     /// `admitted` → `terminated`. `terminated` is final.
@@ -670,6 +672,8 @@ pub struct LifecycleWrite {
     pub keep_policy_committer: bool,
     pub launch: Option<ApprovedLaunch>,
     pub placement: Option<PlacementWrite>,
+    /// Changes of availability records this write causes (§14.15).
+    pub availability: Vec<crate::availability::AvailabilityWrite>,
     pub audit: Vec<crate::traits::AuditEvent>,
     pub operation: Option<crate::traits::OperationRecord>,
 }
@@ -691,6 +695,7 @@ impl LifecycleWrite {
             keep_policy_committer: false,
             launch: None,
             placement: None,
+            availability: Vec::new(),
             audit: Vec::new(),
             operation: None,
         }

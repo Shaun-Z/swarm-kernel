@@ -67,6 +67,11 @@ The human provides a second, much faster Linux machine for kernel builds and tes
 - A test that fails on one host only is a finding. Do not repeat it until it passes.
 - A fault that is caught only by a kernel that did not start, or by a timeout, does not count on either host.
 
+## Kernel homes for tests
+
+- A newer kernel binary changes the schema of a ledger for good, and the older binary then refuses it. Starting the new kernel is enough, and so is almost every command that only shows something. The exceptions and the only way back are in `docs/phase3-activation.md`, §8.
+- So run a binary that is not the pinned one only on a kernel home made for that test. Never point it at the home of the development daemon, of a trial or of a Swarm that somebody uses, not even to look.
+
 ## Safety policy
 
 - Every crate forbids `unsafe` (`unsafe_code = "forbid"` in the workspace lints). The single exception is one designated platform crate for OS FFI (for example Windows pipe ACLs and peer SIDs), where each `unsafe` block carries a `// SAFETY:` justification approved by the Lead.

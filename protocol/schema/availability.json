@@ -1,0 +1,122 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:swarm-kernel:0.3:availability",
+  "title": "Swarm Kernel Protocol 0.3 — member availability (SPEC §14.15). DRAFT (REQ-1k); not normative until the Lead accepts it.",
+  "description": "Every method needs the capability `availability` (SPEC §14.1). Times are durations on the kernel's clock. No object carries a provider text. Every object denies unknown members. `x-methods` lists each method's first protocol version and the roles that may call it; SPEC §14.15 is normative.",
+  "$defs": {
+    "report_id": {
+      "description": "The Driver's ID of one report, opaque to the kernel.",
+      "type": "string",
+      "pattern": "^[\\x20-\\x7E]{1,128}$"
+    },
+    "availability_state": {
+      "enum": [
+        "available",
+        "unavailable",
+        "probing"
+      ]
+    },
+    "outage_reason": {
+      "description": "Recorded and returned. No kernel rule depends on it.",
+      "enum": [
+        "usage_limit",
+        "content_refused",
+        "overloaded",
+        "network",
+        "signed_out",
+        "runtime_lost",
+        "unknown"
+      ]
+    },
+    "retry_after_ms": {
+      "description": "At most 7 days, counted from the kernel's commit of the report.",
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 604800000
+    },
+    "driver.availability.params": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "swarm_id": {
+              "$ref": "urn:swarm-kernel:0.1:common#/$defs/swarm_id"
+            },
+            "session": {
+              "$ref": "urn:swarm-kernel:0.1:common#/$defs/session_ref"
+            },
+            "report_id": {
+              "$ref": "#/$defs/report_id"
+            },
+            "state": {
+              "const": "available"
+            }
+          },
+          "required": [
+            "swarm_id",
+            "session",
+            "report_id",
+            "state"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "swarm_id": {
+              "$ref": "urn:swarm-kernel:0.1:common#/$defs/swarm_id"
+            },
+            "session": {
+              "$ref": "urn:swarm-kernel:0.1:common#/$defs/session_ref"
+            },
+            "report_id": {
+              "$ref": "#/$defs/report_id"
+            },
+            "state": {
+              "const": "unavailable"
+            },
+            "reason": {
+              "$ref": "#/$defs/outage_reason"
+            },
+            "retry_after_ms": {
+              "$ref": "#/$defs/retry_after_ms"
+            }
+          },
+          "required": [
+            "swarm_id",
+            "session",
+            "report_id",
+            "state",
+            "reason"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "driver.availability.result": {
+      "description": "`state` is the member's state after the call.",
+      "type": "object",
+      "properties": {
+        "state": {
+          "$ref": "#/$defs/availability_state"
+        },
+        "duplicate": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "state",
+        "duplicate"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "x-methods": {
+    "driver.availability": {
+      "since": "0.3",
+      "roles": [
+        "driver"
+      ]
+    }
+  }
+}

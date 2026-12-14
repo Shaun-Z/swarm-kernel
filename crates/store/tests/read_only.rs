@@ -191,7 +191,7 @@ mod tests {
     #[test]
     fn another_schema_is_refused_and_not_changed() {
         type Create = fn(&Path) -> Result<PathBuf, swarm_kernel_core::traits::StoreError>;
-        let older: [(u32, Create); 10] = [
+        let older: [(u32, Create); 11] = [
             (1, store::create_v1_database),
             (2, store::create_v2_database),
             (3, store::create_v3_database),
@@ -202,6 +202,7 @@ mod tests {
             (9, store::create_v9_database),
             (10, store::create_v10_database),
             (11, store::create_v11_database),
+            (12, store::create_v12_database),
         ];
         for (version, create) in older {
             let d = dir();

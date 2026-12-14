@@ -201,6 +201,13 @@ name_id!(
     is_valid_key
 );
 
+name_id!(
+    /// A Driver's ID of one availability report (SPEC §14.15): 1–128 printable ASCII
+    /// characters, opaque to the kernel.
+    ReportId,
+    is_valid_key
+);
+
 fn is_valid_provider(text: &str) -> bool {
     let bytes = text.as_bytes();
     match bytes.split_first() {

@@ -115,7 +115,10 @@ pub const ACCEPTED_DRIVER_CAPABILITIES: [&str; 4] =
     ["ack", "idempotent_deliver", "lifecycle", "occupancy"];
 
 /// Driver capabilities accepted only in sessions negotiated at 0.3 (SPEC §14.1).
-pub const ACCEPTED_DRIVER_CAPABILITIES_0_3: [&str; 1] = ["idempotent_lifecycle"];
+pub const ACCEPTED_DRIVER_CAPABILITIES_0_3: [&str; 2] = [AVAILABILITY, "idempotent_lifecycle"];
+
+/// Member availability (SPEC §14.15): the only capability an operator can declare.
+pub const AVAILABILITY: &str = "availability";
 
 /// The kernel's echoed capabilities: accepted names the client offered, sorted
 /// bytewise and deduplicated. `version` is the negotiated version.
@@ -124,12 +127,13 @@ pub fn negotiate_capabilities(
     version: Version,
     offered: &[Str<CapabilityName>],
 ) -> Vec<Str<CapabilityName>> {
-    if role != ClientRole::Driver {
-        return Vec::new();
-    }
-    let accepted = |name: &&str| {
-        ACCEPTED_DRIVER_CAPABILITIES.contains(name)
-            || (version >= Version::V0_3 && ACCEPTED_DRIVER_CAPABILITIES_0_3.contains(name))
+    let accepted = |name: &&str| match role {
+        ClientRole::Driver => {
+            ACCEPTED_DRIVER_CAPABILITIES.contains(name)
+                || (version >= Version::V0_3 && ACCEPTED_DRIVER_CAPABILITIES_0_3.contains(name))
+        }
+        ClientRole::Operator => version >= Version::V0_3 && *name == AVAILABILITY,
+        ClientRole::Session | ClientRole::Observer => false,
     };
     let set: BTreeSet<&str> = offered
         .iter()
@@ -456,6 +460,33 @@ mod tests {
         };
         assert_eq!(names(Version::V0_2), ["lifecycle"]);
         assert_eq!(names(Version::V0_3), ["idempotent_lifecycle", "lifecycle"]);
+    }
+
+    #[test]
+    fn availability_is_for_drivers_and_operators_from_0_3() {
+        let offered: Vec<Str<CapabilityName>> = ["occupancy", "availability"]
+            .iter()
+            .map(|s| Str(s.parse().unwrap()))
+            .collect();
+        let names = |role: ClientRole, v: Version| -> Vec<String> {
+            negotiate_capabilities(role, v, &offered)
+                .iter()
+                .map(|c| c.0.to_string())
+                .collect()
+        };
+        assert_eq!(
+            names(ClientRole::Driver, Version::V0_3),
+            ["availability", "occupancy"]
+        );
+        assert_eq!(names(ClientRole::Operator, Version::V0_3), ["availability"]);
+        assert_eq!(names(ClientRole::Driver, Version::V0_2), ["occupancy"]);
+        for (role, v) in [
+            (ClientRole::Operator, Version::V0_2),
+            (ClientRole::Observer, Version::V0_3),
+            (ClientRole::Session, Version::V0_3),
+        ] {
+            assert!(names(role, v).is_empty(), "{role:?} {v}");
+        }
     }
 
     #[test]
