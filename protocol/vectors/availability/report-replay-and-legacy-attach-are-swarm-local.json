@@ -1,0 +1,347 @@
+{
+  "id": "availability-report-replay-and-legacy-attach-are-swarm-local",
+  "spec_section": "14.15",
+  "applies_to": "kernel",
+  "description": "A shared member ID and report ID do not cross Swarms. A legacy takeover clears only its own records, and the revoked Driver cannot recreate them.",
+  "input": {
+    "fixture": {
+      "clock": {
+        "now_utc_ms": 1700000000000
+      },
+      "policy": {
+        "format": 1,
+        "orchestrator_member_id": "lead",
+        "roles": [
+          {
+            "role_id": "worker"
+          }
+        ],
+        "members": [
+          {
+            "member_id": "lead",
+            "role_id": "worker",
+            "provider": "codex"
+          },
+          {
+            "member_id": "alice",
+            "role_id": "worker",
+            "provider": "codex"
+          }
+        ],
+        "concurrency": {
+          "per_provider": {},
+          "expiry_minutes": 30
+        }
+      },
+      "authority": {
+        "swarm_0123456789ABCDEFGHJKMNPQRS": {
+          "authority": "kernel",
+          "native_mode": "off",
+          "mode_revision": 1
+        },
+        "swarm_1123456789ABCDEFGHJKMNPQRS": {
+          "authority": "kernel",
+          "native_mode": "off",
+          "mode_revision": 1
+        }
+      },
+      "principals": {
+        "driver": {
+          "kind": "driver",
+          "id": "drv_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS",
+            "swarm_1123456789ABCDEFGHJKMNPQRS"
+          ],
+          "capabilities": [
+            "ack",
+            "availability"
+          ]
+        },
+        "legacy": {
+          "kind": "driver",
+          "id": "drv_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS",
+            "swarm_1123456789ABCDEFGHJKMNPQRS"
+          ],
+          "capabilities": [
+            "ack"
+          ]
+        }
+      },
+      "sessions": [
+        {
+          "session_id": "sess_0123456789ABCDEFGHJKMNPQRS",
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "member_id": "alice",
+          "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS",
+          "epoch": 1
+        },
+        {
+          "session_id": "sess_1123456789ABCDEFGHJKMNPQRS",
+          "swarm_id": "swarm_1123456789ABCDEFGHJKMNPQRS",
+          "member_id": "alice",
+          "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS",
+          "epoch": 1
+        }
+      ]
+    },
+    "steps": [
+      {
+        "name": "attach-a",
+        "connection": "a",
+        "caller": "driver",
+        "method": "driver.attach",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "worker_generation": 1,
+          "expected_mode_revision": 1,
+          "operation_id": "attach-a"
+        }
+      },
+      {
+        "name": "attach-b",
+        "connection": "b",
+        "caller": "driver",
+        "method": "driver.attach",
+        "params": {
+          "swarm_id": "swarm_1123456789ABCDEFGHJKMNPQRS",
+          "worker_generation": 1,
+          "expected_mode_revision": 1,
+          "operation_id": "attach-b"
+        }
+      },
+      {
+        "name": "out-a",
+        "connection": "a",
+        "caller": "driver",
+        "method": "driver.availability",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "session": {
+            "session_id": "sess_0123456789ABCDEFGHJKMNPQRS",
+            "epoch": 1
+          },
+          "report_id": "turn-shared",
+          "state": "unavailable",
+          "reason": "network"
+        }
+      },
+      {
+        "name": "out-b",
+        "connection": "b",
+        "caller": "driver",
+        "method": "driver.availability",
+        "params": {
+          "swarm_id": "swarm_1123456789ABCDEFGHJKMNPQRS",
+          "session": {
+            "session_id": "sess_1123456789ABCDEFGHJKMNPQRS",
+            "epoch": 1
+          },
+          "report_id": "turn-shared",
+          "state": "unavailable",
+          "reason": "usage_limit"
+        }
+      },
+      {
+        "name": "repeat-a",
+        "connection": "a",
+        "caller": "driver",
+        "method": "driver.availability",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "session": {
+            "session_id": "sess_0123456789ABCDEFGHJKMNPQRS",
+            "epoch": 1
+          },
+          "report_id": "turn-shared",
+          "state": "unavailable",
+          "reason": "network"
+        }
+      },
+      {
+        "name": "cross-swarm-session",
+        "connection": "b",
+        "caller": "driver",
+        "method": "driver.availability",
+        "params": {
+          "swarm_id": "swarm_1123456789ABCDEFGHJKMNPQRS",
+          "session": {
+            "session_id": "sess_0123456789ABCDEFGHJKMNPQRS",
+            "epoch": 1
+          },
+          "report_id": "turn-shared",
+          "state": "unavailable",
+          "reason": "network"
+        }
+      },
+      {
+        "name": "attach-legacy",
+        "connection": "legacy",
+        "caller": "legacy",
+        "method": "driver.attach",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "worker_generation": 1,
+          "expected_mode_revision": 1,
+          "operation_id": "attach-legacy"
+        }
+      },
+      {
+        "name": "old-connection",
+        "connection": "a",
+        "caller": "driver",
+        "method": "driver.availability",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "session": {
+            "session_id": "sess_0123456789ABCDEFGHJKMNPQRS",
+            "epoch": 1
+          },
+          "report_id": "turn-shared",
+          "state": "unavailable",
+          "reason": "network"
+        }
+      },
+      {
+        "name": "legacy-report",
+        "connection": "legacy",
+        "caller": "legacy",
+        "method": "driver.availability",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "session": {
+            "session_id": "sess_0123456789ABCDEFGHJKMNPQRS",
+            "epoch": 1
+          },
+          "report_id": "turn-shared",
+          "state": "unavailable",
+          "reason": "network"
+        }
+      },
+      {
+        "name": "repeat-b",
+        "connection": "b",
+        "caller": "driver",
+        "method": "driver.availability",
+        "params": {
+          "swarm_id": "swarm_1123456789ABCDEFGHJKMNPQRS",
+          "session": {
+            "session_id": "sess_1123456789ABCDEFGHJKMNPQRS",
+            "epoch": 1
+          },
+          "report_id": "turn-shared",
+          "state": "unavailable",
+          "reason": "usage_limit"
+        }
+      },
+      {
+        "name": "return-a",
+        "connection": "a-new",
+        "caller": "driver",
+        "method": "driver.attach",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "worker_generation": 1,
+          "expected_mode_revision": 1,
+          "operation_id": "return-a"
+        }
+      },
+      {
+        "name": "new-a",
+        "connection": "a-new",
+        "caller": "driver",
+        "method": "driver.availability",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "session": {
+            "session_id": "sess_0123456789ABCDEFGHJKMNPQRS",
+            "epoch": 1
+          },
+          "report_id": "turn-shared",
+          "state": "unavailable",
+          "reason": "network"
+        }
+      }
+    ]
+  },
+  "expected": {
+    "step_expectations": [
+      {
+        "name": "out-a",
+        "result": {
+          "state": "unavailable",
+          "duplicate": false
+        }
+      },
+      {
+        "name": "out-b",
+        "result": {
+          "state": "unavailable",
+          "duplicate": false
+        }
+      },
+      {
+        "name": "repeat-a",
+        "result": {
+          "state": "unavailable",
+          "duplicate": true
+        }
+      },
+      {
+        "name": "cross-swarm-session",
+        "error_code": "not_found"
+      },
+      {
+        "name": "attach-legacy",
+        "availability": {
+          "alice": null,
+          "swarm_1123456789ABCDEFGHJKMNPQRS/alice": {
+            "state": "unavailable",
+            "reason": "usage_limit"
+          }
+        }
+      },
+      {
+        "name": "old-connection",
+        "error_code": "conflict",
+        "error_reason": "attachment_revoked"
+      },
+      {
+        "name": "legacy-report",
+        "error_code": "forbidden"
+      },
+      {
+        "name": "repeat-b",
+        "result": {
+          "state": "unavailable",
+          "duplicate": true
+        }
+      },
+      {
+        "name": "new-a",
+        "result": {
+          "state": "unavailable",
+          "duplicate": false
+        }
+      }
+    ],
+    "availability": {
+      "alice": {
+        "state": "unavailable",
+        "reason": "network",
+        "report_id": "turn-shared"
+      },
+      "swarm_1123456789ABCDEFGHJKMNPQRS/alice": {
+        "state": "unavailable",
+        "reason": "usage_limit",
+        "report_id": "turn-shared"
+      }
+    },
+    "audit_counts": {
+      "member.unavailable": 3,
+      "member.available": 1
+    }
+  }
+}

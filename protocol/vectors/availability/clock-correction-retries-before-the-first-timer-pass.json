@@ -1,0 +1,209 @@
+{
+  "id": "availability-clock-correction-retries-before-the-first-timer-pass",
+  "spec_section": "14.15",
+  "applies_to": "kernel",
+  "description": "After clock rollback a failed correction leaves the stored wait unchanged. The next request retries before a timer pass. An unrelated wait retains its end.",
+  "input": {
+    "fixture": {
+      "clock": {
+        "now_utc_ms": 1700000000000
+      },
+      "policy": {
+        "format": 1,
+        "orchestrator_member_id": "lead",
+        "roles": [
+          {
+            "role_id": "worker"
+          }
+        ],
+        "members": [
+          {
+            "member_id": "lead",
+            "role_id": "worker",
+            "provider": "codex"
+          },
+          {
+            "member_id": "alice",
+            "role_id": "worker",
+            "provider": "codex"
+          }
+        ],
+        "concurrency": {
+          "per_provider": {},
+          "expiry_minutes": 30
+        }
+      },
+      "authority": {
+        "swarm_0123456789ABCDEFGHJKMNPQRS": {
+          "authority": "kernel",
+          "native_mode": "off",
+          "mode_revision": 1
+        },
+        "swarm_1123456789ABCDEFGHJKMNPQRS": {
+          "authority": "kernel",
+          "native_mode": "off",
+          "mode_revision": 1
+        }
+      },
+      "principals": {
+        "driver": {
+          "kind": "driver",
+          "id": "drv_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS",
+            "swarm_1123456789ABCDEFGHJKMNPQRS"
+          ],
+          "capabilities": [
+            "ack",
+            "availability"
+          ]
+        },
+        "legacy": {
+          "kind": "driver",
+          "id": "drv_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS",
+            "swarm_1123456789ABCDEFGHJKMNPQRS"
+          ],
+          "capabilities": [
+            "ack"
+          ]
+        }
+      },
+      "sessions": [
+        {
+          "session_id": "sess_0123456789ABCDEFGHJKMNPQRS",
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "member_id": "alice",
+          "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS",
+          "epoch": 1
+        },
+        {
+          "session_id": "sess_1123456789ABCDEFGHJKMNPQRS",
+          "swarm_id": "swarm_1123456789ABCDEFGHJKMNPQRS",
+          "member_id": "alice",
+          "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS",
+          "epoch": 1
+        }
+      ],
+      "availability": {
+        "alice": {
+          "state": "unavailable",
+          "reason": "runtime_lost",
+          "epoch": 1,
+          "since_ms": 1700000000000,
+          "reported_at_ms": 1700000000000,
+          "report_id": "old-turn",
+          "retry_after_ms": 60000,
+          "wait_end_ms": 1700000060000
+        },
+        "swarm_1123456789ABCDEFGHJKMNPQRS/alice": {
+          "state": "unavailable",
+          "reason": "usage_limit",
+          "epoch": 1,
+          "retry_after_ms": 600000,
+          "wait_end_ms": 1700000300000
+        }
+      }
+    },
+    "steps": [
+      {
+        "name": "rollback",
+        "restart": true,
+        "wall_back_ms": 120000
+      },
+      {
+        "name": "read-with-failed-correction",
+        "caller": "driver",
+        "method": "swarm.status",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS"
+        },
+        "fail_point": "store.availability.commit"
+      },
+      {
+        "name": "read-retries-correction",
+        "caller": "driver",
+        "method": "swarm.status",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS"
+        }
+      },
+      {
+        "name": "wait-not-over",
+        "tick": true,
+        "advance_ms": 59999
+      },
+      {
+        "name": "wait-over",
+        "tick": true,
+        "advance_ms": 1
+      }
+    ]
+  },
+  "expected": {
+    "step_expectations": [
+      {
+        "name": "read-with-failed-correction",
+        "availability": {
+          "alice": {
+            "state": "unavailable",
+            "wait_end_ms": 1700000060000,
+            "report_id": "old-turn"
+          },
+          "swarm_1123456789ABCDEFGHJKMNPQRS/alice": {
+            "state": "unavailable",
+            "wait_end_ms": 1700000300000
+          }
+        }
+      },
+      {
+        "name": "read-retries-correction",
+        "availability": {
+          "alice": {
+            "state": "unavailable",
+            "wait_end_ms": 1699999940000,
+            "report_id": "old-turn",
+            "reported_at_ms": 1700000000000
+          },
+          "swarm_1123456789ABCDEFGHJKMNPQRS/alice": {
+            "state": "unavailable",
+            "wait_end_ms": 1700000300000
+          }
+        }
+      },
+      {
+        "name": "wait-not-over",
+        "availability": {
+          "alice": {
+            "state": "unavailable",
+            "wait_end_ms": 1699999940000,
+            "report_id": "old-turn"
+          },
+          "swarm_1123456789ABCDEFGHJKMNPQRS/alice": {
+            "state": "unavailable",
+            "wait_end_ms": 1700000300000
+          }
+        }
+      },
+      {
+        "name": "wait-over",
+        "availability": {
+          "alice": {
+            "state": "probing",
+            "wait_end_ms": null,
+            "report_id": "old-turn"
+          },
+          "swarm_1123456789ABCDEFGHJKMNPQRS/alice": {
+            "state": "unavailable",
+            "wait_end_ms": 1700000300000
+          }
+        }
+      }
+    ],
+    "audit_counts": {
+      "member.probing": 1,
+      "member.unavailable": 0
+    }
+  }
+}
