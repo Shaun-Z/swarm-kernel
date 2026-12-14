@@ -1,0 +1,303 @@
+{
+  "id": "availability-handback-at-unticked-wait-deadline",
+  "spec_section": "8, 14.9, 14.15",
+  "applies_to": "kernel",
+  "description": "An availability report during a drain holds real deliveries. At the wait deadline before a timer tick, hand-back uses the stored unavailable state and settles both deliveries without replay.",
+  "input": {
+    "fixture": {
+      "clock": {
+        "now_utc_ms": 1700000000000
+      },
+      "policy": {
+        "format": 1,
+        "orchestrator_member_id": "lead",
+        "roles": [
+          {
+            "role_id": "worker",
+            "grants": [
+              {
+                "capability": "team.message",
+                "scope": "*"
+              }
+            ]
+          }
+        ],
+        "members": [
+          {
+            "member_id": "lead",
+            "role_id": "worker",
+            "provider": "codex"
+          },
+          {
+            "member_id": "alice",
+            "role_id": "worker",
+            "provider": "codex"
+          }
+        ],
+        "concurrency": {
+          "per_provider": {},
+          "expiry_minutes": 30
+        }
+      },
+      "authority": {
+        "swarm_0123456789ABCDEFGHJKMNPQRS": {
+          "authority": "kernel",
+          "native_mode": "off",
+          "mode_revision": 1
+        }
+      },
+      "principals": {
+        "operator": {
+          "kind": "operator",
+          "id": "op_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ],
+          "capabilities": [
+            "availability"
+          ]
+        },
+        "driver": {
+          "kind": "driver",
+          "id": "drv_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ],
+          "capabilities": [
+            "ack",
+            "availability"
+          ],
+          "operator": "op_0123456789ABCDEFGHJKMNPQRS"
+        }
+      },
+      "passphrases": [
+        "operator"
+      ],
+      "grants": [
+        {
+          "operator": "operator",
+          "kind": "operation",
+          "method": "swarm.mode.begin",
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "operation_id": "op-begin",
+          "request": {
+            "method": "swarm.mode.begin",
+            "params": {
+              "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+              "operation_id": "op-begin",
+              "to": "native",
+              "native_mode": "off",
+              "expected_mode_revision": 1,
+              "expected_policy_revision": 1,
+              "expected_lineage_revision": 0,
+              "expected_placement_revision": 0,
+              "expected_driver_epoch": 1,
+              "drain_timeout_ms": 600000,
+              "host": {
+                "control_revision": 7,
+                "worker_ref": "worker-1",
+                "barrier": {
+                  "closed_at_ms": 1700000000000,
+                  "workers_quiesced": true
+                }
+              }
+            }
+          }
+        }
+      ],
+      "sessions": [
+        {
+          "session_id": "sess_0123456789ABCDEFGHJKMNPQRS",
+          "member_id": "alice",
+          "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS",
+          "epoch": 1
+        }
+      ],
+      "messages": [
+        {
+          "message_id": {
+            "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+            "origin_node": "node_0123456789ABCDEFGHJKMNPQRS",
+            "origin_seq": 1
+          },
+          "thread_id": "test",
+          "summary": "1",
+          "body": "Fixture",
+          "from_member_id": "lead",
+          "to_member_id": "alice",
+          "admitted_at_utc_ms": 1700000000000
+        },
+        {
+          "message_id": {
+            "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+            "origin_node": "node_0123456789ABCDEFGHJKMNPQRS",
+            "origin_seq": 2
+          },
+          "thread_id": "test",
+          "summary": "2",
+          "body": "Fixture",
+          "from_member_id": "lead",
+          "to_member_id": "alice",
+          "admitted_at_utc_ms": 1700000000000
+        }
+      ],
+      "deliveries": [
+        {
+          "delivery_id": "dlv_0123456789ABCDEFGHJKMNPQRS",
+          "message_id": {
+            "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+            "origin_node": "node_0123456789ABCDEFGHJKMNPQRS",
+            "origin_seq": 1
+          },
+          "state": "queued",
+          "outcome_unknown": true,
+          "lease_epoch": 0,
+          "lease_open": false,
+          "expires_at_utc_ms": 1700001800000
+        },
+        {
+          "delivery_id": "dlv_1123456789ABCDEFGHJKMNPQRS",
+          "message_id": {
+            "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+            "origin_node": "node_0123456789ABCDEFGHJKMNPQRS",
+            "origin_seq": 2
+          },
+          "state": "queued",
+          "outcome_unknown": false,
+          "lease_epoch": 0,
+          "lease_open": false,
+          "expires_at_utc_ms": 1700001800000
+        }
+      ]
+    },
+    "steps": [
+      {
+        "name": "attach",
+        "connection": "w",
+        "caller": "driver",
+        "method": "driver.attach",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "worker_generation": 1,
+          "expected_mode_revision": 1,
+          "operation_id": "op-attach"
+        }
+      },
+      {
+        "name": "begin",
+        "caller": "operator",
+        "method": "swarm.mode.begin",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "operation_id": "op-begin",
+          "to": "native",
+          "native_mode": "off",
+          "expected_mode_revision": 1,
+          "expected_policy_revision": 1,
+          "expected_lineage_revision": 0,
+          "expected_placement_revision": 0,
+          "expected_driver_epoch": 1,
+          "drain_timeout_ms": 600000,
+          "host": {
+            "control_revision": 7,
+            "worker_ref": "worker-1",
+            "barrier": {
+              "closed_at_ms": 1700000000000,
+              "workers_quiesced": true
+            }
+          }
+        }
+      },
+      {
+        "name": "outage-during-drain",
+        "connection": "w",
+        "caller": "driver",
+        "method": "driver.availability",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "session": {
+            "session_id": "sess_0123456789ABCDEFGHJKMNPQRS",
+            "epoch": 1
+          },
+          "report_id": "turn-failed",
+          "state": "unavailable",
+          "reason": "usage_limit",
+          "retry_after_ms": 60000
+        }
+      },
+      {
+        "name": "commit-at-wait-end-without-tick",
+        "caller": "operator",
+        "method": "swarm.mode.commit",
+        "advance_ms": 60000,
+        "params": {
+          "operation_id": "op-end",
+          "use_results": {
+            "transition_id": "begin.transition_id"
+          }
+        }
+      }
+    ]
+  },
+  "expected": {
+    "step_expectations": [
+      {
+        "name": "begin",
+        "result_has": [
+          "transition_id"
+        ]
+      },
+      {
+        "name": "outage-during-drain",
+        "result": {
+          "state": "unavailable",
+          "duplicate": false
+        },
+        "delivery_states": {
+          "dlv_0123456789ABCDEFGHJKMNPQRS": {
+            "state": "queued",
+            "held_remaining_ms": 1800000,
+            "hard_end_ms": 1700086400000
+          },
+          "dlv_1123456789ABCDEFGHJKMNPQRS": {
+            "state": "queued",
+            "held_remaining_ms": 1800000,
+            "hard_end_ms": 1700086400000
+          }
+        }
+      },
+      {
+        "name": "commit-at-wait-end-without-tick",
+        "result_has": [
+          "handback_id"
+        ]
+      }
+    ],
+    "availability": {
+      "alice": null
+    },
+    "authority": {
+      "swarm_0123456789ABCDEFGHJKMNPQRS": {
+        "authority": "native",
+        "mode_revision": 2
+      }
+    },
+    "delivery_states": {
+      "dlv_0123456789ABCDEFGHJKMNPQRS": {
+        "state": "uncertain",
+        "outcome_unknown": true,
+        "held_remaining_ms": null
+      },
+      "dlv_1123456789ABCDEFGHJKMNPQRS": {
+        "state": "expired",
+        "outcome_unknown": false,
+        "held_remaining_ms": null
+      }
+    },
+    "audit_counts": {
+      "member.unavailable": 1,
+      "member.available": 1,
+      "member.probing": 0
+    }
+  }
+}
