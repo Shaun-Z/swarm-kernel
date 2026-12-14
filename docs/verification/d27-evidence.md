@@ -23,3 +23,50 @@ Runner options: `--maxWorkers=1 --fileParallelism=false`, `sync` before each fil
 Accepted. The two figures do not measure the same work. The earlier offline case read one file that was padded with blanks to 20 MiB. Since D2-6d-2 the case has no file: it takes the Swarm over from two answers of the kernel command, and the test makes both answers inside the measured process. The earlier online case, which also had its fake kernel in the process, grew by 99,072 KiB.
 
 The peak is bounded, because one answer may have at most 25,165,824 bytes (`receiptBytes`), and it happens once, when a hand-back is finished without a kernel. The plugin's own share was not measured separately.
+
+## Part 2: ATK-041 on the development daemon
+
+Proved. The raw `part2.log` shows ATK-041 passed in 8.2 s, with five cases skipped and `remainingAgents: []` after cleanup. Integration-dev reported a Vitest name-filtered run and said the drill worktree put Pi first in `chooseLaunch` (#3381 and `REPORT.md`). The log records the result and cleanup. The invocation and provider come from the runner's account.
+
+## Part 3: Live switch and hand-back
+
+Linux aarch64, development daemon, Pi with `deepseek/deepseek-flash`, four sessions, one daemon restart. The pinned kernel matched Part 1. Build 1 (`1a384195`) ran steps 1–8. Build 2 (`e97c7f9b`, D2-7b) completed step 9 and began step 10. Build 3 (`bc73fd3d`, D2-7b and D2-7d) completed step 10. D2-7c was outside these builds. Times below are UTC on 2026-12-14.
+
+| Step | Verdict | Evidence |
+| --- | --- | --- |
+| 1. Setup | Proved with deviation | `console-full.txt`, 02:14:53 and 02:16:52. The unsafe home was refused before saving. The valid settings and four sessions appear in the subsequent checks. Workspace creation used local isolation and the successful spawn used Pi's codemode. |
+| 2. Shadow | Proved with deviation | `console-full.txt`, 02:16:47–52. No differences in observed operations. The operator accepted 12 named operations without observations, after which the check was clean. |
+| 3. Switch | Proved with deviation | `console-full.txt`, 02:18:23–02:19:29. The check had no waiting messages. The Swarm closed, awaited approval and switched. The 02:18:58 snapshot showed #2 accepted in the Feed with no inbound event yet. The worker received it at 02:19:24, and the next proof counted one arrival. The background-work deferral was unproved. Step 10 covered a message waiting at switch time. |
+| 4. Work | Proved with deviation | `console-full.txt`, 02:19:44–02:20:58, and Pi transcripts. #3–#8 arrived once, #6 replied to #3, and the initial burst had two messages waiting. The three recipients finished their initial message turns in sequence. The generated sessions reloaded after their first messages. |
+| 5. Plugin reload | Proved with deviation | `console-full.txt`, 02:21:11–02:23:35. The first pair had one message briefly waiting and both arrived. For the repeat, two messages were waiting across reload and #11–#12 arrived in order. Delivery was running again in about 41 s. |
+| 6. Daemon restart | Proved | `console-full.txt`, 02:23:46–02:26:03, and `plugin.log`. The kernel PID was unchanged. #13 waited across the restart and arrived once, about 109 s after the plugin was ready. State polling continued during the wait. The logs do not establish what triggered recovery. |
+| 7. Kernel away | Proved with deviation | `say.log`, `plugin.log` and `console-full.txt`, 02:26:25–02:32:28. The first attempt stopped at the console estimate and the operator restarted the kernel to repeat the scenario. On the repeat, the tool refused D27-7-2, the state said the kernel did not answer, and #14 arrived once about 26 s after restart. |
+| 8. Remove and Stop All | Proved with deviation | `console-full.txt`, 02:32:39–56, and the worker transcript. Both operations returned `stopped`, both sessions were archived, and D27-8-1 was refused. The status ledger omitted the ended members, so it did not show the requested `terminated` state. |
+| 9. Online hand-back | Proved with deviation | `console-full.txt`, 02:33:02 and 03:41:12–45, and the `step9-*` snapshots. Build 1 refused with `definition_copy_missing` before changing authority. With D2-7b, Paseo resumed, one ended event appeared per generated member and #15 followed #14. |
+| 10. Second switch and offline hand-back | Proved with deviation | `console-full.txt`, 03:41:50–03:43:30 and 04:33:18–04:35:34, plus the final `step10-feed-*` copies. The changed kernel home blocked the switch until restored. #16 waited at switch time and arrived once. Build 2 attributed #4, #5 and #7 to placeholders. Build 3 restored their session IDs without new deliveries. After the kernel kill, the offline return listed #17 as `not_sent`. About 70 s after restart, the saved Feed gained only #17, marked `expired`. |
+
+### Independent message reconciliation
+
+The native and kernel Feed files contain 17 unique delivery IDs, with sequence numbers #1–#17 exactly once after excluding the native hand-back fence row. The saved kernel file has the same first 12 rows before and after the final return. The last proof snapshot (`proof-1797222964475.json`) agrees with the raw Feed on each ID, marker, sender, recipient, thread and reply. The four Pi transcripts independently record inbound envelopes in this order:
+
+- Lead: #6, #8
+- Worker: #1, #2, #3, #9–#16
+- Gen-a: #4
+- Gen-b: #5, #7
+
+Each of #1–#16 occurred once across those sessions. #17 and the two refused markers never appeared as inbound envelopes. This verifies what reached the recorded sessions. It gives no continuous view of provider execution or work outside those sessions. The console samples only the newest 400 entries per known session, matches markers only in the expected session, and checks other sessions by delivery ID. A failed timeline read or a full page logs a failure without incrementing the aggregate counter. The final raw transcript check avoids treating the aggregate label as proof.
+
+### Findings and activation disposition
+
+- The 02:18:58 snapshot met the sheet's literal stop condition before approval, even though it sampled a queued Paseo handoff before the message reached the transcript. The eventual single arrival proves the delivery outcome. A read of a busy session can produce this transient failure.
+- `plugin.log` records delivery disconnections at the planned stops and the build 1 hand-back refusal. The console also records two generated reload failures that cleared after the first messages, and a `research.open` handler error before the successful retry of step 9. The console capture ends before the last read-only proof and state commands in `drill.log`. No credential material was found in the supplied evidence. The raw Pi usage totals match `usage.py` and `usage-final.txt` across 57 metered requests, below the agreed budget. The interrupted request has no usage record.
+- Before D2-9, verify the background-work deferral with a provider that reports background commands, or obtain an explicit waiver. Pi's transcript records the background launch, while the switch check had no background count and the worker left the reload list well before 240 s. This establishes the Pi limitation and leaves process survival unknown. `switch-check.test.ts` and `session-reload.test.ts` cover reported counts and reload consent with a stand-in.
+- The missing literal `terminated` rows do not require another live run. The stop receipts, archived sessions and subsequent message refusal establish the live outcome. `stop-wire.e2e.test.ts` covers the kernel termination receipts. Steps 1–8 remain live evidence for build 1. The final merged-tree gate and targeted real-kernel checks on D2-7b and D2-7d cover the changed paths without repeating the full live drill. Part 4 remains a separate human panel check.
+
+### Independent regression checks
+
+- **D2-7b.** Remote build host (x86_64), Node 20.20.2, base `ab170c7` plus `3a217260`. Typecheck clean, 187 focused tests and four real-kernel hand-back cases passed. All five deliberate faults were caught. Verifier patch `df253114`.
+- **D2-7d.** Remote build host (x86_64), Node 20.20.2, combined verification tree `aefa56ad`. Typecheck clean, 164 focused tests and all three selected real-kernel cases passed. Eight deliberate faults were caught. The real-kernel control failed at the second-switch Feed assertion when a placeholder replaced the historical recipient session. Verifier patch `9f0b3f55`.
+
+### Full run by `lead` on the agent host (tree `5b297236`)
+- D2-7b, D2-7d, the verifier's tests and the changed ATK-041 test together: types **PASS**, real kernel **100 passed (100)** in 12 files, full `npm test` in memory **3461 passed, 125 skipped (3586)**. No failure and no repeat.
