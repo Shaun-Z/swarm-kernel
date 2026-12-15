@@ -19,3 +19,20 @@ Recorded by `lead` from the reports and its own runs. Plan: `REQ-1e-plan.md`.
 - **Not run:** nothing on a daemon, so a move between real sessions has not been seen. Unknown: whether Paseo can reopen an archived primary with its history; a return always starts a new session with a handoff file. The refusal in a runtime file of another Workspace is read from the code, not tested.
 - **From the code only:** an Apply by an older plugin drops the record of the backup and gives the member a new primary session.
 - **Not in this part:** the saved conditions switch nothing yet (part c); Swarms on the kernel (part d).
+
+## Part c: own-named providers, and the automatic switch
+Four patches, verified one by one, with one full run by `lead` for all of them.
+
+- **Found on the way** (each fixed in the version that went in, each with a test):
+  - c1: both model guide tools hid why a session with duplicate runtime rows was refused (`verifier`).
+  - c2: two usage windows with one ID were accepted when only one of them had a percentage (`verifier`).
+  - c3: a prompt edited during the check got into the new session without Apply, and an accepted "Try again" was lost when a switch was about to commit (`verifier`). The recovery after an interruption committed without asking whether the switch was still due (`lead`).
+  - c4: one move read the usage several times, so it could ignore a low backup account or mark the wrong window; a condition that Apply had just replaced could still move a member; the new reset of a window that was used a second time was ignored in the recovery (`verifier`). Ruling by `lead`: one usage reading decides everything about a move, and the commit reads none.
+- **integration-dev**, remote build host (x86_64), Node 20.20.2, tree `682f1b7d`: types clean, full suite 4141 passed, 0 failed, 151 skipped. Planted faults: c3 60 of 61 caught; the last one, "cause not saved at commit", has no effect there by reading the code. c4 46 of 46 caught.
+- **Verifier**, same host: c1 version 2, c2 version 2, c3 version 3 and c4 version 3 passed. On the last tree types clean and 406 passed in 15 files. Three more checks for windows without a reset time passed and were not kept.
+- **Full run by `lead`** on the agent host (aarch64, tree `682f1b7d`): types **PASS**, `npm test` in memory **4141 passed, 0 failed, 151 skipped**. Real kernel `839ac6b1` in 14 files **125 passed, 1 skipped**; older kernel `448e5028` in two files **2 passed, 14 skipped**.
+- **Not run:** nothing on a daemon, with a real provider, real usage data or a killed process. Interruptions are injected errors, and time is a fake clock.
+- **Assumed:** a quota window keeps its `id` between readings (read from Paseo's code).
+- **Accepted:** the backup's account can become low while the new session is created; the member moves anyway. A member can also reach its limit before a low reading is seen; the failure conditions apply then.
+- **Parts b and c ship in one release:** a build with only part b reads the record of moves as damaged after a switch for little quota.
+- **Not in this part:** Swarms on the kernel (part d).
