@@ -36,3 +36,14 @@ Four patches, verified one by one, with one full run by `lead` for all of them.
 - **Accepted:** the backup's account can become low while the new session is created; the member moves anyway. A member can also reach its limit before a low reading is seen; the failure conditions apply then.
 - **Parts b and c ship in one release:** a build with only part b reads the record of moves as damaged after a switch for little quota.
 - **Not in this part:** Swarms on the kernel (part d).
+
+## REQ-1f: quota, error texts and "Try again" after the trial
+Six patches on `143756c` (tree `00d1a3e2`) and eight tests by the verifier (tree `55862959`).
+
+- **Why:** the human pointed out that Codex shows a full 5-hour window again while the weekly one is empty, and goes on with paid credits. Codex session logs on the agent host show turns in that state in October, November and December. The kernel trial showed the rest: no **Try again** after a first unknown error, and a refused key behind Pi counted as unknown.
+- **integration-dev**, remote build host (x86_64), Node 20.20.2: types clean, full suite 4157 passed, 0 failed, 152 skipped; 12 real-kernel files 89 passed, 7 skipped.
+- **verifier-backup**: agent host (aarch64, Node 26.15.0) types clean, 376 passed in 10 files, real kernel `839ac6b1` `continue` 6 passed, `availability` 10 passed, 1 skipped, each alone. Remote build host: full suite 4157 passed, 0 failed, 152 skipped. 9 of 9 planted faults caught. With both real-kernel files at the same time, the hand-back test failed once with "The kernel is unavailable"; alone it passed. The cause is not proved.
+- **Full run by `lead`** on the agent host (aarch64, tree `55862959`): types **PASS**, `npm test` **4165 passed, 0 failed, 152 skipped**. Real kernel `839ac6b1` in 14 files **1 failed, 125 passed, 1 skipped**: `verifier-d27d.e2e.test.ts` waited more than 60 s for the second switch. 30 s of that are a fixed wait, and another program used the host in those seconds. The file run alone three times on the same tree: **2 passed (2)** each time. The cause is not proved. Older kernel `448e5028` in two files **2 passed, 15 skipped**.
+- **From source only:** the text for the end of Codex's program is from Paseo 0.21.0; no real one has been compared yet.
+- **Not run:** a daemon, a real provider or a real reading at 0%.
+- **Accepted:** the quota is read only after a turn and from a reading up to about 5 minutes old, so some credits can be spent before the switch.
