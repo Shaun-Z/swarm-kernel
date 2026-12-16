@@ -61,7 +61,9 @@ The human provides a second, much faster Linux machine for kernel builds and tes
 | Format, lint (also with `--target aarch64-unknown-linux-gnu`), focused tests, controls with old code, deliberate faults, repeated runs, the workspace suite while developing | Second host (x86_64). Counts as a gate result |
 | Compiling the workspace tests and the release binary that the plugin pins, for aarch64 | Second host, cross-compiled |
 | Running all these test binaries, with `e2e` and `durability` on the disk, once on the final tree of a merge | Agent host (aarch64) |
-| Plugin type check, `npm test` and every test file that starts a real kernel from the plugin | Agent host, with the cross-built binary |
+| Plugin type check and `npm test` for a change that touches only `client/`, UI text in `shared/messages.ts`, `tests/` or docs | Second host with the Node version of the agent host. Counts as a gate result |
+| Plugin type check and `npm test` for any other plugin change, and once before a release | Agent host |
+| Every test file that starts a real kernel from the plugin | Agent host, with the cross-built binary |
 
 - A cross-built run counts only if the source and target directories have the same absolute path on both hosts (the tests contain it), the Git tree and the SHA-256 of every binary match on both, and every test binary reports a result. A focused run is never a gate result.
 - Doc tests cannot be carried over. None exist; the build stops if one is added.
