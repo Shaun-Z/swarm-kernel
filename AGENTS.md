@@ -102,7 +102,13 @@ Report every platform at one of these levels, with the evidence:
 
 On the agent host, `aarch64-unknown-linux-gnu` reaches Tested with a native build and "Cross-compiled, tested" with binaries from the second build host. Name the cross compiler in the evidence. A full run on the second build host is evidence for `x86_64-unknown-linux-gnu` and never for aarch64. Never describe a platform above the level its evidence supports.
 
-CI (`.github/workflows/kernel.yml`, once the human enables it) counts as evidence only for the targets its jobs ran: a passing `test` job is Tested for that runner's target, a passing `cross-check` job is Checked for its `--target`. Cite the run. A skipped, cancelled or failed job is no evidence, and no runner implies anything about targets it did not run.
+CI (`.github/workflows/ci.yml`) counts as evidence only for the targets its jobs ran. Cite the run.
+
+- A passing `test` job is Tested for that runner's target only when the same run also passed format and `cargo clippy --workspace --all-targets --locked -- -D warnings` for that target. Without that lint, report "tests pass, not linted".
+- A passing `cross-check` job is Checked for its `--target`.
+- A skipped, cancelled or failed job is no evidence, and no runner implies anything about targets it did not run.
+
+On Windows the Unix-only commands (`serve`, `swarm adopt`, `swarm downgrade`, `swarm downgrade prepare`) only return an unsupported-platform error, and their tests are not built. No level covers these commands there.
 
 ## Dependencies and licences
 

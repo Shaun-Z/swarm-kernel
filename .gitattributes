@@ -1,0 +1,2 @@
+# Never convert line endings: protocol/ is pinned by its bytes, and some tests read source files.
+* -text

@@ -233,10 +233,7 @@ mod tests {
         assert_eq!(summary["policy_revision"], 4);
         assert_eq!(summary["lineage_revision"], 5);
         assert_eq!(summary["placement_revision"], 7);
-        assert_eq!(
-            summary["request"],
-            std::fs::canonicalize(&req).unwrap().to_str().unwrap()
-        );
+        assert_eq!(summary["request"], req.to_str().unwrap());
 
         let req_text = std::fs::read_to_string(&req).unwrap();
         for forbidden in [
