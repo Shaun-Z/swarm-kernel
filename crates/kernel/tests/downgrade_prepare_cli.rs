@@ -683,16 +683,18 @@ mod tests {
         assert_eq!(std::fs::read(&taken).unwrap(), b"mine");
         assert!(!home.file("absent.json").exists());
 
-        // A relative path is joined to the current directory, as for a token file.
+        // A relative path is joined to the current directory, as for a token file. The
+        // system reports that directory without symbolic links (macOS: /tmp is one).
+        let root = home.root.canonicalize().unwrap();
         let out = home
             .command(&args(SWARM, "op-d", Path::new("it's here.json")))
             .current_dir(&home.root)
             .output()
             .unwrap();
         let summary: Value = serde_json::from_slice(&out.stdout).unwrap();
-        assert_eq!(summary["request"], json!(home.file("it's here.json")));
+        assert_eq!(summary["request"], json!(root.join("it's here.json")));
         let stderr = String::from_utf8(out.stderr).unwrap();
-        let word = format!("--request '{}/it'\\''s here.json' ", home.root.display());
+        let word = format!("--request '{}/it'\\''s here.json' ", root.display());
         assert!(stderr.contains(&word), "{stderr}");
     }
 
