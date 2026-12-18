@@ -1,6 +1,6 @@
 # D2-5 plugin verification gate results — 2026-12-13
 
-Status: **Passed** (agent host `raspi5`, `aarch64-unknown-linux-gnu`, Node `v26.15.0`; additional 14 faults and follow-up tests on remote build host (`x86_64`, Node `v20.20.2`)).
+Status: **Passed** (agent host, `aarch64-unknown-linux-gnu`, Node `v26.15.0`; additional 14 faults and follow-up tests on remote build host (`x86_64`, Node `v20.20.2`)).
 
 Base: `b74e4585` (`com-kernel`).
 Handoff patch: `/tmp/handoff/d25-final/all.patch` (SHA-256 `ddf6e22cc424486a1ace59f90c2cb506696e1dd1a297aab07e3e4b972031eb73`), giving handoff tree `023b8bacdafcffddb45c7202f521c5a6db54cffc`.
@@ -14,7 +14,7 @@ Plan: `kernel/docs/verification/P3-16-d2-5-plan.md` (v3, `/tmp/opencode/verifier
 
 ## Full gate run (`/tmp/opencode/d25-plugin-gate-result.txt`)
 
-Run on `raspi5` (`aarch64-unknown-linux-gnu`, Node `v26.15.0`) on `b74e4585` + `all.patch` + prior `verifier-d25.patch` (`f3876fccd536463ff229be3c2d287b24ad5524f0a23c0d70f91f8881d7eb3d56`), tree `5fc5431c9a68b232322d2dbba4ef948543d8a056`:
+Run on the agent host (`aarch64-unknown-linux-gnu`, Node `v26.15.0`) on `b74e4585` + `all.patch` + prior `verifier-d25.patch` (`f3876fccd536463ff229be3c2d287b24ad5524f0a23c0d70f91f8881d7eb3d56`), tree `5fc5431c9a68b232322d2dbba4ef948543d8a056`:
 
 - `npx tsc --noEmit`: **PASS** (exit 0).
 - Focused unit suites (13/13 PASS):
@@ -51,7 +51,7 @@ Run on `raspi5` (`aarch64-unknown-linux-gnu`, Node `v26.15.0`) on `b74e4585` + `
 
 ## Focused rerun after test & mutation fix (`/tmp/opencode/d25-plugin-rerun-result.txt`)
 
-Run on `raspi5` (`aarch64-unknown-linux-gnu`, Node `v26.15.0`) on `b74e4585` + `all.patch` + `verifier-d25.patch` (`b62b5d19dee5ae26aff38538098865661812d33a5ebdf2b496ca321b593c394e`), tree `cd4ac4808793fd8ddcb6c52773148870b2977d28` (zero production code changes; `d25_q1b_reuse_stale_targets` retargeted to `server/primary/stop-click.ts` `saveTargets`):
+Run on the agent host (`aarch64-unknown-linux-gnu`, Node `v26.15.0`) on `b74e4585` + `all.patch` + `verifier-d25.patch` (`b62b5d19dee5ae26aff38538098865661812d33a5ebdf2b496ca321b593c394e`), tree `cd4ac4808793fd8ddcb6c52773148870b2977d28` (zero production code changes; `d25_q1b_reuse_stale_targets` retargeted to `server/primary/stop-click.ts` `saveTargets`):
 
 - `npx tsc --noEmit`: **PASS** (exit 0).
 - `tests/primary/stop-click.test.ts`: **5 passed / 0 failed**.

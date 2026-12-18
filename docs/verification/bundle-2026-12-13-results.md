@@ -35,7 +35,7 @@ Gate logs: `/tmp/opencode/remote-kernel-gate-result.txt` (`x86_64`, `58ac7b3b…
 | Control | `255ae31`+33 tests | `P3-33 old reader`: **expected failure**, exit 101, **6 passed / 4 failed** (4/4 named tests failed) | — |
 | TOP (`x86_64`) | `f96edcf0…` | `fmt` pass, `clippy -D warnings` pass, `workspace` **656/0**, `hygiene` pass, `release` (`5426c580…`) pass | `cross`: `x86_64-unknown-linux-gnu` (`core/proto`, `server`) pass; 6 non-host targets (`aarch64`/`x86_64` musl, Darwin, Windows) **SKIP** (target not installed on host) |
 
-## Agent-host gate (`raspi5`, `aarch64-unknown-linux-gnu`, `rustc 1.100.1`, `Node v26.15.0`)
+## Agent-host gate (agent host, `aarch64-unknown-linux-gnu`, `rustc 1.100.1`, `Node v26.15.0`)
 
 | Step | Scope | Result | Binary |
 | --- | --- | --- | --- |

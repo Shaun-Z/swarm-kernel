@@ -8,7 +8,7 @@
       {
         "name": "tampered_ledger_row_or_truncated_db",
         "fault": "corrupt_sqlite_store",
-        "secret_body_or_path_in_host": "/home/xiangyu/.local/share/swarm-kernel/kernel.db"
+        "secret_body_or_path_in_host": "/home/user/.local/share/swarm-kernel/kernel.db"
       },
       {
         "name": "unexpected_internal_failure",

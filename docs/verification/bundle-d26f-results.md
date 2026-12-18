@@ -11,7 +11,7 @@
 ## Agent Host Gate (`aarch64-unknown-linux-gnu`, Node `v26.15.0`, pin `448e5028`)
 - `npm run typecheck` (`tsc --noEmit`): 0 errors.
 - `vitest run --maxWorkers=1 --fileParallelism=false tests/primary/verifier-d26f.test.ts tests/verifier-d26f-panel.test.tsx`: 2 files passed, 5 tests passed, 0 failed.
-- `SWARM_KERNEL_BIN=/home/xiangyu/Documents/paseo-agent-swarm/kernel/target/release/swarm-kernel SWARM_KERNEL_TEST_ROOT=/dev/shm vitest run --maxWorkers=1 --fileParallelism=false tests/primary/runtime.e2e.test.ts tests/primary/decisions.e2e.test.ts`: 2 files passed, 8 tests passed, 0 failed.
+- `SWARM_KERNEL_BIN=/home/user/Documents/paseo-agent-swarm/kernel/target/release/swarm-kernel SWARM_KERNEL_TEST_ROOT=/dev/shm vitest run --maxWorkers=1 --fileParallelism=false tests/primary/runtime.e2e.test.ts tests/primary/decisions.e2e.test.ts`: 2 files passed, 8 tests passed, 0 failed.
 
 ## Single-Guard Fault Matrix (20/20 Caught)
 

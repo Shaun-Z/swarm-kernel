@@ -19,7 +19,7 @@ Gate runner: `tools/d2_gate.py`. Logs: `/tmp/opencode/d2-plugin-gate-result.txt`
 | D2-4 | `/tmp/handoff/6-d24.patch` | `d69a07793b3c32145cd8956a634aa29cb100fa9a4fd466c1d1836d72d2c85d62` | `0756888b5a2d9d3854349c378500007ac2abb8c2` |
 | verifier-d2 | `/tmp/opencode/verifier-d2.patch` | `155ef31dd2f4d500a73f4365c47748d19d6bd5a2ae5458bba1a6621c010a2191` | `b045937d7d6e1c8f1a22666295dd55f90dd89ffb` |
 
-## Agent-host gate (`raspi5`, `aarch64-unknown-linux-gnu`, `Node v26.15.0`)
+## Agent-host gate (agent host, `aarch64-unknown-linux-gnu`, `Node v26.15.0`)
 
 | Layer / Step | Own / Suite Tests | Mutations (`CAUGHT`) | Binary |
 | --- | --- | --- | --- |

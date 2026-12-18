@@ -153,7 +153,7 @@ Every file in `kernel/protocol/vectors/<area>/*.json` follows `SPEC.md §10` wit
 
 ### Verification Evidence (Observed After Final Edit)
 
-- **Host**: `Linux raspi5 6.12.75+rpt-rpi-2712 #1 SMP PREEMPT Debian 1:6.12.75-1+rpt1~bookworm (2026-03-11) aarch64 GNU/Linux` (`Python 3.15.2`, `Node v26.14.0`, `ajv 8.20.0`).
+- **Host**: agent host, `Linux 6.12.75+rpt-rpi-2712 #1 SMP PREEMPT Debian 1:6.12.75-1+rpt1~bookworm (2026-03-11) aarch64 GNU/Linux` (`Python 3.15.2`, `Node v26.14.0`, `ajv 8.20.0`).
 - **Python strict I-JSON / structural / cryptographic validator**:
   - **99 / 99** vectors parsed cleanly as strict UTF-8 & I-JSON (no duplicate object keys, no lone surrogates), 6 required top-level keys (`SPEC §10`), unique `<area>-<stem>` IDs, valid Crockford base32 IDs (`[0-7][0-9A-HJKMNP-TV-Z]{25}`), **0** unresolved `QUESTION-` references in vector JSONs, **17 / 17** rejected framing vectors carrying `response_written: false`, golden `handshake/valid-proof-and-auth` HMAC-SHA256 `proof` verified, and `policy/policy-commit-valid-and-jcs-digest` JCS `policy_digest` verified.
 - **Node `Ajv2020` JSON Schema 2020-12 validator across all 11 `kernel/protocol/schema/*.json` files**:
@@ -191,7 +191,7 @@ Every file in `kernel/protocol/vectors/<area>/*.json` follows `SPEC.md §10` wit
 
 ### Verification Evidence (Observed After Final Edit)
 
-- **Host**: `Linux raspi5 6.12.75+rpt-rpi-2712 #1 SMP PREEMPT Debian 1:6.12.75-1+rpt1~bookworm (2026-03-11) aarch64 GNU/Linux` (`Python 3.15.2`, `Node v26.14.0`, `ajv 8.20.0`).
+- **Host**: agent host, `Linux 6.12.75+rpt-rpi-2712 #1 SMP PREEMPT Debian 1:6.12.75-1+rpt1~bookworm (2026-03-11) aarch64 GNU/Linux` (`Python 3.15.2`, `Node v26.14.0`, `ajv 8.20.0`).
 - **Python strict I-JSON / structural / cryptographic validator**:
   - **108 / 108** vectors parsed cleanly as strict UTF-8 & I-JSON (no duplicate object keys, no lone surrogates), 6 required top-level keys (`SPEC §10`), unique `<area>-<stem>` IDs, **9 / 9** `discovery/*.json` vectors marked `applies_to: "client"`, valid Crockford base32 IDs (`[0-7][0-9A-HJKMNP-TV-Z]{25}`), **0** unresolved `QUESTION-` references in vector JSONs, **17 / 17** rejected framing vectors carrying `response_written: false`, both `handshake/valid-proof-and-auth` and `discovery/stale-instance-id-proof-fails` HMAC-SHA256 transcripts/proofs verified (plus old secret non-verification), 4096/4097-byte padded JSON constructibility verified, and JCS `policy_digest` verified.
 - **Node `Ajv2020` validator across `discovery.json` + `envelope.json` + `handshake.json` + `common.json`**:
@@ -221,7 +221,7 @@ Every file in `kernel/protocol/vectors/<area>/*.json` follows `SPEC.md §10` wit
 
 ### Verification Evidence (Observed After Final Edit)
 
-- **Host**: `Linux raspi5 6.12.75+rpt-rpi-2712 #1 SMP PREEMPT Debian 1:6.12.75-1+rpt1~bookworm (2026-03-11) aarch64 GNU/Linux` (`Python 3.15.2`, `Node v26.14.0`, `ajv 8.20.0`).
+- **Host**: agent host, `Linux 6.12.75+rpt-rpi-2712 #1 SMP PREEMPT Debian 1:6.12.75-1+rpt1~bookworm (2026-03-11) aarch64 GNU/Linux` (`Python 3.15.2`, `Node v26.14.0`, `ajv 8.20.0`).
 - **Python strict I-JSON / structural / cryptographic validator**:
   - **110 / 110** vectors parsed cleanly as strict UTF-8 & I-JSON (no duplicate object keys, no lone surrogates), 6 required top-level keys (`SPEC §10`), unique `<area>-<stem>` IDs, **9 / 9** `discovery/*.json` marked `applies_to: "client"`, **17 / 17** rejected framing vectors carrying `response_written: false`, valid Crockford base32 IDs (`[0-7][0-9A-HJKMNP-TV-Z]{25}`), **0** unresolved `QUESTION-` references in vector JSONs, golden handshake + stale discovery HMACs, 4096/4097-byte JSON padding, and JCS `policy_digest` verified.
 - **Node `Ajv2020` validator across `kernel/protocol/schema/*.json`**:

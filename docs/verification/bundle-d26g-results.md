@@ -12,7 +12,7 @@
 ## Agent Host Gate (`aarch64-unknown-linux-gnu`, Node `v26.15.0`, pin `448e5028`)
 - `npm run typecheck` (`tsc --noEmit`): 0 errors.
 - `vitest run --maxWorkers=1 --fileParallelism=false tests/primary/verifier-d26g.test.ts tests/primary/runtime.test.ts`: 2 files passed, 118 tests passed, 0 failed.
-- `SWARM_KERNEL_BIN=/home/xiangyu/Documents/paseo-agent-swarm/kernel/target/release/swarm-kernel SWARM_KERNEL_TEST_ROOT=/dev/shm vitest run --maxWorkers=1 --fileParallelism=false tests/primary/runtime.e2e.test.ts tests/primary/handback-run.e2e.test.ts`: 2 files passed, 29 tests passed, 0 failed.
+- `SWARM_KERNEL_BIN=/home/user/Documents/paseo-agent-swarm/kernel/target/release/swarm-kernel SWARM_KERNEL_TEST_ROOT=/dev/shm vitest run --maxWorkers=1 --fileParallelism=false tests/primary/runtime.e2e.test.ts tests/primary/handback-run.e2e.test.ts`: 2 files passed, 29 tests passed, 0 failed.
 
 ## Requirements Coverage Map (`#3362`)
 

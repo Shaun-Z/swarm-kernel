@@ -27,7 +27,7 @@ Logs: `/tmp/opencode/p35-36-remote-result.txt` (`x86_64` remote kernel gate), `/
 | `TOP` (`x86_64`) | `fmt`, `clippy -D warnings`, `workspace (disk)` **670/0**, `hygiene`, `release (x86_64)` | **PASS** | — |
 | Control | Old `intents.rs` (`e7eae8e`) with `intent_evidence.rs` | **expected failure**, exit 101, **10 passed / 6 failed** | — |
 
-## Agent-host gate (`raspi5`, `aarch64-unknown-linux-gnu`, `rustc 1.100.1`, `Node v26.15.0`)
+## Agent-host gate (agent host, `aarch64-unknown-linux-gnu`, `rustc 1.100.1`, `Node v26.15.0`)
 
 | Step | Scope | Result | Binary |
 | --- | --- | --- | --- |
@@ -56,6 +56,6 @@ Logs: `/tmp/opencode/p35-36-remote-result.txt` (`x86_64` remote kernel gate), `/
 
 ## Limits
 
-- Kernel evidence covers `aarch64-unknown-linux-gnu` (`raspi5`) and `x86_64-unknown-linux-gnu` (the remote build host, local IPC tests only). Plugin checks and real-kernel suites ran on `aarch64-unknown-linux-gnu` (`Node v26.15.0`) only. Other platforms remain unverified.
+- Kernel evidence covers `aarch64-unknown-linux-gnu` (agent host) and `x86_64-unknown-linux-gnu` (the remote build host, local IPC tests only). Plugin checks and real-kernel suites ran on `aarch64-unknown-linux-gnu` (`Node v26.15.0`) only. Other platforms remain unverified.
 - `tests/swarm-daemon.e2e.test.ts` (development daemon `PASEO_E2E=1`) and `Check A` were not run in this round.
 - Existing swarms remain on Paseo's native path (`primaryActivationEnabled = false`).
