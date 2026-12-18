@@ -1,5 +1,5 @@
 //! Sans-io wire protocol of the swarm communication kernel (protocol 0.1,
-//! `kernel/protocol/SPEC.md`). No sockets: transports feed bytes into [`frame`] and
+//! `protocol/SPEC.md`). No sockets: transports feed bytes into [`frame`] and
 //! act on what [`envelope`] decodes.
 
 pub mod adopt;

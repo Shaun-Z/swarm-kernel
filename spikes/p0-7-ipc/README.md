@@ -4,11 +4,13 @@ A separate Paseo server plugin exchanges one synthetic frame with a standalone N
 
 ## Reproduce
 
-Run from the repository root with Node supporting native TypeScript loading (Node 26 was used), the existing repository dependencies, and an already running development daemon with plugins enabled.
+Run from the repository root with Node supporting native TypeScript loading (Node 26 was used) and an already running development daemon with plugins enabled.
 
 ```bash
-bash kernel/spikes/p0-7-ipc/run.sh
+bash spikes/p0-7-ipc/run.sh
 ```
+
+When this spike lived in the plugin repository, the runner first ran the plugin's type check, which also covered this spike's TypeScript. In this repository nothing type-checks it before the daemon's own bundler compiles it at install.
 
 The runner checks the daemon home and address before installing the disposable plugin. It starts the endpoint directly from the shell, registers a temporary Project under `/tmp`, and creates a local Workspace to execute the plugin's `workspace.create.before` hook. The hook only runs for the matching title and temporary Project path under the development home. The runner reads the plugin logs, removes its installation and Project, and stops the endpoint.
 

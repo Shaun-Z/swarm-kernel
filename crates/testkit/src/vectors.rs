@@ -1,6 +1,6 @@
 //! Conformance vector runner (SPEC §10).
 //!
-//! Discovers every `*.json` under `kernel/protocol/vectors/` (recursively, so new
+//! Discovers every `*.json` under `protocol/vectors/` (recursively, so new
 //! files and areas are picked up without code changes), and executes those whose
 //! `applies_to` is `kernel` or `both` against the layers that exist: framing and the
 //! envelope (`proto::frame`, `proto::envelope`), the pre-auth handshake

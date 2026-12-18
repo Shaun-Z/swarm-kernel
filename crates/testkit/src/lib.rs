@@ -1,6 +1,6 @@
 //! Test-only support for the kernel crates: deterministic fakes for every I/O seam in
 //! `swarm_kernel_core::traits`, a pure single-delivery simulator, and the conformance
-//! vector runner over `kernel/protocol/vectors`.
+//! vector runner over `protocol/vectors`.
 //!
 //! Never a dependency of the kernel binary.
 

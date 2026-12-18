@@ -1,4 +1,4 @@
-//! Runs every conformance vector in `kernel/protocol/vectors` that targets the kernel,
+//! Runs every conformance vector in `protocol/vectors` that targets the kernel,
 //! with the service layer on `MemoryStore` and again on `SqliteStore`. New vector
 //! files are discovered automatically; an empty or missing directory passes. Run with
 //! `--nocapture` to see deferred and known-divergent vectors.

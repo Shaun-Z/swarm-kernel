@@ -5,7 +5,7 @@
 # the binary's own build graph (normal and build dependencies; dev-dependencies such
 # as swarm-kernel-testkit are not part of `cargo build -p swarm-kernel`).
 # A symbol search would prove nothing: the linker drops uncalled fixtures anyway.
-# Run from kernel/.
+# Run from the repository root.
 set -eu
 if cargo tree --locked -p swarm-kernel -e normal,build,features | grep -q 'test-fixtures'; then
     echo "FAIL: test-fixtures is enabled in the release dependency graph" >&2

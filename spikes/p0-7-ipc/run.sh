@@ -27,7 +27,6 @@ if (!Array.isArray(plugins) || plugins.some(p => p.id === process.argv[1])) {
 }
 ' "$plugin_id"
 
-(cd "$spike/../../.." && npm run typecheck)
 project_dir=$(mktemp -d /tmp/p0-7-ipc-project.XXXXXXXX)
 endpoint_log="$project_dir/endpoint.log"
 installed=

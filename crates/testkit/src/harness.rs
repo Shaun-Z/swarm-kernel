@@ -1,6 +1,6 @@
 //! A service over [`MemoryStore`] with a manual clock, seeded randomness and
 //! failpoints, built from a vector `fixture` (the convention in
-//! `kernel/protocol/vectors/REPORT.md`, P1-3e). Requests go through the real
+//! `protocol/vectors/REPORT.md`, P1-3e). Requests go through the real
 //! [`Connection`], so envelope rules, role checks and params parsing are exercised.
 
 use std::collections::BTreeMap;

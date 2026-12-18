@@ -1,5 +1,5 @@
 //! Typed `params` and `result` of every 0.1 method and event (SPEC §7, §9;
-//! `kernel/protocol/schema/*.json`). Every struct denies unknown fields and every
+//! `protocol/schema/*.json`). Every struct denies unknown fields and every
 //! optional field rejects `null`, matching the schemas' `additionalProperties: false`.
 
 use std::collections::{BTreeMap, BTreeSet};

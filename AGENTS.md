@@ -1,11 +1,11 @@
-# kernel/AGENTS.md
+# AGENTS.md
 
-Rules for the Rust swarm communication kernel in `kernel/`. This file is a contract: change it only through the Kernel Lead. Volatile detail (task status, measurements, open questions) belongs in the swarm's PROJECT_STATE.md, decisions in `.forge/adr/`, and research in `kernel/docs/`.
+Rules for the Rust swarm communication kernel in this repository. This file is a contract: change it only through the Kernel Lead. Volatile detail (task status, measurements, open questions) belongs in the swarm's PROJECT_STATE.md, decisions in `.forge/adr/` of the plugin repository (Shaun-Z/paseo-agent-swarm), and research in `docs/`.
 
 ## Scope and branch
 
-- Kernel work happens on the local branch `com-kernel`. Do not commit kernel work to `main`, and never push, tag or release unless the human asks.
-- `kernel/` is a self-contained Cargo workspace: crates in `kernel/crates/`, the protocol specification and conformance vectors in `kernel/protocol/`, design documents in `kernel/docs/`. Nothing kernel-specific goes into the root `AGENTS.md`.
+- Kernel work happens on `main` of this repository. Never push, tag or release unless the human asks.
+- This repository is a self-contained Cargo workspace: crates in `crates/`, the protocol specification and conformance vectors in `protocol/`, design documents in `docs/`. The plugin repository keeps a pinned copy of `protocol/`; nothing kernel-specific goes into its `AGENTS.md`.
 - Paseo's native messaging path stays the plugin default until the human approves a switch.
 
 ## Crate layout
@@ -22,15 +22,15 @@ Planned crates (transport, binary, and the single platform crate that may use `u
 
 ## Toolchain
 
-- The exact toolchain version and components are pinned in `kernel/rust-toolchain.toml`. It lists no targets, so building from source fetches only the host's standard library. Edition 2024; `rust-version` (MSRV) equals the pinned version; `Cargo.lock` is committed.
-- Install: rustup at user level (`~/.rustup`, `~/.cargo`), then run `rustup toolchain install` from `kernel/` to install the pinned version and components. Developers who run cross checks also add the targets listed under Commands. Shells need `. "$HOME/.cargo/env"` (rustup was installed without editing shell profiles).
+- The exact toolchain version and components are pinned in `rust-toolchain.toml`. It lists no targets, so building from source fetches only the host's standard library. Edition 2024; `rust-version` (MSRV) equals the pinned version; `Cargo.lock` is committed.
+- Install: rustup at user level (`~/.rustup`, `~/.cargo`), then run `rustup toolchain install` from the repository root to install the pinned version and components. Developers who run cross checks also add the targets listed under Commands. Shells need `. "$HOME/.cargo/env"` (rustup was installed without editing shell profiles).
 - Cross-building for the agent host (optional): on the second build host, `rustup target add aarch64-unknown-linux-gnu` for the pinned toolchain and the Arm GNU Toolchain 12.2.Rel1 (`aarch64-none-linux-gnu`, GCC 12.2.1, glibc 2.36) as C compiler, linker and sysroot. Its glibc must not be newer than the one on the agent host (2.36). The setup script fixes the SHA-256 of the archive. Changing this toolchain needs the human's approval.
 - Bumping the toolchain is a reviewed change that updates `rust-toolchain.toml` and `rust-version` together and passes every command below.
 - Installing other toolchains or system packages (cross C compilers, zig, qemu, wine) needs the human's approval.
 
 ## Commands
 
-Run cargo from `kernel/` so `kernel/.cargo/config.toml` and the toolchain file apply.
+Run cargo from the repository root so `.cargo/config.toml` and the toolchain file apply.
 
 ```bash
 cargo fmt --all --check                                             # format
@@ -39,7 +39,7 @@ cargo test --workspace --locked                                     # tests
 cargo check --workspace --all-targets --locked --target <target>    # cross check
 ```
 
-Cross-check targets (install once, from `kernel/`):
+Cross-check targets (install once, from the repository root):
 
 ```bash
 rustup target add aarch64-unknown-linux-gnu x86_64-unknown-linux-gnu aarch64-unknown-linux-musl x86_64-unknown-linux-musl aarch64-apple-darwin x86_64-apple-darwin aarch64-pc-windows-msvc x86_64-pc-windows-msvc
@@ -49,7 +49,7 @@ All four must pass after the final edit of any kernel change. Cross checks of cr
 
 ## Shared host limits
 
-- The agent host is a shared Raspberry Pi (aarch64, 16 KiB pages, little free memory). `kernel/.cargo/config.toml` caps builds at 2 parallel jobs. Do not override it with `-j` or `CARGO_BUILD_JOBS` on this host. CI may raise it.
+- The agent host is a shared Raspberry Pi (aarch64, 16 KiB pages, little free memory). `.cargo/config.toml` caps builds at 2 parallel jobs. Do not override it with `-j` or `CARGO_BUILD_JOBS` on this host. CI may raise it.
 - Compile on this host only when there is no other way; use the second build host. If you must, iterate with `cargo check` and focused tests (`cargo test -p <crate> <filter>`). Announce long or release builds to the other members first; one target directory (`kernel/target/`) is shared and Cargo serializes concurrent builds on its lock.
 
 ## Second build host (x86_64)
@@ -112,6 +112,6 @@ CI (`.github/workflows/kernel.yml`, once the human enables it) counts as evidenc
 
 ## Protocol and interfaces
 
-- Wire types derive from the agreed schema in `kernel/protocol/`; Rust and TypeScript must pass the same conformance vectors.
+- Wire types derive from the agreed schema in `protocol/`; Rust and TypeScript must pass the same conformance vectors.
 - Public interfaces, the wire schema and the security model change only through the Lead (QUESTION or CHALLENGE first, then an ADR or spec update).
 - Do not edit TypeScript plugin code from kernel tasks, and do not modify the verifier's tests to make them pass.
