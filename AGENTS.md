@@ -50,7 +50,7 @@ All four must pass after the final edit of any kernel change. Cross checks of cr
 ## Shared host limits
 
 - The agent host is a shared Raspberry Pi (aarch64, 16 KiB pages, little free memory). `.cargo/config.toml` caps builds at 2 parallel jobs. Do not override it with `-j` or `CARGO_BUILD_JOBS` on this host. CI may raise it.
-- Compile on this host only when there is no other way; use the second build host. If you must, iterate with `cargo check` and focused tests (`cargo test -p <crate> <filter>`). Announce long or release builds to the other members first; one target directory (`kernel/target/`) is shared and Cargo serializes concurrent builds on its lock.
+- Compile on this host only when there is no other way; use the second build host. If you must, iterate with `cargo check` and focused tests (`cargo test -p <crate> <filter>`). Announce long or release builds to the other members first; one target directory (`target/`) is shared and Cargo serializes concurrent builds on its lock.
 
 ## Second build host (x86_64)
 
