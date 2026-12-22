@@ -208,6 +208,36 @@ mod tests {
         );
     }
 
+    /// SPEC §14.11 "Order and audit" (BUG_REPORT #84): a name outside the policy's
+    /// format is a shape error. It is refused before the budget, spends no token, and
+    /// is still `invalid_params` when the budget is exhausted.
+    #[test]
+    fn capability_names_outside_the_format_spend_no_budget() {
+        let mut f = fixture();
+        f["config"] = json!({"capability_check_burst": 1, "capability_check_per_minute": 1});
+        let steps = json!([
+            attach(),
+            check("paseo_read", BOB, "paseo.read", None),
+            check("swarm_propose", BOB, "swarm.propose", None),
+            check("first_valid", BOB, "shell", None),
+            check("over_budget", BOB, "shell", None),
+            check("paseo_read_over_budget", BOB, "paseo.read", None)
+        ]);
+        run(
+            json!({"fixture": f, "steps": steps}),
+            json!({
+                "step_expectations": [
+                    {"name": "paseo_read", "error_code": "invalid_params"},
+                    {"name": "swarm_propose", "error_code": "invalid_params"},
+                    allowed("first_valid", true),
+                    {"name": "over_budget", "error_code": "busy"},
+                    {"name": "paseo_read_over_budget", "error_code": "invalid_params"}
+                ],
+                "audit_counts": {"capability.checked": 1}
+            }),
+        );
+    }
+
     /// SPEC §15.6: the topology exception reaches the direct parent and the contact
     /// members, never the Orchestrator, and needs an explicit `team.message` grant.
     #[test]

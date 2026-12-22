@@ -99,6 +99,15 @@ impl<S: Store> Service<S> {
         if *capability == CheckedCapability::SwarmPropose && p.scope.is_some() {
             return Err(invalid("swarm.propose takes no scope"));
         }
+        // Each policy format knows its own names (SPEC §15.6): format 1 has no
+        // `swarm.terminate` and no extension names, format 2 no `swarm.propose` and no
+        // `paseo.read`. This is part of the shape, so it comes before the budget
+        // (§14.11 "Order and audit"): a name outside the format spends no token.
+        let members = self.members(&swarm)?.ok_or_else(not_found)?;
+        let format = members.policy.format();
+        if !capability.in_format(format) {
+            return Err(invalid("the capability is not part of the policy's format"));
+        }
         let mono = self.mono();
         if let Err(wait) = self.check_budget.take(
             self.config.capability_check,
@@ -108,14 +117,6 @@ impl<S: Store> Service<S> {
             return Err(KernelError::Busy {
                 retry_after_ms: wait.max(1),
             });
-        }
-        let members = self.members(&swarm)?.ok_or_else(not_found)?;
-        // Each policy format knows its own names (SPEC §15.6): format 1 has no
-        // `swarm.terminate` and no extension names, format 2 no `swarm.propose` and no
-        // `paseo.read`.
-        let format = members.policy.format();
-        if !capability.in_format(format) {
-            return Err(invalid("the capability is not part of the policy's format"));
         }
         let member = self.attest_live(caller, &swarm, &p.actor, &members)?;
         let live = self.live(&swarm)?;
