@@ -629,4 +629,81 @@ mod tests {
             Err(StoreError::Exhausted)
         );
     }
+
+    /// The same rules hold for a pull-only session, which its operator owns.
+    #[test]
+    fn a_damaged_pull_only_session_carries_nothing_and_ends_with_its_operator() {
+        let harness = || {
+            let h = harness();
+            damage(
+                &h,
+                &format!(
+                    "UPDATE sessions SET driver = '{OP}',
+                        binding = CAST('{{\"kind\":\"none\",\"handle\":\"{BOB}\"}}' AS BLOB)
+                     WHERE session_id = '{BOB}'"
+                ),
+            );
+            h
+        };
+        let mut h = harness();
+        assert_eq!(asks(&mut h, 4, "sound"), [const { Ok(()) }; 4]);
+        for value in ["-1", "0", "1700000000000"] {
+            let mut h = harness();
+            damage(
+                &h,
+                &format!("UPDATE sessions SET replaced_at = {value} WHERE session_id = '{BOB}'"),
+            );
+            assert_eq!(asks(&mut h, 4, "damaged"), refused(), "{value}");
+            h.service.revoke_principal(&who(OP)).unwrap();
+            let end: Option<String> = raw(&h)
+                .query_row(
+                    "SELECT end_reason FROM sessions WHERE session_id = ?1",
+                    [BOB],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(end.as_deref(), Some("revoked"), "{value}");
+            assert!(live(&h).is_empty(), "{value}");
+        }
+    }
+
+    /// What only removes power works beside another member's damaged session (Lead #428).
+    #[test]
+    fn power_is_removed_beside_a_damaged_session() {
+        for (column, value) in SESSION_DAMAGE {
+            let sql = format!("UPDATE sessions SET {column} = {value} WHERE session_id = '{BOB}'");
+            let at = json!({"session_id": ALICE, "epoch": 2});
+            for (label, method, params) in [
+                (
+                    "driver_a",
+                    "session.credential.revoke",
+                    json!({"swarm_id": SWARM, "session": at}),
+                ),
+                (
+                    "driver_a",
+                    "session.end",
+                    json!({"swarm_id": SWARM, "session": at, "reason": "exited",
+                        "operation_id": "end"}),
+                ),
+                (
+                    "operator",
+                    "member.terminate",
+                    json!({"swarm_id": SWARM, "scope": "stop_all", "operation_id": "stop"}),
+                ),
+            ] {
+                let mut h = harness();
+                damage(&h, &sql);
+                let caller = driver_caller(&h, label);
+                assert_eq!(
+                    call(&mut h, &caller, method, &params),
+                    Ok(()),
+                    "{sql}: {method}"
+                );
+            }
+            let mut h = harness();
+            damage(&h, &sql);
+            h.service.revoke_principal(&who(DRV_A)).unwrap();
+            assert!(!live(&h).contains(&hash(1)), "{sql}");
+        }
+    }
 }
