@@ -1,0 +1,145 @@
+{
+  "id": "policy-v04-swarm-terminate-generated-only",
+  "spec_section": "15.6",
+  "applies_to": "kernel",
+  "description": "SPEC \u00a715.6 \u2014 swarm.terminate has no scope and reaches generated members only; terminating a configured policy member is refused (forbidden/configured_target), because configured members leave through policy.commit. [ATK-050]",
+  "input": {
+    "fixture": {
+      "policy": {
+        "format": 2,
+        "roles": [
+          {
+            "role_id": "lead_role",
+            "grants": [
+              {
+                "capability": "team.message",
+                "scope": "*"
+              },
+              {
+                "capability": "swarm.spawn"
+              },
+              {
+                "capability": "swarm.terminate"
+              }
+            ]
+          },
+          {
+            "role_id": "worker",
+            "grants": [
+              {
+                "capability": "team.message",
+                "scope": "*"
+              }
+            ]
+          }
+        ],
+        "members": [
+          {
+            "member_id": "lead",
+            "role_id": "lead_role",
+            "pool": "p1"
+          },
+          {
+            "member_id": "alice",
+            "role_id": "worker",
+            "pool": "p1"
+          }
+        ],
+        "concurrency": {
+          "pools": {
+            "p1": 4
+          },
+          "expiry_minutes": 30
+        }
+      },
+      "policy_revision": 1,
+      "principals": {
+        "operator": {
+          "kind": "operator",
+          "id": "op_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ]
+        },
+        "driver_a": {
+          "kind": "driver",
+          "id": "drv_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ],
+          "capabilities": [
+            "ack",
+            "lifecycle"
+          ]
+        }
+      },
+      "sessions": [
+        {
+          "member_id": "lead",
+          "session_id": "sess_0123456789ABCDEFGHJKMNPQRS",
+          "epoch": 1,
+          "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS"
+        },
+        {
+          "member_id": "alice",
+          "session_id": "sess_1123456789ABCDEFGHJKMNPQRS",
+          "epoch": 1,
+          "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS"
+        }
+      ],
+      "messages": [],
+      "deliveries": [],
+      "occupancy": [],
+      "clock": {
+        "now_utc_ms": 1700000000000,
+        "monotonic_ms": 0
+      },
+      "authority": {
+        "swarm_0123456789ABCDEFGHJKMNPQRS": {
+          "authority": "kernel",
+          "native_mode": "off",
+          "mode_revision": 1
+        }
+      }
+    },
+    "steps": [
+      {
+        "name": "attach",
+        "connection": "w",
+        "caller": "driver_a",
+        "method": "driver.attach",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "worker_generation": 1,
+          "expected_mode_revision": 1,
+          "operation_id": "op-attach"
+        }
+      },
+      {
+        "name": "terminate_configured_denied",
+        "connection": "w",
+        "caller": "driver_a",
+        "method": "member.terminate",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "scope": "one",
+          "actor": {
+            "session_id": "sess_0123456789ABCDEFGHJKMNPQRS",
+            "epoch": 1
+          },
+          "target_member_id": "alice",
+          "operation_id": "op-t1"
+        }
+      }
+    ]
+  },
+  "expected": {
+    "step_expectations": [
+      {
+        "name": "terminate_configured_denied",
+        "error_code": "forbidden",
+        "error_reason": "configured_target"
+      }
+    ]
+  }
+}

@@ -1,0 +1,478 @@
+{
+  "id": "policy-v04-extension-delegation-narrows",
+  "spec_section": "15.6",
+  "applies_to": "kernel",
+  "description": "SPEC \u00a715.6 \u2014 delegation only narrows: an extension capability must be held by the parent link with an unscoped grant or a scope superset of the child request; missing capability, wider scope and unscoped request from a scoped parent are forbidden/delegation_exceeds; unscoped parent delegating a scoped child works; core capabilities narrow by presence too. Spawn part only; ceiling part is in v04-ceiling-intersection. [ATK-050, ATK-046]",
+  "input": {
+    "fixture": {
+      "policy": {
+        "format": 2,
+        "roles": [
+          {
+            "role_id": "lead_role",
+            "grants": [
+              {
+                "capability": "team.message",
+                "scope": "*"
+              },
+              {
+                "capability": "swarm.spawn"
+              },
+              {
+                "capability": "paseo:read",
+                "scope": [
+                  "list_models"
+                ]
+              }
+            ]
+          },
+          {
+            "role_id": "unscoped_role",
+            "grants": [
+              {
+                "capability": "team.message",
+                "scope": "*"
+              },
+              {
+                "capability": "swarm.spawn"
+              },
+              {
+                "capability": "paseo:read"
+              }
+            ]
+          },
+          {
+            "role_id": "core_parent_role",
+            "grants": [
+              {
+                "capability": "team.message",
+                "scope": "*"
+              },
+              {
+                "capability": "swarm.spawn"
+              },
+              {
+                "capability": "shell"
+              }
+            ]
+          },
+          {
+            "role_id": "worker",
+            "grants": [
+              {
+                "capability": "team.message",
+                "scope": "*"
+              }
+            ]
+          }
+        ],
+        "members": [
+          {
+            "member_id": "lead",
+            "role_id": "lead_role",
+            "pool": "p1"
+          },
+          {
+            "member_id": "unscoped",
+            "role_id": "unscoped_role",
+            "pool": "p1"
+          },
+          {
+            "member_id": "coreparent",
+            "role_id": "core_parent_role",
+            "pool": "p1"
+          },
+          {
+            "member_id": "worker",
+            "role_id": "worker",
+            "pool": "p1"
+          }
+        ],
+        "concurrency": {
+          "pools": {
+            "p1": 8
+          },
+          "expiry_minutes": 30
+        },
+        "spawn_policy": {
+          "auto_approve": true,
+          "max_generated_members": 16,
+          "max_depth": 4,
+          "allowed_pools": [
+            "p1"
+          ],
+          "out_of_policy": "refuse"
+        }
+      },
+      "policy_revision": 1,
+      "principals": {
+        "operator": {
+          "kind": "operator",
+          "id": "op_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ]
+        },
+        "driver_a": {
+          "kind": "driver",
+          "id": "drv_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ],
+          "capabilities": [
+            "ack",
+            "lifecycle"
+          ]
+        }
+      },
+      "sessions": [
+        {
+          "member_id": "lead",
+          "session_id": "sess_0123456789ABCDEFGHJKMNPQRS",
+          "epoch": 1,
+          "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS"
+        },
+        {
+          "member_id": "unscoped",
+          "session_id": "sess_1123456789ABCDEFGHJKMNPQRS",
+          "epoch": 1,
+          "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS"
+        },
+        {
+          "member_id": "coreparent",
+          "session_id": "sess_2123456789ABCDEFGHJKMNPQRS",
+          "epoch": 1,
+          "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS"
+        },
+        {
+          "member_id": "worker",
+          "session_id": "sess_3123456789ABCDEFGHJKMNPQRS",
+          "epoch": 1,
+          "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS"
+        }
+      ],
+      "messages": [],
+      "deliveries": [],
+      "occupancy": [],
+      "clock": {
+        "now_utc_ms": 1700000000000,
+        "monotonic_ms": 0
+      },
+      "authority": {
+        "swarm_0123456789ABCDEFGHJKMNPQRS": {
+          "authority": "kernel",
+          "native_mode": "off",
+          "mode_revision": 1
+        }
+      }
+    },
+    "steps": [
+      {
+        "name": "attach",
+        "connection": "w",
+        "caller": "driver_a",
+        "method": "driver.attach",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "worker_generation": 1,
+          "expected_mode_revision": 1,
+          "operation_id": "op-attach"
+        }
+      },
+      {
+        "name": "ok_scoped_subset",
+        "connection": "w",
+        "caller": "driver_a",
+        "method": "member.spawn",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "parent": {
+            "session_id": "sess_0123456789ABCDEFGHJKMNPQRS",
+            "epoch": 1
+          },
+          "member_id": "kid1",
+          "grants": [
+            {
+              "capability": "team.message",
+              "scope": "*"
+            },
+            {
+              "capability": "swarm.spawn"
+            },
+            {
+              "capability": "paseo:read",
+              "scope": [
+                "list_models"
+              ]
+            }
+          ],
+          "request_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "launch_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "prompt_digest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+          "replay_key": "rk-kid1-ok_scoped_subset",
+          "operation_id": "op-d1",
+          "provider": "p1"
+        }
+      },
+      {
+        "name": "fail_scope_wider",
+        "connection": "w",
+        "caller": "driver_a",
+        "method": "member.spawn",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "parent": {
+            "session_id": "sess_0123456789ABCDEFGHJKMNPQRS",
+            "epoch": 1
+          },
+          "member_id": "kid2",
+          "grants": [
+            {
+              "capability": "team.message",
+              "scope": "*"
+            },
+            {
+              "capability": "paseo:read",
+              "scope": [
+                "list_models",
+                "list_providers"
+              ]
+            }
+          ],
+          "request_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "launch_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "prompt_digest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+          "replay_key": "rk-kid2-fail_scope_wider",
+          "operation_id": "op-d2",
+          "provider": "p1"
+        }
+      },
+      {
+        "name": "fail_unscoped_request",
+        "connection": "w",
+        "caller": "driver_a",
+        "method": "member.spawn",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "parent": {
+            "session_id": "sess_0123456789ABCDEFGHJKMNPQRS",
+            "epoch": 1
+          },
+          "member_id": "kid3",
+          "grants": [
+            {
+              "capability": "team.message",
+              "scope": "*"
+            },
+            {
+              "capability": "paseo:read"
+            }
+          ],
+          "request_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "launch_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "prompt_digest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+          "replay_key": "rk-kid3-fail_unscoped_request",
+          "operation_id": "op-d3",
+          "provider": "p1"
+        }
+      },
+      {
+        "name": "fail_missing_capability",
+        "connection": "w",
+        "caller": "driver_a",
+        "method": "member.spawn",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "parent": {
+            "session_id": "sess_0123456789ABCDEFGHJKMNPQRS",
+            "epoch": 1
+          },
+          "member_id": "kid4",
+          "grants": [
+            {
+              "capability": "team.message",
+              "scope": "*"
+            },
+            {
+              "capability": "paseo:swarm.propose"
+            }
+          ],
+          "request_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "launch_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "prompt_digest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+          "replay_key": "rk-kid4-fail_missing_capability",
+          "operation_id": "op-d4",
+          "provider": "p1"
+        }
+      },
+      {
+        "name": "ok_unscoped_parent_scoped_child",
+        "connection": "w",
+        "caller": "driver_a",
+        "method": "member.spawn",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "parent": {
+            "session_id": "sess_1123456789ABCDEFGHJKMNPQRS",
+            "epoch": 1
+          },
+          "member_id": "kid5",
+          "grants": [
+            {
+              "capability": "team.message",
+              "scope": "*"
+            },
+            {
+              "capability": "paseo:read",
+              "scope": [
+                "list_providers"
+              ]
+            }
+          ],
+          "request_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "launch_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "prompt_digest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+          "replay_key": "rk-kid5-ok_unscoped_parent_scoped_child",
+          "operation_id": "op-d5",
+          "provider": "p1"
+        }
+      },
+      {
+        "name": "fail_core_parent_extension",
+        "connection": "w",
+        "caller": "driver_a",
+        "method": "member.spawn",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "parent": {
+            "session_id": "sess_2123456789ABCDEFGHJKMNPQRS",
+            "epoch": 1
+          },
+          "member_id": "kid6",
+          "grants": [
+            {
+              "capability": "team.message",
+              "scope": "*"
+            },
+            {
+              "capability": "paseo:read"
+            }
+          ],
+          "request_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "launch_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "prompt_digest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+          "replay_key": "rk-kid6-fail_core_parent_extension",
+          "operation_id": "op-d6",
+          "provider": "p1"
+        }
+      },
+      {
+        "name": "fail_core_parent_files_write",
+        "connection": "w",
+        "caller": "driver_a",
+        "method": "member.spawn",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "parent": {
+            "session_id": "sess_2123456789ABCDEFGHJKMNPQRS",
+            "epoch": 1
+          },
+          "member_id": "kid7",
+          "grants": [
+            {
+              "capability": "team.message",
+              "scope": "*"
+            },
+            {
+              "capability": "files.write"
+            }
+          ],
+          "request_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "launch_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "prompt_digest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+          "replay_key": "rk-kid7-fail_core_parent_files_write",
+          "operation_id": "op-d7",
+          "provider": "p1"
+        }
+      },
+      {
+        "name": "ok_team_message_narrowed_scope",
+        "connection": "w",
+        "caller": "driver_a",
+        "method": "member.spawn",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "parent": {
+            "session_id": "sess_0123456789ABCDEFGHJKMNPQRS",
+            "epoch": 1
+          },
+          "member_id": "kid8",
+          "grants": [
+            {
+              "capability": "team.message",
+              "scope": [
+                "worker"
+              ]
+            }
+          ],
+          "request_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "launch_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "prompt_digest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+          "replay_key": "rk-kid8-ok_team_message_narrowed_scope",
+          "operation_id": "op-d8",
+          "provider": "p1"
+        }
+      }
+    ]
+  },
+  "expected": {
+    "step_expectations": [
+      {
+        "name": "ok_scoped_subset",
+        "result_fields": {
+          "outcome": "admitted",
+          "lineage_revision": 1
+        }
+      },
+      {
+        "name": "fail_scope_wider",
+        "error_code": "forbidden",
+        "error_reason": "delegation_exceeds"
+      },
+      {
+        "name": "fail_unscoped_request",
+        "error_code": "forbidden",
+        "error_reason": "delegation_exceeds"
+      },
+      {
+        "name": "fail_missing_capability",
+        "error_code": "forbidden",
+        "error_reason": "delegation_exceeds"
+      },
+      {
+        "name": "ok_unscoped_parent_scoped_child",
+        "result_fields": {
+          "outcome": "admitted",
+          "lineage_revision": 2
+        }
+      },
+      {
+        "name": "fail_core_parent_extension",
+        "error_code": "forbidden",
+        "error_reason": "delegation_exceeds"
+      },
+      {
+        "name": "fail_core_parent_files_write",
+        "error_code": "forbidden",
+        "error_reason": "delegation_exceeds"
+      },
+      {
+        "name": "ok_team_message_narrowed_scope",
+        "result_fields": {
+          "outcome": "admitted",
+          "lineage_revision": 3
+        }
+      }
+    ]
+  }
+}

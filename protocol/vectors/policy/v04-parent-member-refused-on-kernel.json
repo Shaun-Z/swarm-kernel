@@ -1,0 +1,160 @@
+{
+  "id": "policy-v04-parent-member-refused-on-kernel",
+  "spec_section": "15.6",
+  "applies_to": "kernel",
+  "description": "SPEC \u00a715.6 \u2014 a format-2 policy with parent_member_id is refused on a kernel-authority Swarm (invalid_params/generated_member_in_policy) and commits nothing; parent_member_id exists only for extension (native) policies. [ATK-050, ATK-037]",
+  "input": {
+    "fixture": {
+      "policy": null,
+      "policy_revision": 0,
+      "principals": {
+        "operator": {
+          "kind": "operator",
+          "id": "op_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ]
+        },
+        "driver_a": {
+          "kind": "driver",
+          "id": "drv_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ],
+          "capabilities": [
+            "ack",
+            "lifecycle"
+          ]
+        }
+      },
+      "sessions": [],
+      "messages": [],
+      "deliveries": [],
+      "occupancy": [],
+      "clock": {
+        "now_utc_ms": 1700000000000,
+        "monotonic_ms": 0
+      },
+      "authority": {
+        "swarm_0123456789ABCDEFGHJKMNPQRS": {
+          "authority": "kernel",
+          "native_mode": "off",
+          "mode_revision": 1
+        }
+      },
+      "passphrases": [
+        "operator"
+      ],
+      "grants": [
+        {
+          "operator": "operator",
+          "kind": "operation",
+          "method": "policy.commit",
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "operation_id": "op-parent",
+          "request": {
+            "method": "policy.commit",
+            "params": {
+              "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+              "expected_revision": 0,
+              "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "policy": {
+                "format": 2,
+                "roles": [
+                  {
+                    "role_id": "worker",
+                    "grants": [
+                      {
+                        "capability": "team.message",
+                        "scope": "*"
+                      }
+                    ]
+                  }
+                ],
+                "members": [
+                  {
+                    "member_id": "alice",
+                    "role_id": "worker"
+                  },
+                  {
+                    "member_id": "bob",
+                    "role_id": "worker",
+                    "parent_member_id": "alice"
+                  }
+                ],
+                "concurrency": {
+                  "pools": {},
+                  "expiry_minutes": 30
+                }
+              },
+              "operation_id": "op-parent"
+            }
+          }
+        }
+      ]
+    },
+    "steps": [
+      {
+        "name": "commit_parent_on_kernel",
+        "caller": "operator",
+        "method": "policy.commit",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "expected_revision": 0,
+          "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "policy": {
+            "format": 2,
+            "roles": [
+              {
+                "role_id": "worker",
+                "grants": [
+                  {
+                    "capability": "team.message",
+                    "scope": "*"
+                  }
+                ]
+              }
+            ],
+            "members": [
+              {
+                "member_id": "alice",
+                "role_id": "worker"
+              },
+              {
+                "member_id": "bob",
+                "role_id": "worker",
+                "parent_member_id": "alice"
+              }
+            ],
+            "concurrency": {
+              "pools": {},
+              "expiry_minutes": 30
+            }
+          },
+          "operation_id": "op-parent"
+        }
+      },
+      {
+        "name": "policy_still_absent",
+        "caller": "operator",
+        "method": "policy.get",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS"
+        }
+      }
+    ]
+  },
+  "expected": {
+    "step_expectations": [
+      {
+        "name": "commit_parent_on_kernel",
+        "error_code": "invalid_params",
+        "error_reason": "generated_member_in_policy"
+      },
+      {
+        "name": "policy_still_absent",
+        "error_code": "not_found"
+      }
+    ]
+  }
+}
