@@ -172,6 +172,10 @@
   2. A strict delivery state machine (`delivered` never becomes `expired`), checked integer arithmetic, explicit corruption errors, and caller idempotency keys;
   3. Policy held by the kernel as a snapshot committed **only** by the human-initiated Apply path, never re-read from checkout YAML by agent operations.
   - `prev_hash` and `origin_sig` remain **reserved for multi-device**.
+  - See **R5** below for the credential issue/revoke audit-growth residual.
+- **`R5` (Issuer-privilege audit-growth residual, v0.4 R3, #104 item 6)**: Credential issue and revoke each write one bounded-size audit event; the append-only audit log follows the retention setting (unbounded by default) and the kernel does not rate-limit issue/revoke. Only an operator or a driver principal can issue, and such a principal can already grow the ledger by other means (bind/end sessions, send messages); a driver looping issue/revoke is a misbehaving trusted principal and the operator revokes it (§12.2, §15.3). Per-Swarm caps bound live/dead credential rows (4 live per session, 1,024 live and 8,192 dead records per Swarm) but not audit rows. Accepted residual next to R1; tested/asserted in SPEC §15.3 and plan §14.16 item 6.
+- **`R6` (No secrets on command lines; H2-DEP Lead #108)**: A token placed in a harness's command line (for example `claude --mcp-config '<json>'` or `codex -c …`) is readable by **every local user** through `/proc/<pid>/cmdline`, which is wider than R1's same-UID boundary. The token must never be a literal on argv or in per-launch config strings: the H2 convention passes only a path in `SWARM_KERNEL_CREDENTIAL_FILE` (path is not secret) and the server reads the token from that owner-only file; the env fallback `SWARM_KERNEL_CREDENTIAL` is allowed only where the harness expands it from its own environment, never as a literal on argv. The token never appears in MCP traffic, tool results, logs or errors. Accepted design constraint (H2 SPEC CLI section; `docs/h2-mcp-dependency.md` §5).
+- **`R7` (Credential-file handling and same-UID/file-race residual; H2-DEP Lead #108)**: The issuer creates `SWARM_KERNEL_CREDENTIAL_FILE` as an owner-only 0600 file in a 0700 directory; the `swarm-kernel mcp` server opens without following a final symlink, checks owner and mode, reads the token into a zeroized buffer, presents it only in kernel `auth`, and deletes the file after reading, so the token is on disk only from issue until server start. A same-UID process can still read/replace/unlink the file before deletion or read process memory (R1), and can race the path within its own UID's directory; owner/mode/symlink checks block other UIDs and symlink-following, not same-UID races. The file path is not secret. If the process crashes before deletion a 0600 token file may remain until cleanup/revocation; the server starts no children, and cannot scrub `SWARM_KERNEL_CREDENTIAL` from its own env without `unsafe`, so the fallback env should be avoided where possible and never used by child-spawning servers. Accepted residual documented in H2 SPEC CLI section; tests assert symlink/owner/mode refusal, deletion after read, zeroized buffer, no token in MCP stdout/stderr.
 - **`R2` (Per-origin message ordering; single authority scoped to control state)**: Messages are ordered by a per-origin-node monotonic `seq` plus causal references; there is **no global message sequencer**. A single authority with fencing epochs applies **only to policy, membership, and spawn budgets**.
 - **`R3` (FIFO per `(sender, recipient)` and cross-thread citing)**: One monotonic sequence space per origin; **FIFO per `(sender, recipient)`**; `reply_to` must reference an earlier message the sender may see (`ATK-015` ACL makes this non-leaking); **no forward references**; **cross-thread citing stays allowed** because current behaviour depends on it. There are **no per-thread sequence numbers or per-thread barriers**.
 - **`R4` (v1 storage addressing, local bearer tokens, reserved `consumed` state)**: **No `cap-std` in v1**, because the kernel store is addressed only by validated IDs; keep `cap-std` for a future Project-file service. A **256-bit random bearer token stored hashed** is sufficient locally. **`consumed` is reserved and not reachable in v1**.
@@ -1779,9 +1783,12 @@ Interfaces reserved now (under `R1`–`R4`) so `v1` does not become multi-device
   `capability.check` drops the old guide rules; `purpose` is an opaque 1–64
   byte recorded string. **Residual:** the extension or driver interprets its
   own grant semantics and must explain them; a driver's own reports remain
-  driver claims (`ATK-030`); `contact_members` names distinct current
-  configured policy members (unknown/duplicate/>16 → `invalid_params`) and
-  `swarm.terminate` reaches generated members only (§15.6). R2 item 8:
+  driver claims (`ATK-030`); R3 scope union: a delegated scope may be drawn
+  from the union of same-name grants at a link (to be documented in §15.6;
+  `split-scope` format-2 vector tests union/subset and refusal outside the
+  union); `contact_members` names distinct current configured policy members
+  (unknown/duplicate/>16 → `invalid_params`) and `swarm.terminate` reaches
+  generated members only (§15.6). R2 item 8:
   an omitted child `pool` never sidesteps `allowed_pools`; generated topology
   exception is tested under a scoped `team.message` ceiling and `ceiling: []`
   with send/check agreement; `capability.check` promises presence only for
@@ -1883,46 +1890,44 @@ Interfaces reserved now (under `R1`–`R4`) so `v1` does not become multi-device
   reconciliation is allowed; cleanup is leased to the last lessee.
 - **Impact**: Duplicate create/reset/archive/prompt, lost or hidden messages,
   orphaned native objects, false audit certainty.
-- **Proposed Mitigation / Residual**: R2 SPEC `f32b30f`: every intent lease
-  records its **effect domain** `(leasing driver principal, binding_kind)`; an
-  intent that may have run (`dispatching`, `uncertain`, `pending` with
-  `outcome_unknown`) is pinned to the domain of its last lease; only an
-  attachment of that principal declaring that kind may lease/report/reconcile
-  it; its `cleanup` is pinned to the same domain; it waits while detached and
-  on revocation waits for `intent.resolve`/expiry. Moving it needs a gated
-  `intent.resolve action: retry` + `accept_duplicate: true` (audited), which
-  unpins it while `outcome_unknown` stays set; `retry` without
-  `accept_duplicate` keeps the pin; 0.4 accepts `pending`+`outcome_unknown`.
-  Pin ends exactly when `outcome_unknown` clears (only retryable refusal from
-  an `idempotent_lifecycle` lease) or intent ends; no new evidence kind
-  (R2 choice), `not_attempted` covers only the current lease; §14.7
-  cross-driver settlement is overridden. Every delivery lease records its
-  **dedup domain** `(principal, recipient binding (kind, handle))`; a
-  `queued`+`outcome_unknown` delivery is leased only while the current session
-  is in its domain; only a refusal from that domain by an
-  `idempotent_deliver` driver clears `outcome_unknown`. When the current
-  session leaves the domain, every queued delivery with `outcome_unknown` for
-  that domain becomes `uncertain` in the same transaction with settlement
-  reason `owner_changed` (§15.11); deadline does not settle `uncertain`;
-  inbox still lists it for ack. It leaves `uncertain` by recipient ack,
-  domain-principal evidence, or gated `delivery.resolve`; cross-domain
-  `requeue` needs `accept_duplicate: true`. R2 `a9b8f0e` (CHALLENGE C1): in
-  that resolve transaction the domain becomes the recipient current-session
-  domain (owner+binding) so the next lease can happen; with no current session
-  or pull-only it has no domain until the next lease sets it (pull-only ends
-  by ack/deadline); the old lease closes and old-domain evidence is ignored
-  thereafter; `outcome_unknown` and `duplicate_accepted` remain, no refusal
-  (even idempotent from the new domain) clears the flag, only a terminal state
-  ends it, deadline gives `uncertain` never `expired`; leaving the new domain
-  again gives `uncertain`/`owner_changed`. **Residual:** a compromised owner
-  driver still controls its own namespace (`ATK-029`–`ATK-031`); R1 same-UID.
-- **Conformance Vector Testable**: **Yes** — plan §14.1–§14.2: same-kind
-  second-driver lapse, gated reassignment without/with duplicate acceptance,
-  proven no-effect reroute, cleanup after reassignment/revocation, handoff
-  unknown across owner/target change with new-owner refusal not clearing flag,
-  old-domain evidence, ack settles uncertain.
+- **Proposed Mitigation / Residual**: R3 SPEC (verifier-critical #104; supersedes
+  R2 cross-domain transfer): an intent that may have run (`dispatching`,
+  `uncertain`, `pending` with `outcome_unknown`) stays with its **effect
+  domain** `(driver principal, binding_kind)` until ended by a report/evidence
+  from that domain or a gated `intent.resolve abandon`. Abandon ends it as
+  `abandoned` (terminal state/reason **pin to R3 SPEC**) with audit naming the
+  domain and accepted native leftover/duplicate risk; cleanup is abandoned in
+  the same call or stays pinned to that domain. There is **no cross-domain
+  retry**; recovery is a **new** intent (gated plan reset/create or
+  `session.open`) with a new id, so no later report from another domain can
+  affect the old attempt. `abandon` is gated and valid for **every
+  non-terminal intent kind**, including a never-leased pending `cleanup`
+  pinned to a revoked principal. §14.7 cross-driver settlement is overridden;
+  no new evidence kind (`not_attempted` covers only the current lease). A
+  delivery records its **dedup domain** `(principal, binding_kind, handle)` at
+  the first lease that may have executed and is **never leased into a
+  different domain by any path** (bind, end, lapse back to queued, later
+  refusal); the domain check applies at every exit from `dispatching`. When
+  the recipient's current domain differs the delivery cannot be pushed;
+  recipient session principals still see it in `message.inbox` and it settles
+  only by recipient ack, evidence from its recorded domain (definition
+  includes evidence after the old lease closed by lapse, reconciling
+  §7.1/§15.4/§15.9), expiry by deadline with a terminal state (e.g. `expired`
+  with `outcome_unknown` recorded; never stays `uncertain` forever, **pin to
+  R3 SPEC**), or gated `delivery.resolve` abandon. Cross-domain
+  `accept_duplicate` requeue is dropped; the pull plane is the recovery path;
+  same opaque handle under same principal/kind preserves the domain.
+  **Residual:** a compromised owner driver still controls its own namespace
+  (`ATK-029`–`ATK-031`); R1 same-UID.
+- **Conformance Vector Testable**: **Yes** — plan §14.1–§14.2 (R3): pinned
+  intent same-domain, every dispatching exit + domain change, abandon of every
+  non-terminal kind including never-leased cleanup, new-intent recovery;
+  delivery domain at first may-executed lease, every dispatching exit + domain
+  change, never leased cross-domain by any path, inbox-pullable, ack/domain
+  evidence/terminal expiry/gated abandon, no cross-domain requeue, same
+  handle continuity.
 - **Closing Evidence**: vectors + Rust tests in plan §14.1–§14.2 and §14.9
-  historical matrix; audit of reassignment/duplicate acceptance.
+  historical matrix; audit of abandon/duplicate acceptance.
 
 #### `ATK-053`: `session.open` racing an open `create`/`reset` lifecycle intent
 
@@ -1954,7 +1959,12 @@ Interfaces reserved now (under `R1`–`R4`) so `v1` does not become multi-device
   ends only by `session.end` from its operator, another `session.open`, the
   bind of a gated plan reset naming a driver kind, or member end (never a
   plain `create`); replacing it issues no archive. Admission deadline/lineage
-  revision updated atomically. **Residual:** R1 same-UID; driver trust.
+  revision updated atomically. R3 item 4: outstanding-intent exclusion + CAS
+  apply to every bind-producing kind including extension `rebind`; pull-only
+  is never a `rebind` target; `session.open` member-state qualification
+  (policy/active/admitted lineage; revision/deadline outcome) explicit;
+  `archive` `done` ends only the exact named session if still current and
+  reconcile never ends a session. **Residual:** R1 same-UID; driver trust.
 - **Conformance Vector Testable**: **Yes** — plan §14.3: pending superseded,
   leased/uncertain `member_busy`, stale expected_session, create completion
   recheck, admitted/generated member deadline/revision, no-archive replacement,
@@ -1977,8 +1987,17 @@ Interfaces reserved now (under `R1`–`R4`) so `v1` does not become multi-device
   check; inbox/ack rely on timer state; revocation only cancels push.
 - **Impact**: Grant bypass / unauthorized read of queued bodies; overdue
   delivery exposed; policy narrowing inconsistently enforced between planes.
-- **Proposed Mitigation / Residual**: R2 SPEC §15.9: a delivery is **exposed**
-  at its first lease or first inbox listing, recorded in that transaction;
+- **Proposed Mitigation / Residual**: R3 SPEC §15.3/§15.9: the inbox is a
+  **receive right** every session credential has; `ceiling: []` is
+  **receive-only** (may run inbox/ack; no send, no capabilities/grant-gated
+  action); a read-only consumer is an observer or operator view, not a
+  session. Inbox bookkeeping (`exposed` mark, authorization-loss/deadline
+  settlements) is exactly what a lease writes, in its own transaction with
+  audit, and never widens authority. `message.send` by a session with
+  `reply_to` uses the same visibility check as session `get`/`list` including
+  exposure: an unexposed inbound reference is indistinguishable from unknown
+  (`not_found`). A delivery is **exposed** at its first lease or first inbox
+  listing, recorded in that transaction;
   `queued` deliveries are checked at every lease and inbox listing with
   §7.1's same deadline+authorization check; failure settles by §8
   authorization loss in that transaction (`expired`, or `uncertain` with
@@ -2116,8 +2135,18 @@ Interfaces reserved now (under `R1`–`R4`) so `v1` does not become multi-device
   resurrect it; before observation a backward clock can extend (R1).
   Session connections cap global−16 reserved for operator/driver/observer;
   capability budget per (member, Swarm) shared across credentials; max 8,192
-  dead credential records/Swarm. **Residual:** R1 same-UID touches
-  store/clock; passphrase approval is human judgement on complete summary.
+  dead credential records/Swarm. R3 items 5–7: creation transaction
+  revalidates operator liveness before commit/scope publication; creation
+  approval summary shows effective grants and policy limits/defaults of the
+  exact definition; TTL is approved value and absolute expiry illustrative
+  unless request pins deadline; issuer/revoke audit churn explicitly bounded
+  or documented as issuer-privilege residual; encoded-response-before-commit
+  also applies to `session.open` issuing a token (both fresh maximum and
+  durable replay results) leaving old state untouched on small-frame refusal;
+  item 7 keeps cached policy format check before budget and loads members/
+  lineage only after a token, so denied `capability.check` reads no live
+  lineage. **Residual:** R1 same-UID touches store/clock; passphrase approval
+  is human judgement on complete summary.
 - **Conformance Vector Testable**: **Yes** — plan §14.7: own-Swarm check and
   cross-Swarm refusal; replay/gate/shape/scope/budget precedence matrix;
   approval summary assertions; fake-clock expiry observed + rollback +
@@ -2157,8 +2186,10 @@ Interfaces reserved now (under `R1`–`R4`) so `v1` does not become multi-device
   owns the member now and after session end/owner move; other entries ignored;
   settles only the named item and never changes/binds/ends a session or acts
   on a later session. Archive/cleanup stay with original principal until
-  gated resolve/expiry. **Residual:** R1 same-UID; driver trust for its
-  namespace.
+  gated abandon/expiry; R3: gated abandon is valid for every non-terminal
+  intent kind including a never-leased cleanup pinned to a revoked principal;
+  archive `done` ends only the exact named current session; reconcile never
+  ends a session. **Residual:** R1 same-UID; driver trust for its namespace.
 - **Conformance Vector Testable**: **Yes** — plan §14.9: removal/termination/
   parent_removed/never_bound pull-only ends no archive; session end cancels
   pending reset, leased/uncertain rules; historical evidence matrix rows;
