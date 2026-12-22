@@ -63,7 +63,7 @@ use swarm_kernel_core::ids::{
 use swarm_kernel_core::lineage::lifecycle_unsettled;
 use swarm_kernel_core::operator::{Auth, GrantId};
 use swarm_kernel_core::traits::{
-    Admission, AdmitOutcome, AuditEvent, ControlStore, DeliveryRecord, FaultInjector,
+    Admission, AdmitOutcome, AuditEvent, ControlStore, DeliveryRecord, ExposeWrite, FaultInjector,
     LEFT_PRINCIPALS_LISTED, LedgerStore, MessageStore, ORPHANED_SWARMS_LISTED, OperationKey,
     OperationRecord, OutboxStore, PolicyRecord, PrincipalRecord, PrincipalRef, PrincipalStore,
     PruneReport, Revocation, SessionEnded, SessionKey, SessionRecord, StoreError, StoredMessage,
@@ -1478,6 +1478,77 @@ impl OutboxStore for SqliteStore {
                 record_operation(tx, op)?;
             }
             Ok(())
+        })
+    }
+
+    fn inbox(
+        &self,
+        swarm: &SwarmId,
+        member: &MemberId,
+        after: Option<&MessageId>,
+        max: usize,
+    ) -> Result<Vec<StoredMessage>, StoreError> {
+        let max = i64::try_from(max).unwrap_or(i64::MAX);
+        self.read_for(swarm, "message", |c| {
+            let start = match after {
+                None => 0,
+                Some(a) => c
+                    .query_row(
+                        "SELECT admission_order FROM deliveries
+                         WHERE swarm = ?1 AND node = ?2 AND seq <= ?3 ORDER BY seq DESC LIMIT 1",
+                        params![
+                            swarm.to_string(),
+                            a.origin_node.to_string(),
+                            int(a.origin_seq.get())?
+                        ],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(|e| sql_err(&e))?
+                    .unwrap_or(0),
+            };
+            // The states of the index `deliveries_inbox`.
+            let found = query_deliveries(
+                c,
+                "WHERE swarm = ?1 AND recipient = ?2 AND admission_order > ?3
+                   AND state IN ('queued', 'dispatching', 'handed_off', 'uncertain')
+                 ORDER BY admission_order LIMIT ?4",
+                &[&swarm.to_string(), &member.as_str(), &start, &max],
+            )?;
+            self.count_rows(found.len());
+            found
+                .into_iter()
+                .map(|d| stored_message(c, d)?.ok_or(StoreError::Unavailable))
+                .collect()
+        })
+    }
+
+    fn expose(
+        &mut self,
+        exposed: &[ExposeWrite],
+        settled: &[TransitionWrite],
+    ) -> Result<(), StoreError> {
+        self.write(points::APPLY, points::APPLY_COMMIT, |tx, faults| {
+            for w in exposed {
+                let record = delivery_by_id(tx, &w.delivery_id)?.ok_or(StoreError::Conflict)?;
+                if record.status != w.expected {
+                    return Err(StoreError::Conflict);
+                }
+                tx.execute(
+                    "UPDATE deliveries SET exposed = 1 WHERE delivery_id = ?1",
+                    [w.delivery_id.to_string()],
+                )
+                .map_err(|e| sql_err(&e))?;
+                faults.check(points::APPLY_AFTER_CAS)?;
+                let ctx = AuditCtx {
+                    at: w.at,
+                    swarm: Some(&record.message_id.swarm),
+                    delivery: Some(&w.delivery_id),
+                };
+                push_audit(tx, ctx, &w.audit)?;
+                faults.check(points::APPLY_AFTER_AUDIT)?;
+            }
+            apply_transitions(tx, faults, settled)
         })
     }
 

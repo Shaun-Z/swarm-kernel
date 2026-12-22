@@ -1,9 +1,153 @@
 //! What a session does with the messages of its member (SPEC §15.9,
-//! `schema/message.json`): `message.ack`.
+//! `schema/message.json`): `message.inbox` and `message.ack`.
 
 use serde::{Deserialize, Serialize};
+use swarm_kernel_core::ids::{CredentialId, MemberId, ThreadId};
 
-use crate::wire::{Limits, MessageIdWire};
+use crate::lifecycle::AsOf;
+use crate::text::{Body, Cursor, Str, Summary, ThreadTitle, Uint53, present};
+use crate::wire::{DeliveryView, Limits, MessageIdWire, MessageRecord, Tag};
+
+/// `message.inbox.params`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MessageInboxParams {
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub thread_id: Option<Str<ThreadId>>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub cursor: Option<Cursor>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub limit: Option<u8>,
+}
+
+impl MessageInboxParams {
+    pub const DEFAULT_LIMIT: u8 = 50;
+    pub const MAX_LIMIT: u8 = 200;
+}
+
+impl Limits for MessageInboxParams {
+    fn within_limits(&self) -> bool {
+        self.limit
+            .is_none_or(|l| (1..=Self::MAX_LIMIT).contains(&l))
+    }
+}
+
+/// How the sender of a message was established (SPEC §15.3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SenderAuthWire {
+    Driver,
+    Session,
+}
+
+/// `message_record_v0_4`: [`MessageRecord`] and who vouched for the sender.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MessageRecordV04 {
+    pub message_id: MessageIdWire,
+    pub from_member_id: Str<MemberId>,
+    pub to_member_id: Str<MemberId>,
+    pub thread_id: Str<ThreadId>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub thread_title: Option<ThreadTitle>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub reply_to: Option<MessageIdWire>,
+    pub summary: Summary,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub tag: Option<Tag>,
+    pub body: Body,
+    pub admitted_at_ms: Uint53,
+    pub delivery: DeliveryView,
+    pub sender_auth: SenderAuthWire,
+    /// The sender's credential, for a session.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub credential_id: Option<Str<CredentialId>>,
+}
+
+impl MessageRecordV04 {
+    /// `credential` is the sender's; without one a driver attested the sender.
+    pub fn new(m: MessageRecord, credential: Option<CredentialId>) -> Self {
+        Self {
+            message_id: m.message_id,
+            from_member_id: m.from_member_id,
+            to_member_id: m.to_member_id,
+            thread_id: m.thread_id,
+            thread_title: m.thread_title,
+            reply_to: m.reply_to,
+            summary: m.summary,
+            tag: m.tag,
+            body: m.body,
+            admitted_at_ms: m.admitted_at_ms,
+            delivery: m.delivery,
+            sender_auth: if credential.is_some() {
+                SenderAuthWire::Session
+            } else {
+                SenderAuthWire::Driver
+            },
+            credential_id: credential.map(Str),
+        }
+    }
+}
+
+/// The delivery states `message.inbox` lists.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InboxState {
+    Queued,
+    Dispatching,
+    HandedOff,
+    Uncertain,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InboxItem {
+    pub message: MessageRecordV04,
+    pub delivery_state: InboxState,
+    pub expires_at_ms: Uint53,
+}
+
+/// `message.inbox.result`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MessageInboxResult {
+    pub items: Vec<InboxItem>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub next_cursor: Option<Cursor>,
+    pub as_of: AsOf,
+}
 
 /// Message IDs of one `message.ack` at most (SPEC §8).
 pub const MAX_ACK_IDS: usize = 64;

@@ -423,7 +423,8 @@ impl<S: Store> Service<S> {
     }
 
     /// Commits delivery changes with the availability changes they cause: every
-    /// transition outside a lifecycle or switch write goes through here.
+    /// transition outside a lifecycle, switch or inbox write goes through here. (An inbox
+    /// only expires `queued` deliveries, and those hold no probe.)
     pub(crate) fn commit_transitions(
         &mut self,
         writes: &[TransitionWrite],

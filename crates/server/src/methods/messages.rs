@@ -20,6 +20,10 @@ use super::Outcome;
 use super::authority::SESSION_VIEWER;
 use super::availability::recipient_availability;
 
+/// The longest text around the message record of the only lease, and of the only item of
+/// an inbox (its fields beside the record, the sender's credential and `as_of`).
+pub(super) const LEASE_WRAPPER: usize = 2_048;
+
 /// Bytes reserved for `"as_of":{…}` in a 0.3 `message.list` page: six uint53
 /// fields with their names encode in under 260 bytes.
 pub(super) const AS_OF_RESERVE: usize = 320;
@@ -278,8 +282,8 @@ impl<S: Store> Service<S> {
         Ok((result, events))
     }
 
-    /// Whether `p`, encoded as the only lease of a `driver.lease` response, stays
-    /// within `max_frame`. Identifiers have fixed lengths; numbers take their longest
+    /// Whether `p`, encoded as the only lease of a `driver.lease` response or the only
+    /// item of a `message.inbox` response, stays within `max_frame`. Identifiers have fixed lengths; numbers take their longest
     /// form; the lease wrapper (recipient, session, a binding of at most 128 bytes
     /// escaped six-fold, epoch, TTL) and the envelope get a fixed allowance.
     fn fits_in_a_lease(
@@ -291,7 +295,6 @@ impl<S: Store> Service<S> {
         use swarm_kernel_proto::text::Uint53;
         use swarm_kernel_proto::wire::{DeliveryView, MessageRecord, StateWire};
         const MAX: u64 = 9_007_199_254_740_991;
-        const LEASE_WRAPPER: usize = 2_048;
         let id = MessageIdWire {
             swarm_id: p.swarm_id,
             origin_node: Str(self.config.node_id),

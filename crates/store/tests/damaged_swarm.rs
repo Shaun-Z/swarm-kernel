@@ -1059,6 +1059,21 @@ mod tests {
         }
     }
 
+    /// The same for a member's own inbox.
+    #[test]
+    fn unreadable_content_in_an_inbox_marks_its_swarm() {
+        let mut h = harness();
+        let sql = format!("UPDATE messages SET content = x'7b' WHERE swarm = '{BAD}'");
+        raw(&h).execute(&sql, []).unwrap();
+        let mut agent = Caller::session(id("cred", BAD, 3).parse().unwrap(), BAD.parse().unwrap())
+            .on(ConnectionId(9));
+        agent.credential_epoch = Some(1);
+        let r = h.call_at(&agent, "0.4".parse().unwrap(), "message.inbox", &json!({}));
+        assert_eq!(r.code(), Some("corrupt_store"));
+        assert!(!h.service.is_served(&BAD.parse().unwrap()));
+        assert!(h.service.is_served(&GOOD.parse().unwrap()));
+    }
+
     /// The mark is in memory: a restart serves the Swarm again, until the row is met.
     #[test]
     fn a_restart_serves_the_swarm_again_until_the_row_is_met() {

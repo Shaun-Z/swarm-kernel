@@ -87,10 +87,11 @@ pub enum Method {
     SessionCredentialRevoke,
     SessionInfo,
     MessageAck,
+    MessageInbox,
 }
 
 impl Method {
-    pub const ALL: [Method; 57] = [
+    pub const ALL: [Method; 58] = [
         Method::Hello,
         Method::Auth,
         Method::PolicyCommit,
@@ -148,6 +149,7 @@ impl Method {
         Method::SessionCredentialRevoke,
         Method::SessionInfo,
         Method::MessageAck,
+        Method::MessageInbox,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -199,6 +201,7 @@ impl Method {
             Method::SessionCredentialRevoke => "session.credential.revoke",
             Method::SessionInfo => "session.info",
             Method::MessageAck => "message.ack",
+            Method::MessageInbox => "message.inbox",
             Method::PlacementChange => "placement.change",
             Method::SwarmModeBegin => "swarm.mode.begin",
             Method::SwarmModeSettle => "swarm.mode.settle",
@@ -261,7 +264,8 @@ impl Method {
             | Method::SessionCredentialIssue
             | Method::SessionCredentialRevoke
             | Method::SessionInfo
-            | Method::MessageAck => Version::V0_3,
+            | Method::MessageAck
+            | Method::MessageInbox => Version::V0_3,
             _ => Version::V0_1,
         }
     }
@@ -291,7 +295,9 @@ impl Method {
             Method::MessageSend | Method::CapabilityCheck => {
                 matches!(role, ClientRole::Driver | ClientRole::Session)
             }
-            Method::SessionInfo | Method::MessageAck => role == ClientRole::Session,
+            Method::SessionInfo | Method::MessageAck | Method::MessageInbox => {
+                role == ClientRole::Session
+            }
             Method::SessionBind
             | Method::DriverLease
             | Method::DriverReport
@@ -777,6 +783,7 @@ pub enum Params {
     SessionCredentialRevoke(credential::SessionCredentialRevokeParams),
     SessionInfo(wire::Empty),
     MessageAck(inbox::MessageAckParams),
+    MessageInbox(inbox::MessageInboxParams),
     /// `message.send` from a session principal (SPEC §15.3).
     SessionMessageSend(Box<credential::SessionMessageSendParams>),
     /// `capability.check` from a session principal (SPEC §15.3).
@@ -861,6 +868,7 @@ impl Params {
             // Name no Swarm: it is the credential's (SPEC §15.3).
             | Params::SessionInfo(_)
             | Params::MessageAck(_)
+            | Params::MessageInbox(_)
             | Params::SessionMessageSend(_)
             | Params::SessionCapabilityCheck(_)
             // Name their Swarm through the transition.
@@ -958,6 +966,7 @@ pub fn parse_params(method: Method, params: Object) -> Result<Params, KernelErro
         Method::SessionCredentialRevoke => Params::SessionCredentialRevoke(typed_checked(params)?),
         Method::SessionInfo => Params::SessionInfo(typed(params)?),
         Method::MessageAck => Params::MessageAck(typed_checked(params)?),
+        Method::MessageInbox => Params::MessageInbox(typed_checked(params)?),
         Method::PlacementChange => Params::PlacementChange(Box::new(typed_checked(params)?)),
         Method::SwarmModeBegin => Params::SwarmModeBegin(Box::new(typed_checked(params)?)),
         Method::SwarmModeSettle => Params::SwarmModeSettle(typed_checked(params)?),
@@ -1302,6 +1311,7 @@ mod tests {
                         | Method::CapabilityCheck
                         | Method::SessionInfo
                         | Method::MessageAck
+                        | Method::MessageInbox
                 ),
                 "{m:?}"
             );

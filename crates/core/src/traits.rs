@@ -307,6 +307,18 @@ impl TransitionWrite {
     }
 }
 
+/// The first time `message.inbox` lists a delivery (SPEC §15.9): its mark, and nothing
+/// else about it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExposeWrite {
+    pub delivery_id: DeliveryId,
+    /// The stored status must still equal this one. A delivery that was ever leased has
+    /// its mark, so this is `queued`.
+    pub expected: DeliveryStatus,
+    pub audit: AuditEvent,
+    pub at: WallMs,
+}
+
 /// The delivery table derived from the ledger (transactional outbox).
 pub trait OutboxStore {
     fn delivery(&self, id: &DeliveryId) -> Result<Option<DeliveryRecord>, StoreError>;
@@ -335,6 +347,27 @@ pub trait OutboxStore {
         writes: &[TransitionWrite],
         availability: &[AvailabilityWrite],
         operation: Option<OperationRecord>,
+    ) -> Result<(), StoreError>;
+
+    /// The first `max` messages to `member` whose delivery is `queued`, `dispatching`,
+    /// `handed_off` or `uncertain`, in local admission order, starting after the message
+    /// `after`. When retention removed that one, they start after the last message of its
+    /// node before it: everything admitted earlier was handled or is listed again.
+    fn inbox(
+        &self,
+        swarm: &SwarmId,
+        member: &MemberId,
+        after: Option<&MessageId>,
+        max: usize,
+    ) -> Result<Vec<StoredMessage>, StoreError>;
+
+    /// Commits what one `message.inbox` does, in one transaction and all or nothing:
+    /// `settled` as [`Self::apply`] does, and the marks of `exposed`, each a
+    /// compare-and-set on the status ([`StoreError::Conflict`]) with its audit event.
+    fn expose(
+        &mut self,
+        exposed: &[ExposeWrite],
+        settled: &[TransitionWrite],
     ) -> Result<(), StoreError>;
 
     /// The lease service order of one recipient lane: for each sender, the position
