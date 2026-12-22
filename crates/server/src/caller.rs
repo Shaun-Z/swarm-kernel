@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 
-use swarm_kernel_core::ids::{DriverId, ObserverId, OperatorId, SwarmId};
+use swarm_kernel_core::ids::{CredentialId, DriverId, ObserverId, OperatorId, SwarmId};
 use swarm_kernel_core::traits::PrincipalRef;
 use swarm_kernel_proto::handshake::{AVAILABILITY, ClientRole, PrincipalKind, Version};
 use swarm_kernel_proto::preauth::Authenticated;
@@ -85,6 +85,21 @@ impl Caller {
         }
     }
 
+    /// A session credential acting in its one Swarm (SPEC §15.3).
+    pub fn session(id: CredentialId, swarm: SwarmId) -> Self {
+        Self {
+            principal: PrincipalRef::Session(id),
+            scopes: [swarm].into_iter().collect(),
+            idempotent_deliver: false,
+            lifecycle: false,
+            idempotent_lifecycle: false,
+            availability: false,
+            credential_epoch: None,
+            version: Version::V0_2,
+            connection: None,
+        }
+    }
+
     /// The caller of an authenticated connection; `None` unless the principal's kind
     /// matches the role (refuse when uncertain).
     pub fn from_authenticated(auth: &Authenticated) -> Option<Self> {
@@ -108,6 +123,15 @@ impl Caller {
                 ObserverId::parse(&principal.id).ok()?,
                 scopes,
             )),
+            // Its one Swarm is its scope; the auth result names it twice and both
+            // must agree (refuse when uncertain).
+            (ClientRole::Session, PrincipalKind::Session) => {
+                let swarm = principal.swarm_id.as_ref()?.0;
+                let only = auth.auth.scopes.len() == 1
+                    && auth.auth.scopes.first().is_some_and(|s| s.0 == swarm);
+                let id = CredentialId::parse(&principal.id).ok()?;
+                only.then(|| Self::session(id, swarm))
+            }
             _ => None,
         }
         .map(|caller| caller.at(auth.version).with_availability(has(AVAILABILITY)))

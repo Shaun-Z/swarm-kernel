@@ -66,7 +66,7 @@ pub enum PreAuthStep {
     /// Write `reply` and switch to the post-auth frame limit.
     Authenticated {
         reply: Vec<u8>,
-        session: Authenticated,
+        session: Box<Authenticated>,
     },
     /// Write `reply` if present, then close.
     Close { reply: Option<Vec<u8>> },
@@ -231,6 +231,9 @@ impl PreAuth {
             ClientRole::Driver => PrincipalKind::Driver,
             // Defined from 0.2 (SPEC §13.1); reserved in a 0.1 session.
             ClientRole::Observer if version >= Version::V0_2 => PrincipalKind::Observer,
+            // A session credential (SPEC §15.3), served from 0.3 until H1-7
+            // negotiates 0.4 (Lead #330 Q1).
+            ClientRole::Session if version >= Version::V0_3 => PrincipalKind::Session,
             // Reserved (SPEC §5).
             ClientRole::Session | ClientRole::Observer => {
                 return close(Some(id), &KernelError::Unauthenticated);
@@ -245,13 +248,13 @@ impl PreAuth {
         match encode_response(id, &result) {
             Ok(reply) => PreAuthStep::Authenticated {
                 reply,
-                session: Authenticated {
+                session: Box::new(Authenticated {
                     role,
                     version,
                     auth: result,
                     capabilities,
                     max_frame: self.kernel.max_frame,
-                },
+                }),
             },
             Err(e) => close(Some(id), &e),
         }
@@ -285,11 +288,11 @@ mod tests {
     impl TokenVerifier for OneToken {
         fn verify(&self, token: &[u8; 32]) -> Option<AuthResult> {
             (token == &[0x33; 32]).then(|| AuthResult {
-                principal: Principal {
-                    kind: PrincipalKind::Driver,
-                    id: "drv_0123456789ABCDEFGHJKMNPQRS".into(),
-                    operator: None,
-                },
+                principal: Principal::new(
+                    PrincipalKind::Driver,
+                    "drv_0123456789ABCDEFGHJKMNPQRS".into(),
+                    None,
+                ),
                 scopes: vec![Str(SwarmId::from_u128(1))],
             })
         }

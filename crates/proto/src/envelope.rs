@@ -14,6 +14,7 @@ use swarm_kernel_core::lineage::SpawnReason;
 
 use crate::authority;
 use crate::availability;
+use crate::credential;
 use crate::handback;
 use crate::handshake::{ClientRole, Version};
 use crate::lifecycle;
@@ -80,10 +81,12 @@ pub enum Method {
     SwarmModeManifest,
     DriverDetach,
     SessionEnd,
+    SessionCredentialIssue,
+    SessionCredentialRevoke,
 }
 
 impl Method {
-    pub const ALL: [Method; 52] = [
+    pub const ALL: [Method; 54] = [
         Method::Hello,
         Method::Auth,
         Method::PolicyCommit,
@@ -136,6 +139,8 @@ impl Method {
         Method::SwarmModeManifest,
         Method::DriverDetach,
         Method::SessionEnd,
+        Method::SessionCredentialIssue,
+        Method::SessionCredentialRevoke,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -182,6 +187,8 @@ impl Method {
             Method::MemberRelease => "member.release",
             Method::DriverDetach => "driver.detach",
             Method::SessionEnd => "session.end",
+            Method::SessionCredentialIssue => "session.credential.issue",
+            Method::SessionCredentialRevoke => "session.credential.revoke",
             Method::PlacementChange => "placement.change",
             Method::SwarmModeBegin => "swarm.mode.begin",
             Method::SwarmModeSettle => "swarm.mode.settle",
@@ -238,7 +245,10 @@ impl Method {
             // 0.4 (Lead #119 Q1).
             | Method::DriverDetach
             | Method::SessionEnd
-            | Method::SwarmCreate => Version::V0_3,
+            | Method::SwarmCreate
+            // SPEC §15.3, served in 0.3 sessions until H1-7 (Lead #330 Q1).
+            | Method::SessionCredentialIssue
+            | Method::SessionCredentialRevoke => Version::V0_3,
             _ => Version::V0_1,
         }
     }
@@ -291,6 +301,10 @@ impl Method {
             Method::MemberRelease => role == ClientRole::Operator,
             // SPEC §15.4, `driver.json` and `session.json` `x-methods`.
             Method::DriverDetach | Method::SessionEnd => role == ClientRole::Driver,
+            // SPEC §15.3, `credential.json` `x-methods`.
+            Method::SessionCredentialIssue | Method::SessionCredentialRevoke => {
+                matches!(role, ClientRole::Operator | ClientRole::Driver)
+            }
             // SPEC §14.6–§14.7, `lifecycle.json` `x-methods`.
             Method::MemberSpawn | Method::DriverIntents | Method::DriverIntentReport => {
                 role == ClientRole::Driver
@@ -505,9 +519,15 @@ impl ErrorWire {
             }),
             ErrorCode::Busy => data.is_some_and(|d| {
                 d.len() == 1
-                    && d.get("retry_after_ms")
+                    && (d
+                        .get("retry_after_ms")
                         .and_then(Value::as_u64)
                         .is_some_and(|v| v <= MAX_SAFE_INTEGER)
+                        // SPEC §15.11: `credential_limit` is the one `busy` with a
+                        // reason, and it has no `retry_after_ms`.
+                        || (version >= Version::V0_3
+                            && d.get("reason").and_then(Value::as_str)
+                                == Some(Reason::CredentialLimit.as_str())))
             }),
             _ => data.is_none(),
         }
@@ -730,6 +750,8 @@ pub enum Params {
     MemberRelease(availability::MemberReleaseParams),
     DriverDetach(authority::DriverDetachParams),
     SessionEnd(authority::SessionEndParams),
+    SessionCredentialIssue(Box<credential::SessionCredentialIssueParams>),
+    SessionCredentialRevoke(credential::SessionCredentialRevokeParams),
     PlacementChange(Box<lifecycle::PlacementChangeParams>),
     SwarmModeBegin(Box<authority::SwarmModeBeginParams>),
     SwarmModeSettle(authority::SwarmModeSettleParams),
@@ -782,6 +804,8 @@ impl Params {
             Params::MemberRelease(p) => Named::Swarm(p.swarm_id.0),
             Params::DriverDetach(p) => Named::Swarm(p.swarm_id.0),
             Params::SessionEnd(p) => Named::Swarm(p.swarm_id.0),
+            Params::SessionCredentialIssue(p) => Named::Swarm(p.swarm_id.0),
+            Params::SessionCredentialRevoke(p) => Named::Swarm(p.swarm_id.0),
             Params::PlacementChange(p) => Named::Swarm(p.swarm_id.0),
             Params::SwarmModeBegin(p) => Named::Swarm(p.swarm_id.0),
             Params::SwarmHandbackGet(p) => Named::Swarm(p.swarm_id.0),
@@ -873,6 +897,10 @@ pub fn parse_params(method: Method, params: Object) -> Result<Params, KernelErro
         Method::MemberRelease => Params::MemberRelease(typed(params)?),
         Method::DriverDetach => Params::DriverDetach(typed(params)?),
         Method::SessionEnd => Params::SessionEnd(typed(params)?),
+        Method::SessionCredentialIssue => {
+            Params::SessionCredentialIssue(Box::new(typed_checked(params)?))
+        }
+        Method::SessionCredentialRevoke => Params::SessionCredentialRevoke(typed_checked(params)?),
         Method::PlacementChange => Params::PlacementChange(Box::new(typed_checked(params)?)),
         Method::SwarmModeBegin => Params::SwarmModeBegin(Box::new(typed_checked(params)?)),
         Method::SwarmModeSettle => Params::SwarmModeSettle(typed_checked(params)?),

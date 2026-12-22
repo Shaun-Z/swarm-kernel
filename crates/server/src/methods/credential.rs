@@ -1,0 +1,424 @@
+//! `session.credential.issue` and `session.credential.revoke` (SPEC §15.3).
+//!
+//! The token exists only in the fresh issue result: it is drawn from the service's
+//! random source, hashed for the store, and never written to the operation store,
+//! the audit log, a note or an error.
+
+use swarm_kernel_core::authz::{Decision, ceiling_delegable};
+use swarm_kernel_core::credential::{
+    Credential, CredentialState, DEAD_RETENTION_MS, NewCredential, Revoke, TTL_DEFAULT_MS,
+};
+use swarm_kernel_core::error::{KernelError, Reason};
+use swarm_kernel_core::ids::{CredentialId, MemberId, SwarmId};
+use swarm_kernel_core::policy::Grant;
+use swarm_kernel_core::traits::{MonoMs, PrincipalRef, SessionRecord, StoreError, WallMs};
+use swarm_kernel_proto::b64;
+use swarm_kernel_proto::credential::{
+    SessionCredentialIssueParams, SessionCredentialIssueResult, SessionCredentialRevokeParams,
+    SessionCredentialRevokeResult, Withheld,
+};
+use swarm_kernel_proto::envelope::{Method, Params};
+use swarm_kernel_proto::text::{Str, Uint53};
+use swarm_kernel_proto::wire::{GrantWire, SessionRef, grant_to_core};
+
+use super::Outcome;
+use super::page::{ENVELOPE, encoded_len};
+use crate::auth::token_hash;
+use crate::caller::Caller;
+use crate::members::Members;
+use crate::service::{Service, Store, audit, invalid, not_found, to_object};
+
+fn refused(reason: Reason) -> KernelError {
+    KernelError::Refused(reason)
+}
+
+fn random_error(_: swarm_kernel_core::traits::RandomError) -> KernelError {
+    KernelError::Internal
+}
+
+/// How the audit names a ceiling: never its grants' scopes in full, only the mode
+/// and the number of entries.
+fn ceiling_mode(ceiling: Option<&[GrantWire]>) -> String {
+    match ceiling {
+        None => "member".to_owned(),
+        Some([]) => "receive_only".to_owned(),
+        Some(c) => format!("entries:{}", c.len()),
+    }
+}
+
+impl<S: Store> Service<S> {
+    /// SPEC §15.3 checks 1–2 of `session.credential.issue`, before the replay and
+    /// the gate: the shape (`operation_id` exactly on an operator call) and the
+    /// caller's scope. A request that fails here consumes no grant.
+    pub(crate) fn credential_pre_gate(
+        &self,
+        caller: &Caller,
+        params: &Params,
+    ) -> Result<(), KernelError> {
+        let Params::SessionCredentialIssue(p) = params else {
+            return Ok(());
+        };
+        let operator = matches!(caller.principal, PrincipalRef::Operator(_));
+        if operator != p.operation_id.is_some() {
+            return Err(invalid(if operator {
+                "operation_id is required on an operator call"
+            } else {
+                "operation_id is not accepted on a driver call"
+            }));
+        }
+        self.in_scope(caller, &p.swarm_id.0)
+    }
+
+    /// `session.credential.issue` (SPEC §15.3). The role, shape and scope checks and
+    /// the gate ran before ([`Self::credential_pre_gate`], `operator_gate`).
+    pub(crate) fn session_credential_issue(
+        &mut self,
+        caller: &Caller,
+        p: SessionCredentialIssueParams,
+    ) -> Outcome {
+        let swarm = p.swarm_id.0;
+        // 3. Replay of an operator call: the stored result, without the token.
+        let op = match &p.operation_id {
+            Some(id) => {
+                let key = Self::op_key(caller, Method::SessionCredentialIssue, &id.0);
+                let digest = Self::params_digest(&p)?;
+                if let Some(result) = self.replay(&key, &digest)? {
+                    return Ok((result, Vec::new()));
+                }
+                Some((key, digest))
+            }
+            None => None,
+        };
+        // 5. Swarm state: `kernel` authority; a driver on its attached connection.
+        let record = self.kernel_record(&swarm)?;
+        if caller.driver_id().is_some() {
+            self.check_attached(caller, &record)?;
+        }
+        // 6. The session; 7. its member.
+        let members = self.members(&swarm)?.ok_or_else(not_found)?;
+        let session = self.credential_session(caller, &swarm, &p.session, &members)?;
+        if !members.reachable(&session.member) {
+            return Err(refused(Reason::NotLive));
+        }
+        // 8. The ceiling is delegable from the member's effective grants now.
+        let ceiling = p.ceiling.as_deref();
+        if let Some(entries) = ceiling {
+            self.check_ceiling(&members, &swarm, &session.member, entries)?;
+        }
+        // 9 (counted again by the store, inside the write) and 10, then the write.
+        let now = self.now();
+        let ttl = p.ttl_ms.map_or(TTL_DEFAULT_MS, Uint53::get);
+        let expires_at = WallMs(now.0.checked_add(ttl).ok_or(KernelError::Internal)?);
+        let credential_id = CredentialId::generate(self.random.as_ref()).map_err(random_error)?;
+        let mut token = [0u8; 32];
+        self.random.fill(&mut token).map_err(random_error)?;
+        let hash = token_hash(&token);
+        let expires_at_ms = Uint53::try_from(expires_at.0).map_err(|_| KernelError::Internal)?;
+        let fresh = SessionCredentialIssueResult {
+            credential_id: Str(credential_id),
+            token: Some(b64::encode(&token)),
+            expires_at_ms,
+            ceiling: p.ceiling.clone(),
+            credential_withheld: None,
+        };
+        let size = encoded_len(&fresh)?.saturating_add(ENVELOPE);
+        if size > self.config.max_frame {
+            return Err(invalid(
+                "the session.credential.issue result would exceed max_frame",
+            ));
+        }
+        let operation = match op {
+            Some((key, digest)) => {
+                let stored = to_object(&SessionCredentialIssueResult {
+                    token: None,
+                    credential_withheld: Some(Withheld),
+                    ..fresh.clone()
+                })?;
+                Some(self.operation(key, digest, &stored)?)
+            }
+            None => None,
+        };
+        let ceiling_bytes = match &p.ceiling {
+            Some(c) => Some(serde_json::to_vec(c).map_err(|_| KernelError::Internal)?),
+            None => None,
+        };
+        let detail = format!(
+            "credential {credential_id} member {} session {}/{} issued_by {} ttl_ms {ttl} expires_at_ms {} ceiling {}",
+            session.member,
+            session.session_id,
+            session.epoch.get(),
+            Self::who(caller),
+            expires_at.0,
+            ceiling_mode(ceiling),
+        );
+        let new = NewCredential {
+            credential: Credential {
+                credential_id,
+                swarm,
+                member: session.member.clone(),
+                session: session.session_id,
+                epoch: session.epoch,
+                ceiling: ceiling_bytes,
+                issued_by: caller.principal,
+                issued_at: now,
+                expires_at,
+                state: CredentialState::Live,
+            },
+            token_hash: hash,
+            audit: audit("credential.issued", detail),
+            operation,
+        };
+        match self.store.issue_credential(new, now) {
+            Ok(()) => {}
+            Err(StoreError::Exhausted) => return Err(refused(Reason::CredentialLimit)),
+            // The session or the operation changed since the checks above: answer
+            // as those checks would now.
+            Err(StoreError::Conflict) => {
+                if let Some(id) = &p.operation_id {
+                    let key = Self::op_key(caller, Method::SessionCredentialIssue, &id.0);
+                    if let Some(result) = self.replay(&key, &Self::params_digest(&p)?)? {
+                        return Ok((result, Vec::new()));
+                    }
+                }
+                return Err(KernelError::Conflict("the session epoch is not current"));
+            }
+            Err(e) => return Err(e.into()),
+        }
+        self.committed()?;
+        Ok((to_object(&fresh)?, Vec::new()))
+    }
+
+    /// SPEC §15.3 check 6: the named session, bound in `swarm` and current. A driver
+    /// sees only the sessions it owns (others are `not_found`, §7.1); an operator
+    /// sees every session of a Swarm in its scope.
+    fn credential_session(
+        &mut self,
+        caller: &Caller,
+        swarm: &SwarmId,
+        reference: &SessionRef,
+        members: &Members,
+    ) -> Result<SessionRecord, KernelError> {
+        if caller.driver_id().is_some() {
+            return self.attested_session(caller, swarm, reference);
+        }
+        let session = self
+            .store
+            .session(&reference.session_id.0)?
+            .filter(|s| s.swarm == *swarm)
+            .ok_or_else(not_found)?;
+        let current = self.store.current_session(swarm, &session.member)?;
+        let is_current = current.is_some_and(|c| c.session_id == session.session_id);
+        if !is_current || session.ended.is_some() || session.epoch.get() != reference.epoch.get() {
+            return Err(KernelError::Conflict("the session epoch is not current"));
+        }
+        if !members.owns(&session) {
+            if self.store.latest_lineage(swarm, &session.member)?.is_none() {
+                return Err(refused(Reason::NotLive));
+            }
+            return Err(KernelError::Conflict("the session epoch is not current"));
+        }
+        Ok(session)
+    }
+
+    /// SPEC §15.3 check 8, §15.7: every entry belongs to the policy's grant format
+    /// and is delegable from `member`'s effective grants along its chain.
+    fn check_ceiling(
+        &mut self,
+        members: &Members,
+        swarm: &SwarmId,
+        member: &MemberId,
+        entries: &[GrantWire],
+    ) -> Result<(), KernelError> {
+        let format = members.policy.format();
+        if !entries.iter().all(|g| g.in_format(format)) {
+            return Err(invalid(
+                "a ceiling entry is not part of the policy's format",
+            ));
+        }
+        let grants: Vec<Grant> = entries
+            .iter()
+            .map(grant_to_core)
+            .collect::<Result<_, _>>()
+            .map_err(|_| invalid("a ceiling entry is not a valid grant"))?;
+        let live = self.live(swarm)?;
+        match ceiling_delegable(&members.effective(), &live, member, &grants) {
+            Decision::Allow => Ok(()),
+            Decision::Deny(_) => Err(refused(Reason::CeilingExceeds)),
+        }
+    }
+
+    /// `session.credential.revoke` (SPEC §15.3 "Revocation"). Not gated: it only
+    /// removes power. An unknown credential or session, one of another Swarm, and
+    /// (for a driver) one of a session it does not own are the same `not_found`.
+    pub(crate) fn session_credential_revoke(
+        &mut self,
+        caller: &Caller,
+        p: SessionCredentialRevokeParams,
+    ) -> Outcome {
+        let swarm = p.swarm_id.0;
+        self.in_scope(caller, &swarm)?;
+        let which = match (&p.credential_id, &p.session) {
+            (Some(id), None) => {
+                let credential = self
+                    .store
+                    .credential(&id.0)?
+                    .filter(|c| c.swarm == swarm)
+                    .ok_or_else(not_found)?;
+                self.revoker_owns(caller, &swarm, &credential.session, None)?;
+                Revoke::One(credential.credential_id)
+            }
+            (None, Some(reference)) => {
+                self.revoker_owns(
+                    caller,
+                    &swarm,
+                    &reference.session_id.0,
+                    Some(reference.epoch.get()),
+                )?;
+                Revoke::Session(reference.session_id.0)
+            }
+            _ => return Err(invalid("name exactly one of credential_id and session")),
+        };
+        let who = Self::who(caller);
+        let now = self.now();
+        let revoked = self.store.revoke_credentials(&swarm, which, now, &|c| {
+            audit(
+                "credential.revoked",
+                format!(
+                    "credential {} member {} session {}/{} by {who}",
+                    c.credential_id,
+                    c.member,
+                    c.session,
+                    c.epoch.get()
+                ),
+            )
+        })?;
+        self.committed()?;
+        let result = to_object(&SessionCredentialRevokeResult {
+            revoked: revoked.into_iter().map(Str).collect(),
+        })?;
+        Ok((result, Vec::new()))
+    }
+
+    /// The session exists in `swarm` (at `epoch`, when named) and, for a driver, the
+    /// caller owns it; otherwise `not_found`.
+    fn revoker_owns(
+        &self,
+        caller: &Caller,
+        swarm: &SwarmId,
+        session: &swarm_kernel_core::ids::SessionId,
+        epoch: Option<u64>,
+    ) -> Result<(), KernelError> {
+        let found = self.store.session(session)?.filter(|s| {
+            s.swarm == *swarm
+                && epoch.is_none_or(|e| s.epoch.get() == e)
+                && caller.driver_id().is_none_or(|d| s.owner.is_driver(d))
+        });
+        if found.is_some() {
+            Ok(())
+        } else {
+            Err(not_found())
+        }
+    }
+}
+
+/// Credentials whose expiry one tick records at most (the rest wait for the next).
+const EXPIRE_BATCH: usize = 256;
+/// Revoked or expired records one prune pass deletes at most.
+const PRUNE_BATCH: usize = 1_024;
+/// How often the prune pass runs when the last one was not full.
+const PRUNE_INTERVAL_MS: u64 = 60_000;
+
+impl<S: Store> Service<S> {
+    /// Whether session credential `id` still works (SPEC §15.3 "Revocation"):
+    /// stored live, bound to `epoch` when given, not expired by the effective wall
+    /// clock, its session current, its issuer not revoked, its Swarm under `kernel`
+    /// authority, and its member a policy member or the `active` lineage generation
+    /// owning the session's epoch. Reads only; the caller records an expiry.
+    pub(crate) fn session_live(
+        &self,
+        id: &CredentialId,
+        epoch: Option<u64>,
+    ) -> Result<bool, KernelError> {
+        let Some(c) = self.store.credential(id)? else {
+            return Ok(false);
+        };
+        if c.state != CredentialState::Live
+            || epoch.is_some_and(|e| e != c.epoch.get())
+            || c.expired_at(self.wall_now())
+            || !self.store.session_current(&c.swarm, &c.session, c.epoch)?
+            || self
+                .store
+                .principal(&c.issued_by)?
+                .is_some_and(|p| p.revoked)
+        {
+            return Ok(false);
+        }
+        let kernel = self
+            .store
+            .authority(&c.swarm)?
+            .is_some_and(|r| r.is_kernel());
+        if !kernel {
+            return Ok(false);
+        }
+        let Some(policy) = self.policy_now(&c.swarm)? else {
+            return Ok(false);
+        };
+        if policy.member(&c.member).is_some() {
+            return Ok(true);
+        }
+        Ok(self
+            .store
+            .latest_lineage(&c.swarm, &c.member)?
+            .is_some_and(|m| m.owns_epoch(c.epoch.get())))
+    }
+
+    /// Records the first observation of `id`'s expiry at `now` (SPEC §15.3): from
+    /// then on it stays dead whatever the clock does. A failed write is left to the
+    /// timer; the credential is refused either way.
+    pub(crate) fn record_expiry(&mut self, id: &CredentialId, now: WallMs) {
+        let Ok(Some(c)) = self.store.credential(id) else {
+            return;
+        };
+        if c.state == CredentialState::Live && c.expired_at(now) {
+            let event = expired_event(&c);
+            let _ = self.store.expire_credential(id, now, event);
+        }
+    }
+
+    /// The expiry timer and the bounded prune of dead records (SPEC §15.3, §8).
+    pub(crate) fn credential_tick(&mut self, now: WallMs, mono: MonoMs) {
+        if let Ok(due) = self.store.credentials_expiring(now, EXPIRE_BATCH) {
+            for c in due {
+                let event = expired_event(&c);
+                let _ = self.store.expire_credential(&c.credential_id, now, event);
+            }
+        }
+        let due = self
+            .last_credential_prune
+            .is_none_or(|last| mono.0 >= last.0.saturating_add(PRUNE_INTERVAL_MS));
+        if !due {
+            return;
+        }
+        let before = WallMs(now.0.saturating_sub(DEAD_RETENTION_MS));
+        match self.store.prune_credentials(before, PRUNE_BATCH) {
+            // A full batch leaves more: the next tick runs another pass.
+            Ok(n) if n >= PRUNE_BATCH => self.last_credential_prune = None,
+            Ok(_) => self.last_credential_prune = Some(mono),
+            Err(_) => {}
+        }
+    }
+}
+
+fn expired_event(c: &Credential) -> swarm_kernel_core::traits::AuditEvent {
+    audit(
+        "credential.expired",
+        format!(
+            "credential {} member {} session {}/{} expires_at_ms {}",
+            c.credential_id,
+            c.member,
+            c.session,
+            c.epoch.get(),
+            c.expires_at.0
+        ),
+    )
+}

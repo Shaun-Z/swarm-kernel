@@ -6,6 +6,7 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
+use swarm_kernel_core::credential::{CONNECTIONS_PER_CREDENTIAL, RESERVED_CONNECTIONS};
 use swarm_kernel_core::error::KernelError;
 use swarm_kernel_core::ids::{ObserverId, SwarmId, WindowId};
 use swarm_kernel_core::traits::PrincipalRef;
@@ -215,7 +216,19 @@ impl<S: Store> Engine<S> {
             return;
         };
         let shared = state.shared.clone();
+        let now = if state.conn.caller().is_none() {
+            Some(self.service.observe_wall())
+        } else {
+            None
+        };
+        let Some(state) = self.conns.get_mut(&conn) else {
+            return;
+        };
         let verifier = PrincipalVerifier::new(self.service.store());
+        let verifier = match now {
+            Some(now) => verifier.at(now),
+            None => verifier,
+        };
         let step = state
             .conn
             .on_payload(payload, self.service.random(), &verifier);
@@ -259,6 +272,7 @@ impl<S: Store> Engine<S> {
                     return;
                 };
                 let principal = state.conn.caller().map(|c| c.principal);
+                let authenticated_caller = state.conn.caller().cloned();
                 let observer = match principal {
                     Some(PrincipalRef::Observer(id)) => Some(id),
                     _ => None,
@@ -274,10 +288,54 @@ impl<S: Store> Engine<S> {
                         .count();
                     open >= self.limits.observer_connections
                 };
+                // A session credential: at most 4 connections each, and all of
+                // them together at most the cap minus the 16 kept for operators,
+                // drivers and observers (SPEC §15.3 "Presentation").
+                let session_full = matches!(principal, Some(PrincipalRef::Session(_))) && {
+                    let (mine, sessions) = self
+                        .conns
+                        .values()
+                        .filter(|c| c.shared.authenticated.load(Ordering::Acquire))
+                        .filter_map(|c| c.conn.caller().map(|k| k.principal))
+                        .filter(|p| matches!(p, PrincipalRef::Session(_)))
+                        .fold((0usize, 0usize), |(m, s), p| {
+                            (
+                                m.saturating_add(usize::from(Some(p) == principal)),
+                                s.saturating_add(1),
+                            )
+                        });
+                    mine >= CONNECTIONS_PER_CREDENTIAL
+                        || sessions
+                            >= self
+                                .limits
+                                .authenticated
+                                .saturating_sub(RESERVED_CONNECTIONS)
+                };
+                // The member's state is the service's to read: a credential whose
+                // member ended is refused here as at every request (SPEC §15.3).
+                let session_dead = matches!(principal, Some(PrincipalRef::Session(_)))
+                    && authenticated_caller.is_none_or(|mut k| {
+                        k.credential_epoch = Some(epoch);
+                        !matches!(self.service.credential_current(&k), Ok(true))
+                    });
                 let Some(state) = self.conns.get_mut(&conn) else {
                     return;
                 };
-                if self.authenticated >= self.limits.authenticated || observer_full {
+                if session_dead {
+                    release();
+                    if let Some(id) = request_id(payload) {
+                        send(
+                            &shared,
+                            &error_frame(id, &KernelError::Unauthenticated),
+                            false,
+                            budget,
+                        );
+                    }
+                    close(&shared);
+                } else if self.authenticated >= self.limits.authenticated
+                    || observer_full
+                    || session_full
+                {
                     release();
                     // Closed right after `auth` succeeds, with `busy` (SPEC §8).
                     let busy = KernelError::Busy {
@@ -290,6 +348,8 @@ impl<S: Store> Engine<S> {
                         "conn {conn}: {} cap reached",
                         if observer_full {
                             "observer connection"
+                        } else if session_full {
+                            "session connection"
                         } else {
                             "authenticated"
                         }
@@ -348,6 +408,10 @@ impl<S: Store> Engine<S> {
                     close(&shared);
                 }
                 self.route(&reply.events);
+                // A change this request committed may have ended session
+                // credentials: their connections close now, not at the next tick
+                // (SPEC §15.3). Other principals keep the tick's pass.
+                self.close_stale(true);
             }
         }
     }
@@ -382,12 +446,14 @@ impl<S: Store> Engine<S> {
     /// authenticated (SPEC §12.2). One with a request in flight is left to that
     /// request, which is answered `unauthenticated` and closes it. After a failed read
     /// the next tick checks again.
-    fn close_stale(&mut self) {
+    /// Closes idle connections whose credential is no longer current; with
+    /// `sessions_only`, only those of session credentials.
+    fn close_stale(&mut self, sessions_only: bool) {
         for (conn, state) in &mut self.conns {
-            let stale = state
-                .conn
-                .caller()
-                .is_some_and(|k| matches!(self.service.credential_current(k), Ok(false)));
+            let stale = state.conn.caller().is_some_and(|k| {
+                (!sessions_only || k.credential_id().is_some())
+                    && matches!(self.service.credential_current(k), Ok(false))
+            });
             if stale && lock(&state.shared.in_flight).is_empty() {
                 self.log
                     .info(&format!("conn {conn}: principal rotated or revoked"));
@@ -453,7 +519,7 @@ impl<S: Store> Engine<S> {
                 .log
                 .warn(&format!("tick failed: {}", e.code().as_str())),
         }
-        self.close_stale();
+        self.close_stale(false);
     }
 
     /// Answers a frame still queued after the drain deadline: `internal`.

@@ -217,6 +217,8 @@ pub struct Service<S: Store> {
     last_prune: Option<MonoMs>,
     /// The last lifecycle retention pass (SPEC §14.4).
     pub(crate) last_lifecycle_prune: Option<MonoMs>,
+    /// The last pass that pruned revoked or expired credentials (SPEC §15.3).
+    pub(crate) last_credential_prune: Option<MonoMs>,
     /// Diagnostics gathered while handling the current request.
     pub(crate) notes: Vec<String>,
     /// Shadow comparison rate buckets and pending counters (SPEC §13.7).
@@ -331,6 +333,7 @@ impl<S: Store> Service<S> {
             lifecycle_available: BTreeMap::new(),
             intent_leases: BTreeMap::new(),
             last_prune: None,
+            last_credential_prune: None,
             last_lifecycle_prune: None,
             notes: Vec::new(),
             shadow: Default::default(),
@@ -405,6 +408,12 @@ impl<S: Store> Service<S> {
         now
     }
 
+    /// Observes the kernel wall clock (the transport's `auth`, which verifies
+    /// session credentials against it, SPEC §15.3).
+    pub fn observe_wall(&mut self) -> WallMs {
+        self.now()
+    }
+
     /// The effective wall time last observed (by this request or tick).
     pub(crate) fn wall_now(&self) -> WallMs {
         self.wall.now()
@@ -449,9 +458,20 @@ impl<S: Store> Service<S> {
         });
         // The principal's credential must still be current (SPEC §12.2): a rotated
         // or revoked principal gets `unauthenticated`, and the connection closes.
+        // A session credential is checked against the kernel clock of this request,
+        // and an expiry seen for the first time is recorded (SPEC §15.3).
+        if let Some(id) = caller.credential_id() {
+            let now = self.now();
+            self.record_expiry(&id, now);
+        }
         match self.credential_current(caller) {
             Ok(true) => {}
+            // Refuse when uncertain: a credential that cannot be read consistently
+            // is `unauthenticated`, never a partial answer (SPEC §15.3).
             Ok(false) => return Reply::error(KernelError::Unauthenticated),
+            Err(_) if caller.credential_id().is_some() => {
+                return Reply::error(KernelError::Unauthenticated);
+            }
             Err(e) => return Reply::error(e),
         }
         // Observe the clock once, so every write of this request carries its time.
@@ -503,6 +523,9 @@ impl<S: Store> Service<S> {
         params: Params,
     ) -> crate::methods::Outcome {
         self.authority_gate(caller, method, &params)?;
+        // The shape and scope checks of `session.credential.issue` come before its
+        // replay and its gate (SPEC §15.3 checks 1–2).
+        self.credential_pre_gate(caller, &params)?;
         // Role authorization is done; the grant comes before any resource check
         // (SPEC §12.4 check order).
         self.operator_gate(caller, method, &params)?;
@@ -535,6 +558,8 @@ impl<S: Store> Service<S> {
             Params::DriverAttach(p) => self.driver_attach(caller, p),
             Params::DriverDetach(p) => self.driver_detach(caller, p),
             Params::SessionEnd(p) => self.session_end(caller, p),
+            Params::SessionCredentialIssue(p) => self.session_credential_issue(caller, *p),
+            Params::SessionCredentialRevoke(p) => self.session_credential_revoke(caller, p),
             Params::MemberSpawn(p) => self.member_spawn(caller, *p),
             Params::MemberApprove(p) => self.member_approve(caller, p),
             Params::MemberReject(p) => self.member_reject(caller, p),
@@ -610,6 +635,11 @@ impl<S: Store> Service<S> {
     /// Whether the credential `caller` authenticated with is still the principal's
     /// current one: neither rotated nor revoked since (SPEC §12.2).
     pub fn credential_current(&self, caller: &Caller) -> Result<bool, KernelError> {
+        // A session credential has no principal row: every row of the SPEC §15.3
+        // revocation table is read instead.
+        if let Some(id) = caller.credential_id() {
+            return self.session_live(&id, caller.credential_epoch);
+        }
         let Some(epoch) = caller.credential_epoch else {
             return Ok(true);
         };
@@ -703,6 +733,24 @@ impl<S: Store> Service<S> {
     }
 
     // ------------------------------------------------------------ policy and sessions
+
+    /// The current policy of `swarm` without touching the cache: the cached parse
+    /// when it is of the stored revision, else a fresh one.
+    pub(crate) fn policy_now(&self, swarm: &SwarmId) -> Result<Option<Arc<Policy>>, KernelError> {
+        let Some(record) = self.store.policy(swarm)? else {
+            return Ok(None);
+        };
+        if let Some((revision, policy)) = self.policies.get(swarm)
+            && *revision == record.revision
+        {
+            return Ok(Some(policy.clone()));
+        }
+        let wire: PolicyWire =
+            serde_json::from_slice(&record.policy).map_err(|_| KernelError::CorruptStore)?;
+        Ok(Some(Arc::new(
+            wire.to_core().map_err(|_| KernelError::CorruptStore)?,
+        )))
+    }
 
     /// The current policy of `swarm`, parsed once per revision.
     pub(crate) fn policy(&mut self, swarm: &SwarmId) -> Result<Option<Arc<Policy>>, KernelError> {
@@ -1135,6 +1183,7 @@ impl<S: Store> Service<S> {
         }
         // After the deadlines (SPEC §14.15): at the same instant a deadline wins.
         self.availability_tick(now);
+        self.credential_tick(now, mono);
         events.extend(self.revoke_tick());
         self.intent_lease_tick(now, mono);
         events.extend(self.lifecycle_tick(now));

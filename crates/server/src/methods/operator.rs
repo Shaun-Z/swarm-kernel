@@ -31,6 +31,7 @@ fn operation_id(params: &Params) -> Option<&OperationId> {
         Params::PlacementChange(p) => Some(&p.operation_id.0),
         Params::IntentResolve(p) => Some(&p.operation_id.0),
         Params::SwarmModeBegin(p) => Some(&p.operation_id.0),
+        Params::SessionCredentialIssue(p) => p.operation_id.as_ref().map(|o| &o.0),
         _ => None,
     }
 }

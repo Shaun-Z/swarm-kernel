@@ -7,6 +7,7 @@ pub mod authority;
 pub mod availability;
 pub mod b64;
 pub mod canonical;
+pub mod credential;
 pub mod envelope;
 pub mod frame;
 pub mod handback;
