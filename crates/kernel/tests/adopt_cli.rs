@@ -12,11 +12,16 @@ mod tests {
     use swarm_kernel::adopt;
     use swarm_kernel::operator::{self, VERIFICATION_FAILED};
     use swarm_kernel::terminal::{Secret, Terminal, TerminalError, read_line};
+    use swarm_kernel_core::authority::{
+        Authority, AuthorityRecord, CreatedRegistration, SwarmOrigin,
+    };
+    use swarm_kernel_core::error::{KernelError, Reason};
     use swarm_kernel_core::ids::{OperatorId, SwarmId};
     use swarm_kernel_core::operator::OperatorStore;
     use swarm_kernel_core::traits::{
-        PrincipalRef, PrincipalStore, RandomError, RandomSource, WallMs,
+        AuthorityStore, PrincipalRef, PrincipalStore, RandomError, RandomSource, WallMs,
     };
+    use swarm_kernel_proto::handshake::Version;
     use swarm_kernel_server::auth;
     use swarm_kernel_store::SqliteStore;
     use swarm_kernel_testkit::harness::Harness;
@@ -224,5 +229,63 @@ mod tests {
             "method": "swarm.adopt",
             "params": {"swarm_id": SWARM, "operation_id": "op-a"}});
         assert!(operator::parse_request(file.to_string().as_bytes()).is_err());
+    }
+
+    /// LEAD #325, SPEC §15.12, §15.14 item 13 `created-adopt-no-switch`: adoption
+    /// of a created Swarm grants ownership only. Its kernel authority, origin and
+    /// mode_revision stay as they were, the extension methods and the offline
+    /// downgrade remain refused, and core recovery reads still work.
+    #[test]
+    fn a_created_swarm_adopts_without_enabling_a_switch() {
+        let mut h = harness();
+        revoke(&mut h, FIRST);
+        let record = h.service.store().authority(&swarm()).unwrap().unwrap();
+        let created = AuthorityRecord::created(
+            record.swarm,
+            record.registered_at,
+            CreatedRegistration::default(),
+        );
+        h.service.store_mut().seed_authority(&created).unwrap();
+
+        let mut t = Script::new(&[PASS]);
+        let out = run(&mut h, &mut t, NOW).unwrap();
+        assert_eq!(out["adopted"], json!(true));
+        assert_eq!(out["authority"], json!("kernel"));
+        assert_eq!(out["mode_revision"], json!(0));
+        assert!(t.shown.contains("authority:             kernel"));
+        assert!(t.shown.contains("mode_revision:         0"));
+
+        let after = h.service.store().authority(&swarm()).unwrap().unwrap();
+        assert_eq!(after.authority, Authority::Kernel);
+        assert_eq!(after.mode_revision, 0);
+        assert_eq!(
+            after.origin,
+            SwarmOrigin::Created(CreatedRegistration::default())
+        );
+
+        let c = h.caller("next").unwrap();
+        let mode = h.call_at(
+            &c,
+            Version::V0_3,
+            "swarm.mode.get",
+            &json!({"swarm_id": SWARM}),
+        );
+        let body: Value = serde_json::from_slice(&mode.raw).unwrap();
+        assert_eq!(body["error"]["code"], json!("conflict"), "{body}");
+        assert_eq!(
+            body["error"]["data"]["reason"],
+            json!("not_extension_swarm"),
+            "{body}"
+        );
+        let offline = h
+            .service
+            .offline_view(&swarm(), &"op-d".parse().unwrap())
+            .unwrap_err();
+        assert!(
+            matches!(offline, KernelError::Refused(Reason::NotExtensionSwarm)),
+            "{offline:?}"
+        );
+        let policy = h.call_at(&c, Version::V0_3, "policy.get", &json!({"swarm_id": SWARM}));
+        assert!(policy.ok().is_some(), "{policy:?}");
     }
 }

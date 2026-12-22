@@ -1,0 +1,358 @@
+{
+  "id": "create-pre-creation-grant",
+  "spec_section": "15.5, 15.14",
+  "applies_to": "kernel",
+  "description": "SPEC \u00a715.5 Gate, \u00a715.14 item 13 create-pre-creation-grant \u2014 a grant without swarm_id authorizes only its exact swarm.create request; a named-Swarm grant, another method's grant without swarm_id, and a missing grant never match.",
+  "input": {
+    "fixture": {
+      "clock": {
+        "now_utc_ms": 1700000000000
+      },
+      "policy": null,
+      "policy_revision": 0,
+      "principals": {
+        "operator_a": {
+          "kind": "operator",
+          "id": "op_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": []
+        }
+      },
+      "passphrases": [
+        "operator_a"
+      ],
+      "authority": {
+        "swarm_0123456789ABCDEFGHJKMNPQRS": {
+          "origin": "created"
+        }
+      },
+      "grants": [
+        {
+          "kind": "operation",
+          "operator": "operator_a",
+          "method": "swarm.create",
+          "operation_id": "op-create",
+          "request": {
+            "method": "swarm.create",
+            "params": {
+              "operation_id": "op-create",
+              "registration": {
+                "locator": "loc-op-create",
+                "team_id": "team-op-create"
+              },
+              "policy": {
+                "format": 2,
+                "roles": [
+                  {
+                    "role_id": "worker",
+                    "grants": [
+                      {
+                        "capability": "team.message",
+                        "scope": "*"
+                      }
+                    ]
+                  }
+                ],
+                "members": [
+                  {
+                    "member_id": "lead",
+                    "role_id": "worker",
+                    "pool": "p1"
+                  }
+                ],
+                "concurrency": {
+                  "pools": {
+                    "p1": 4
+                  },
+                  "expiry_minutes": 30
+                }
+              }
+            }
+          }
+        },
+        {
+          "kind": "operation",
+          "operator": "operator_a",
+          "method": "swarm.register",
+          "operation_id": "op-reg",
+          "request": {
+            "method": "swarm.register",
+            "params": {
+              "locator": "loc-reg",
+              "team_id": "team-reg",
+              "operation_id": "op-reg"
+            }
+          }
+        },
+        {
+          "kind": "operation",
+          "operator": "operator_a",
+          "method": "swarm.create",
+          "operation_id": "op-named",
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "request": {
+            "method": "swarm.create",
+            "params": {
+              "operation_id": "op-named",
+              "registration": {
+                "locator": "loc-op-named",
+                "team_id": "team-op-named"
+              },
+              "policy": {
+                "format": 2,
+                "roles": [
+                  {
+                    "role_id": "worker",
+                    "grants": [
+                      {
+                        "capability": "team.message",
+                        "scope": "*"
+                      }
+                    ]
+                  }
+                ],
+                "members": [
+                  {
+                    "member_id": "lead",
+                    "role_id": "worker",
+                    "pool": "p1"
+                  }
+                ],
+                "concurrency": {
+                  "pools": {
+                    "p1": 4
+                  },
+                  "expiry_minutes": 30
+                }
+              }
+            }
+          }
+        }
+      ]
+    },
+    "steps": [
+      {
+        "name": "create_ok",
+        "caller": "operator_a",
+        "method": "swarm.create",
+        "params": {
+          "operation_id": "op-create",
+          "registration": {
+            "locator": "loc-op-create",
+            "team_id": "team-op-create"
+          },
+          "policy": {
+            "format": 2,
+            "roles": [
+              {
+                "role_id": "worker",
+                "grants": [
+                  {
+                    "capability": "team.message",
+                    "scope": "*"
+                  }
+                ]
+              }
+            ],
+            "members": [
+              {
+                "member_id": "lead",
+                "role_id": "worker",
+                "pool": "p1"
+              }
+            ],
+            "concurrency": {
+              "pools": {
+                "p1": 4
+              },
+              "expiry_minutes": 30
+            }
+          }
+        }
+      },
+      {
+        "name": "no_grant",
+        "caller": "operator_a",
+        "method": "swarm.create",
+        "params": {
+          "operation_id": "op-missing",
+          "registration": {
+            "locator": "loc-op-missing",
+            "team_id": "team-op-missing"
+          },
+          "policy": {
+            "format": 2,
+            "roles": [
+              {
+                "role_id": "worker",
+                "grants": [
+                  {
+                    "capability": "team.message",
+                    "scope": "*"
+                  }
+                ]
+              }
+            ],
+            "members": [
+              {
+                "member_id": "lead",
+                "role_id": "worker",
+                "pool": "p1"
+              }
+            ],
+            "concurrency": {
+              "pools": {
+                "p1": 4
+              },
+              "expiry_minutes": 30
+            }
+          }
+        }
+      },
+      {
+        "name": "named_grant",
+        "caller": "operator_a",
+        "method": "swarm.create",
+        "params": {
+          "operation_id": "op-named",
+          "registration": {
+            "locator": "loc-op-named",
+            "team_id": "team-op-named"
+          },
+          "policy": {
+            "format": 2,
+            "roles": [
+              {
+                "role_id": "worker",
+                "grants": [
+                  {
+                    "capability": "team.message",
+                    "scope": "*"
+                  }
+                ]
+              }
+            ],
+            "members": [
+              {
+                "member_id": "lead",
+                "role_id": "worker",
+                "pool": "p1"
+              }
+            ],
+            "concurrency": {
+              "pools": {
+                "p1": 4
+              },
+              "expiry_minutes": 30
+            }
+          }
+        }
+      },
+      {
+        "name": "wrong_method",
+        "caller": "operator_a",
+        "method": "swarm.create",
+        "params": {
+          "operation_id": "op-reg",
+          "registration": {
+            "locator": "loc-op-reg",
+            "team_id": "team-op-reg"
+          },
+          "policy": {
+            "format": 2,
+            "roles": [
+              {
+                "role_id": "worker",
+                "grants": [
+                  {
+                    "capability": "team.message",
+                    "scope": "*"
+                  }
+                ]
+              }
+            ],
+            "members": [
+              {
+                "member_id": "lead",
+                "role_id": "worker",
+                "pool": "p1"
+              }
+            ],
+            "concurrency": {
+              "pools": {
+                "p1": 4
+              },
+              "expiry_minutes": 30
+            }
+          }
+        }
+      },
+      {
+        "name": "register_wrong_method",
+        "caller": "operator_a",
+        "method": "swarm.register",
+        "params": {
+          "locator": "loc-reg2",
+          "team_id": "team-reg2",
+          "operation_id": "op-create"
+        }
+      }
+    ]
+  },
+  "expected": {
+    "step_expectations": [
+      {
+        "name": "create_ok",
+        "origin": "created",
+        "result_fields": {
+          "policy_revision": 1,
+          "lineage_revision": 0
+        },
+        "result_has": [
+          "project_id",
+          "swarm_id",
+          "intents"
+        ]
+      },
+      {
+        "name": "no_grant",
+        "error_code": "forbidden",
+        "error_reason": "approval_required",
+        "writes_nothing": true
+      },
+      {
+        "name": "named_grant",
+        "error_code": "forbidden",
+        "error_reason": "approval_required",
+        "writes_nothing": true
+      },
+      {
+        "name": "wrong_method",
+        "error_code": "forbidden",
+        "error_reason": "approval_required",
+        "writes_nothing": true
+      },
+      {
+        "name": "register_wrong_method",
+        "error_code": "forbidden",
+        "error_reason": "approval_required",
+        "writes_nothing": true
+      }
+    ],
+    "origins": {
+      "swarm_0123456789ABCDEFGHJKMNPQRS": "created"
+    },
+    "swarm_count": 2,
+    "operation_auth": [
+      {
+        "caller": "operator_a",
+        "method": "swarm.create",
+        "operation_id": "op-create",
+        "auth_method": "token+passphrase"
+      }
+    ],
+    "audit_counts": {
+      "swarm.created": 1,
+      "operator.grant.consumed": 1
+    }
+  }
+}

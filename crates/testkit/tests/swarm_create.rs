@@ -804,4 +804,74 @@ mod tests {
             assert_eq!(swarm_ids(&h).len(), 2);
         }
     }
+
+    /// Lead #325: a concurrent replay of one `operation_id` with identical params
+    /// (two connections, two grants for the same request) gets the stored result
+    /// from the replay path, not a second Swarm and not a conflict.
+    #[test]
+    fn a_concurrent_replay_of_one_operation_id_returns_the_stored_result() {
+        use std::sync::{Arc, Mutex};
+        use swarm_kernel_core::traits::NoFaults;
+        use swarm_kernel_proto::envelope::{Method, parse_params};
+        use swarm_kernel_proto::handshake::Version;
+        use swarm_kernel_server::{Config, Service};
+        use swarm_kernel_store::points;
+        use swarm_kernel_testkit::fakes::SeededRandom;
+        use swarm_kernel_testkit::harness::INSTANCE;
+
+        let mut f = fixture();
+        let p = params("op-c", "team-a", json!([create_entry("alice", "paseo")]));
+        // Two approvals for the same request: the concurrent retry consumes the
+        // second one; the store conflict is answered from the operation record.
+        grant(&mut f, "operator", &p);
+        grant(&mut f, "operator", &p);
+        let mut h = harness::<SqliteStore>(&f);
+        let dir = h.service.store().dir().unwrap().to_owned();
+        let node = h.node;
+        let clock = h.clock.clone();
+        let c2 = h
+            .caller("operator")
+            .unwrap()
+            .on(ConnectionId(2))
+            .at(Version::V0_3);
+        let p2 = p.clone();
+        let slot: Arc<Mutex<Option<Result<Value, String>>>> = Arc::new(Mutex::new(None));
+        let out = slot.clone();
+        h.faults.hook(points::LIFECYCLE, move || {
+            let store = SqliteStore::open(&dir, Arc::new(NoFaults)).unwrap();
+            let mut cfg = Config::new(node);
+            cfg.kernel_instance = Some(INSTANCE.parse().unwrap());
+            let mut other = Service::new(
+                store,
+                clock.clone(),
+                Arc::new(SeededRandom::new(9)),
+                Arc::new(NoFaults),
+                cfg,
+            )
+            .unwrap();
+            let params =
+                parse_params(Method::SwarmCreate, p2.as_object().unwrap().clone()).unwrap();
+            let reply = other.handle_request(&c2, Method::SwarmCreate, params, None);
+            *out.lock().unwrap() = Some(match reply.result {
+                Ok(map) => Ok(Value::Object(map)),
+                Err(e) => Err(format!("{e:?}")),
+            });
+        });
+        let first = call(&mut h, "operator", &p);
+        let first_ok = first.ok().cloned().expect("first create committed");
+        let second = slot
+            .lock()
+            .unwrap()
+            .take()
+            .expect("the second request ran")
+            .expect("the second request returned a result");
+        assert_eq!(
+            second,
+            Value::Object(first_ok),
+            "the concurrent replay returned another result"
+        );
+        assert_eq!(swarms(&h), 2, "only the fixture Swarm and the created one");
+        assert_eq!(count(&h, "swarm.created"), 1);
+        assert_eq!(count(&h, "operator.grant.consumed"), 2);
+    }
 }

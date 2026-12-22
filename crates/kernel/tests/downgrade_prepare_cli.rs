@@ -632,9 +632,14 @@ mod tests {
         drop(store);
         home.refused("conflict: not_extension_swarm");
         let before = home.bytes();
-        let (done, _) = home.downgrade("request.json");
+        let (done, shown) = home.downgrade("request.json");
         let error = done.err().unwrap();
         assert!(error.contains("not_extension_swarm"), "{error}");
+        assert!(
+            shown.is_empty(),
+            "the downgrade asked for a passphrase before refusing: {shown}"
+        );
+        assert!(!home.file("receipt.json").exists(), "a receipt was written");
         assert!(home.bytes() == before, "the ledger changed");
     }
 
