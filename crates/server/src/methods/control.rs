@@ -34,8 +34,9 @@ impl<S: Store> Service<S> {
         match self.register_once(caller, &p) {
             // Another connection registered this natural key or committed this
             // operation after the checks: once more, which answers as they do
-            // (the existing Swarm, `not_found` outside the scopes, or the replay),
-            // never with a bare conflict (verifier #319).
+            // (the existing registered Swarm, the refusal of a created one,
+            // `not_found` outside the scopes, or the replay), never with a bare
+            // conflict (verifier #319, Lead #334 B1).
             Err(KernelError::Conflict(_)) => self.register_once(caller, &p),
             other => other,
         }
@@ -50,8 +51,9 @@ impl<S: Store> Service<S> {
         let locator = p.locator.as_str();
         let team = p.team_id.0.clone();
         if let Some(existing) = self.store.swarm_by_key(locator, &team)? {
-            // An existing swarm outside the caller's scopes is not revealed.
-            self.in_scope(caller, &existing.swarm_id)?;
+            // An existing swarm outside the caller's scopes is not revealed, and a
+            // created one is never answered as registered.
+            self.registrable(caller, &existing.swarm_id)?;
             let result = to_object(&SwarmRegisterResult {
                 project_id: Str(existing.project_id),
                 swarm_id: Str(existing.swarm_id),

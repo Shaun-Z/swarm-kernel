@@ -204,6 +204,9 @@ pub struct Service<S: Store> {
     policies: BTreeMap<SwarmId, (u64, Arc<Policy>)>,
     /// `delivery.available` pacing per driver: last sent, and what is pending.
     available: BTreeMap<DriverId, Available>,
+    /// Deliveries whose committed change could not be read back: the tick marks
+    /// their drivers (EVENTS-AUDIT, Lead #336).
+    missed_wakes: BTreeSet<DeliveryId>,
     /// `lifecycle.available` pacing per `kernel` Swarm (SPEC §14.7).
     pub(crate) lifecycle_available: BTreeMap<SwarmId, (Option<MonoMs>, bool)>,
     /// Intent lease timers: intent → (lease epoch, monotonic deadline) (SPEC §14.7,
@@ -325,6 +328,7 @@ impl<S: Store> Service<S> {
             occupancy: BTreeMap::new(),
             policies: BTreeMap::new(),
             available: BTreeMap::new(),
+            missed_wakes: BTreeSet::new(),
             lifecycle_available: BTreeMap::new(),
             intent_leases: BTreeMap::new(),
             last_prune: None,
@@ -937,11 +941,31 @@ impl<S: Store> Service<S> {
     /// the request keeps its result, because the change is in the ledger and readers
     /// see it on their next `message.get`, `message.list` or `swarm.status`; the
     /// operator's log says which event was not sent.
+    ///
+    /// The failed read may also have lost the wake-up of the recipient's driver, so
+    /// the next ticks try that again ([`Self::retry_wakes`], Lead #336).
     pub(crate) fn not_sent(&mut self, delivery: &DeliveryId, e: &KernelError) {
+        self.missed_wakes.insert(*delivery);
         self.notes.push(format!(
             "message.state of {delivery} not sent ({}); the ledger has the change",
             e.code()
         ));
+    }
+
+    /// Marks `delivery.available` for each delivery whose event could not be built
+    /// and that is still `queued`; one whose read fails again stays for the next
+    /// tick.
+    fn retry_wakes(&mut self) {
+        for id in std::mem::take(&mut self.missed_wakes) {
+            let woken = match self.store.delivery(&id) {
+                Ok(Some(d)) if d.status.state == DeliveryState::Queued => self.mark_available(&d),
+                Ok(_) => Ok(()),
+                Err(e) => Err(e.into()),
+            };
+            if woken.is_err() {
+                self.missed_wakes.insert(id);
+            }
+        }
     }
 
     // ------------------------------------------------------------ delivery.available
@@ -1135,6 +1159,7 @@ impl<S: Store> Service<S> {
         self.shadow_tick(now, mono);
         let stranded = std::mem::take(&mut self.stranded);
         events.extend(self.stranded_events(&stranded));
+        self.retry_wakes();
         events.extend(self.flush_available());
         Ok(events)
     }

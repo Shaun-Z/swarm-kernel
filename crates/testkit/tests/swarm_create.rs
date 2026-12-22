@@ -803,6 +803,118 @@ mod tests {
             assert!(e.get("data").is_none(), "{e}");
             assert_eq!(swarm_ids(&h).len(), 2);
         }
+
+        /// Lead #334 B1: a `swarm.register` at `version` whose natural key another
+        /// connection takes with a real `swarm.create` by `creator`, after the
+        /// register's checks and before its write. Returns the register's error,
+        /// after checking that the refused call recorded nothing and that the
+        /// created Swarm is what `swarm.create` made.
+        fn register_against_create(creator: &str, version: Version) -> Value {
+            use swarm_kernel_core::authority::Authority;
+            use swarm_kernel_core::ids::SwarmId;
+            use swarm_kernel_core::traits::AuthorityStore;
+            use swarm_kernel_proto::envelope::{Method, parse_params};
+            use swarm_kernel_server::{Config, Service};
+            use swarm_kernel_testkit::fakes::SeededRandom;
+            use swarm_kernel_testkit::harness::INSTANCE;
+
+            let reg = json!({"locator": "loc-1", "team_id": "team-a", "operation_id": "op-reg"});
+            let make = params(
+                "op-c",
+                "team-a",
+                json!([create_entry("alice", "acme.chat")]),
+            );
+            let mut f = fixture();
+            f["grants"] = json!([{"operator": "operator", "kind": "operation",
+                "method": "swarm.register", "operation_id": "op-reg",
+                "request": {"method": "swarm.register", "params": reg}}]);
+            grant(&mut f, creator, &make);
+            let mut h = authority_harness::<SqliteStore>(&f).unwrap();
+            let (dir, node, clock) = (
+                h.service.store().dir().unwrap().to_owned(),
+                h.node,
+                h.clock.clone(),
+            );
+            let other = h
+                .caller(creator)
+                .unwrap()
+                .on(ConnectionId(2))
+                .at(Version::V0_3);
+            let made: Arc<Mutex<Option<SwarmId>>> = Arc::new(Mutex::new(None));
+            let slot = made.clone();
+            h.faults.hook(points::REGISTER_SWARM, move || {
+                let mut config = Config::new(node);
+                config.kernel_instance = Some(INSTANCE.parse().unwrap());
+                let mut second = Service::new(
+                    SqliteStore::open(&dir, Arc::new(NoFaults)).unwrap(),
+                    clock.clone(),
+                    Arc::new(SeededRandom::new(9)),
+                    Arc::new(NoFaults),
+                    config,
+                )
+                .unwrap();
+                let p = parse_params(Method::SwarmCreate, make.as_object().unwrap().clone());
+                let reply = second.handle_request(&other, Method::SwarmCreate, p.unwrap(), None);
+                let created = reply.result.expect("the create committed");
+                *slot.lock().unwrap() =
+                    Some(created["swarm_id"].as_str().unwrap().parse().unwrap());
+            });
+            let c = h.caller("operator").unwrap().on(ConnectionId(1));
+            let r = h.call_at(&c, version, "swarm.register", &reg);
+            let made = made.lock().unwrap().take().expect("the create ran");
+
+            let key = OperationKey {
+                principal: PrincipalRef::Operator(OP.parse().unwrap()),
+                method: "swarm.register",
+                operation_id: "op-reg".parse().unwrap(),
+            };
+            let store = h.service.store();
+            assert!(store.operation(&key).unwrap().is_none(), "{r:?}");
+            assert_eq!(
+                swarm_ids(&h).len(),
+                2,
+                "the fixture Swarm and the created one"
+            );
+            let record = store.authority(&made).unwrap().unwrap();
+            assert!(record.is_created());
+            assert_eq!(
+                (record.authority, record.mode_revision),
+                (Authority::Kernel, 0)
+            );
+
+            let raced = error(&r);
+            assert!(raced.is_object(), "{r:?}");
+            if creator == "operator" {
+                // In scope, the gate now sees the created Swarm: the same call gets
+                // the same answer from it, so both passes decide alike.
+                let again = h.call_at(&c, version, "swarm.register", &reg);
+                assert_eq!(error(&again), raced, "the gate and the retry differ");
+            }
+            raced
+        }
+
+        #[test]
+        fn a_register_that_loses_the_race_to_a_create_in_scope_is_refused() {
+            let e = register_against_create("operator", Version::V0_3);
+            assert_eq!(e["code"], json!("conflict"), "{e}");
+            assert_eq!(e["data"]["reason"], json!("not_extension_swarm"), "{e}");
+        }
+
+        #[test]
+        fn a_lower_register_that_loses_the_race_to_a_create_is_forbidden() {
+            for version in [Version::V0_1, Version::V0_2] {
+                let e = register_against_create("operator", version);
+                assert_eq!(e["code"], json!("forbidden"), "{version:?}: {e}");
+                assert!(e.get("data").is_none(), "{version:?}: {e}");
+            }
+        }
+
+        #[test]
+        fn a_register_that_loses_the_race_to_a_create_out_of_scope_gets_not_found() {
+            let e = register_against_create("other", Version::V0_3);
+            assert_eq!(e["code"], json!("not_found"), "{e}");
+            assert!(e.get("data").is_none(), "{e}");
+        }
     }
 
     /// Lead #325: a concurrent replay of one `operation_id` with identical params

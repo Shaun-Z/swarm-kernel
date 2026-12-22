@@ -330,4 +330,43 @@ mod tests {
         assert!(t.is_ok(), "{t:?}");
         assert_ne!(state(&h), DeliveryState::Dispatching);
     }
+
+    /// Lead #336: the read that failed after the commit would also have woken the
+    /// recipient's driver. The tick does it once the store reads again, once only;
+    /// while reads still fail, the wake-up is kept.
+    #[test]
+    fn a_tick_wakes_the_driver_of_a_delivery_whose_event_could_not_be_built() {
+        use swarm_kernel_server::event::Event;
+        let bobs: swarm_kernel_core::ids::DriverId = DRV_B.parse().expect("driver");
+        let woken = |events: &[Event]| {
+            events
+                .iter()
+                .any(|e| matches!(e, Event::DeliveryAvailable { driver, .. } if *driver == bobs))
+        };
+        let mut h = harness();
+        attach(&mut h, "driver_a");
+        // The fixture's own delivery to bob is out of the way.
+        h.clock
+            .advance(h.service.config().available_interval_ms + 1);
+        let _ = h.tick().expect("tick");
+        reads_fail_after(&h, points::ADMIT_COMMIT);
+        let r = wire(
+            &mut h,
+            "driver_a",
+            "message.send",
+            &json!({"swarm_id": SWARM, "from": {"session_id": LEAD, "epoch": 1},
+                "to": "bob", "thread_id": "t", "summary": "s", "body": "b",
+                "idempotency_key": "k1"}),
+        );
+        assert!(r.result.is_ok(), "{r:?}");
+        assert!(!woken(&r.events), "{r:?}");
+        // The store still fails: nothing is sent and nothing is forgotten.
+        let failing = h.tick();
+        assert!(!failing.is_ok_and(|e| woken(&e)));
+        reads_work(&h);
+        assert!(woken(&h.tick().expect("tick")), "the missed wake-up");
+        h.clock
+            .advance(h.service.config().available_interval_ms + 1);
+        assert!(!woken(&h.tick().expect("tick")), "once only");
+    }
 }

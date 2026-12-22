@@ -72,6 +72,9 @@ pub enum StoreError {
     Revoked,
     #[error("a sequence space is exhausted")]
     Exhausted,
+    /// A switch step on a created Swarm, which never switches (SPEC §15.12).
+    #[error("a created swarm never switches")]
+    CreatedSwarm,
     #[error(transparent)]
     Injected(#[from] InjectedFault),
     #[error("storage is unavailable")]

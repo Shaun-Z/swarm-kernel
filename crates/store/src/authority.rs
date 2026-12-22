@@ -1154,11 +1154,32 @@ fn adopt_in(
     crate::operator::reset_attempts(tx)
 }
 
+/// A created Swarm never switches (SPEC §15.12), whatever transition rows the
+/// ledger holds for it. Reads the origin alone: a stray open transition makes the
+/// whole record unreadable, and the refusal must not depend on that (Lead #334 H1).
+fn refuse_created(tx: &Connection, swarm: &SwarmId) -> Result<(), StoreError> {
+    let origin: Option<String> = tx
+        .query_row(
+            "SELECT origin FROM swarm_authority WHERE swarm_id = ?1",
+            [swarm.to_string()],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| sql_err(&e))?;
+    match origin.as_deref() {
+        Some("created") => Err(StoreError::CreatedSwarm),
+        _ => Ok(()),
+    }
+}
+
 fn switch_in(
     tx: &Connection,
     faults: &dyn FaultInjector,
     w: &SwitchWrite,
 ) -> Result<(), StoreError> {
+    if !matches!(w.step, SwitchStep::Adopt(_)) {
+        refuse_created(tx, &w.swarm)?;
+    }
     match &w.step {
         SwitchStep::Begin {
             detail: d,

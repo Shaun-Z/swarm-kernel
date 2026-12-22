@@ -1047,6 +1047,12 @@ fn counter_in(t: &mut Tables, swarm: &SwarmId, c: &OwnCounter) -> Result<(), Sto
 }
 
 fn switch_in(t: &mut Tables, w: &SwitchWrite) -> Result<(), StoreError> {
+    // As the SQLite `refuse_created`: only an adoption touches a created Swarm.
+    if !matches!(w.step, SwitchStep::Adopt(_))
+        && t.authority.get(&w.swarm).is_some_and(|a| a.is_created())
+    {
+        return Err(StoreError::CreatedSwarm);
+    }
     match &w.step {
         SwitchStep::Begin {
             detail,
