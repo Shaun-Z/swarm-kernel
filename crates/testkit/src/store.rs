@@ -209,6 +209,9 @@ pub struct MemoryStore {
     /// Lineage, proposal, intent and session rows returned by reads (P3-10b3), as
     /// `SqliteStore` counts them.
     rows_counter: std::sync::atomic::AtomicU64,
+    /// The principal every write re-checks (Lead #275 D1), as `SqliteStore` does.
+    fence: Option<swarm_kernel_core::traits::WriteFence>,
+    fence_tripped: bool,
 }
 
 impl std::fmt::Debug for MemoryStore {
@@ -232,6 +235,8 @@ impl MemoryStore {
             corrupt: false,
             t: Tables::default(),
             rows_counter: std::sync::atomic::AtomicU64::new(0),
+            fence: None,
+            fence_tripped: false,
         }
     }
 
@@ -279,6 +284,17 @@ impl MemoryStore {
             return Err(StoreError::Corrupt);
         }
         self.faults.check(point)?;
+        if let Some(fence) = self.fence {
+            let stored = self
+                .t
+                .principals
+                .get(&fence.principal)
+                .map(|p| (p.revoked, p.epoch));
+            if !fence.admits(stored) {
+                self.fence_tripped = true;
+                return Err(StoreError::Revoked);
+            }
+        }
         let mut next = self.t.clone();
         let out = f(&mut next)?;
         self.t = next;
@@ -1613,6 +1629,14 @@ fn bind_in(t: &mut Tables, session: SessionRecord, at: WallMs) -> Result<(), Sto
 }
 
 impl PrincipalStore for MemoryStore {
+    fn set_write_fence(&mut self, fence: Option<swarm_kernel_core::traits::WriteFence>) {
+        self.fence = fence;
+    }
+
+    fn take_fence_tripped(&mut self) -> bool {
+        std::mem::take(&mut self.fence_tripped)
+    }
+
     fn principal(&self, id: &PrincipalRef) -> Result<Option<PrincipalRecord>, StoreError> {
         let t = self.read()?;
         Ok(t.principals.get(id).map(|p| principal_record(t, *id, p)))

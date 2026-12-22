@@ -32,7 +32,7 @@ use swarm_kernel_core::shadow::ShadowStore;
 use swarm_kernel_core::traits::{
     AuditEvent, AuthorityStore, Clock, ControlStore, DeliveryRecord, FaultInjector, LedgerStore,
     MessageStore, MonoMs, OperationKey, OperationRecord, OutboxStore, PrincipalStore, RandomSource,
-    SessionRecord, TransitionWrite, WallMs,
+    SessionRecord, TransitionWrite, WallMs, WriteFence,
 };
 use swarm_kernel_proto::envelope::{Method, Params};
 use swarm_kernel_proto::handshake::Version;
@@ -426,16 +426,56 @@ impl<S: Store> Service<S> {
         // Observe the clock once, so every write of this request carries its time.
         let now = self.now();
         self.correct_waits(now);
-        if let Err(e) = self.authority_gate(caller, method, &params) {
-            return Reply::error(e);
+        let operation = operation_name(&params);
+        // Every write of this request reads the principal again inside its own
+        // transaction (Lead #275 D1): a revocation or rotation committed by another
+        // process after the check above refuses it as at authentication, nothing of
+        // it is written, and the connection closes (SPEC §12.2).
+        self.store.take_fence_tripped();
+        self.store.set_write_fence(Some(WriteFence {
+            principal: caller.principal,
+            credential_epoch: caller.credential_epoch,
+        }));
+        let out = self.gated(caller, method, params);
+        self.store.set_write_fence(None);
+        let out = if self.store.take_fence_tripped() {
+            Err(KernelError::Unauthenticated)
+        } else {
+            out
+        };
+        let mut reply = match out {
+            Ok((result, events)) => Reply {
+                result: Ok(result),
+                events,
+                notes: Vec::new(),
+            },
+            Err(e) => Reply::error(e),
+        };
+        let stranded = std::mem::take(&mut self.stranded);
+        match self.stranded_events(&stranded) {
+            Ok(events) => reply.events.extend(events),
+            Err(_) => self
+                .notes
+                .push("message.state of stranded deliveries not sent".to_owned()),
         }
+        reply.events.extend(self.flush_available());
+        self.fit_frame(method, operation, &mut reply);
+        reply.notes = std::mem::take(&mut self.notes);
+        reply
+    }
+
+    /// The gates and the method of one request, under its [`WriteFence`].
+    fn gated(
+        &mut self,
+        caller: &Caller,
+        method: Method,
+        params: Params,
+    ) -> crate::methods::Outcome {
+        self.authority_gate(caller, method, &params)?;
         // Role authorization is done; the grant comes before any resource check
         // (SPEC §12.4 check order).
-        if let Err(e) = self.operator_gate(caller, method, &params) {
-            return Reply::error(e);
-        }
-        let operation = operation_name(&params);
-        let out = match params {
+        self.operator_gate(caller, method, &params)?;
+        match params {
             Params::SwarmRegister(p) => self.swarm_register(caller, p),
             Params::SwarmCreate(p) => self.swarm_create(caller, *p),
             Params::PolicyCommit(p) => self.policy_commit(caller, *p),
@@ -486,26 +526,7 @@ impl<S: Store> Service<S> {
             Params::SwarmHandbackConsume(p) => self.swarm_handback_consume(caller, p),
             Params::CapabilityCheck(p) => self.capability_check(caller, p),
             Params::SwarmStatus(p) => self.swarm_status(caller, p),
-        };
-        let mut reply = match out {
-            Ok((result, events)) => Reply {
-                result: Ok(result),
-                events,
-                notes: Vec::new(),
-            },
-            Err(e) => Reply::error(e),
-        };
-        let stranded = std::mem::take(&mut self.stranded);
-        match self.stranded_events(&stranded) {
-            Ok(events) => reply.events.extend(events),
-            Err(_) => self
-                .notes
-                .push("message.state of stranded deliveries not sent".to_owned()),
         }
-        reply.events.extend(self.flush_available());
-        self.fit_frame(method, operation, &mut reply);
-        reply.notes = std::mem::take(&mut self.notes);
-        reply
     }
 
     /// A result too large for one frame is answered `internal` with a note, and the

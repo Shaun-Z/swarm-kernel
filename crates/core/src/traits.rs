@@ -697,6 +697,36 @@ pub struct Revocation {
 
 /// Principals and node identity (SPEC §12). Every write is one transaction with its
 /// audit event (`principal.*`, no secrets).
+/// The principal on whose behalf the writes of one request are made (Lead #275 D1,
+/// SPEC §12.2). `principal revoke` and `principal rotate` run in another process
+/// and may commit after the request's credential check; every write transaction
+/// made while a fence is set reads the principal again, inside that transaction,
+/// and refuses with [`StoreError::Revoked`] before writing anything when it is no
+/// longer live:
+///
+/// - a stored principal that is revoked is never live;
+/// - with a `credential_epoch` (an authenticated connection), the principal must be
+///   stored, not revoked, and at that epoch (a rotation ends it);
+/// - without one (an in-process caller, which the credential check lets through as
+///   well), a principal without a row is live.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WriteFence {
+    pub principal: PrincipalRef,
+    pub credential_epoch: Option<u64>,
+}
+
+impl WriteFence {
+    /// Whether the principal is live given its stored `(revoked, epoch)`, if any.
+    pub fn admits(&self, stored: Option<(bool, u64)>) -> bool {
+        match (stored, self.credential_epoch) {
+            (Some((true, _)), _) => false,
+            (Some((false, epoch)), Some(want)) => epoch == want,
+            (Some((false, _)), None) | (None, None) => true,
+            (None, Some(_)) => false,
+        }
+    }
+}
+
 pub trait PrincipalStore {
     /// Holds the store's write lock until [`Self::release_writes`] (Lead #224 B3):
     /// reads in between see one state that no other connection can change, and the
@@ -712,6 +742,12 @@ pub trait PrincipalStore {
     fn release_writes(&mut self, _commit: bool) -> Result<(), StoreError> {
         Ok(())
     }
+    /// Sets or clears the [`WriteFence`] that every following write checks inside its
+    /// own transaction (Lead #275 D1). The service sets it for the duration of one
+    /// request; writes made for nobody (the tick, recovery) run without one.
+    fn set_write_fence(&mut self, fence: Option<WriteFence>);
+    /// Whether a write was refused by the fence since the last call; resets it.
+    fn take_fence_tripped(&mut self) -> bool;
     fn principal(&self, id: &PrincipalRef) -> Result<Option<PrincipalRecord>, StoreError>;
     /// The live (not revoked) principal whose current token hashes to `token_hash`.
     fn principal_by_token(

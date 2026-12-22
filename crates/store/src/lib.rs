@@ -280,6 +280,10 @@ pub struct SqliteStore {
     /// A `BEGIN IMMEDIATE` held by [`PrincipalStore::hold_writes`] (Lead #224 B3):
     /// reads see it, and each write runs in a savepoint inside it.
     held: bool,
+    /// The principal every write re-checks in its transaction (Lead #275 D1).
+    fence: Option<swarm_kernel_core::traits::WriteFence>,
+    /// A write was refused by [`Self::fence`].
+    fence_tripped: bool,
 }
 
 impl std::fmt::Debug for SqliteStore {
@@ -429,6 +433,8 @@ impl SqliteStore {
             path,
             rows_counter: std::sync::atomic::AtomicU64::new(0),
             held: false,
+            fence: None,
+            fence_tripped: false,
         };
         store.configure()?;
         store.migrate(migrate)?;
@@ -463,6 +469,8 @@ impl SqliteStore {
             path,
             rows_counter: std::sync::atomic::AtomicU64::new(0),
             held: false,
+            fence: None,
+            fence_tripped: false,
         };
         store
             .conn
@@ -632,10 +640,15 @@ impl SqliteStore {
         self.check_integrity_point()?;
         self.faults.check(point)?;
         let faults = self.faults.clone();
+        let fence = self.fence;
         if self.held {
             // Inside the held transaction: a savepoint, so a failed write leaves the
             // rest of it as it was; the held transaction commits it.
             let sp = self.conn.savepoint().map_err(|e| sql_err(&e))?;
+            if let Err(e) = check_fence(&sp, fence.as_ref()) {
+                self.fence_tripped |= e == StoreError::Revoked;
+                return Err(e);
+            }
             let out = f(&sp, faults.as_ref())?;
             faults.check(commit)?;
             sp.commit().map_err(|e| sql_err(&e))?;
@@ -645,10 +658,44 @@ impl SqliteStore {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|e| sql_err(&e))?;
+        // The fence is read under the write lock, so a revocation or rotation that
+        // committed while this write waited for the lock is seen here.
+        if let Err(e) = check_fence(&tx, fence.as_ref()) {
+            self.fence_tripped |= e == StoreError::Revoked;
+            return Err(e);
+        }
         let out = f(&tx, faults.as_ref())?;
         faults.check(commit)?;
         tx.commit().map_err(|e| sql_err(&e))?;
         Ok(out)
+    }
+}
+
+/// [`swarm_kernel_core::traits::WriteFence`] inside a write transaction: the
+/// principal's stored row, read again under the write lock.
+fn check_fence(
+    tx: &Connection,
+    fence: Option<&swarm_kernel_core::traits::WriteFence>,
+) -> Result<(), StoreError> {
+    let Some(fence) = fence else {
+        return Ok(());
+    };
+    let row: Option<(bool, i64)> = tx
+        .query_row(
+            "SELECT revoked, epoch FROM principals WHERE principal_id = ?1",
+            [principal(&fence.principal)],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(|e| sql_err(&e))?;
+    let stored = match row {
+        Some((revoked, epoch)) => Some((revoked, uint(epoch)?)),
+        None => None,
+    };
+    if fence.admits(stored) {
+        Ok(())
+    } else {
+        Err(StoreError::Revoked)
     }
 }
 
@@ -2092,6 +2139,14 @@ fn orphaned_by(tx: &Connection, id: &PrincipalRef) -> Result<Revocation, StoreEr
 }
 
 impl PrincipalStore for SqliteStore {
+    fn set_write_fence(&mut self, fence: Option<swarm_kernel_core::traits::WriteFence>) {
+        self.fence = fence;
+    }
+
+    fn take_fence_tripped(&mut self) -> bool {
+        std::mem::take(&mut self.fence_tripped)
+    }
+
     fn hold_writes(&mut self) -> Result<(), StoreError> {
         if self.held {
             return Err(StoreError::Conflict);

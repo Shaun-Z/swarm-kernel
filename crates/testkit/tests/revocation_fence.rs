@@ -1,0 +1,433 @@
+//! Lead #275 D1: every write a request makes reads its principal again inside the
+//! write transaction ([`WriteFence`]). `principal revoke` and `principal rotate` run
+//! in their own process with their own SQLite connection while `serve` runs; these
+//! tests interleave the two connections on SQLite, without Paseo:
+//!
+//! - **blocked, then landing:** the revocation (or rotation) holds the write lock
+//!   when the request's write begins; the write waits on the busy timeout (5 s, not
+//!   zero), and when the revocation commits the write's own transaction sees the
+//!   dead principal, refuses with `unauthenticated` (which closes the connection,
+//!   SPEC §12.2) and writes nothing. This covers `driver.lease`, `driver.report`,
+//!   `driver.reconcile` and `message.send`, and a rotation of an authenticated
+//!   caller.
+//! - **reverse order:** an attach or a bind that commits before the revocation is
+//!   ended by it.
+//!
+//! Afterwards the revoked principal holds no active lease, attachment or open
+//! session. The waiting side is ordered by a hook inside the revocation's held
+//! transaction; a short pause there only makes it likely that the request's write
+//! is already waiting on the lock (if it is not, it begins after the commit, which
+//! the fence refuses the same way).
+
+#[cfg(test)]
+mod tests {
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc;
+    use std::sync::{Arc, Mutex};
+    use std::thread::JoinHandle;
+    use std::time::Duration;
+
+    use serde_json::{Value, json};
+    use swarm_kernel_core::delivery::DeliveryState;
+    use swarm_kernel_core::ids::{DeliveryId, DriverId, NodeId, SwarmId};
+    use swarm_kernel_core::traits::{
+        AuthorityStore, ControlStore, FaultInjector, OutboxStore, PrincipalRef, PrincipalStore,
+        WallMs,
+    };
+    use swarm_kernel_proto::handshake::Version;
+    use swarm_kernel_server::caller::{Caller, ConnectionId};
+    use swarm_kernel_server::{Config, Service};
+    use swarm_kernel_store::{SqliteStore, points};
+    use swarm_kernel_testkit::fakes::{Failpoints, ManualClock, SeededRandom};
+    use swarm_kernel_testkit::harness::{Harness, Response, SWARM};
+    use swarm_kernel_testkit::vectors::authority_harness;
+
+    type H = Harness<SqliteStore>;
+
+    const NODE: &str = "node_0123456789ABCDEFGHJKMNPQRS";
+    const OP: &str = "op_0123456789ABCDEFGHJKMNPQRS";
+    const DRV_A: &str = "drv_0123456789ABCDEFGHJKMNPQRS";
+    const DRV_B: &str = "drv_1123456789ABCDEFGHJKMNPQRS";
+    const LEAD: &str = "sess_0123456789ABCDEFGHJKMNPQRS";
+    const ALICE: &str = "sess_1123456789ABCDEFGHJKMNPQRS";
+    const BOB: &str = "sess_2123456789ABCDEFGHJKMNPQRS";
+    const D2: &str = "dlv_1123456789ABCDEFGHJKMNPQRS";
+    const CREATE: &str = "int_0123456789ABCDEFGHJKMNPQRS";
+    const NOW: u64 = 1_700_000_000_000;
+
+    fn d(byte: &str) -> String {
+        format!("sha256:{}", byte.repeat(32))
+    }
+
+    /// A `kernel` Swarm: `driver_a` owns lead's and alice's sessions, `driver_b`
+    /// bob's; carol has none and a pending `create`. D2 (alice → bob) is queued.
+    fn fixture() -> Value {
+        json!({
+            "clock": {"now_utc_ms": NOW},
+            "policy": {"format": 1, "orchestrator_member_id": "lead",
+                "roles": [{"role_id": "orchestrator"},
+                    {"role_id": "worker", "grants": [{"capability": "team.message", "scope": "*"}]}],
+                "members": [
+                    {"member_id": "lead", "role_id": "orchestrator", "provider": "claude"},
+                    {"member_id": "alice", "role_id": "worker", "provider": "codex"},
+                    {"member_id": "bob", "role_id": "worker", "provider": "codex"},
+                    {"member_id": "carol", "role_id": "worker", "provider": "codex"}],
+                "concurrency": {"per_provider": {"claude": 1, "codex": 4}, "expiry_minutes": 30}},
+            "principals": {
+                "operator": {"kind": "operator", "id": OP, "scopes": [SWARM]},
+                "driver_a": {"kind": "driver", "id": DRV_A, "scopes": [SWARM], "operator": OP,
+                    "capabilities": ["ack", "lifecycle"]},
+                "driver_b": {"kind": "driver", "id": DRV_B, "scopes": [SWARM], "operator": OP,
+                    "capabilities": ["ack", "lifecycle"]}},
+            "authority": {SWARM: {"authority": "kernel", "native_mode": "off", "mode_revision": 1}},
+            "sessions": [
+                {"session_id": LEAD, "member_id": "lead", "driver_id": DRV_A, "epoch": 1},
+                {"session_id": ALICE, "member_id": "alice", "driver_id": DRV_A, "epoch": 1},
+                {"session_id": BOB, "member_id": "bob", "driver_id": DRV_B, "epoch": 1}],
+            "messages": [{"message_id": {"swarm_id": SWARM, "origin_node": NODE, "origin_seq": 2},
+                "thread_id": "t1", "summary": "s", "body": "b",
+                "from_member_id": "alice", "to_member_id": "bob", "admitted_at_utc_ms": NOW}],
+            "deliveries": [{"delivery_id": D2,
+                "message_id": {"swarm_id": SWARM, "origin_node": NODE, "origin_seq": 2},
+                "state": "queued", "outcome_unknown": false, "lease_epoch": 0, "lease_open": false,
+                "expires_at_utc_ms": NOW + 1_800_000}],
+            "intents": [{"intent_id": CREATE, "kind": "create", "member_id": "carol",
+                "origin": "apply", "replay_key": "rk-carol", "launch_digest": d("bb"),
+                "prompt_digest": d("cc")}],
+            "grants": []
+        })
+    }
+
+    fn harness() -> H {
+        authority_harness::<SqliteStore>(&fixture()).expect("harness")
+    }
+
+    fn dir(h: &H) -> PathBuf {
+        h.service
+            .store()
+            .dir()
+            .expect("an SQLite store has a directory")
+            .to_owned()
+    }
+
+    fn driver(id: &str) -> DriverId {
+        id.parse().expect("driver id")
+    }
+
+    fn swarm() -> SwarmId {
+        SWARM.parse().expect("swarm id")
+    }
+
+    fn d2() -> DeliveryId {
+        D2.parse().expect("delivery id")
+    }
+
+    fn caller(h: &H, who: &str) -> Caller {
+        h.caller(who).expect("caller").on(ConnectionId(1))
+    }
+
+    fn call(h: &mut H, who: &str, method: &str, params: &Value) -> Response {
+        let c = caller(h, who);
+        h.call_at(&c, Version::V0_3, method, params)
+    }
+
+    /// The kind of change another process commits while the request waits.
+    #[derive(Clone, Copy)]
+    enum Change {
+        Revoke(&'static str),
+        Rotate(&'static str),
+    }
+
+    type Done = Arc<Mutex<Option<JoinHandle<Result<(), String>>>>>;
+
+    /// Arms hooks at `at`: at the first of them, another connection starts `change`
+    /// in a thread and holds the write lock (it pauses inside its own transaction);
+    /// the hook returns once the lock is held, so the request's write waits for it.
+    /// Join the returned handle after the call.
+    fn change_while_blocked(h: &H, at: &[&'static str], change: Change) -> Done {
+        let done: Done = Arc::new(Mutex::new(None));
+        let once = Arc::new(AtomicBool::new(false));
+        for point in at {
+            let (dir, done, once) = (dir(h), done.clone(), once.clone());
+            h.faults.hook(point, move || {
+                if once.swap(true, Ordering::SeqCst) {
+                    return;
+                }
+                let (locked, held) = mpsc::channel::<()>();
+                let handle = std::thread::spawn(move || run_change(&dir, change, locked));
+                // The other connection holds the write lock from here on.
+                held.recv_timeout(Duration::from_secs(10))
+                    .expect("the other connection holds the lock");
+                if let Ok(mut g) = done.lock() {
+                    *g = Some(handle);
+                }
+            });
+        }
+        done
+    }
+
+    fn run_change(dir: &Path, change: Change, locked: mpsc::Sender<()>) -> Result<(), String> {
+        let faults = Arc::new(Failpoints::new());
+        let inside = match change {
+            Change::Revoke(_) => points::REVOKE_AFTER_ATTACHMENTS,
+            Change::Rotate(_) => points::PRINCIPAL_COMMIT,
+        };
+        faults.hook(inside, move || {
+            let _ = locked.send(());
+            std::thread::sleep(Duration::from_millis(200));
+        });
+        let injector: Arc<dyn FaultInjector> = faults;
+        let store = SqliteStore::open(dir, injector.clone()).map_err(|e| e.to_string())?;
+        let mut other = Service::new(
+            store,
+            Arc::new(ManualClock::new(WallMs(NOW))),
+            Arc::new(SeededRandom::new(9)),
+            injector,
+            Config::new(NodeId::from_u128(0)),
+        )
+        .map_err(|e| e.to_string())?;
+        match change {
+            Change::Revoke(who) => other
+                .revoke_principal(&PrincipalRef::Driver(driver(who)))
+                .map(drop)
+                .map_err(|e| e.to_string()),
+            Change::Rotate(who) => other
+                .store_mut()
+                .rotate_principal(&PrincipalRef::Driver(driver(who)), [7; 32], WallMs(NOW))
+                .map(drop)
+                .map_err(|e| format!("{e:?}")),
+        }
+    }
+
+    fn joined(done: &Done) -> Result<(), String> {
+        let handle = done
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take())
+            .expect("the change ran");
+        handle.join().expect("the change thread")
+    }
+
+    /// No revoked principal owns an open session, an attachment or an active lease
+    /// once the serving kernel's next tick has lapsed the leases it issued before
+    /// the revocation (SPEC §15.4; the revocation's own write ends sessions and
+    /// attachments).
+    fn nothing_left(h: &mut H, who: &str) {
+        h.tick().expect("tick");
+        let store = h.service.store();
+        let id = driver(who);
+        assert_eq!(store.open_sessions_of(&id).unwrap(), Vec::new());
+        assert_eq!(store.attachment(&swarm(), &id).unwrap(), None);
+        let p = store.principal(&PrincipalRef::Driver(id)).unwrap().unwrap();
+        assert!(p.revoked);
+        let d = store.delivery(&d2()).unwrap().unwrap();
+        let active = d.status.state == DeliveryState::Dispatching
+            && d.lease_holder.is_some_and(|l| l.driver == id);
+        assert!(!active, "{d:?}");
+    }
+
+    fn attach(h: &mut H, who: &str, op: &str) -> Response {
+        call(
+            h,
+            who,
+            "driver.attach",
+            &json!({"swarm_id": SWARM, "worker_generation": 1,
+                "binding_kinds": ["paseo"], "operation_id": op}),
+        )
+    }
+
+    fn lease(h: &mut H, who: &str) -> Response {
+        call(h, who, "driver.lease", &json!({"max": 8}))
+    }
+
+    /// `driver_b` attached and holding D2's lease.
+    fn leased(h: &mut H) {
+        let a = attach(h, "driver_b", "op-a");
+        assert!(a.ok().is_some(), "{a:?}");
+        let l = lease(h, "driver_b");
+        assert_eq!(
+            l.ok().unwrap()["leases"][0]["delivery_id"],
+            json!(D2),
+            "{l:?}"
+        );
+    }
+
+    fn state(h: &H) -> DeliveryState {
+        h.service
+            .store()
+            .delivery(&d2())
+            .unwrap()
+            .unwrap()
+            .status
+            .state
+    }
+
+    /// A lease whose service checks passed waits for a revocation's lock; when the
+    /// revocation commits, the lease's own write refuses it: D2 stays queued and
+    /// leased to nobody. Without the revocation it is leased (control).
+    #[test]
+    fn a_lease_blocked_by_a_revocation_is_refused() {
+        let mut control = harness();
+        leased(&mut control);
+
+        let mut h = harness();
+        let a = attach(&mut h, "driver_b", "op-a");
+        assert!(a.ok().is_some(), "{a:?}");
+        let done = change_while_blocked(&h, &[points::APPLY], Change::Revoke(DRV_B));
+        let l = lease(&mut h, "driver_b");
+        assert_eq!(joined(&done), Ok(()));
+        assert_eq!(l.code(), Some("unauthenticated"), "{l:?}");
+        let d = h.service.store().delivery(&d2()).unwrap().unwrap();
+        assert_eq!(d.status.state, DeliveryState::Queued);
+        assert_eq!(d.lease_epoch, 0);
+        nothing_left(&mut h, DRV_B);
+    }
+
+    /// A report on a held lease waits for the revocation; its write is refused, so
+    /// the `handed_off` does not land on what the revocation left. Without the
+    /// revocation it lands (control).
+    #[test]
+    fn a_report_blocked_by_a_revocation_is_refused() {
+        let report = json!({"delivery_id": D2, "lease_epoch": 1,
+            "outcome": {"kind": "handed_off"}});
+        let mut control = harness();
+        leased(&mut control);
+        let r = call(&mut control, "driver_b", "driver.report", &report);
+        assert!(r.ok().is_some(), "{r:?}");
+        assert_eq!(state(&control), DeliveryState::HandedOff);
+
+        let mut h = harness();
+        leased(&mut h);
+        let done = change_while_blocked(&h, &[points::APPLY], Change::Revoke(DRV_B));
+        let r = call(&mut h, "driver_b", "driver.report", &report);
+        assert_eq!(joined(&done), Ok(()));
+        assert_eq!(r.code(), Some("unauthenticated"), "{r:?}");
+        assert_ne!(state(&h), DeliveryState::HandedOff);
+        nothing_left(&mut h, DRV_B);
+    }
+
+    /// A reconcile with evidence waits for the revocation; its write is refused.
+    #[test]
+    fn a_reconcile_blocked_by_a_revocation_is_refused() {
+        let reconcile = json!({"sessions": [], "deliveries": [{"delivery_id": D2,
+            "lease_epoch": 1, "evidence": "handed_off"}]});
+        let mut control = harness();
+        leased(&mut control);
+        let r = call(&mut control, "driver_b", "driver.reconcile", &reconcile);
+        assert!(r.ok().is_some(), "{r:?}");
+        assert_eq!(state(&control), DeliveryState::HandedOff);
+
+        let mut h = harness();
+        leased(&mut h);
+        let done = change_while_blocked(
+            &h,
+            &[points::APPLY, points::LIFECYCLE, points::AVAILABILITY],
+            Change::Revoke(DRV_B),
+        );
+        let r = call(&mut h, "driver_b", "driver.reconcile", &reconcile);
+        assert_eq!(joined(&done), Ok(()));
+        assert_eq!(r.code(), Some("unauthenticated"), "{r:?}");
+        assert_ne!(state(&h), DeliveryState::HandedOff);
+        nothing_left(&mut h, DRV_B);
+    }
+
+    fn send(key: &str) -> Value {
+        json!({"swarm_id": SWARM, "from": {"session_id": LEAD, "epoch": 1},
+            "to": "bob", "thread_id": "t", "summary": "s", "body": "b",
+            "idempotency_key": key})
+    }
+
+    fn messages(h: &H) -> usize {
+        h.service
+            .store()
+            .deliveries_in(&swarm(), &[DeliveryState::Queued])
+            .unwrap()
+            .len()
+    }
+
+    /// A send for lead's session waits for the revocation of lead's driver; the
+    /// admission is refused and no message is stored.
+    #[test]
+    fn a_send_blocked_by_a_revocation_is_refused() {
+        let mut control = harness();
+        let a = attach(&mut control, "driver_a", "op-a");
+        assert!(a.ok().is_some(), "{a:?}");
+        let s = call(&mut control, "driver_a", "message.send", &send("k1"));
+        assert!(s.ok().is_some(), "{s:?}");
+        assert_eq!(messages(&control), 2);
+
+        let mut h = harness();
+        let a = attach(&mut h, "driver_a", "op-a");
+        assert!(a.ok().is_some(), "{a:?}");
+        let done = change_while_blocked(&h, &[points::ADMIT], Change::Revoke(DRV_A));
+        let s = call(&mut h, "driver_a", "message.send", &send("k1"));
+        assert_eq!(joined(&done), Ok(()));
+        assert_eq!(s.code(), Some("unauthenticated"), "{s:?}");
+        assert_eq!(messages(&h), 1);
+        let store = h.service.store();
+        assert_eq!(store.open_sessions_of(&driver(DRV_A)).unwrap(), Vec::new());
+        assert_eq!(store.attachment(&swarm(), &driver(DRV_A)).unwrap(), None);
+    }
+
+    /// A caller that authenticated at its credential's epoch: a rotation that
+    /// commits while its lease waits ends that credential, and the write is refused
+    /// although the principal is not revoked.
+    #[test]
+    fn a_lease_blocked_by_a_rotation_is_refused() {
+        let mut h = harness();
+        let a = attach(&mut h, "driver_b", "op-a");
+        assert!(a.ok().is_some(), "{a:?}");
+        let epoch = h
+            .service
+            .store()
+            .principal(&PrincipalRef::Driver(driver(DRV_B)))
+            .unwrap()
+            .unwrap()
+            .epoch;
+        let mut c = caller(&h, "driver_b");
+        c.credential_epoch = Some(epoch);
+        let done = change_while_blocked(&h, &[points::APPLY], Change::Rotate(DRV_B));
+        let l = h.call_at(&c, Version::V0_3, "driver.lease", &json!({"max": 8}));
+        assert_eq!(joined(&done), Ok(()));
+        assert_eq!(l.code(), Some("unauthenticated"), "{l:?}");
+        assert_eq!(state(&h), DeliveryState::Queued);
+    }
+
+    /// Reverse order: an attach and a bind that commit before the revocation are
+    /// ended by it; the revoked driver owns nothing afterwards.
+    #[test]
+    fn a_revocation_after_an_attach_and_a_bind_ends_them() {
+        let mut h = harness();
+        let a = attach(&mut h, "driver_b", "op-a");
+        assert!(a.ok().is_some(), "{a:?}");
+        let i = call(
+            &mut h,
+            "driver_b",
+            "driver.intents",
+            &json!({"swarm_id": SWARM}),
+        );
+        assert_eq!(i.ok().unwrap()["intents"][0]["intent_id"], json!(CREATE));
+        let b = call(
+            &mut h,
+            "driver_b",
+            "session.bind",
+            &json!({"swarm_id": SWARM, "member_id": "carol",
+                "binding": {"kind": "paseo", "handle": "h-carol"}, "operation_id": "op-bind",
+                "intent_id": CREATE}),
+        );
+        assert!(b.ok().is_some(), "{b:?}");
+        assert_eq!(
+            h.service
+                .store()
+                .open_sessions_of(&driver(DRV_B))
+                .unwrap()
+                .len(),
+            2
+        );
+        // `principal revoke` on another connection, after both committed.
+        let r = run_change(&dir(&h), Change::Revoke(DRV_B), mpsc::channel().0);
+        assert_eq!(r, Ok(()));
+        nothing_left(&mut h, DRV_B);
+    }
+}
