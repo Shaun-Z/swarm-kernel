@@ -792,6 +792,19 @@ impl AuthorityStore for MemoryStore {
         Ok(self.read()?.attachments.get(&(*swarm, *driver)).cloned())
     }
 
+    fn attachments(
+        &self,
+        swarm: &SwarmId,
+    ) -> Result<Vec<(DriverId, AttachmentRecord)>, StoreError> {
+        Ok(self
+            .read()?
+            .attachments
+            .iter()
+            .filter(|((s, _), _)| s == swarm)
+            .map(|((_, d), a)| (*d, a.clone()))
+            .collect())
+    }
+
     fn authority_audit(
         &mut self,
         swarm: &SwarmId,

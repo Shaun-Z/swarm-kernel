@@ -1,0 +1,362 @@
+{
+  "id": "switch-commit-binding-in-use",
+  "spec_section": "15.12",
+  "applies_to": "kernel",
+  "description": "SPEC \u00a715.4 binding_in_use and \u00a715.12 (Lead #150): a (kind, handle) is the current binding of at most one session per (Swarm, owner). swarm.mode.commit refuses bindings that repeat one handle for the same driver, and a binding equal to a session that stays current, with conflict / binding_in_use, before any effect; distinct handles commit.",
+  "input": {
+    "fixture": {
+      "policy": {
+        "format": 1,
+        "orchestrator_member_id": "lead",
+        "roles": [
+          {
+            "role_id": "orchestrator",
+            "grants": [
+              {
+                "capability": "swarm.spawn"
+              },
+              {
+                "capability": "team.message",
+                "scope": "*"
+              }
+            ]
+          },
+          {
+            "role_id": "worker",
+            "grants": [
+              {
+                "capability": "team.message",
+                "scope": "*"
+              }
+            ]
+          }
+        ],
+        "members": [
+          {
+            "member_id": "lead",
+            "role_id": "orchestrator",
+            "provider": "claude"
+          },
+          {
+            "member_id": "alice",
+            "role_id": "worker",
+            "provider": "codex"
+          },
+          {
+            "member_id": "kid",
+            "role_id": "worker",
+            "provider": "codex",
+            "parent_member_id": "lead"
+          }
+        ],
+        "concurrency": {
+          "per_provider": {
+            "claude": 1,
+            "codex": 4
+          },
+          "expiry_minutes": 30
+        }
+      },
+      "authority": {
+        "swarm_0123456789ABCDEFGHJKMNPQRS": {
+          "authority": "native",
+          "native_mode": "shadow",
+          "mode_revision": 0
+        }
+      },
+      "principals": {
+        "operator": {
+          "kind": "operator",
+          "id": "op_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ]
+        },
+        "other": {
+          "kind": "operator",
+          "id": "op_1123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ]
+        },
+        "driver_a": {
+          "kind": "driver",
+          "id": "drv_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ],
+          "operator": "op_0123456789ABCDEFGHJKMNPQRS",
+          "capabilities": [
+            "ack",
+            "lifecycle"
+          ]
+        },
+        "driver_b": {
+          "kind": "driver",
+          "id": "drv_1123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ],
+          "operator": "op_1123456789ABCDEFGHJKMNPQRS",
+          "capabilities": [
+            "ack",
+            "lifecycle"
+          ]
+        }
+      },
+      "passphrases": [
+        "operator",
+        "other"
+      ],
+      "grants": [
+        {
+          "operator": "operator",
+          "kind": "operation",
+          "method": "swarm.mode.begin",
+          "operation_id": "op-b",
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "request": {
+            "method": "swarm.mode.begin",
+            "params": {
+              "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+              "operation_id": "op-b",
+              "to": "kernel",
+              "expected_mode_revision": 0,
+              "expected_policy_revision": 1,
+              "expected_lineage_revision": 0,
+              "expected_placement_revision": 0,
+              "expected_driver_epoch": 0,
+              "drain_timeout_ms": 60000,
+              "host": {
+                "control_revision": 7,
+                "worker_ref": "worker-1",
+                "barrier": {
+                  "closed_at_ms": 1700000000000,
+                  "workers_quiesced": true
+                }
+              },
+              "manifest_digest": "sha256:27417ea785eb7deff8dc47228999682176ec5139c7f1adeb1daa2d437cd8ffcd",
+              "manifest_count": 2,
+              "placement": {
+                "project_ref": "proj-1",
+                "workspace_ref": "ws-1"
+              },
+              "import": [
+                "kid"
+              ],
+              "parentless_generated": [],
+              "resulting_policy_digest": "sha256:178fff6b2043875c5786bcbf8d0bbb7ec1811a44777b2cce1b6b2c0b156505ea",
+              "confirmed_differences": [
+                "round_robin_order"
+              ],
+              "drivers": [
+                "drv_0123456789ABCDEFGHJKMNPQRS"
+              ],
+              "last_native_seq": 0
+            }
+          }
+        }
+      ],
+      "sessions": [
+        {
+          "session_id": "sess_0123456789ABCDEFGHJKMNPQRS",
+          "member_id": "lead",
+          "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS",
+          "epoch": 1,
+          "binding": {
+            "kind": "paseo",
+            "agent_id": "agent-lead"
+          }
+        }
+      ]
+    },
+    "steps": [
+      {
+        "name": "b",
+        "caller": "operator",
+        "method": "swarm.mode.begin",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "operation_id": "op-b",
+          "to": "kernel",
+          "expected_mode_revision": 0,
+          "expected_policy_revision": 1,
+          "expected_lineage_revision": 0,
+          "expected_placement_revision": 0,
+          "expected_driver_epoch": 0,
+          "drain_timeout_ms": 60000,
+          "host": {
+            "control_revision": 7,
+            "worker_ref": "worker-1",
+            "barrier": {
+              "closed_at_ms": 1700000000000,
+              "workers_quiesced": true
+            }
+          },
+          "manifest_digest": "sha256:27417ea785eb7deff8dc47228999682176ec5139c7f1adeb1daa2d437cd8ffcd",
+          "manifest_count": 2,
+          "placement": {
+            "project_ref": "proj-1",
+            "workspace_ref": "ws-1"
+          },
+          "import": [
+            "kid"
+          ],
+          "parentless_generated": [],
+          "resulting_policy_digest": "sha256:178fff6b2043875c5786bcbf8d0bbb7ec1811a44777b2cce1b6b2c0b156505ea",
+          "confirmed_differences": [
+            "round_robin_order"
+          ],
+          "drivers": [
+            "drv_0123456789ABCDEFGHJKMNPQRS"
+          ],
+          "last_native_seq": 0
+        }
+      },
+      {
+        "name": "s",
+        "caller": "operator",
+        "method": "swarm.mode.settle",
+        "params": {
+          "operation_id": "op-s",
+          "items": [
+            {
+              "item_ref": "s1",
+              "kind": "spawn_reservation",
+              "disposition": "cleaned"
+            },
+            {
+              "item_ref": "m1",
+              "kind": "message",
+              "disposition": "delivered"
+            }
+          ],
+          "use_results": {
+            "transition_id": "b.transition_id"
+          }
+        }
+      },
+      {
+        "name": "c_shared",
+        "caller": "operator",
+        "method": "swarm.mode.commit",
+        "params": {
+          "operation_id": "op-c1",
+          "use_results": {
+            "transition_id": "b.transition_id"
+          },
+          "bindings": [
+            {
+              "member_id": "kid",
+              "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS",
+              "binding": {
+                "kind": "paseo",
+                "agent_id": "agent-kid"
+              }
+            },
+            {
+              "member_id": "alice",
+              "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS",
+              "binding": {
+                "kind": "paseo",
+                "agent_id": "agent-kid"
+              }
+            }
+          ]
+        }
+      },
+      {
+        "name": "c_current",
+        "caller": "operator",
+        "method": "swarm.mode.commit",
+        "params": {
+          "operation_id": "op-c2",
+          "use_results": {
+            "transition_id": "b.transition_id"
+          },
+          "bindings": [
+            {
+              "member_id": "kid",
+              "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS",
+              "binding": {
+                "kind": "paseo",
+                "agent_id": "agent-lead"
+              }
+            },
+            {
+              "member_id": "alice",
+              "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS",
+              "binding": {
+                "kind": "paseo",
+                "agent_id": "agent-alice"
+              }
+            }
+          ]
+        }
+      },
+      {
+        "name": "c",
+        "caller": "operator",
+        "method": "swarm.mode.commit",
+        "params": {
+          "operation_id": "op-c",
+          "use_results": {
+            "transition_id": "b.transition_id"
+          },
+          "bindings": [
+            {
+              "member_id": "kid",
+              "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS",
+              "binding": {
+                "kind": "paseo",
+                "agent_id": "agent-kid"
+              }
+            },
+            {
+              "member_id": "alice",
+              "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS",
+              "binding": {
+                "kind": "paseo",
+                "agent_id": "agent-alice"
+              }
+            }
+          ]
+        }
+      }
+    ]
+  },
+  "expected": {
+    "step_expectations": [
+      {
+        "name": "c_shared",
+        "error_code": "conflict",
+        "error_reason": "binding_in_use"
+      },
+      {
+        "name": "c_current",
+        "error_code": "conflict",
+        "error_reason": "binding_in_use"
+      },
+      {
+        "name": "c",
+        "result_fields": {
+          "mode_revision": 1,
+          "driver_epoch": 1
+        },
+        "result_has": [
+          "sessions"
+        ]
+      }
+    ],
+    "authority": {
+      "swarm_0123456789ABCDEFGHJKMNPQRS": {
+        "authority": "kernel",
+        "mode_revision": 1,
+        "driver_epoch": 1
+      }
+    },
+    "audit_counts": {
+      "swarm.mode.commit": 1
+    }
+  }
+}

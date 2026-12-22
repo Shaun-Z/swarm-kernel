@@ -551,6 +551,12 @@ pub trait AuthorityStore {
         swarm: &SwarmId,
         driver: &DriverId,
     ) -> Result<Option<crate::authority::AttachmentRecord>, StoreError>;
+    /// Every stored attachment record of `swarm`, by driver ID (SPEC §15.11
+    /// `swarm.status` `drivers`). Records stay after their connection closes.
+    fn attachments(
+        &self,
+        swarm: &SwarmId,
+    ) -> Result<Vec<(DriverId, crate::authority::AttachmentRecord)>, StoreError>;
     /// Writes an audit event about `swarm` that changes no state (a refused
     /// `stale_worker` attach).
     fn authority_audit(

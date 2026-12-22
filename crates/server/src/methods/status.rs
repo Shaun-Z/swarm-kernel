@@ -8,7 +8,7 @@ use swarm_kernel_core::authz::{Action, Decision, DenyReason, authorize};
 use swarm_kernel_core::delivery::DeliveryState;
 use swarm_kernel_core::error::KernelError;
 use swarm_kernel_core::ext_paseo::{GuideAction, authorize_guide};
-use swarm_kernel_core::ids::{MemberId, PoolId, SwarmId};
+use swarm_kernel_core::ids::{BindingKind, DriverId, MemberId, PoolId, SwarmId};
 use swarm_kernel_core::lineage::{IntentState, LineageState};
 use swarm_kernel_core::policy::MemberOrigin as PolicyOrigin;
 use swarm_kernel_core::traits::DeliveryRecord;
@@ -19,9 +19,10 @@ use swarm_kernel_proto::authority::{
 };
 use swarm_kernel_proto::availability::MemberAvailability;
 use swarm_kernel_proto::text::{Positive, Str, Uint53};
-use swarm_kernel_proto::wire::SessionRef;
+use swarm_kernel_proto::wire::{DriverBinding, SessionRef};
 
 use super::Outcome;
+use super::authority::Attachment;
 use crate::caller::Caller;
 use crate::cursor;
 use crate::service::{Service, Store, audit, invalid, not_found, to_object};
@@ -450,4 +451,84 @@ impl<S: Store> Service<S> {
             availability: None,
         })
     }
+
+    /// The 0.4 ownership fields of `swarm.status` (SPEC §15.4 "A detached driver",
+    /// §15.11): per member the current session's `owner` and `owner_attached`, and one
+    /// row per stored attachment record. Computed now and read by tests; H1-7 puts
+    /// them on the wire (Lead #154). A session whose kind the owner's attachment does
+    /// not declare counts as detached (§15.4 "Kinds").
+    pub fn swarm_ownership(&mut self, swarm: &SwarmId) -> Result<Ownership, KernelError> {
+        let record = self.kernel_record(swarm)?;
+        let members = self.members(swarm)?.ok_or_else(not_found)?;
+        let attached: BTreeMap<DriverId, &Attachment> = self
+            .attachments
+            .current(swarm, record.driver_epoch)
+            .map(|(d, a)| (*d, a))
+            .collect();
+        let ids: BTreeSet<&MemberId> = members
+            .policy
+            .members()
+            .map(|m| &m.id)
+            .chain(members.latest.keys())
+            .collect();
+        let mut owners = BTreeMap::new();
+        for (id, s) in self.current_sessions_of(swarm, ids)? {
+            if !members.owns(&s) {
+                continue;
+            }
+            let kind = serde_json::from_slice::<DriverBinding>(&s.binding)
+                .map_err(|_| KernelError::CorruptStore)?
+                .kind;
+            let owner_attached = attached
+                .get(&s.driver)
+                .is_some_and(|a| a.kinds.contains(&kind));
+            owners.insert(
+                id,
+                OwnerStatus {
+                    owner: s.driver,
+                    owner_attached,
+                },
+            );
+        }
+        let drivers = self
+            .store
+            .attachments(swarm)?
+            .into_iter()
+            .map(|(driver_id, a)| DriverStatus {
+                driver_id,
+                attached: attached.contains_key(&driver_id),
+                attach_epoch: a.attach_epoch,
+                worker_generation: a.worker_generation,
+                binding_kinds: a.kinds,
+            })
+            .collect();
+        Ok(Ownership {
+            members: owners,
+            drivers,
+        })
+    }
+}
+
+/// See [`Service::swarm_ownership`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Ownership {
+    pub members: BTreeMap<MemberId, OwnerStatus>,
+    pub drivers: Vec<DriverStatus>,
+}
+
+/// A member's current session's owner (SPEC §15.4).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OwnerStatus {
+    pub owner: DriverId,
+    pub owner_attached: bool,
+}
+
+/// One `swarm.status` `drivers` row (SPEC §15.11), per stored attachment record.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DriverStatus {
+    pub driver_id: DriverId,
+    pub attached: bool,
+    pub attach_epoch: u64,
+    pub worker_generation: u64,
+    pub binding_kinds: Vec<BindingKind>,
 }

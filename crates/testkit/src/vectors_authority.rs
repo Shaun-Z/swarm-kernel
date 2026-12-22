@@ -108,6 +108,10 @@
 //! - `attachments: {swarm_id: {driver_id: {attach_epoch, worker_generation, kinds} |
 //!   null}}`: each driver principal's stored attachment (SPEC §15.4), exact; `null`
 //!   means none is stored.
+//! - `ownership: {swarm_id: {members: {member: {owner, owner_attached}}, drivers:
+//!   [{driver_id, attached, attach_epoch, worker_generation, binding_kinds}]}}`: the
+//!   0.4 `swarm.status` ownership fields (SPEC §15.4, §15.11) through the server's
+//!   internal accessor, exact (H1-7 puts them on the wire).
 //! - `availability: {member: partial record | null}` (SPEC §14.15) with the fields of
 //!   the fixture key, read back from the store; `null` means no record, and a field
 //!   named as null must be absent.
@@ -805,7 +809,7 @@ fn record_json<S: FixtureStore>(h: &Harness<S>, swarm: &SwarmId) -> Result<Value
     Ok(v)
 }
 
-fn check_final<S: FixtureStore>(h: &Harness<S>, e: &Expect<'_>) -> R {
+fn check_final<S: FixtureStore>(h: &mut Harness<S>, e: &Expect<'_>) -> R {
     if let Some(want) = e.get("authority").and_then(Value::as_object) {
         for (id, w) in want {
             let got = record_json(h, &parse(id)?)?;
@@ -833,6 +837,37 @@ fn check_final<S: FixtureStore>(h: &Harness<S>, e: &Expect<'_>) -> R {
                     .unwrap_or(Value::Null);
                 check(&format!("attachment {swarm} {driver}"), Some(&got), Some(w))?;
             }
+        }
+    }
+    if let Some(want) = e.get("ownership").and_then(Value::as_object) {
+        for (swarm, w) in want {
+            let swarm: SwarmId = parse(swarm)?;
+            let o = h
+                .service
+                .swarm_ownership(&swarm)
+                .map_err(|e| format!("ownership {swarm}: {}", e.code()))?;
+            let members: Map<String, Value> = o
+                .members
+                .iter()
+                .map(|(m, s)| {
+                    (
+                        m.to_string(),
+                        json!({"owner": s.owner.to_string(), "owner_attached": s.owner_attached}),
+                    )
+                })
+                .collect();
+            let drivers: Vec<Value> = o
+                .drivers
+                .iter()
+                .map(|d| {
+                    json!({"driver_id": d.driver_id.to_string(), "attached": d.attached,
+                        "attach_epoch": d.attach_epoch, "worker_generation": d.worker_generation,
+                        "binding_kinds": d.binding_kinds.iter().map(|k| k.as_str())
+                            .collect::<Vec<_>>()})
+                })
+                .collect();
+            let got = json!({"members": members, "drivers": drivers});
+            check(&format!("ownership {swarm}"), Some(&got), Some(w))?;
         }
     }
     if let Some(want) = e.get("audit_counts").and_then(Value::as_object) {
@@ -1182,7 +1217,7 @@ fn run_one<S: FixtureStore>(
             results.insert(name.to_owned(), map.clone());
         }
     }
-    check_final(&runner.h, &exp)?;
+    check_final(&mut runner.h, &exp)?;
     check_handback_counts(&runner.h, &exp, &results)?;
     exp.finish()
 }

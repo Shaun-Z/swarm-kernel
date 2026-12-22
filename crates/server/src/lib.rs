@@ -26,4 +26,5 @@ pub use methods::adopt::{AdoptCheck, AdoptView};
 pub use methods::offline::{
     LOCAL_CLI_CONSUMER, OfflineCheck, OfflineRequest, OfflineState, OfflineView,
 };
+pub use methods::status::{DriverStatus, OwnerStatus, Ownership};
 pub use service::{Service, Store};

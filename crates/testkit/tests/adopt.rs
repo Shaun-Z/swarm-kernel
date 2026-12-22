@@ -793,10 +793,18 @@ mod tests {
                 "last_native_seq": 1}),
         );
         let back = k.ask(&operator, "swarm.mode.begin", &back).unwrap();
-        let bound = |member: &str| {
+        let bound_to = |member: &str, handle: &str| {
             json!({"member_id": member, "driver_id": drv.to_string(),
-                "binding": {"kind": "paseo", "agent_id": "fixture-agent"}})
+                "binding": {"kind": "paseo", "agent_id": handle}})
         };
+        // One `(kind, handle)` per Driver (SPEC §15.4 `binding_in_use`, §15.12): a
+        // commit that binds two members to one handle is refused before any effect.
+        let shared = json!({"transition_id": back["transition_id"],
+            "operation_id": "op-back-shared",
+            "bindings": [bound_to("lead", "fixture-agent"), bound_to("alice", "fixture-agent")]});
+        let refused = k.ask(&operator, "swarm.mode.commit", &shared).unwrap_err();
+        assert_eq!(refused["data"]["reason"], "binding_in_use", "{refused}");
+        let bound = |member: &str| bound_to(member, &format!("fixture-agent-{member}"));
         let commit = json!({"transition_id": back["transition_id"], "operation_id": "op-back-2",
             "bindings": [bound("lead"), bound("alice")]});
         let back = k.ask(&operator, "swarm.mode.commit", &commit).unwrap();

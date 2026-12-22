@@ -13,6 +13,7 @@ use swarm_kernel_core::authority::{
     HandbackRecord, ManifestItem, NativeMode, OFFLINE_ABORT_REASON, OfflineDowngrade, OwnCounter,
     Placement, Registration, Revisions, SettlementKind, SettlementRecord, SwitchCommit, SwitchStep,
     SwitchWrite, TransitionDetail, TransitionPhase, TransitionRecord, adopter_in,
+    validate_binding_kinds,
 };
 use swarm_kernel_core::ids::{
     BindingKind, DriverId, HandbackId, MAX_SAFE_INTEGER, OperationId, OperatorId, SwarmId,
@@ -314,6 +315,28 @@ fn join_kinds(kinds: &[BindingKind]) -> String {
         .join(",")
 }
 
+/// Decodes a stored attachment row. A row no kernel writes (epoch 0, kinds that
+/// an attach refuses: none, empty, `none`, duplicates, more than 8) is corrupt.
+fn attachment_row(
+    epoch: i64,
+    generation: i64,
+    kinds: &str,
+) -> Result<AttachmentRecord, StoreError> {
+    let kinds = kinds
+        .split(',')
+        .map(|k| BindingKind::parse(k).map_err(|_| corrupt()))
+        .collect::<Result<Vec<_>, _>>()?;
+    let epoch = ranged(epoch)?;
+    if epoch == 0 || validate_binding_kinds(&kinds).is_err() {
+        return Err(corrupt());
+    }
+    Ok(AttachmentRecord {
+        attach_epoch: epoch,
+        worker_generation: ranged(generation)?,
+        kinds,
+    })
+}
+
 pub(crate) fn attachment_in(
     c: &Connection,
     swarm: &SwarmId,
@@ -328,22 +351,37 @@ pub(crate) fn attachment_in(
         )
         .optional()
         .map_err(|e| sql_err(&e))?;
-    row.map(|(epoch, generation, kinds)| {
-        let kinds = kinds
-            .split(',')
-            .map(|k| BindingKind::parse(k).map_err(|_| corrupt()))
-            .collect::<Result<Vec<_>, _>>()?;
-        let epoch = ranged(epoch)?;
-        if epoch == 0 || kinds.is_empty() {
-            return Err(corrupt());
-        }
-        Ok(AttachmentRecord {
-            attach_epoch: epoch,
-            worker_generation: ranged(generation)?,
-            kinds,
+    row.map(|(epoch, generation, kinds)| attachment_row(epoch, generation, &kinds))
+        .transpose()
+}
+
+fn attachments_in(
+    c: &Connection,
+    swarm: &SwarmId,
+) -> Result<Vec<(DriverId, AttachmentRecord)>, StoreError> {
+    let mut stmt = c
+        .prepare(
+            "SELECT driver, attach_epoch, worker_generation, kinds FROM driver_attachments
+             WHERE swarm_id = ?1 ORDER BY driver",
+        )
+        .map_err(|e| sql_err(&e))?;
+    let rows = stmt
+        .query_map([swarm.to_string()], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, String>(3)?,
+            ))
         })
-    })
-    .transpose()
+        .map_err(|e| sql_err(&e))?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (driver, epoch, generation, kinds) = row.map_err(|e| sql_err(&e))?;
+        let driver = DriverId::parse(&driver).map_err(|_| corrupt())?;
+        out.push((driver, attachment_row(epoch, generation, &kinds)?));
+    }
+    Ok(out)
 }
 
 impl AuthorityStore for SqliteStore {
@@ -385,6 +423,13 @@ impl AuthorityStore for SqliteStore {
         driver: &DriverId,
     ) -> Result<Option<AttachmentRecord>, StoreError> {
         self.read(|c| attachment_in(c, swarm, driver))
+    }
+
+    fn attachments(
+        &self,
+        swarm: &SwarmId,
+    ) -> Result<Vec<(DriverId, AttachmentRecord)>, StoreError> {
+        self.read(|c| attachments_in(c, swarm))
     }
 
     fn authority_audit(

@@ -16,7 +16,7 @@ use swarm_kernel_core::delivery::{DeliveryEvent, DeliveryState};
 use swarm_kernel_core::error::{KernelError, Reason};
 use swarm_kernel_core::ids::{BindingKind, DriverId, SwarmId};
 use swarm_kernel_core::lineage::TerminateScope;
-use swarm_kernel_core::traits::{AttachWrite, DriverRef, OperationKey, SwarmRecord};
+use swarm_kernel_core::traits::{AttachWrite, DriverRef, OperationKey, PrincipalRef, SwarmRecord};
 use swarm_kernel_proto::authority::{
     AuthorityRecordWire, DriverAttachParams, DriverAttachResult, HandbackRefWire,
     OperationLookupParams, OperationLookupResult, RegistrationWire, StoredMismatch, SwarmListEntry,
@@ -537,6 +537,7 @@ impl<S: Store> Service<S> {
         let Ok(swarms) = self.store.swarms() else {
             return Vec::new();
         };
+        self.drop_revoked_attachments();
         let mut events = Vec::new();
         for s in swarms {
             let switched =
@@ -546,6 +547,38 @@ impl<S: Store> Service<S> {
             }
         }
         events
+    }
+
+    /// Ends the attachments of revoked driver principals (SPEC §12.2,
+    /// §15.4 "Revoking a driver principal", Lead #154 first step). Their requests are
+    /// already refused by the credential check; this pass ends the attachments
+    /// themselves, so the lease revocation that follows lapses their leases. A
+    /// principal that cannot be read keeps its attachment until the next pass.
+    /// Ending the sessions it owns is H1-2g.
+    fn drop_revoked_attachments(&mut self) {
+        let drivers: BTreeSet<DriverId> = self
+            .attachments
+            .by_swarm
+            .values()
+            .flat_map(|m| m.keys().copied())
+            .collect();
+        for driver in drivers {
+            // Only a stored revocation counts. An unstored principal is an in-process
+            // caller, which `credential_current` also lets through.
+            let gone = matches!(
+                self.store.principal(&PrincipalRef::Driver(driver)),
+                Ok(Some(p)) if p.revoked
+            );
+            if !gone {
+                continue;
+            }
+            for by_driver in self.attachments.by_swarm.values_mut() {
+                by_driver.remove(&driver);
+            }
+            self.notes
+                .push(format!("driver {driver} is revoked: its attachments end"));
+        }
+        self.attachments.by_swarm.retain(|_, m| !m.is_empty());
     }
 
     // ------------------------------------------------------------ methods

@@ -16,7 +16,7 @@ pub(crate) mod operator;
 pub(crate) mod page;
 mod sessions;
 pub(crate) mod shadow;
-mod status;
+pub(crate) mod status;
 mod switch;
 
 use serde_json::{Map, Value};

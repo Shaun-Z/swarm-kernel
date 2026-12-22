@@ -555,3 +555,102 @@ fn ending_works_for_a_kind_the_attachment_dropped() {
         }),
     );
 }
+
+fn owner(driver: &str, attached: bool) -> Value {
+    json!({"owner": driver, "owner_attached": attached})
+}
+
+fn driver_row(id: &str, attached: bool, epoch: u64, kinds: Value) -> Value {
+    json!({"driver_id": id, "attached": attached, "attach_epoch": epoch,
+        "worker_generation": 1, "binding_kinds": kinds})
+}
+
+/// The 0.4 `swarm.status` ownership fields (SPEC §15.4 "A detached driver", §15.11),
+/// through the internal accessor until H1-7 puts them on the wire (Lead #154): each
+/// member's owner, whether that owner is attached and declares the session's kind,
+/// and one row per stored attachment record, which stays after its connection closes.
+#[test]
+fn ownership_shows_each_sessions_owner_and_every_attachment_record() {
+    run(
+        json!({"fixture": fixture(), "steps": [
+            attach_kinds("a1", "w", "driver_a", 1, json!(["paseo"])),
+            // Bob's `paseo` session counts as detached: B does not declare the kind.
+            attach_kinds("b1", "x", "driver_b", 1, json!(["acme.chat"])),
+            {"name": "close_a", "close": "w"}
+        ]}),
+        json!({
+            "ownership": {SWARM: {
+                "members": {
+                    "alice": owner(DRV_A, false),
+                    "bob": owner(DRV_B, false),
+                    "lead": owner(DRV_A, false)
+                },
+                "drivers": [
+                    driver_row(DRV_A, false, 1, json!(["paseo"])),
+                    driver_row(DRV_B, true, 1, json!(["acme.chat"]))
+                ]
+            }}
+        }),
+    );
+    run(
+        json!({"fixture": fixture(), "steps": [
+            attach("a1", "w", "driver_a", 1),
+            attach("b1", "x", "driver_b", 1),
+            end("ended", "w", "driver_a", S_ALICE, 1, "e-1")
+        ]}),
+        json!({
+            "ownership": {SWARM: {
+                "members": {"bob": owner(DRV_B, true), "lead": owner(DRV_A, true)},
+                "drivers": [
+                    driver_row(DRV_A, true, 1, json!(["paseo"])),
+                    driver_row(DRV_B, true, 1, json!(["paseo"]))
+                ]
+            }}
+        }),
+    );
+}
+
+/// A revoked driver principal's attachments end at the next timer pass, and its
+/// leases lapse with them (SPEC §12.2, §15.4; Lead #154 first step). The other
+/// principal keeps its attachment and leases. Ending the revoked principal's
+/// sessions is H1-2g: they stay current and its own, as for a detached driver.
+#[test]
+fn a_revoked_drivers_attachment_ends_and_only_its_leases_lapse() {
+    // A stored driver principal under the operator, so that it can be revoked.
+    let mut f = fixture();
+    f["principals"]["driver_a"]["operator"] = json!("op_0123456789ABCDEFGHJKMNPQRS");
+    run(
+        json!({"fixture": f, "steps": [
+            attach("a1", "w", "driver_a", 1),
+            attach("b1", "x", "driver_b", 1),
+            lease("lease_a", "w", "driver_a"),
+            lease("lease_b", "x", "driver_b"),
+            {"name": "revoke_a", "revoke": "driver_a"},
+            {"name": "tick", "tick": true},
+            report("report_b", "x", "driver_b", D_TO_BOB)
+        ]}),
+        json!({
+            "step_expectations": [
+                {"name": "lease_a", "leases": [D_TO_ALICE]},
+                {"name": "lease_b", "leases": [D_TO_BOB]},
+                {"name": "report_b", "result_fields": {"state": "handed_off"}}
+            ],
+            "delivery_states": {
+                D_TO_ALICE: {"state": "uncertain", "outcome_unknown": true},
+                D_TO_BOB: {"state": "handed_off"}
+            },
+            "ownership": {SWARM: {
+                "members": {
+                    "alice": owner(DRV_A, false),
+                    "bob": owner(DRV_B, true),
+                    "lead": owner(DRV_A, false)
+                },
+                "drivers": [
+                    driver_row(DRV_A, false, 1, json!(["paseo"])),
+                    driver_row(DRV_B, true, 1, json!(["paseo"]))
+                ]
+            }},
+            "audit_counts": {"delivery.lapsed": 1}
+        }),
+    );
+}

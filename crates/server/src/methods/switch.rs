@@ -31,7 +31,7 @@ use swarm_kernel_proto::authority::{
 };
 use swarm_kernel_proto::envelope::Method;
 use swarm_kernel_proto::text::{Str, Uint53};
-use swarm_kernel_proto::wire::{MemberWire, PolicyWire};
+use swarm_kernel_proto::wire::{DriverBinding, MemberWire, PolicyWire};
 
 use super::Outcome;
 use super::intents::{settle, upsert};
@@ -530,6 +530,7 @@ impl<S: Store> Service<S> {
             }
             self.check_switch_driver(&detail.principal, &b.driver_id.0)?;
         }
+        self.check_commit_bindings(&swarm, &bound)?;
         let depths = import_depths(&policy).ok_or(KernelError::CorruptStore)?;
         // The transaction.
         let now = self.now();
@@ -834,6 +835,44 @@ impl<S: Store> Service<S> {
             Some(r) if !r.revoked && r.operator.as_ref() == Some(operator) => Ok(()),
             _ => Err(invalid("a driver is not a live driver of the operator")),
         }
+    }
+
+    /// A `(kind, handle)` is the current binding of at most one session per (Swarm,
+    /// owner) (SPEC §15.4 `binding_in_use`, §15.12, Lead #150): the commit's
+    /// bindings may not repeat one for the same Driver, nor repeat the binding of a
+    /// session that stays current (a member the commit does not bind). Checked before
+    /// any effect.
+    fn check_commit_bindings(
+        &mut self,
+        swarm: &SwarmId,
+        bound: &BTreeMap<&MemberId, &CommitBindingWire>,
+    ) -> Result<(), KernelError> {
+        let mut seen: Vec<(DriverId, &DriverBinding)> = Vec::with_capacity(bound.len());
+        for b in bound.values() {
+            let key = (b.driver_id.0, &b.binding);
+            if seen.contains(&key) {
+                return Err(refused(Reason::BindingInUse));
+            }
+            seen.push(key);
+        }
+        let Some(members) = self.members(swarm)? else {
+            return Ok(());
+        };
+        let staying = members
+            .policy
+            .members()
+            .map(|m| m.id.clone())
+            .chain(members.latest.keys().cloned())
+            .filter(|id| !bound.contains_key(id))
+            .collect::<BTreeSet<MemberId>>();
+        for s in self.current_sessions_of(swarm, &staying)?.values() {
+            let current: DriverBinding =
+                serde_json::from_slice(&s.binding).map_err(|_| KernelError::CorruptStore)?;
+            if seen.iter().any(|(d, b)| *d == s.driver && **b == current) {
+                return Err(refused(Reason::BindingInUse));
+            }
+        }
+        Ok(())
     }
 
     /// A new session for `member` at its current epoch + 1, owned by the binding's
