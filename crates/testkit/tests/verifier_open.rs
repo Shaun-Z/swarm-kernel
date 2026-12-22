@@ -358,7 +358,12 @@ mod tests {
     /// session that won stays, and no credential is left.
     #[test]
     fn an_open_that_loses_gets_the_answer_of_the_check() {
-        for (member, expected, epoch) in [("bob", Value::Null, 1), ("alice", alice(), 2)] {
+        for (member, expected, epoch) in [
+            ("bob", Value::Null, 1),
+            ("alice", alice(), 2),
+            // Only admitted: the session that wins activates the member too (Lead #458, M1).
+            ("kid", Value::Null, 1),
+        ] {
             let mut h = harness::<SqliteStore>(json!([]));
             let dir = h.service.store().dir().expect("dir").to_owned();
             let model = stored(&h, ALICE);
@@ -386,6 +391,13 @@ mod tests {
                     WallMs(NOW),
                     row.lineage_revision,
                 );
+                if let Some(mut kid) = other.latest_lineage(&s.swarm, &s.member).expect("lineage") {
+                    kid.state = swarm_kernel_core::lineage::LineageState::Active;
+                    kid.activated_at = Some(WallMs(NOW));
+                    kid.activated_epoch = Some(epoch);
+                    w.lineage.push(kid);
+                    w.raise_lineage().expect("revision");
+                }
                 w.session = Some(s);
                 other.commit_lifecycle(w).expect("the other wins");
             });
