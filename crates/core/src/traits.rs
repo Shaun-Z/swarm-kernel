@@ -502,8 +502,11 @@ pub trait ControlStore {
     ) -> Result<Option<SessionRecord>, StoreError>;
     /// The current sessions `driver` owns, in every Swarm: each member's latest
     /// session that has not ended, bound by `driver` (SPEC §15.4 "Revoking a driver
-    /// principal"). Only the revocation path reads this; it is an operator action,
-    /// not a request under a read budget.
+    /// principal"). Only driver-principal revocation (`Service::revoke_principal`)
+    /// may call it: it is the one exception to the no-whole-Swarm-session-read rule
+    /// (P3-10b3, Lead #1546; approved Lead #186), because revocation is an operator
+    /// act that must end every session the principal owns in its transaction. It is
+    /// bounded by those sessions; the partial index `sessions_open_by_driver` serves it.
     fn open_sessions_of(&self, driver: &DriverId) -> Result<Vec<SessionRecord>, StoreError>;
     // There is no whole-Swarm session read: sessions are kept per member ever bound,
     // so every read names its member or session (P3-10b3, Lead ruling #1546).
