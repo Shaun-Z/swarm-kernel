@@ -2847,6 +2847,54 @@ mod tests {
         assert!(caught.is_err(), "an unstranded unknown expiry passed");
     }
 
+    /// Lead #275 N1: `lease_open` is stored, never inferred, so a stored value that
+    /// cannot be right is corrupt: not 0 or 1, or open without an issued lease (epoch
+    /// 0) or while `queued`. A consistent open lease reads, also one without a holder
+    /// (imported from a native Swarm).
+    #[test]
+    fn a_stored_lease_open_that_cannot_be_right_is_corrupt() {
+        use swarm_kernel_core::traits::{OutboxStore, StoreError};
+        let h = H::from_fixture(&json!({
+            "policy": policy(), "principals": fixture()["principals"],
+            "messages": [msg(1, "alice", "bob")],
+            "deliveries": [dlv(D1, 1, "queued", 0)]}))
+        .unwrap();
+        let path = h.service.store().dir().unwrap().join(DB_FILE);
+        let id = D1.parse().unwrap();
+        let set = |state: &str, epoch: u64, open: i64, holder: &str| {
+            Connection::open(&path)
+                .unwrap()
+                .execute(
+                    &format!(
+                        "UPDATE deliveries SET state = '{state}', lease_epoch = {epoch}, \
+                         lease_open = {open}, holder = {holder}"
+                    ),
+                    [],
+                )
+                .unwrap();
+        };
+        let drv = format!("'{}'", swarm_kernel_core::ids::DriverId::from_u128(7));
+        set("dispatching", 1, 1, &drv);
+        assert!(h.service.store().delivery(&id).unwrap().unwrap().lease_open);
+        set("dispatching", 1, 0, &drv);
+        assert!(!h.service.store().delivery(&id).unwrap().unwrap().lease_open);
+        set("uncertain", 1, 1, "NULL");
+        assert!(h.service.store().delivery(&id).unwrap().unwrap().lease_open);
+        for (state, epoch, open, holder) in [
+            ("dispatching", 1, 2, drv.as_str()),
+            ("dispatching", 1, -1, drv.as_str()),
+            ("dispatching", 0, 1, drv.as_str()),
+            ("queued", 1, 1, drv.as_str()),
+        ] {
+            set(state, epoch, open, holder);
+            assert_eq!(
+                h.service.store().delivery(&id).err(),
+                Some(StoreError::Corrupt),
+                "{state} {epoch} {open} {holder}"
+            );
+        }
+    }
+
     /// A delivery whose hold cannot be right is corrupt, and a deadline changes only
     /// from the one that was read.
     #[test]

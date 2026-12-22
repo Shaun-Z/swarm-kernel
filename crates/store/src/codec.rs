@@ -57,6 +57,13 @@ impl Row {
         let text = |i: usize| r.get::<_, String>(i).map_err(g);
         let num = |i: usize| r.get::<_, i64>(i).map_err(g).and_then(uint);
         let flag = |i: usize| r.get::<_, bool>(i).map_err(g);
+        // A stored flag that is exactly 0 or 1 (Lead #275 N1: `lease_open` is
+        // stored, never inferred, so a damaged value must not read as open).
+        let strict = |i: usize| match r.get::<_, i64>(i).map_err(g)? {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err(StoreError::Corrupt),
+        };
         let state = DeliveryState::parse(&text(6)?).ok_or(StoreError::Corrupt)?;
         let holder: Option<String> = r.get(10).map_err(g)?;
         let holder = holder
@@ -129,14 +136,19 @@ impl Row {
             recipient: parse(&text(5)?)?,
             status: DeliveryStatus::new(state, flag(7)?),
             lease_epoch: num(8)?,
-            lease_open: flag(9)?,
+            lease_open: strict(9)?,
             lease_holder: holder,
             expires_at: WallMs(num(12)?),
             admission_order: num(13)?,
             hold,
             domain,
         };
-        if record.deadline().is_consistent() {
+        // An open lease was issued (epoch above 0) and has not returned to `queued`,
+        // which closes it (`lease_open_after`). A holder is not required: a lease
+        // imported from a native Swarm records none.
+        let lease_consistent = !record.lease_open
+            || (record.lease_epoch > 0 && record.status.state != DeliveryState::Queued);
+        if record.deadline().is_consistent() && lease_consistent {
             Ok(record)
         } else {
             Err(StoreError::Corrupt)

@@ -834,3 +834,167 @@ fn a_pinned_intent_report_from_another_domain_is_not_found() {
         }),
     );
 }
+
+/// Lead #275 D2: a lease recorded before the kernel kept its session (schema 14 and
+/// earlier; `lease_session` NULL) holds no session anywhere (SPEC §15.9). It is not
+/// guessed onto alice's current session, also not after a same-owner reset to a new
+/// epoch with the same kind and handle (the same domain), and not after a restart.
+/// The same lease with its session recorded holds it (control).
+#[test]
+fn a_legacy_lease_without_a_session_holds_no_session() {
+    let legacy = |session: Option<Value>| {
+        let mut f = fixture(false);
+        let d = &mut f["deliveries"][0];
+        d["state"] = json!("dispatching");
+        d["lease_epoch"] = json!(1);
+        d["lease_open"] = json!(true);
+        d["lease_holder"] = json!("driver_a");
+        d["driver_epoch"] = json!(1);
+        d["domain"] = domain(OLD);
+        d["lease_session"] = session.unwrap_or(Value::Null);
+        f
+    };
+    let mut steps = vec![
+        attach("a", "w", "driver_a", 1, &["paseo"]),
+        status("before"),
+    ];
+    steps.extend(rebind("w", OLD));
+    steps.extend([
+        status("during"),
+        json!({"name": "restart", "restart": true}),
+        status("after"),
+    ]);
+    run(
+        "legacy lease, same-domain reset",
+        json!({"fixture": legacy(None), "steps": steps}),
+        json!({
+            "step_expectations": [
+                codex_occupied("before", 0),
+                {"name": "bind", "result_fields": {"session.epoch": 2}},
+                codex_occupied("during", 0),
+                codex_occupied("after", 0)
+            ],
+            "delivery_states": {D1: {"state": "dispatching", "domain": domain(OLD)}}
+        }),
+    );
+    run(
+        "recorded lease session",
+        json!({"fixture": legacy(Some(json!({"session_id": ALICE, "epoch": 1}))), "steps": [
+            attach("a", "w", "driver_a", 1, &["paseo"]),
+            status("before")
+        ]}),
+        json!({"step_expectations": [codex_occupied("before", 1)]}),
+    );
+}
+
+/// Lead #275 D3: only a caller that can act in the pin's domain now gets past the
+/// pin check: the pinned principal on the connection that holds its current
+/// attachment to a `kernel` Swarm. The pinned principal on a superseded connection
+/// (it reattached elsewhere), on a second connection without an attachment, and any
+/// caller once the Swarm is `native` again get, field for field, the unknown ID's
+/// `not_found`, writing nothing. The current connection keeps the terminal rule and
+/// the fencing (control).
+#[test]
+fn a_pinned_intent_report_off_the_current_attachment_is_not_found() {
+    let pin = json!({"driver_id": DRV_A, "kind": "paseo"});
+    let mut f = fixture(false);
+    f["intents"] = json!([
+        {"intent_id": LIVE, "kind": "reset", "member_id": "alice", "origin": "apply",
+            "replay_key": "rk-live", "launch_digest": d("bb"), "prompt_digest": d("cc"),
+            "expected_session": {"session_id": ALICE, "epoch": 1},
+            "state": "dispatching", "lease_epoch": 1, "driver_epoch": 1,
+            "leased_by": "driver_a", "pin": pin},
+        {"intent_id": SETTLED, "kind": "archive", "member_id": "lead", "origin": "apply",
+            "replay_key": "rk-settled", "expected_session": {"session_id": LEAD, "epoch": 1},
+            "state": "done", "lease_epoch": 1, "driver_epoch": 1,
+            "leased_by": "driver_a", "pin": pin}
+    ]);
+    let not_found = |name: &str, like: &str| {
+        json!({"name": name, "error_code": "not_found", "writes_nothing": true,
+            "same_error_as": like})
+    };
+    run(
+        "superseded and second connection",
+        json!({"fixture": f.clone(), "steps": [
+            attach("a", "w", "driver_a", 1, &["paseo"]),
+            intent_report("unknown_second", "x", "driver_a", UNKNOWN, 1),
+            intent_report("second_live", "x", "driver_a", LIVE, 1),
+            intent_report("second_settled", "x", "driver_a", SETTLED, 1),
+            attach("a2", "w2", "driver_a", 2, &["paseo"]),
+            intent_report("unknown_stale", "w", "driver_a", UNKNOWN, 1),
+            intent_report("stale_live", "w", "driver_a", LIVE, 1),
+            intent_report("stale_settled", "w", "driver_a", SETTLED, 1),
+            intent_report("current_settled", "w2", "driver_a", SETTLED, 1),
+            intent_report("current_stale", "w2", "driver_a", LIVE, 2)
+        ]}),
+        json!({
+            "step_expectations": [
+                {"name": "unknown_second", "error_code": "not_found", "writes_nothing": true},
+                not_found("second_live", "unknown_second"),
+                not_found("second_settled", "unknown_second"),
+                {"name": "unknown_stale", "error_code": "not_found", "writes_nothing": true},
+                not_found("stale_live", "unknown_stale"),
+                not_found("stale_settled", "unknown_stale"),
+                {"name": "current_settled", "result": {"state": "done"}},
+                {"name": "current_stale", "error_code": "stale_lease"}
+            ],
+            "intents_of": {"lead": [{"kind": "archive", "state": "done"}]}
+        }),
+    );
+    let mut native = f;
+    native["authority"] = json!({SWARM: {"authority": "native", "native_mode": "off",
+        "mode_revision": 2}});
+    run(
+        "a Swarm that is native again",
+        json!({"fixture": native, "steps": [
+            intent_report("unknown", "w", "driver_a", UNKNOWN, 1),
+            intent_report("live", "w", "driver_a", LIVE, 1),
+            intent_report("settled", "w", "driver_a", SETTLED, 1)
+        ]}),
+        json!({
+            "step_expectations": [
+                {"name": "unknown", "error_code": "not_found", "writes_nothing": true},
+                not_found("live", "unknown"),
+                not_found("settled", "unknown")
+            ]
+        }),
+    );
+}
+
+/// Lead #275 N1: an idempotent lapse stranded in the same write closes the lease. D1
+/// is leased by `driver_a` with `idempotent_deliver`; alice is bound again (a new
+/// handle) while the lease is open, so the strand waits for the lease to end; the
+/// connection then closes, which lapses the lease idempotently (back toward
+/// `queued`, SPEC §7.1), and the lapse and the strand land in one write: D1 is
+/// stranded with an unknown outcome and its lease closed, so the domain's evidence
+/// for that lease is ignored.
+#[test]
+fn an_idempotent_lapse_stranded_in_the_same_write_closes_the_lease() {
+    let mut steps = vec![
+        attach("a", "w", "driver_a", 1, &["paseo"]),
+        lease("lease", "w"),
+    ];
+    steps.extend(rebind("w", "h-2"));
+    steps.extend([
+        json!({"name": "lost", "close": "w"}),
+        attach("a2", "w2", "driver_a", 2, &["paseo"]),
+        evidence_at("evidence", "w2", "driver_a", 1, "handed_off"),
+    ]);
+    run(
+        "idempotent lapse and strand",
+        json!({"fixture": fixture(true), "steps": steps}),
+        json!({
+            "step_expectations": [
+                {"name": "lease", "leases": [D1]},
+                {"name": "bind", "result_fields": {"session.epoch": 2}},
+                {"name": "evidence", "result": {"resolved": [], "stale_sessions": []}}
+            ],
+            "delivery_states": {D1: {"state": "uncertain", "outcome_unknown": true,
+                "stranded": true, "lease_epoch": 1, "lease_open": false, "domain": domain(OLD)}},
+            // The strand is part of the lapse's own transition and audit event.
+            "audit_counts": {"delivery.stranded": 0},
+            "audit_details": {"delivery.lapsed": {"count": 1,
+                "includes": ["stranded reason owner_changed"]}}
+        }),
+    );
+}

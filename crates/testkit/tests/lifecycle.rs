@@ -1555,7 +1555,17 @@ mod tests {
                     {"name": "t", "result_has": ["terminated"]},
                     {"name": "after", "result_fields": listed("uncertain")}
                 ],
-                "delivery_states": all_three("uncertain"),
+                // Lead #275 N1: the dispatching one lapses straight to `uncertain`
+                // (not idempotent), so its lease stays open for late evidence from
+                // its domain; the other two had no open lease.
+                "delivery_states": {
+                    D_Q: {"state": "uncertain", "outcome_unknown": true, "stranded": true,
+                        "lease_open": false},
+                    D_D: {"state": "uncertain", "outcome_unknown": true, "stranded": true,
+                        "lease_open": true},
+                    D_U: {"state": "uncertain", "outcome_unknown": true, "stranded": true,
+                        "lease_open": false}
+                },
                 "intents_of": {"kid": [{"kind": "archive", "state": "pending", "origin": "terminate"}]},
                 "audit_counts": {"delivery.stranded": 3},
                 // Lead #243: a strand merged into the termination's own write keeps

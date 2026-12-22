@@ -627,24 +627,31 @@ impl<S: Store> Service<S> {
         p: DriverIntentReportParams,
     ) -> Outcome {
         caller.driver_id().ok_or(KernelError::Forbidden)?;
-        let (i, record) = self.named_intent(caller, &p.intent_id.0)?;
+        let i = self.store.intent(&p.intent_id.0)?.ok_or_else(not_found)?;
+        self.in_scope(caller, &i.swarm)?;
         // A pinned intent, live or settled, belongs to its effect domain (SPEC §15.8
-        // "Unknown outcomes never cross domains"): another principal, or the pinned
-        // principal without an attachment to the intent's Swarm or through one that
-        // does not declare the pinned kind, gets the answer for an unknown intent
-        // before any state or epoch answer (Lead #195 item 3, #228 N4, #256 option B):
-        // the report names no Swarm, so any other answer would tell a known ID from an
-        // unknown one. Callers in the domain meet the fencing below. Unpinned intents
-        // keep `not_attached` (their existence is listed by `intent.list`, §14.7).
+        // "Unknown outcomes never cross domains"). Only a caller that can act in the
+        // domain now passes: the pinned principal, on the connection that holds its
+        // current attachment to a `kernel` Swarm, which declares the pinned kind.
+        // Everyone else (another principal; the pinned principal on a superseded or
+        // a second connection, or without an attachment; any caller once the Swarm
+        // is no longer `kernel`) gets the answer for an unknown intent before any
+        // authority, state or epoch answer (Lead #195 item 3, #228 N4, #256 option B,
+        // #275 D3): the report names no Swarm, so any other answer would tell a known
+        // ID from an unknown one. Callers in the domain meet the fencing below.
+        // Unpinned intents keep `not_kernel_primary` and `not_attached` (their
+        // existence is listed by `intent.list`, §14.7).
         if let Some(pin) = &i.pin {
-            let foreign = caller.driver_id() != Some(pin.principal);
-            let attached = caller
-                .driver_id()
-                .is_some_and(|d| self.attachments.get(&i.swarm, &d).is_some());
-            if foreign || !attached || !self.may_act_pinned(caller, &i) {
+            let record = self.authority_of(&i.swarm)?;
+            let in_domain = caller.driver_id() == Some(pin.principal)
+                && record.is_kernel()
+                && self.check_attached(caller, &record).is_ok()
+                && self.may_act_pinned(caller, &i);
+            if !in_domain {
                 return Err(not_found());
             }
         }
+        let record = self.kernel_record(&i.swarm)?;
         self.check_attached(caller, &record)?;
         let now = self.now();
         // The terminal rule (§7.1): a repeat of the outcome that settled it answers

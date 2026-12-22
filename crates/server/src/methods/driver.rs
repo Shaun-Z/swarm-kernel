@@ -608,18 +608,19 @@ impl<S: Store> Service<S> {
             .collect();
         // A dispatching delivery holds the session its lease was issued for, never a
         // replacement (Lead #224 B1). A lease recorded before the kernel kept that
-        // session counts against the recipient's current session while its domain is
-        // that session's: counting it is the safe side of a cap.
+        // session (schema 14 and earlier) holds no session at all: it is never guessed
+        // onto the recipient's current one, also not one in the same domain (SPEC
+        // §15.9, Lead #275 D2).
         for d in pending
             .iter()
             .filter(|d| d.status.state == DeliveryState::Dispatching)
         {
-            let held = sessions.iter().find(|s| match d.domain.session {
-                Some(l) => s.session_id == l.session_id && s.epoch.get() == l.epoch,
-                None => {
-                    s.member == d.recipient && session_domain(s).ok().flatten() == d.domain.domain
-                }
-            });
+            let Some(l) = d.domain.session else {
+                continue;
+            };
+            let held = sessions
+                .iter()
+                .find(|s| s.session_id == l.session_id && s.epoch.get() == l.epoch);
             if let Some(s) = held {
                 occupied.insert(s.session_id);
             }
