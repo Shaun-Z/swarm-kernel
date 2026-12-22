@@ -45,7 +45,7 @@ use swarm_kernel_proto::wire::{
 };
 
 use super::Outcome;
-use super::intents::{Spec, bump, intent_kind, pin, settle, upsert};
+use super::intents::{Spec, archiving, bump, intent_kind, pin, settle, upsert};
 use super::page::{PageBudget, encoded_len};
 use crate::caller::Caller;
 use crate::cursor;
@@ -1026,10 +1026,7 @@ impl<S: Store> Service<S> {
             if let Some(session) = sessions.iter().find(|s| s.member == *id && members.owns(s)) {
                 self.end_session(write, session, SessionEndReason::Terminated, None, &mut seq)?;
                 let pin = pin(session);
-                let archiving = intents.iter().any(|i| {
-                    i.is_open() && i.kind == IntentKind::Archive && i.expected_session == Some(pin)
-                });
-                if !archiving {
+                if !archiving(write, &intents, pin) {
                     let key = ReplayKey::parse(&format!(
                         "kernel-archive:{}:{}",
                         session.session_id,
@@ -1721,17 +1718,16 @@ impl<S: Store> Service<S> {
             // Parsed, not bytes: an encoding difference must not archive a live session.
             let old: DriverBinding = serde_json::from_slice(&prev.binding).map_err(corrupt)?;
             let mut seq = next_seq(self.store.intent_max_seq(&swarm)?)?;
-            let same = old == p.binding;
+            // The same native object only under the same owner (Lead #224 N2): a
+            // `(kind, handle)` names an object within its owner's domain.
+            let same = prev.driver == driver && old == p.binding;
             self.supersede_pinned(&mut write, prev, same, Some(&intent_id), &mut seq, now)?;
             // A new owner: the old owner archives the old session, unless an archive
             // of it is already open (SPEC §15.4 "Binds", §15.8).
             if prev.driver != driver {
                 let old_pin = pin(prev);
-                let archiving =
-                    self.store.open_intents(&swarm)?.iter().any(|i| {
-                        i.kind == IntentKind::Archive && i.expected_session == Some(old_pin)
-                    });
-                if !archiving {
+                let stored = self.store.open_intents(&swarm)?;
+                if !archiving(&write, &stored, old_pin) {
                     let key = ReplayKey::parse(&format!(
                         "kernel-archive:{}:{}",
                         prev.session_id,

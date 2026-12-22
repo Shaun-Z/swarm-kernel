@@ -554,3 +554,80 @@ fn a_late_handoff_after_a_same_owner_reset_leaves_the_new_epoch_alone() {
         }),
     );
 }
+
+const ARCHIVE: &str = "int_1123456789ABCDEFGHJKMNPQRS";
+
+/// The fixture with alice's pending intent a `rebind` (which any driver with its
+/// kind may lease, SPEC §15.8) instead of the reset.
+fn rebinding() -> Value {
+    let mut f = fixture(false);
+    if let Some(i) = f
+        .get_mut("intents")
+        .and_then(|v| v.get_mut(0))
+        .and_then(Value::as_object_mut)
+    {
+        i.insert("kind".into(), json!("rebind"));
+        i.insert("origin".into(), json!("placement"));
+        i.remove("launch_digest");
+        i.remove("prompt_digest");
+    }
+    f
+}
+
+/// Lead #224 N2: the same `(kind, handle)` under another owner is another native
+/// object. `driver_b` completes alice's rebind with the handle `driver_a`'s session
+/// uses: the pending archive of the old session stays open for `driver_a`, and no
+/// second archive is issued. Without a pending archive the bind issues one
+/// (control).
+#[test]
+fn the_same_handle_under_another_owner_keeps_the_old_sessions_archive() {
+    let steps = json!([
+        attach("b", "x", "driver_b", 1, &["paseo"]),
+        step(
+            "intents",
+            "x",
+            "driver_b",
+            "driver.intents",
+            json!({"swarm_id": SWARM})
+        ),
+        step(
+            "bind",
+            "x",
+            "driver_b",
+            "session.bind",
+            json!({"swarm_id": SWARM, "member_id": "alice",
+                "binding": {"kind": "paseo", "handle": OLD},
+                "operation_id": "op-bind", "intent_id": RESET})
+        )
+    ]);
+    let mut f = rebinding();
+    f["intents"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"intent_id": ARCHIVE, "kind": "archive",
+        "member_id": "alice", "origin": "apply", "replay_key": "rk-archive",
+        "expected_session": {"session_id": ALICE, "epoch": 1}}));
+    run(
+        "pending archive",
+        json!({"fixture": f, "steps": steps}),
+        json!({
+            "step_expectations": [{"name": "bind", "result_fields": {"session.epoch": 2}}],
+            "intents_of": {"alice": [
+                {"kind": "rebind", "state": "done"},
+                {"kind": "archive", "state": "pending", "origin": "apply"}
+            ]},
+            "audit_counts": {"intent.superseded": 0}
+        }),
+    );
+    run(
+        "no archive yet",
+        json!({"fixture": rebinding(), "steps": steps}),
+        json!({
+            "step_expectations": [{"name": "bind", "result_fields": {"session.epoch": 2}}],
+            "intents_of": {"alice": [
+                {"kind": "rebind", "state": "done"},
+                {"kind": "archive", "state": "pending", "origin": "superseded"}
+            ]}
+        }),
+    );
+}

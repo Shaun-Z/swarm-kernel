@@ -758,6 +758,12 @@ ALTER TABLE intents ADD COLUMN pin_kind TEXT;
 /// handoff implies never lands on a replacement session. Existing leases have none
 /// and imply no occupancy.
 ///
+/// A bind that supersedes a member's current session marks the old row
+/// `replaced_at` (wall ms of the bind; Lead #224 N3), so `sessions_open_by_driver`
+/// holds only current sessions: those neither ended nor replaced. Revocation reads
+/// are then bounded by the sessions the principal currently owns, not by its whole
+/// history. Rows replaced before this version are marked with 0 (time not recorded).
+///
 /// No unique index enforces SPEC §15.4 `binding_in_use` (one current session per
 /// (Swarm, owner, kind, handle)): "current" is not a column (the latest epoch, not
 /// ended), and a same-object reset legitimately repeats a handle in history rows.
@@ -768,7 +774,13 @@ ALTER TABLE sessions ADD COLUMN ended_at INTEGER;
 ALTER TABLE sessions ADD COLUMN end_reason TEXT
     CHECK (end_reason IS NULL OR end_reason IN ('archived', 'exited', 'lost', 'detached',
         'revoked', 'terminated'));
-CREATE INDEX sessions_open_by_driver ON sessions (driver) WHERE ended_at IS NULL;
+ALTER TABLE sessions ADD COLUMN replaced_at INTEGER;
+UPDATE sessions SET replaced_at = 0
+    WHERE EXISTS (SELECT 1 FROM sessions AS t
+                  WHERE t.swarm_id = sessions.swarm_id AND t.member = sessions.member
+                    AND t.epoch > sessions.epoch);
+CREATE INDEX sessions_open_by_driver ON sessions (driver)
+    WHERE ended_at IS NULL AND replaced_at IS NULL;
 
 CREATE TABLE member_launch_v15 (
     swarm_id TEXT NOT NULL,

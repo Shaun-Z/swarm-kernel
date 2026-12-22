@@ -161,6 +161,27 @@ mod tests {
             ),
             0
         );
+        // H1-2 (Lead #224 N3): a bind marks the session it supersedes, so an open
+        // row below its member's latest epoch is marked replaced, and the latest
+        // row never is.
+        assert_eq!(
+            scalar(
+                "SELECT COUNT(*) FROM sessions s
+                    WHERE s.ended_at IS NULL AND s.replaced_at IS NULL
+                      AND s.epoch < (SELECT MAX(t.epoch) FROM sessions t
+                                     WHERE t.swarm_id = s.swarm_id AND t.member = s.member)"
+            ),
+            0
+        );
+        assert_eq!(
+            scalar(
+                "SELECT COUNT(*) FROM sessions s
+                    WHERE s.replaced_at IS NOT NULL
+                      AND s.epoch = (SELECT MAX(t.epoch) FROM sessions t
+                                     WHERE t.swarm_id = s.swarm_id AND t.member = s.member)"
+            ),
+            0
+        );
         // H1-2 (Lead #168): no two current sessions of a Swarm share (owner, kind,
         // handle). Current: the member's latest epoch, not ended, of a member whose
         // latest lineage generation (if any) is not terminated. Bindings are stored
@@ -2403,6 +2424,74 @@ mod tests {
         check_invariants(&path, None);
     }
 
+    /// H1-2 N3 (Lead #224): `sessions_open_by_driver` holds only current sessions, so
+    /// the revocation read seeks it and touches one row per current session however
+    /// many epochs the driver replaced before. Without the replaced mark (control)
+    /// every replaced epoch is in the index.
+    #[test]
+    fn the_revocation_read_skips_replaced_sessions() {
+        use swarm_kernel_core::ids::DriverId;
+        use swarm_kernel_core::traits::ControlStore;
+        let dir = temp_store_dir().unwrap();
+        let _guard = DirGuard(dir.clone());
+        drop(SqliteStore::open(&dir, Arc::new(NoFaults)).unwrap());
+        let path = dir.join(DB_FILE);
+        let c = Connection::open(&path).unwrap();
+        c.execute_batch(&format!(
+            "INSERT INTO swarms VALUES ('{SWARM}', 'prj_0123456789ABCDEFGHJKMNPQRS', 'loc', 'team');"
+        ))
+        .unwrap();
+        c.execute_batch("BEGIN").unwrap();
+        for epoch in 1..=300_u32 {
+            c.execute(
+                "INSERT INTO sessions (session_id, swarm_id, member, epoch, driver, binding,
+                    replaced_at)
+                 VALUES (?1, ?2, 'alice', ?3, ?4, CAST('{\"kind\":\"paseo\",\"handle\":\"h\"}' AS BLOB),
+                    CASE WHEN ?3 < 300 THEN 1 END)",
+                rusqlite::params![
+                    format!("sess_{epoch:026}"),
+                    SWARM,
+                    epoch,
+                    DRV
+                ],
+            )
+            .unwrap();
+        }
+        c.execute_batch("COMMIT").unwrap();
+        let indexed = |c: &Connection| -> i64 {
+            c.query_row(
+                "SELECT COUNT(*) FROM sessions INDEXED BY sessions_open_by_driver
+                 WHERE driver = ?1 AND ended_at IS NULL AND replaced_at IS NULL",
+                [DRV],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(indexed(&c), 1);
+        let plan: String = c
+            .query_row(
+                "EXPLAIN QUERY PLAN SELECT session_id FROM sessions AS s
+                 WHERE s.driver = 'd' AND s.ended_at IS NULL AND s.replaced_at IS NULL",
+                [],
+                |r| r.get(3),
+            )
+            .unwrap();
+        assert!(plan.contains("sessions_open_by_driver"), "{plan}");
+        drop(c);
+        check_invariants(&path, None);
+        let store = SqliteStore::open(&dir, Arc::new(NoFaults)).unwrap();
+        let driver: DriverId = DRV.parse().unwrap();
+        let open = store.open_sessions_of(&driver).unwrap();
+        assert_eq!(open.len(), 1);
+        assert_eq!(open[0].epoch.get(), 300);
+        drop(store);
+        // Control: without the mark the partial index holds every epoch.
+        let c = Connection::open(&path).unwrap();
+        c.execute("UPDATE sessions SET replaced_at = NULL", [])
+            .unwrap();
+        assert_eq!(indexed(&c), 300);
+    }
+
     /// H1-2d (V15): a V14 database with live sessions migrates with every existing
     /// column untouched, and no session has ended. A row with half an end mark is
     /// corrupt, never read as a live session.
@@ -2465,6 +2554,19 @@ mod tests {
             )
             .unwrap();
         assert_eq!(marks, 0);
+        // N3 (Lead #224): the superseded epoch is marked replaced (time unknown, 0),
+        // the current one is not.
+        let replaced: Vec<(String, Option<i64>)> = {
+            let mut stmt = c
+                .prepare("SELECT session_id, replaced_at FROM sessions ORDER BY epoch")
+                .unwrap();
+            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+            rows.collect::<Result<_, _>>().unwrap()
+        };
+        assert_eq!(
+            replaced,
+            vec![(S1.to_owned(), Some(0)), (S2.to_owned(), None)]
+        );
         let version: u32 = c
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();

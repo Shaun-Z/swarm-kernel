@@ -98,6 +98,23 @@ impl Spec {
     }
 }
 
+/// Whether an `archive` of the session `pinned` is open once `write` commits (Lead
+/// #224 N2): one the write plans counts, and a stored one only if the write does not
+/// settle it. `stored` is the Swarm's open intents as read for this write.
+pub(super) fn archiving(write: &LifecycleWrite, stored: &[Intent], pinned: SessionPin) -> bool {
+    let open_archive = |i: &Intent| {
+        i.is_open() && i.kind == IntentKind::Archive && i.expected_session == Some(pinned)
+    };
+    write.intents.iter().any(|u| open_archive(&u.intent))
+        || stored.iter().any(|i| {
+            open_archive(i)
+                && !write
+                    .intents
+                    .iter()
+                    .any(|u| u.intent.intent_id == i.intent_id)
+        })
+}
+
 pub(super) fn pin(s: &SessionRecord) -> SessionPin {
     SessionPin {
         session_id: s.session_id,
@@ -1602,5 +1619,75 @@ fn outcome_name(o: &IntentOutcomeWire) -> &'static str {
         IntentOutcomeWire::Done { .. } => "done",
         IntentOutcomeWire::Refused { .. } => "refused",
         IntentOutcomeWire::Uncertain {} => "uncertain",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use swarm_kernel_core::ids::{IntentId, SessionId, SwarmId};
+
+    fn archive_of(n: u128, pinned: SessionPin, state: IntentState) -> Intent {
+        Intent {
+            intent_id: IntentId::from_u128(n),
+            swarm: SwarmId::from_u128(1),
+            seq: 1,
+            kind: IntentKind::Archive,
+            member: None,
+            generation: None,
+            origin: IntentOrigin::Terminate,
+            expected_session: Some(pinned),
+            binding: None,
+            launch: None,
+            placement: None,
+            project_ref: None,
+            publication_digest: None,
+            depends_on: Vec::new(),
+            replay_key: ReplayKey::parse("rk").expect("replay key"),
+            state,
+            lease_epoch: 0,
+            outcome_unknown: false,
+            lease: None,
+            binding_kind: BindingKind::paseo(),
+            pin: None,
+            issued_at: WallMs(0),
+            expires_at: WallMs(1),
+            settled_at: None,
+            reason: None,
+            exempt: true,
+        }
+    }
+
+    /// Lead #224 N2: the archive check sees the write's own plans, both an archive
+    /// it issues and a stored one it settles.
+    #[test]
+    fn archiving_sees_what_the_write_plans() {
+        let pinned = SessionPin {
+            session_id: SessionId::from_u128(7),
+            epoch: 1,
+        };
+        let other = SessionPin {
+            session_id: SessionId::from_u128(8),
+            epoch: 1,
+        };
+        let empty = LifecycleWrite::new(SwarmId::from_u128(1), WallMs(0), 0);
+        let stored = vec![archive_of(1, pinned, IntentState::Pending)];
+        assert!(archiving(&empty, &stored, pinned));
+        assert!(!archiving(&empty, &stored, other));
+        assert!(!archiving(&empty, &[], pinned));
+
+        let mut planned = LifecycleWrite::new(SwarmId::from_u128(1), WallMs(0), 0);
+        planned.intents.push(IntentUpsert {
+            intent: archive_of(2, pinned, IntentState::Pending),
+            expected: None,
+        });
+        assert!(archiving(&planned, &[], pinned));
+
+        let mut settling = LifecycleWrite::new(SwarmId::from_u128(1), WallMs(0), 0);
+        settling.intents.push(IntentUpsert {
+            intent: archive_of(1, pinned, IntentState::Cancelled),
+            expected: Some((IntentState::Pending, 0)),
+        });
+        assert!(!archiving(&settling, &stored, pinned));
     }
 }

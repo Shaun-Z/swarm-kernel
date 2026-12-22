@@ -1344,7 +1344,10 @@ fn current_session_of(
 }
 
 /// The latest session of each member that `driver` bound and that has not ended
-/// (SPEC §15.4), in every Swarm.
+/// (SPEC §15.4), in every Swarm. `sessions_open_by_driver` holds only rows neither
+/// ended nor replaced (Lead #224 N3), so the read is bounded by the sessions the
+/// driver currently owns. The latest-epoch condition stays as a check of the same
+/// invariant: a row not marked replaced is its member's latest (Lead #168).
 fn open_sessions_in(
     c: &Connection,
     driver: &swarm_kernel_core::ids::DriverId,
@@ -1352,7 +1355,7 @@ fn open_sessions_in(
     let mut stmt = c
         .prepare(&format!(
             "SELECT {SESSION_COLUMNS} FROM sessions AS s
-             WHERE s.driver = ?1 AND s.ended_at IS NULL
+             WHERE s.driver = ?1 AND s.ended_at IS NULL AND s.replaced_at IS NULL
                AND s.epoch = (SELECT MAX(epoch) FROM sessions AS t
                               WHERE t.swarm_id = s.swarm_id AND t.member = s.member)
              ORDER BY s.swarm_id, s.member"
@@ -1835,6 +1838,20 @@ pub(crate) fn bind_session_in(
     if inserted != 1 {
         return Err(StoreError::Conflict);
     }
+    // The superseded current session, if any, leaves `sessions_open_by_driver`
+    // (Lead #224 N3). Earlier rows are already ended or marked.
+    tx.execute(
+        "UPDATE sessions SET replaced_at = ?1
+         WHERE swarm_id = ?2 AND member = ?3 AND epoch < ?4
+           AND ended_at IS NULL AND replaced_at IS NULL",
+        params![
+            int(at.0)?,
+            session.swarm.to_string(),
+            session.member.as_str(),
+            int(session.epoch.get())?
+        ],
+    )
+    .map_err(|e| sql_err(&e))?;
     faults.check(points::BIND_AFTER_EPOCH)?;
     push_audit(
         tx,
@@ -2427,6 +2444,18 @@ impl SqliteStore {
                     s.ended.map(|e| e.reason.as_str()),
                 ],
             )
+            .map_err(|e| sql_err(&e))?;
+        // As a bind would have left it (Lead #224 N3): every open row below the
+        // member's latest epoch is replaced.
+        self.conn
+            .execute(
+                "UPDATE sessions SET replaced_at = 0
+                 WHERE swarm_id = ?1 AND member = ?2 AND ended_at IS NULL
+                   AND replaced_at IS NULL
+                   AND epoch < (SELECT MAX(epoch) FROM sessions
+                                WHERE swarm_id = ?1 AND member = ?2)",
+                params![s.swarm.to_string(), s.member.as_str()],
+            )
             .map_err(|e| sql_err(&e))
             .map(drop)
     }
@@ -2566,6 +2595,7 @@ impl SqliteStore {
                  ALTER TABLE deliveries DROP COLUMN lease_session_id;
                  ALTER TABLE deliveries DROP COLUMN lease_session_epoch;
                  ALTER TABLE member_launch DROP COLUMN binding_kind;
+                 ALTER TABLE sessions DROP COLUMN replaced_at;
                  ALTER TABLE sessions DROP COLUMN ended_at;
                  ALTER TABLE sessions DROP COLUMN end_reason;
                  DROP TABLE driver_attachments;
