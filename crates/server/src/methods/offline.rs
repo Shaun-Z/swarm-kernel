@@ -164,6 +164,7 @@ impl<S: Store> Service<S> {
         operation: &OperationId,
     ) -> Result<OfflineView, KernelError> {
         let record = self.store.swarm(swarm)?.ok_or_else(not_found)?;
+        self.offline_not_created(swarm)?;
         let principals = self.store.principals()?;
         let mut live = principals.iter().filter_map(|p| match p.id {
             PrincipalRef::Operator(id) if !p.revoked && p.scopes.contains(swarm) => Some(id),
@@ -286,7 +287,18 @@ impl<S: Store> Service<S> {
     /// re-run lookup first (the same request prints the stored record), then the
     /// operator, the compare-and-set and the defensive caps, so a stale request
     /// costs no passphrase attempt. Writes nothing.
+    /// A Swarm made by `swarm.create` never had a Paseo host, so the offline
+    /// downgrade, the extension's way back to Paseo, refuses it first: before the
+    /// replay lookup, the passphrase and any write (SPEC §15.12, R2 item 5).
+    fn offline_not_created(&self, swarm: &SwarmId) -> Result<(), KernelError> {
+        match self.store.authority(swarm)? {
+            Some(a) if a.is_created() => Err(refused(Reason::NotExtensionSwarm)),
+            _ => Ok(()),
+        }
+    }
+
     pub fn offline_check(&mut self, r: &OfflineRequest) -> Result<OfflineCheck, KernelError> {
+        self.offline_not_created(&r.params.swarm_id.0)?;
         if let Some(id) = self.offline_replay(r)? {
             return Ok(OfflineCheck::Replay(Box::new(self.handback_record(&id)?)));
         }
@@ -305,6 +317,7 @@ impl<S: Store> Service<S> {
         r: &OfflineRequest,
         operator_epoch: u64,
     ) -> Result<HandbackRecordOutput, KernelError> {
+        self.offline_not_created(&r.params.swarm_id.0)?;
         if let Some(id) = self.offline_replay(r)? {
             return self.handback_record(&id);
         }

@@ -102,6 +102,33 @@ fn uint(value: u64) -> Result<Uint53, KernelError> {
     Uint53::try_from(value).map_err(|_| KernelError::CorruptStore)
 }
 
+/// The methods of the Paseo migration extension (SPEC §15.12), under their 0.3
+/// names until H1-6 moves them to `paseo.*`: the switch and hand-back, the
+/// observer, placement and registration.
+fn is_extension(method: Method) -> bool {
+    matches!(
+        method,
+        Method::SwarmModeGet
+            | Method::SwarmModeBegin
+            | Method::SwarmModeSettle
+            | Method::SwarmModeCommit
+            | Method::SwarmModeAbort
+            | Method::SwarmModeManifest
+            | Method::SwarmHandbackGet
+            | Method::SwarmHandbackConsume
+            | Method::PlacementChange
+            | Method::SwarmRegister
+            | Method::ShadowWindowOpen
+            | Method::ShadowWindowClose
+            | Method::ShadowWindowDiscard
+            | Method::ShadowSubmit
+            | Method::ShadowGap
+            | Method::ShadowReport
+            | Method::ShadowWindows
+            | Method::ShadowStages
+    )
+}
+
 /// Methods that admit new work: refused while a switch is open (SPEC §14.2
 /// admission gate).
 fn is_admission(method: Method) -> bool {
@@ -419,7 +446,15 @@ impl<S: Store> Service<S> {
                 Some(window) => window.swarm,
                 None => return Ok(()),
             },
-            Named::None => return Ok(()),
+            // `swarm.register` names its Swarm by the natural key: on the key of a
+            // created Swarm in scope it is refused as the extension's method (SPEC
+            // §15.12); every other register keeps its 0.1 answer.
+            Named::None => {
+                if let Params::SwarmRegister(p) = params {
+                    return self.register_gate(caller, p);
+                }
+                return Ok(());
+            }
         };
         match self.in_scope(caller, &swarm) {
             Ok(()) => {}
@@ -427,6 +462,12 @@ impl<S: Store> Service<S> {
             Err(e) => return Err(e),
         }
         let record = self.authority_of(&swarm)?;
+        // Created Swarms never had a Paseo host: the extension's methods refuse them
+        // before the operation replay, any passphrase and any effect (SPEC §15.12,
+        // R2 item 5). A lower session gets its usual `forbidden` below.
+        if record.is_created() && is_extension(method) && caller.version >= Version::V0_3 {
+            return Err(refused(Reason::NotExtensionSwarm));
+        }
         // A driver's Feed read (a `viewer`) counts as a write here: on a managed
         // `native` Swarm drivers cannot read (SPEC §14.11 Feed view proof).
         let managed_write =
@@ -460,6 +501,29 @@ impl<S: Store> Service<S> {
             return Err(refused(Reason::TransitionInProgress));
         }
         Ok(())
+    }
+
+    /// `swarm.register` on the natural key of a created Swarm in the caller's
+    /// scopes: `conflict` / `not_extension_swarm` (`forbidden` in a lower session),
+    /// before the replay and any passphrase. Out of scope it answers as before.
+    fn register_gate(
+        &self,
+        caller: &Caller,
+        p: &swarm_kernel_proto::wire::SwarmRegisterParams,
+    ) -> Result<(), KernelError> {
+        let Some(existing) = self.store.swarm_by_key(p.locator.as_str(), &p.team_id.0)? else {
+            return Ok(());
+        };
+        if self.in_scope(caller, &existing.swarm_id).is_err()
+            || !self.authority_of(&existing.swarm_id)?.is_created()
+        {
+            return Ok(());
+        }
+        // A lower session gets `forbidden`, as for every `kernel` Swarm (§14.1).
+        if caller.version < Version::V0_3 {
+            return Err(KernelError::Forbidden);
+        }
+        Err(refused(Reason::NotExtensionSwarm))
     }
 
     // ------------------------------------------------------------ revocation
@@ -541,9 +605,13 @@ impl<S: Store> Service<S> {
         self.drop_revoked_attachments();
         let mut events = Vec::new();
         for s in swarms {
-            let switched =
-                matches!(self.store.authority(&s.swarm_id), Ok(Some(r)) if r.mode_revision > 0);
-            if switched && let Ok(e) = self.revoke_leases(&s.swarm_id) {
+            // Switched Swarms, and created ones, which are `kernel` with
+            // `mode_revision` 0 (SPEC §15.5, Lead #224).
+            let leased = matches!(
+                self.store.authority(&s.swarm_id),
+                Ok(Some(r)) if r.mode_revision > 0 || r.is_created()
+            );
+            if leased && let Ok(e) = self.revoke_leases(&s.swarm_id) {
                 events.extend(e);
             }
         }

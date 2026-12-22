@@ -228,6 +228,25 @@ pub(crate) struct KernelCommit {
     pub intents: Vec<MemberIntentWire>,
 }
 
+/// The plan fields of a request that issues an Apply plan (SPEC §14.8):
+/// `policy.commit`, and `swarm.create` with its `create` entries (§15.5).
+#[derive(Clone, Copy)]
+pub(crate) struct PlanRequest<'a> {
+    pub plan: Option<&'a [swarm_kernel_proto::lifecycle::PlanEntryWire]>,
+    pub publication: Option<&'a swarm_kernel_proto::lifecycle::PublicationWire>,
+    pub workspace: Option<&'a swarm_kernel_proto::lifecycle::WorkspaceWire>,
+}
+
+impl<'a> From<&'a PolicyCommitParams> for PlanRequest<'a> {
+    fn from(p: &'a PolicyCommitParams) -> Self {
+        Self {
+            plan: p.plan.as_deref(),
+            publication: p.publication.as_ref(),
+            workspace: p.workspace.as_ref(),
+        }
+    }
+}
+
 impl<S: Store> Service<S> {
     // ------------------------------------------------------------ commit
 
@@ -1273,14 +1292,11 @@ impl<S: Store> Service<S> {
         write: &mut LifecycleWrite,
         members: Option<&Members>,
         next: &Policy,
-        p: &PolicyCommitParams,
+        p: PlanRequest<'_>,
     ) -> Result<(), KernelError> {
         let swarm = write.swarm;
         let now = write.at;
-        let plan = p
-            .plan
-            .as_ref()
-            .ok_or_else(|| refused(Reason::PlanInvalid))?;
+        let plan = p.plan.ok_or_else(|| refused(Reason::PlanInvalid))?;
         let restore = p.workspace.is_some();
         // 1. Shape: one entry per member, unique replay keys, no archive/reset in a
         // Restore.

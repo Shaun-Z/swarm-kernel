@@ -898,6 +898,66 @@ impl Limits for PolicyCommitParams {
     }
 }
 
+/// `registration_v0_4` (SPEC §15.5): the natural key of `swarm.register`, plus a
+/// title and the Project location recorded as opaque data.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateRegistrationWire {
+    pub locator: Locator,
+    pub team_id: Str<TeamId>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub title: Option<ThreadTitle>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub placement: Option<crate::shadow::OpaqueRef>,
+}
+
+/// `swarm.create.params` (SPEC §15.5). Served in 0.3 sessions until H1-7 negotiates
+/// 0.4.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SwarmCreateParams {
+    pub operation_id: Str<OperationId>,
+    pub registration: CreateRegistrationWire,
+    pub policy: PolicyWire,
+    /// `create` entries only; the action and kind rules are the service's
+    /// (`invalid_params` / `plan_invalid`, SPEC §15.5).
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub plan: Option<Vec<crate::lifecycle::PlanEntryWire>>,
+}
+
+impl Limits for SwarmCreateParams {
+    /// `plan` at most 512 entries (`maxItems`).
+    fn within_limits(&self) -> bool {
+        self.plan
+            .as_ref()
+            .is_none_or(|p| p.len() <= crate::lifecycle::MAX_PLAN_ENTRIES)
+    }
+}
+
+/// `swarm.create.result` (SPEC §15.5): `policy_revision` is always 1 and
+/// `lineage_revision` always 0.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SwarmCreateResult {
+    pub project_id: Str<ProjectId>,
+    pub swarm_id: Str<SwarmId>,
+    pub policy_revision: Positive,
+    pub lineage_revision: Uint53,
+    pub intents: Vec<crate::lifecycle::MemberIntentWire>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PolicyCommitResult {

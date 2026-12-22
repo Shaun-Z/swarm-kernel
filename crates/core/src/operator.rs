@@ -226,7 +226,8 @@ pub fn gate_kind(method: &str) -> Option<GateKind> {
         | "member.approve"
         | "placement.change"
         | "intent.resolve"
-        | "swarm.mode.begin" => Some(GateKind::Operation),
+        | "swarm.mode.begin"
+        | "swarm.create" => Some(GateKind::Operation),
         m if READ_METHODS.contains(&m) => Some(GateKind::Read),
         _ => None,
     }
@@ -243,8 +244,10 @@ pub fn needs_grant(
     if gate_kind(method).is_none() {
         return false;
     }
-    // Every switch, in both directions, by every operator (ATK-036).
-    if method == "swarm.mode.begin" {
+    // Every switch, in both directions, by every operator (ATK-036); and every
+    // creation, gated as `policy.commit` on a `kernel` Swarm through a pre-creation
+    // grant (SPEC §15.5).
+    if method == "swarm.mode.begin" || method == "swarm.create" {
         return true;
     }
     let switched = authority.is_some_and(|a| a.is_kernel() || a.is_managed_native());

@@ -420,6 +420,22 @@ pub struct SwarmRecord {
     pub team_id: TeamId,
 }
 
+/// A Swarm `swarm.create` makes, written first in its lifecycle transaction (SPEC
+/// §15.5 steps 0 and 3): the store re-reads the calling operator and refuses with
+/// [`StoreError::Revoked`] when it was revoked, or rotated past `credential_epoch`,
+/// since the request authenticated; a natural-key hit is [`StoreError::Conflict`].
+/// The Swarm joins the scopes of the operator and of every live principal created
+/// under it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NewSwarm {
+    pub swarm: SwarmRecord,
+    pub authority: AuthorityRecord,
+    pub operator: crate::ids::OperatorId,
+    /// The operator's credential epoch at authentication; `None` only for
+    /// in-process callers in tests, which skip the rotation check.
+    pub credential_epoch: Option<u64>,
+}
+
 /// A committed policy snapshot. `policy` is its canonical JSON (JCS).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PolicyRecord {

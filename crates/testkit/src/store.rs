@@ -2395,7 +2395,57 @@ fn open_sessions_in(t: &Tables, driver: &DriverId) -> Vec<SessionRecord> {
         .collect()
 }
 
+/// The memory twin of the SQLite `create_swarm_in` (SPEC §15.5 steps 0 and 3).
+fn create_swarm_in(
+    t: &mut Tables,
+    c: &swarm_kernel_core::traits::NewSwarm,
+    at: WallMs,
+) -> Result<(), StoreError> {
+    let operator = PrincipalRef::Operator(c.operator);
+    let live = t
+        .principals
+        .get(&operator)
+        .is_some_and(|p| !p.revoked && c.credential_epoch.is_none_or(|e| p.epoch == e));
+    if !live {
+        return Err(StoreError::Revoked);
+    }
+    let swarm = &c.swarm;
+    let taken = t.swarms.contains_key(&swarm.swarm_id)
+        || t.swarms
+            .values()
+            .any(|s| s.locator == swarm.locator && s.team_id == swarm.team_id);
+    if taken || c.authority.swarm != swarm.swarm_id || !c.authority.is_created() {
+        return Err(StoreError::Conflict);
+    }
+    t.grants.insert((operator, swarm.swarm_id));
+    let under: Vec<PrincipalRef> = t
+        .principals
+        .iter()
+        .filter(|(_, p)| p.operator == Some(c.operator) && !p.revoked)
+        .map(|(id, _)| *id)
+        .collect();
+    for d in under {
+        t.grants.insert((d, swarm.swarm_id));
+    }
+    t.audit.push(row(
+        at,
+        Some(swarm.swarm_id),
+        None,
+        "swarm.created",
+        format!("{} origin created", swarm.swarm_id),
+    ));
+    t.authority.insert(swarm.swarm_id, c.authority.clone());
+    t.swarms.insert(swarm.swarm_id, swarm.clone());
+    Ok(())
+}
+
 fn commit_lifecycle_in(t: &mut Tables, w: &LifecycleWrite) -> Result<(), StoreError> {
+    if let Some(create) = &w.create {
+        if create.swarm.swarm_id != w.swarm || w.expected_lineage_revision != 0 {
+            return Err(StoreError::Conflict);
+        }
+        create_swarm_in(t, create, w.at)?;
+    }
     let record = authority_of(t, &w.swarm)?.ok_or(StoreError::Conflict)?;
     if record.lineage_revision != w.expected_lineage_revision
         || w.lineage_revision < w.expected_lineage_revision

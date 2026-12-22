@@ -513,6 +513,12 @@ pub(crate) fn commit_in(
     faults: &dyn swarm_kernel_core::traits::FaultInjector,
     w: &LifecycleWrite,
 ) -> Result<(), StoreError> {
+    if let Some(create) = &w.create {
+        if create.swarm.swarm_id != w.swarm || w.expected_lineage_revision != 0 {
+            return Err(StoreError::Conflict);
+        }
+        crate::create_swarm_in(tx, faults, create, w.at)?;
+    }
     if lineage_revision(tx, &w.swarm)? != w.expected_lineage_revision
         || w.lineage_revision < w.expected_lineage_revision
     {

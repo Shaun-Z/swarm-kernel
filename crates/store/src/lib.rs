@@ -104,6 +104,8 @@ pub mod points {
     pub const GRANT_CONSUME_AFTER_CAS: &str = "store.grant_consume.after_cas";
     pub const GRANT_CONSUME_COMMIT: &str = "store.grant_consume.commit";
     pub const LIFECYCLE: &str = "store.lifecycle";
+    /// After the Swarm of a `swarm.create` is written, before the lifecycle CAS.
+    pub const LIFECYCLE_AFTER_CREATE: &str = "store.lifecycle.after_create";
     pub const LIFECYCLE_AFTER_CAS: &str = "store.lifecycle.after_cas";
     pub const LIFECYCLE_AFTER_ROWS: &str = "store.lifecycle.after_rows";
     pub const LIFECYCLE_AFTER_DELIVERIES: &str = "store.lifecycle.after_deliveries";
@@ -184,8 +186,9 @@ pub mod points {
     /// Every point inside a lifecycle write transaction (SPEC §14.4–§14.7, V8), for
     /// crash tests (ATK-016): spawn, approve, reject, terminate, intent leases, binds
     /// completing intents, the tick's expiries, and retention.
-    pub const LIFECYCLE_WRITE_POINTS: [&str; 7] = [
+    pub const LIFECYCLE_WRITE_POINTS: [&str; 8] = [
         LIFECYCLE,
+        LIFECYCLE_AFTER_CREATE,
         LIFECYCLE_AFTER_CAS,
         LIFECYCLE_AFTER_ROWS,
         LIFECYCLE_AFTER_DELIVERIES,
@@ -1857,6 +1860,81 @@ pub(crate) fn fence_driver(
     Ok(())
 }
 
+/// Writes the Swarm of a `swarm.create` (SPEC §15.5 steps 0 and 3), first in its
+/// lifecycle transaction. The calling operator is read again here: `principal
+/// revoke` or `principal rotate` may have committed in another process since the
+/// request authenticated, and the Swarm would then belong to nobody. A revoked or
+/// rotated operator, or one without a row (identity uncertain), is
+/// [`StoreError::Revoked`] before any write; a natural-key hit is
+/// [`StoreError::Conflict`].
+pub(crate) fn create_swarm_in(
+    tx: &Connection,
+    faults: &dyn FaultInjector,
+    c: &swarm_kernel_core::traits::NewSwarm,
+    at: WallMs,
+) -> Result<(), StoreError> {
+    let operator = PrincipalRef::Operator(c.operator);
+    let row: Option<(bool, i64)> = tx
+        .query_row(
+            "SELECT revoked, epoch FROM principals WHERE principal_id = ?1",
+            [principal(&operator)],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(|e| sql_err(&e))?;
+    let live = match (row, c.credential_epoch) {
+        (Some((false, _)), None) => true,
+        (Some((false, epoch)), Some(want)) => uint(epoch)? == want,
+        _ => false,
+    };
+    if !live {
+        return Err(StoreError::Revoked);
+    }
+    let swarm = &c.swarm;
+    let inserted = tx
+        .execute(
+            "INSERT INTO swarms (swarm_id, project_id, locator, team_id) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT DO NOTHING",
+            params![
+                swarm.swarm_id.to_string(),
+                swarm.project_id.to_string(),
+                swarm.locator,
+                swarm.team_id.as_str()
+            ],
+        )
+        .map_err(|e| sql_err(&e))?;
+    if inserted != 1 || c.authority.swarm != swarm.swarm_id || !c.authority.is_created() {
+        return Err(StoreError::Conflict);
+    }
+    authority::insert(tx, &c.authority)?;
+    // The operator and every live principal created under it (SPEC §12.2).
+    tx.execute(
+        "INSERT INTO grants (principal, swarm_id) VALUES (?1, ?2)",
+        params![principal(&operator), swarm.swarm_id.to_string()],
+    )
+    .map_err(|e| sql_err(&e))?;
+    tx.execute(
+        "INSERT OR IGNORE INTO grants (principal, swarm_id)
+         SELECT principal_id, ?2 FROM principals WHERE operator = ?1 AND revoked = 0",
+        params![principal(&operator), swarm.swarm_id.to_string()],
+    )
+    .map_err(|e| sql_err(&e))?;
+    push_audit(
+        tx,
+        AuditCtx {
+            at,
+            swarm: Some(&swarm.swarm_id),
+            delivery: None,
+        },
+        &AuditEvent {
+            kind: "swarm.created",
+            detail: format!("{} origin created", swarm.swarm_id),
+        },
+    )?;
+    faults.check(points::LIFECYCLE_AFTER_CREATE)?;
+    Ok(())
+}
+
 pub(crate) fn bind_session_in(
     tx: &Connection,
     faults: &dyn FaultInjector,
@@ -2444,6 +2522,21 @@ pub fn create_v14_database(dir: &Path) -> Result<PathBuf, StoreError> {
     Ok(path)
 }
 
+/// Creates `<dir>/ledger.sqlite3` with exactly the v15 schema (the last before Swarm
+/// origins, H1-3), for migration tests. Test fixtures only.
+#[cfg(feature = "test-fixtures")]
+pub fn create_v15_database(dir: &Path) -> Result<PathBuf, StoreError> {
+    let path = dir.join(DB_FILE);
+    create_owner_only(&path).map_err(|_| StoreError::Unavailable)?;
+    let conn = Connection::open(&path).map_err(|e| sql_err(&e))?;
+    for migration in schema::MIGRATIONS.get(..15).unwrap_or_default() {
+        conn.execute_batch(migration).map_err(|e| sql_err(&e))?;
+    }
+    conn.execute_batch("PRAGMA user_version=15")
+        .map_err(|e| sql_err(&e))?;
+    Ok(path)
+}
+
 /// Creates `<dir>/ledger.sqlite3` with exactly the v13 schema (the last before
 /// per-principal attachments and delivery domains, H1-2), for migration tests. Test
 /// fixtures only.
@@ -2669,7 +2762,10 @@ impl SqliteStore {
     pub fn back_to_v11(self) -> Result<(), StoreError> {
         self.conn
             .execute_batch(
-                "DROP INDEX sessions_open_by_driver;
+                "ALTER TABLE swarm_authority DROP COLUMN origin;
+                 ALTER TABLE swarm_authority DROP COLUMN created_title;
+                 ALTER TABLE swarm_authority DROP COLUMN created_placement;
+                 DROP INDEX sessions_open_by_driver;
                  ALTER TABLE deliveries DROP COLUMN lease_session_id;
                  ALTER TABLE deliveries DROP COLUMN lease_session_epoch;
                  ALTER TABLE member_launch DROP COLUMN binding_kind;

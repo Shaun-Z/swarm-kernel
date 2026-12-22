@@ -105,6 +105,7 @@ pub fn operation_digest(params: &Params) -> Option<[u8; 32]> {
     }
     match params {
         Params::SwarmRegister(p) => digest(p),
+        Params::SwarmCreate(p) => digest(&**p),
         Params::PolicyCommit(p) => digest(&**p),
         Params::SessionBind(p) => digest(p),
         Params::DeliveryResolve(p) => digest(p),
@@ -132,6 +133,7 @@ pub fn operation_digest(params: &Params) -> Option<[u8; 32]> {
 fn operation_name(params: &Params) -> Option<OperationId> {
     let id = match params {
         Params::SwarmRegister(p) => &p.operation_id,
+        Params::SwarmCreate(p) => &p.operation_id,
         Params::PolicyCommit(p) => &p.operation_id,
         Params::SessionBind(p) => &p.operation_id,
         Params::DeliveryResolve(p) => &p.operation_id,
@@ -435,6 +437,7 @@ impl<S: Store> Service<S> {
         let operation = operation_name(&params);
         let out = match params {
             Params::SwarmRegister(p) => self.swarm_register(caller, p),
+            Params::SwarmCreate(p) => self.swarm_create(caller, *p),
             Params::PolicyCommit(p) => self.policy_commit(caller, *p),
             Params::PolicyGet(p) => self.policy_get(caller, p),
             Params::SessionBind(p) => self.session_bind(caller, p),

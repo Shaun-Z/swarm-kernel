@@ -21,6 +21,7 @@ fn approval_required() -> KernelError {
 fn operation_id(params: &Params) -> Option<&OperationId> {
     match params {
         Params::SwarmRegister(p) => Some(&p.operation_id.0),
+        Params::SwarmCreate(p) => Some(&p.operation_id.0),
         Params::PolicyCommit(p) => Some(&p.operation_id.0),
         Params::DeliveryResolve(p) => Some(&p.operation_id.0),
         Params::ShadowWindowOpen(p) => Some(&p.operation_id.0),

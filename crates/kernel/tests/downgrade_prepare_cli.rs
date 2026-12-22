@@ -612,6 +612,32 @@ mod tests {
         home.refused("corrupt_store");
     }
 
+    /// SPEC §15.12 (H1-3): a Swarm made by `swarm.create` never had a Paseo host.
+    /// `prepare` refuses it before writing a file, and `swarm downgrade` refuses it
+    /// right after reading the request file, before the replay lookup and the
+    /// passphrase, with `not_extension_swarm` and no change to the ledger.
+    #[test]
+    fn a_created_swarm_is_never_downgraded() {
+        let home = Home::new();
+        assert!(home.prepare("op-d", "request.json").ok);
+        let mut store = home.store();
+        change(&mut store, |r| {
+            let at = r.registered_at;
+            *r = AuthorityRecord::created(
+                r.swarm,
+                at,
+                swarm_kernel_core::authority::CreatedRegistration::default(),
+            );
+        });
+        drop(store);
+        home.refused("conflict: not_extension_swarm");
+        let before = home.bytes();
+        let (done, _) = home.downgrade("request.json");
+        let error = done.err().unwrap();
+        assert!(error.contains("not_extension_swarm"), "{error}");
+        assert!(home.bytes() == before, "the ledger changed");
+    }
+
     /// Another schema, a damaged ledger, and files or a home that cannot be written.
     #[test]
     fn a_ledger_that_cannot_be_used_is_refused() {

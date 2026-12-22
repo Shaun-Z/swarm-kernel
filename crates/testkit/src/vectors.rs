@@ -156,7 +156,8 @@ pub fn run_with<S: crate::backend::FixtureStore>(vector: &Vector) -> Verdict {
             None => return Verdict::Deferred("no shadow adapter for this vector id"),
         },
         // Protocol 0.3 step vectors (SPEC §14.1, §14.2; P3-5 runner extensions).
-        "version" | "authority" | "operator" | "member" | "intent" | "availability" => {
+        // `swarm`: `swarm.create` and created Swarms (SPEC §15.5, §15.12; H1-3).
+        "version" | "authority" | "operator" | "member" | "intent" | "availability" | "swarm" => {
             crate::vectors_authority::run::<S>(vector)
         }
         // Protocol 0.4 policy step vectors (SPEC §15.6, §15.7; H1-1) use the 0.3 step

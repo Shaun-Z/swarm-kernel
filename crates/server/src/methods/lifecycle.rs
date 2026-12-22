@@ -1226,7 +1226,7 @@ impl<S: Store> Service<S> {
             )?;
         }
         self.close_refused_proposals(&mut write, next)?;
-        self.apply_plan(&mut write, members.as_ref(), next, p)?;
+        self.apply_plan(&mut write, members.as_ref(), next, p.into())?;
         if let Some(members) = &members {
             self.end_removed_sessions(&mut write, members, next)?;
         }

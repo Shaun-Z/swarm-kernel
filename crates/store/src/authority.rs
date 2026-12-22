@@ -9,11 +9,11 @@ use std::collections::BTreeSet;
 use rusqlite::{Connection, OptionalExtension, params};
 use swarm_kernel_core::authority::{
     ADOPTED_ABORT_REASON, ADOPTED_EVENT, Adoption, AttachmentRecord, AuthMethod, Authority,
-    AuthorityRecord, Disposition, HandbackConsume, HandbackConsumption, HandbackMeta, HandbackPart,
-    HandbackRecord, ManifestItem, NativeMode, OFFLINE_ABORT_REASON, OfflineDowngrade, OwnCounter,
-    Placement, Registration, Revisions, SettlementKind, SettlementRecord, SwitchCommit, SwitchStep,
-    SwitchWrite, TransitionDetail, TransitionPhase, TransitionRecord, adopter_in,
-    validate_binding_kinds,
+    AuthorityRecord, CreatedRegistration, Disposition, HandbackConsume, HandbackConsumption,
+    HandbackMeta, HandbackPart, HandbackRecord, ManifestItem, NativeMode, OFFLINE_ABORT_REASON,
+    OfflineDowngrade, OwnCounter, Placement, Registration, Revisions, SettlementKind,
+    SettlementRecord, SwarmOrigin, SwitchCommit, SwitchStep, SwitchWrite, TransitionDetail,
+    TransitionPhase, TransitionRecord, adopter_in, validate_binding_kinds,
 };
 use swarm_kernel_core::ids::{
     BindingKind, DriverId, HandbackId, MAX_SAFE_INTEGER, OperationId, OperatorId, SwarmId,
@@ -61,12 +61,18 @@ pub(crate) fn insert(tx: &Connection, r: &AuthorityRecord) -> Result<(), StoreEr
         Some(p) => (Some(p.project_ref.as_str()), Some(p.workspace_ref.as_str())),
         None => (None, None),
     };
+    let (ct, cp) = match &r.origin {
+        SwarmOrigin::Created(c) => (c.title.as_deref(), c.placement.as_deref()),
+        SwarmOrigin::Registered => (None, None),
+    };
     tx.execute(
         "INSERT INTO swarm_authority (swarm_id, authority, native_mode, mode_revision,
             driver_epoch, worker_generation, placement_revision, placement_project,
             placement_workspace, registration_project, registration_workspace,
-            registration_title, registration_revision, registered_at, lineage_revision)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+            registration_title, registration_revision, registered_at, lineage_revision,
+            origin, created_title, created_placement)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16,
+            ?17, ?18)",
         params![
             r.swarm.to_string(),
             r.authority.as_str(),
@@ -83,6 +89,9 @@ pub(crate) fn insert(tx: &Connection, r: &AuthorityRecord) -> Result<(), StoreEr
             int(r.registration_revision)?,
             int(r.registered_at.0)?,
             int(r.lineage_revision)?,
+            r.origin.as_str(),
+            ct,
+            cp,
         ],
     )
     .map_err(|e| sql_err(&e))
@@ -171,6 +180,7 @@ type AuthorityRow = (
     i64,
     i64,
     i64,
+    (String, Option<String>, Option<String>),
 );
 
 /// The record of `swarm`; `None` if the Swarm is not registered, corrupt if it is
@@ -192,7 +202,8 @@ pub(crate) fn read(c: &Connection, swarm: &SwarmId) -> Result<Option<AuthorityRe
             "SELECT authority, native_mode, mode_revision, driver_epoch, worker_generation,
                 placement_revision, placement_project, placement_workspace,
                 registration_project, registration_workspace, registration_title,
-                registration_revision, registered_at, lineage_revision
+                registration_revision, registered_at, lineage_revision, origin,
+                created_title, created_placement
              FROM swarm_authority WHERE swarm_id = ?1",
             [swarm.to_string()],
             |r| {
@@ -207,13 +218,33 @@ pub(crate) fn read(c: &Connection, swarm: &SwarmId) -> Result<Option<AuthorityRe
                     r.get(11)?,
                     r.get(12)?,
                     r.get(13)?,
+                    (r.get(14)?, r.get(15)?, r.get(16)?),
                 ))
             },
         )
         .optional()
         .map_err(|e| sql_err(&e))?;
-    let (authority, mode, revision, epoch, generation, placement_revision, refs, reg_rev, at, lin) =
-        row.ok_or_else(corrupt)?;
+    let (
+        authority,
+        mode,
+        revision,
+        epoch,
+        generation,
+        placement_revision,
+        refs,
+        reg_rev,
+        at,
+        lin,
+        (origin, title, created_placement),
+    ) = row.ok_or_else(corrupt)?;
+    let origin = match origin.as_str() {
+        "registered" if title.is_none() && created_placement.is_none() => SwarmOrigin::Registered,
+        "created" => SwarmOrigin::Created(CreatedRegistration {
+            title,
+            placement: created_placement,
+        }),
+        _ => return Err(corrupt()),
+    };
     let [pp, pw, rp, rw, rt] = refs;
     let placement = pair(pp, pw)?.map(|(project_ref, workspace_ref)| Placement {
         project_ref,
@@ -230,6 +261,7 @@ pub(crate) fn read(c: &Connection, swarm: &SwarmId) -> Result<Option<AuthorityRe
     };
     let record = AuthorityRecord {
         swarm: *swarm,
+        origin,
         authority: Authority::parse(&authority).ok_or_else(corrupt)?,
         native_mode: NativeMode::parse(&mode).ok_or_else(corrupt)?,
         mode_revision: ranged(revision)?,

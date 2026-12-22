@@ -1,15 +1,25 @@
 //! `swarm.register`, `policy.commit`, `policy.get`, `session.bind` (SPEC §7.1).
 
 use serde_json::{Map, Value};
+use swarm_kernel_core::authority::{AuthorityRecord, CreatedRegistration};
 use swarm_kernel_core::error::KernelError;
+use swarm_kernel_core::error::Reason;
 use swarm_kernel_core::ids::{Epoch, ProjectId, SessionId, SwarmId};
+use swarm_kernel_core::lineage::LifecycleWrite;
+use swarm_kernel_core::policy::PolicyFormat;
+use swarm_kernel_core::traits::{NewSwarm, PrincipalRef};
 use swarm_kernel_core::traits::{PolicyRecord, SessionRecord, SwarmRecord};
 use swarm_kernel_proto::envelope::Method;
+use swarm_kernel_proto::lifecycle::PlanAction;
 use swarm_kernel_proto::text::{Digest, Positive, Str, Uint53};
 use swarm_kernel_proto::wire::{
     PolicyCommitParams, PolicyCommitResult, PolicyGetParams, PolicyGetResult, PolicyWire,
-    SessionBindParams, SessionBindResult, SessionRef, SwarmRegisterParams, SwarmRegisterResult,
+    SessionBindParams, SessionBindResult, SessionRef, SwarmCreateParams, SwarmCreateResult,
+    SwarmRegisterParams, SwarmRegisterResult,
 };
+
+use super::intents::PlanRequest;
+use super::lifecycle::refused;
 
 use super::Outcome;
 use crate::caller::Caller;
@@ -66,6 +76,122 @@ impl<S: Store> Service<S> {
         self.store
             .register_swarm(record, registration, caller.principal, op)?;
         self.committed()?;
+        Ok((result, Vec::new()))
+    }
+
+    /// `swarm.create` (SPEC §15.5): a Swarm with kernel authority from birth, its
+    /// policy revision 1 and its plan's `create` intents, in one transaction. The
+    /// gate (a pre-creation grant) ran before; the order here is replay, natural
+    /// key, policy and plan, then the write, whose store step re-reads the operator.
+    pub(crate) fn swarm_create(&mut self, caller: &Caller, p: SwarmCreateParams) -> Outcome {
+        let PrincipalRef::Operator(operator) = caller.principal else {
+            return Err(KernelError::Forbidden);
+        };
+        let key = Self::op_key(caller, Method::SwarmCreate, &p.operation_id.0);
+        let digest = Self::params_digest(&p)?;
+        if let Some(result) = self.replay(&key, &digest)? {
+            return Ok((result, Vec::new()));
+        }
+        // 1. The natural key: never an existing Swarm as success, and one outside
+        // the caller's scopes is not revealed.
+        let locator = p.registration.locator.as_str();
+        let team = p.registration.team_id.0.clone();
+        if let Some(existing) = self.store.swarm_by_key(locator, &team)? {
+            self.in_scope(caller, &existing.swarm_id)?;
+            return Err(KernelError::SwarmExists {
+                swarm: existing.swarm_id,
+            });
+        }
+        // 2. The policy, as `policy.commit` validates it on a `kernel` Swarm.
+        let next = p
+            .policy
+            .to_core()
+            .map_err(|_| invalid("the policy is not valid"))?;
+        if next.format() != PolicyFormat::V2 {
+            return Err(invalid("swarm.create takes policy format 2"));
+        }
+        if next.has_generated_members() {
+            return Err(refused(Reason::GeneratedMemberInPolicy));
+        }
+        // The plan: `create` entries only, each naming its kind (no 0.3 input).
+        let plan = p.plan.clone().unwrap_or_default();
+        let creates_only = plan.iter().all(|e| {
+            e.action == PlanAction::Create && e.binding_kind.is_some() && e.is_well_formed()
+        });
+        if !creates_only {
+            return Err(refused(Reason::PlanInvalid));
+        }
+        // 3. The Swarm, its authority record and the write.
+        let project_id = match self.store.project_by_locator(locator)? {
+            Some(project) => project,
+            None => ProjectId::generate(self.random.as_ref()).map_err(random_error)?,
+        };
+        let swarm = SwarmId::generate(self.random.as_ref()).map_err(random_error)?;
+        let now = self.now();
+        let created = CreatedRegistration {
+            title: p.registration.title.as_ref().map(|t| t.as_str().to_owned()),
+            placement: p
+                .registration
+                .placement
+                .as_ref()
+                .map(|r| r.as_str().to_owned()),
+        };
+        let mut write = LifecycleWrite::new(swarm, now, 0);
+        write.create = Some(Box::new(NewSwarm {
+            swarm: SwarmRecord {
+                swarm_id: swarm,
+                project_id,
+                locator: locator.to_owned(),
+                team_id: team,
+            },
+            authority: AuthorityRecord::created(swarm, now, created),
+            operator,
+            credential_epoch: caller.credential_epoch,
+        }));
+        // 4. Policy revision 1 and the plan's intents.
+        self.apply_plan(
+            &mut write,
+            None,
+            &next,
+            PlanRequest {
+                plan: Some(&plan),
+                publication: None,
+                workspace: None,
+            },
+        )?;
+        if write.lineage_revision != 0 {
+            return Err(KernelError::Internal);
+        }
+        let policy_digest = p.policy.digest().map_err(|_| KernelError::Internal)?;
+        let canonical = serde_json::to_vec(
+            &serde_json::to_value(&p.policy).map_err(|_| KernelError::Internal)?,
+        )
+        .map_err(|_| KernelError::Internal)?;
+        let record = PolicyRecord {
+            swarm,
+            revision: 1,
+            digest: policy_digest.as_str().to_owned(),
+            policy_digest: policy_digest.as_str().to_owned(),
+            policy: canonical,
+            committed_at: now,
+        };
+        // Every committed policy must be readable (SPEC §7.1, Lead ruling #1441).
+        let (_, size) = policy_get_result(record.clone())?;
+        if size.saturating_add(super::driver::RESPONSE_OVERHEAD) > self.config.max_frame {
+            return Err(invalid(
+                "the policy.get result of this policy would exceed max_frame",
+            ));
+        }
+        let result = to_object(&SwarmCreateResult {
+            project_id: Str(project_id),
+            swarm_id: Str(swarm),
+            policy_revision: Positive::try_from(1).map_err(|_| KernelError::Internal)?,
+            lineage_revision: Uint53::try_from(0).map_err(|_| KernelError::Internal)?,
+            intents: super::intents::member_intents(&write),
+        })?;
+        write.policy = Some(record);
+        write.operation = Some(self.operation(key, digest, &result)?);
+        self.commit_lifecycle_write(write)?;
         Ok((result, Vec::new()))
     }
 

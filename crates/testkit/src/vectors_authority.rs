@@ -122,6 +122,10 @@
 //!   `hard_end_ms` and `held_remaining_ms` (null: absent), `stranded` and `domain`
 //!   (`{driver_id, kind, handle}` or null, SPEC §15.9). `delivery_states` is also
 //!   allowed wherever a step expectation has `availability`.
+//! - `swarm_count: n` and `origins: {swarm_id: "created" | "registered"}` (H1-3,
+//!   SPEC §15.5); a step's `origin` checks the Swarm its result names. The fixture
+//!   `authority` entry takes `origin: "created"` with optional `created_title` and
+//!   `created_placement`.
 //! - `audit_deliveries: {kind: [delivery_id | null, ..]}`: the delivery each audit
 //!   row of `kind` links to, sorted (Lead #243).
 //! - `audit_details: {kind: {count?, includes?: [..], excludes?: [..],
@@ -136,8 +140,9 @@ use std::collections::BTreeMap;
 
 use serde_json::{Map, Value, json};
 use swarm_kernel_core::authority::{
-    AttachmentRecord, AuthMethod, Authority, AuthorityRecord, HandbackPart as StorePart,
-    NativeMode, Placement, Registration, TransitionPhase, TransitionRecord,
+    AttachmentRecord, AuthMethod, Authority, AuthorityRecord, CreatedRegistration,
+    HandbackPart as StorePart, NativeMode, Placement, Registration, SwarmOrigin, TransitionPhase,
+    TransitionRecord,
 };
 use swarm_kernel_core::error::KernelError;
 use swarm_kernel_core::ids::{
@@ -264,6 +269,27 @@ fn record(swarm: SwarmId, v: &Value) -> Result<AuthorityRecord, String> {
     );
     if let Some(t) = v.get("transition") {
         r.transition = Some(transition(t)?);
+    }
+    // H1-3: `origin: "created"` (default `registered`), with the optional
+    // `created_title` and `created_placement` of its registration (SPEC §15.5).
+    match v.get("origin").and_then(Value::as_str) {
+        None | Some("registered") => {}
+        Some("created") => {
+            let opt = |k: &str| v.get(k).and_then(Value::as_str).map(str::to_owned);
+            let placement = opt("created_placement");
+            // Omitted values are those of a newly created Swarm.
+            if v.get("authority").is_none() {
+                r.authority = Authority::Kernel;
+            }
+            if v.get("placement_revision").is_none() {
+                r.placement_revision = u64::from(placement.is_some());
+            }
+            r.origin = SwarmOrigin::Created(CreatedRegistration {
+                title: opt("created_title"),
+                placement,
+            });
+        }
+        Some(_) => return Err("fixture authority origin".into()),
     }
     Ok(r)
 }
@@ -648,6 +674,18 @@ fn error_of<'a>(r: &'a Response, what: &str) -> Result<&'a ErrorWire, String> {
         .ok_or_else(|| format!("{what}: expected an error, got {:?}", r.ok()))
 }
 
+/// The stored origin of `swarm` (`created` or `registered`).
+fn origin_of<S: FixtureStore>(h: &Harness<S>, swarm: &SwarmId) -> Result<String, String> {
+    Ok(h.service
+        .store()
+        .authority(swarm)
+        .map_err(|e| e.to_string())?
+        .ok_or(format!("no authority record for {swarm}"))?
+        .origin
+        .as_str()
+        .to_owned())
+}
+
 /// The `error` object of a response as written, `None` for a success.
 fn error_body(r: &Response) -> Option<Value> {
     serde_json::from_slice::<Value>(&r.raw)
@@ -663,6 +701,7 @@ fn check_step(w: &Value, r: &Response, results: &BTreeMap<String, Map<String, Va
         "rows_read_at_most",
         "writes_nothing",
         "same_error_as",
+        "origin",
         "availability",
         "delivery_states",
     ]);
@@ -825,6 +864,22 @@ fn record_json<S: FixtureStore>(h: &Harness<S>, swarm: &SwarmId) -> Result<Value
 }
 
 fn check_final<S: FixtureStore>(h: &mut Harness<S>, e: &Expect<'_>) -> R {
+    // H1-3: `swarm_count: n`, the Swarms in the store ("nothing created"), and
+    // `origins: {swarm_id: "created" | "registered"}` (SPEC §15.5; internal until
+    // H1-7 puts `origin` on the `swarm.list` wire).
+    if let Some(n) = e.get("swarm_count").and_then(Value::as_u64) {
+        let got = h.service.store().swarms().map_err(|e| e.to_string())?.len();
+        check("swarm_count", u64::try_from(got).ok(), Some(n))?;
+    }
+    if let Some(want) = e.get("origins").and_then(Value::as_object) {
+        for (id, w) in want {
+            check(
+                &format!("origin {id}"),
+                Some(origin_of(h, &parse(id)?)?),
+                w.as_str().map(str::to_owned),
+            )?;
+        }
+    }
     // Every run: no two current sessions share (owner, kind, handle) (SPEC §15.4
     // `binding_in_use`, Lead #168), on both stores. A store that the vector made
     // unreadable on purpose has no state to check.
@@ -1257,6 +1312,22 @@ fn run_one<S: FixtureStore>(
                 if after != before {
                     return Err(format!("{name}: the step changed the store"));
                 }
+            }
+            // `origin: "created"` on a `swarm.create` step: the stored origin of the
+            // Swarm its result names (H1-3).
+            if let Some(o) = w.get("origin").and_then(Value::as_str) {
+                let id = r
+                    .result
+                    .as_ref()
+                    .ok()
+                    .and_then(|m| m.get("swarm_id"))
+                    .and_then(Value::as_str)
+                    .ok_or(format!("{name}: origin needs a result with swarm_id"))?;
+                check(
+                    &format!("{name}: origin"),
+                    origin_of(&runner.h, &parse(id)?)?,
+                    o.to_owned(),
+                )?;
             }
             // `same_error_as: step`: the error object equals that earlier step's,
             // field for field (code, message and data).

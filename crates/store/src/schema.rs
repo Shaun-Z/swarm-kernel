@@ -5,11 +5,11 @@
 
 /// The schema version this build writes. A database with a higher version was
 /// written by a newer kernel and is refused (no downgrade).
-pub const VERSION: u32 = 15;
+pub const VERSION: u32 = 16;
 
 /// Migration `n` (index `n - 1`) moves the schema from version `n - 1` to `n`.
-pub const MIGRATIONS: [&str; 15] = [
-    V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14, V15,
+pub const MIGRATIONS: [&str; 16] = [
+    V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14, V15, V16,
 ];
 
 const V1: &str = r"
@@ -802,4 +802,15 @@ UPDATE intents SET binding_kind = 'paseo' WHERE binding_kind IS NULL;
 
 ALTER TABLE deliveries ADD COLUMN lease_session_id TEXT;
 ALTER TABLE deliveries ADD COLUMN lease_session_epoch INTEGER;
+";
+
+/// H1-3 (SPEC §15.5): how each Swarm came to exist. Every Swarm before this version
+/// was made by `swarm.register`, so the default is exact. A Swarm made by
+/// `swarm.create` records its title and its opaque placement; both stay NULL for a
+/// registered one.
+const V16: &str = r"
+ALTER TABLE swarm_authority ADD COLUMN origin TEXT NOT NULL DEFAULT 'registered'
+    CHECK (origin IN ('registered', 'created'));
+ALTER TABLE swarm_authority ADD COLUMN created_title TEXT;
+ALTER TABLE swarm_authority ADD COLUMN created_placement TEXT;
 ";

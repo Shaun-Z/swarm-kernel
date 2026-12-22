@@ -472,7 +472,7 @@ mod tests {
             pragmas["user_version"],
             format!("Integer({SCHEMA_VERSION})")
         );
-        assert_eq!(SCHEMA_VERSION, 15);
+        assert_eq!(SCHEMA_VERSION, 16);
         use swarm_kernel_core::traits::{ControlStore, OutboxStore, PrincipalRef, PrincipalStore};
         assert!(store.swarm(&SWARM.parse().unwrap()).unwrap().is_some());
         assert!(store.delivery(&D1.parse().unwrap()).unwrap().is_some());
@@ -2106,7 +2106,7 @@ mod tests {
             .unwrap()
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 15);
+        assert_eq!(version, SCHEMA_VERSION);
         check_invariants(&path, None);
     }
 
@@ -2308,7 +2308,7 @@ mod tests {
             .unwrap()
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 15);
+        assert_eq!(version, SCHEMA_VERSION);
         check_invariants(&path, None);
     }
 
@@ -2495,6 +2495,54 @@ mod tests {
     /// H1-2d (V15): a V14 database with live sessions migrates with every existing
     /// column untouched, and no session has ended. A row with half an end mark is
     /// corrupt, never read as a live session.
+    /// H1-3 (SPEC §15.5): every Swarm of a v15 ledger was registered, so the v16
+    /// migration gives each the origin `registered` and no created registration; a
+    /// switched (`kernel`) one stays consistent. A row naming an unknown origin is
+    /// refused by the column's CHECK.
+    #[test]
+    fn a_v15_database_migrates_to_v16_with_registered_origins() {
+        use swarm_kernel_core::authority::{Authority, SwarmOrigin};
+        use swarm_kernel_core::traits::AuthorityStore;
+        let dir = temp_store_dir().unwrap();
+        let _guard = DirGuard(dir.clone());
+        let path = swarm_kernel_store::create_v15_database(&dir).unwrap();
+        {
+            let c = Connection::open(&path).unwrap();
+            c.execute_batch(&format!(
+                "INSERT INTO swarms VALUES ('{SWARM}', 'prj_0123456789ABCDEFGHJKMNPQRS', 'loc', 'team');
+                 INSERT INTO swarm_authority (swarm_id, authority, native_mode, mode_revision,
+                     driver_epoch, worker_generation, placement_revision, registration_revision,
+                     registered_at, lineage_revision)
+                 VALUES ('{SWARM}', 'kernel', 'off', 1, 1, 1, 0, 0, 5, 0);"
+            ))
+            .unwrap();
+        }
+        let store = SqliteStore::open(&dir, Arc::new(NoFaults)).unwrap();
+        let swarm: swarm_kernel_core::ids::SwarmId = SWARM.parse().unwrap();
+        let record = store.authority(&swarm).unwrap().unwrap();
+        assert_eq!(record.origin, SwarmOrigin::Registered);
+        assert_eq!(record.authority, Authority::Kernel);
+        drop(store);
+        let c = Connection::open(&path).unwrap();
+        let version: u32 = c
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+        let row: (String, Option<String>, Option<String>) = c
+            .query_row(
+                "SELECT origin, created_title, created_placement FROM swarm_authority",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(row, ("registered".to_owned(), None, None));
+        assert!(
+            c.execute("UPDATE swarm_authority SET origin = 'adopted'", [])
+                .is_err()
+        );
+        check_invariants(&path, None);
+    }
+
     #[test]
     fn a_v14_database_with_sessions_migrates_to_v15() {
         use swarm_kernel_core::ids::MemberId;
@@ -2570,7 +2618,7 @@ mod tests {
         let version: u32 = c
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 15);
+        assert_eq!(version, SCHEMA_VERSION);
         check_invariants(&path, None);
         // Half an end mark: corrupt, not a live session.
         c.execute(

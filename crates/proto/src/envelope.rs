@@ -33,6 +33,7 @@ pub enum Method {
     PolicyCommit,
     PolicyGet,
     SwarmRegister,
+    SwarmCreate,
     SessionBind,
     MessageSend,
     MessageGet,
@@ -82,12 +83,13 @@ pub enum Method {
 }
 
 impl Method {
-    pub const ALL: [Method; 51] = [
+    pub const ALL: [Method; 52] = [
         Method::Hello,
         Method::Auth,
         Method::PolicyCommit,
         Method::PolicyGet,
         Method::SwarmRegister,
+        Method::SwarmCreate,
         Method::SessionBind,
         Method::MessageSend,
         Method::MessageGet,
@@ -143,6 +145,7 @@ impl Method {
             Method::PolicyCommit => "policy.commit",
             Method::PolicyGet => "policy.get",
             Method::SwarmRegister => "swarm.register",
+            Method::SwarmCreate => "swarm.create",
             Method::SessionBind => "session.bind",
             Method::MessageSend => "message.send",
             Method::MessageGet => "message.get",
@@ -234,7 +237,8 @@ impl Method {
             // 0.4 methods (SPEC §15.4), served in 0.3 sessions until H1-7 negotiates
             // 0.4 (Lead #119 Q1).
             | Method::DriverDetach
-            | Method::SessionEnd => Version::V0_3,
+            | Method::SessionEnd
+            | Method::SwarmCreate => Version::V0_3,
             _ => Version::V0_1,
         }
     }
@@ -257,6 +261,7 @@ impl Method {
             Method::PolicyCommit
             | Method::PolicyGet
             | Method::SwarmRegister
+            | Method::SwarmCreate
             | Method::DeliveryResolve => role == ClientRole::Operator,
             Method::SessionBind
             | Method::MessageSend
@@ -409,6 +414,12 @@ impl ErrorWire {
                 }
                 Some(data)
             }
+            KernelError::SwarmExists { swarm } if version >= Version::V0_3 => {
+                let mut data = Object::new();
+                data.insert("reason".into(), Value::from(Reason::SwarmExists.as_str()));
+                data.insert("swarm_id".into(), Value::from(swarm.to_string()));
+                Some(data)
+            }
             KernelError::UnsupportedVersion { supported } => {
                 let mut data = Object::new();
                 data.insert("supported".into(), Value::from(supported.clone()));
@@ -463,6 +474,16 @@ impl ErrorWire {
                         r.code() == self.code.0
                             && match r {
                                 Reason::SpawnRefused => spawn_refused_valid(d),
+                                // SPEC §15.5: the existing Swarm in `data.swarm_id`.
+                                Reason::SwarmExists => {
+                                    d.len() == 2
+                                        && d.get("swarm_id").and_then(Value::as_str).is_some_and(
+                                            |id| {
+                                                id.parse::<swarm_kernel_core::ids::SwarmId>()
+                                                    .is_ok()
+                                            },
+                                        )
+                                }
                                 _ => d.len() == 1,
                             }
                     })
@@ -670,6 +691,7 @@ pub fn typed_checked<T: DeserializeOwned + Limits>(object: Object) -> Result<T, 
 #[serde(untagged)]
 pub enum Params {
     SwarmRegister(wire::SwarmRegisterParams),
+    SwarmCreate(Box<wire::SwarmCreateParams>),
     PolicyCommit(Box<wire::PolicyCommitParams>),
     PolicyGet(wire::PolicyGetParams),
     SessionBind(wire::SessionBindParams),
@@ -772,6 +794,8 @@ impl Params {
             Params::ShadowSubmit(p) => Named::Window(p.window_id.0),
             Params::ShadowGap(p) => Named::Window(p.window_id.0),
             Params::SwarmRegister(_)
+            // A pre-creation request: its Swarm does not exist yet (SPEC §15.5).
+            | Params::SwarmCreate(_)
             | Params::DriverLease(_)
             | Params::DriverReport(_)
             | Params::DriverReconcile(_)
@@ -810,6 +834,7 @@ pub fn parse_params(method: Method, params: Object) -> Result<Params, KernelErro
             return Err(protocol("handshake method after authentication"));
         }
         Method::SwarmRegister => Params::SwarmRegister(typed(params)?),
+        Method::SwarmCreate => Params::SwarmCreate(Box::new(typed_checked(params)?)),
         Method::PolicyCommit => Params::PolicyCommit(Box::new(typed_checked(params)?)),
         Method::PolicyGet => Params::PolicyGet(typed(params)?),
         Method::SessionBind => Params::SessionBind(typed(params)?),

@@ -137,10 +137,16 @@ pub enum Reason {
     /// 0.4 (SPEC §15.9): `delivery.resolve` `requeue` of a stranded delivery, or of
     /// one whose recipient's current session is outside its domain.
     OwnerChanged,
+    /// 0.4 (SPEC §15.5, §15.12): an extension method on a Swarm made by
+    /// `swarm.create`.
+    NotExtensionSwarm,
+    /// 0.4 (SPEC §15.5): `swarm.create` with the natural key of a Swarm in the
+    /// caller's scopes; the error carries that Swarm ([`KernelError::SwarmExists`]).
+    SwarmExists,
 }
 
 impl Reason {
-    pub const ALL: [Reason; 47] = [
+    pub const ALL: [Reason; 49] = [
         Reason::ApprovalRequired,
         Reason::NotLive,
         Reason::NotGranted,
@@ -188,6 +194,8 @@ impl Reason {
         Reason::BindingInUse,
         Reason::KindChangeGated,
         Reason::OwnerChanged,
+        Reason::NotExtensionSwarm,
+        Reason::SwarmExists,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -239,6 +247,8 @@ impl Reason {
             Reason::BindingInUse => "binding_in_use",
             Reason::KindChangeGated => "kind_change_gated",
             Reason::OwnerChanged => "owner_changed",
+            Reason::NotExtensionSwarm => "not_extension_swarm",
+            Reason::SwarmExists => "swarm_exists",
         }
     }
 
@@ -313,6 +323,10 @@ pub enum KernelError {
         /// With `rate` and `max_spawns` above 0: when the window has room again.
         next_available_at: Option<WallMs>,
     },
+    /// `swarm.create` whose natural key names a Swarm in the caller's scopes (SPEC
+    /// §15.5): `conflict` / `swarm_exists` with `data.swarm_id`.
+    #[error("{}", refusal_message(Reason::SwarmExists))]
+    SwarmExists { swarm: crate::ids::SwarmId },
 }
 
 fn refusal_message(reason: Reason) -> String {
@@ -340,6 +354,7 @@ impl KernelError {
             KernelError::Internal => ErrorCode::Internal,
             KernelError::Refused(reason) => reason.code(),
             KernelError::SpawnRefused { .. } => Reason::SpawnRefused.code(),
+            KernelError::SwarmExists { .. } => Reason::SwarmExists.code(),
         }
     }
 }

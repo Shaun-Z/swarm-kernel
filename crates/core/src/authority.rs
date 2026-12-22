@@ -528,6 +528,8 @@ text_enum!(
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AuthorityRecord {
     pub swarm: SwarmId,
+    /// How the Swarm came to exist (SPEC §15.5, §15.12).
+    pub origin: SwarmOrigin,
     pub authority: Authority,
     pub native_mode: NativeMode,
     /// 0 for a Swarm that was never switched; above 0 marks a managed Swarm.
@@ -547,6 +549,34 @@ pub struct AuthorityRecord {
     pub lineage_revision: u64,
 }
 
+/// How a Swarm came to exist (SPEC §15.5).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum SwarmOrigin {
+    /// By `swarm.register` (`paseo.swarm.register` in 0.4): born `native`.
+    #[default]
+    Registered,
+    /// By `swarm.create`: `kernel` from birth.
+    Created(CreatedRegistration),
+}
+
+impl SwarmOrigin {
+    /// The `swarm.list` `origin` value (SPEC §15.5).
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Registered => "registered",
+            Self::Created(_) => "created",
+        }
+    }
+}
+
+/// The data a `swarm.create` registration records besides its natural key: the
+/// title and the Project location, both opaque to the kernel (SPEC §15.5).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CreatedRegistration {
+    pub title: Option<String>,
+    pub placement: Option<String>,
+}
+
 impl AuthorityRecord {
     /// The record of a newly registered Swarm, and of every Swarm registered before
     /// protocol 0.3: `native`, `off`, revision 0 (SPEC §14.2). Registration refs, when
@@ -559,6 +589,7 @@ impl AuthorityRecord {
         let registration_revision = u64::from(registration.is_some());
         Self {
             swarm,
+            origin: SwarmOrigin::Registered,
             authority: Authority::Native,
             native_mode: NativeMode::Off,
             mode_revision: 0,
@@ -574,8 +605,36 @@ impl AuthorityRecord {
         }
     }
 
+    /// The record of a Swarm made by `swarm.create` (SPEC §15.5): `kernel` from
+    /// birth with `mode_revision` 0, never switched; `placement_revision` 1 when a
+    /// placement is recorded, else 0.
+    pub fn created(swarm: SwarmId, created_at: WallMs, created: CreatedRegistration) -> Self {
+        let placement_revision = u64::from(created.placement.is_some());
+        Self {
+            swarm,
+            origin: SwarmOrigin::Created(created),
+            authority: Authority::Kernel,
+            native_mode: NativeMode::Off,
+            mode_revision: 0,
+            driver_epoch: 0,
+            worker_generation: 0,
+            placement_revision,
+            placement: None,
+            transition: None,
+            registration: None,
+            registration_revision: 0,
+            registered_at: created_at,
+            lineage_revision: 0,
+        }
+    }
+
     pub fn is_kernel(&self) -> bool {
         self.authority == Authority::Kernel
+    }
+
+    /// Made by `swarm.create`: the extension's methods refuse it (SPEC §15.12).
+    pub fn is_created(&self) -> bool {
+        matches!(self.origin, SwarmOrigin::Created(_))
     }
 
     /// `native` after a downgrade (SPEC §14.2 managed native Swarm).
@@ -604,10 +663,23 @@ impl AuthorityRecord {
         ]
         .iter()
         .all(|v| *v <= MAX_SAFE_INTEGER);
-        // A kernel Swarm got there through a committed switch.
+        // A registered kernel Swarm got there through a committed switch.
         let kernel_switched = self.authority == Authority::Native || self.mode_revision > 0;
         let transition_open = self.transition.as_ref().is_none_or(|t| t.phase.is_open());
-        ranged && kernel_switched && transition_open
+        let origin = match &self.origin {
+            SwarmOrigin::Registered => kernel_switched,
+            // Kernel from birth and never switched: no switch, no Paseo refs.
+            SwarmOrigin::Created(c) => {
+                self.authority == Authority::Kernel
+                    && self.mode_revision == 0
+                    && self.transition.is_none()
+                    && self.placement.is_none()
+                    && self.registration.is_none()
+                    && self.registration_revision == 0
+                    && (self.placement_revision == 0) == c.placement.is_none()
+            }
+        };
+        ranged && origin && transition_open
     }
 }
 

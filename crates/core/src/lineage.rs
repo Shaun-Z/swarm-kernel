@@ -681,6 +681,9 @@ pub struct PlacementWrite {
 pub struct LifecycleWrite {
     pub swarm: SwarmId,
     pub at: WallMs,
+    /// `swarm.create`: the Swarm this write makes, applied before everything else
+    /// (SPEC §15.5); `swarm` names it and `expected_lineage_revision` is 0.
+    pub create: Option<Box<crate::traits::NewSwarm>>,
     pub expected_lineage_revision: u64,
     /// The new revision: `expected + 1` when lineage state changes, else unchanged.
     pub lineage_revision: u64,
@@ -717,6 +720,7 @@ impl LifecycleWrite {
         Self {
             swarm,
             at,
+            create: None,
             expected_lineage_revision: lineage_revision,
             lineage_revision,
             lineage: Vec::new(),
