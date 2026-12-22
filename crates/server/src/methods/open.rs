@@ -203,8 +203,10 @@ impl<S: Store> Service<S> {
         self.store.rely_on_sessions(relied);
         match self.commit_lifecycle_write(write) {
             // The answer the check would have given (Lead #364): the compare-and-set
-            // when the member's session changed meanwhile, else the ceiling's.
+            // when the member's session changed meanwhile, else the ceiling's. The
+            // members are read again: the session that won may have activated its member.
             Err(e @ (KernelError::Refused(Reason::NotLive) | KernelError::Conflict(_))) => {
+                let members = self.members(&swarm)?.ok_or_else(not_found)?;
                 let unchanged = self
                     .store
                     .current_session(&swarm, &member)?
