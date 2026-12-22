@@ -18,7 +18,7 @@ mod tests {
     const ALICE: &str = "sess_0123456789ABCDEFGHJKMNPQRS";
     /// One of each kind: C0, line feed, DEL, C1 (`CSI` and next line), and the
     /// characters that reorder or hide text.
-    const ACTIVE: [char; 21] = [
+    const ACTIVE: [char; 30] = [
         '\u{1b}',
         '\n',
         '\r',
@@ -26,7 +26,11 @@ mod tests {
         '\u{85}',
         '\u{9b}',
         '\u{ad}',
+        '\u{34f}',
         '\u{61c}',
+        '\u{115f}',
+        '\u{1160}',
+        '\u{17b4}',
         '\u{180e}',
         '\u{200b}',
         '\u{200f}',
@@ -35,11 +39,16 @@ mod tests {
         '\u{2066}',
         '\u{2069}',
         '\u{3164}',
+        '\u{fe00}',
+        '\u{fe0f}',
         '\u{feff}',
+        '\u{ffa0}',
         '\u{fff9}',
         '\u{fffb}',
         '\u{e0001}',
         '\u{e007f}',
+        '\u{1d173}',
+        '\u{e01ef}',
     ];
 
     /// Text of the ledger: `name`, every active character and an ordinary one. Only a
@@ -222,5 +231,74 @@ mod tests {
                 assert!(safe, "{at} {c:?}");
             }
         }
+    }
+
+    /// A refused request file is quoted in the message, and so is a path that it names;
+    /// neither acts on the terminal or adds a line (verifier #425 B1).
+    #[cfg(unix)]
+    #[test]
+    fn messages_about_a_request_file() {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+        let home = std::env::temp_dir().join(format!("skt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&home)
+            .unwrap();
+        let command = |args: &[&str]| {
+            std::process::Command::new(env!("CARGO_BIN_EXE_swarm-kernel"))
+                .arg("--home")
+                .arg(&home)
+                .args(args)
+                .env("XDG_RUNTIME_DIR", &home)
+                .output()
+                .unwrap()
+        };
+        let made = command(&["principal", "create", "--kind", "operator"]);
+        assert!(made.status.success(), "{made:?}");
+        let file = home.join("request.json");
+        let mut body = json!({"format": 1});
+        body[stored("member")] = json!(1);
+        std::fs::write(&file, body.to_string()).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let at = file.to_str().unwrap();
+        let missing = home.join(stored("missing"));
+        for (args, named) in [
+            (vec!["operator", "approve", "--request", at], "member"),
+            (
+                vec!["swarm", "downgrade", "--request", at, "--receipt", "/r"],
+                "member",
+            ),
+            (
+                vec![
+                    "operator",
+                    "approve",
+                    "--request",
+                    missing.to_str().unwrap(),
+                ],
+                "missing",
+            ),
+            (vec!["swarm", missing.to_str().unwrap()], "missing"),
+        ] {
+            let out = command(&args);
+            let text = String::from_utf8(out.stderr).unwrap();
+            assert!(!out.status.success() && text.contains(named), "{text:?}");
+            for c in ACTIVE.iter().filter(|c| **c != '\n') {
+                assert!(!text.contains(*c), "{args:?}: {c:?} in {text:?}");
+            }
+            assert!(text.contains("\\u{202e}"), "{text:?}");
+            if named == "member" {
+                assert_eq!(text.lines().count(), 1, "{text:?}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&home);
+        let path = std::path::PathBuf::from(format!("/nowhere/{}", stored("receipt")));
+        let error = swarm_kernel::home::write_receipt_file(&path, "{}").unwrap_err();
+        assert!(
+            error.starts_with("cannot create the receipt file "),
+            "{error:?}"
+        );
+        assert!(ACTIVE.iter().all(|c| !error.contains(*c)), "{error:?}");
     }
 }

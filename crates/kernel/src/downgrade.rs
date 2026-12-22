@@ -56,7 +56,10 @@ pub fn parse_request(bytes: &[u8]) -> Result<Request, String> {
     };
     const MEMBERS: [&str; 6] = ["format", "operator", "kind", "method", "params", "receipt"];
     if let Some(k) = top.keys().find(|k| !MEMBERS.contains(&k.as_str())) {
-        return Err(format!("request file: unknown member `{k}`"));
+        return Err(format!(
+            "request file: unknown member {}",
+            operator::shown(&[operator::quoted(k)])
+        ));
     }
     if top.get("format") != Some(&json!(1)) {
         return Err("request file: format must be 1".into());
