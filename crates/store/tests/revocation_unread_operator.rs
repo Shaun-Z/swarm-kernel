@@ -1,7 +1,8 @@
 //! H1-4, verifier (Lead #402): a driver whose stored `operator` cannot be read is not
 //! revoked with its operator. While the row is damaged, neither the driver nor a session
 //! credential it issued gets anything through a connection that is already open. After
-//! a repair they work again, until the operator is revoked once more. Without Paseo.
+//! a repair they work again only if the operator is live then: revoking an operator is
+//! meant to take its drivers with it (SPEC §12.2, Lead #429). Without Paseo.
 
 #[cfg(test)]
 mod tests {
@@ -65,8 +66,9 @@ mod tests {
         h.service.revoke_principal(&id).unwrap().0.incomplete
     }
 
-    #[test]
-    fn a_driver_of_an_unreadable_operator_is_refused_until_it_is_repaired() {
+    /// An attached driver and a session credential it issued, both working, and the
+    /// ledger to damage.
+    fn open() -> (H, [Caller; 2], Connection) {
         let mut h = harness();
         let mut driver = h.caller("driver").unwrap().on(ConnectionId(1));
         driver.credential_epoch = Some(1);
@@ -81,21 +83,48 @@ mod tests {
         let open = [driver, alice];
         let db = Connection::open(h.service.store().dir().unwrap().join("ledger.sqlite3")).unwrap();
         db.execute_batch("PRAGMA foreign_keys = OFF").unwrap();
-        let set = |operator: &str| {
-            let sql = "UPDATE principals SET operator = ?2 WHERE principal_id = ?1";
-            assert_eq!(db.execute(sql, [DRV, operator]).unwrap(), 1);
-        };
-        assert_eq!(send(&mut h, &open, "1"), [Ok(()), Ok(())]);
+        assert_eq!(send(&mut h, &open, "sound"), [Ok(()), Ok(())]);
+        (h, open, db)
+    }
 
-        set("garbage");
-        assert!(revoke_operator(&mut h), "the command says so");
-        let refused = ["corrupt_store", "unauthenticated"].map(|e| Err(e.to_owned()));
-        assert_eq!(send(&mut h, &open, "2"), refused);
+    fn set(db: &Connection, operator: &str) {
+        let sql = "UPDATE principals SET operator = ?2 WHERE principal_id = ?1";
+        assert_eq!(db.execute(sql, [DRV, operator]).unwrap(), 1);
+    }
 
-        set(OP);
-        assert_eq!(send(&mut h, &open, "3"), [Ok(()), Ok(())]);
+    fn refused(driver: &str, alice: &str) -> [Result<(), String>; 2] {
+        [driver, alice].map(|e| Err(e.to_owned()))
+    }
+
+    /// The operator was not revoked: the repair brings both back, until it is.
+    #[test]
+    fn a_repair_brings_the_driver_back_under_a_live_operator() {
+        let (mut h, open, db) = open();
+        set(&db, "garbage");
+        let damaged = refused("corrupt_store", "unauthenticated");
+        assert_eq!(send(&mut h, &open, "damaged"), damaged);
+
+        set(&db, OP);
+        assert_eq!(send(&mut h, &open, "repaired"), [Ok(()), Ok(())]);
         assert!(!revoke_operator(&mut h));
-        let refused = ["unauthenticated"; 2].map(|e| Err(e.to_owned()));
-        assert_eq!(send(&mut h, &open, "4"), refused);
+        let gone = refused("unauthenticated", "unauthenticated");
+        assert_eq!(send(&mut h, &open, "revoked"), gone);
+    }
+
+    /// The operator was revoked while the driver could not be read: the command says that
+    /// it is incomplete, and the repair brings neither back.
+    #[test]
+    fn a_repair_brings_nothing_back_under_a_revoked_operator() {
+        let (mut h, open, db) = open();
+        set(&db, "garbage");
+        assert!(revoke_operator(&mut h), "the command says so");
+        let damaged = refused("corrupt_store", "unauthenticated");
+        assert_eq!(send(&mut h, &open, "damaged"), damaged);
+
+        set(&db, OP);
+        let gone = refused("unauthenticated", "unauthenticated");
+        assert_eq!(send(&mut h, &open, "repaired"), gone);
+        assert!(!revoke_operator(&mut h), "again, now complete");
+        assert_eq!(send(&mut h, &open, "again"), gone);
     }
 }
