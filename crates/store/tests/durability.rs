@@ -2193,6 +2193,92 @@ mod tests {
         check_invariants(&path, None);
     }
 
+    /// Rows no kernel writes decode as `Corrupt`, never as a usable record (Lead #141
+    /// item 2): an intent lease with only one of `lease_driver` / `lease_attach_epoch`,
+    /// an `attach_epoch` of 0, a principal without a lease; attachment kinds that an
+    /// attach refuses (`none`, duplicates, more than 8, empty).
+    #[test]
+    fn rows_no_kernel_writes_are_corrupt() {
+        use swarm_kernel_core::ids::{DriverId, IntentId};
+        use swarm_kernel_core::lineage::LifecycleStore;
+        use swarm_kernel_core::traits::{AuthorityStore, StoreError};
+        const I1: &str = "int_0123456789ABCDEFGHJKMNPQRS";
+        let dir = temp_store_dir().unwrap();
+        let _guard = DirGuard(dir.clone());
+        drop(SqliteStore::open(&dir, Arc::new(NoFaults)).unwrap());
+        let path = dir.join("ledger.sqlite3");
+        let expires_at = i64::try_from(NOW + 1_800_000).unwrap();
+        {
+            let c = Connection::open(&path).unwrap();
+            c.execute_batch(&format!(
+                "INSERT INTO swarms VALUES ('{SWARM}', 'prj_0123456789ABCDEFGHJKMNPQRS', 'loc', 'team');
+                 INSERT INTO intents (intent_id, swarm_id, seq, kind, member_id, generation,
+                     origin, launch_digest, prompt_digest, depends_on, replay_key, state,
+                     lease_epoch, outcome_unknown, lease_driver_epoch, lease_idempotent,
+                     issued_at, expires_at, exempt, binding_kind, lease_driver,
+                     lease_attach_epoch)
+                 VALUES ('{I1}', '{SWARM}', 1, 'create', 'alice', 1, 'apply', zeroblob(32),
+                     zeroblob(32), '', 'rk', 'dispatching', 1, 0, 1, 0, {NOW}, {expires_at}, 0,
+                     'paseo', '{DRV}', 3);
+                 INSERT INTO driver_attachments (swarm_id, driver, attach_epoch,
+                     worker_generation, kinds)
+                 VALUES ('{SWARM}', '{DRV}', 1, 1, 'paseo');"
+            ))
+            .unwrap();
+        }
+        let intent_id: IntentId = I1.parse().unwrap();
+        let swarm = SWARM.parse().unwrap();
+        let driver: DriverId = DRV.parse().unwrap();
+        let read_intent = || {
+            let store = SqliteStore::open(&dir, Arc::new(NoFaults)).unwrap();
+            store.intent(&intent_id).map(|i| i.is_some())
+        };
+        let read_attachment = || {
+            let store = SqliteStore::open(&dir, Arc::new(NoFaults)).unwrap();
+            store.attachment(&swarm, &driver).map(|a| a.is_some())
+        };
+        assert_eq!(read_intent(), Ok(true));
+        assert_eq!(read_attachment(), Ok(true));
+        let set = |sql: &str| {
+            Connection::open(&path).unwrap().execute_batch(sql).unwrap();
+        };
+        for (damage, repair) in [
+            (
+                "UPDATE intents SET lease_attach_epoch = NULL",
+                "UPDATE intents SET lease_attach_epoch = 3",
+            ),
+            (
+                "UPDATE intents SET lease_driver = NULL",
+                &format!("UPDATE intents SET lease_driver = '{DRV}'") as &str,
+            ),
+            (
+                "UPDATE intents SET lease_attach_epoch = 0",
+                "UPDATE intents SET lease_attach_epoch = 3",
+            ),
+            (
+                "UPDATE intents SET lease_driver_epoch = NULL, lease_idempotent = NULL",
+                "UPDATE intents SET lease_driver_epoch = 1, lease_idempotent = 0",
+            ),
+        ] {
+            set(damage);
+            assert_eq!(read_intent(), Err(StoreError::Corrupt), "{damage}");
+            set(repair);
+            assert_eq!(read_intent(), Ok(true), "{repair}");
+        }
+        for kinds in ["none", "paseo,paseo", "a,b,c,d,e,f,g,h,i", ""] {
+            set(&format!("UPDATE driver_attachments SET kinds = '{kinds}'"));
+            assert_eq!(
+                read_attachment(),
+                Err(StoreError::Corrupt),
+                "kinds {kinds:?}"
+            );
+        }
+        // `driver_attachments.attach_epoch` 0 cannot be written: the schema's CHECK
+        // refuses it.
+        set("UPDATE driver_attachments SET kinds = 'paseo'");
+        assert_eq!(read_attachment(), Ok(true));
+    }
+
     /// The SQL form of the binding invariant (Lead #168) fails on two current
     /// sessions of one owner with one `(kind, handle)`, across both binding shapes.
     #[test]

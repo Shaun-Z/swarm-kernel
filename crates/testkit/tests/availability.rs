@@ -403,7 +403,7 @@ mod tests {
     /// session or the Driver. A repeat and a good turn pass with an empty bucket.
     #[test]
     fn the_budget_belongs_to_the_member() {
-        let f = creating(fixture());
+        let f = resetting(fixture());
         let mut steps = vec![attach()];
         let mut expected = Vec::new();
         for i in 1..=20 {
@@ -620,12 +620,15 @@ mod tests {
 
     // ------------------------------------------------------------ other causes
 
-    /// An approved launch of `alice` whose create intent the driver holds.
-    fn creating(mut f: Value) -> Value {
-        f["intents"] = json!([{"intent_id": INTENT, "kind": "create", "member_id": "alice",
+    /// An approved launch of `alice` whose reset intent the driver holds. A reset,
+    /// not a create: `alice` has a session, and a create binds only into absence
+    /// (SPEC §15.8).
+    fn resetting(mut f: Value) -> Value {
+        f["intents"] = json!([{"intent_id": INTENT, "kind": "reset", "member_id": "alice",
             "origin": "apply", "replay_key": "rk-alice", "state": "dispatching",
             "lease_epoch": 1, "driver_epoch": 1, "launch_digest": d("bb"),
-            "prompt_digest": d("cc")}]);
+            "prompt_digest": d("cc"),
+            "expected_session": {"session_id": ALICE, "epoch": 1}}]);
         f
     }
 
@@ -634,7 +637,7 @@ mod tests {
     #[test]
     fn a_new_session_starts_by_probing() {
         for state in ["unavailable", "probing"] {
-            let mut f = creating(fixture());
+            let mut f = resetting(fixture());
             f["availability"] = json!({"alice": {"state": state, "reason": "signed_out",
                 "report_id": "turn-1", "since_ms": NOW - MINUTE}});
             run(
@@ -668,7 +671,7 @@ mod tests {
     /// bound.
     #[test]
     fn a_reset_changes_the_record_only_with_its_bind() {
-        let f = creating(fixture());
+        let f = resetting(fixture());
         let bind = |name: &str, extra: Value| {
             let mut p = json!({"swarm_id": SWARM, "member_id": "alice",
                 "binding": {"kind": "paseo", "agent_id": format!("agent-{name}")},
@@ -1234,7 +1237,7 @@ mod tests {
     #[test]
     fn a_report_or_a_new_session_ends_the_probe() {
         run(
-            json!({"fixture": creating(probing()), "steps": [
+            json!({"fixture": resetting(probing()), "steps": [
                 attach(),
                 lease("first"),
                 out("failed", ALICE, "turn-1", Some(0)),

@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use swarm_kernel_core::authority::AuthorityRecord;
 use swarm_kernel_core::authz::{Action, Decision, DenyReason, authorize};
 use swarm_kernel_core::availability::AvailableCause;
+use swarm_kernel_core::binding::EffectDomain;
 use swarm_kernel_core::delivery::{DeliveryState, LossReason};
 use swarm_kernel_core::error::{KernelError, Reason};
 use swarm_kernel_core::ids::{
@@ -44,7 +45,7 @@ use swarm_kernel_proto::wire::{
 };
 
 use super::Outcome;
-use super::intents::{Spec, bump, pin, settle, upsert};
+use super::intents::{Spec, bump, intent_kind, pin, settle, upsert};
 use super::page::{PageBudget, encoded_len};
 use crate::caller::Caller;
 use crate::cursor;
@@ -1436,8 +1437,18 @@ impl<S: Store> Service<S> {
             {
                 continue;
             }
+            // Kind, owner and pin routing (SPEC §15.8).
+            if !self.may_lease_intent(caller, i)? {
+                continue;
+            }
             let mut next = i.clone();
             next.state = IntentState::Dispatching;
+            // The lease may run it: it is pinned to this effect domain (§15.8). A
+            // pinned intent's domain is the same one.
+            next.pin = caller.driver_id().map(|principal| EffectDomain {
+                principal,
+                kind: intent_kind(i),
+            });
             next.lease_epoch = i.lease_epoch.checked_add(1).ok_or(KernelError::Internal)?;
             next.lease = Some(IntentLease {
                 driver_epoch: epoch,
@@ -1561,8 +1572,45 @@ impl<S: Store> Service<S> {
             && intent.lease.is_some_and(|l| {
                 self.issued_to_caller(caller, &swarm, l.principal, l.attach_epoch)
             })
+            // The bind uses the intent's kind, from its pinned domain (SPEC §15.8).
+            && intent_kind(&intent) == p.binding.kind
+            && self.may_act_pinned(caller, &intent)
             && pinned;
         if !current {
+            return Err(refused(Reason::IntentStale));
+        }
+        // A `create` binds only into absence (SPEC §15.8, R2 item 3): a member that has
+        // gained a session since the issue ends the intent by the one rule of §14.7
+        // (it is `dispatching`, so it may have run: `failed` / `superseded` with a
+        // pinned `cleanup`), and the bind is refused.
+        // A terminated generation's epochs are revoked (§14.3): its last session is
+        // not a current session of the member.
+        if intent.kind == IntentKind::Create && previous.as_ref().is_some_and(|s| members.owns(s)) {
+            let mut write = LifecycleWrite::new(swarm, now, record.lineage_revision);
+            let issued = self.store.intent_max_seq(&swarm)?;
+            let mut seq = next_seq(issued)?;
+            let superseded = SettlementReason::Superseded;
+            if self
+                .end_with_cleanup(
+                    &mut write,
+                    &intent,
+                    superseded,
+                    IntentOrigin::Superseded,
+                    &mut seq,
+                )?
+                .is_none()
+            {
+                write.intents.push(upsert(
+                    settle(&intent, IntentState::Cancelled, Some(superseded), now),
+                    &intent,
+                ));
+            }
+            write.audit.push(audit(
+                "intent.superseded",
+                format!("intent {intent_id} kind create member {member} reason member_has_session"),
+            ));
+            self.commit_lifecycle_write(write)?;
+            self.intent_leases.remove(&intent_id);
             return Err(refused(Reason::IntentStale));
         }
         // A `(kind, handle)` is the current binding of at most one session per (Swarm,
@@ -1625,6 +1673,41 @@ impl<S: Store> Service<S> {
             let mut seq = next_seq(self.store.intent_max_seq(&swarm)?)?;
             let same = old == p.binding;
             self.supersede_pinned(&mut write, prev, same, Some(&intent_id), &mut seq, now)?;
+            // A new owner: the old owner archives the old session, unless an archive
+            // of it is already open (SPEC §15.4 "Binds", §15.8).
+            if prev.driver != driver {
+                let old_pin = pin(prev);
+                let archiving =
+                    self.store.open_intents(&swarm)?.iter().any(|i| {
+                        i.kind == IntentKind::Archive && i.expected_session == Some(old_pin)
+                    });
+                if !archiving {
+                    let key = ReplayKey::parse(&format!(
+                        "kernel-archive:{}:{}",
+                        prev.session_id,
+                        prev.epoch.get()
+                    ))
+                    .map_err(internal)?;
+                    let mut spec = Spec::new(IntentKind::Archive, IntentOrigin::Superseded, key);
+                    spec.member = Some(member.clone());
+                    spec.generation = lineage.as_ref().map(|m| m.generation);
+                    spec.expected_session = Some(old_pin);
+                    spec.binding = Some(prev.binding.clone());
+                    spec.exempt = true;
+                    let archive = self.issue(spec, swarm, bump(&mut seq)?, now)?;
+                    write.audit.push(audit(
+                        "intent.issued",
+                        format!(
+                            "intent {} kind archive member {member} session {} owner {} reason owner_changed",
+                            archive.intent_id, prev.session_id, prev.driver
+                        ),
+                    ));
+                    write.intents.push(IntentUpsert {
+                        intent: archive,
+                        expected: None,
+                    });
+                }
+            }
         }
         let mut done = intent.clone();
         done.state = IntentState::Done;

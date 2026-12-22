@@ -11,15 +11,18 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use swarm_kernel_core::authority::{AuthorityRecord, Placement};
+use swarm_kernel_core::binding::{
+    EffectDomain, intent_may_have_run, may_abandon_intent, may_act_on_intent,
+};
 use swarm_kernel_core::error::{KernelError, Reason};
-use swarm_kernel_core::ids::{BindingKind, IntentId, MemberId, ReplayKey, SwarmId};
+use swarm_kernel_core::ids::{BindingKind, DriverId, IntentId, MemberId, ReplayKey, SwarmId};
 use swarm_kernel_core::lineage::{
     Intent, IntentFilter, IntentKind, IntentOrigin, IntentState, IntentUpsert, LaunchDigests,
     LifecycleWrite, LineageState, MAX_INTENTS_PER_SWARM, PlacementWrite, SessionPin,
     SettlementReason, exempt_gate_closed,
 };
 use swarm_kernel_core::policy::Policy;
-use swarm_kernel_core::traits::{MonoMs, SessionRecord, TransitionWrite, WallMs};
+use swarm_kernel_core::traits::{MonoMs, PrincipalRef, SessionRecord, TransitionWrite, WallMs};
 use swarm_kernel_proto::authority::PlacementWire;
 use swarm_kernel_proto::envelope::Method;
 use swarm_kernel_proto::lifecycle::{
@@ -29,7 +32,7 @@ use swarm_kernel_proto::lifecycle::{
     PlanEntryWire, ResolveAction,
 };
 use swarm_kernel_proto::text::Str;
-use swarm_kernel_proto::wire::{PolicyCommitParams, SessionRef};
+use swarm_kernel_proto::wire::{DriverBinding, PolicyCommitParams, SessionRef};
 
 use super::Outcome;
 use super::lifecycle::{after, digest_bytes, intent_wire, next_seq, refused, replay_in_use, uint};
@@ -63,6 +66,12 @@ pub(super) struct Spec {
     pub depends_on: Vec<IntentId>,
     pub replay_key: ReplayKey,
     pub exempt: bool,
+    /// The intent's `binding_kind` (SPEC §15.8); `None` takes the kind of `binding`,
+    /// else `paseo` (every 0.3 binding).
+    pub binding_kind: Option<BindingKind>,
+    /// A routing pin set at issue: a `cleanup` carries the pin of the intent it
+    /// cleans up (§15.8).
+    pub pin: Option<EffectDomain>,
 }
 
 impl Spec {
@@ -81,6 +90,8 @@ impl Spec {
             depends_on: Vec::new(),
             replay_key,
             exempt: false,
+            binding_kind: None,
+            pin: None,
         }
     }
 }
@@ -209,6 +220,17 @@ impl<S: Store> Service<S> {
         if !write.intents.is_empty() {
             self.cascade_dependencies(&mut write)?;
         }
+        // The pin ends when the intent is proven not to have run (SPEC §15.8 "Proven no
+        // effect"). A `cleanup`'s pin is a routing rule and stays.
+        for u in &mut write.intents {
+            let i = &mut u.intent;
+            if i.kind != IntentKind::Cleanup
+                && !i.state.is_terminal()
+                && !intent_may_have_run(i.state, i.outcome_unknown)
+            {
+                i.pin = None;
+            }
+        }
         let wake = write
             .intents
             .iter()
@@ -297,6 +319,18 @@ impl<S: Store> Service<S> {
         now: WallMs,
     ) -> Result<Intent, KernelError> {
         let kind = spec.kind;
+        let binding_kind = match spec.binding_kind {
+            Some(k) => k,
+            None => match &spec.binding {
+                Some(b) => {
+                    serde_json::from_slice::<DriverBinding>(b)
+                        .map_err(|_| KernelError::Internal)?
+                        .kind
+                }
+                // Every 0.3 binding has kind `paseo` (Lead #119 Q1).
+                None => BindingKind::paseo(),
+            },
+        };
         Ok(Intent {
             intent_id: self.new_intent_id()?,
             swarm,
@@ -317,10 +351,8 @@ impl<S: Store> Service<S> {
             lease_epoch: 0,
             outcome_unknown: false,
             lease: None,
-            // Every 0.3 binding has kind `paseo` (Lead #119 Q1); the 0.4 kind source
-            // comes with H1-2e.
-            binding_kind: Some(BindingKind::paseo()),
-            pin: None,
+            binding_kind: Some(binding_kind),
+            pin: spec.pin,
             issued_at: now,
             expires_at: after(now, kind.ttl_ms()),
             settled_at: None,
@@ -364,6 +396,10 @@ impl<S: Store> Service<S> {
         spec.member = i.member.clone();
         spec.generation = i.generation;
         spec.exempt = true;
+        // Only the driver and kind that may have acted know the native object under
+        // the `replay_key` (SPEC §15.8): the cleanup is pinned there.
+        spec.binding_kind = Some(intent_kind(i));
+        spec.pin = effect_domain(i);
         let cleanup = self.issue(spec, write.swarm, bump(seq)?, write.at)?;
         let id = cleanup.intent_id;
         write.intents.push(IntentUpsert {
@@ -543,6 +579,28 @@ impl<S: Store> Service<S> {
         let now = self.now();
         // The terminal rule (§7.1): a repeat of the outcome that settled it answers
         // with its state; anything else on a terminal intent is `conflict`.
+        // An abandoned intent's last lessee reporting on its last lease meets the
+        // terminal rule whatever the outcome, with an audit event: the report may be
+        // evidence of a native effect (SPEC §15.8 "abandon", R4 precedence).
+        if i.reason == Some(SettlementReason::Abandoned)
+            && p.lease_epoch.get() == i.lease_epoch
+            && i.lease.is_some_and(|l| l.principal == caller.driver_id())
+        {
+            let mut write = LifecycleWrite::new(i.swarm, now, record.lineage_revision);
+            write.audit.push(audit(
+                "intent.report_after_abandon",
+                format!(
+                    "intent {} kind {} lease_epoch {} outcome {} by {}",
+                    i.intent_id,
+                    i.kind,
+                    i.lease_epoch,
+                    outcome_name(&p.outcome),
+                    Self::who(caller)
+                ),
+            ));
+            self.commit_lifecycle_write(write)?;
+            return Err(KernelError::Conflict("the intent was abandoned"));
+        }
         if i.state.is_terminal() && p.lease_epoch.get() == i.lease_epoch {
             let repeat = match (&p.outcome, i.state) {
                 (IntentOutcomeWire::Done { .. }, IntentState::Done) => true,
@@ -565,9 +623,12 @@ impl<S: Store> Service<S> {
         if p.lease_epoch.get() != i.lease_epoch || i.state != IntentState::Dispatching {
             return Err(KernelError::StaleLease);
         }
+        // Issued to this attachment, which still declares the intent's kind (a reattach
+        // that dropped the kind lapsed the lease, SPEC §15.4 "Kinds").
         if !i
             .lease
             .is_some_and(|l| self.issued_to_caller(caller, &i.swarm, l.principal, l.attach_epoch))
+            || !self.may_act_pinned(caller, &i)
         {
             return Err(refused(Reason::EpochAdvanced));
         }
@@ -677,7 +738,11 @@ impl<S: Store> Service<S> {
             if self.check_attached(caller, &record).is_err() {
                 continue;
             }
+            // Evidence counts only from the pinned principal's current attachment that
+            // declares the kind (SPEC §15.4 "Who may give evidence", §15.8), whatever
+            // `attach_epoch` leased it; an unpinned intent that may have run takes none.
             let live = i.lease_epoch == e.lease_epoch.get()
+                && self.may_act_pinned(caller, &i)
                 && match i.state {
                     IntentState::Dispatching => i.lease.is_some_and(|l| {
                         self.issued_to_caller(caller, &i.swarm, l.principal, l.attach_epoch)
@@ -775,13 +840,24 @@ impl<S: Store> Service<S> {
         if let Some(result) = self.replay(&key, &digest)? {
             return Ok((result, Vec::new()));
         }
-        if i.state != IntentState::Uncertain {
+        // `abandon` accepts every non-terminal intent; `retry` only an `uncertain` one
+        // (SPEC §15.8).
+        let open = match p.action {
+            ResolveAction::Abandon => may_abandon_intent(i.state),
+            ResolveAction::Retry => i.state == IntentState::Uncertain,
+        };
+        if !open {
             return Err(refused(Reason::IntentClosed));
         }
         let now = self.now();
         let accept = p.accept_duplicate == Some(true);
         let next = match p.action {
-            ResolveAction::Abandon => settle(&i, IntentState::Failed, None, now),
+            ResolveAction::Abandon => settle(
+                &i,
+                IntentState::Failed,
+                Some(SettlementReason::Abandoned),
+                now,
+            ),
             ResolveAction::Retry => {
                 let idempotent = i.lease.is_some_and(|l| l.idempotent);
                 if !idempotent && !accept {
@@ -811,10 +887,101 @@ impl<S: Store> Service<S> {
                 }
             ),
         ));
+        if p.action == ResolveAction::Abandon {
+            let ran = intent_may_have_run(i.state, i.outcome_unknown);
+            let domain = i.pin.as_ref().map_or_else(
+                || "none".to_owned(),
+                |d| format!("{} {}", d.principal, d.kind),
+            );
+            write.audit.push(audit(
+                "intent.abandoned",
+                format!(
+                    "intent {} kind {} member {} domain {domain} may_have_run {ran}{} by {operator}",
+                    i.intent_id,
+                    i.kind,
+                    i.member.as_ref().map_or("-", |m| m.as_str()),
+                    if ran {
+                        " operator accepts a possible native leftover or duplicate"
+                    } else {
+                        ""
+                    }
+                ),
+            ));
+        }
         write.intents.push(upsert(next, &i));
         write.operation = Some(self.operation(key, digest, &result)?);
         self.commit_lifecycle_write(write)?;
+        // Its open lease, if any, closes with it.
+        self.intent_leases.remove(&i.intent_id);
         Ok((result, Vec::new()))
+    }
+
+    // ------------------------------------------------------------ routing (§15.8)
+
+    /// Whether `caller` may act on `i` under its pin (SPEC §15.8): its attachment
+    /// declares the intent's kind, and a pinned intent stays with its principal and
+    /// kind. An intent that may have run without a recorded pin takes no one.
+    pub(crate) fn may_act_pinned(&self, caller: &Caller, i: &Intent) -> bool {
+        let Some(driver) = caller.driver_id() else {
+            return false;
+        };
+        let Some(a) = self.attachments.get(&i.swarm, &driver) else {
+            return false;
+        };
+        may_act_on_intent(
+            intent_may_have_run(i.state, i.outcome_unknown),
+            i.pin.as_ref(),
+            &intent_kind(i),
+            &driver,
+            &a.kinds,
+        )
+    }
+
+    /// Whether `caller` may lease the `pending` intent `i` (SPEC §15.8 routing): the
+    /// pin rule, then by kind. `archive` goes only to the owner of the session it
+    /// names; `reset` only to the expected session's owner while that owner is a live
+    /// principal and the kinds match; `cleanup` only where its pin says; `create` and
+    /// the extension's kinds to any attachment that declared the kind.
+    pub(crate) fn may_lease_intent(
+        &self,
+        caller: &Caller,
+        i: &Intent,
+    ) -> Result<bool, KernelError> {
+        if !self.may_act_pinned(caller, i) {
+            return Ok(false);
+        }
+        let Some(driver) = caller.driver_id() else {
+            return Ok(false);
+        };
+        let named = |pin: Option<SessionPin>| -> Result<Option<SessionRecord>, KernelError> {
+            let Some(pin) = pin else {
+                return Ok(None);
+            };
+            Ok(self
+                .store
+                .session(&pin.session_id)?
+                .filter(|s| s.swarm == i.swarm && s.epoch.get() == pin.epoch))
+        };
+        Ok(match i.kind {
+            IntentKind::Archive => named(i.expected_session)?.is_some_and(|s| s.driver == driver),
+            IntentKind::Reset => match named(i.expected_session)? {
+                Some(s) if self.principal_live(s.driver) && session_kind(&s)? == intent_kind(i) => {
+                    s.driver == driver
+                }
+                _ => true,
+            },
+            // The pin (checked above) is the cleanup's whole routing rule.
+            _ => true,
+        })
+    }
+
+    /// Whether `driver` is not a stored, revoked principal. An unstored principal
+    /// is an in-process caller, which the credential check also lets through.
+    pub(crate) fn principal_live(&self, driver: DriverId) -> bool {
+        !matches!(
+            self.store.principal(&PrincipalRef::Driver(driver)),
+            Ok(Some(p)) if p.revoked
+        )
     }
 
     // ------------------------------------------------------------ intent.list
@@ -1353,5 +1520,39 @@ impl<S: Store> Service<S> {
             ));
         }
         Ok(())
+    }
+}
+
+/// The `binding_kind` of an intent; one issued before the store kept it is `paseo`
+/// (every 0.3 binding).
+pub(crate) fn intent_kind(i: &Intent) -> BindingKind {
+    i.binding_kind.clone().unwrap_or_else(BindingKind::paseo)
+}
+
+/// The effect domain an intent may have acted in (SPEC §15.8): its pin, else the
+/// principal of its last lease with its kind.
+pub(crate) fn effect_domain(i: &Intent) -> Option<EffectDomain> {
+    i.pin.clone().or_else(|| {
+        i.lease
+            .and_then(|l| l.principal)
+            .map(|principal| EffectDomain {
+                principal,
+                kind: intent_kind(i),
+            })
+    })
+}
+
+/// The kind of a stored session's binding.
+pub(crate) fn session_kind(s: &SessionRecord) -> Result<BindingKind, KernelError> {
+    Ok(serde_json::from_slice::<DriverBinding>(&s.binding)
+        .map_err(|_| KernelError::CorruptStore)?
+        .kind)
+}
+
+fn outcome_name(o: &IntentOutcomeWire) -> &'static str {
+    match o {
+        IntentOutcomeWire::Done { .. } => "done",
+        IntentOutcomeWire::Refused { .. } => "refused",
+        IntentOutcomeWire::Uncertain {} => "uncertain",
     }
 }

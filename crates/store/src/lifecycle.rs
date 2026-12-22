@@ -357,14 +357,28 @@ fn intent_from(r: &Row<'_>) -> rusqlite::Result<Result<Intent, StoreError>> {
             (None, None) => None,
             _ => return Err(corrupt()),
         };
+        // The leasing principal and its `attach_epoch` come together (both absent on
+        // a lease from before store version 14), only with a lease, and an
+        // `attach_epoch` is never 0 (Lead #141 item 2).
+        let leased_by = match (d.1.as_deref(), d.2) {
+            (Some(principal), Some(epoch)) => {
+                let epoch = uint(epoch)?;
+                if epoch == 0 {
+                    return Err(corrupt());
+                }
+                Some((parse::<DriverId>(principal)?, epoch))
+            }
+            (None, None) => None,
+            _ => return Err(corrupt()),
+        };
         let lease = match (c.2, c.3) {
             (Some(e), Some(idempotent)) => Some(IntentLease {
                 driver_epoch: uint(e)?,
                 idempotent,
-                principal: d.1.as_deref().map(parse::<DriverId>).transpose()?,
-                attach_epoch: d.2.map(uint).transpose()?,
+                principal: leased_by.map(|(p, _)| p),
+                attach_epoch: leased_by.map(|(_, e)| e),
             }),
-            (None, None) => None,
+            (None, None) if leased_by.is_none() => None,
             _ => return Err(corrupt()),
         };
         let kind = |t: &str| BindingKind::parse(t).map_err(|_| corrupt());

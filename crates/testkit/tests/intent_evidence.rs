@@ -509,11 +509,12 @@ mod tests {
         );
     }
 
-    /// After a restart the new Driver principal settles what it inherits. (H1-2e pins
-    /// an intent that may have run to the principal that leased it, SPEC §15.8; this
-    /// case changes then.)
+    /// After a restart the intent stays pinned to the principal that leased it (SPEC
+    /// §15.8 "Unknown outcomes never cross domains", which replaces §14.7's "the
+    /// attached Driver settles what it inherits"): another principal that attaches
+    /// has its evidence ignored, and the pinned principal settles it on its return.
     #[test]
-    fn another_driver_settles_what_it_inherits() {
+    fn only_the_pinned_driver_settles_after_a_restart() {
         run(
             "restarted",
             &fixture(json!([intent(I1, "archive")])),
@@ -522,12 +523,15 @@ mod tests {
                 lease("lease", "w", "driver_a"),
                 {"name": "restart", "restart": true},
                 attach("takeover", "x", "driver_b", 2),
-                evidence("reconcile", "x", "driver_b", &[(I1, 1, "done")])
+                evidence("reconcile", "x", "driver_b", &[(I1, 1, "done")]),
+                attach("back", "w2", "driver_a", 1),
+                evidence("settles", "w2", "driver_a", &[(I1, 1, "done")])
             ]),
             &json!({
                 "step_expectations": [
                     {"name": "lease", "result_fields": {"intents.0.intent_id": I1}},
-                    {"name": "takeover", "result_fields": {"driver_epoch": 2}}],
+                    {"name": "takeover", "result_fields": {"driver_epoch": 2}},
+                    {"name": "reconcile", "result": {"resolved": [], "stale_sessions": []}}],
                 "intent_counts": {"done": 1},
                 "audit_counts": {"intent.lapsed": 1, "intent.reconcile": 1}
             }),

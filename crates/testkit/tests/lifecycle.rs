@@ -48,6 +48,15 @@ mod tests {
     /// `alice` and `bob` as workers, all bound by `driver_a` (which declares
     /// `lifecycle`), automatic approval for `codex` up to depth 2, and one queued
     /// message alice → bob.
+    /// `f` without `member`'s fixture session: a `create` binds only into absence
+    /// (SPEC §15.8), so a create intent's member must have no current session.
+    fn without_session(mut f: Value, member: &str) -> Value {
+        if let Some(sessions) = f.get_mut("sessions").and_then(Value::as_array_mut) {
+            sessions.retain(|s| s.get("member_id").and_then(Value::as_str) != Some(member));
+        }
+        f
+    }
+
     fn fixture() -> Value {
         json!({
             "policy": {
@@ -841,7 +850,7 @@ mod tests {
     /// approved launch as generation 0 (§14.8; verifier #1222).
     #[test]
     fn a_configured_members_bind_records_its_approved_launch_as_generation_zero() {
-        let mut f = fixture();
+        let mut f = without_session(fixture(), "alice");
         f["intents"] = json!([{"intent_id": INTENT, "kind": "create", "member_id": "alice",
             "origin": "apply", "replay_key": "rk-alice", "state": "dispatching", "lease_epoch": 1,
             "driver_epoch": 1, "launch_digest": d("bb"), "prompt_digest": d("cc")}]);
@@ -854,7 +863,9 @@ mod tests {
                         "operation_id": "op-bind", "intent_id": INTENT}}
             ]}),
             json!({
-                "step_expectations": [{"name": "bind", "result_has": ["session", "revoked"]}],
+                // A create binds only into absence (SPEC §15.8): nothing to revoke.
+                "step_expectations": [{"name": "bind", "result_has": ["session"],
+                    "result_absent": ["revoked"]}],
                 "approved_launch": {"alice": {"generation": 0, "launch_digest": d("bb"), "prompt_digest": d("cc")}},
                 "intents_of": {"alice": [{"kind": "create", "state": "done"}]},
                 "authority": {SWARM: {"lineage_revision": 0}}
@@ -1081,9 +1092,12 @@ mod tests {
     #[test]
     fn reset_reuses_the_approved_launch_and_placement_change_issues_rebinds() {
         let mut f = fixture();
-        f["intents"] = json!([{"intent_id": INTENT, "kind": "create", "member_id": "alice",
+        // A reset of alice's session, not a create: a create binds only into
+        // absence (SPEC §15.8).
+        f["intents"] = json!([{"intent_id": INTENT, "kind": "reset", "member_id": "alice",
             "origin": "apply", "replay_key": "rk-alice", "state": "dispatching", "lease_epoch": 1,
-            "driver_epoch": 1, "launch_digest": d("bb"), "prompt_digest": d("cc")}]);
+            "driver_epoch": 1, "launch_digest": d("bb"), "prompt_digest": d("cc"),
+            "expected_session": {"session_id": ALICE, "epoch": 1}}]);
         let reset = |op: &str, member: &str, replay: &str, session: Option<Value>| {
             let mut p = json!({"swarm_id": SWARM, "member_id": member, "replay_key": replay, "operation_id": op});
             match session {
@@ -1137,7 +1151,7 @@ mod tests {
                     {"name": "pc", "result_fields": {"placement_revision": 1}, "result_has": ["intents"]}
                 ],
                 "intents_of": {
-                    "alice": [{"kind": "create", "state": "done"},
+                    "alice": [{"kind": "reset", "state": "done", "origin": "apply"},
                         {"kind": "reset", "state": "done", "origin": "reset", "lease_epoch": 1}],
                     "bob": [{"kind": "rebind", "state": "pending", "origin": "placement"}]
                 },
@@ -1329,7 +1343,7 @@ mod tests {
     /// the gate (Lead rulings #1510, #1516).
     #[test]
     fn the_exempt_gate_closes_additions_and_counted_intents_at_512() {
-        let mut f = with_lineage(fixture());
+        let mut f = with_lineage(without_session(fixture(), "alice"));
         let intents = f["intents"].as_array_mut().unwrap();
         intents.push(
             json!({"intent_id": I1, "kind": "create", "member_id": "alice",

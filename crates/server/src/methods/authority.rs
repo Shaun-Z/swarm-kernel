@@ -774,9 +774,15 @@ impl<S: Store> Service<S> {
             return Err(refused(Reason::OperationConflict));
         }
         // Both shapes until H1-7 (Lead #119 Q1): 0.3 names the mode revision and
-        // declares kind `paseo`; 0.4 declares its kinds and names no revision.
+        // declares kind `paseo` (SPEC §14.2); 0.4 declares its kinds and names no
+        // revision (§15.4). The shapes are exclusive (Lead #160 item 4).
         let kinds: Vec<BindingKind> = match (&p.binding_kinds, &p.expected_mode_revision) {
-            (Some(kinds), _) => kinds.iter().map(|k| k.0.clone()).collect(),
+            (Some(_), Some(_)) => {
+                return Err(KernelError::InvalidParams(
+                    "binding_kinds and expected_mode_revision are exclusive".into(),
+                ));
+            }
+            (Some(kinds), None) => kinds.iter().map(|k| k.0.clone()).collect(),
             (None, Some(_)) => vec![BindingKind::paseo()],
             (None, None) => {
                 return Err(KernelError::InvalidParams(

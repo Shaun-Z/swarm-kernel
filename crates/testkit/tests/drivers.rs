@@ -225,8 +225,9 @@ fn sessions_of_an_undeclared_kind_wait_for_their_owner() {
     );
 }
 
-/// `binding_kinds` holds 1–8 distinct kinds, never `none`; an attach names either
-/// the 0.4 kinds or the 0.3 mode revision. A refused attach stores nothing.
+/// `binding_kinds` holds 1–8 distinct kinds, never `none`; an attach names exactly
+/// one of the 0.4 kinds and the 0.3 mode revision (Lead #160 item 4). A refused
+/// attach stores nothing.
 #[test]
 fn attach_kinds_are_checked_before_anything_is_written() {
     let nine: Vec<String> = (0..9).map(|i| format!("k{i}")).collect();
@@ -241,14 +242,21 @@ fn attach_kinds_are_checked_before_anything_is_written() {
         steps.push(attach_kinds(name, "x", "driver_b", 1, kinds));
     }
     steps.push(
+        json!({"name": "both", "connection": "x", "caller": "driver_b",
+        "method": "driver.attach", "params": {"swarm_id": SWARM, "worker_generation": 1,
+            "binding_kinds": ["paseo"], "expected_mode_revision": 1, "operation_id": "op-both"}}),
+    );
+    steps.push(
         json!({"name": "neither", "connection": "x", "caller": "driver_b",
         "method": "driver.attach", "params": {"swarm_id": SWARM, "worker_generation": 1,
             "operation_id": "op-neither"}}),
     );
-    let refused: Vec<Value> = ["empty", "none", "twice", "nine", "pattern", "neither"]
-        .iter()
-        .map(|n| json!({"name": n, "error_code": "invalid_params"}))
-        .collect();
+    let refused: Vec<Value> = [
+        "empty", "none", "twice", "nine", "pattern", "both", "neither",
+    ]
+    .iter()
+    .map(|n| json!({"name": n, "error_code": "invalid_params"}))
+    .collect();
     run(
         json!({"fixture": fixture(), "steps": steps}),
         json!({
@@ -268,10 +276,13 @@ fn attach_kinds_are_checked_before_anything_is_written() {
 #[test]
 fn bind_checks_the_declared_kind_and_the_owners_handles() {
     let mut f = fixture();
-    f["intents"] = json!([{"intent_id": INTENT, "kind": "create", "member_id": "alice",
+    // A reset of alice's session, not a create: a create binds only into absence
+    // (SPEC §15.8).
+    f["intents"] = json!([{"intent_id": INTENT, "kind": "reset", "member_id": "alice",
         "origin": "apply", "replay_key": "rk-alice", "state": "pending",
         "launch_digest": format!("sha256:{}", "11".repeat(32)),
-        "prompt_digest": format!("sha256:{}", "22".repeat(32))}]);
+        "prompt_digest": format!("sha256:{}", "22".repeat(32)),
+        "expected_session": {"session_id": S_ALICE, "epoch": 1}}]);
     let bind = |name: &str, binding: Value| {
         json!({"name": name, "connection": "w", "caller": "driver_a", "method": "session.bind",
             "params": {"swarm_id": SWARM, "member_id": "alice", "binding": binding,
@@ -448,8 +459,11 @@ fn a_bind_after_an_end_continues_the_epochs() {
         }),
     );
     let mut f = fixture();
+    // The intent is routed by its binding kind (SPEC §15.8): this one binds
+    // `acme.chat`.
     f["intents"] = json!([{"intent_id": INTENT, "kind": "create", "member_id": "alice",
         "origin": "apply", "replay_key": "rk-alice", "state": "pending",
+        "binding_kind": "acme.chat",
         "launch_digest": format!("sha256:{}", "11".repeat(32)),
         "prompt_digest": format!("sha256:{}", "22".repeat(32))}]);
     run(

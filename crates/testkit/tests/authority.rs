@@ -23,6 +23,15 @@ fn create_intent(driver_epoch: u64) -> Value {
         "prompt_digest": format!("sha256:{}", "22".repeat(32))}])
 }
 
+/// `f` without `member`'s fixture session: a `create` binds only into absence
+/// (SPEC §15.8), so a create intent's member must have no current session.
+fn without_session(mut f: Value, member: &str) -> Value {
+    if let Some(sessions) = f.get_mut("sessions").and_then(Value::as_array_mut) {
+        sessions.retain(|s| s.get("member_id").and_then(Value::as_str) != Some(member));
+    }
+    f
+}
+
 fn run(input: Value, expected: Value) {
     let v = Vector {
         path: "inline.json".into(),
@@ -256,7 +265,7 @@ fn operation_lookup_committed_absent_and_pre_v6() {
 
 #[test]
 fn attach_worker_generations_epochs_and_audit() {
-    let f = with(fixture(), "authority", kernel(1));
+    let f = with(without_session(fixture(), "alice"), "authority", kernel(1));
     // A kernel Swarm binds only by completing a leased create intent (SPEC §14.3).
     // It is leased under the final attachment: a lease of another `driver_epoch`
     // lapses when the attachment changes (§14.7 revocation).
@@ -347,7 +356,7 @@ fn attach_gates_native_managed_and_transitions() {
 
 #[test]
 fn attached_only_methods_and_supersede() {
-    let f = with(fixture(), "authority", kernel(1));
+    let f = with(without_session(fixture(), "alice"), "authority", kernel(1));
     let f = with(f, "intents", create_intent(1));
     let bind = |name: &str, conn: &str| {
         json!({"name": name, "connection": conn, "caller": "driver_a", "method": "session.bind",

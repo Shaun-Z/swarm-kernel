@@ -323,8 +323,8 @@
     "lineage_state": { "x-since": "0.3", "enum": ["admitted", "active", "terminated"] },
     "settlement_reason": {
       "x-since": "0.3",
-      "description": "Reasons the kernel records when it settles deliveries or intents (SPEC §14.13).",
-      "enum": ["member_terminated", "switch_abandoned", "downgraded", "superseded", "expired", "never_bound", "dependency_failed"]
+      "description": "Reasons the kernel records when it settles deliveries or intents (SPEC §14.13). abandoned (an intent.resolve abandon, §15.8) and owner_changed (a stranded delivery, §15.9) are added in 0.4; a 0.3 kernel never sends them.",
+      "enum": ["member_terminated", "switch_abandoned", "downgraded", "superseded", "expired", "never_bound", "dependency_failed", "abandoned", "owner_changed"]
     },
     "handback_id": {
       "x-since": "0.3",
