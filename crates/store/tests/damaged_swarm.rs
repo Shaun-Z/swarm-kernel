@@ -813,6 +813,32 @@ mod tests {
         }
     }
 
+    /// Its own session row does not keep it alive either, before and after the mark.
+    #[test]
+    fn a_credential_is_revoked_beside_its_damaged_session() {
+        for (set, marks) in [("binding = x'7b'", false), ("driver = 'x'", true)] {
+            for marked in [false, true] {
+                let mut h = harness();
+                let bob = session(BAD, "bob");
+                let sql = format!("UPDATE sessions SET {set} WHERE session_id = '{bob}'");
+                raw(&h).execute(&sql, []).unwrap();
+                if marked {
+                    lease(&mut h, 9);
+                    assert!(!h.service.is_served(&BAD.parse().unwrap()));
+                }
+                let by_session = json!({"swarm_id": BAD,
+                    "session": {"session_id": bob, "epoch": 1}});
+                let r = call(&mut h, "driver", "session.credential.revoke", &by_session);
+                assert_eq!(r.code(), marks.then_some("corrupt_store"), "{set}");
+                if marks {
+                    assert!(!h.service.is_served(&BAD.parse().unwrap()));
+                }
+                let r = call(&mut h, "operator", "session.credential.revoke", &by_session);
+                assert_eq!(ok(&r)["revoked"].as_array().unwrap().is_empty(), !marks);
+            }
+        }
+    }
+
     /// `session.end` and the operator's `member.terminate` pass the mark. They still
     /// need the records they change, so the damage here is in a row they do not read.
     #[test]

@@ -358,7 +358,10 @@ impl<S: Store> Service<S> {
                     .credential(&id.0)?
                     .filter(|c| c.swarm == swarm)
                     .ok_or_else(not_found)?;
-                self.revoker_owns(caller, &swarm, &credential.session, None)?;
+                // The operator needs nothing but the credential itself.
+                if caller.driver_id().is_some() {
+                    self.revoker_owns(caller, &swarm, &credential.session, None)?;
+                }
                 Revoke::One(credential.credential_id)
             }
             (None, Some(reference)) => {
@@ -394,7 +397,9 @@ impl<S: Store> Service<S> {
     }
 
     /// The session exists in `swarm` (at `epoch`, when named) and, for a driver, the
-    /// caller owns it; otherwise `not_found`.
+    /// caller owns it; otherwise `not_found`. Only these columns count: a revocation
+    /// takes power away, so nothing else in a damaged row stops it. One of them that
+    /// cannot be read is `corrupt_store`, unless another already says `not_found`.
     fn revoker_owns(
         &self,
         caller: &Caller,
@@ -402,15 +407,20 @@ impl<S: Store> Service<S> {
         session: &swarm_kernel_core::ids::SessionId,
         epoch: Option<u64>,
     ) -> Result<(), KernelError> {
-        let found = self.store.session(session)?.filter(|s| {
-            s.swarm == *swarm
-                && epoch.is_none_or(|e| s.epoch.get() == e)
-                && caller.driver_id().is_none_or(|d| s.owner.is_driver(d))
-        });
-        if found.is_some() {
-            Ok(())
-        } else {
+        let key = self.store.session_key(session)?.ok_or_else(not_found)?;
+        let checks = [
+            key.swarm.map(|s| s == *swarm),
+            epoch.map_or(Some(true), |e| key.epoch.map(|k| k.get() == e)),
+            caller
+                .driver_id()
+                .map_or(Some(true), |d| key.owner.map(|o| o.is_driver(d))),
+        ];
+        if checks.contains(&Some(false)) {
             Err(not_found())
+        } else if checks.contains(&None) {
+            Err(KernelError::CorruptStore)
+        } else {
+            Ok(())
         }
     }
 }

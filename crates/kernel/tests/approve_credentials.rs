@@ -75,14 +75,15 @@ mod tests {
         let mut lines: Vec<&str> = shown.lines().collect();
         let digest = lines.pop().unwrap();
         assert!(digest.starts_with("  request digest: sha256:"), "{digest}");
-        let (head, facts) = lines.split_at(6);
+        let issues = r.method.as_str() != "session.open" || r.params.contains_key("credential");
+        let (head, facts) = lines.split_at(if issues { 6 } else { 5 });
         let method = format!("  method:         {}", r.method.as_str());
         let id = format!("  operation_id:   {}", r.params["operation_id"]);
         let op = format!("  operator:       {OP}");
-        assert_eq!(
-            head,
-            [HEAD, &op, "  kind:           operation", &method, &id, ACTS]
-        );
+        let mut want = vec![HEAD, &op, "  kind:           operation", &method, &id];
+        want.extend(issues.then_some(ACTS));
+        assert_eq!(head, want);
+        assert_eq!(shown.contains("Whoever"), issues);
         facts.iter().map(|l| (*l).to_owned()).collect()
     }
 

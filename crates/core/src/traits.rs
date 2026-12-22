@@ -486,6 +486,15 @@ pub struct PolicyRecord {
     pub committed_at: WallMs,
 }
 
+/// Whose a stored session is, whatever the rest of its row holds. `None` stands for a
+/// value that cannot be read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SessionKey {
+    pub swarm: Option<SwarmId>,
+    pub epoch: Option<Epoch>,
+    pub owner: Option<crate::binding::SessionOwner>,
+}
+
 /// A bound member session. Sessions of earlier epochs stay readable so a stale
 /// reference gets `conflict` rather than `not_found` (SPEC §7.1).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -553,6 +562,9 @@ pub trait ControlStore {
     ) -> Result<(), StoreError>;
 
     fn session(&self, id: &SessionId) -> Result<Option<SessionRecord>, StoreError>;
+    /// Whose the session `id` is. Only for what takes power away: a damaged row must not
+    /// keep its credentials alive (SPEC §15.3 "Revocation").
+    fn session_key(&self, id: &SessionId) -> Result<Option<SessionKey>, StoreError>;
     /// The current session of `member` in `swarm`: its highest-epoch session, unless
     /// that one has ended (SPEC §15.4 "A session ends").
     fn current_session(

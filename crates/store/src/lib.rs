@@ -66,8 +66,8 @@ use swarm_kernel_core::traits::{
     Admission, AdmitOutcome, AuditEvent, ControlStore, DeliveryRecord, FaultInjector,
     LEFT_PRINCIPALS_LISTED, LedgerStore, MessageStore, ORPHANED_SWARMS_LISTED, OperationKey,
     OperationRecord, OutboxStore, PolicyRecord, PrincipalRecord, PrincipalRef, PrincipalStore,
-    PruneReport, Revocation, SessionEnded, SessionRecord, StoreError, StoredMessage, SwarmRecord,
-    TransitionWrite, WallMs,
+    PruneReport, Revocation, SessionEnded, SessionKey, SessionRecord, StoreError, StoredMessage,
+    SwarmRecord, TransitionWrite, WallMs,
 };
 
 use codec::{Row, corrupt, int, parse, principal, sql_err, uint};
@@ -2001,6 +2001,36 @@ impl ControlStore for SqliteStore {
                 .transpose()
             },
         )?;
+        self.count_rows(usize::from(row.is_some()));
+        Ok(row)
+    }
+
+    fn session_key(&self, id: &SessionId) -> Result<Option<SessionKey>, StoreError> {
+        let row = self.read(|c| {
+            c.query_row(
+                "SELECT swarm_id, epoch, driver FROM sessions WHERE session_id = ?1",
+                [id.to_string()],
+                |r| {
+                    let swarm: Option<String> = r.get(0).ok();
+                    let epoch: Option<i64> = r.get(1).ok();
+                    let owner: Option<String> = r.get(2).ok();
+                    Ok(SessionKey {
+                        swarm: swarm.and_then(|s| s.parse().ok()),
+                        epoch: epoch
+                            .and_then(|e| u64::try_from(e).ok())
+                            .and_then(|e| swarm_kernel_core::ids::Epoch::new(e).ok()),
+                        owner: owner.and_then(|o| SessionOwner::parse(&o)),
+                    })
+                },
+            )
+            .optional()
+            .map_err(|e| sql_err(&e))
+        })?;
+        if let Some(k) = &row
+            && (k.swarm.is_none() || k.epoch.is_none() || k.owner.is_none())
+        {
+            self.damaged(k.swarm, "session");
+        }
         self.count_rows(usize::from(row.is_some()));
         Ok(row)
     }
