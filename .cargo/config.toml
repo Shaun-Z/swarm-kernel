@@ -1,6 +1,6 @@
 # Applies to every cargo command run from the repository root or below.
-# The shared Raspberry Pi host has little memory headroom and no spare swap:
-# cap parallel compile jobs at 2 (ADR 261208-014704). CI may override with
-# CARGO_BUILD_JOBS; do not override it on the shared host.
+# The development host is a shared x86_64 machine with other users: cap
+# parallel compile jobs at 16 (AGENTS.md "Host limits"). CI may override
+# with CARGO_BUILD_JOBS; do not raise it on the shared host.
 [build]
-jobs = 2
+jobs = 16

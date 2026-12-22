@@ -4,7 +4,7 @@ Rules for the Rust swarm communication kernel in this repository. This file is a
 
 ## Scope and branch
 
-- Kernel work happens on `main` of this repository. Never push, tag or release unless the human asks.
+- Kernel work happens on the `com-kernel` branch of this repository (human, 2026-12-21); `main` receives it only when the human approves a merge. Never push, tag or release unless the human asks.
 - This repository is a self-contained Cargo workspace: crates in `crates/`, the protocol specification and conformance vectors in `protocol/`, design documents in `docs/`. The plugin repository keeps a pinned copy of `protocol/`; nothing kernel-specific goes into its `AGENTS.md`.
 - Paseo's native messaging path stays the plugin default until the human approves a switch.
 
@@ -24,7 +24,7 @@ Planned crates (transport, binary, and the single platform crate that may use `u
 
 - The exact toolchain version and components are pinned in `rust-toolchain.toml`. It lists no targets, so building from source fetches only the host's standard library. Edition 2024; `rust-version` (MSRV) equals the pinned version; `Cargo.lock` is committed.
 - Install: rustup at user level (`~/.rustup`, `~/.cargo`), then run `rustup toolchain install` from the repository root to install the pinned version and components. Developers who run cross checks also add the targets listed under Commands. Shells need `. "$HOME/.cargo/env"` (rustup was installed without editing shell profiles).
-- Cross-building for the agent host (optional): on the second build host, `rustup target add aarch64-unknown-linux-gnu` for the pinned toolchain and the Arm GNU Toolchain 12.2.Rel1 (`aarch64-none-linux-gnu`, GCC 12.2.1, glibc 2.36) as C compiler, linker and sysroot. Its glibc must not be newer than the one on the agent host (2.36). The setup script fixes the SHA-256 of the archive. Changing this toolchain needs the human's approval.
+- No C cross compiler is installed on the development host, so workspace cross checks of non-host targets stop at the bundled SQLite build script (see Commands). Installing one needs the human's approval.
 - Bumping the toolchain is a reviewed change that updates `rust-toolchain.toml` and `rust-version` together and passes every command below.
 - Installing other toolchains or system packages (cross C compilers, zig, qemu, wine) needs the human's approval.
 
@@ -47,32 +47,13 @@ rustup target add aarch64-unknown-linux-gnu x86_64-unknown-linux-gnu aarch64-unk
 
 All four must pass after the final edit of any kernel change. Cross checks of crates whose build scripts compile C (bundled SQLite) need a C cross compiler; targets without one are checked by CI or reported as not checked.
 
-## Shared host limits
+## Host limits
 
-- The agent host is a shared Raspberry Pi (aarch64, 16 KiB pages, little free memory). `.cargo/config.toml` caps builds at 2 parallel jobs. Do not override it with `-j` or `CARGO_BUILD_JOBS` on this host. CI may raise it.
-- Compile on this host only when there is no other way; use the second build host. If you must, iterate with `cargo check` and focused tests (`cargo test -p <crate> <filter>`). Announce long or release builds to the other members first; one target directory (`target/`) is shared and Cargo serializes concurrent builds on its lock.
-
-## Second build host (x86_64)
-
-The human provides a second, much faster Linux machine for kernel builds and tests. Its login, directory layout and limits are in the swarm's instructions, not in this repository. It is optional: without it, everything runs on the agent host. The scripts for cross-building are in the swarm's state directory (`tools/kernel-cross/`).
-
-| Check | Where |
-|-------|-------|
-| Format, lint (also with `--target aarch64-unknown-linux-gnu`), focused tests, controls with old code, deliberate faults, repeated runs, the workspace suite while developing | Second host (x86_64). Counts as a gate result |
-| Compiling the workspace tests and the release binary that the plugin pins, for aarch64 | Second host, cross-compiled |
-| Running all these test binaries, with `e2e` and `durability` on the disk, once on the final tree of a merge | Agent host (aarch64) |
-| Plugin type check and `npm test` for a change that touches only `client/`, UI text in `shared/messages.ts`, `tests/` or docs | Second host with the Node version of the agent host. Counts as a gate result |
-| Plugin type check and `npm test` for any other plugin change, and once before a release | Agent host |
-| Every test file that starts a real kernel from the plugin | Agent host, with the cross-built binary |
-
-- A cross-built run counts only if the source and target directories have the same absolute path on both hosts (the tests contain it), the Git tree and the SHA-256 of every binary match on both, and every test binary reports a result. A focused run is never a gate result.
-- Doc tests cannot be carried over. None exist; the build stops if one is added.
-- Building needs no slot on the agent host. Fetching the binaries (about 0.7 GB) and running them does. Copying large files to the agent host or deleting them there uses its slot like a build: it stalls the SD card and spoils running tests.
-- Pin a binary only with the script that checks its tree and hash, never by hand.
-- Compare the tree hash on both hosts before a run. Report host, target, toolchain version and tree hash with each result.
-- Build with `CARGO_BUILD_JOBS=16` there; the limit of 2 jobs is for the agent host only.
-- A test that fails on one host only is a finding. Do not repeat it until it passes.
-- A fault that is caught only by a kernel that did not start, or by a timeout, does not count on either host.
+- Development runs on one shared x86_64 Linux machine (Ubuntu 22.04, glibc 2.35, 64 CPUs) that other people also use. `.cargo/config.toml` caps builds at 16 parallel jobs; leave the rest of the machine to its other users and do not raise the cap with `-j` or `CARGO_BUILD_JOBS`. CI may set its own value.
+- One target directory (`target/`) is shared by every member and Cargo serializes concurrent builds on its lock. Iterate with `cargo check` and focused tests (`cargo test -p <crate> <filter>`); announce long or release builds to the other members first.
+- Every gate (format, lint, tests, cross checks, the release binary that the plugin pins, and the plugin's tests against it) runs on this host. Report host, target, toolchain version and the Git tree hash with each result.
+- A test that fails only sometimes is a finding. Do not repeat it until it passes.
+- A fault that is caught only by a kernel that did not start, or by a timeout, does not count.
 
 ## Kernel homes for tests
 
@@ -100,7 +81,7 @@ Report every platform at one of these levels, with the evidence:
 | Built | A binary was linked for that target, not run. |
 | Unverified | None of the above. |
 
-On the agent host, `aarch64-unknown-linux-gnu` reaches Tested with a native build and "Cross-compiled, tested" with binaries from the second build host. Name the cross compiler in the evidence. A full run on the second build host is evidence for `x86_64-unknown-linux-gnu` and never for aarch64. Never describe a platform above the level its evidence supports.
+A full run on the development host is evidence for `x86_64-unknown-linux-gnu` only. Without a C cross compiler, the other targets reach Checked only through CI; a local `cargo check` of the library crates without `--all-targets` (no SQLite) is additional evidence, not a level. Name the cross compiler in any cross-compiled evidence. Never describe a platform above the level its evidence supports.
 
 CI (`.github/workflows/ci.yml`) counts as evidence only for the targets its jobs ran. Cite the run.
 
