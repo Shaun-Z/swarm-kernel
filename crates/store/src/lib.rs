@@ -39,10 +39,11 @@ use swarm_kernel_core::ids::{
 use swarm_kernel_core::lineage::lifecycle_unsettled;
 use swarm_kernel_core::operator::{Auth, GrantId};
 use swarm_kernel_core::traits::{
-    Admission, AdmitOutcome, AuditEvent, ControlStore, DeliveryRecord, FaultInjector, LedgerStore,
-    MessageStore, ORPHANED_SWARMS_LISTED, OperationKey, OperationRecord, OutboxStore, PolicyRecord,
-    PrincipalRecord, PrincipalRef, PrincipalStore, PruneReport, Revocation, SessionEnded,
-    SessionRecord, StoreError, StoredMessage, SwarmRecord, TransitionWrite, WallMs,
+    Admission, AdmitOutcome, AuditEvent, ControlStore, DeliveryRecord, FaultInjector,
+    LEFT_PRINCIPALS_LISTED, LedgerStore, MessageStore, ORPHANED_SWARMS_LISTED, OperationKey,
+    OperationRecord, OutboxStore, PolicyRecord, PrincipalRecord, PrincipalRef, PrincipalStore,
+    PruneReport, Revocation, SessionEnded, SessionRecord, StoreError, StoredMessage, SwarmRecord,
+    TransitionWrite, WallMs,
 };
 
 use codec::{Row, corrupt, int, parse, principal, sql_err, uint};
@@ -1580,7 +1581,7 @@ fn commit_ending(
 }
 
 /// Whether a principal or a scope cannot be read, so that an operator's orphaned
-/// Swarms, drivers and observers may be more than the ledger still shows.
+/// Swarms may be more than the ledger still shows.
 fn principals_damaged(tx: &Connection) -> Result<bool, StoreError> {
     let unreadable = |sql: &str, bad: fn(&rusqlite::Row<'_>) -> bool| -> Result<bool, StoreError> {
         let mut stmt = tx.prepare(sql).map_err(|e| sql_err(&e))?;
@@ -1607,6 +1608,35 @@ fn principals_damaged(tx: &Connection) -> Result<bool, StoreError> {
         },
     )?;
     Ok(scopes || principals)
+}
+
+/// The drivers and observers that no operator's revocation reaches, because the operator
+/// stored for them cannot be read or has no record (Lead #406).
+fn principals_left(tx: &Connection, revocation: &mut Revocation) -> Result<(), StoreError> {
+    let mut stmt = tx
+        .prepare(
+            "SELECT p.principal_id, p.operator,
+               EXISTS (SELECT 1 FROM principals o WHERE o.principal_id = p.operator)
+             FROM principals p WHERE p.revoked <> 1 ORDER BY p.principal_id",
+        )
+        .map_err(|e| sql_err(&e))?;
+    let mut rows = stmt.query([]).map_err(|e| sql_err(&e))?;
+    while let Some(r) = rows.next().map_err(|e| sql_err(&e))? {
+        let id = stored_principal(r, 0);
+        let under = matches!(stored_principal(r, 1), Some(PrincipalRef::Operator(_)))
+            && r.get(2).map_err(|e| sql_err(&e))?;
+        let none = matches!(r.get(1), Ok(None::<String>));
+        match id {
+            // An operator is under nobody.
+            Some(PrincipalRef::Operator(_)) => {}
+            None if none => {}
+            _ if under => {}
+            Some(id) if revocation.left.len() < LEFT_PRINCIPALS_LISTED => revocation.left.push(id),
+            Some(_) => revocation.left_more = revocation.left_more.saturating_add(1),
+            None => revocation.left_unnamed = revocation.left_unnamed.saturating_add(1),
+        }
+    }
+    Ok(())
 }
 
 fn stored_principal(r: &rusqlite::Row<'_>, i: usize) -> Option<PrincipalRef> {
@@ -2338,12 +2368,14 @@ fn orphaned_by(tx: &Connection, id: &PrincipalRef) -> Result<Revocation, StoreEr
         .map_err(|e| sql_err(&e))?
         .collect::<Result<_, _>>()
         .map_err(|e| sql_err(&e))?;
-    Ok(Revocation {
+    let mut revocation = Revocation {
         orphaned_count: uint(count)?,
         orphaned: names.into_iter().flatten().collect(),
         incomplete: principals_damaged(tx)?,
         ..Revocation::default()
-    })
+    };
+    principals_left(tx, &mut revocation)?;
+    Ok(revocation)
 }
 
 impl PrincipalStore for SqliteStore {
