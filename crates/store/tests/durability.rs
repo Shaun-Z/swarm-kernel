@@ -3216,6 +3216,35 @@ mod tests {
         }
     }
 
+    /// Stranding takes a delivery out of `queued` and `dispatching` for good (SPEC
+    /// §15.9), so a stranded row in one of these states is corrupt.
+    #[test]
+    fn a_stranded_delivery_that_could_be_leased_is_corrupt() {
+        use swarm_kernel_core::traits::{OutboxStore, StoreError};
+        let h = harness();
+        let c = Connection::open(db(&h)).unwrap();
+        for (state, reads) in [
+            ("queued", false),
+            ("dispatching", false),
+            ("uncertain", true),
+            ("expired", true),
+            ("consumed", true),
+        ] {
+            c.execute(
+                "UPDATE deliveries SET state = ?1, lease_epoch = 1, lease_open = 0,
+                     exposed = 1, outcome_unknown = 1, stranded = 1 WHERE delivery_id = ?2",
+                [state, D1],
+            )
+            .unwrap();
+            let read = h.service.store().delivery(&D1.parse().unwrap());
+            if reads {
+                assert!(read.unwrap().unwrap().domain.stranded, "{state}");
+            } else {
+                assert_eq!(read.err(), Some(StoreError::Corrupt), "{state}");
+            }
+        }
+    }
+
     /// A delivery whose hold cannot be right is corrupt, and a deadline changes only
     /// from the one that was read.
     #[test]
