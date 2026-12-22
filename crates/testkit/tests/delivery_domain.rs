@@ -749,3 +749,79 @@ fn a_strand_at_the_end_of_a_lease_keeps_its_disposition() {
         );
     }
 }
+
+const LIVE: &str = "int_2123456789ABCDEFGHJKMNPQRS";
+const SETTLED: &str = "int_3123456789ABCDEFGHJKMNPQRS";
+const UNKNOWN: &str = "int_4123456789ABCDEFGHJKMNPQRS";
+
+fn intent_report(name: &str, conn: &str, who: &str, id: &str, epoch: u64) -> Value {
+    step(
+        name,
+        conn,
+        who,
+        "driver.intent_report",
+        json!({"intent_id": id, "lease_epoch": epoch, "outcome": {"kind": "done"}}),
+    )
+}
+
+/// Lead #228 N4 (SPEC §15.8 "Unknown outcomes never cross domains"): a report on a
+/// pinned intent, live or settled, from another principal, or from the pinned
+/// principal through an attachment without the pinned kind, gets the same
+/// `not_found` as an unknown intent ID, before any state or epoch answer. The
+/// pinned principal through an attachment with the kind keeps the fencing: a stale
+/// epoch is `stale_lease` (control).
+#[test]
+fn a_pinned_intent_report_from_another_domain_is_not_found() {
+    let pin = json!({"driver_id": DRV_A, "kind": "paseo"});
+    let mut f = fixture(false);
+    f["intents"] = json!([
+        {"intent_id": LIVE, "kind": "reset", "member_id": "alice", "origin": "apply",
+            "replay_key": "rk-live", "launch_digest": d("bb"), "prompt_digest": d("cc"),
+            "expected_session": {"session_id": ALICE, "epoch": 1},
+            "state": "dispatching", "lease_epoch": 1, "driver_epoch": 1,
+            "leased_by": "driver_a", "pin": pin},
+        {"intent_id": SETTLED, "kind": "archive", "member_id": "lead", "origin": "apply",
+            "replay_key": "rk-settled", "expected_session": {"session_id": LEAD, "epoch": 1},
+            "state": "done", "lease_epoch": 1, "driver_epoch": 1,
+            "leased_by": "driver_a", "pin": pin}
+    ]);
+    let not_found = |name: &str| json!({"name": name, "error_code": "not_found"});
+    run(
+        "another principal",
+        json!({"fixture": f.clone(), "steps": [
+            attach("a", "w", "driver_a", 1, &["paseo"]),
+            attach("b", "x", "driver_b", 1, &["paseo"]),
+            intent_report("unknown", "x", "driver_b", UNKNOWN, 1),
+            intent_report("live", "x", "driver_b", LIVE, 1),
+            intent_report("settled", "x", "driver_b", SETTLED, 1),
+            intent_report("live_stale", "x", "driver_b", LIVE, 2),
+            intent_report("settled_stale", "x", "driver_b", SETTLED, 2),
+            intent_report("own_live_stale", "w", "driver_a", LIVE, 2),
+            intent_report("own_settled_stale", "w", "driver_a", SETTLED, 2)
+        ]}),
+        json!({
+            "step_expectations": [
+                not_found("unknown"), not_found("live"), not_found("settled"),
+                not_found("live_stale"), not_found("settled_stale"),
+                {"name": "own_live_stale", "error_code": "stale_lease"},
+                {"name": "own_settled_stale", "error_code": "stale_lease"}
+            ],
+            "intents_of": {"alice": [{"kind": "reset", "state": "dispatching"}],
+                "lead": [{"kind": "archive", "state": "done"}]}
+        }),
+    );
+    run(
+        "the pinned principal without the pinned kind",
+        json!({"fixture": f, "steps": [
+            attach("a", "w", "driver_a", 1, &["acme.chat"]),
+            intent_report("unknown", "w", "driver_a", UNKNOWN, 1),
+            intent_report("live", "w", "driver_a", LIVE, 1),
+            intent_report("settled", "w", "driver_a", SETTLED, 1)
+        ]}),
+        json!({
+            "step_expectations": [
+                not_found("unknown"), not_found("live"), not_found("settled")
+            ]
+        }),
+    );
+}
