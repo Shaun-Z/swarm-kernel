@@ -478,8 +478,8 @@ impl<S: Store> Service<S> {
         // The observer must be live and created under this operator.
         let observer = p.observer.0;
         self.store
-            .principal(&PrincipalRef::Observer(observer))?
-            .filter(|r| !r.revoked && r.operator == Some(operator))
+            .live_principal(&PrincipalRef::Observer(observer))?
+            .filter(|r| r.operator == Some(operator))
             .ok_or_else(not_found)?;
         let policy = self.store.policy(&swarm)?.ok_or_else(not_found)?;
         if policy.revision != p.policy_revision.get() {

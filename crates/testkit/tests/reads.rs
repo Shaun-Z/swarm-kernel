@@ -283,9 +283,9 @@ mod tests {
         );
     }
 
-    /// The worst-case audit detail (64-character member ID, the longest purpose,
-    /// capability and reason) stays within 360 bytes: the SPEC §14.11 growth bound
-    /// uses it (P3-11b).
+    /// The audit detail of a format-1 question (64-character member ID, the longest
+    /// capability and reason) stays within 360 bytes (P3-11b). `session_methods.rs`
+    /// measures the longest row of all, which the SPEC §14.11 growth bound uses.
     #[test]
     fn capability_check_detail_has_a_fixed_bound() {
         let long = "m".repeat(64);

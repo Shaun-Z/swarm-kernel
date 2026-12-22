@@ -296,11 +296,10 @@ impl MemoryStore {
         }
         self.faults.check(point)?;
         if let Some(fence) = self.fence {
-            let stored = self
-                .t
-                .principals
-                .get(&fence.principal)
-                .map(|p| (p.revoked, p.epoch));
+            let stored = self.t.principals.get(&fence.principal).map(|p| {
+                let live = principal_live(&self.t, &fence.principal) == Some(true);
+                (!live, p.epoch)
+            });
             let live = match &fence.principal {
                 PrincipalRef::Session(id) => credential_usable(&self.t, id),
                 _ => fence.admits(stored),
@@ -1690,6 +1689,15 @@ impl PrincipalStore for MemoryStore {
         Ok(t.principals.get(id).map(|p| principal_record(t, *id, p)))
     }
 
+    fn live_principal(&self, id: &PrincipalRef) -> Result<Option<PrincipalRecord>, StoreError> {
+        let t = self.read()?;
+        let live = principal_live(t, id) == Some(true);
+        Ok(t.principals
+            .get(id)
+            .filter(|_| live)
+            .map(|p| principal_record(t, *id, p)))
+    }
+
     fn principal_by_token(
         &self,
         token_hash: &[u8; 32],
@@ -2683,8 +2691,31 @@ fn session_current_t(t: &Tables, swarm: &SwarmId, session: &SessionId, epoch: Ep
     })
 }
 
+/// As `SqliteStore`: whether the stored principal may act, `None` without a record.
+fn principal_live(t: &Tables, who: &PrincipalRef) -> Option<bool> {
+    let p = t.principals.get(who)?;
+    let operator = match who {
+        PrincipalRef::Operator(_) => p.operator.is_none(),
+        _ => p.operator.is_some_and(|o| {
+            t.principals
+                .get(&PrincipalRef::Operator(o))
+                .is_some_and(|o| !o.revoked)
+        }),
+    };
+    Some(!p.revoked && operator)
+}
+
+/// As `SqliteStore`: whether what the credential rests on holds now.
+fn credential_stands(t: &Tables, c: &Credential) -> bool {
+    session_current_t(t, &c.swarm, &c.session, c.epoch)
+        && t.sessions
+            .get(&c.session)
+            .is_some_and(|s| s.member == c.member)
+        && principal_live(t, &c.issued_by) == Some(true)
+}
+
 /// An issuer without a record is uncertain, so it counts as gone (SPEC §15.3).
-fn issuer_live(t: &Tables, issuer: &PrincipalRef) -> bool {
+fn issuer_stored(t: &Tables, issuer: &PrincipalRef) -> bool {
     t.principals.get(issuer).is_some_and(|p| !p.revoked)
 }
 
@@ -2717,7 +2748,7 @@ fn settle_credentials(t: &mut Tables, swarm: &SwarmId, at: WallMs) -> Result<(),
             });
         if !kernel {
             Some(EndCause::AuthorityLeft)
-        } else if !issuer_live(t, &c.issued_by) {
+        } else if !issuer_stored(t, &c.issued_by) {
             Some(EndCause::IssuerRevoked)
         } else if !member {
             Some(EndCause::MemberEnded)
@@ -2732,7 +2763,7 @@ fn settle_credentials(t: &mut Tables, swarm: &SwarmId, at: WallMs) -> Result<(),
 /// revocation can end, without the policy, the authority or the lineage.
 fn settle_revoked_credentials(t: &mut Tables, swarm: &SwarmId, at: WallMs) {
     settle_by(t, swarm, at, |t, c| {
-        if issuer_live(t, &c.issued_by) {
+        if issuer_stored(t, &c.issued_by) {
             session_ended(t, c)
         } else {
             Some(EndCause::IssuerRevoked)
@@ -2780,18 +2811,16 @@ fn settle_by(
 }
 
 fn credential_usable(t: &Tables, id: &CredentialId) -> bool {
-    t.credentials.get(id).is_some_and(|(c, _)| {
-        c.state == CredentialState::Live
-            && session_current_t(t, &c.swarm, &c.session, c.epoch)
-            && issuer_live(t, &c.issued_by)
-    })
+    t.credentials
+        .get(id)
+        .is_some_and(|(c, _)| c.state == CredentialState::Live && credential_stands(t, c))
 }
 
 fn counted(t: &Tables, c: &Credential, now: WallMs) -> bool {
     c.state == CredentialState::Live
         && c.expires_at.0 > now.0
         && session_current_t(t, &c.swarm, &c.session, c.epoch)
-        && issuer_live(t, &c.issued_by)
+        && issuer_stored(t, &c.issued_by)
 }
 
 fn credential_audit(t: &mut Tables, at: WallMs, swarm: SwarmId, event: AuditEvent) {
@@ -2829,13 +2858,17 @@ impl CredentialStore for MemoryStore {
         Ok(session_current_t(self.read()?, swarm, session, epoch))
     }
 
+    fn credential_stands(&self, credential: &Credential) -> Result<bool, StoreError> {
+        Ok(credential_stands(self.read()?, credential))
+    }
+
     fn issue_credential(&mut self, new: NewCredential, now: WallMs) -> Result<(), StoreError> {
         self.write(points::CREDENTIAL, |t| {
             let c = &new.credential;
             if c.state != CredentialState::Live || c.expires_at.0 <= c.issued_at.0 {
                 return Err(StoreError::Conflict);
             }
-            if !issuer_live(t, &c.issued_by) {
+            if principal_live(t, &c.issued_by) != Some(true) {
                 return Err(StoreError::Revoked);
             }
             if !session_current_t(t, &c.swarm, &c.session, c.epoch) {

@@ -13,10 +13,13 @@ use swarm_kernel_core::credential::{
     PER_SESSION, PER_SWARM, Revoke, ended_event,
 };
 use swarm_kernel_core::ids::{CredentialId, Epoch, SessionId, SwarmId};
-use swarm_kernel_core::traits::{AuditEvent, PrincipalRef, StoreError, WallMs};
+use swarm_kernel_core::traits::{AuditEvent, PrincipalRef, SessionRecord, StoreError, WallMs};
 
 use crate::codec::{corrupt, int, parse, principal, sql_err, uint};
-use crate::{AuditCtx, SqliteStore, parse_principal, points, push_audit, record_operation};
+use crate::{
+    AuditCtx, SESSION_COLUMNS, SESSION_CURRENT, SqliteStore, live_principal_in, parse_principal,
+    points, principal_live_in, push_audit, record_operation, session_record,
+};
 
 const COLUMNS: &str = "credential_id, swarm_id, member, session_id, epoch, ceiling, issued_by,
     issued_at, expires_at, state, state_at, end_cause";
@@ -82,35 +85,54 @@ fn by_id(c: &Connection, id: &CredentialId) -> Result<Option<Credential>, StoreE
     .transpose()
 }
 
-/// Whether `session` at `epoch` is its member's latest session in `swarm` and has
-/// not ended (SPEC §15.4). A removed member's rows are gone, so it is not current.
+/// The session `session` at `epoch` in `swarm`, if it is current ([`SESSION_CURRENT`],
+/// SPEC §15.4). A removed member's rows are gone, so it is not current; neither is a row
+/// that cannot be read: nothing rests on it.
+fn current_in(
+    c: &Connection,
+    swarm: &SwarmId,
+    session: &SessionId,
+    epoch: Epoch,
+) -> Result<Option<SessionRecord>, StoreError> {
+    let row = c
+        .query_row(
+            &format!(
+                "SELECT {SESSION_COLUMNS} FROM sessions AS s
+                 WHERE s.session_id = ?1 AND s.swarm_id = ?2 AND s.epoch = ?3
+                   AND {SESSION_CURRENT}"
+            ),
+            params![session.to_string(), swarm.to_string(), int(epoch.get())?],
+            session_record,
+        )
+        .optional()
+        .map_err(|e| sql_err(&e))
+        .and_then(Option::transpose);
+    uncertain_is_none(row)
+}
+
+/// What cannot be read does not hold: a damaged record refuses instead of failing.
+fn uncertain_is_none<T>(row: Result<Option<T>, StoreError>) -> Result<Option<T>, StoreError> {
+    match row {
+        Err(StoreError::Corrupt) => Ok(None),
+        row => row,
+    }
+}
+
 pub(crate) fn session_current_in(
     c: &Connection,
     swarm: &SwarmId,
     session: &SessionId,
     epoch: Epoch,
 ) -> Result<bool, StoreError> {
-    c.query_row(
-        "SELECT EXISTS (SELECT 1 FROM sessions AS s
-            WHERE s.session_id = ?1 AND s.swarm_id = ?2 AND s.epoch = ?3
-              AND s.ended_at IS NULL
-              AND s.epoch = (SELECT MAX(epoch) FROM sessions
-                             WHERE swarm_id = s.swarm_id AND member = s.member))",
-        params![session.to_string(), swarm.to_string(), int(epoch.get())?],
-        |r| r.get(0),
-    )
-    .map_err(|e| sql_err(&e))
+    Ok(current_in(c, swarm, session, epoch)?.is_some())
 }
 
-/// Whether the stored principal `who` exists and is not revoked. A credential's
-/// issuer without a record is uncertain, so it counts as gone (SPEC §15.3).
-fn issuer_live_in(c: &Connection, who: &PrincipalRef) -> Result<bool, StoreError> {
-    c.query_row(
-        "SELECT EXISTS (SELECT 1 FROM principals WHERE principal_id = ?1 AND revoked = 0)",
-        [principal(who)],
-        |r| r.get(0),
-    )
-    .map_err(|e| sql_err(&e))
+/// Whether what `cred` rests on holds now: its session is current and is its member's,
+/// and its issuer may act ([`principal_live_in`], SPEC §15.3).
+fn stands_in(c: &Connection, cred: &Credential) -> Result<bool, StoreError> {
+    let session = current_in(c, &cred.swarm, &cred.session, cred.epoch)?;
+    Ok(session.is_some_and(|s| s.member == cred.member)
+        && uncertain_is_none(live_principal_in(c, &cred.issued_by))?.is_some())
 }
 
 /// Records the end of every live credential of `swarm` that the writes made so far in
@@ -215,14 +237,30 @@ fn ended_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Ended> {
     Ok((r.get(0)?, r.get(1)?, r.get(2)?))
 }
 
-/// An issuer without a record is uncertain, so it counts as gone (SPEC §15.3).
-const ISSUER_REVOKED: &str = "WHEN NOT EXISTS (SELECT 1 FROM principals AS p
-        WHERE p.principal_id = c.issued_by AND p.revoked = 0)
-    THEN 'issuer_revoked'";
-const SESSION_ENDED: &str = "WHEN NOT EXISTS (SELECT 1 FROM sessions AS s
-        WHERE s.session_id = c.session_id AND s.swarm_id = c.swarm_id
-          AND s.epoch = c.epoch AND s.ended_at IS NULL AND s.replaced_at IS NULL)
-    THEN 'session_ended'";
+/// The issuer has a record and is not revoked. One without a record is uncertain, so it
+/// counts as gone (SPEC §15.3). One whose operator is gone may not act
+/// ([`principal_live_in`]) but has not ended: a repair brings it back.
+macro_rules! issuer_stored {
+    () => {
+        "EXISTS (SELECT 1 FROM principals AS p
+            WHERE p.principal_id = c.issued_by AND p.revoked = 0)"
+    };
+}
+macro_rules! own_session_current {
+    () => {
+        concat!(
+            "EXISTS (SELECT 1 FROM sessions AS s
+                WHERE s.session_id = c.session_id AND s.swarm_id = c.swarm_id
+                  AND s.epoch = c.epoch AND ",
+            session_current!(),
+            ")"
+        )
+    };
+}
+/// What ends a credential for good. Requests refused it before ([`stands_in`] is false
+/// whenever one of the two holds), so no revocation ends a credential that worked.
+const ISSUER_REVOKED: &str = concat!("WHEN NOT ", issuer_stored!(), " THEN 'issuer_revoked'");
+const SESSION_ENDED: &str = concat!("WHEN NOT ", own_session_current!(), " THEN 'session_ended'");
 
 /// Marks the live credentials of `swarm` that `query` (row, `expires_at`, cause) selects.
 fn settle_by(tx: &Connection, swarm: &SwarmId, at: WallMs, query: &str) -> Result<(), StoreError> {
@@ -301,20 +339,17 @@ pub(crate) fn credential_usable_in(c: &Connection, id: &CredentialId) -> Result<
     if cred.state != CredentialState::Live {
         return Ok(false);
     }
-    Ok(
-        session_current_in(c, &cred.swarm, &cred.session, cred.epoch)?
-            && issuer_live_in(c, &cred.issued_by)?,
-    )
+    stands_in(c, &cred)
 }
 
-/// Live credentials that still count against the limits at `now`: not expired,
-/// their session current, their issuer live.
-const COUNTED: &str = "c.state = 'live' AND c.expires_at > ?2
-    AND EXISTS (SELECT 1 FROM sessions AS s
-        WHERE s.session_id = c.session_id AND s.swarm_id = c.swarm_id AND s.epoch = c.epoch
-          AND s.ended_at IS NULL AND s.replaced_at IS NULL)
-    AND EXISTS (SELECT 1 FROM principals AS p
-        WHERE p.principal_id = c.issued_by AND p.revoked = 0)";
+/// Live credentials that still count against the limits at `now`: not expired, and
+/// nothing has ended them. One that only waits for a repair counts.
+const COUNTED: &str = concat!(
+    "c.state = 'live' AND c.expires_at > ?2 AND ",
+    own_session_current!(),
+    " AND ",
+    issuer_stored!()
+);
 
 fn count(c: &Connection, filter: &str, key: &str, now: WallMs) -> Result<u64, StoreError> {
     let n: i64 = c
@@ -334,7 +369,7 @@ fn issue_in(tx: &Connection, new: &NewCredential, now: WallMs) -> Result<(), Sto
     }
     // The issuer is read again under the write lock (`principal revoke` runs in
     // another process), and so is the session.
-    if !issuer_live_in(tx, &c.issued_by)? {
+    if principal_live_in(tx, &c.issued_by)? != Some(true) {
         return Err(StoreError::Revoked);
     }
     if !session_current_in(tx, &c.swarm, &c.session, c.epoch)? {
@@ -414,6 +449,10 @@ impl CredentialStore for SqliteStore {
         epoch: Epoch,
     ) -> Result<bool, StoreError> {
         self.read(|c| session_current_in(c, swarm, session, epoch))
+    }
+
+    fn credential_stands(&self, credential: &Credential) -> Result<bool, StoreError> {
+        self.read(|c| stands_in(c, credential))
     }
 
     fn issue_credential(&mut self, new: NewCredential, now: WallMs) -> Result<(), StoreError> {
