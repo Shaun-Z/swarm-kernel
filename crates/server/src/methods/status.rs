@@ -103,8 +103,10 @@ impl<S: Store> Service<S> {
         // `swarm.terminate` and no extension names, format 2 no `swarm.propose` and no
         // `paseo.read`. This is part of the shape, so it comes before the budget
         // (§14.11 "Order and audit"): a name outside the format spends no token.
-        let members = self.members(&swarm)?.ok_or_else(not_found)?;
-        let format = members.policy.format();
+        // The format comes from the cached policy alone; the effective membership
+        // (live lineage, grant lists) is loaded only after a token is taken, so a
+        // refused check does no lineage work (verifier-critical #104 item 7).
+        let format = self.policy(&swarm)?.ok_or_else(not_found)?.format();
         if !capability.in_format(format) {
             return Err(invalid("the capability is not part of the policy's format"));
         }
@@ -118,6 +120,7 @@ impl<S: Store> Service<S> {
                 retry_after_ms: wait.max(1),
             });
         }
+        let members = self.members(&swarm)?.ok_or_else(not_found)?;
         let member = self.attest_live(caller, &swarm, &p.actor, &members)?;
         let live = self.live(&swarm)?;
         // Rules (a)–(c), format 1: the guide rules keep the plugin's Orchestrator/

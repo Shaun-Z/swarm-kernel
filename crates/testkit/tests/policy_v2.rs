@@ -210,7 +210,9 @@ mod tests {
 
     /// SPEC §14.11 "Order and audit" (BUG_REPORT #84): a name outside the policy's
     /// format is a shape error. It is refused before the budget, spends no token, and
-    /// is still `invalid_params` when the budget is exhausted.
+    /// is still `invalid_params` when the budget is exhausted. A refused check reads
+    /// no lineage row: the membership is loaded only after a token is taken
+    /// (verifier-critical #104 item 7).
     #[test]
     fn capability_names_outside_the_format_spend_no_budget() {
         let mut f = fixture();
@@ -227,11 +229,12 @@ mod tests {
             json!({"fixture": f, "steps": steps}),
             json!({
                 "step_expectations": [
-                    {"name": "paseo_read", "error_code": "invalid_params"},
-                    {"name": "swarm_propose", "error_code": "invalid_params"},
+                    {"name": "paseo_read", "error_code": "invalid_params", "rows_read_at_most": 0},
+                    {"name": "swarm_propose", "error_code": "invalid_params", "rows_read_at_most": 0},
                     allowed("first_valid", true),
-                    {"name": "over_budget", "error_code": "busy"},
-                    {"name": "paseo_read_over_budget", "error_code": "invalid_params"}
+                    {"name": "over_budget", "error_code": "busy", "rows_read_at_most": 0},
+                    {"name": "paseo_read_over_budget", "error_code": "invalid_params",
+                     "rows_read_at_most": 0}
                 ],
                 "audit_counts": {"capability.checked": 1}
             }),
