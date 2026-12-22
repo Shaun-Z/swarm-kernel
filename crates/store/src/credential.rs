@@ -347,7 +347,7 @@ pub(crate) fn issue_in(
     if count(tx, "c.session_id", &c.session.to_string(), now)? >= PER_SESSION
         || count(tx, "c.swarm_id", &c.swarm.to_string(), now)? >= PER_SWARM
     {
-        return Err(StoreError::Exhausted);
+        return Err(StoreError::CredentialLimit);
     }
     tx.execute(
         &format!(
@@ -425,7 +425,10 @@ impl CredentialStore for SqliteStore {
             points::CREDENTIAL,
             points::CREDENTIAL_COMMIT,
             |tx, faults| {
-                issue_in(tx, &new, now)?;
+                issue_in(tx, &new, now).map_err(|e| match e {
+                    StoreError::CredentialLimit => StoreError::Exhausted,
+                    e => e,
+                })?;
                 faults.check(points::CREDENTIAL_AFTER_ROW)?;
                 Ok(())
             },

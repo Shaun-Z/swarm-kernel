@@ -148,7 +148,8 @@ impl Credential {
 }
 
 /// A credential to create, with the SHA-256 of its token. The store refuses it with
-/// [`StoreError::Exhausted`] when the session already holds [`PER_SESSION`] live
+/// [`StoreError::Exhausted`], in a lifecycle write with
+/// [`StoreError::CredentialLimit`] (where other sequences can run out too), when the session already holds [`PER_SESSION`] live
 /// credentials or the Swarm [`PER_SWARM`] (counted in the write's transaction:
 /// live rows of current sessions, not expired at `now`).
 #[derive(Clone, Debug, PartialEq, Eq)]

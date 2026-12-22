@@ -10,12 +10,14 @@ mod tests {
 
     use serde_json::{Value, json};
     use swarm_kernel_core::binding::{SessionEndReason, SessionOwner};
-    use swarm_kernel_core::credential::CredentialState;
+    use swarm_kernel_core::credential::{Credential, CredentialState, NewCredential};
     use swarm_kernel_core::delivery::DeliveryState;
     use swarm_kernel_core::ids::{CredentialId, OperatorId};
     use swarm_kernel_core::lineage::{IntentKind, IntentState, SettlementReason};
     use swarm_kernel_core::operator::{Grant, GrantId, GrantKind};
-    use swarm_kernel_core::traits::{NoFaults, PrincipalRef, SessionRecord, StoreError, WallMs};
+    use swarm_kernel_core::traits::{
+        AuditEvent, NoFaults, PrincipalRef, SessionRecord, StoreError, WallMs,
+    };
     use swarm_kernel_proto::handshake::Version;
     use swarm_kernel_server::AdoptCheck;
     use swarm_kernel_server::caller::{Caller, ConnectionId};
@@ -256,6 +258,56 @@ mod tests {
             .filter(|(k, _)| k == kind)
             .map(|(_, d)| d)
             .collect()
+    }
+
+    /// 1,024 live credentials: one for alice's session, the others for sessions of
+    /// members that no policy names.
+    fn fill<S: FixtureStore>(h: &mut Harness<S>) {
+        let store = h.service.store_mut();
+        let model = SessionRecord {
+            owner: SessionOwner::Driver(DRV.parse().expect("driver")),
+            ..store
+                .session(&ALICE.parse().expect("id"))
+                .expect("read")
+                .expect("alice")
+        };
+        for n in 0..1_024_u64 {
+            let s = if n == 0 {
+                model.clone()
+            } else {
+                SessionRecord {
+                    session_id: format!("sess_2{:025}", n / 4).parse().expect("id"),
+                    member: format!("m{}", n / 4).parse().expect("member"),
+                    ..model.clone()
+                }
+            };
+            if n == 1 || (n > 1 && n % 4 == 0) {
+                store.seed_session(s.clone()).expect("session");
+            }
+            let mut token_hash = [0; 32];
+            token_hash[..8].copy_from_slice(&n.to_be_bytes());
+            let new = NewCredential {
+                credential: Credential {
+                    credential_id: format!("cred_{n:026}").parse().expect("id"),
+                    swarm: s.swarm,
+                    member: s.member,
+                    session: s.session_id,
+                    epoch: s.epoch,
+                    ceiling: None,
+                    issued_by: PrincipalRef::Driver(DRV.parse().expect("driver")),
+                    issued_at: WallMs(NOW),
+                    expires_at: WallMs(NOW.saturating_add(3_600_000)),
+                    state: CredentialState::Live,
+                },
+                token_hash,
+                audit: AuditEvent {
+                    kind: "credential.issued",
+                    detail: String::new(),
+                },
+                operation: None,
+            };
+            store.issue_credential(new, WallMs(NOW)).expect("issue");
+        }
     }
 
     mod bodies {
@@ -516,6 +568,22 @@ mod tests {
             assert!(audits(&h, "session.opened").is_empty());
         }
 
+        /// SPEC §15.3 check 9: a Swarm with all its 1,024 live credentials gets no session
+        /// with another one, but one without, and one whose predecessor frees a place.
+        pub fn the_credential_limit_opens_nothing<S: FixtureStore>() {
+            let mut h = harness::<S>(json!([]));
+            fill(&mut h);
+            let p = with(params("bob", &Value::Null, 1), "credential", json!({}));
+            let r = open(&mut h, &p, 1);
+            assert_eq!(error(&r), refused("busy", "credential_limit"), "{r:?}");
+            assert!(current(&h, "bob").is_none());
+            assert!(audits(&h, "session.opened").is_empty());
+            ok(&open(&mut h, &params("bob", &Value::Null, 2), 2));
+            // One of the 1,024 is alice's, and ends with the session it is for.
+            let p = with(params("alice", &alice(), 3), "credential", json!({}));
+            ok(&open(&mut h, &p, 3));
+        }
+
         /// A result that does not fit the frame changes nothing but the approval.
         pub fn a_result_above_the_frame_limit_opens_nothing<S: FixtureStore>() {
             let mut h = harness::<S>(json!([intent("reset", "alice")]));
@@ -770,6 +838,7 @@ mod tests {
         an_admitted_member_becomes_active,
         no_session_for_a_member_that_is_not_live,
         a_refused_credential_opens_nothing,
+        the_credential_limit_opens_nothing,
         a_result_above_the_frame_limit_opens_nothing,
         a_registered_swarm_refuses,
         nothing_is_leased_for_it,

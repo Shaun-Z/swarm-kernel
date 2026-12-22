@@ -2575,7 +2575,7 @@ fn issue_credential_in(t: &mut Tables, new: &NewCredential, now: WallMs) -> Resu
     if live(&|x| x.session == c.session) >= PER_SESSION
         || live(&|x| x.swarm == c.swarm) >= PER_SWARM
     {
-        return Err(StoreError::Exhausted);
+        return Err(StoreError::CredentialLimit);
     }
     if t.credentials.contains_key(&c.credential_id)
         || t.credentials.values().any(|(_, h)| *h == new.token_hash)
@@ -2881,7 +2881,12 @@ impl CredentialStore for MemoryStore {
     }
 
     fn issue_credential(&mut self, new: NewCredential, now: WallMs) -> Result<(), StoreError> {
-        self.write(points::CREDENTIAL, |t| issue_credential_in(t, &new, now))
+        self.write(points::CREDENTIAL, |t| {
+            issue_credential_in(t, &new, now).map_err(|e| match e {
+                StoreError::CredentialLimit => StoreError::Exhausted,
+                e => e,
+            })
+        })
     }
 
     fn revoke_credentials(

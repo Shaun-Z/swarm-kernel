@@ -208,6 +208,7 @@ impl<S: Store> Service<S> {
                 let unchanged = self
                     .store
                     .current_session(&swarm, &member)?
+                    .filter(|s| members.owns(s))
                     .as_ref()
                     .map(pin)
                     == previous.as_ref().map(pin);

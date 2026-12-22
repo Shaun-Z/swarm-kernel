@@ -76,6 +76,10 @@ pub enum StoreError {
     NotLive,
     #[error("a sequence space is exhausted")]
     Exhausted,
+    /// A lifecycle write would issue a credential above the limits of
+    /// [`NewCredential`](crate::credential::NewCredential). Nothing was written.
+    #[error("the credential limit is reached")]
+    CredentialLimit,
     /// A switch step on a created Swarm, which never switches (SPEC §15.12).
     #[error("a created swarm never switches")]
     CreatedSwarm,
