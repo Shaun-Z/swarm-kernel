@@ -137,6 +137,9 @@ pub mod points {
         [CREDENTIAL, CREDENTIAL_AFTER_ROW, CREDENTIAL_COMMIT];
     /// Simulated integrity failure: when it fires, the call fails with `Corrupt`.
     pub const INTEGRITY: &str = "store.integrity";
+    /// Checked by every read outside a write transaction: a fault there is a read
+    /// that failed but may work later, where [`INTEGRITY`] is a damaged row.
+    pub const READ: &str = "store.read";
 
     /// Every point inside a write transaction, for crash matrices.
     pub const WRITE_POINTS: [&str; 22] = [
@@ -640,6 +643,7 @@ impl SqliteStore {
         f: impl FnOnce(&Connection) -> Result<T, StoreError>,
     ) -> Result<T, StoreError> {
         self.check_integrity_point()?;
+        self.faults.check(points::READ)?;
         f(&self.conn)
     }
 
@@ -1697,17 +1701,7 @@ impl ControlStore for SqliteStore {
     }
 
     fn project_by_locator(&self, locator: &str) -> Result<Option<ProjectId>, StoreError> {
-        self.read(|c| {
-            let p: Option<String> = c
-                .query_row(
-                    "SELECT project_id FROM swarms WHERE locator = ?1 LIMIT 1",
-                    [locator],
-                    |r| r.get(0),
-                )
-                .optional()
-                .map_err(|e| sql_err(&e))?;
-            p.map(|p| parse(&p)).transpose()
-        })
+        self.read(|c| project_of(c, locator))
     }
 
     fn register_swarm(
@@ -1733,6 +1727,7 @@ impl ControlStore for SqliteStore {
             if revoked != Some(false) {
                 return Err(StoreError::Revoked);
             }
+            settle_project(tx, &swarm)?;
             let inserted = tx
                 .execute(
                     "INSERT INTO swarms (swarm_id, project_id, locator, team_id) VALUES (?1, ?2, ?3, ?4)
@@ -2133,13 +2128,36 @@ pub(crate) fn fence_driver(
     Ok(())
 }
 
+/// The Project already registered for `locator`.
+fn project_of(c: &Connection, locator: &str) -> Result<Option<ProjectId>, StoreError> {
+    let p: Option<String> = c
+        .query_row(
+            "SELECT project_id FROM swarms WHERE locator = ?1 LIMIT 1",
+            [locator],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| sql_err(&e))?;
+    p.map(|p| parse(&p)).transpose()
+}
+
+/// Before a new Swarm is written: its locator has no Project yet, or has the one
+/// `swarm` names. Another connection may have written the locator's first Swarm
+/// since the caller looked, and one locator would then have two Projects.
+fn settle_project(tx: &Connection, swarm: &SwarmRecord) -> Result<(), StoreError> {
+    match project_of(tx, &swarm.locator)? {
+        Some(project) if project != swarm.project_id => Err(StoreError::Conflict),
+        _ => Ok(()),
+    }
+}
+
 /// Writes the Swarm of a `swarm.create` (SPEC §15.5 steps 0 and 3), first in its
 /// lifecycle transaction. The calling operator is read again here: `principal
 /// revoke` or `principal rotate` may have committed in another process since the
 /// request authenticated, and the Swarm would then belong to nobody. A revoked or
 /// rotated operator, or one without a row (identity uncertain), is
-/// [`StoreError::Revoked`] before any write; a natural-key hit is
-/// [`StoreError::Conflict`].
+/// [`StoreError::Revoked`] before any write; a natural-key hit, or another Project
+/// for the same locator, is [`StoreError::Conflict`].
 pub(crate) fn create_swarm_in(
     tx: &Connection,
     faults: &dyn FaultInjector,
@@ -2164,6 +2182,7 @@ pub(crate) fn create_swarm_in(
         return Err(StoreError::Revoked);
     }
     let swarm = &c.swarm;
+    settle_project(tx, swarm)?;
     let inserted = tx
         .execute(
             "INSERT INTO swarms (swarm_id, project_id, locator, team_id) VALUES (?1, ?2, ?3, ?4)

@@ -474,6 +474,69 @@ mod tests {
         check::<SqliteStore>();
     }
 
+    /// Lead #342, on both stores: neither writer gives a locator a second Project,
+    /// whatever its caller read before; with the locator's own Project both commit.
+    #[test]
+    fn a_locator_never_gets_a_second_project() {
+        fn check<S: FixtureStore>() {
+            use swarm_kernel_core::authority::{AuthorityRecord, CreatedRegistration};
+            use swarm_kernel_core::ids::{OperatorId, ProjectId, SwarmId, TeamId};
+            use swarm_kernel_core::lineage::LifecycleWrite;
+            use swarm_kernel_core::traits::{
+                NewSwarm, OperationKey, OperationRecord, StoreError, SwarmRecord, WallMs,
+            };
+            let mut h = harness::<S>(&fixture());
+            let op: OperatorId = OP.parse().unwrap();
+            let record = |n: u128, project: u128| SwarmRecord {
+                swarm_id: SwarmId::from_u128(100 + n),
+                project_id: ProjectId::from_u128(project),
+                locator: "loc-new".to_owned(),
+                team_id: TeamId::parse(&format!("t{n}")).unwrap(),
+            };
+            let register = |store: &mut S, n: u128, project: u128| {
+                let operation = OperationRecord {
+                    key: OperationKey {
+                        principal: PrincipalRef::Operator(op),
+                        method: "swarm.register",
+                        operation_id: format!("op-{n}").parse().unwrap(),
+                    },
+                    params_digest: [0; 32],
+                    request_digest: None,
+                    result: b"{}".to_vec(),
+                    at: WallMs(5),
+                    auth: None,
+                };
+                let who = PrincipalRef::Operator(op);
+                store.register_swarm(record(n, project), None, who, operation)
+            };
+            let create = |store: &mut S, n: u128, project: u128| {
+                let swarm = record(n, project);
+                let id = swarm.swarm_id;
+                let mut w = LifecycleWrite::new(id, WallMs(5), 0);
+                w.create = Some(Box::new(NewSwarm {
+                    swarm,
+                    authority: AuthorityRecord::created(
+                        id,
+                        WallMs(5),
+                        CreatedRegistration::default(),
+                    ),
+                    operator: op,
+                    credential_epoch: None,
+                }));
+                store.commit_lifecycle(w)
+            };
+            let store = h.service.store_mut();
+            assert_eq!(register(store, 1, 7), Ok(()));
+            assert_eq!(register(store, 2, 8), Err(StoreError::Conflict));
+            assert_eq!(create(store, 3, 8), Err(StoreError::Conflict));
+            assert_eq!(register(store, 2, 7), Ok(()));
+            assert_eq!(create(store, 3, 7), Ok(()));
+            assert_eq!(swarms(&h), 4);
+        }
+        check::<MemoryStore>();
+        check::<SqliteStore>();
+    }
+
     /// Crash points (ATK-016 for `swarm.create`): a fault at every point of the
     /// creation's transaction leaves no Swarm, scope, policy, intent, audit row or
     /// stored operation; the consumed grant stays consumed, and a retry with a
@@ -692,6 +755,16 @@ mod tests {
         /// At the first check of `at`, another connection registers the natural
         /// key for `owner` (it is then in `owner`'s scopes).
         fn race(h: &Harness<SqliteStore>, at: &'static str, owner: &str) -> Arc<Mutex<bool>> {
+            race_for(h, at, owner, "team-a")
+        }
+
+        /// As [`race`], with the team the other connection registers at `loc-1`.
+        fn race_for(
+            h: &Harness<SqliteStore>,
+            at: &'static str,
+            owner: &str,
+            team: &'static str,
+        ) -> Arc<Mutex<bool>> {
             let dir = h.service.store().dir().unwrap().to_owned();
             let owner: OperatorId = owner.parse().unwrap();
             let done = Arc::new(Mutex::new(false));
@@ -702,7 +775,7 @@ mod tests {
                     swarm_id: racer(),
                     project_id: ProjectId::from_u128(RACER),
                     locator: "loc-1".to_owned(),
-                    team_id: "team-a".parse().unwrap(),
+                    team_id: team.parse().unwrap(),
                 };
                 let op = OperationRecord {
                     key: OperationKey {
@@ -771,6 +844,41 @@ mod tests {
             assert_eq!(e["code"], json!("not_found"), "{e}");
             assert!(e.get("data").is_none(), "{e}");
             assert_eq!(swarm_ids(&h).len(), 2);
+        }
+
+        /// The other connection wrote the first Swarm of this locator, for another
+        /// team: the request creates its own Swarm in that Project, whoever owns it
+        /// (as without the race, Lead #342).
+        #[test]
+        fn a_race_for_another_team_of_the_locator_gives_one_project() {
+            let project = json!(ProjectId::from_u128(RACER).to_string());
+            for (method, at) in [
+                ("swarm.create", points::LIFECYCLE),
+                ("swarm.register", points::REGISTER_SWARM),
+            ] {
+                for owner in [OP, OP2] {
+                    let mut f = fixture();
+                    let p = if method == "swarm.create" {
+                        params("op-c", "team-a", json!([create_entry("alice", "paseo")]))
+                    } else {
+                        json!({"locator": "loc-1", "team_id": "team-a", "operation_id": "op-reg"})
+                    };
+                    grant(&mut f, "operator", &p);
+                    f["grants"][0]["method"] = json!(method);
+                    f["grants"][0]["request"]["method"] = json!(method);
+                    let mut h = authority_harness::<SqliteStore>(&f).unwrap();
+                    let done = race_for(&h, at, owner, "team-b");
+                    let r = call(&mut h, method, &p);
+                    assert!(*done.lock().unwrap(), "the other connection ran");
+                    let ok = r.ok().unwrap_or_else(|| panic!("{method} {owner}: {r:?}"));
+                    assert_eq!(ok["project_id"], project, "{method} {owner}");
+                    assert_ne!(ok["swarm_id"], json!(racer().to_string()));
+                    let id: SwarmId = ok["swarm_id"].as_str().unwrap().parse().unwrap();
+                    let stored = h.service.store().swarm(&id).unwrap().unwrap();
+                    assert_eq!(json!(stored.project_id.to_string()), project);
+                    assert_eq!(swarm_ids(&h).len(), 3, "fixture, racer and this one");
+                }
+            }
         }
 
         fn register_case(owner: &str) -> (Response, Harness<SqliteStore>) {

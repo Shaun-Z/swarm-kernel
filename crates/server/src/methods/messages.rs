@@ -222,7 +222,7 @@ impl<S: Store> Service<S> {
             swarm,
             origin_node: self.config.node_id,
             sender,
-            recipient: to,
+            recipient: to.clone(),
             idempotency_key: p.idempotency_key.0.clone(),
             fingerprint,
             delivery_id,
@@ -261,17 +261,15 @@ impl<S: Store> Service<S> {
         self.committed()?;
         let mut events = Vec::new();
         if !duplicate {
-            // The admission committed: a failed read from here on costs the event,
-            // never the reply (EVENTS-AUDIT).
+            // The admission committed: a failed read from here on costs the event or
+            // delays the wake-up, never the reply (EVENTS-AUDIT).
+            self.wake_member(&swarm, &to);
             let admitted = self
                 .store
                 .delivery(&delivery_id)
                 .map_err(KernelError::from)
                 .and_then(|r| r.ok_or(KernelError::CorruptStore))
-                .and_then(|record| {
-                    self.mark_available(&record)?;
-                    self.state_event(&record)
-                });
+                .and_then(|record| self.state_event(&record));
             match admitted {
                 Ok(event) => events.push(event),
                 Err(e) => self.not_sent(&delivery_id, &e),

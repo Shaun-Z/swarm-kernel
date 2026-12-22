@@ -253,7 +253,7 @@ impl<S: Store> Service<S> {
     }
 
     /// The deliveries to `member` in `states`, in admission order.
-    fn deliveries_to(
+    pub(crate) fn deliveries_to(
         &self,
         swarm: &SwarmId,
         member: &MemberId,
@@ -433,14 +433,11 @@ impl<S: Store> Service<S> {
     }
 
     /// `delivery.available` for the members that may get a delivery after `writes`
-    /// committed and have one waiting (SPEC §14.15). Only a hint, so a failed read
-    /// never turns a committed change into an error: the Driver also polls.
+    /// committed and have one waiting (SPEC §14.15). A failed read never turns the
+    /// committed change into an error; the tick tries that wake-up again.
     pub(super) fn mark_leasable(&mut self, writes: &[AvailabilityWrite]) {
         for w in writes {
-            let waiting = self.deliveries_to(&w.swarm, &w.member, &[DeliveryState::Queued]);
-            if waiting.is_ok_and(|d| !d.is_empty()) {
-                let _ = self.mark_member(&w.swarm, &w.member);
-            }
+            self.wake_if_waiting(&w.swarm, &w.member);
         }
     }
 

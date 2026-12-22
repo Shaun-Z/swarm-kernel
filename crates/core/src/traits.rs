@@ -439,7 +439,8 @@ pub struct SwarmRecord {
 /// A Swarm `swarm.create` makes, written first in its lifecycle transaction (SPEC
 /// §15.5 steps 0 and 3): the store re-reads the calling operator and refuses with
 /// [`StoreError::Revoked`] when it was revoked, or rotated past `credential_epoch`,
-/// since the request authenticated; a natural-key hit is [`StoreError::Conflict`].
+/// since the request authenticated; a natural-key hit, or another Project for the
+/// same locator, is [`StoreError::Conflict`].
 /// The Swarm joins the scopes of the operator and of every live principal created
 /// under it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -505,7 +506,8 @@ pub trait ControlStore {
     /// Creates the swarm and grants it to `scope_to` (the registering principal) and,
     /// when `scope_to` is an operator, to every live driver created under it, in the
     /// same transaction (SPEC §12.2).
-    /// [`StoreError::Conflict`] if the natural key or the swarm ID exists;
+    /// [`StoreError::Conflict`] if the natural key or the swarm ID exists, or the
+    /// locator already has another Project (one locator, one Project on this node);
     /// [`StoreError::Revoked`], before any write, unless `scope_to` is stored and not
     /// revoked (a rotation is not checked here).
     /// The Swarm's authority record starts `native`, `off`, revision 0, with

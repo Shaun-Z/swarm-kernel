@@ -18,21 +18,26 @@ mod tests {
     const ALICE: &str = "sess_0123456789ABCDEFGHJKMNPQRS";
     /// One of each kind: C0, line feed, DEL, C1 (`CSI` and next line), and the
     /// characters that reorder or hide text.
-    const ACTIVE: [char; 16] = [
+    const ACTIVE: [char; 21] = [
         '\u{1b}',
         '\n',
         '\r',
         '\u{7f}',
         '\u{85}',
         '\u{9b}',
+        '\u{ad}',
         '\u{61c}',
+        '\u{180e}',
         '\u{200b}',
         '\u{200f}',
         '\u{2028}',
         '\u{202e}',
         '\u{2066}',
         '\u{2069}',
+        '\u{3164}',
         '\u{feff}',
+        '\u{fff9}',
+        '\u{fffb}',
         '\u{e0001}',
         '\u{e007f}',
     ];

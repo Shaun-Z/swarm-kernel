@@ -482,11 +482,15 @@ pub(crate) fn shown(lines: &[String]) -> String {
     let lines = lines.iter().map(|line| {
         line.chars()
             .map(|c| match c {
-                '\u{61c}'
+                '\u{ad}'
+                | '\u{61c}'
+                | '\u{180e}'
                 | '\u{200b}'..='\u{200f}'
                 | '\u{2028}'..='\u{202e}'
                 | '\u{2060}'..='\u{206f}'
+                | '\u{3164}'
                 | '\u{feff}'
+                | '\u{fff9}'..='\u{fffb}'
                 | '\u{e0000}'..='\u{e007f}' => c.escape_unicode().to_string(),
                 c if c.is_control() => c.escape_unicode().to_string(),
                 c => c.to_string(),

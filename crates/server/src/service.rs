@@ -94,6 +94,24 @@ impl<
 {
 }
 
+/// Whose driver a missed `delivery.available` is for. At most one entry per queued
+/// delivery and per member.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Wake {
+    /// The recipient of this delivery, which could not be read.
+    Delivery(DeliveryId),
+    Member(SwarmId, MemberId),
+}
+
+impl std::fmt::Display for Wake {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Delivery(d) => write!(f, "delivery {d}"),
+            Self::Member(swarm, member) => write!(f, "member {member} of {swarm}"),
+        }
+    }
+}
+
 /// Failpoint checked after a state change committed and before its result is
 /// returned: a fault there loses the response, never the change (SPEC §7.1, results
 /// only after commit; retries are idempotent).
@@ -208,9 +226,9 @@ pub struct Service<S: Store> {
     policies: BTreeMap<SwarmId, (u64, Arc<Policy>)>,
     /// `delivery.available` pacing per driver: last sent, and what is pending.
     available: BTreeMap<DriverId, Available>,
-    /// Deliveries whose committed change could not be read back: the tick marks
-    /// their drivers (EVENTS-AUDIT, Lead #336).
-    missed_wakes: BTreeSet<DeliveryId>,
+    /// Wake-ups that a failed read lost after a commit: the tick tries them again
+    /// (EVENTS-AUDIT, Lead #336, #342).
+    missed_wakes: BTreeSet<Wake>,
     /// `lifecycle.available` pacing per `kernel` Swarm (SPEC §14.7).
     pub(crate) lifecycle_available: BTreeMap<SwarmId, (Option<MonoMs>, bool)>,
     /// Intent lease timers: intent → (lease epoch, monotonic deadline) (SPEC §14.7,
@@ -1057,17 +1075,29 @@ impl<S: Store> Service<S> {
         events
     }
 
-    /// The event of one committed write, and the timers that follow it.
+    /// The event of one committed write, and the timers that follow it. The wake-up of
+    /// the recipient's driver does not depend on the event: either can fail alone.
     fn committed_event(&mut self, w: &TransitionWrite) -> Result<Event, KernelError> {
+        let queued = w.next.state == DeliveryState::Queued;
         let record = self
             .store
-            .delivery(&w.delivery_id)?
-            .ok_or(KernelError::CorruptStore)?;
+            .delivery(&w.delivery_id)
+            .map_err(KernelError::from)
+            .and_then(|r| r.ok_or(KernelError::CorruptStore));
+        let record = match record {
+            Ok(record) => record,
+            Err(e) => {
+                if queued {
+                    self.missed(Wake::Delivery(w.delivery_id), &e);
+                }
+                return Err(e);
+            }
+        };
         if record.status.state != DeliveryState::Dispatching {
             self.leases.remove(&w.delivery_id);
         }
         if record.status.state == DeliveryState::Queued {
-            self.mark_available(&record)?;
+            self.wake_recipient(&record);
         }
         self.state_event(&record)
     }
@@ -1076,31 +1106,11 @@ impl<S: Store> Service<S> {
     /// the request keeps its result, because the change is in the ledger and readers
     /// see it on their next `message.get`, `message.list` or `swarm.status`; the
     /// operator's log says which event was not sent.
-    ///
-    /// The failed read may also have lost the wake-up of the recipient's driver, so
-    /// the next ticks try that again ([`Self::retry_wakes`], Lead #336).
     pub(crate) fn not_sent(&mut self, delivery: &DeliveryId, e: &KernelError) {
-        self.missed_wakes.insert(*delivery);
         self.notes.push(format!(
             "message.state of {delivery} not sent ({}); the ledger has the change",
             e.code()
         ));
-    }
-
-    /// Marks `delivery.available` for each delivery whose event could not be built
-    /// and that is still `queued`; one whose read fails again stays for the next
-    /// tick.
-    fn retry_wakes(&mut self) {
-        for id in std::mem::take(&mut self.missed_wakes) {
-            let woken = match self.store.delivery(&id) {
-                Ok(Some(d)) if d.status.state == DeliveryState::Queued => self.mark_available(&d),
-                Ok(_) => Ok(()),
-                Err(e) => Err(e.into()),
-            };
-            if woken.is_err() {
-                self.missed_wakes.insert(id);
-            }
-        }
     }
 
     // ------------------------------------------------------------ delivery.available
@@ -1116,17 +1126,71 @@ impl<S: Store> Service<S> {
         }
     }
 
-    /// Marks `delivery.available` pending for the driver of the recipient's session.
-    /// Not for a recipient that cannot get a message now (SPEC §14.15).
-    pub(crate) fn mark_available(&mut self, delivery: &DeliveryRecord) -> Result<(), KernelError> {
-        self.mark_member(&delivery.message_id.swarm, &delivery.recipient)
+    /// Marks `delivery.available` for the driver of `delivery`'s recipient.
+    pub(crate) fn wake_recipient(&mut self, delivery: &DeliveryRecord) {
+        self.wake_member(&delivery.message_id.swarm, &delivery.recipient);
     }
 
-    pub(crate) fn mark_member(
-        &mut self,
-        swarm: &SwarmId,
-        member: &MemberId,
-    ) -> Result<(), KernelError> {
+    /// Marks `delivery.available` for the driver of `member`, which has a delivery
+    /// waiting. Called after the commit that made it wait, so a failed read never
+    /// becomes the caller's error: the next ticks try the wake-up again.
+    pub(crate) fn wake_member(&mut self, swarm: &SwarmId, member: &MemberId) {
+        if let Err(e) = self.mark_member(swarm, member) {
+            self.missed(Wake::Member(*swarm, member.clone()), &e);
+        }
+    }
+
+    /// As [`Self::wake_member`], when it is not known that a delivery waits.
+    pub(crate) fn wake_if_waiting(&mut self, swarm: &SwarmId, member: &MemberId) {
+        self.try_wake(Wake::Member(*swarm, member.clone()));
+    }
+
+    /// A wake-up did not complete because a read failed with `e`. It is kept for the
+    /// next tick, except when the stored row is damaged: that read fails on every
+    /// tick, so the log says it once and the Driver's own polling remains.
+    fn missed(&mut self, wake: Wake, e: &KernelError) {
+        if matches!(e, KernelError::CorruptStore) {
+            self.notes
+                .push(format!("no delivery.available for {wake} ({})", e.code()));
+        } else {
+            self.missed_wakes.insert(wake);
+        }
+    }
+
+    fn try_wake(&mut self, wake: Wake) {
+        let woken = match &wake {
+            Wake::Delivery(id) => match self.store.delivery(id) {
+                Ok(Some(d)) if d.status.state == DeliveryState::Queued => {
+                    self.mark_member(&d.message_id.swarm, &d.recipient)
+                }
+                Ok(_) => Ok(()),
+                Err(e) => Err(e.into()),
+            },
+            Wake::Member(swarm, member) => {
+                match self.deliveries_to(swarm, member, &[DeliveryState::Queued]) {
+                    Ok(waiting) if waiting.is_empty() => Ok(()),
+                    Ok(_) => self.mark_member(swarm, member),
+                    Err(e) => Err(e),
+                }
+            }
+        };
+        if let Err(e) = woken {
+            self.missed(wake, &e);
+        }
+    }
+
+    /// Tries every missed wake-up again. One that still has a delivery waiting is
+    /// marked; one whose read fails again stays ([`Self::missed`]).
+    fn retry_wakes(&mut self) {
+        for wake in std::mem::take(&mut self.missed_wakes) {
+            self.try_wake(wake);
+        }
+    }
+
+    /// Marks `delivery.available` pending for the driver of `member`'s session. Not
+    /// for a member that cannot get a message now (SPEC §14.15). Nothing is marked
+    /// when it fails.
+    fn mark_member(&mut self, swarm: &SwarmId, member: &MemberId) -> Result<(), KernelError> {
         if self.is_blocked(swarm, member)? {
             return Ok(());
         }

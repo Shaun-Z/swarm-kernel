@@ -11,15 +11,18 @@
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
     use serde_json::{Value, json};
     use swarm_kernel_core::delivery::DeliveryState;
-    use swarm_kernel_core::ids::DeliveryId;
+    use swarm_kernel_core::ids::{DeliveryId, DriverId};
     use swarm_kernel_core::traits::OutboxStore;
     use swarm_kernel_proto::handshake::Version;
     use swarm_kernel_server::caller::{Caller, ConnectionId};
-    use swarm_kernel_server::event::Reply;
+    use swarm_kernel_server::event::{Event, Reply};
     use swarm_kernel_store::{SqliteStore, points};
-    use swarm_kernel_testkit::fakes::SeededRandom;
+    use swarm_kernel_testkit::fakes::{Failpoints, SeededRandom};
     use swarm_kernel_testkit::harness::{Harness, Response, SWARM};
     use swarm_kernel_testkit::vectors::authority_harness;
 
@@ -331,42 +334,201 @@ mod tests {
         assert_ne!(state(&h), DeliveryState::Dispatching);
     }
 
-    /// Lead #336: the read that failed after the commit would also have woken the
-    /// recipient's driver. The tick does it once the store reads again, once only;
-    /// while reads still fail, the wake-up is kept.
-    #[test]
-    fn a_tick_wakes_the_driver_of_a_delivery_whose_event_could_not_be_built() {
-        use swarm_kernel_server::event::Event;
-        let bobs: swarm_kernel_core::ids::DriverId = DRV_B.parse().expect("driver");
-        let woken = |events: &[Event]| {
-            events
-                .iter()
-                .any(|e| matches!(e, Event::DeliveryAvailable { driver, .. } if *driver == bobs))
-        };
-        let mut h = harness();
-        attach(&mut h, "driver_a");
-        // The fixture's own delivery to bob is out of the way.
+    /// How many wake-ups of bob's driver are in `events`.
+    fn wakes(events: &[Event]) -> usize {
+        let bobs: DriverId = DRV_B.parse().expect("driver");
+        events
+            .iter()
+            .filter(|e| matches!(e, Event::DeliveryAvailable { driver, .. } if *driver == bobs))
+            .count()
+    }
+
+    fn next_interval(h: &H) {
         h.clock
-            .advance(h.service.config().available_interval_ms + 1);
-        let _ = h.tick().expect("tick");
-        reads_fail_after(&h, points::ADMIT_COMMIT);
-        let r = wire(
+            .advance(h.service.config().available_interval_ms.saturating_add(1));
+    }
+
+    /// The wake-ups of the next three intervals.
+    fn later_wakes(h: &mut H) -> usize {
+        (0..3)
+            .map(|_| {
+                next_interval(h);
+                wakes(&h.tick().expect("tick"))
+            })
+            .sum()
+    }
+
+    /// The `n`th check of `point` from now on fails, and no other.
+    fn fail_nth(faults: &Arc<Failpoints>, point: &'static str, n: u64) {
+        let f = faults.clone();
+        faults.hook(point, move || match n.checked_sub(1) {
+            None => f.arm(point, 1),
+            Some(left) => fail_nth(&f, point, left),
+        });
+    }
+
+    /// `f` after bob's driver reported him unavailable, with every wake-up of that
+    /// time sent.
+    fn back_from_an_outage(mut f: Value) -> H {
+        f["principals"]["driver_b"]["capabilities"] = json!(["ack", "availability", "lifecycle"]);
+        let mut h = authority_harness::<SqliteStore>(&f).expect("harness");
+        attach(&mut h, "driver_b");
+        let out = call(
             &mut h,
-            "driver_a",
-            "message.send",
-            &json!({"swarm_id": SWARM, "from": {"session_id": LEAD, "epoch": 1},
-                "to": "bob", "thread_id": "t", "summary": "s", "body": "b",
-                "idempotency_key": "k1"}),
+            "driver_b",
+            "driver.availability",
+            &json!({"swarm_id": SWARM, "session": {"session_id": BOB, "epoch": 1},
+                "state": "unavailable", "reason": "usage_limit", "report_id": "r1"}),
         );
-        assert!(r.result.is_ok(), "{r:?}");
-        assert!(!woken(&r.events), "{r:?}");
-        // The store still fails: nothing is sent and nothing is forgotten.
-        let failing = h.tick();
-        assert!(!failing.is_ok_and(|e| woken(&e)));
-        reads_work(&h);
-        assert!(woken(&h.tick().expect("tick")), "the missed wake-up");
-        h.clock
-            .advance(h.service.config().available_interval_ms + 1);
-        assert!(!woken(&h.tick().expect("tick")), "once only");
+        assert!(out.ok().is_some(), "{out:?}");
+        next_interval(&h);
+        let _ = h.tick().expect("tick");
+        h
+    }
+
+    fn bob_is_back() -> Value {
+        json!({"swarm_id": SWARM, "session": {"session_id": BOB, "epoch": 1},
+            "state": "available", "report_id": "r2"})
+    }
+
+    /// A request after which bob has a delivery he can get: its caller, method,
+    /// params, commit point and the store it starts from.
+    type Waking = (&'static str, &'static str, Value, &'static str, H);
+
+    /// Requests that wake bob's driver by the three ways: an admission, a delivery
+    /// that is `queued` again, and a member that can work again.
+    fn waking() -> Vec<Waking> {
+        let mut send = harness();
+        attach(&mut send, "driver_a");
+        // The fixture's own delivery to bob is out of the way.
+        next_interval(&send);
+        let _ = send.tick().expect("tick");
+
+        let requeue = json!({"swarm_id": SWARM, "delivery_id": D2, "operation_id": "op-rq",
+            "action": "requeue", "accept_duplicate": true});
+        let mut f = fixture();
+        f["deliveries"][0]["state"] = json!("uncertain");
+        f["deliveries"][0]["lease_epoch"] = json!(1);
+        f["grants"] = json!([{"operator": "operator", "kind": "operation",
+            "method": "delivery.resolve", "swarm_id": SWARM, "operation_id": "op-rq",
+            "request": {"method": "delivery.resolve", "params": requeue}}]);
+        let resolve = authority_harness::<SqliteStore>(&f).expect("harness");
+
+        let able = back_from_an_outage(fixture());
+        vec![
+            (
+                "driver_a",
+                "message.send",
+                json!({"swarm_id": SWARM, "from": {"session_id": LEAD, "epoch": 1},
+                    "to": "bob", "thread_id": "t", "summary": "s", "body": "b",
+                    "idempotency_key": "k1"}),
+                points::ADMIT_COMMIT,
+                send,
+            ),
+            (
+                "operator",
+                "delivery.resolve",
+                requeue,
+                points::APPLY_COMMIT,
+                resolve,
+            ),
+            (
+                "driver_b",
+                "driver.availability",
+                bob_is_back(),
+                points::AVAILABILITY_COMMIT,
+                able,
+            ),
+        ]
+    }
+
+    /// Lead #336, #342: whichever single read fails after the commit, the driver is
+    /// woken exactly once: by the request, or by a tick when that read lost the
+    /// wake-up. A read that fails after the mark costs no second one.
+    #[test]
+    fn one_failed_read_after_the_commit_gives_one_wake_up() {
+        for case in 0..waking().len() {
+            let mut n = 0;
+            loop {
+                let (who, method, params, commit, mut h) = waking().swap_remove(case);
+                let faults = h.faults.clone();
+                let before = Arc::new(AtomicU64::new(0));
+                let at_commit = before.clone();
+                h.faults.hook(commit, move || {
+                    at_commit.store(faults.hits(points::READ), Ordering::SeqCst);
+                    fail_nth(&faults, points::READ, n);
+                });
+                let r = wire(&mut h, who, method, &params);
+                assert!(r.result.is_ok(), "{method} read {n}: {r:?}");
+                // Unused hooks and faults never reach the ticks.
+                let reached = h.faults.hits(points::READ) - before.load(Ordering::SeqCst);
+                h.faults.hook(points::READ, || {});
+                h.faults.disarm(points::READ);
+                let total = wakes(&r.events) + later_wakes(&mut h);
+                assert_eq!(total, 1, "{method} read {n}");
+                // Every read of the reply had its turn.
+                if reached <= n {
+                    assert!(n > 1, "{method} reads after its commit");
+                    break;
+                }
+                n += 1;
+            }
+        }
+    }
+
+    /// A member that can work again and has no delivery waiting wakes nobody, also
+    /// when the tick has to look again.
+    #[test]
+    fn no_wake_up_without_a_waiting_delivery() {
+        for fails in [false, true] {
+            let mut f = fixture();
+            f["deliveries"][0]["state"] = json!("expired");
+            let mut h = back_from_an_outage(f);
+            if fails {
+                h.faults
+                    .arm_after(points::AVAILABILITY_COMMIT, points::READ);
+            }
+            let r = wire(&mut h, "driver_b", "driver.availability", &bob_is_back());
+            h.faults.disarm(points::READ);
+            assert!(r.result.is_ok(), "{r:?}");
+            assert_eq!(wakes(&r.events).saturating_add(later_wakes(&mut h)), 0);
+        }
+    }
+
+    /// While every read fails, a wake-up is neither sent nor forgotten; the first
+    /// tick that reads again sends it, once.
+    #[test]
+    fn a_missed_wake_up_waits_until_the_store_reads_again() {
+        for (who, method, params, commit, mut h) in waking() {
+            h.faults.arm_after(commit, points::READ);
+            let r = wire(&mut h, who, method, &params);
+            assert!(r.result.is_ok(), "{method}: {r:?}");
+            assert_eq!(wakes(&r.events), 0, "{method}");
+            for _ in 0..2 {
+                next_interval(&h);
+                assert!(!h.tick().is_ok_and(|e| wakes(&e) > 0), "{method}");
+            }
+            h.faults.disarm(points::READ);
+            assert_eq!(later_wakes(&mut h), 1, "{method}");
+        }
+    }
+
+    /// A damaged row fails on every tick: its wake-up is dropped and noted, and the
+    /// driver finds the delivery by polling (Lead #354).
+    #[test]
+    fn a_wake_up_that_meets_a_damaged_row_is_dropped_and_noted() {
+        for (who, method, params, commit, mut h) in waking() {
+            reads_fail_after(&h, commit);
+            let r = wire(&mut h, who, method, &params);
+            reads_work(&h);
+            assert!(r.result.is_ok(), "{method}: {r:?}");
+            assert!(
+                r.notes
+                    .iter()
+                    .any(|n| n.contains("no delivery.available for")),
+                "{method}: {r:?}"
+            );
+            assert_eq!(wakes(&r.events) + later_wakes(&mut h), 0, "{method}");
+        }
     }
 }

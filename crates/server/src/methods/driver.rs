@@ -312,9 +312,9 @@ impl<S: Store> Service<S> {
                 Err(e) => return Err(e),
             }
         };
-        // Only a hint, so a failed read costs the hint, never the leases.
+        // A failed read never costs the leases.
         for d in &left_out {
-            let _ = self.mark_available(d);
+            self.wake_recipient(d);
         }
         // Timers start with the commit, not with the response: a lease whose response
         // is lost still lapses after its TTL.

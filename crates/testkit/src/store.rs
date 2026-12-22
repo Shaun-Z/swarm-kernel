@@ -1347,7 +1347,7 @@ impl ControlStore for MemoryStore {
                 || t.swarms
                     .values()
                     .any(|s| s.locator == swarm.locator && s.team_id == swarm.team_id);
-            if taken {
+            if taken || other_project(t, &swarm) {
                 return Err(StoreError::Conflict);
             }
             t.grants.insert((scope_to, swarm.swarm_id));
@@ -2510,6 +2510,14 @@ fn open_sessions_in(t: &Tables, owner: &SessionOwner) -> Vec<SessionRecord> {
         .collect()
 }
 
+/// As the SQLite store's `settle_project`: the locator already has another Project.
+fn other_project(t: &Tables, swarm: &SwarmRecord) -> bool {
+    t.swarms
+        .values()
+        .find(|s| s.locator == swarm.locator)
+        .is_some_and(|s| s.project_id != swarm.project_id)
+}
+
 /// The memory twin of the SQLite `create_swarm_in` (SPEC §15.5 steps 0 and 3).
 fn create_swarm_in(
     t: &mut Tables,
@@ -2529,7 +2537,11 @@ fn create_swarm_in(
         || t.swarms
             .values()
             .any(|s| s.locator == swarm.locator && s.team_id == swarm.team_id);
-    if taken || c.authority.swarm != swarm.swarm_id || !c.authority.is_created() {
+    if taken
+        || other_project(t, swarm)
+        || c.authority.swarm != swarm.swarm_id
+        || !c.authority.is_created()
+    {
         return Err(StoreError::Conflict);
     }
     t.grants.insert((operator, swarm.swarm_id));
