@@ -767,6 +767,11 @@ impl<S: Store> Service<S> {
     ) -> Result<Option<TransitionWrite>, KernelError> {
         let t = transition(record.status, event, driver).map_err(|_| KernelError::Internal)?;
         let mut next = t.next;
+        // A retryable refusal, `not_attempted` and an idempotent lapse end the lease
+        // by returning the delivery to `queued`; that stays so when the domain check
+        // below strands it straight to `uncertain` instead (Lead #224 N1). Only a
+        // direct `dispatching` → `uncertain` lapse leaves the lease open.
+        let close_lease = t.next.state == DeliveryState::Queued;
         let mut domain = None;
         let mut audit_event = audit_event;
         // SPEC §15.9: every exit from `dispatching` that does not reach a terminal
@@ -803,6 +808,7 @@ impl<S: Store> Service<S> {
             delivery_id: record.delivery_id,
             expected: record.status,
             expected_lease: record.lease_epoch,
+            close_lease,
             next,
             lease: None,
             deadline,

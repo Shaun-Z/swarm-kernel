@@ -1414,7 +1414,8 @@ fn apply_transitions(t: &mut Tables, writes: &[TransitionWrite]) -> Result<(), S
         if record.status != w.expected || record.lease_epoch != w.expected_lease {
             return Err(StoreError::Conflict);
         }
-        record.lease_open = lease_open_after(record.lease_open, w.expected.state, w.next.state);
+        record.lease_open =
+            !w.close_lease && lease_open_after(record.lease_open, w.expected.state, w.next.state);
         if w.next.state.is_terminal() {
             t.terminal_at.insert(w.delivery_id, w.at);
         }
@@ -2559,6 +2560,7 @@ mod tests {
         lease: Option<LeaseEpoch>,
     ) -> TransitionWrite {
         TransitionWrite {
+            close_lease: false,
             delivery_id: id,
             expected: DeliveryStatus::new(from.0, from.0 != DeliveryState::Queued),
             expected_lease: from.1,

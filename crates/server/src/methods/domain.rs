@@ -62,6 +62,7 @@ impl<S: Store> Service<S> {
             .map_err(|_| KernelError::Internal)?
             .next;
         Ok(TransitionWrite {
+            close_lease: false,
             delivery_id: d.delivery_id,
             expected: d.status,
             expected_lease: d.lease_epoch,

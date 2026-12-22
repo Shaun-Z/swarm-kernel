@@ -214,6 +214,10 @@ pub(crate) fn check_states<S: FixtureStore>(h: &Harness<S>, want: &Value) -> R {
         if let Some(n) = e.get("lease_epoch").and_then(Value::as_u64) {
             check(&format!("{id}: lease_epoch"), rec.lease_epoch, n)?;
         }
+        // The persisted lease disposition (SPEC §7.1, Lead #224 N1).
+        if let Some(open) = e.bool("lease_open") {
+            check(&format!("{id}: lease_open"), rec.lease_open, open)?;
+        }
         // SPEC §15.9: the stranded mark and the recorded deduplication domain
         // (`{driver_id, kind, handle}` or null).
         if let Some(m) = e.bool("stranded") {

@@ -265,6 +265,7 @@ impl<S: Store> Service<S> {
             let holder =
                 Self::holder_for(caller, access, attach_epoch).ok_or(KernelError::Internal)?;
             writes.push(TransitionWrite {
+                close_lease: false,
                 delivery_id: record.delivery_id,
                 expected: record.status,
                 expected_lease: record.lease_epoch,
@@ -925,17 +926,19 @@ impl<S: Store> Service<S> {
             );
             if let Some(w) = self.plan(&d, e.evidence.event(), leased_traits(&d), note)? {
                 let mut next = d.clone();
-                next.lease_open = swarm_kernel_core::delivery::lease_open_after(
-                    d.lease_open,
-                    d.status.state,
-                    w.next.state,
-                );
+                next.lease_open = !w.close_lease
+                    && swarm_kernel_core::delivery::lease_open_after(
+                        d.lease_open,
+                        d.status.state,
+                        w.next.state,
+                    );
                 next.status = w.next;
                 working.insert(id, next);
                 match writes.iter_mut().find(|x| x.delivery_id == id) {
                     // A second change to one delivery: keep the first expectation.
                     Some(existing) => {
                         existing.next = w.next;
+                        existing.close_lease |= w.close_lease;
                         existing.deadline = w.deadline.or(existing.deadline);
                     }
                     None => writes.push(w),
@@ -1060,6 +1063,7 @@ impl<S: Store> Service<S> {
             KernelError::Conflict("requeue without idempotent_deliver needs accept_duplicate")
         })?;
         let w = TransitionWrite {
+            close_lease: false,
             delivery_id: d.delivery_id,
             expected: d.status,
             expected_lease: d.lease_epoch,

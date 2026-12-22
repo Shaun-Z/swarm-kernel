@@ -1678,7 +1678,8 @@ pub(crate) fn apply_transitions(
         if record.status != w.expected || record.lease_epoch != w.expected_lease {
             return Err(StoreError::Conflict);
         }
-        let lease_open = lease_open_after(record.lease_open, w.expected.state, w.next.state);
+        let lease_open =
+            !w.close_lease && lease_open_after(record.lease_open, w.expected.state, w.next.state);
         let (epoch, holder) = match w.lease {
             Some((epoch, holder)) => (epoch.get(), Some(holder)),
             None => (record.lease_epoch, record.lease_holder),

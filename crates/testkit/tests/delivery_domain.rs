@@ -631,3 +631,121 @@ fn the_same_handle_under_another_owner_keeps_the_old_sessions_archive() {
         }),
     );
 }
+
+fn evidence_at(name: &str, conn: &str, who: &str, epoch: u64, kind: &str) -> Value {
+    let params = json!({"sessions": [], "deliveries": [
+        {"delivery_id": D1, "lease_epoch": epoch, "evidence": kind}]});
+    step(name, conn, who, "driver.reconcile", params)
+}
+
+/// Lead #224 N1: the lease's disposition when a delivery strands straight from
+/// `dispatching`. D1 may have been handed off by an earlier lease, its second lease
+/// (epoch 2) is open when alice is bound again, and that lease then ends:
+///
+/// - a retryable refusal or `not_attempted` closes it, as their return to `queued`
+///   would have: a late `handed_off` report gets `stale_lease`, and evidence for
+///   it is ignored;
+/// - a direct (non-idempotent) lapse to `uncertain` leaves it open: a late report
+///   settles the stranded delivery, and evidence counts from the domain's principal
+///   only.
+#[test]
+fn a_strand_at_the_end_of_a_lease_keeps_its_disposition() {
+    let params = requeue_params("op-requeue", D1);
+    let refused = report(
+        "exit",
+        "w",
+        D1,
+        2,
+        json!({"kind": "refused", "retryable": true, "reason": "busy"}),
+    );
+    let lapse = report("exit", "w", D1, 2, json!({"kind": "uncertain"}));
+    let not_attempted = evidence_at("exit", "w", "driver_a", 2, "not_attempted");
+    for (case, exit, open) in [
+        ("retryable refusal", refused, false),
+        ("not_attempted", not_attempted, false),
+        ("direct lapse", lapse, true),
+    ] {
+        let mut steps = vec![
+            attach("a", "w", "driver_a", 1, &["paseo"]),
+            attach("b", "x", "driver_b", 1, &["paseo"]),
+            lease("lease", "w"),
+            report("uncertain", "w", D1, 1, json!({"kind": "uncertain"})),
+            json!({"name": "requeue", "caller": "operator",
+                "method": "delivery.resolve", "params": params}),
+            lease("lease_2", "w"),
+        ];
+        steps.extend(rebind("w", "h-2"));
+        steps.push(exit);
+        let stranded = json!({"state": "uncertain", "outcome_unknown": true, "stranded": true,
+            "lease_epoch": 2, "lease_open": open, "domain": domain(OLD)});
+        let base = json!([
+            {"name": "lease_2", "leases": [D1]},
+            {"name": "bind", "result_fields": {"session.epoch": 2}}
+        ]);
+        let with = |extra: Value| {
+            let mut all = base.as_array().cloned().unwrap_or_default();
+            all.extend(extra.as_array().cloned().unwrap_or_default());
+            Value::Array(all)
+        };
+        // A late report for the lease.
+        let mut by_report = steps.clone();
+        by_report.extend([
+            json!({"name": "check", "caller": "operator", "method": "message.list",
+                "params": {"swarm_id": SWARM}}),
+            report("late", "w", D1, 2, json!({"kind": "handed_off"})),
+        ]);
+        let (late, after) = if open {
+            (
+                json!({"name": "late", "result": {"state": "handed_off"}}),
+                json!({"state": "handed_off", "outcome_unknown": true, "stranded": true}),
+            )
+        } else {
+            (
+                json!({"name": "late", "error_code": "stale_lease"}),
+                stranded.clone(),
+            )
+        };
+        run(
+            &format!("{case}, then a report"),
+            json!({"fixture": granted(fixture(false), &params), "steps": by_report}),
+            json!({
+                "step_expectations": with(json!([
+                    {"name": "check", "result_fields": {"messages.0.delivery.state": "uncertain"}},
+                    late
+                ])),
+                "delivery_states": {D1: after}
+            }),
+        );
+        // Evidence for the lease: from another principal, then from the domain's.
+        let mut by_evidence = steps.clone();
+        by_evidence.extend([
+            json!({"name": "stranded", "caller": "operator", "method": "message.list",
+                "params": {"swarm_id": SWARM}}),
+            evidence_at("other", "x", "driver_b", 2, "handed_off"),
+            evidence_at("owner", "w", "driver_a", 2, "handed_off"),
+        ]);
+        let none = json!({"resolved": [], "stale_sessions": []});
+        let owner = if open {
+            json!({"resolved": [{"delivery_id": D1, "state": "handed_off"}], "stale_sessions": []})
+        } else {
+            none.clone()
+        };
+        run(
+            &format!("{case}, then evidence"),
+            json!({"fixture": granted(fixture(false), &params), "steps": by_evidence}),
+            json!({
+                "step_expectations": with(json!([
+                    {"name": "other", "result": none},
+                    {"name": "owner", "result": owner}
+                ])),
+                "delivery_states": {D1: after}
+            }),
+        );
+        // The disposition itself, right after the exit.
+        run(
+            &format!("{case}, disposition"),
+            json!({"fixture": granted(fixture(false), &params), "steps": steps}),
+            json!({"step_expectations": base, "delivery_states": {D1: stranded}}),
+        );
+    }
+}

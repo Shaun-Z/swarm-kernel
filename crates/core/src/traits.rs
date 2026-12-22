@@ -240,6 +240,11 @@ pub struct TransitionWrite {
     pub expected: DeliveryStatus,
     pub expected_lease: u64,
     pub next: DeliveryStatus,
+    /// The change closes the current lease whatever state it reaches (Lead #224
+    /// N1): a retryable refusal, `not_attempted` or an idempotent lapse whose
+    /// delivery strands straight to `uncertain`. Otherwise stores keep `lease_open`
+    /// by [`crate::delivery::lease_open_after`].
+    pub close_lease: bool,
     /// A new lease: the epoch (current + 1) and the driver that holds it.
     pub lease: Option<(LeaseEpoch, DriverRef)>,
     /// The delivery returns to a queue that is held (SPEC §14.15): its new deadline.
