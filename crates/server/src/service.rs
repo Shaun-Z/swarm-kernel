@@ -236,6 +236,33 @@ pub struct Service<S: Store> {
     /// Deliveries a committed lifecycle write stranded (SPEC §15.9): their
     /// `message.state` events go out with the reply or the timer pass.
     pub(crate) stranded: Vec<DeliveryId>,
+    /// Events of writes that committed before a later step of the same request
+    /// failed: they go out with the reply all the same (Lead #307).
+    pub(crate) landed: Vec<Event>,
+}
+
+/// Holds the service while a request's [`WriteFence`] is set, and clears the fence
+/// when dropped, also when the request unwinds, so neither the tick nor any later
+/// write runs under a stale fence (Lead #307).
+struct Fenced<'a, S: Store>(&'a mut Service<S>);
+
+impl<S: Store> std::ops::Deref for Fenced<'_, S> {
+    type Target = Service<S>;
+    fn deref(&self) -> &Service<S> {
+        self.0
+    }
+}
+
+impl<S: Store> std::ops::DerefMut for Fenced<'_, S> {
+    fn deref_mut(&mut self) -> &mut Service<S> {
+        self.0
+    }
+}
+
+impl<S: Store> Drop for Fenced<'_, S> {
+    fn drop(&mut self) {
+        self.0.store.set_write_fence(None);
+    }
 }
 
 impl<S: Store> std::fmt::Debug for Service<S> {
@@ -311,6 +338,7 @@ impl<S: Store> Service<S> {
             report_budget: Default::default(),
             waits_checked: false,
             stranded: Vec::new(),
+            landed: Vec::new(),
         };
         let mut pending = BTreeMap::new();
         for swarm in service.store.swarms()? {
@@ -425,23 +453,22 @@ impl<S: Store> Service<S> {
         }
         // Observe the clock once, so every write of this request carries its time.
         let now = self.now();
-        self.correct_waits(now);
         let operation = operation_name(&params);
         // Every write of this request reads the principal again inside its own
         // transaction (Lead #275 D1): a revocation or rotation committed by another
         // process after the check above refuses it as at authentication, nothing of
-        // it is written, and the connection closes (SPEC §12.2).
+        // it is written, and the connection closes (SPEC §12.2). The correction of
+        // waits made on the request's behalf is written under the same fence (Lead
+        // #307); the tick makes it again for nobody.
         self.store.take_fence_tripped();
         self.store.set_write_fence(Some(WriteFence {
             principal: caller.principal,
             credential_epoch: caller.credential_epoch,
         }));
-        let out = self.gated(caller, method, params);
-        self.store.set_write_fence(None);
-        let out = if self.store.take_fence_tripped() {
-            Err(KernelError::Unauthenticated)
-        } else {
-            out
+        let out = {
+            let mut fenced = Fenced(self);
+            fenced.correct_waits(now);
+            fenced.gated(caller, method, params)
         };
         let mut reply = match out {
             Ok((result, events)) => Reply {
@@ -451,6 +478,12 @@ impl<S: Store> Service<S> {
             },
             Err(e) => Reply::error(e),
         };
+        // Writes that committed before the fence refused a later one stand (SPEC
+        // §12.2), and so do their events (Lead #307).
+        reply.events.extend(std::mem::take(&mut self.landed));
+        if self.store.take_fence_tripped() {
+            reply.result = Err(KernelError::Unauthenticated);
+        }
         let stranded = std::mem::take(&mut self.stranded);
         match self.stranded_events(&stranded) {
             Ok(events) => reply.events.extend(events),

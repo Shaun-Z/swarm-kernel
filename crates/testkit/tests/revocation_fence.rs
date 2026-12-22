@@ -29,14 +29,18 @@ mod tests {
     use std::time::Duration;
 
     use serde_json::{Value, json};
+    use swarm_kernel_core::KernelError;
     use swarm_kernel_core::delivery::DeliveryState;
     use swarm_kernel_core::ids::{DeliveryId, DriverId, NodeId, SwarmId};
+    use swarm_kernel_core::lineage::{IntentState, LifecycleStore};
+    use swarm_kernel_core::operator::OperatorStore;
     use swarm_kernel_core::traits::{
         AuthorityStore, ControlStore, FaultInjector, OutboxStore, PrincipalRef, PrincipalStore,
         WallMs,
     };
     use swarm_kernel_proto::handshake::Version;
     use swarm_kernel_server::caller::{Caller, ConnectionId};
+    use swarm_kernel_server::event::{Event, Reply};
     use swarm_kernel_server::{Config, Service};
     use swarm_kernel_store::{SqliteStore, points};
     use swarm_kernel_testkit::fakes::{Failpoints, ManualClock, SeededRandom};
@@ -137,6 +141,10 @@ mod tests {
     enum Change {
         Revoke(&'static str),
         Rotate(&'static str),
+        /// Rotates the fixture operator.
+        RotateOperator,
+        /// Revokes the fixture operator.
+        RevokeOperator,
     }
 
     type Done = Arc<Mutex<Option<JoinHandle<Result<(), String>>>>>;
@@ -170,8 +178,8 @@ mod tests {
     fn run_change(dir: &Path, change: Change, locked: mpsc::Sender<()>) -> Result<(), String> {
         let faults = Arc::new(Failpoints::new());
         let inside = match change {
-            Change::Revoke(_) => points::REVOKE_AFTER_ATTACHMENTS,
-            Change::Rotate(_) => points::PRINCIPAL_COMMIT,
+            Change::Revoke(_) | Change::RevokeOperator => points::REVOKE_AFTER_ATTACHMENTS,
+            Change::Rotate(_) | Change::RotateOperator => points::PRINCIPAL_COMMIT,
         };
         faults.hook(inside, move || {
             let _ = locked.send(());
@@ -195,6 +203,19 @@ mod tests {
             Change::Rotate(who) => other
                 .store_mut()
                 .rotate_principal(&PrincipalRef::Driver(driver(who)), [7; 32], WallMs(NOW))
+                .map(drop)
+                .map_err(|e| format!("{e:?}")),
+            Change::RevokeOperator => other
+                .revoke_principal(&PrincipalRef::Operator(OP.parse().expect("operator id")))
+                .map(drop)
+                .map_err(|e| e.to_string()),
+            Change::RotateOperator => other
+                .store_mut()
+                .rotate_principal(
+                    &PrincipalRef::Operator(OP.parse().expect("operator id")),
+                    [8; 32],
+                    WallMs(NOW),
+                )
                 .map(drop)
                 .map_err(|e| format!("{e:?}")),
         }
@@ -394,6 +415,51 @@ mod tests {
         assert_eq!(state(&h), DeliveryState::Queued);
     }
 
+    /// Lead #302: a rotation cuts off the old credential for every write, also
+    /// `swarm.register` (SPEC §12.2). An operator that authenticated at its epoch
+    /// is rotated while its register waits for the write lock: the register's own
+    /// transaction refuses it with `unauthenticated` and no Swarm is registered.
+    /// Without the rotation the same register succeeds (control).
+    #[test]
+    fn a_register_blocked_by_a_rotation_is_refused() {
+        let register = json!({"locator": "loc-new", "team_id": "t",
+            "operation_id": "op-reg"});
+        let authenticated = |h: &H| {
+            let epoch = h
+                .service
+                .store()
+                .principal(&PrincipalRef::Operator(OP.parse().unwrap()))
+                .unwrap()
+                .unwrap()
+                .epoch;
+            let mut c = caller(h, "operator");
+            c.credential_epoch = Some(epoch);
+            c
+        };
+        let swarms = |h: &H| h.service.store().swarms().unwrap().len();
+
+        let mut control = harness();
+        let c = authenticated(&control);
+        let r = control.call_at(&c, Version::V0_3, "swarm.register", &register);
+        assert!(r.ok().is_some(), "{r:?}");
+        assert_eq!(swarms(&control), 2);
+
+        let mut h = harness();
+        let c = authenticated(&h);
+        let done = change_while_blocked(&h, &[points::REGISTER_SWARM], Change::RotateOperator);
+        let r = h.call_at(&c, Version::V0_3, "swarm.register", &register);
+        assert_eq!(joined(&done), Ok(()));
+        assert_eq!(r.code(), Some("unauthenticated"), "{r:?}");
+        assert_eq!(swarms(&h), 1);
+        let p = h
+            .service
+            .store()
+            .principal(&PrincipalRef::Operator(OP.parse().unwrap()))
+            .unwrap()
+            .unwrap();
+        assert!(!p.revoked, "a rotation, not a revocation");
+    }
+
     /// Reverse order: an attach and a bind that commit before the revocation are
     /// ended by it; the revoked driver owns nothing afterwards.
     #[test]
@@ -579,5 +645,273 @@ mod tests {
             "the revocation did not end the session: {audits:?}"
         );
         nothing_left(&mut h, DRV_A);
+    }
+
+    // ------------------------------------------------------------ Lead #307
+
+    /// Executes `params` as `c` the way the transport does, with the request digest
+    /// of the params as received (a grant is bound to it), and returns the reply.
+    fn wire(h: &mut H, c: &Caller, method: &str, params: &Value) -> Reply {
+        use swarm_kernel_server::conn::{Connection, Step};
+        use swarm_kernel_testkit::harness::NoTokens;
+        let c = c.clone().at(Version::V0_3);
+        let payload = json!({"id": 1, "method": method, "params": params}).to_string();
+        let mut conn = Connection::authenticated_at(c.clone(), Version::V0_3);
+        let Step::Execute { id, method, params } =
+            conn.on_payload(payload.as_bytes(), &SeededRandom::new(1), &NoTokens)
+        else {
+            panic!("{method} was not executed");
+        };
+        let digest = conn.request_digest(id);
+        h.service.handle_request(&c, method, params, digest)
+    }
+
+    fn unauthenticated(reply: &Reply) -> bool {
+        matches!(reply.result, Err(KernelError::Unauthenticated)) && reply.closes()
+    }
+
+    fn audits(h: &H, kind: &str) -> Vec<String> {
+        h.service
+            .store()
+            .audit_details()
+            .unwrap()
+            .into_iter()
+            .filter(|(k, _)| k == kind)
+            .map(|(_, d)| d)
+            .collect()
+    }
+
+    const REQUEUE: &str = "op-requeue";
+
+    fn requeue() -> Value {
+        json!({"swarm_id": SWARM, "delivery_id": D2, "operation_id": REQUEUE,
+            "action": "requeue", "accept_duplicate": true})
+    }
+
+    /// D2 is `uncertain`, and the operator holds a single-use grant for the
+    /// `delivery.resolve` that requeues it (SPEC §12.4: always gated on a `kernel`
+    /// Swarm).
+    fn granted() -> H {
+        let mut f = fixture();
+        f["deliveries"][0]["state"] = json!("uncertain");
+        f["deliveries"][0]["lease_epoch"] = json!(1);
+        f["grants"] = json!([{"operator": "operator", "kind": "operation",
+            "method": "delivery.resolve", "swarm_id": SWARM, "operation_id": REQUEUE,
+            "request": {"method": "delivery.resolve", "params": requeue()}}]);
+        authority_harness::<SqliteStore>(&f).expect("harness")
+    }
+
+    fn resolve_landed(h: &H) -> bool {
+        let key = swarm_kernel_core::traits::OperationKey {
+            principal: PrincipalRef::Operator(OP.parse().expect("operator id")),
+            method: "delivery.resolve",
+            operation_id: REQUEUE.parse().expect("operation id"),
+        };
+        h.service.store().operation(&key).unwrap().is_some()
+    }
+
+    /// Lead #307: an operator-gated operation whose operator is revoked while the
+    /// request runs. The grant is consumed in its own transaction before the
+    /// operation (SPEC §12.4), so the order decides what is left:
+    ///
+    /// - revoked while the consumption waits: the consumption is refused, so the
+    ///   grant is never consumed (no `operator.grant.consumed`); the revocation
+    ///   deletes it with the operator's other grants;
+    /// - revoked after the consumption committed, while the resolve's write waits:
+    ///   the grant stays consumed and the operation is refused.
+    ///
+    /// Either way the request gets `unauthenticated`, the connection closes, no
+    /// operation is stored and D2 stays `uncertain`. Control: the grant authorizes
+    /// the requeue.
+    #[test]
+    fn a_granted_operation_blocked_by_its_operators_revocation_is_refused() {
+        let mut control = granted();
+        let c = caller(&control, "operator");
+        let r = wire(&mut control, &c, "delivery.resolve", &requeue());
+        assert!(r.result.is_ok(), "{r:?}");
+        assert_eq!(state(&control), DeliveryState::Queued);
+        assert_eq!(audits(&control, "operator.grant.consumed").len(), 1);
+
+        for (at, consumed) in [(points::GRANT_CONSUME, false), (points::APPLY, true)] {
+            let mut h = granted();
+            let c = caller(&h, "operator");
+            let done = change_while_blocked(&h, &[at], Change::RevokeOperator);
+            let r = wire(&mut h, &c, "delivery.resolve", &requeue());
+            assert_eq!(joined(&done), Ok(()), "{at}");
+            assert!(unauthenticated(&r), "{at}: {r:?}");
+            assert!(!resolve_landed(&h), "{at}: the operation landed");
+            assert_eq!(state(&h), DeliveryState::Uncertain, "{at}");
+            assert_eq!(
+                audits(&h, "operator.grant.consumed").len(),
+                usize::from(consumed),
+                "{at}"
+            );
+            let op = OP.parse().expect("operator id");
+            let p = h
+                .service
+                .store()
+                .principal(&PrincipalRef::Operator(op))
+                .unwrap()
+                .unwrap();
+            assert!(p.revoked, "{at}");
+            // Nothing is left to authorize a retry.
+            let digest = swarm_kernel_proto::canonical::request_digest_bytes(
+                "delivery.resolve",
+                requeue().as_object().unwrap(),
+            )
+            .unwrap();
+            assert_eq!(
+                h.service.store().operation_grants(&op, &digest).unwrap(),
+                Vec::new(),
+                "{at}"
+            );
+        }
+    }
+
+    /// `driver_b` attached, holding D2's lease and carol's `create` intent; returns
+    /// the intent's lease epoch.
+    fn leased_with_intent(h: &mut H) -> u64 {
+        leased(h);
+        let i = call(h, "driver_b", "driver.intents", &json!({"swarm_id": SWARM}));
+        let first = &i.ok().unwrap()["intents"][0];
+        assert_eq!(first["intent_id"], json!(CREATE), "{i:?}");
+        first["lease_epoch"].as_u64().expect("intent lease_epoch")
+    }
+
+    fn create_state(h: &H) -> IntentState {
+        h.service
+            .store()
+            .intent(&CREATE.parse().expect("intent id"))
+            .unwrap()
+            .unwrap()
+            .state
+    }
+
+    fn d2_state_events(events: &[Event]) -> usize {
+        events
+            .iter()
+            .filter(|e| {
+                matches!(e, Event::MessageState { params, .. }
+                    if serde_json::to_value(params).unwrap()["delivery_id"] == json!(D2))
+            })
+            .count()
+    }
+
+    /// Lead #307: a `driver.reconcile` with deliveries and intents commits the
+    /// deliveries first, then the intents in a lifecycle write. A revocation that
+    /// commits between the two: the delivery write stands, and its `message.state`
+    /// event goes out with the reply; the intent write is refused, the request gets
+    /// `unauthenticated` and the connection closes. Control: both land.
+    #[test]
+    fn a_reconcile_revoked_between_its_writes_keeps_the_first_and_its_events() {
+        let reconcile = |intent_epoch: u64| {
+            json!({"sessions": [],
+                "deliveries": [{"delivery_id": D2, "lease_epoch": 1, "evidence": "handed_off"}],
+                "intents": [{"intent_id": CREATE, "lease_epoch": intent_epoch,
+                    "evidence": "refused"}]})
+        };
+        let mut control = harness();
+        let epoch = leased_with_intent(&mut control);
+        let c = caller(&control, "driver_b");
+        let r = wire(&mut control, &c, "driver.reconcile", &reconcile(epoch));
+        assert!(r.result.is_ok(), "{r:?}");
+        assert_eq!(state(&control), DeliveryState::HandedOff);
+        assert_eq!(create_state(&control), IntentState::Failed);
+        assert_eq!(d2_state_events(&r.events), 1, "{r:?}");
+
+        let mut h = harness();
+        let epoch = leased_with_intent(&mut h);
+        let c = caller(&h, "driver_b");
+        let done = change_while_blocked(&h, &[points::LIFECYCLE], Change::Revoke(DRV_B));
+        let r = wire(&mut h, &c, "driver.reconcile", &reconcile(epoch));
+        assert_eq!(joined(&done), Ok(()));
+        assert!(unauthenticated(&r), "{r:?}");
+        assert_eq!(
+            state(&h),
+            DeliveryState::HandedOff,
+            "the first write stands"
+        );
+        assert_eq!(d2_state_events(&r.events), 1, "its event goes out: {r:?}");
+        assert_ne!(
+            create_state(&h),
+            IntentState::Failed,
+            "the second write landed"
+        );
+        nothing_left(&mut h, DRV_B);
+    }
+
+    /// Lead #307: `driver.detach` with `end_sessions` writes the detach (sessions
+    /// ended, operation stored) and then lapses the attachment's leases.
+    ///
+    /// - revoked while the detach's own write waits: nothing of the detach lands
+    ///   (no operation, no `reason detached`); the revocation ends the sessions;
+    /// - revoked after the detach committed, while the lease lapse waits: the
+    ///   detach stands, the lapse is refused and left to the timer, which lapses D2
+    ///   at the next tick; the request still gets `unauthenticated`.
+    ///
+    /// Control: the detach ends the sessions and lapses D2 at once.
+    #[test]
+    fn a_detach_ending_sessions_blocked_by_a_revocation() {
+        let detach = json!({"swarm_id": SWARM, "end_sessions": true, "operation_id": "op-det"});
+        let landed = |h: &H| {
+            let key = swarm_kernel_core::traits::OperationKey {
+                principal: PrincipalRef::Driver(driver(DRV_B)),
+                method: "driver.detach",
+                operation_id: "op-det".parse().expect("operation id"),
+            };
+            h.service.store().operation(&key).unwrap().is_some()
+        };
+        let detached = |h: &H| {
+            audits(h, "session.ended")
+                .iter()
+                .any(|d| d.contains(BOB) && d.contains("reason detached"))
+        };
+
+        let mut control = harness();
+        leased(&mut control);
+        let c = caller(&control, "driver_b");
+        let r = wire(&mut control, &c, "driver.detach", &detach);
+        assert!(r.result.is_ok(), "{r:?}");
+        assert!(landed(&control) && detached(&control));
+        assert_ne!(state(&control), DeliveryState::Dispatching);
+
+        for (at, stands) in [(points::LIFECYCLE, false), (points::APPLY, true)] {
+            let mut h = harness();
+            leased(&mut h);
+            let c = caller(&h, "driver_b");
+            let done = change_while_blocked(&h, &[at], Change::Revoke(DRV_B));
+            let r = wire(&mut h, &c, "driver.detach", &detach);
+            assert_eq!(joined(&done), Ok(()), "{at}");
+            assert!(unauthenticated(&r), "{at}: {r:?}");
+            assert_eq!(landed(&h), stands, "{at}");
+            assert_eq!(detached(&h), stands, "{at}");
+            nothing_left(&mut h, DRV_B);
+        }
+    }
+
+    /// Lead #307: the fence is cleared when a request unwinds. A report panics
+    /// inside its write; `driver_b` is then revoked on another connection. The
+    /// serving kernel's next tick, which writes for nobody, still lapses D2's lease;
+    /// under a stale fence for `driver_b` it would be refused.
+    #[test]
+    fn a_request_that_unwinds_leaves_no_fence_behind() {
+        let mut h = harness();
+        leased(&mut h);
+        let once = Arc::new(AtomicBool::new(false));
+        h.faults.hook(points::APPLY, move || {
+            if !once.swap(true, Ordering::SeqCst) {
+                panic!("forced unwind inside the report's write");
+            }
+        });
+        let report = json!({"delivery_id": D2, "lease_epoch": 1,
+            "outcome": {"kind": "handed_off"}});
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            call(&mut h, "driver_b", "driver.report", &report)
+        }));
+        assert!(unwound.is_err(), "the report did not unwind");
+        assert_eq!(state(&h), DeliveryState::Dispatching);
+        let r = run_change(&dir(&h), Change::Revoke(DRV_B), mpsc::channel().0);
+        assert_eq!(r, Ok(()));
+        nothing_left(&mut h, DRV_B);
     }
 }

@@ -954,8 +954,15 @@ impl<S: Store> Service<S> {
             self.commit_transitions(&writes, closed, None)?;
         }
         // 0.3: intent evidence, one lifecycle transaction per `kernel` Swarm.
-        if let Some(intents) = &p.intents {
-            self.reconcile_intents(caller, intents)?;
+        if let Some(intents) = &p.intents
+            && let Err(e) = self.reconcile_intents(caller, intents)
+        {
+            // The delivery writes above committed and stand: their events and
+            // timers follow them even though the call fails (Lead #307).
+            if let Ok(events) = self.committed_events(&writes) {
+                self.landed.extend(events);
+            }
+            return Err(e);
         }
         // Occupancy and timers follow the committed state, never a failed call.
         self.apply_occupancy(occupancy.updates);
