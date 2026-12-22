@@ -7,11 +7,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use swarm_kernel_core::authority::{AttachRefusal, AuthorityRecord, decide_attach};
+use swarm_kernel_core::authority::{
+    AttachRefusal, AttachmentRecord, AuthorityRecord, decide_attach,
+};
 use swarm_kernel_core::availability::AvailableCause;
 use swarm_kernel_core::delivery::{DeliveryEvent, DeliveryState};
 use swarm_kernel_core::error::{KernelError, Reason};
-use swarm_kernel_core::ids::SwarmId;
+use swarm_kernel_core::ids::{BindingKind, SwarmId};
 use swarm_kernel_core::lineage::TerminateScope;
 use swarm_kernel_core::traits::{AttachWrite, DriverRef, OperationKey, SwarmRecord};
 use swarm_kernel_proto::authority::{
@@ -34,6 +36,8 @@ use crate::service::{Service, Store, audit, holder_traits, to_object};
 pub(crate) struct Attachment {
     pub connection: ConnectionId,
     pub epoch: u64,
+    /// The attaching principal's `attach_epoch` (SPEC §15.4), stored per principal.
+    pub attach_epoch: u64,
 }
 
 /// Volatile attachment state. Attachments belong to live connections, so a restart
@@ -229,8 +233,22 @@ impl<S: Store> Service<S> {
         }
     }
 
+    /// The `attach_epoch` of the caller's attachment to `swarm`, if it holds one.
+    pub(crate) fn attach_epoch_of(&self, caller: &Caller, swarm: &SwarmId) -> Option<u64> {
+        let connection = caller.connection?;
+        self.attachments
+            .by_swarm
+            .get(swarm)
+            .filter(|a| a.connection == connection)
+            .map(|a| a.attach_epoch)
+    }
+
     /// The lease holder for a lease of `swarm` under `access`.
-    pub(crate) fn holder_for(caller: &Caller, access: DriverAccess) -> Option<DriverRef> {
+    pub(crate) fn holder_for(
+        caller: &Caller,
+        access: DriverAccess,
+        attach_epoch: Option<u64>,
+    ) -> Option<DriverRef> {
         let driver = caller.driver_id()?;
         let driver_epoch = match access {
             DriverAccess::Native => None,
@@ -241,6 +259,7 @@ impl<S: Store> Service<S> {
             driver,
             idempotent_deliver: caller.idempotent_deliver,
             driver_epoch,
+            attach_epoch: driver_epoch.and(attach_epoch),
         })
     }
 
@@ -632,6 +651,21 @@ impl<S: Store> Service<S> {
             Err(AttachRefusal::Conflict(reason)) => return Err(refused(reason)),
             Err(AttachRefusal::Exhausted) => return Err(KernelError::Internal),
         };
+        // The principal's own attachment record (SPEC §15.4): its `attach_epoch` only
+        // ever rises. 0.3 attaches declare no kinds and bind only kind `paseo`.
+        let driver = caller.driver_id().ok_or(KernelError::Internal)?;
+        let own = self.store.attachment(&swarm, &driver)?;
+        let attach_epoch = own
+            .as_ref()
+            .map_or(0, |a| a.attach_epoch)
+            .checked_add(1)
+            .filter(|e| *e <= swarm_kernel_core::ids::MAX_SAFE_INTEGER)
+            .ok_or(KernelError::Internal)?;
+        let attachment = AttachmentRecord {
+            attach_epoch,
+            worker_generation: generation,
+            kinds: vec![BindingKind::paseo()],
+        };
         let result = to_object(&DriverAttachResult {
             driver_epoch: uint(attach.driver_epoch)?,
             mode_revision: uint(record.mode_revision)?,
@@ -650,6 +684,9 @@ impl<S: Store> Service<S> {
             expected_mode_revision: record.mode_revision,
             driver_epoch: attach.driver_epoch,
             worker_generation: attach.worker_generation,
+            driver,
+            expected_attach_epoch: own.map(|a| a.attach_epoch),
+            attachment,
             availability: availability.clone(),
             audit: audit(
                 "driver.attached",
@@ -667,6 +704,7 @@ impl<S: Store> Service<S> {
             Attachment {
                 connection,
                 epoch: attach.driver_epoch,
+                attach_epoch,
             },
         );
         if let Some(prev) = previous

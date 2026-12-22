@@ -200,7 +200,12 @@ impl DeliverySim {
 /// state is `to`, for either driver kind.
 pub fn reachable(from: DeliveryState, outcome_unknown: bool, to: DeliveryState) -> bool {
     let current = DeliveryStatus::new(from, outcome_unknown);
-    DeliveryEvent::ALL.iter().any(|event| {
+    // A delivery without the stranded mark (SPEC §15.9), as every state-machine
+    // vector describes it: the stranded deadline is not an event it can meet.
+    let mut unmarked = DeliveryEvent::ALL
+        .iter()
+        .filter(|e| !e.needs_stranded_mark());
+    unmarked.any(|event| {
         [false, true].iter().any(|idem| {
             transition(
                 current,
@@ -218,6 +223,27 @@ pub fn reachable(from: DeliveryState, outcome_unknown: bool, to: DeliveryState) 
 mod tests {
     use super::*;
     use DeliveryState as S;
+
+    /// The stranded deadline is the one way from `uncertain` to `expired` (SPEC
+    /// §15.9), and only a marked delivery meets it.
+    #[test]
+    fn only_a_stranded_delivery_goes_from_uncertain_to_expired() {
+        assert!(!reachable(S::Uncertain, true, S::Expired));
+        assert!(!reachable(S::Uncertain, false, S::Expired));
+        let marked: Vec<_> = DeliveryEvent::ALL
+            .iter()
+            .filter(|e| e.needs_stranded_mark())
+            .collect();
+        assert_eq!(marked, [&DeliveryEvent::StrandedDeadline]);
+        let next = transition(
+            DeliveryStatus::new(S::Uncertain, true),
+            DeliveryEvent::StrandedDeadline,
+            DriverTraits::default(),
+        )
+        .unwrap()
+        .next;
+        assert_eq!(next, DeliveryStatus::new(S::Expired, true));
+    }
 
     #[test]
     fn late_report_after_lapse_is_accepted_but_not_after_requeue() {

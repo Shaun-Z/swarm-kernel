@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use swarm_kernel_core::authority::{AuthorityRecord, Placement};
 use swarm_kernel_core::error::{KernelError, Reason};
-use swarm_kernel_core::ids::{IntentId, MemberId, ReplayKey, SwarmId};
+use swarm_kernel_core::ids::{BindingKind, IntentId, MemberId, ReplayKey, SwarmId};
 use swarm_kernel_core::lineage::{
     Intent, IntentFilter, IntentKind, IntentOrigin, IntentState, IntentUpsert, LaunchDigests,
     LifecycleWrite, LineageState, MAX_INTENTS_PER_SWARM, PlacementWrite, SessionPin,
@@ -317,6 +317,10 @@ impl<S: Store> Service<S> {
             lease_epoch: 0,
             outcome_unknown: false,
             lease: None,
+            // Every 0.3 binding has kind `paseo` (Lead #119 Q1); the 0.4 kind source
+            // comes with H1-2e.
+            binding_kind: Some(BindingKind::paseo()),
+            pin: None,
             issued_at: now,
             expires_at: after(now, kind.ttl_ms()),
             settled_at: None,

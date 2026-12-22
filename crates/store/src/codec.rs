@@ -4,8 +4,9 @@
 
 use rusqlite::ErrorCode;
 use swarm_kernel_core::availability::Hold;
+use swarm_kernel_core::binding::{DedupDomain, DeliveryDomain};
 use swarm_kernel_core::delivery::{DeliveryState, DeliveryStatus};
-use swarm_kernel_core::ids::{DriverId, MessageId, Seq};
+use swarm_kernel_core::ids::{BindingKind, DriverId, Handle, MessageId, Seq};
 use swarm_kernel_core::traits::{DeliveryRecord, DriverRef, PrincipalRef, StoreError, WallMs};
 
 pub fn corrupt() -> StoreError {
@@ -65,6 +66,11 @@ impl Row {
                     driver: parse::<DriverId>(&h)?,
                     idempotent_deliver: flag(11)?,
                     driver_epoch: driver_epoch.map(uint).transpose()?,
+                    attach_epoch: r
+                        .get::<_, Option<i64>>(17)
+                        .map_err(g)?
+                        .map(uint)
+                        .transpose()?,
                 })
             })
             .transpose()?;
@@ -80,6 +86,23 @@ impl Row {
                 remaining_ms,
             }),
             (Some(_), None) => return Err(StoreError::Corrupt),
+        };
+        let domain = match (
+            r.get::<_, Option<String>>(18).map_err(g)?,
+            r.get::<_, Option<String>>(19).map_err(g)?,
+            r.get::<_, Option<String>>(20).map_err(g)?,
+        ) {
+            (Some(principal), Some(kind), Some(handle)) => Some(DedupDomain {
+                principal: parse::<DriverId>(&principal)?,
+                kind: BindingKind::parse(&kind).map_err(|_| StoreError::Corrupt)?,
+                handle: Handle::parse(&handle).map_err(|_| StoreError::Corrupt)?,
+            }),
+            (None, None, None) => None,
+            _ => return Err(StoreError::Corrupt),
+        };
+        let domain = DeliveryDomain {
+            domain,
+            stranded: flag(21)?,
         };
         let record = DeliveryRecord {
             delivery_id: parse(&text(0)?)?,
@@ -97,6 +120,7 @@ impl Row {
             expires_at: WallMs(num(12)?),
             admission_order: num(13)?,
             hold,
+            domain,
         };
         if record.deadline().is_consistent() {
             Ok(record)

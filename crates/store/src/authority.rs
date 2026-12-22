@@ -8,14 +8,15 @@ use std::collections::BTreeSet;
 
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use swarm_kernel_core::authority::{
-    ADOPTED_ABORT_REASON, ADOPTED_EVENT, Adoption, AuthMethod, Authority, AuthorityRecord,
-    Disposition, HandbackConsume, HandbackConsumption, HandbackMeta, HandbackPart, HandbackRecord,
-    ManifestItem, NativeMode, OFFLINE_ABORT_REASON, OfflineDowngrade, OwnCounter, Placement,
-    Registration, Revisions, SettlementKind, SettlementRecord, SwitchCommit, SwitchStep,
+    ADOPTED_ABORT_REASON, ADOPTED_EVENT, Adoption, AttachmentRecord, AuthMethod, Authority,
+    AuthorityRecord, Disposition, HandbackConsume, HandbackConsumption, HandbackMeta, HandbackPart,
+    HandbackRecord, ManifestItem, NativeMode, OFFLINE_ABORT_REASON, OfflineDowngrade, OwnCounter,
+    Placement, Registration, Revisions, SettlementKind, SettlementRecord, SwitchCommit, SwitchStep,
     SwitchWrite, TransitionDetail, TransitionPhase, TransitionRecord, adopter_in,
 };
 use swarm_kernel_core::ids::{
-    HandbackId, MAX_SAFE_INTEGER, OperationId, OperatorId, SwarmId, TransitionId,
+    BindingKind, DriverId, HandbackId, MAX_SAFE_INTEGER, OperationId, OperatorId, SwarmId,
+    TransitionId,
 };
 use swarm_kernel_core::operator::GrantId;
 use swarm_kernel_core::traits::{
@@ -270,6 +271,28 @@ fn attach_in(
         ],
     )
     .map_err(|e| sql_err(&e))?;
+    // The principal's own attachment (SPEC §15.4): a compare-and-set on its stored
+    // `attach_epoch`, which only ever rises.
+    let stored = attachment_in(tx, &w.swarm, &w.driver)?;
+    let own_unchanged = stored.as_ref().map(|a| a.attach_epoch) == w.expected_attach_epoch;
+    let rises = w.attachment.attach_epoch > w.expected_attach_epoch.unwrap_or(0);
+    if !own_unchanged || !rises || w.attachment.kinds.is_empty() {
+        return Err(StoreError::Conflict);
+    }
+    tx.execute(
+        "INSERT INTO driver_attachments (swarm_id, driver, attach_epoch, worker_generation, kinds)
+         VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT (swarm_id, driver) DO UPDATE SET attach_epoch = excluded.attach_epoch,
+           worker_generation = excluded.worker_generation, kinds = excluded.kinds",
+        params![
+            w.swarm.to_string(),
+            w.driver.to_string(),
+            int(w.attachment.attach_epoch)?,
+            int(w.attachment.worker_generation)?,
+            join_kinds(&w.attachment.kinds),
+        ],
+    )
+    .map_err(|e| sql_err(&e))?;
     faults.check(points::ATTACH_AFTER_CAS)?;
     let ctx = AuditCtx {
         at: w.operation.at,
@@ -280,6 +303,47 @@ fn attach_in(
     crate::availability::write_in(tx, &w.availability)?;
     faults.check(points::ATTACH_AFTER_AUDIT)?;
     upsert_operation(tx, &w.operation)
+}
+
+/// Kinds are stored comma-separated: the kind pattern has no comma (SPEC §15.4).
+fn join_kinds(kinds: &[BindingKind]) -> String {
+    kinds
+        .iter()
+        .map(BindingKind::as_str)
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+pub(crate) fn attachment_in(
+    c: &Connection,
+    swarm: &SwarmId,
+    driver: &DriverId,
+) -> Result<Option<AttachmentRecord>, StoreError> {
+    let row: Option<(i64, i64, String)> = c
+        .query_row(
+            "SELECT attach_epoch, worker_generation, kinds FROM driver_attachments
+             WHERE swarm_id = ?1 AND driver = ?2",
+            params![swarm.to_string(), driver.to_string()],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()
+        .map_err(|e| sql_err(&e))?;
+    row.map(|(epoch, generation, kinds)| {
+        let kinds = kinds
+            .split(',')
+            .map(|k| BindingKind::parse(k).map_err(|_| corrupt()))
+            .collect::<Result<Vec<_>, _>>()?;
+        let epoch = ranged(epoch)?;
+        if epoch == 0 || kinds.is_empty() {
+            return Err(corrupt());
+        }
+        Ok(AttachmentRecord {
+            attach_epoch: epoch,
+            worker_generation: ranged(generation)?,
+            kinds,
+        })
+    })
+    .transpose()
 }
 
 impl AuthorityStore for SqliteStore {
@@ -313,6 +377,14 @@ impl AuthorityStore for SqliteStore {
         self.write(points::ATTACH, points::ATTACH_COMMIT, |tx, faults| {
             attach_in(tx, faults, &write)
         })
+    }
+
+    fn attachment(
+        &self,
+        swarm: &SwarmId,
+        driver: &DriverId,
+    ) -> Result<Option<AttachmentRecord>, StoreError> {
+        self.read(|c| attachment_in(c, swarm, driver))
     }
 
     fn authority_audit(

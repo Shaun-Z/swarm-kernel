@@ -8,21 +8,22 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use swarm_kernel_core::authority::{
-    ADOPTED_ABORT_REASON, ADOPTED_EVENT, Authority, AuthorityRecord, HandbackConsume, HandbackMeta,
-    HandbackPart, HandbackRecord, ManifestItem, OFFLINE_ABORT_REASON, OwnCounter, Registration,
-    Revisions, SettlementRecord, SwitchStep, SwitchWrite, TransitionDetail, TransitionPhase,
-    TransitionRecord, adopter_in,
+    ADOPTED_ABORT_REASON, ADOPTED_EVENT, AttachmentRecord, Authority, AuthorityRecord,
+    HandbackConsume, HandbackMeta, HandbackPart, HandbackRecord, ManifestItem,
+    OFFLINE_ABORT_REASON, OwnCounter, Registration, Revisions, SettlementRecord, SwitchStep,
+    SwitchWrite, TransitionDetail, TransitionPhase, TransitionRecord, adopter_in,
 };
 use swarm_kernel_core::availability::{
     AvailabilityRecord, AvailabilityStore, AvailabilityWrite, Deadline,
 };
+use swarm_kernel_core::binding::DeliveryDomain;
 use swarm_kernel_core::delivery::{DeliveryState, DeliveryStatus, lease_open_after};
 use swarm_kernel_core::fingerprint::Fingerprint;
 use swarm_kernel_core::ids::{
     DeliveryId, IdempotencyKey, MemberId, MessageId, NodeId, OperatorId, ProjectId, Seq, SessionId,
     SwarmId, TeamId, TransitionId,
 };
-use swarm_kernel_core::ids::{HandbackId, IntentId, ProposalId};
+use swarm_kernel_core::ids::{DriverId, HandbackId, IntentId, ProposalId};
 use swarm_kernel_core::lineage::{
     Intent, IntentFilter, LaunchDigests, LifecycleStore, LifecycleWrite, LineageMember,
     LineageState, Proposal, ProposalState, SpawnHistoryRow,
@@ -170,6 +171,9 @@ pub struct Tables {
     handbacks: BTreeMap<HandbackId, HandbackRecord>,
     /// Availability records (SPEC §14.15).
     availability: BTreeMap<(SwarmId, MemberId), AvailabilityRecord>,
+    /// One attachment record per (Swarm, driver principal) that ever attached (SPEC
+    /// §15.4, store v14).
+    attachments: BTreeMap<(SwarmId, DriverId), AttachmentRecord>,
 }
 
 /// The authority record of a registered Swarm; corrupt when it is missing, made
@@ -509,6 +513,7 @@ impl LedgerStore for MemoryStore {
                         .ok_or(StoreError::Exhausted)?,
                     expires_at: a.expires_at,
                     hold: a.hold,
+                    domain: DeliveryDomain::default(),
                 },
             );
             t.admission_counter = t.admission_counter.saturating_add(1);
@@ -749,6 +754,17 @@ impl AuthorityStore for MemoryStore {
             if !unchanged || w.driver_epoch <= current.driver_epoch {
                 return Err(StoreError::Conflict);
             }
+            // The principal's own attachment: a compare-and-set on its stored
+            // `attach_epoch`, which only ever rises (SPEC §15.4).
+            let key = (w.swarm, w.driver);
+            let stored = t.attachments.get(&key).map(|a| a.attach_epoch);
+            if stored != w.expected_attach_epoch
+                || w.attachment.attach_epoch <= w.expected_attach_epoch.unwrap_or(0)
+                || w.attachment.kinds.is_empty()
+            {
+                return Err(StoreError::Conflict);
+            }
+            t.attachments.insert(key, w.attachment.clone());
             let record = t.authority.get_mut(&w.swarm).ok_or(StoreError::Conflict)?;
             record.driver_epoch = w.driver_epoch;
             record.worker_generation = w.worker_generation;
@@ -761,6 +777,14 @@ impl AuthorityStore for MemoryStore {
             availability_in(t, &w.availability)?;
             upsert_operation(t, w.operation)
         })
+    }
+
+    fn attachment(
+        &self,
+        swarm: &SwarmId,
+        driver: &DriverId,
+    ) -> Result<Option<AttachmentRecord>, StoreError> {
+        Ok(self.read()?.attachments.get(&(*swarm, *driver)).cloned())
     }
 
     fn authority_audit(
@@ -1358,6 +1382,13 @@ fn apply_transitions(t: &mut Tables, writes: &[TransitionWrite]) -> Result<(), S
         record.status = w.next;
         if let Some(d) = &w.deadline {
             set_deadline(record, d)?;
+        }
+        if let Some(domain) = &w.domain {
+            // The stranded mark is permanent (SPEC §15.9), as the SQLite store.
+            if record.domain.stranded && !domain.stranded {
+                return Err(StoreError::Corrupt);
+            }
+            record.domain = domain.clone();
         }
         if let Some((epoch, holder)) = w.lease {
             record.lease_epoch = epoch.get();
@@ -2422,6 +2453,7 @@ mod tests {
             driver: DriverId::from_u128(7),
             idempotent_deliver: false,
             driver_epoch: None,
+            attach_epoch: None,
         }
     }
 
@@ -2445,6 +2477,7 @@ mod tests {
             next: DeliveryStatus::new(to, true),
             lease: lease.map(|e| (e, holder())),
             deadline: None,
+            domain: None,
             audit: audit("t"),
             at: WallMs(0),
         }

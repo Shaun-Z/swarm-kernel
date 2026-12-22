@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use serde_json::{Map, Value, json};
 use swarm_kernel_core::availability::Hold;
+use swarm_kernel_core::binding::DeliveryDomain;
 use swarm_kernel_core::delivery::{DeliveryState, DeliveryStatus};
 use swarm_kernel_core::ids::{
     DeliveryId, DriverId, Epoch, MessageId, NodeId, ObserverId, OperatorId, ProjectId, Seq,
@@ -464,6 +465,7 @@ impl<S: FixtureStore> Harness<S> {
                                 // A lease of a `kernel` Swarm records its attachment
                                 // epoch (0.3 fixtures).
                                 driver_epoch: d.get("driver_epoch").and_then(Value::as_u64),
+                                attach_epoch: d.get("attach_epoch").and_then(Value::as_u64),
                             })
                         }
                         None => None,
@@ -489,6 +491,7 @@ impl<S: FixtureStore> Harness<S> {
                         admission_order: 0, // assigned by seed_message
                         expires_at: WallMs(uint(d, "expires_at_utc_ms")?),
                         hold: hold(d)?,
+                        domain: DeliveryDomain::default(),
                     }
                 }
                 None => DeliveryRecord {
@@ -505,10 +508,12 @@ impl<S: FixtureStore> Harness<S> {
                         driver,
                         idempotent_deliver: false,
                         driver_epoch: None,
+                        attach_epoch: None,
                     }),
                     admission_order: 0, // assigned by seed_message
                     expires_at: WallMs(admitted_at.0.saturating_add(1_800_000)),
                     hold: None,
+                    domain: DeliveryDomain::default(),
                 },
             };
             let bytes = serde_json::to_vec(&content).map_err(|e| e.to_string())?;

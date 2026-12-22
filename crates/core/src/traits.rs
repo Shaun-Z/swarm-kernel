@@ -170,6 +170,8 @@ pub struct DeliveryRecord {
     /// Set from the first time the message waited for a member that cannot work (SPEC
     /// §14.15).
     pub hold: Option<Hold>,
+    /// Its deduplication domain and the stranded mark (SPEC §15.9).
+    pub domain: crate::binding::DeliveryDomain,
 }
 
 impl DeliveryRecord {
@@ -242,6 +244,9 @@ pub struct TransitionWrite {
     pub lease: Option<(LeaseEpoch, DriverRef)>,
     /// The delivery returns to a queue that is held (SPEC §14.15): its new deadline.
     pub deadline: Option<Deadline>,
+    /// A new deduplication domain record (SPEC §15.9): set by a lease, released, or
+    /// stranded. `None` keeps the stored one.
+    pub domain: Option<crate::binding::DeliveryDomain>,
     pub audit: AuditEvent,
     /// Effective wall time of the change; stores record it as the time a delivery
     /// became terminal (retention, SPEC §8).
@@ -304,6 +309,10 @@ pub struct DriverRef {
     /// The Swarm's `driver_epoch` the lease was issued under, for leases of a
     /// `kernel` Swarm (SPEC §14.2); `None` for every other lease.
     pub driver_epoch: Option<u64>,
+    /// The leasing principal's `attach_epoch` (SPEC §15.4), for leases issued from
+    /// store version 14 on. A lease of a `kernel` Swarm without it predates the
+    /// per-driver attachments and counts as issued to a superseded attachment.
+    pub attach_epoch: Option<u64>,
 }
 
 /// A message as stored: its delivery plus the opaque content given at admission.
@@ -493,6 +502,11 @@ pub struct AttachWrite {
     pub expected_mode_revision: u64,
     pub driver_epoch: u64,
     pub worker_generation: u64,
+    /// The attaching principal and its new attachment record (SPEC §15.4), a
+    /// compare-and-set on its stored `attach_epoch` (`None`: it never attached).
+    pub driver: DriverId,
+    pub expected_attach_epoch: Option<u64>,
+    pub attachment: crate::authority::AttachmentRecord,
     /// Records that end because the Driver cannot report availability (SPEC §14.15).
     pub availability: Vec<crate::availability::AvailabilityWrite>,
     pub audit: AuditEvent,
@@ -511,6 +525,13 @@ pub trait AuthorityStore {
     fn last_transition(&self, swarm: &SwarmId) -> Result<Option<TransitionRecord>, StoreError>;
     /// Applies an accepted attach; [`StoreError::Conflict`] if the record changed.
     fn attach(&mut self, write: AttachWrite) -> Result<(), StoreError>;
+    /// The stored attachment record of one driver principal in a Swarm (SPEC §15.4),
+    /// `None` if it never attached.
+    fn attachment(
+        &self,
+        swarm: &SwarmId,
+        driver: &DriverId,
+    ) -> Result<Option<crate::authority::AttachmentRecord>, StoreError>;
     /// Writes an audit event about `swarm` that changes no state (a refused
     /// `stale_worker` attach).
     fn authority_audit(

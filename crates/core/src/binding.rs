@@ -224,13 +224,24 @@ pub fn intent_may_have_run(state: IntentState, outcome_unknown: bool) -> bool {
 /// report on or give evidence for an intent of `kind` pinned to `pin` (SPEC §15.8).
 /// The attachment must declare the intent's kind; a pinned intent stays with its
 /// principal and kind.
+///
+/// An intent that may have run without a recorded pin (issued before the store kept
+/// pins) is pinned to an unknown domain: no attachment may act on it, so it ends only
+/// by `abandon` or expiry (refuse when uncertain).
 pub fn may_act_on_intent(
+    may_have_run: bool,
     pin: Option<&EffectDomain>,
     kind: &BindingKind,
     principal: &DriverId,
     declared: &[BindingKind],
 ) -> bool {
-    declared.contains(kind) && pin.is_none_or(|p| &p.principal == principal && &p.kind == kind)
+    if !declared.contains(kind) {
+        return false;
+    }
+    match pin {
+        Some(p) => &p.principal == principal && &p.kind == kind,
+        None => !may_have_run,
+    }
 }
 
 /// Whether `intent.resolve abandon` accepts an intent in `state` (SPEC §15.8): every
@@ -514,18 +525,39 @@ mod tests {
             kind: paseo.clone(),
         };
         let both = [paseo.clone(), codex.clone()];
-        assert!(may_act_on_intent(Some(&pin), &paseo, &driver(1), &both));
-        assert!(!may_act_on_intent(Some(&pin), &paseo, &driver(2), &both));
+        assert!(may_act_on_intent(
+            true,
+            Some(&pin),
+            &paseo,
+            &driver(1),
+            &both
+        ));
+        assert!(!may_act_on_intent(
+            true,
+            Some(&pin),
+            &paseo,
+            &driver(2),
+            &both
+        ));
         // The owner without the kind declared waits.
         assert!(!may_act_on_intent(
+            true,
             Some(&pin),
             &paseo,
             &driver(1),
             std::slice::from_ref(&codex)
         ));
         // Unpinned: any attachment that declares the kind.
-        assert!(may_act_on_intent(None, &paseo, &driver(2), &both));
-        assert!(!may_act_on_intent(None, &paseo, &driver(2), &[codex]));
+        assert!(may_act_on_intent(false, None, &paseo, &driver(2), &both));
+        assert!(!may_act_on_intent(
+            false,
+            None,
+            &paseo,
+            &driver(2),
+            std::slice::from_ref(&codex)
+        ));
+        // May have run without a recorded pin (a pre-V14 intent): nobody acts.
+        assert!(!may_act_on_intent(true, None, &paseo, &driver(1), &both));
     }
 
     #[test]

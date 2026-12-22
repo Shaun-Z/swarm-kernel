@@ -449,6 +449,139 @@ fn restart_drops_attachments_and_lapses_their_leases() {
     );
 }
 
+const DRV_A: &str = "drv_0123456789ABCDEFGHJKMNPQRS";
+const DRV_B: &str = "drv_1123456789ABCDEFGHJKMNPQRS";
+
+fn attach_as(name: &str, conn: &str, caller: &str, generation: u64) -> Value {
+    json!({"name": name, "connection": conn, "caller": caller, "method": "driver.attach",
+        "params": {"swarm_id": SWARM, "worker_generation": generation,
+                   "expected_mode_revision": 1, "operation_id": format!("op-{name}")}})
+}
+
+/// H1-2 (SPEC §15.4): each driver principal's attachment is stored. Its
+/// `attach_epoch` only rises, per principal and across restarts; another
+/// principal's attach leaves it alone; a refused attach does not move it.
+#[test]
+fn attach_epochs_are_stored_per_principal_and_only_rise() {
+    let f = with(fixture(), "authority", kernel(1));
+    run(
+        json!({"fixture": f, "steps": [
+            attach_as("a1", "w1", "driver_a", 3),
+            // Until H1-2c the worker generation is checked Swarm-wide.
+            attach_as("b1", "x1", "driver_b", 3),
+            attach_as("a2", "w2", "driver_a", 3),
+            attach_as("a_stale", "w3", "driver_a", 2),
+            {"name": "restart", "restart": true},
+            attach_as("a3", "w1", "driver_a", 3)
+        ]}),
+        json!({
+            "step_expectations": [
+                {"name": "a1", "result": {"driver_epoch": 1, "mode_revision": 1}},
+                {"name": "b1", "result": {"driver_epoch": 2, "mode_revision": 1}},
+                {"name": "a2", "result": {"driver_epoch": 3, "mode_revision": 1}},
+                {"name": "a_stale", "error_code": "conflict", "error_reason": "stale_worker"},
+                {"name": "a3", "result": {"driver_epoch": 4, "mode_revision": 1}}
+            ],
+            "attachments": {SWARM: {
+                DRV_A: {"attach_epoch": 3, "worker_generation": 3, "kinds": ["paseo"]},
+                DRV_B: {"attach_epoch": 1, "worker_generation": 3, "kinds": ["paseo"]}
+            }}
+        }),
+    );
+}
+
+/// H1-2: a crash after the attach committed and before its reply. The epoch that
+/// was written stays, and the next attach gets a higher one; a crash before the
+/// commit stores nothing, so no epoch was ever handed out.
+#[test]
+fn attach_epoch_rises_across_a_crash_between_the_write_and_the_reply() {
+    let f = with(fixture(), "authority", kernel(1));
+    let faulted = |name: &str, point: &str| {
+        let mut s = attach_as(name, "w1", "driver_a", 1);
+        s["fail_point"] = json!(point);
+        s
+    };
+    run(
+        json!({"fixture": f.clone(), "steps": [
+            attach_as("a1", "w1", "driver_a", 1),
+            faulted("lost_reply", "service.after_commit"),
+            {"name": "restart", "restart": true},
+            attach_as("a3", "w1", "driver_a", 1)
+        ]}),
+        json!({
+            "step_expectations": [
+                {"name": "a1", "result": {"driver_epoch": 1, "mode_revision": 1}},
+                {"name": "lost_reply", "error_code": "internal"},
+                {"name": "a3", "result": {"driver_epoch": 3, "mode_revision": 1}}
+            ],
+            "attachments": {SWARM: {
+                DRV_A: {"attach_epoch": 3, "worker_generation": 1, "kinds": ["paseo"]}
+            }},
+            "audit_counts": {"driver.attached": 3}
+        }),
+    );
+    for point in [
+        "store.attach.after_cas",
+        "store.attach.after_audit",
+        "store.attach.commit",
+    ] {
+        run(
+            json!({"fixture": f.clone(), "steps": [
+                attach_as("a1", "w1", "driver_a", 1),
+                faulted("crash", point),
+                {"name": "restart", "restart": true},
+                attach_as("a2", "w1", "driver_a", 1)
+            ]}),
+            json!({
+                "step_expectations": [
+                    {"name": "crash", "error_code": "internal"},
+                    {"name": "a2", "result": {"driver_epoch": 2, "mode_revision": 1}}
+                ],
+                "attachments": {SWARM: {
+                    DRV_A: {"attach_epoch": 2, "worker_generation": 1, "kinds": ["paseo"]},
+                    DRV_B: null
+                }}
+            }),
+        );
+    }
+}
+
+/// H1-2: a lease taken by an attachment that was superseded before a restart is
+/// refused after the restart, when the same principal has attached again: the
+/// stored epochs never restart from the beginning, so the old lease cannot look
+/// current.
+#[test]
+fn a_superseded_attachments_lease_is_refused_after_a_restart() {
+    let f = with(fixture(), "authority", kernel(1));
+    let report = |name: &str, conn: &str| {
+        json!({"name": name, "connection": conn, "caller": "driver_a", "method": "driver.report",
+            "params": {"delivery_id": DLV, "lease_epoch": 1, "outcome": {"kind": "handed_off"}}})
+    };
+    run(
+        json!({"fixture": f, "steps": [
+            attach_as("a1", "w1", "driver_a", 1),
+            {"name": "leased", "connection": "w1", "caller": "driver_a", "method": "driver.lease", "params": {}},
+            attach_as("a2", "w2", "driver_a", 1),
+            {"name": "restart", "restart": true},
+            attach_as("a3", "w1", "driver_a", 1),
+            report("old_lease_w1", "w1"),
+            report("old_lease_other", "w2")
+        ]}),
+        json!({
+            "step_expectations": [
+                {"name": "leased", "leases": [DLV]},
+                {"name": "a3", "result": {"driver_epoch": 3, "mode_revision": 1}},
+                {"name": "old_lease_w1", "error_code": "conflict", "error_reason": "epoch_advanced"},
+                {"name": "old_lease_other", "error_code": "conflict", "error_reason": "not_attached"}
+            ],
+            "attachments": {SWARM: {
+                DRV_A: {"attach_epoch": 3, "worker_generation": 1, "kinds": ["paseo"]}
+            }},
+            "delivery_states": {DLV: {"lease_epoch": 1}}
+        }),
+    );
+}
+
 #[test]
 fn managed_native_refuses_driver_work_at_every_version() {
     let f = with(

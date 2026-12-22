@@ -97,6 +97,9 @@
 //!   `availability` (as below, right after the step). An expectation that names a
 //!   `tick`, `restart` or other step without a response may hold only `availability`.
 //! - `authority: {swarm_id: partial record}` read back from the store at the end.
+//! - `attachments: {swarm_id: {driver_id: {attach_epoch, worker_generation, kinds} |
+//!   null}}`: each driver principal's stored attachment (SPEC §15.4), exact; `null`
+//!   means none is stored.
 //! - `availability: {member: partial record | null}` (SPEC §14.15) with the fields of
 //!   the fixture key, read back from the store; `null` means no record, and a field
 //!   named as null must be absent.
@@ -772,6 +775,25 @@ fn check_final<S: FixtureStore>(h: &Harness<S>, e: &Expect<'_>) -> R {
                 check(&format!("{id}.{k}"), got.get(k), Some(v))?;
             }
             // `transition` is compared only when named; naming it as null means none.
+        }
+    }
+    if let Some(want) = e.get("attachments").and_then(Value::as_object) {
+        for (swarm, drivers) in want {
+            let swarm: SwarmId = parse(swarm)?;
+            for (driver, w) in drivers.as_object().ok_or("attachments entry")? {
+                let got = h
+                    .service
+                    .store()
+                    .attachment(&swarm, &parse(driver)?)
+                    .map_err(|e| format!("attachment {swarm} {driver}: {e:?}"))?
+                    .map(|a| {
+                        json!({"attach_epoch": a.attach_epoch,
+                            "worker_generation": a.worker_generation,
+                            "kinds": a.kinds.iter().map(|k| k.as_str()).collect::<Vec<_>>()})
+                    })
+                    .unwrap_or(Value::Null);
+                check(&format!("attachment {swarm} {driver}"), Some(&got), Some(w))?;
+            }
         }
     }
     if let Some(want) = e.get("audit_counts").and_then(Value::as_object) {

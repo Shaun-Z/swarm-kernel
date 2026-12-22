@@ -255,6 +255,7 @@ mod tests {
                 admission_order: 0,
                 expires_at: WallMs(NOW),
                 hold: None,
+                domain: swarm_kernel_core::binding::DeliveryDomain::default(),
             };
             store.seed_message(d, WallMs(NOW), body.clone()).unwrap();
         }
@@ -422,7 +423,7 @@ mod tests {
             pragmas["user_version"],
             format!("Integer({SCHEMA_VERSION})")
         );
-        assert_eq!(SCHEMA_VERSION, 13);
+        assert_eq!(SCHEMA_VERSION, 14);
         use swarm_kernel_core::traits::{ControlStore, OutboxStore, PrincipalRef, PrincipalStore};
         assert!(store.swarm(&SWARM.parse().unwrap()).unwrap().is_some());
         assert!(store.delivery(&D1.parse().unwrap()).unwrap().is_some());
@@ -1963,7 +1964,206 @@ mod tests {
             .unwrap()
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 13);
+        assert_eq!(version, 14);
+        check_invariants(&path, None);
+    }
+
+    /// H1-2 (V14): a V13 database with a live kernel Swarm migrates with every
+    /// existing column untouched. The new columns are empty: no attachment is stored,
+    /// no delivery has a domain or a stranded mark, no intent has a kind, a pin or a
+    /// lease principal (the server treats all of these conservatively, SPEC §15.8,
+    /// §15.9). (The first attach after a restart is in testkit `tests/authority.rs`.)
+    #[test]
+    fn a_v13_database_with_a_live_kernel_swarm_migrates_to_v14() {
+        use swarm_kernel_core::authority::Authority;
+        use swarm_kernel_core::binding::DeliveryDomain;
+        use swarm_kernel_core::ids::{DeliveryId, DriverId, IntentId};
+        use swarm_kernel_core::lineage::LifecycleStore;
+        use swarm_kernel_core::traits::{AuthorityStore, OutboxStore};
+        const I1: &str = "int_0123456789ABCDEFGHJKMNPQRS";
+        const I2: &str = "int_1123456789ABCDEFGHJKMNPQRS";
+        let dir = temp_store_dir().unwrap();
+        let _guard = DirGuard(dir.clone());
+        let path = swarm_kernel_store::create_v13_database(&dir).unwrap();
+        let project = |table: &str, columns: &str, key: &str| -> Vec<String> {
+            let c = Connection::open(&path).unwrap();
+            let cols: Vec<String> = columns
+                .split(',')
+                .map(|c| format!("quote({})", c.trim()))
+                .collect();
+            let sql = format!(
+                "SELECT concat_ws(' ', {}) FROM {table} ORDER BY {key}",
+                cols.join(", ")
+            );
+            let mut stmt = c.prepare(&sql).unwrap();
+            let rows = stmt.query_map([], |r| r.get(0)).unwrap();
+            rows.collect::<Result<_, _>>().unwrap()
+        };
+        const DELIVERY_V13: &str = "delivery_id, swarm, node, seq, sender, recipient, state, \
+            outcome_unknown, lease_epoch, lease_open, holder, holder_idempotent, expires_at, \
+            admission_order, terminal_at, holder_driver_epoch, held_remaining, hard_end";
+        const INTENT_V13: &str = "intent_id, swarm_id, seq, kind, member_id, generation, \
+            origin, depends_on, replay_key, state, lease_epoch, outcome_unknown, \
+            lease_driver_epoch, lease_idempotent, issued_at, expires_at, exempt";
+        const AUTHORITY_V13: &str = "swarm_id, authority, native_mode, mode_revision, \
+            driver_epoch, worker_generation, lineage_revision";
+        {
+            let c = Connection::open(&path).unwrap();
+            let expires_at = i64::try_from(NOW + 1_800_000).unwrap();
+            c.execute_batch(&format!(
+                "INSERT INTO swarms VALUES ('{SWARM}', 'prj_0123456789ABCDEFGHJKMNPQRS', 'loc', 'team');
+                 INSERT INTO swarm_authority (swarm_id, authority, native_mode, mode_revision,
+                     driver_epoch, worker_generation, placement_revision, registration_revision,
+                     registered_at, lineage_revision)
+                 VALUES ('{SWARM}', 'kernel', 'off', 2, 7, 3, 0, 0, {NOW}, 4);
+                 INSERT INTO seqs VALUES ('{SWARM}', '{NODE}', 3);"
+            ))
+            .unwrap();
+            let columns = "delivery_id, swarm, node, seq, sender, recipient, state, \
+                outcome_unknown, lease_epoch, lease_open, holder, holder_idempotent, \
+                expires_at, admission_order, holder_driver_epoch";
+            for (id, seq, state, unknown, epoch, open) in [
+                (D1, 1, "queued", 0, 0, 0),
+                (D2, 2, "queued", 1, 3, 0),
+                (D3, 3, "dispatching", 0, 1, 1),
+            ] {
+                c.execute(
+                    &format!(
+                        "INSERT INTO messages VALUES ('{SWARM}', '{NODE}', ?1, ?2, {NOW}, X'7B7D')"
+                    ),
+                    rusqlite::params![seq, id],
+                )
+                .unwrap();
+                let holder = (open == 1).then_some(DRV);
+                let holder_epoch = (open == 1).then_some(7);
+                c.execute(
+                    &format!(
+                        "INSERT INTO deliveries ({columns}) VALUES \
+                         (?1, '{SWARM}', '{NODE}', ?2, 'alice', 'bob', ?3, ?4, ?5, ?6, ?7, 0, \
+                          ?8, ?2, ?9)"
+                    ),
+                    rusqlite::params![
+                        id,
+                        seq,
+                        state,
+                        unknown,
+                        epoch,
+                        open,
+                        holder,
+                        expires_at,
+                        holder_epoch
+                    ],
+                )
+                .unwrap();
+            }
+            let columns = "intent_id, swarm_id, seq, kind, member_id, generation, origin, \
+                launch_digest, prompt_digest, depends_on, replay_key, state, lease_epoch, \
+                outcome_unknown, lease_driver_epoch, lease_idempotent, issued_at, expires_at, \
+                exempt";
+            for (id, seq, state, epoch, driver_epoch) in [
+                (I1, 1, "dispatching", 1, Some(7)),
+                (I2, 2, "pending", 0, None),
+            ] {
+                let member = if seq == 1 { "alice" } else { "bob" };
+                c.execute(
+                    &format!(
+                        "INSERT INTO intents ({columns}) VALUES \
+                         (?1, '{SWARM}', ?2, 'create', ?3, 1, 'apply', zeroblob(32), \
+                          zeroblob(32), '', ?4, ?5, ?6, 0, ?7, ?8, {NOW}, ?9, 0)"
+                    ),
+                    rusqlite::params![
+                        id,
+                        seq,
+                        member,
+                        format!("rk-{member}"),
+                        state,
+                        epoch,
+                        driver_epoch,
+                        driver_epoch.map(|_| 0),
+                        expires_at
+                    ],
+                )
+                .unwrap();
+            }
+        }
+        let before = (
+            project("deliveries", DELIVERY_V13, "delivery_id"),
+            project("intents", INTENT_V13, "intent_id"),
+            project("swarm_authority", AUTHORITY_V13, "swarm_id"),
+        );
+        assert_eq!((before.0.len(), before.1.len(), before.2.len()), (3, 2, 1));
+        assert_eq!(
+            SqliteStore::open_with(&dir, Arc::new(NoFaults), false).err(),
+            Some(OpenError::NeedsMigration(13))
+        );
+        let store = SqliteStore::open(&dir, Arc::new(NoFaults)).unwrap();
+        let swarm = SWARM.parse().unwrap();
+        let driver: DriverId = DRV.parse().unwrap();
+        let record = store.authority(&swarm).unwrap().unwrap();
+        assert_eq!(record.authority, Authority::Kernel);
+        assert_eq!((record.driver_epoch, record.worker_generation), (7, 3));
+        assert_eq!(store.attachment(&swarm, &driver).unwrap(), None);
+        for id in [D1, D2, D3] {
+            let d = store
+                .delivery(&id.parse::<DeliveryId>().unwrap())
+                .unwrap()
+                .unwrap();
+            assert_eq!(d.domain, DeliveryDomain::default(), "{id}");
+        }
+        let held = store.delivery(&D3.parse().unwrap()).unwrap().unwrap();
+        let holder = held.lease_holder.unwrap();
+        assert_eq!((holder.driver_epoch, holder.attach_epoch), (Some(7), None));
+        for id in [I1, I2] {
+            let i = store
+                .intent(&id.parse::<IntentId>().unwrap())
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                (i.binding_kind.as_ref(), i.pin.as_ref()),
+                (None, None),
+                "{id}"
+            );
+            if let Some(lease) = &i.lease {
+                assert_eq!((lease.principal, lease.attach_epoch), (None, None), "{id}");
+            }
+        }
+        drop(store);
+        assert_eq!(
+            (
+                project("deliveries", DELIVERY_V13, "delivery_id"),
+                project("intents", INTENT_V13, "intent_id"),
+                project("swarm_authority", AUTHORITY_V13, "swarm_id"),
+            ),
+            before
+        );
+        let new_columns = project(
+            "deliveries",
+            "holder_attach_epoch, domain_driver, domain_kind, domain_handle, stranded",
+            "delivery_id",
+        );
+        assert!(
+            new_columns.iter().all(|r| r == "NULL NULL NULL NULL 0"),
+            "{new_columns:?}"
+        );
+        let new_columns = project(
+            "intents",
+            "binding_kind, lease_driver, lease_attach_epoch, pin_driver, pin_kind",
+            "intent_id",
+        );
+        assert!(
+            new_columns.iter().all(|r| r == "NULL NULL NULL NULL NULL"),
+            "{new_columns:?}"
+        );
+        let attachments: i64 = Connection::open(&path)
+            .unwrap()
+            .query_row("SELECT count(*) FROM driver_attachments", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(attachments, 0);
+        let version: u32 = Connection::open(&path)
+            .unwrap()
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, 14);
         check_invariants(&path, None);
     }
 

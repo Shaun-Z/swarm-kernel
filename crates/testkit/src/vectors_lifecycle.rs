@@ -23,7 +23,7 @@ use std::collections::BTreeMap;
 
 use serde_json::Value;
 use swarm_kernel_core::authority::AuthMethod;
-use swarm_kernel_core::ids::SwarmId;
+use swarm_kernel_core::ids::{BindingKind, SwarmId};
 use swarm_kernel_core::lineage::{
     INTENT_TTL_MS, Intent, IntentKind, IntentLease, IntentOrigin, IntentState, IntentUpsert,
     LaunchDigests, LifecycleWrite, LineageMember, LineageState, PROPOSAL_LIFETIME_MS, Proposal,
@@ -296,7 +296,11 @@ pub(crate) fn seed<S: FixtureStore>(h: &mut Harness<S>, fixture: &Value) -> R {
                     .get("idempotent")
                     .and_then(Value::as_bool)
                     .unwrap_or(false),
+                principal: None,
+                attach_epoch: opt_u64(i, "attach_epoch"),
             }),
+            binding_kind: Some(BindingKind::paseo()),
+            pin: None,
             issued_at: WallMs(issued),
             expires_at: WallMs(
                 opt_u64(i, "expires_at_ms").unwrap_or(issued.saturating_add(INTENT_TTL_MS)),

@@ -233,7 +233,9 @@ impl<S: Store> Service<S> {
             // Each lease records the capability and, for a `kernel` Swarm, the
             // attachment epoch it was issued under (SPEC §14.2).
             let access = self.driver_access(caller, &record.message_id.swarm, true);
-            let holder = Self::holder_for(caller, access).ok_or(KernelError::Internal)?;
+            let attach_epoch = self.attach_epoch_of(caller, &record.message_id.swarm);
+            let holder =
+                Self::holder_for(caller, access, attach_epoch).ok_or(KernelError::Internal)?;
             writes.push(TransitionWrite {
                 delivery_id: record.delivery_id,
                 expected: record.status,
@@ -241,6 +243,7 @@ impl<S: Store> Service<S> {
                 next: *next,
                 lease: Some((*epoch, holder)),
                 deadline: None,
+                domain: None,
                 at: self.wall_now(),
                 audit: audit(
                     "delivery.leased",
@@ -939,6 +942,7 @@ impl<S: Store> Service<S> {
             next: next.next,
             lease: None,
             deadline: self.deadline_after(&d, next.next.state)?,
+            domain: None,
             at: self.wall_now(),
             audit: audit(
                 "delivery.resolved",

@@ -30,6 +30,7 @@ use rusqlite::{
 };
 use swarm_kernel_core::authority::{AuthMethod, AuthorityRecord, Registration};
 use swarm_kernel_core::availability::AvailabilityWrite;
+use swarm_kernel_core::binding::DeliveryDomain;
 use swarm_kernel_core::delivery::{DeliveryState, DeliveryStatus, lease_open_after};
 use swarm_kernel_core::ids::{
     DeliveryId, MemberId, MessageId, NodeId, ProjectId, Seq, SessionId, SwarmId, TeamId,
@@ -737,7 +738,8 @@ fn record_operation(tx: &Transaction<'_>, op: &OperationRecord) -> Result<(), St
 
 const DELIVERY_COLUMNS: &str = "delivery_id, swarm, node, seq, sender, recipient, state,
     outcome_unknown, lease_epoch, lease_open, holder, holder_idempotent, expires_at,
-    admission_order, holder_driver_epoch, held_remaining, hard_end";
+    admission_order, holder_driver_epoch, held_remaining, hard_end, holder_attach_epoch,
+    domain_driver, domain_kind, domain_handle, stranded";
 
 fn query_deliveries(
     c: &Connection,
@@ -793,7 +795,8 @@ fn insert_delivery(
     tx.execute(
         &format!(
             "INSERT INTO deliveries ({DELIVERY_COLUMNS}, terminal_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)"
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
+                     ?18, ?19, ?20, ?21, ?22, ?23)"
         ),
         params![
             d.delivery_id.to_string(),
@@ -814,11 +817,19 @@ fn insert_delivery(
                 .and_then(|h| h.driver_epoch)
                 .map(int)
                 .transpose()?,
-            d.hold
-                .and_then(|h| h.remaining_ms)
+            d.hold.and_then(|h| h.remaining_ms).map(int).transpose()?,
+            d.hold.map(|h| int(h.hard_end.0)).transpose()?,
+            d.lease_holder
+                .and_then(|h| h.attach_epoch)
                 .map(int)
                 .transpose()?,
-            d.hold.map(|h| int(h.hard_end.0)).transpose()?,
+            d.domain.domain.as_ref().map(|x| x.principal.to_string()),
+            d.domain.domain.as_ref().map(|x| x.kind.as_str().to_owned()),
+            d.domain
+                .domain
+                .as_ref()
+                .map(|x| x.handle.as_str().to_owned()),
+            d.domain.stranded,
             terminal_at.map(|t| int(t.0)).transpose()?,
         ],
     )
@@ -916,6 +927,7 @@ impl LedgerStore for SqliteStore {
                 admission_order: order,
                 expires_at: a.expires_at,
                 hold: a.hold,
+                domain: DeliveryDomain::default(),
             };
             insert_delivery(tx, &record, None)?;
             faults.check(points::ADMIT_AFTER_DELIVERY)?;
@@ -1544,6 +1556,34 @@ impl ControlStore for SqliteStore {
     }
 }
 
+/// Writes a delivery's deduplication domain and stranded mark (SPEC §15.9). The
+/// mark is permanent: a write that would clear it is refused as corrupt.
+fn write_domain(
+    tx: &Transaction<'_>,
+    id: &DeliveryId,
+    domain: &DeliveryDomain,
+) -> Result<(), StoreError> {
+    let changed = tx
+        .execute(
+            "UPDATE deliveries SET domain_driver = ?2, domain_kind = ?3, domain_handle = ?4,
+               stranded = ?5
+             WHERE delivery_id = ?1 AND (stranded = 0 OR ?5 = 1)",
+            params![
+                id.to_string(),
+                domain.domain.as_ref().map(|x| x.principal.to_string()),
+                domain.domain.as_ref().map(|x| x.kind.as_str().to_owned()),
+                domain.domain.as_ref().map(|x| x.handle.as_str().to_owned()),
+                domain.stranded,
+            ],
+        )
+        .map_err(|e| sql_err(&e))?;
+    if changed == 1 {
+        Ok(())
+    } else {
+        Err(StoreError::Corrupt)
+    }
+}
+
 /// The compare-and-set delivery transitions of [`OutboxStore::apply`], inside a
 /// caller's transaction (also used by lifecycle settlements).
 pub(crate) fn apply_transitions(
@@ -1565,7 +1605,8 @@ pub(crate) fn apply_transitions(
         tx.execute(
             "UPDATE deliveries SET state = ?2, outcome_unknown = ?3, lease_epoch = ?4,
                lease_open = ?5, holder = ?6, holder_idempotent = ?7,
-               terminal_at = COALESCE(?8, terminal_at), holder_driver_epoch = ?9
+               terminal_at = COALESCE(?8, terminal_at), holder_driver_epoch = ?9,
+               holder_attach_epoch = ?10
              WHERE delivery_id = ?1",
             params![
                 w.delivery_id.to_string(),
@@ -1577,9 +1618,13 @@ pub(crate) fn apply_transitions(
                 holder.is_some_and(|h| h.idempotent_deliver),
                 terminal_at.map(|t| int(t.0)).transpose()?,
                 holder.and_then(|h| h.driver_epoch).map(int).transpose()?,
+                holder.and_then(|h| h.attach_epoch).map(int).transpose()?,
             ],
         )
         .map_err(|e| sql_err(&e))?;
+        if let Some(domain) = &w.domain {
+            write_domain(tx, &w.delivery_id, domain)?;
+        }
         if let Some(d) = &w.deadline {
             availability::set_deadline(tx, &w.delivery_id, d)?;
         }
@@ -2169,6 +2214,22 @@ pub fn create_v12_database(dir: &Path) -> Result<PathBuf, StoreError> {
     Ok(path)
 }
 
+/// Creates `<dir>/ledger.sqlite3` with exactly the v13 schema (the last before
+/// per-principal attachments and delivery domains, H1-2), for migration tests. Test
+/// fixtures only.
+#[cfg(feature = "test-fixtures")]
+pub fn create_v13_database(dir: &Path) -> Result<PathBuf, StoreError> {
+    let path = dir.join(DB_FILE);
+    create_owner_only(&path).map_err(|_| StoreError::Unavailable)?;
+    let conn = Connection::open(&path).map_err(|e| sql_err(&e))?;
+    for migration in schema::MIGRATIONS.get(..13).unwrap_or_default() {
+        conn.execute_batch(migration).map_err(|e| sql_err(&e))?;
+    }
+    conn.execute_batch("PRAGMA user_version=13")
+        .map_err(|e| sql_err(&e))?;
+    Ok(path)
+}
+
 #[cfg(feature = "test-fixtures")]
 impl SqliteStore {
     /// Grants `swarm` to the stored principal `who`, as registration does (test-only).
@@ -2349,12 +2410,24 @@ impl SqliteStore {
     }
 
     /// Takes the ledger back to schema 11 with its rows: an older ledger that holds a
-    /// Swarm. V12 only adds indexes; the availability records of V13 are lost. Test
+    /// Swarm. V12 only adds indexes; the availability records of V13 and the
+    /// attachments, delivery domains and intent pins of V14 are lost. Test
     /// fixtures only.
     pub fn back_to_v11(self) -> Result<(), StoreError> {
         self.conn
             .execute_batch(
-                "DROP TABLE availability;
+                "DROP TABLE driver_attachments;
+                 ALTER TABLE deliveries DROP COLUMN holder_attach_epoch;
+                 ALTER TABLE deliveries DROP COLUMN domain_driver;
+                 ALTER TABLE deliveries DROP COLUMN domain_kind;
+                 ALTER TABLE deliveries DROP COLUMN domain_handle;
+                 ALTER TABLE deliveries DROP COLUMN stranded;
+                 ALTER TABLE intents DROP COLUMN binding_kind;
+                 ALTER TABLE intents DROP COLUMN lease_driver;
+                 ALTER TABLE intents DROP COLUMN lease_attach_epoch;
+                 ALTER TABLE intents DROP COLUMN pin_driver;
+                 ALTER TABLE intents DROP COLUMN pin_kind;
+                 DROP TABLE availability;
                  ALTER TABLE deliveries DROP COLUMN held_remaining;
                  ALTER TABLE deliveries DROP COLUMN hard_end;
                  DROP INDEX intents_by_state; DROP INDEX intents_by_member;

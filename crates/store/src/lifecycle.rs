@@ -6,8 +6,10 @@
 
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 use swarm_kernel_core::authority::{AuthMethod, Placement};
+use swarm_kernel_core::binding::EffectDomain;
 use swarm_kernel_core::ids::{
-    IntentId, MemberId, NodeId, OperatorId, PoolId, ProposalId, ReplayKey, SessionId, SwarmId,
+    BindingKind, DriverId, IntentId, MemberId, NodeId, OperatorId, PoolId, ProposalId, ReplayKey,
+    SessionId, SwarmId,
 };
 use swarm_kernel_core::lineage::{
     Intent, IntentFilter, IntentKind, IntentLease, IntentOrigin, IntentState, IntentUpsert,
@@ -284,7 +286,8 @@ const INTENT_COLUMNS: &str = "intent_id, swarm_id, seq, kind, member_id, generat
     expected_session, expected_epoch, binding, launch_digest, prompt_digest, \
     placement_project, placement_workspace, project_ref, publication_digest, depends_on, \
     replay_key, state, lease_epoch, outcome_unknown, lease_driver_epoch, lease_idempotent, \
-    issued_at, expires_at, settled_at, reason, exempt";
+    issued_at, expires_at, settled_at, reason, exempt, binding_kind, lease_driver, \
+    lease_attach_epoch, pin_driver, pin_kind";
 
 #[allow(clippy::type_complexity)]
 fn intent_from(r: &Row<'_>) -> rusqlite::Result<Result<Intent, StoreError>> {
@@ -322,6 +325,13 @@ fn intent_from(r: &Row<'_>) -> rusqlite::Result<Result<Intent, StoreError>> {
         r.get::<_, Option<String>>(26)?,
         r.get::<_, bool>(27)?,
     );
+    let d = (
+        r.get::<_, Option<String>>(28)?,
+        r.get::<_, Option<String>>(29)?,
+        r.get::<_, Option<i64>>(30)?,
+        r.get::<_, Option<String>>(31)?,
+        r.get::<_, Option<String>>(32)?,
+    );
     Ok((|| {
         let expected_session = match (a.7, a.8) {
             (Some(s), Some(e)) => Some(SessionPin {
@@ -351,6 +361,17 @@ fn intent_from(r: &Row<'_>) -> rusqlite::Result<Result<Intent, StoreError>> {
             (Some(e), Some(idempotent)) => Some(IntentLease {
                 driver_epoch: uint(e)?,
                 idempotent,
+                principal: d.1.as_deref().map(parse::<DriverId>).transpose()?,
+                attach_epoch: d.2.map(uint).transpose()?,
+            }),
+            (None, None) => None,
+            _ => return Err(corrupt()),
+        };
+        let kind = |t: &str| BindingKind::parse(t).map_err(|_| corrupt());
+        let pin = match (&d.3, &d.4) {
+            (Some(principal), Some(k)) => Some(EffectDomain {
+                principal: parse::<DriverId>(principal)?,
+                kind: kind(k)?,
             }),
             (None, None) => None,
             _ => return Err(corrupt()),
@@ -379,6 +400,8 @@ fn intent_from(r: &Row<'_>) -> rusqlite::Result<Result<Intent, StoreError>> {
             lease_epoch: uint(c.0)?,
             outcome_unknown: c.1,
             lease,
+            binding_kind: d.0.as_deref().map(kind).transpose()?,
+            pin,
             issued_at: WallMs(uint(c.4)?),
             expires_at: WallMs(uint(c.5)?),
             settled_at: opt_wall(c.6)?,
@@ -412,13 +435,16 @@ fn upsert_intent(tx: &Transaction<'_>, u: &IntentUpsert) -> Result<(), StoreErro
         &format!(
             "INSERT INTO intents ({INTENT_COLUMNS})
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16,
-                     ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28)
+                     ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31,
+                     ?32, ?33)
              ON CONFLICT (intent_id) DO UPDATE SET state = excluded.state,
                lease_epoch = excluded.lease_epoch, outcome_unknown = excluded.outcome_unknown,
                lease_driver_epoch = excluded.lease_driver_epoch,
                lease_idempotent = excluded.lease_idempotent,
                expires_at = excluded.expires_at, settled_at = excluded.settled_at,
-               reason = excluded.reason"
+               reason = excluded.reason, lease_driver = excluded.lease_driver,
+               lease_attach_epoch = excluded.lease_attach_epoch,
+               pin_driver = excluded.pin_driver, pin_kind = excluded.pin_kind"
         ),
         params![
             i.intent_id.to_string(),
@@ -449,6 +475,11 @@ fn upsert_intent(tx: &Transaction<'_>, u: &IntentUpsert) -> Result<(), StoreErro
             opt_int(i.settled_at.map(|t| t.0))?,
             i.reason.map(SettlementReason::as_str),
             i.exempt,
+            i.binding_kind.as_ref().map(BindingKind::as_str),
+            i.lease.and_then(|l| l.principal).map(|p| p.to_string()),
+            opt_int(i.lease.and_then(|l| l.attach_epoch))?,
+            i.pin.as_ref().map(|p| p.principal.to_string()),
+            i.pin.as_ref().map(|p| p.kind.as_str()),
         ],
     )
     .map_err(|e| sql_err(&e))

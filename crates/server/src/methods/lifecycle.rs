@@ -14,7 +14,7 @@ use swarm_kernel_core::availability::AvailableCause;
 use swarm_kernel_core::delivery::{DeliveryState, LossReason};
 use swarm_kernel_core::error::{KernelError, Reason};
 use swarm_kernel_core::ids::{
-    Epoch, IntentId, MemberId, PoolId, ProposalId, ReplayKey, SessionId, SwarmId,
+    BindingKind, Epoch, IntentId, MemberId, PoolId, ProposalId, ReplayKey, SessionId, SwarmId,
 };
 use swarm_kernel_core::lineage::{
     ADMISSION_DEADLINE_MS, ApprovedLaunch, DEFAULT_INTENT_BATCH, Intent, IntentKind, IntentLease,
@@ -397,6 +397,10 @@ impl<S: Store> Service<S> {
             lease_epoch: 0,
             outcome_unknown: false,
             lease: None,
+            // Every 0.3 binding has kind `paseo` (Lead #119 Q1); the 0.4 kind source
+            // comes with H1-2e.
+            binding_kind: Some(BindingKind::paseo()),
+            pin: None,
             issued_at: m.admitted_at,
             expires_at: after(m.admitted_at, ADMISSION_DEADLINE_MS),
             settled_at: None,
@@ -1438,6 +1442,8 @@ impl<S: Store> Service<S> {
             next.lease = Some(IntentLease {
                 driver_epoch: epoch,
                 idempotent: caller.idempotent_lifecycle,
+                principal: caller.driver_id(),
+                attach_epoch: self.attach_epoch_of(caller, &swarm),
             });
             let wire = intent_wire(&next)?;
             let size = serde_json::to_vec(&wire)

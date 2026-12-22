@@ -12,7 +12,8 @@ use std::fmt;
 use crate::authority::{AuthMethod, Placement};
 use crate::authz::{Entry, Membership};
 use crate::ids::{
-    IntentId, MemberId, NodeId, OperatorId, PoolId, ProposalId, ReplayKey, SessionId, SwarmId,
+    BindingKind, DriverId, IntentId, MemberId, NodeId, OperatorId, PoolId, ProposalId, ReplayKey,
+    SessionId, SwarmId,
 };
 use crate::operator::GrantId;
 use crate::policy::{Grant, Policy};
@@ -372,6 +373,10 @@ impl Proposal {
 pub struct IntentLease {
     pub driver_epoch: u64,
     pub idempotent: bool,
+    /// The leasing principal and its `attach_epoch` (SPEC §15.4, §15.8), for leases
+    /// issued from store version 14 on.
+    pub principal: Option<DriverId>,
+    pub attach_epoch: Option<u64>,
 }
 
 /// A lifecycle intent (§14.7).
@@ -398,6 +403,14 @@ pub struct Intent {
     pub lease_epoch: u64,
     pub outcome_unknown: bool,
     pub lease: Option<IntentLease>,
+    /// `create` and `reset` (and the extension's kinds, H1-6): the kind it may be
+    /// leased to (SPEC §15.8). `None` for intents issued before store version 14,
+    /// which count as kind `paseo`.
+    pub binding_kind: Option<BindingKind>,
+    /// The effect domain while it may have run (SPEC §15.8). An intent that may have
+    /// run without a recorded pin (issued before store version 14) is pinned to an
+    /// unknown domain: nothing but `abandon` or expiry ends it.
+    pub pin: Option<crate::binding::EffectDomain>,
     pub issued_at: WallMs,
     pub expires_at: WallMs,
     pub settled_at: Option<WallMs>,

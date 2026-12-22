@@ -5,10 +5,10 @@
 
 /// The schema version this build writes. A database with a higher version was
 /// written by a newer kernel and is refused (no downgrade).
-pub const VERSION: u32 = 13;
+pub const VERSION: u32 = 14;
 
 /// Migration `n` (index `n - 1`) moves the schema from version `n - 1` to `n`.
-pub const MIGRATIONS: [&str; 13] = [V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13];
+pub const MIGRATIONS: [&str; 14] = [V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14];
 
 const V1: &str = r"
 CREATE TABLE counters (
@@ -700,4 +700,40 @@ CREATE INDEX availability_waiting ON availability (wait_end)
 
 ALTER TABLE deliveries ADD COLUMN held_remaining INTEGER;
 ALTER TABLE deliveries ADD COLUMN hard_end INTEGER;
+";
+
+/// Several drivers per Swarm (SPEC §15.4, H1-2, Lead #119 Q3).
+///
+/// - `driver_attachments`: one row per (Swarm, driver principal) that ever attached,
+///   with its `attach_epoch` (only ever rises), its highest `worker_generation` and
+///   the kinds its current or last attachment declared (a JSON array). Connections
+///   stay in memory.
+/// - `deliveries`: the leasing attachment's `attach_epoch`, the deduplication domain
+///   `(domain_driver, domain_kind, domain_handle)` and the stranded mark (§15.9).
+///   Existing rows get no domain: a bound one among them is stranded at its next
+///   check, never leased into a guessed domain (refuse when uncertain).
+/// - `intents`: the `binding_kind`, the leasing principal and its `attach_epoch`, and
+///   the pin `(pin_driver, pin_kind)` (§15.8). An existing intent that may have run has
+///   no pin, so no attachment acts on it; it ends by `abandon` or expiry.
+const V14: &str = r"
+CREATE TABLE driver_attachments (
+    swarm_id TEXT NOT NULL,
+    driver TEXT NOT NULL,
+    attach_epoch INTEGER NOT NULL CHECK (attach_epoch >= 1),
+    worker_generation INTEGER NOT NULL CHECK (worker_generation >= 0),
+    kinds TEXT NOT NULL,
+    PRIMARY KEY (swarm_id, driver)
+) STRICT;
+
+ALTER TABLE deliveries ADD COLUMN holder_attach_epoch INTEGER;
+ALTER TABLE deliveries ADD COLUMN domain_driver TEXT;
+ALTER TABLE deliveries ADD COLUMN domain_kind TEXT;
+ALTER TABLE deliveries ADD COLUMN domain_handle TEXT;
+ALTER TABLE deliveries ADD COLUMN stranded INTEGER NOT NULL DEFAULT 0 CHECK (stranded IN (0, 1));
+
+ALTER TABLE intents ADD COLUMN binding_kind TEXT;
+ALTER TABLE intents ADD COLUMN lease_driver TEXT;
+ALTER TABLE intents ADD COLUMN lease_attach_epoch INTEGER;
+ALTER TABLE intents ADD COLUMN pin_driver TEXT;
+ALTER TABLE intents ADD COLUMN pin_kind TEXT;
 ";

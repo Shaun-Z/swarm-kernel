@@ -160,6 +160,14 @@ impl LossReason {
 }
 
 impl DeliveryEvent {
+    /// Whether the event applies only to a delivery with the stranded mark (SPEC
+    /// §15.9). The mark is not part of [`DeliveryStatus`]; the caller checks it, and
+    /// a model of an unmarked delivery leaves these events out.
+    #[must_use]
+    pub const fn needs_stranded_mark(self) -> bool {
+        matches!(self, DeliveryEvent::StrandedDeadline)
+    }
+
     /// Every event value, for exhaustive tests.
     pub const ALL: [DeliveryEvent; 22] = [
         DeliveryEvent::Enqueue,

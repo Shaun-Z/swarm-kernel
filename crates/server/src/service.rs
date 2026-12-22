@@ -762,6 +762,7 @@ impl<S: Store> Service<S> {
             next: t.next,
             lease: None,
             deadline,
+            domain: None,
             audit: audit_event,
             at: self.wall.now(),
         }))
