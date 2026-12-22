@@ -310,7 +310,8 @@
       },
       {
         "name": "reuse",
-        "error_code": "conflict"
+        "error_code": "conflict",
+        "error_reason": "operation_conflict"
       },
       {
         "name": "status",

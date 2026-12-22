@@ -176,6 +176,14 @@ pub fn run_with<S: crate::backend::FixtureStore>(vector: &Vector) -> Verdict {
             }
         }
         "driver" if single_delivery_cases(&vector.input) => run_driver_cases(vector),
+        // Pull-only sessions (SPEC §15.4, §15.14; H1-4) are step vectors of the 0.3 runner,
+        // recognised by the `authority` of their fixture.
+        "message"
+            if vector.input.get("steps").is_some()
+                && vector.input.pointer("/fixture/authority").is_some() =>
+        {
+            crate::vectors_authority::run::<S>(vector)
+        }
         "policy" | "message" | "driver" => match crate::vectors_service::run::<S>(vector) {
             Some(r) => r,
             None => return Verdict::Deferred("no service-layer adapter for this vector id"),
