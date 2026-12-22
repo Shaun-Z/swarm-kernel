@@ -242,6 +242,22 @@ impl<S: Store> Engine<S> {
                 }
             }
             Step::Authenticated { reply, max_frame } => {
+                // A verified token always records its principal's credential epoch.
+                // Without one the identity is uncertain: refuse as at authentication,
+                // so no transport caller ever goes without an epoch (Lead #292).
+                let Some(epoch) = epoch else {
+                    release();
+                    if let Some(id) = request_id(payload) {
+                        send(
+                            &shared,
+                            &error_frame(id, &KernelError::Unauthenticated),
+                            false,
+                            budget,
+                        );
+                    }
+                    close(&shared);
+                    return;
+                };
                 let principal = state.conn.caller().map(|c| c.principal);
                 let observer = match principal {
                     Some(PrincipalRef::Observer(id)) => Some(id),
@@ -1205,7 +1221,7 @@ mod tests {
                 let mut connection =
                     Connection::authenticated_at(self.principals[&who].clone(), Version::V0_3)
                         .with_id(ConnectionId(conn));
-                connection.set_credential_epoch(Some(epoch));
+                connection.set_credential_epoch(epoch);
                 let state = ConnState {
                     conn: connection,
                     shared,
@@ -1335,6 +1351,91 @@ mod tests {
                 let open = all.len().saturating_sub(ended.len());
                 assert_eq!(kit.engine.authenticated, open, "{name}: slots");
             }
+        }
+
+        /// Lead #292: every caller the handshake authenticates carries its
+        /// principal's current credential epoch (here 2, after a rotation), for each
+        /// role, so the write fence's epoch-less cases are in-process callers only.
+        /// The connection then answers a request after the next rotation with
+        /// `unauthenticated` and closes.
+        #[test]
+        fn a_handshake_always_records_the_credential_epoch() {
+            use swarm_kernel_core::traits::{PrincipalRef, PrincipalStore};
+            use swarm_kernel_proto::b64;
+            use swarm_kernel_proto::handshake::PrincipalKind;
+            use swarm_kernel_server::auth::create_principal;
+            let mut kit = Kit::new();
+            let rng = SeededRandom::new(11);
+            let store = kit.engine.service.store_mut();
+            let op = create_principal(store, &rng, None, PrincipalKind::Operator, AT).unwrap();
+            let PrincipalRef::Operator(op_id) = op.principal else {
+                panic!("operator expected")
+            };
+            let drv =
+                create_principal(store, &rng, Some(op_id), PrincipalKind::Driver, AT).unwrap();
+            let obs =
+                create_principal(store, &rng, Some(op_id), PrincipalKind::Observer, AT).unwrap();
+            for (conn, role, version, issued) in [
+                (20, "operator", "0.3", &op),
+                (21, "driver", "0.3", &drv),
+                (22, "observer", "0.3", &obs),
+            ] {
+                let token =
+                    rotate_principal(kit.engine.service.store_mut(), &rng, &issued.principal, AT)
+                        .unwrap()
+                        .token;
+                let epoch = kit
+                    .engine
+                    .service
+                    .store()
+                    .principal(&issued.principal)
+                    .unwrap()
+                    .unwrap()
+                    .epoch;
+                assert_eq!(epoch, 2, "{role}");
+                let (out, received) = amsc::unbounded_channel();
+                let shared = Arc::new(Shared {
+                    authenticated: AtomicBool::new(false),
+                    counts_unauthenticated: AtomicBool::new(false),
+                    max_frame: AtomicU32::new(MAX_FRAME),
+                    in_flight: Mutex::new(BTreeSet::new()),
+                    preauth_pending: AtomicBool::new(false),
+                    out,
+                    out_bytes: AtomicUsize::new(0),
+                    closed: Notify::new(),
+                    observer: Mutex::new(None),
+                });
+                kit.received.insert(conn, received);
+                kit.engine.open(conn, shared);
+                let hello = serde_json::json!({"id": 1, "method": "hello", "params": {
+                    "versions": [version], "role": role, "capabilities": [],
+                    "client_nonce": b64::encode(&[1; 32])}});
+                kit.engine
+                    .frame(conn, hello.to_string().as_bytes(), Some(1));
+                let auth = serde_json::json!({"id": 2, "method": "auth",
+                    "params": {"token": token}});
+                kit.engine.frame(conn, auth.to_string().as_bytes(), Some(2));
+                let caller = kit.engine.conns[&conn].conn.caller().cloned();
+                assert_eq!(
+                    caller.map(|c| (c.principal, c.credential_epoch)),
+                    Some((issued.principal, Some(2))),
+                    "{role}"
+                );
+                // The hello and auth replies (results, which `take` does not read).
+                let received = kit.received.get_mut(&conn).unwrap();
+                let mut replies = 0;
+                while let Ok(item) = received.try_recv() {
+                    assert!(matches!(item, Out::Frame(_)), "{role}: closed");
+                    replies += 1;
+                }
+                assert_eq!(replies, 2, "{role}");
+            }
+            // The epoch is checked: after one more rotation the operator's next
+            // request is refused and its connection closes.
+            rotate_principal(kit.engine.service.store_mut(), &rng, &op.principal, AT).unwrap();
+            let request = br#"{"id":3,"method":"swarm.list","params":{}}"#;
+            kit.engine.frame(20, request, Some(3));
+            assert_eq!(kit.take(20), ["unauthenticated", "closed"]);
         }
 
         /// The new token's connection works while the old one ends.

@@ -119,10 +119,12 @@ impl Connection {
     }
 
     /// Records the authenticated principal's credential epoch, so every request is
-    /// re-validated against it (SPEC §12.2).
-    pub fn set_credential_epoch(&mut self, epoch: Option<u64>) {
+    /// re-validated against it (SPEC §12.2). It takes an epoch, never `None`: a
+    /// connection authenticated by the transport always carries one, so only
+    /// in-process callers go without (Lead #292; see `WriteFence::admits`).
+    pub fn set_credential_epoch(&mut self, epoch: u64) {
         if let Phase::Ready(caller) = &mut self.phase {
-            caller.credential_epoch = epoch;
+            caller.credential_epoch = Some(epoch);
         }
     }
 

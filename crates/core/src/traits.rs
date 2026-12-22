@@ -717,6 +717,13 @@ pub struct WriteFence {
 
 impl WriteFence {
     /// Whether the principal is live given its stored `(revoked, epoch)`, if any.
+    ///
+    /// The two cases without an epoch, `(None, None)` and `(Some(not revoked),
+    /// None)`, are reached only by in-process callers: every connection the
+    /// transport authenticates carries `Some(credential_epoch)`, because
+    /// `Connection::set_credential_epoch` takes a plain epoch and the transport
+    /// refuses an authentication that recorded none (Lead #292; test
+    /// `a_handshake_always_records_the_credential_epoch` in the transport).
     pub fn admits(&self, stored: Option<(bool, u64)>) -> bool {
         match (stored, self.credential_epoch) {
             (Some((true, _)), _) => false,
