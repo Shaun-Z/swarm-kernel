@@ -8,8 +8,8 @@
 use serde::{Deserialize, Serialize};
 use swarm_kernel_core::authority::AuthMethod;
 use swarm_kernel_core::ids::{
-    IntentId, MemberId, NodeId, OperationId, OperatorId, PoolId, ProposalId, ReplayKey, SessionId,
-    SwarmId,
+    BindingKind, IntentId, MemberId, NodeId, OperationId, OperatorId, PoolId, ProposalId,
+    ReplayKey, SessionId, SwarmId,
 };
 use swarm_kernel_core::lineage::{
     IntentKind, IntentOrigin, IntentState, LineageState, ProposalState, SettlementReason,
@@ -594,13 +594,33 @@ pub struct PlanEntryWire {
         skip_serializing_if = "Option::is_none"
     )]
     pub prompt_digest: Option<Digest>,
+    /// 0.4 `plan_entry_v0_4` (SPEC §15.8): the kind of the new session of a `create`
+    /// or `reset`. Accepted on every version until H1-7, as `driver.attach`'s two
+    /// shapes are (Lead #201). Absent on a `reset`: the expected session's kind; on a
+    /// `create`: [`kind_from_0_3_input`](swarm_kernel_core::binding::kind_from_0_3_input)
+    /// until H1-7 makes it required.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub binding_kind: Option<Str<BindingKind>>,
     pub replay_key: Str<ReplayKey>,
 }
 
 impl PlanEntryWire {
     /// The schema's `allOf`: `create` and `reset` need both digests, `archive` takes
-    /// none; `reset` and `archive` need `expected_session`, `create` takes none.
+    /// none; `reset` and `archive` need `expected_session`, `create` takes none. A
+    /// `binding_kind` names the kind of a new session: `create` and `reset` only, and
+    /// never the pull-only `none` (no attachment declares it, SPEC §15.4).
     pub fn is_well_formed(&self) -> bool {
+        let kind = match &self.binding_kind {
+            None => true,
+            Some(k) => self.action != PlanAction::Archive && !k.0.is_none(),
+        };
+        if !kind {
+            return false;
+        }
         let digests = match (&self.launch_digest, &self.prompt_digest) {
             (Some(_), Some(_)) => Some(true),
             (None, None) => Some(false),

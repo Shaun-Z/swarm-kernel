@@ -2552,13 +2552,14 @@ impl SqliteStore {
 
     /// Takes the ledger back to schema 11 with its rows: an older ledger that holds a
     /// Swarm. V12 only adds indexes; the availability records of V13 and the
-    /// attachments, delivery domains and intent pins of V14 and the session ends of
-    /// V15 are lost. Test
+    /// attachments, delivery domains and intent pins of V14 and the session ends and
+    /// launch kinds of V15 are lost. Test
     /// fixtures only.
     pub fn back_to_v11(self) -> Result<(), StoreError> {
         self.conn
             .execute_batch(
                 "DROP INDEX sessions_open_by_driver;
+                 ALTER TABLE member_launch DROP COLUMN binding_kind;
                  ALTER TABLE sessions DROP COLUMN ended_at;
                  ALTER TABLE sessions DROP COLUMN end_reason;
                  DROP TABLE driver_attachments;

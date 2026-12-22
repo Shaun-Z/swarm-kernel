@@ -131,13 +131,16 @@ pub enum Reason {
     /// 0.4 (SPEC §15.4): the `(kind, handle)` is another current session's binding
     /// in the same (Swarm, owner).
     BindingInUse,
+    /// 0.4 (SPEC §15.8 `member.reset`): a token-only reset whose approved launch kind
+    /// differs from the kind of the expected session (pull-only `none` included).
+    KindChangeGated,
     /// 0.4 (SPEC §15.9): `delivery.resolve` `requeue` of a stranded delivery, or of
     /// one whose recipient's current session is outside its domain.
     OwnerChanged,
 }
 
 impl Reason {
-    pub const ALL: [Reason; 46] = [
+    pub const ALL: [Reason; 47] = [
         Reason::ApprovalRequired,
         Reason::NotLive,
         Reason::NotGranted,
@@ -183,6 +186,7 @@ impl Reason {
         Reason::BindingUnknown,
         Reason::BindingKindUndeclared,
         Reason::BindingInUse,
+        Reason::KindChangeGated,
         Reason::OwnerChanged,
     ];
 
@@ -233,6 +237,7 @@ impl Reason {
             Reason::BindingUnknown => "binding_unknown",
             Reason::BindingKindUndeclared => "binding_kind_undeclared",
             Reason::BindingInUse => "binding_in_use",
+            Reason::KindChangeGated => "kind_change_gated",
             Reason::OwnerChanged => "owner_changed",
         }
     }
@@ -376,6 +381,7 @@ mod tests {
             assert_eq!(KernelError::Refused(r).code(), r.code());
         }
         assert_eq!(Reason::NotAttached.code(), ErrorCode::Conflict);
+        assert_eq!(Reason::KindChangeGated.code(), ErrorCode::Conflict);
         assert_eq!(Reason::ApprovalRequired.code(), ErrorCode::Forbidden);
         assert_eq!(Reason::PlanInvalid.code(), ErrorCode::InvalidParams);
         assert_eq!(

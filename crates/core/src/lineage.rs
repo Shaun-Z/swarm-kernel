@@ -406,10 +406,10 @@ pub struct Intent {
     pub lease_epoch: u64,
     pub outcome_unknown: bool,
     pub lease: Option<IntentLease>,
-    /// `create` and `reset` (and the extension's kinds, H1-6): the kind it may be
-    /// leased to (SPEC §15.8). `None` for intents issued before store version 14,
-    /// which count as kind `paseo`.
-    pub binding_kind: Option<BindingKind>,
+    /// The kind it may be leased to (SPEC §15.8). Intents issued before store
+    /// version 14 were all 0.3 intents and were given kind `paseo` by the version 15
+    /// migration.
+    pub binding_kind: BindingKind,
     /// The effect domain while it may have run (SPEC §15.8). An intent that may have
     /// run without a recorded pin (issued before store version 14) is pinned to an
     /// unknown domain: nothing but `abandon` or expiry ends it.
@@ -654,14 +654,16 @@ pub struct IntentUpsert {
     pub expected: Option<(IntentState, u64)>,
 }
 
-/// The approved launch of a member generation (§14.8 `member.reset`): the digests of
-/// its last completed `create` or `reset`. Configured members use generation 0.
+/// The approved launch of a member generation (§14.8 `member.reset`, §15.8): the
+/// digests and the `binding_kind` of its last completed `create` or `reset`.
+/// Configured members use generation 0.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ApprovedLaunch {
     pub swarm: SwarmId,
     pub member_id: MemberId,
     pub generation: u64,
     pub launch: LaunchDigests,
+    pub binding_kind: BindingKind,
 }
 
 /// A placement change inside a lifecycle transaction (§14.7 `workspace` done,
@@ -854,7 +856,7 @@ pub trait LifecycleStore {
         swarm: &SwarmId,
         member: &MemberId,
         generation: u64,
-    ) -> Result<Option<LaunchDigests>, crate::traits::StoreError>;
+    ) -> Result<Option<ApprovedLaunch>, crate::traits::StoreError>;
     fn commit_lifecycle(&mut self, write: LifecycleWrite) -> Result<(), crate::traits::StoreError>;
     /// Removes, in one bounded pass of at most `max` rows, terminated lineage
     /// records and decided proposals older than `before`, settled intents older

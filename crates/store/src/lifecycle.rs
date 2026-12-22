@@ -12,9 +12,9 @@ use swarm_kernel_core::ids::{
     SessionId, SwarmId,
 };
 use swarm_kernel_core::lineage::{
-    Intent, IntentFilter, IntentKind, IntentLease, IntentOrigin, IntentState, IntentUpsert,
-    LaunchDigests, LifecycleStore, LifecycleWrite, LineageMember, LineageState, Proposal,
-    ProposalState, SessionPin, SettlementReason, SpawnReason, TerminationReason,
+    ApprovedLaunch, Intent, IntentFilter, IntentKind, IntentLease, IntentOrigin, IntentState,
+    IntentUpsert, LaunchDigests, LifecycleStore, LifecycleWrite, LineageMember, LineageState,
+    Proposal, ProposalState, SessionPin, SettlementReason, SpawnReason, TerminationReason,
 };
 use swarm_kernel_core::operator::GrantId;
 use swarm_kernel_core::traits::{StoreError, WallMs};
@@ -414,7 +414,7 @@ fn intent_from(r: &Row<'_>) -> rusqlite::Result<Result<Intent, StoreError>> {
             lease_epoch: uint(c.0)?,
             outcome_unknown: c.1,
             lease,
-            binding_kind: d.0.as_deref().map(kind).transpose()?,
+            binding_kind: kind(d.0.as_deref().ok_or_else(corrupt)?)?,
             pin,
             issued_at: WallMs(uint(c.4)?),
             expires_at: WallMs(uint(c.5)?),
@@ -489,7 +489,7 @@ fn upsert_intent(tx: &Transaction<'_>, u: &IntentUpsert) -> Result<(), StoreErro
             opt_int(i.settled_at.map(|t| t.0))?,
             i.reason.map(SettlementReason::as_str),
             i.exempt,
-            i.binding_kind.as_ref().map(BindingKind::as_str),
+            i.binding_kind.as_str(),
             i.lease.and_then(|l| l.principal).map(|p| p.to_string()),
             opt_int(i.lease.and_then(|l| l.attach_epoch))?,
             i.pin.as_ref().map(|p| p.principal.to_string()),
@@ -554,15 +554,17 @@ pub(crate) fn commit_in(
     if let Some(l) = &w.launch {
         tx.execute(
             "INSERT INTO member_launch (swarm_id, member_id, generation, launch_digest,
-               prompt_digest) VALUES (?1, ?2, ?3, ?4, ?5)
+               prompt_digest, binding_kind) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
              ON CONFLICT (swarm_id, member_id, generation) DO UPDATE SET
-               launch_digest = excluded.launch_digest, prompt_digest = excluded.prompt_digest",
+               launch_digest = excluded.launch_digest, prompt_digest = excluded.prompt_digest,
+               binding_kind = excluded.binding_kind",
             params![
                 l.swarm.to_string(),
                 l.member_id.as_str(),
                 int(l.generation)?,
                 l.launch.launch.to_vec(),
-                l.launch.prompt.to_vec()
+                l.launch.prompt.to_vec(),
+                l.binding_kind.as_str()
             ],
         )
         .map_err(|e| sql_err(&e))?;
@@ -962,21 +964,27 @@ impl LifecycleStore for SqliteStore {
         swarm: &SwarmId,
         member: &MemberId,
         generation: u64,
-    ) -> Result<Option<LaunchDigests>, StoreError> {
+    ) -> Result<Option<ApprovedLaunch>, StoreError> {
         self.read(|c| {
-            let row: Option<(Vec<u8>, Vec<u8>)> = c
+            let row: Option<(Vec<u8>, Vec<u8>, String)> = c
                 .query_row(
-                    "SELECT launch_digest, prompt_digest FROM member_launch
+                    "SELECT launch_digest, prompt_digest, binding_kind FROM member_launch
                      WHERE swarm_id = ?1 AND member_id = ?2 AND generation = ?3",
                     params![swarm.to_string(), member.as_str(), int(generation)?],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )
                 .optional()
                 .map_err(|e| sql_err(&e))?;
-            row.map(|(l, p)| {
-                Ok(LaunchDigests {
-                    launch: bytes32(l)?,
-                    prompt: bytes32(p)?,
+            row.map(|(l, p, k)| {
+                Ok(ApprovedLaunch {
+                    swarm: *swarm,
+                    member_id: member.clone(),
+                    generation,
+                    launch: LaunchDigests {
+                        launch: bytes32(l)?,
+                        prompt: bytes32(p)?,
+                    },
+                    binding_kind: BindingKind::parse(&k).map_err(|_| corrupt())?,
                 })
             })
             .transpose()

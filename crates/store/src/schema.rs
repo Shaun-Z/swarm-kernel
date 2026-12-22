@@ -745,6 +745,14 @@ ALTER TABLE intents ADD COLUMN pin_kind TEXT;
 /// have not ended. `sessions_open_by_driver` serves the revocation of a driver
 /// principal (H1-2g), which ends every open session it owns.
 ///
+/// The approved launch gains its `binding_kind` (SPEC §15.8 `member.reset`), and every
+/// intent has one. Rows from before this version were written by 0.3, which had only
+/// Paseo bindings, so they are given kind `paseo` here. That is a fact about the
+/// data, not a default: afterwards `member_launch.binding_kind` is NOT NULL, the
+/// kernel writes a kind on every intent, and a missing kind reads as corrupt (Lead
+/// #201). `member_launch` is rebuilt because SQLite adds a NOT NULL column only with
+/// a default.
+///
 /// No unique index enforces SPEC §15.4 `binding_in_use` (one current session per
 /// (Swarm, owner, kind, handle)): "current" is not a column (the latest epoch, not
 /// ended), and a same-object reset legitimately repeats a handle in history rows.
@@ -756,4 +764,22 @@ ALTER TABLE sessions ADD COLUMN end_reason TEXT
     CHECK (end_reason IS NULL OR end_reason IN ('archived', 'exited', 'lost', 'detached',
         'revoked'));
 CREATE INDEX sessions_open_by_driver ON sessions (driver) WHERE ended_at IS NULL;
+
+CREATE TABLE member_launch_v15 (
+    swarm_id TEXT NOT NULL,
+    member_id TEXT NOT NULL,
+    generation INTEGER NOT NULL,
+    launch_digest BLOB NOT NULL,
+    prompt_digest BLOB NOT NULL,
+    binding_kind TEXT NOT NULL,
+    PRIMARY KEY (swarm_id, member_id, generation)
+) STRICT;
+INSERT INTO member_launch_v15 (swarm_id, member_id, generation, launch_digest,
+    prompt_digest, binding_kind)
+    SELECT swarm_id, member_id, generation, launch_digest, prompt_digest, 'paseo'
+    FROM member_launch;
+DROP TABLE member_launch;
+ALTER TABLE member_launch_v15 RENAME TO member_launch;
+
+UPDATE intents SET binding_kind = 'paseo' WHERE binding_kind IS NULL;
 ";

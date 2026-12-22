@@ -11,11 +11,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use swarm_kernel_core::authority::AuthorityRecord;
 use swarm_kernel_core::authz::{Action, Decision, DenyReason, authorize};
 use swarm_kernel_core::availability::AvailableCause;
-use swarm_kernel_core::binding::EffectDomain;
+use swarm_kernel_core::binding::{EffectDomain, kind_from_0_3_input};
 use swarm_kernel_core::delivery::{DeliveryState, LossReason};
 use swarm_kernel_core::error::{KernelError, Reason};
 use swarm_kernel_core::ids::{
-    BindingKind, Epoch, IntentId, MemberId, PoolId, ProposalId, ReplayKey, SessionId, SwarmId,
+    Epoch, IntentId, MemberId, PoolId, ProposalId, ReplayKey, SessionId, SwarmId,
 };
 use swarm_kernel_core::lineage::{
     ADMISSION_DEADLINE_MS, ApprovedLaunch, DEFAULT_INTENT_BATCH, Intent, IntentKind, IntentLease,
@@ -398,9 +398,9 @@ impl<S: Store> Service<S> {
             lease_epoch: 0,
             outcome_unknown: false,
             lease: None,
-            // Every 0.3 binding has kind `paseo` (Lead #119 Q1); the 0.4 kind source
-            // comes with H1-2e.
-            binding_kind: Some(BindingKind::paseo()),
+            // A spawned or approved member's kind comes with the 0.4 `member.spawn`
+            // and proposal in H1-7 (Lead #201); until then it is 0.3 input.
+            binding_kind: kind_from_0_3_input(),
             pin: None,
             issued_at: m.admitted_at,
             expires_at: after(m.admitted_at, ADMISSION_DEADLINE_MS),
@@ -1654,8 +1654,9 @@ impl<S: Store> Service<S> {
             write.raise_lineage()?;
             write.lineage.push(active);
         }
-        // The approved launch (§14.8 `member.reset`): the digests of the member's
-        // last completed `create` or `reset`; configured members use generation 0.
+        // The approved launch (§14.8 `member.reset`, §15.8): the digests and kind of
+        // the member's last completed `create` or `reset`; configured members use
+        // generation 0. The bind's kind equals the intent's (checked above).
         if matches!(intent.kind, IntentKind::Create | IntentKind::Reset)
             && let Some(launch) = intent.launch
         {
@@ -1664,6 +1665,7 @@ impl<S: Store> Service<S> {
                 member_id: member.clone(),
                 generation: lineage.as_ref().map_or(0, |m| m.generation),
                 launch,
+                binding_kind: intent.binding_kind.clone(),
             });
         }
         // The replaced session's other pinned intents are revoked (§14.7).

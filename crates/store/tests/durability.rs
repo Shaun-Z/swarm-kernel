@@ -2239,9 +2239,10 @@ mod tests {
                 .intent(&id.parse::<IntentId>().unwrap())
                 .unwrap()
                 .unwrap();
+            // 0.3 wrote only Paseo intents; V15 records that as their kind (Lead #201).
             assert_eq!(
-                (i.binding_kind.as_ref(), i.pin.as_ref()),
-                (None, None),
+                (i.binding_kind.as_str(), i.pin.as_ref()),
+                ("paseo", None),
                 "{id}"
             );
             if let Some(lease) = &i.lease {
@@ -2272,7 +2273,9 @@ mod tests {
             "intent_id",
         );
         assert!(
-            new_columns.iter().all(|r| r == "NULL NULL NULL NULL NULL"),
+            new_columns
+                .iter()
+                .all(|r| r == "'paseo' NULL NULL NULL NULL"),
             "{new_columns:?}"
         );
         let attachments: i64 = Connection::open(&path)
@@ -2477,6 +2480,116 @@ mod tests {
         let store = SqliteStore::open(&dir, Arc::new(NoFaults)).unwrap();
         assert_eq!(
             store.current_session(&swarm, &alice).err(),
+            Some(StoreError::Corrupt)
+        );
+    }
+
+    /// H1-2 #193 (Lead #201): V15 gives every approved launch and every intent written
+    /// before it kind `paseo`, because 0.3 had only Paseo bindings; digests and kinds
+    /// already stored are untouched. Afterwards a launch row without a kind cannot be
+    /// stored, and an intent row without one reads as corrupt: no read path supplies
+    /// a kind.
+    #[test]
+    fn a_v14_database_with_launches_and_intents_migrates_to_v15_with_kind_paseo() {
+        use swarm_kernel_core::ids::{IntentId, MemberId};
+        use swarm_kernel_core::lineage::LifecycleStore;
+        use swarm_kernel_core::traits::StoreError;
+        const I1: &str = "int_0123456789ABCDEFGHJKMNPQRS";
+        const I2: &str = "int_1123456789ABCDEFGHJKMNPQRS";
+        let dir = temp_store_dir().unwrap();
+        let _guard = DirGuard(dir.clone());
+        let path = swarm_kernel_store::create_v14_database(&dir).unwrap();
+        let expires_at = i64::try_from(NOW + 1_800_000).unwrap();
+        let intent = |id: &str, seq: u32, kind: &str| {
+            format!(
+                "INSERT INTO intents (intent_id, swarm_id, seq, kind, member_id, generation,
+                     origin, launch_digest, prompt_digest, depends_on, replay_key, state,
+                     lease_epoch, outcome_unknown, issued_at, expires_at, exempt, binding_kind)
+                 VALUES ('{id}', '{SWARM}', {seq}, 'create', 'alice', 0, 'apply',
+                     zeroblob(32), zeroblob(32), '', 'rk{seq}', 'pending', 0, 0, {NOW},
+                     {expires_at}, 0, {kind});"
+            )
+        };
+        {
+            let c = Connection::open(&path).unwrap();
+            c.execute_batch(&format!(
+                "INSERT INTO swarms VALUES ('{SWARM}', 'prj_0123456789ABCDEFGHJKMNPQRS', 'loc', 'team');
+                 INSERT INTO member_launch VALUES ('{SWARM}', 'alice', 0, randomblob(32),
+                     randomblob(32));
+                 INSERT INTO member_launch VALUES ('{SWARM}', 'bob', 2, randomblob(32),
+                     randomblob(32));
+                 {}
+                 {}",
+                intent(I1, 1, "NULL"),
+                intent(I2, 2, "'acme.chat'")
+            ))
+            .unwrap();
+        }
+        let digests = || -> Vec<String> {
+            let c = Connection::open(&path).unwrap();
+            let mut stmt = c
+                .prepare(
+                    "SELECT concat_ws(' ', swarm_id, member_id, generation, hex(launch_digest), \
+                     hex(prompt_digest)) FROM member_launch ORDER BY member_id",
+                )
+                .unwrap();
+            let rows = stmt.query_map([], |r| r.get(0)).unwrap();
+            rows.collect::<Result<_, _>>().unwrap()
+        };
+        let before = digests();
+        assert_eq!(before.len(), 2);
+        let store = SqliteStore::open(&dir, Arc::new(NoFaults)).unwrap();
+        let swarm = SWARM.parse().unwrap();
+        for (member, generation) in [("alice", 0), ("bob", 2)] {
+            let member: MemberId = member.parse().unwrap();
+            let launch = store
+                .approved_launch(&swarm, &member, generation)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                (launch.generation, launch.binding_kind.as_str()),
+                (generation, "paseo"),
+                "{member}"
+            );
+        }
+        let kinds: Vec<String> = [I1, I2]
+            .iter()
+            .map(|id| {
+                let id: IntentId = id.parse().unwrap();
+                store
+                    .intent(&id)
+                    .unwrap()
+                    .unwrap()
+                    .binding_kind
+                    .as_str()
+                    .to_owned()
+            })
+            .collect();
+        assert_eq!(kinds, ["paseo", "acme.chat"]);
+        drop(store);
+        assert_eq!(digests(), before);
+        let c = Connection::open(&path).unwrap();
+        assert!(
+            c.execute(
+                &format!(
+                    "INSERT INTO member_launch (swarm_id, member_id, generation, \
+                     launch_digest, prompt_digest) VALUES ('{SWARM}', 'carol', 0, \
+                     zeroblob(32), zeroblob(32))"
+                ),
+                [],
+            )
+            .is_err()
+        );
+        c.execute(
+            &format!("UPDATE intents SET binding_kind = NULL WHERE intent_id = '{I2}'"),
+            [],
+        )
+        .unwrap();
+        drop(c);
+        check_invariants(&path, None);
+        let store = SqliteStore::open(&dir, Arc::new(NoFaults)).unwrap();
+        assert_eq!(
+            store.intent(&I2.parse().unwrap()).err(),
             Some(StoreError::Corrupt)
         );
     }

@@ -25,7 +25,7 @@ use swarm_kernel_core::ids::{
 };
 use swarm_kernel_core::ids::{DriverId, HandbackId, IntentId, ProposalId};
 use swarm_kernel_core::lineage::{
-    Intent, IntentFilter, LaunchDigests, LifecycleStore, LifecycleWrite, LineageMember,
+    ApprovedLaunch, Intent, IntentFilter, LifecycleStore, LifecycleWrite, LineageMember,
     LineageState, Proposal, ProposalState, SpawnHistoryRow,
 };
 use swarm_kernel_core::operator::{
@@ -163,7 +163,7 @@ pub struct Tables {
     proposals: BTreeMap<ProposalId, Proposal>,
     spawn_history: Vec<SpawnHistoryRow>,
     intents: BTreeMap<IntentId, Intent>,
-    launches: BTreeMap<(SwarmId, MemberId, u64), LaunchDigests>,
+    launches: BTreeMap<(SwarmId, MemberId, u64), ApprovedLaunch>,
     /// Switch details (SPEC §14.9) and the host's settlement rows.
     switch_details: BTreeMap<TransitionId, TransitionDetail>,
     settlement_rows: BTreeMap<(TransitionId, String), SettlementRecord>,
@@ -2299,12 +2299,12 @@ impl LifecycleStore for MemoryStore {
         swarm: &SwarmId,
         member: &MemberId,
         generation: u64,
-    ) -> Result<Option<LaunchDigests>, StoreError> {
+    ) -> Result<Option<ApprovedLaunch>, StoreError> {
         Ok(self
             .read()?
             .launches
             .get(&(*swarm, member.clone(), generation))
-            .copied())
+            .cloned())
     }
 
     fn commit_lifecycle(&mut self, w: LifecycleWrite) -> Result<(), StoreError> {
@@ -2433,7 +2433,7 @@ fn commit_lifecycle_in(t: &mut Tables, w: &LifecycleWrite) -> Result<(), StoreEr
     }
     if let Some(l) = &w.launch {
         t.launches
-            .insert((l.swarm, l.member_id.clone(), l.generation), l.launch);
+            .insert((l.swarm, l.member_id.clone(), l.generation), l.clone());
     }
     if let Some(pw) = &w.placement {
         let a = t.authority.get_mut(&w.swarm).ok_or(StoreError::Conflict)?;

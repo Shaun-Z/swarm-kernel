@@ -12,6 +12,7 @@ use swarm_kernel_core::authority::{
     AuthorityRecord, DriverAttachRefusal, KindsError, decide_driver_attach, validate_binding_kinds,
 };
 use swarm_kernel_core::availability::AvailableCause;
+use swarm_kernel_core::binding::kind_from_0_3_input;
 use swarm_kernel_core::delivery::{DeliveryEvent, DeliveryState};
 use swarm_kernel_core::error::{KernelError, Reason};
 use swarm_kernel_core::ids::{BindingKind, DriverId, SwarmId};
@@ -783,7 +784,7 @@ impl<S: Store> Service<S> {
                 ));
             }
             (Some(kinds), None) => kinds.iter().map(|k| k.0.clone()).collect(),
-            (None, Some(_)) => vec![BindingKind::paseo()],
+            (None, Some(_)) => vec![kind_from_0_3_input()],
             (None, None) => {
                 return Err(KernelError::InvalidParams(
                     "binding_kinds or expected_mode_revision is required".into(),

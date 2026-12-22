@@ -21,6 +21,10 @@
 //!   principal labelled `leased_by`, by default the first fixture driver with the
 //!   `lifecycle` capability (else the first driver), at `attach_epoch` (default:
 //!   `driver_epoch`, as for one 0.3 driver; SPEC §15.4).
+//! - `launches`: `{member_id, generation = 0, launch_digest, prompt_digest,
+//!   binding_kind}`, the approved launch of a member generation (SPEC §14.8, §15.8),
+//!   each stored in a transaction of its own after the others. The kind has no
+//!   default.
 
 use std::collections::BTreeMap;
 
@@ -29,9 +33,9 @@ use swarm_kernel_core::authority::AuthMethod;
 use swarm_kernel_core::binding::{EffectDomain, intent_may_have_run};
 use swarm_kernel_core::ids::{BindingKind, DriverId, SwarmId};
 use swarm_kernel_core::lineage::{
-    INTENT_TTL_MS, Intent, IntentKind, IntentLease, IntentOrigin, IntentState, IntentUpsert,
-    LaunchDigests, LifecycleWrite, LineageMember, LineageState, PROPOSAL_LIFETIME_MS, Proposal,
-    ProposalState, SessionPin, SpawnReason, TerminationReason,
+    ApprovedLaunch, INTENT_TTL_MS, Intent, IntentKind, IntentLease, IntentOrigin, IntentState,
+    IntentUpsert, LaunchDigests, LifecycleWrite, LineageMember, LineageState, PROPOSAL_LIFETIME_MS,
+    Proposal, ProposalState, SessionPin, SpawnReason, TerminationReason,
 };
 use swarm_kernel_core::traits::WallMs;
 use swarm_kernel_proto::text::Digest;
@@ -375,7 +379,7 @@ pub(crate) fn seed<S: FixtureStore>(h: &mut Harness<S>, fixture: &Value) -> R {
                     attach_epoch,
                 }
             }),
-            binding_kind: Some(binding_kind.clone()),
+            binding_kind: binding_kind.clone(),
             pin,
             issued_at: WallMs(issued),
             expires_at: WallMs(
@@ -405,6 +409,26 @@ pub(crate) fn seed<S: FixtureStore>(h: &mut Harness<S>, fixture: &Value) -> R {
         }
         store.commit_lifecycle(w).map_err(|e| e.to_string())?;
     }
+    for l in items(fixture, "launches") {
+        let swarm = swarm_of(l, default)?;
+        let record = store
+            .authority(&swarm)
+            .map_err(|e| e.to_string())?
+            .ok_or("launch fixture: Swarm without an authority record")?;
+        let mut w = LifecycleWrite::new(swarm, WallMs(now), record.lineage_revision);
+        w.launch = Some(ApprovedLaunch {
+            swarm,
+            member_id: parse(text(l, "member_id")?)?,
+            generation: opt_u64(l, "generation").unwrap_or(0),
+            launch: LaunchDigests {
+                launch: digest(l, "launch_digest")?,
+                prompt: digest(l, "prompt_digest")?,
+            },
+            binding_kind: BindingKind::parse(text(l, "binding_kind")?)
+                .map_err(|e| format!("launch binding_kind: {e}"))?,
+        });
+        store.commit_lifecycle(w).map_err(|e| e.to_string())?;
+    }
     Ok(())
 }
 
@@ -419,8 +443,9 @@ pub(crate) fn seed<S: FixtureStore>(h: &mut Harness<S>, fixture: &Value) -> R {
 /// - `intent_counts: {state: n}` over the harness Swarm;
 /// - `proposals_by_member: {member_id: [state, …]}` in creation order;
 /// - `spawn_history: n` automatic admissions recorded for the harness Swarm;
-/// - `approved_launch: {member_id: {generation, launch_digest, prompt_digest}}`
-///   (generation 0 for configured members; `null` for none).
+/// - `approved_launch: {member_id: {generation, launch_digest, prompt_digest,
+///   binding_kind?}}` (generation 0 for configured members; `null` for none; the kind
+///   is compared when named).
 pub(crate) fn check_final<S: FixtureStore>(h: &Harness<S>, e: &crate::vectors::Expect<'_>) -> R {
     use crate::vectors::check;
     let store = h.service.store();
@@ -486,7 +511,7 @@ pub(crate) fn check_final<S: FixtureStore>(h: &Harness<S>, e: &crate::vectors::E
                         "origin": i.origin.as_str(),
                         "lease_epoch": i.lease_epoch,
                         "outcome_unknown": i.outcome_unknown,
-                        "binding_kind": i.binding_kind.as_ref().map(BindingKind::as_str),
+                        "binding_kind": i.binding_kind.as_str(),
                         "pin": i.pin.as_ref().map(|p| serde_json::json!({
                             "driver_id": p.principal.to_string(),
                             "kind": p.kind.as_str(),
@@ -531,7 +556,8 @@ pub(crate) fn check_final<S: FixtureStore>(h: &Harness<S>, e: &crate::vectors::E
             check(&format!("proposals of {id}"), got, w)?;
         }
     }
-    // `approved_launch: {member_id: {generation, launch_digest, prompt_digest} | null}`.
+    // `approved_launch: {member_id: {generation, launch_digest, prompt_digest,
+    // binding_kind?} | null}`; the kind is compared when the vector names it.
     if let Some(want) = e.get("approved_launch").and_then(Value::as_object) {
         for (id, w) in want {
             let generation = w.get("generation").and_then(Value::as_u64).unwrap_or(0);
@@ -539,11 +565,17 @@ pub(crate) fn check_final<S: FixtureStore>(h: &Harness<S>, e: &crate::vectors::E
                 .approved_launch(&swarm, &parse(id)?, generation)
                 .map_err(|e| e.to_string())?
                 .map(|l| {
-                    serde_json::json!({
+                    let mut got = serde_json::json!({
                         "generation": generation,
-                        "launch_digest": Digest::sha256(&l.launch).as_str(),
-                        "prompt_digest": Digest::sha256(&l.prompt).as_str(),
-                    })
+                        "launch_digest": Digest::sha256(&l.launch.launch).as_str(),
+                        "prompt_digest": Digest::sha256(&l.launch.prompt).as_str(),
+                    });
+                    if w.get("binding_kind").is_some()
+                        && let Some(o) = got.as_object_mut()
+                    {
+                        o.insert("binding_kind".into(), l.binding_kind.as_str().into());
+                    }
+                    got
                 });
             let want = (!w.is_null()).then(|| w.clone());
             check(&format!("approved launch of {id}"), got, want)?;

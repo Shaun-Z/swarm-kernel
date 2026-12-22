@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use swarm_kernel_core::authority::{AuthorityRecord, Placement};
 use swarm_kernel_core::binding::{
-    EffectDomain, intent_may_have_run, may_abandon_intent, may_act_on_intent,
+    EffectDomain, intent_may_have_run, kind_from_0_3_input, may_abandon_intent, may_act_on_intent,
 };
 use swarm_kernel_core::error::{KernelError, Reason};
 use swarm_kernel_core::ids::{
@@ -68,8 +68,8 @@ pub(super) struct Spec {
     pub depends_on: Vec<IntentId>,
     pub replay_key: ReplayKey,
     pub exempt: bool,
-    /// The intent's `binding_kind` (SPEC §15.8); `None` takes the kind of `binding`,
-    /// else `paseo` (every 0.3 binding).
+    /// The intent's `binding_kind` (SPEC §15.8); `None` takes the kind of `binding`.
+    /// Every other intent names its kind: [`Service::issue`] refuses one without.
     pub binding_kind: Option<BindingKind>,
     /// A routing pin set at issue: a `cleanup` carries the pin of the intent it
     /// cleans up (§15.8).
@@ -344,8 +344,8 @@ impl<S: Store> Service<S> {
                         .map_err(|_| KernelError::Internal)?
                         .kind
                 }
-                // Every 0.3 binding has kind `paseo` (Lead #119 Q1).
-                None => BindingKind::paseo(),
+                // Every caller names the kind; none is ever guessed (Lead #201).
+                None => return Err(KernelError::Internal),
             },
         };
         Ok(Intent {
@@ -368,7 +368,7 @@ impl<S: Store> Service<S> {
             lease_epoch: 0,
             outcome_unknown: false,
             lease: None,
-            binding_kind: Some(binding_kind),
+            binding_kind,
             pin: spec.pin,
             issued_at: now,
             expires_at: after(now, kind.ttl_ms()),
@@ -593,6 +593,14 @@ impl<S: Store> Service<S> {
         caller.driver_id().ok_or(KernelError::Forbidden)?;
         let (i, record) = self.named_intent(caller, &p.intent_id.0)?;
         self.check_attached(caller, &record)?;
+        // A settled intent keeps its pin (SPEC §15.8): no report from outside that
+        // effect domain refers to it, so another principal, or an attachment that does
+        // not declare the pinned kind, gets the answer for an unknown intent before the
+        // abandoned and terminal answers below (Lead #195 item 3). A live intent is
+        // refused below as before.
+        if i.state.is_terminal() && i.pin.is_some() && !self.may_act_pinned(caller, &i) {
+            return Err(not_found());
+        }
         let now = self.now();
         // The terminal rule (§7.1): a repeat of the outcome that settled it answers
         // with its state; anything else on a terminal intent is `conflict`.
@@ -1092,6 +1100,12 @@ impl<S: Store> Service<S> {
             .store
             .approved_launch(&swarm, &member, generation.unwrap_or(0))?
             .ok_or_else(|| refused(Reason::LaunchUnknown))?;
+        // A token-only reset never changes a member's kind (SPEC §15.8): the approved
+        // launch's kind must be the expected session's, which a pull-only session
+        // (`none`) never is. A kind change goes through a gated plan.
+        if launch.binding_kind != session_kind(&session)? {
+            return Err(refused(Reason::KindChangeGated));
+        }
         let intents = self.store.open_intents(&swarm)?;
         if replay_in_use(&intents, &p.replay_key.0) {
             return Err(refused(Reason::ReplayKeyInUse));
@@ -1105,7 +1119,8 @@ impl<S: Store> Service<S> {
         spec.member = Some(member.clone());
         spec.generation = generation;
         spec.expected_session = Some(pin(&session));
-        spec.launch = Some(launch);
+        spec.launch = Some(launch.launch);
+        spec.binding_kind = Some(launch.binding_kind);
         let seq = next_seq(self.store.intent_max_seq(&swarm)?)?;
         let intent = self.issue(spec, swarm, seq, now)?;
         let result = to_object(&MemberResetResult {
@@ -1186,6 +1201,8 @@ impl<S: Store> Service<S> {
             spec.generation = generation;
             spec.expected_session = Some(pin(&session));
             spec.placement = Some(placement.clone());
+            // A rebind moves the session's own native object.
+            spec.binding_kind = Some(session_kind(&session)?);
             let intent = self.issue(spec, swarm, seq, now)?;
             seq = seq.checked_add(1).ok_or(KernelError::Internal)?;
             write.intents.push(IntentUpsert {
@@ -1399,6 +1416,8 @@ impl<S: Store> Service<S> {
                 w.replay_key.0.clone(),
             );
             spec.project_ref = Some(w.project_ref.as_str().to_owned());
+            // The extension's kinds come with H1-6 (Lead #201).
+            spec.binding_kind = Some(kind_from_0_3_input());
             let intent = self.issue(spec, swarm, bump(&mut seq)?, now)?;
             roots.push(intent.intent_id);
             write.intents.push(IntentUpsert {
@@ -1409,6 +1428,7 @@ impl<S: Store> Service<S> {
         if let Some(pb) = &p.publication {
             let mut spec = Spec::new(IntentKind::Publish, origin, pb.replay_key.0.clone());
             spec.publication_digest = Some(digest_bytes(&pb.publication_digest)?);
+            spec.binding_kind = Some(kind_from_0_3_input());
             spec.depends_on = roots.clone();
             let intent = self.issue(spec, swarm, bump(&mut seq)?, now)?;
             roots.push(intent.intent_id);
@@ -1468,11 +1488,23 @@ impl<S: Store> Service<S> {
             });
         }
         let session = sessions.get(&e.member_id.0);
+        let named = e.binding_kind.as_ref().map(|k| k.0.clone());
         match e.action {
             // Every create and reset waits for the publication (and the Workspace).
             PlanAction::Create | PlanAction::Reset => spec.depends_on = roots.to_vec(),
             PlanAction::Archive => spec.binding = session.map(|s| s.binding.clone()),
         }
+        // The kind of the new session (SPEC §15.8, Lead #201): the entry's; absent,
+        // a `reset` keeps the expected session's kind and a `create` is 0.3 input. A
+        // reset naming another kind is the gated kind change.
+        spec.binding_kind = match e.action {
+            PlanAction::Create => Some(named.unwrap_or_else(kind_from_0_3_input)),
+            PlanAction::Reset => match named {
+                Some(k) => Some(k),
+                None => session.map(session_kind).transpose()?,
+            },
+            PlanAction::Archive => None,
+        };
         if e.action != PlanAction::Create {
             spec.expected_session = session.map(pin);
         }
@@ -1540,10 +1572,9 @@ impl<S: Store> Service<S> {
     }
 }
 
-/// The `binding_kind` of an intent; one issued before the store kept it is `paseo`
-/// (every 0.3 binding).
+/// The `binding_kind` of an intent (SPEC §15.8).
 pub(crate) fn intent_kind(i: &Intent) -> BindingKind {
-    i.binding_kind.clone().unwrap_or_else(BindingKind::paseo)
+    i.binding_kind.clone()
 }
 
 /// The effect domain an intent may have acted in (SPEC §15.8): its pin, else the

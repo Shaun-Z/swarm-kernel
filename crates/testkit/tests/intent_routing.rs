@@ -346,7 +346,10 @@ fn an_owner_change_issues_an_archive_to_the_old_owner() {
                 {"kind": "archive", "state": "dispatching", "origin": "superseded",
                     "binding_kind": "paseo", "pin": pin(DRV_A, "paseo")}]},
             "audit_details": {"intent.issued": {"count": 1,
-                "includes": ["kind archive member alice", "reason owner_changed"]}}
+                "includes": ["kind archive member alice", "reason owner_changed"]}},
+            // The bind records the reset's kind as the approved launch's (#193).
+            "approved_launch": {"alice": {"generation": 0, "launch_digest": d("bb"),
+                "prompt_digest": d("cc"), "binding_kind": "acme.chat"}}
         }),
     );
 }
@@ -551,6 +554,62 @@ fn a_report_after_abandon_is_conflict_and_audited() {
             "audit_counts": {"intent.report_after_abandon": 2, "intent.reconcile": 0},
             "audit_details": {"intent.report_after_abandon": {
                 "includes": [format!("intent {I1} kind reset lease_epoch 1")]}}
+        }),
+    );
+}
+
+/// A settled pinned intent answers only its effect domain (Lead #195 item 3): after
+/// `abandon` and after `done`, a report from another principal that declares the
+/// kind, or from the pinned principal attached without the kind, is `not_found`, as
+/// for an unknown intent, and is not audited; the pinned principal with the kind
+/// gets the abandoned answer (`conflict`, audited) and the terminal repeat.
+#[test]
+fn a_settled_pinned_intent_answers_only_its_domain() {
+    let dispatching = |id: &str, kind: &str, member: &str| {
+        with(
+            intent(id, kind, member),
+            json!({"state": "dispatching", "lease_epoch": 1, "driver_epoch": 1}),
+        )
+    };
+    let params = resolve_params("op-1", I1, "abandon");
+    let mut f = fixture(json!([
+        dispatching(I1, "reset", "alice"),
+        dispatching(I2, "archive", "bob")
+    ]));
+    f["grants"] = json!([grant(&params)]);
+    let done = || json!({"kind": "done"});
+    run(
+        "settled pin",
+        json!({"fixture": f, "steps": [
+            attach("a", "w", "driver_a", 1, &["paseo"]),
+            report("archived", "w", "driver_a", I2, done()),
+            resolve("abandon", &params),
+            attach("b", "x", "driver_b", 1, &["paseo"]),
+            report("b_abandoned", "x", "driver_b", I1, done()),
+            report("b_done", "x", "driver_b", I2, done()),
+            attach("a2", "w2", "driver_a", 2, &["acme.chat"]),
+            report("a_kindless_abandoned", "w2", "driver_a", I1, done()),
+            report("a_kindless_done", "w2", "driver_a", I2, done()),
+            attach("a3", "w3", "driver_a", 3, &["paseo"]),
+            report("a_abandoned", "w3", "driver_a", I1, done()),
+            report("a_done", "w3", "driver_a", I2, done())
+        ]}),
+        json!({
+            "step_expectations": [
+                {"name": "archived", "result": {"state": "done"}},
+                {"name": "abandon", "result": {"state": "failed"}},
+                {"name": "b_abandoned", "error_code": "not_found"},
+                {"name": "b_done", "error_code": "not_found"},
+                {"name": "a_kindless_abandoned", "error_code": "not_found"},
+                {"name": "a_kindless_done", "error_code": "not_found"},
+                {"name": "a_abandoned", "error_code": "conflict"},
+                {"name": "a_done", "result": {"state": "done"}}
+            ],
+            "intents_of": {
+                "alice": [{"kind": "reset", "state": "failed", "reason": "abandoned",
+                    "pin": pin(DRV_A, "paseo")}],
+                "bob": [{"kind": "archive", "state": "done", "pin": pin(DRV_A, "paseo")}]},
+            "audit_counts": {"intent.report_after_abandon": 1}
         }),
     );
 }
