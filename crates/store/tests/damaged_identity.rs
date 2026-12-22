@@ -404,12 +404,32 @@ mod tests {
             let same = format!("SELECT {column} IS {value} FROM sessions WHERE session_id = ?1");
             let same: bool = raw(&h).query_row(&same, [ALICE], |r| r.get(0)).unwrap();
             assert!(same, "{case}");
+            // One marked as ended or replaced has ended its credentials; one that only
+            // cannot be read has not, and a repair brings them back.
+            let marked = ["replaced_at", "ended_at"].contains(&column);
+            for n in [1, 2] {
+                assert_eq!(!live(&h).contains(&hash(n)), marked, "{case}: {n}");
+            }
             for n in [3, 4] {
                 assert!(
                     live(&h).contains(&hash(n)),
                     "{case}: bob's {n} is as it was"
                 );
             }
+        }
+    }
+
+    /// A credential acts as the member that it names, and only while its session is that
+    /// member's.
+    #[test]
+    fn a_credential_needs_a_session_of_its_own_member() {
+        let mut h = harness();
+        damage(
+            &h,
+            &format!("UPDATE sessions SET member = 'carol' WHERE session_id = '{ALICE}'"),
+        );
+        for n in [1, 2] {
+            assert_eq!(asks(&mut h, n, "damaged"), refused(), "{n}");
         }
     }
 
