@@ -538,11 +538,11 @@ impl<S: Store> Service<S> {
             Ok(true) => {}
             // Refuse when uncertain: a credential that cannot be read consistently
             // is `unauthenticated`, never a partial answer (SPEC §15.3).
-            Ok(false) => return Reply::error(KernelError::Unauthenticated),
+            Ok(false) => return self.refused(KernelError::Unauthenticated),
             Err(_) if caller.credential_id().is_some() => {
-                return Reply::error(KernelError::Unauthenticated);
+                return self.refused(KernelError::Unauthenticated);
             }
-            Err(e) => return Reply::error(e),
+            Err(e) => return self.refused(e),
         }
         // Observe the clock once, so every write of this request carries its time.
         let now = self.now();
@@ -583,6 +583,15 @@ impl<S: Store> Service<S> {
         reply.events.extend(self.flush_available());
         self.keep_served(&mut reply.events);
         self.fit_frame(method, operation, &mut reply);
+        reply.notes = std::mem::take(&mut self.notes);
+        reply
+    }
+
+    /// A request that ends before its method. The stored rows it could not read still
+    /// mark their Swarm at once.
+    fn refused(&mut self, error: KernelError) -> Reply {
+        self.contain_damage();
+        let mut reply = Reply::error(error);
         reply.notes = std::mem::take(&mut self.notes);
         reply
     }

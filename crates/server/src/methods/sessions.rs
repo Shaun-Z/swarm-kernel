@@ -164,6 +164,7 @@ impl<S: Store> Service<S> {
                 let _ = self.store.release_writes(false);
             }
         }
+        self.contain_damage();
         let (revocation, drivers, stranded, woken) = held?;
         self.committed()?;
         for swarm in woken {

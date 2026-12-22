@@ -15,7 +15,7 @@ mod tests {
     };
     use swarm_kernel_core::ids::Epoch;
     use swarm_kernel_core::traits::{AuditEvent, PrincipalRef, WallMs};
-    use swarm_kernel_server::caller::ConnectionId;
+    use swarm_kernel_server::caller::{Caller, ConnectionId};
     use swarm_kernel_server::event::Event;
     use swarm_kernel_store::SqliteStore;
     use swarm_kernel_testkit::harness::{Harness, Response, SWARM as BAD};
@@ -852,6 +852,143 @@ mod tests {
         );
     }
 
+    /// A marked Swarm whose rows are all sound again.
+    fn repaired() -> H {
+        let mut h = harness();
+        let lane = |h: &H, position: i64| {
+            let sql = format!("UPDATE lanes SET position = {position} WHERE swarm = '{BAD}'");
+            raw(h).execute(&sql, []).unwrap();
+        };
+        lane(&h, -1);
+        lease(&mut h, 9);
+        assert!(!h.service.is_served(&BAD.parse().unwrap()));
+        lane(&h, 1);
+        h
+    }
+
+    /// The mark alone keeps the timer and a report away, although a deadline, a wait, a
+    /// lease, an intent and a proposal are due.
+    #[test]
+    fn a_mark_outlives_the_repair_of_the_row() {
+        let mut h = repaired();
+        let before = state(&h, BAD);
+        let session = json!({"session_id": session(BAD, "alice"), "epoch": 1});
+        let p = json!({"sessions": [{"state": "idle", "session": session}],
+            "deliveries": [{"delivery_id": id("dlv", BAD, 1), "lease_epoch": 1,
+                "evidence": "handed_off"}]});
+        let r = call(&mut h, "driver", "driver.reconcile", &p);
+        assert_eq!(ok(&r)["resolved"], json!([]));
+        assert_eq!(state(&h, BAD), before);
+        unserved(&mut h).unwrap();
+    }
+
+    /// The leases of a closed connection lapse at once, but not in a marked Swarm.
+    #[test]
+    fn a_closed_connection_changes_nothing_in_a_marked_swarm() {
+        let mut h = repaired();
+        let before = state(&h, BAD);
+        let mut events = h.service.connection_closed(ConnectionId(1));
+        assert!(!sent(&events, GOOD).is_empty());
+        events.extend(h.tick().unwrap());
+        assert_eq!(sent(&events, BAD), []);
+        assert_eq!(state(&h, BAD), before);
+    }
+
+    /// The pass settles a deadline and then meets the damage: nobody hears of it.
+    #[test]
+    fn a_pass_sends_nothing_for_a_swarm_it_marks() {
+        let mut h = harness();
+        let sql = format!("UPDATE intents SET kind = 'x' WHERE swarm_id = '{BAD}'");
+        raw(&h).execute(&sql, []).unwrap();
+        h.clock.advance(LATER);
+        let events = h.tick().unwrap();
+        assert!(state(&h, BAD).join("\n").contains("state=\"expired\""));
+        assert_eq!(sent(&events, BAD), []);
+        assert!(!sent(&events, GOOD).is_empty());
+    }
+
+    /// The row that sets the mark and sound rows of its Swarm are due in one list.
+    #[test]
+    fn the_sound_rows_beside_a_damaged_one_stay_too() {
+        for (table, sound, damage) in [
+            (
+                "deliveries",
+                format!("UPDATE deliveries SET expires_at = {NOW} WHERE seq IN (2, 3)"),
+                "sender = '' WHERE seq = 2 AND swarm",
+            ),
+            (
+                "availability",
+                "INSERT INTO availability SELECT * FROM availability".to_owned(),
+                "state = 'x' WHERE member_id = 'carol' AND swarm_id",
+            ),
+            (
+                "deliveries",
+                "UPDATE deliveries SET state = 'handed_off', terminal_at = 1000 WHERE seq = 4;
+                 UPDATE messages SET admitted_at = 1000 WHERE seq = 4"
+                    .to_owned(),
+                "state = 'uncertain' WHERE seq = 5 AND swarm",
+            ),
+        ] {
+            let mut h = harness();
+            let db = raw(&h);
+            if table == "availability" {
+                let mut stmt = db
+                    .prepare("SELECT name FROM pragma_table_info('availability')")
+                    .unwrap();
+                let names: Vec<String> = stmt
+                    .query_map([], |r| r.get(0))
+                    .unwrap()
+                    .map(Result::unwrap)
+                    .collect();
+                let values = names.join(", ").replace("member_id", "'alice'");
+                db.execute_batch(&sound.replace('*', &values)).unwrap();
+            } else {
+                db.execute_batch(&sound).unwrap();
+            }
+            db.execute(&format!("UPDATE {table} SET {damage} = '{BAD}'"), [])
+                .unwrap();
+            let rows = |h: &H| -> Vec<String> {
+                let all = state(h, BAD).into_iter();
+                all.filter(|r| r.starts_with(table)).collect()
+            };
+            let before = rows(&h);
+            h.clock.advance(LATER);
+            h.tick().unwrap();
+            assert!(!h.service.is_served(&BAD.parse().unwrap()), "{damage}");
+            // The lease of seq 1 and the deadline of seq 2 may pass before the row is met.
+            let kept = |all: Vec<String>| -> Vec<String> {
+                all.into_iter()
+                    .filter(|r| !r.contains("seq=Integer(1)") && !r.contains("seq=Integer(2)"))
+                    .collect()
+            };
+            assert_eq!(kept(rows(&h)), kept(before), "{damage}");
+        }
+    }
+
+    /// The request that meets the row sets the mark, also when it is refused before its
+    /// method, and so does a revocation.
+    #[test]
+    fn a_mark_is_set_by_the_call_that_meets_the_row() {
+        let damaged = |table: &str, set: &str| {
+            let h = harness();
+            let sql = format!("UPDATE {table} SET {set} WHERE swarm_id = '{BAD}'");
+            raw(&h).execute(&sql, []).unwrap();
+            h
+        };
+        let swarm = BAD.parse().unwrap();
+        let mut h = damaged("credentials", "member = ''");
+        let mut agent =
+            Caller::session(id("cred", BAD, 3).parse().unwrap(), swarm).on(ConnectionId(9));
+        agent.credential_epoch = Some(1);
+        let r = h.call_at(&agent, "0.4".parse().unwrap(), "session.info", &json!({}));
+        assert_eq!(r.code(), Some("unauthenticated"));
+        assert!(!h.service.is_served(&swarm));
+        let mut h = damaged("intents", "kind = 'x'");
+        let operator = PrincipalRef::Operator(OP.parse().unwrap());
+        h.service.revoke_principal(&operator).unwrap();
+        assert!(!h.service.is_served(&swarm));
+    }
+
     /// The mark is in memory: a restart serves the Swarm again, until the row is met.
     #[test]
     fn a_restart_serves_the_swarm_again_until_the_row_is_met() {
@@ -929,6 +1066,9 @@ mod tests {
             format!("DELETE FROM swarm_authority WHERE swarm_id = '{BAD}'"),
         ] {
             db.execute(&sql, []).unwrap();
+            // The pass comes first: a lease would return its notes with its answer.
+            h.tick().unwrap();
+            let notes = h.service.take_notes();
             assert_eq!(
                 lease(&mut h, 9)
                     .iter()
@@ -937,8 +1077,6 @@ mod tests {
                 0,
                 "{sql}"
             );
-            h.tick().unwrap();
-            let notes = h.service.take_notes();
             assert!(h.service.is_served(&BAD.parse().unwrap()), "{sql}");
             assert!(
                 !notes.iter().any(|n| n.contains("is damaged")),
