@@ -86,7 +86,7 @@
       "$ref": "urn:swarm-kernel:0.1:policy#/$defs/swarm.register.result"
     },
     "paseo.swarm.mode.commit.binding": {
-      "description": "driver_id must have declared paseo at its attachment.",
+      "description": "driver_id follows SPEC §14.9: one of begin's drivers, a live driver principal under the operator that began; no attachment is needed (none exists on a native Swarm). It owns the imported session and acts on it once an attachment declares paseo (§15.4, §15.12).",
       "type": "object",
       "properties": {
         "member_id": {

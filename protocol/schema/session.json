@@ -15,7 +15,11 @@
           "$ref": "urn:swarm-kernel:0.1:common#/$defs/member_id"
         },
         "expected_session": {
-          "$ref": "urn:swarm-kernel:0.1:common#/$defs/session_ref"
+          "description": "Compare-and-set on the member's current session, absence included: null means the member has no current session (SPEC §15.4, R2 item 3).",
+          "oneOf": [
+            { "$ref": "urn:swarm-kernel:0.1:common#/$defs/session_ref" },
+            { "type": "null" }
+          ]
         },
         "credential": {
           "type": "object",
@@ -38,6 +42,7 @@
       "required": [
         "swarm_id",
         "member_id",
+        "expected_session",
         "operation_id"
       ],
       "additionalProperties": false
