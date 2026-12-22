@@ -9,10 +9,10 @@ use std::collections::BTreeSet;
 
 use rusqlite::{Connection, OptionalExtension};
 use swarm_kernel_core::ids::SwarmId;
-use swarm_kernel_core::traits::{Damage, DamageStore, StoreError};
+use swarm_kernel_core::traits::{Damage, DamageStore, Reader, StoreError};
 
 use crate::SqliteStore;
-use crate::codec::sql_err;
+use crate::codec::{principal, sql_err};
 
 /// `AND`-able condition: the Swarm in column `$column` is served. `$list` is the bound
 /// parameter with [`SqliteStore::left_out`].
@@ -41,6 +41,10 @@ impl DamageStore for SqliteStore {
         let ids: Vec<String> = swarms.iter().map(|s| format!("\"{s}\"")).collect();
         self.left_out = format!("[{}]", ids.join(","));
     }
+
+    fn read_as(&mut self, reader: Option<Reader>) {
+        self.reader = reader;
+    }
 }
 
 impl SqliteStore {
@@ -48,8 +52,43 @@ impl SqliteStore {
         self.damage.borrow_mut().insert(Damage { swarm, kind });
     }
 
+    /// Whether a damaged row of `swarm` must look like a missing one to the reader. A row
+    /// that names no Swarm belongs to nobody and is hidden from nobody.
+    pub(crate) fn hides(&self, swarm: Option<SwarmId>) -> Result<bool, StoreError> {
+        let (Some(reader), Some(swarm)) = (&self.reader, swarm) else {
+            return Ok(false);
+        };
+        if reader.scopes.contains(&swarm) {
+            return Ok(false);
+        }
+        let granted: bool = self
+            .conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM grants WHERE principal = ?1 AND swarm_id = ?2)",
+                [principal(&reader.principal), swarm.to_string()],
+                |r| r.get(0),
+            )
+            .map_err(|e| sql_err(&e))?;
+        Ok(!granted)
+    }
+
+    /// The outcome `out` of a read that met a damaged `kind` row of `swarm`: nothing
+    /// for a reader without that Swarm, otherwise recorded damage.
+    fn met<T: Default>(
+        &self,
+        swarm: Option<SwarmId>,
+        kind: &'static str,
+        out: Result<T, StoreError>,
+    ) -> Result<T, StoreError> {
+        if self.hides(swarm)? {
+            return Ok(T::default());
+        }
+        self.damaged(swarm, kind);
+        out
+    }
+
     /// A read of `kind` rows of `swarm`.
-    pub(crate) fn read_for<T>(
+    pub(crate) fn read_for<T: Default>(
         &self,
         swarm: &SwarmId,
         kind: &'static str,
@@ -58,7 +97,7 @@ impl SqliteStore {
         self.read(|c| {
             let out = f(c);
             if matches!(out, Err(StoreError::Corrupt)) {
-                self.damaged(Some(*swarm), kind);
+                return self.met(Some(*swarm), kind, out);
             }
             out
         })
@@ -67,7 +106,7 @@ impl SqliteStore {
     /// A read of the `kind` row with the ID `id`. `owner` selects the Swarm of `?1`; it
     /// runs only when
     /// the read is refused as damaged, and finds nothing when the row is missing.
-    pub(crate) fn read_by_id<T>(
+    pub(crate) fn read_by_id<T: Default>(
         &self,
         kind: &'static str,
         owner: &str,
@@ -80,7 +119,7 @@ impl SqliteStore {
                 // A missing row is no damaged one.
                 let row = c.query_row(owner, [id], |r| Ok(r.get::<_, String>(0).ok()));
                 if let Ok(Some(swarm)) = row.optional() {
-                    self.damaged(swarm.and_then(|s| s.parse().ok()), kind);
+                    return self.met(swarm.and_then(|s| s.parse().ok()), kind, out);
                 }
             }
             out
@@ -98,7 +137,9 @@ impl SqliteStore {
         let mut found = Vec::new();
         let damaged = split(rows, max, &mut found)?;
         for swarm in damaged {
-            self.damaged(swarm, kind);
+            if !self.hides(swarm)? {
+                self.damaged(swarm, kind);
+            }
         }
         Ok(found)
     }

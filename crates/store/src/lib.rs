@@ -329,6 +329,8 @@ pub struct SqliteStore {
     /// The Swarms the lists over all Swarms and the retention passes leave out: a JSON
     /// array of their IDs, bound as a parameter.
     left_out: String,
+    /// Whose request the reads serve ([`DamageStore::read_as`]).
+    reader: Option<swarm_kernel_core::traits::Reader>,
 }
 
 impl std::fmt::Debug for SqliteStore {
@@ -483,6 +485,7 @@ impl SqliteStore {
             fence_tripped: false,
             damage: Default::default(),
             left_out: "[]".to_owned(),
+            reader: None,
         };
         store.configure()?;
         store.migrate(migrate)?;
@@ -522,6 +525,7 @@ impl SqliteStore {
             fence_tripped: false,
             damage: Default::default(),
             left_out: "[]".to_owned(),
+            reader: None,
         };
         store
             .conn
@@ -1361,10 +1365,11 @@ impl MessageStore for SqliteStore {
             .next();
             d.map(|d| stored_message(c, d)).transpose()
         })?;
-        // A delivery without its message: an integrity failure, but no damaged row.
-        found
-            .map(|content| content.ok_or(StoreError::Corrupt))
-            .transpose()
+        match found {
+            // A delivery without its message: an integrity failure, but no damaged row.
+            Some(None) if !self.hides(Some(id.swarm))? => Err(StoreError::Corrupt),
+            found => Ok(found.flatten()),
+        }
     }
 
     fn messages_after(
@@ -1847,21 +1852,16 @@ impl ControlStore for SqliteStore {
         })
     }
 
-    fn swarm_by_key(
-        &self,
-        locator: &str,
-        team: &TeamId,
-    ) -> Result<Option<SwarmRecord>, StoreError> {
+    fn swarm_id_by_key(&self, locator: &str, team: &TeamId) -> Result<Option<SwarmId>, StoreError> {
         self.read(|c| {
             c.query_row(
-                "SELECT swarm_id, project_id, locator, team_id FROM swarms
-                 WHERE locator = ?1 AND team_id = ?2",
+                "SELECT swarm_id FROM swarms WHERE locator = ?1 AND team_id = ?2",
                 params![locator, team.as_str()],
-                swarm_row,
+                |r| r.get::<_, String>(0),
             )
             .optional()
             .map_err(|e| sql_err(&e))?
-            .map(swarm_record)
+            .map(|id| parse(&id))
             .transpose()
         })
     }
@@ -2047,6 +2047,9 @@ impl ControlStore for SqliteStore {
         if let Some(k) = &row
             && (k.swarm.is_none() || k.epoch.is_none() || k.owner.is_none())
         {
+            if self.hides(k.swarm)? {
+                return Ok(None);
+            }
             self.damaged(k.swarm, "session");
         }
         self.count_rows(usize::from(row.is_some()));

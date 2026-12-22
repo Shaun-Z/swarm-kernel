@@ -34,7 +34,8 @@ use swarm_kernel_core::shadow::ShadowStore;
 use swarm_kernel_core::traits::{
     AuditEvent, AuthorityStore, Clock, ControlStore, DamageStore, DeliveryRecord, FaultInjector,
     LedgerStore, MessageStore, MonoMs, OperationKey, OperationRecord, OutboxStore, PrincipalStore,
-    RandomSource, ReliedSession, SessionRecord, StoreError, TransitionWrite, WallMs, WriteFence,
+    RandomSource, Reader, ReliedSession, SessionRecord, StoreError, TransitionWrite, WallMs,
+    WriteFence,
 };
 use swarm_kernel_proto::envelope::{Method, Params};
 use swarm_kernel_proto::handshake::Version;
@@ -271,7 +272,7 @@ pub struct Service<S: Store> {
     pub(crate) damaged: crate::damage::Damaged,
 }
 
-/// Holds the service while a request's [`WriteFence`] is set, and clears the fence
+/// Holds the service while a request's [`WriteFence`] and [`Reader`] are set, and clears them
 /// when dropped, also when the request unwinds, so neither the tick nor any later
 /// write runs under a stale fence (Lead #307).
 struct Fenced<'a, S: Store>(&'a mut Service<S>);
@@ -292,6 +293,7 @@ impl<S: Store> std::ops::DerefMut for Fenced<'_, S> {
 impl<S: Store> Drop for Fenced<'_, S> {
     fn drop(&mut self) {
         self.0.store.set_write_fence(None);
+        self.0.store.read_as(None);
     }
 }
 
@@ -561,6 +563,10 @@ impl<S: Store> Service<S> {
         let out = {
             let mut fenced = Fenced(self);
             fenced.correct_waits(now);
+            fenced.store.read_as(Some(Reader {
+                principal: caller.principal,
+                scopes: caller.scopes.clone(),
+            }));
             fenced.gated(caller, method, params)
         };
         let mut reply = match out {

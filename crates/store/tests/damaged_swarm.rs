@@ -91,7 +91,9 @@ mod tests {
             "principals": {
                 "operator": {"kind": "operator", "id": OP, "scopes": [BAD, GOOD]},
                 "driver": {"kind": "driver", "id": DRV, "scopes": [BAD, GOOD], "operator": OP,
-                    "capabilities": ["ack", "lifecycle", "availability"]}},
+                    "capabilities": ["ack", "lifecycle", "availability"]},
+                "observer": {"kind": "observer", "id": OBS, "scopes": [BAD, GOOD],
+                    "operator": OP}},
             "authority": {
                 BAD: {"authority": "kernel", "native_mode": "off", "mode_revision": 1},
                 GOOD: {"authority": "kernel", "native_mode": "off", "mode_revision": 1}},
@@ -233,8 +235,11 @@ mod tests {
     /// A connection that writes what no kernel writes.
     fn raw(h: &H) -> Connection {
         let c = Connection::open(h.service.store().dir().unwrap().join("ledger.sqlite3")).unwrap();
-        c.execute_batch("PRAGMA foreign_keys = OFF; PRAGMA ignore_check_constraints = ON")
-            .unwrap();
+        c.execute_batch(
+            "PRAGMA foreign_keys = OFF; PRAGMA ignore_check_constraints = ON;
+             PRAGMA synchronous = OFF",
+        )
+        .unwrap();
         c
     }
 
@@ -1985,5 +1990,738 @@ mod tests {
             assert_eq!(carol(&h, BAD), before[0], "{method}");
             assert_ne!(carol(&h, GOOD), before[1], "{method}");
         }
+    }
+
+    // ------------------------------------------------ H1-5-VC1 D1: rows by ID
+
+    const OBS: &str = "obs_2123456789ABCDEFGHJKMNPQRS";
+    /// Nobody made this Swarm.
+    const NONE: &str = "swarm_3123456789ABCDEFGHJKMNPQRS";
+
+    /// IDs a request can name: the rows of `BAD`, or rows that do not exist.
+    #[derive(Clone)]
+    struct Ids {
+        swarm: String,
+        session: String,
+        delivery: String,
+        intent: String,
+        credential: String,
+        proposal: String,
+        window: String,
+        transition: String,
+        handback: String,
+        /// The Swarm and the number of a message.
+        message: (String, u64),
+    }
+
+    impl Ids {
+        fn of_bad(h: &H) -> Self {
+            let made = |field: &str, operation: &str| {
+                let sql = format!(
+                    "SELECT json_extract(CAST(result AS TEXT), '$.{field}') FROM operations
+                     WHERE operation_id = '{operation}'"
+                );
+                raw(h).query_row(&sql, [], |r| r.get::<_, Option<String>>(0))
+            };
+            Self {
+                swarm: BAD.into(),
+                session: session(BAD, "alice"),
+                delivery: id("dlv", BAD, 3),
+                intent: id("int", BAD, 1),
+                credential: id("cred", BAD, 3),
+                proposal: id("prop", BAD, 1),
+                window: id("win", BAD, 1),
+                transition: made("transition_id", "op-begin")
+                    .ok()
+                    .flatten()
+                    .unwrap_or_else(|| id("trn", BAD, 1)),
+                handback: made("handback_id", "op-commit")
+                    .ok()
+                    .flatten()
+                    .unwrap_or_else(|| id("hbk", BAD, 1)),
+                message: (BAD.into(), 3),
+            }
+        }
+
+        fn unknown(swarm_of_message: &str) -> Self {
+            Self {
+                swarm: NONE.into(),
+                session: id("sess", BAD, 9),
+                delivery: id("dlv", BAD, 9),
+                intent: id("int", BAD, 9),
+                credential: id("cred", BAD, 9),
+                proposal: id("prop", BAD, 9),
+                window: id("win", BAD, 9),
+                transition: id("trn", BAD, 9),
+                handback: id("hbk", BAD, 9),
+                message: (swarm_of_message.into(), 99),
+            }
+        }
+
+        /// `answer` without the IDs, so that two of them can be compared.
+        fn hide(&self, answer: &str) -> String {
+            let (swarm, seq) = &self.message;
+            let message = format!("\"origin_seq\":{seq},\"swarm_id\":\"{swarm}\"");
+            let mut out = answer.replace(&message, "MESSAGE");
+            for id in [
+                &self.swarm,
+                &self.session,
+                &self.delivery,
+                &self.intent,
+                &self.credential,
+                &self.proposal,
+                &self.window,
+                &self.transition,
+                &self.handback,
+            ] {
+                out = out.replace(id.as_str(), "ID");
+            }
+            out
+        }
+    }
+
+    /// Methods whose params name no stored row: nothing of another Swarm is asked for.
+    const NO_ROW: [&str; 9] = [
+        "hello",
+        "auth",
+        "session.info",
+        "swarm.list",
+        "operation.lookup",
+        "driver.lease",
+        // Their Swarm is new, or found by its natural key: see
+        // `a_natural_key_of_a_damaged_swarm_reveals_nothing`.
+        "swarm.create",
+        "swarm.register",
+        "policy.commit",
+    ];
+
+    /// Every other method with every kind of ID it takes. `swarm` is the Swarm a request
+    /// names beside the ID.
+    #[allow(clippy::too_many_lines)]
+    fn by_id(x: &Ids, swarm: &str) -> Vec<(&'static str, &'static str, Value)> {
+        let who = json!({"session_id": x.session, "epoch": 1});
+        let own = json!({"session_id": session(GOOD, "alice"), "epoch": 1});
+        let node = swarm_kernel_testkit::harness::NODE;
+        let message =
+            json!({"swarm_id": x.message.0, "origin_node": node, "origin_seq": x.message.1});
+        let send = json!({"swarm_id": swarm, "to": "lead", "thread_id": "t", "summary": "s",
+            "body": "b", "idempotency_key": "foreign"});
+        let with = |base: &Value, more: Value| {
+            let mut p = base.clone();
+            let more = more.as_object().unwrap().clone();
+            p.as_object_mut().unwrap().extend(more);
+            p
+        };
+        let of = json!({"swarm_id": swarm});
+        let operation = with(&of, json!({"operation_id": "op"}));
+        let idle = json!([{"state": "idle", "session": who}]);
+        let done = json!({"kind": "handed_off"});
+        let check = json!({"capability": "team.message", "purpose": "other"});
+        let mut all = vec![
+            ("driver", "message.send", with(&send, json!({"from": who}))),
+            (
+                "driver",
+                "message.send",
+                with(&send, json!({"from": own, "reply_to": message})),
+            ),
+            (
+                "session",
+                "message.send",
+                json!({"to": "lead", "thread_id": "t", "summary": "s", "body": "b",
+                    "idempotency_key": "foreign", "reply_to": message}),
+            ),
+            ("session", "message.get", json!({"message_id": message})),
+            ("operator", "message.get", json!({"message_id": message})),
+            (
+                "driver",
+                "message.get",
+                json!({"message_id": message, "viewer": own}),
+            ),
+            (
+                "driver",
+                "message.get",
+                json!({"message_id": message, "viewer": who}),
+            ),
+            ("session", "message.list", of.clone()),
+            ("operator", "message.list", of.clone()),
+            ("driver", "message.list", with(&of, json!({"viewer": who}))),
+            ("session", "message.ack", json!({"message_ids": [message]})),
+            (
+                "driver",
+                "driver.report",
+                json!({"delivery_id": x.delivery, "lease_epoch": 1, "outcome": done}),
+            ),
+            ("driver", "driver.occupancy", json!({"sessions": idle})),
+            (
+                "driver",
+                "driver.reconcile",
+                json!({"sessions": idle,
+                    "deliveries": [{"delivery_id": x.delivery, "lease_epoch": 1,
+                        "evidence": "handed_off"}],
+                    "intents": [{"intent_id": x.intent, "lease_epoch": 1,
+                        "evidence": "not_attempted"}]}),
+            ),
+            (
+                "driver",
+                "driver.availability",
+                with(
+                    &of,
+                    json!({"session": who, "report_id": "r", "state": "available"}),
+                ),
+            ),
+            ("driver", "driver.intents", of.clone()),
+            (
+                "driver",
+                "driver.intent_report",
+                json!({"intent_id": x.intent, "lease_epoch": 1,
+                    "outcome": {"kind": "refused", "retryable": false, "reason": "r"}}),
+            ),
+            (
+                "driver",
+                "driver.attach",
+                with(
+                    &operation,
+                    json!({"worker_generation": 1, "binding_kinds": ["paseo"]}),
+                ),
+            ),
+            (
+                "driver",
+                "driver.detach",
+                with(&operation, json!({"end_sessions": false})),
+            ),
+            (
+                "driver",
+                "session.bind",
+                with(
+                    &operation,
+                    json!({"member_id": "alice", "intent_id": x.intent,
+                        "binding": {"kind": "paseo", "agent_id": "a"}}),
+                ),
+            ),
+            (
+                "operator",
+                "session.open",
+                with(
+                    &operation,
+                    json!({"member_id": "alice", "expected_session": who}),
+                ),
+            ),
+            (
+                "driver",
+                "member.spawn",
+                with(
+                    &operation,
+                    json!({"parent": who, "member_id": "new", "grants": [],
+                        "request_digest": digest("aa"), "launch_digest": digest("bb"),
+                        "prompt_digest": digest("cc"), "replay_key": "rk", "provider": "codex"}),
+                ),
+            ),
+            (
+                "driver",
+                "member.terminate",
+                with(
+                    &operation,
+                    json!({"scope": "one", "actor": who, "target_member_id": "kid"}),
+                ),
+            ),
+            (
+                "operator",
+                "member.terminate",
+                with(&operation, json!({"scope": "stop_all"})),
+            ),
+            (
+                "operator",
+                "member.approve",
+                with(
+                    &operation,
+                    json!({"proposal_id": x.proposal, "proposal_digest": digest("aa")}),
+                ),
+            ),
+            (
+                "operator",
+                "member.reject",
+                with(&operation, json!({"proposal_id": x.proposal})),
+            ),
+            (
+                "operator",
+                "member.reset",
+                with(
+                    &operation,
+                    json!({"member_id": "alice", "expected_session": who,
+                        "replay_key": "rk"}),
+                ),
+            ),
+            (
+                "operator",
+                "member.release",
+                with(&operation, json!({"member_id": "carol"})),
+            ),
+            (
+                "operator",
+                "intent.resolve",
+                json!({"intent_id": x.intent, "action": "abandon", "operation_id": "op"}),
+            ),
+            (
+                "operator",
+                "delivery.resolve",
+                with(
+                    &operation,
+                    json!({"delivery_id": x.delivery, "action": "abandon"}),
+                ),
+            ),
+            (
+                "driver",
+                "capability.check",
+                with(&with(&of, check.clone()), json!({"actor": who})),
+            ),
+            (
+                "operator",
+                "placement.change",
+                with(
+                    &operation,
+                    json!({"expected_placement_revision": 0,
+                        "placement": {"project_ref": "p", "workspace_ref": "w"},
+                        "rebind": [{"member_id": "alice", "expected_session": who,
+                            "replay_key": "rk"}]}),
+                ),
+            ),
+            (
+                "operator",
+                "swarm.mode.begin",
+                with(
+                    &operation,
+                    json!({"to": "native", "native_mode": "off", "expected_mode_revision": 1,
+                        "expected_policy_revision": 1, "expected_lineage_revision": 0,
+                        "expected_placement_revision": 0, "expected_driver_epoch": 1,
+                        "drain_timeout_ms": 60_000, "host": {"control_revision": 7,
+                            "worker_ref": "w", "barrier": {"closed_at_ms": NOW,
+                                "workers_quiesced": true}}}),
+                ),
+            ),
+            (
+                "operator",
+                "swarm.mode.settle",
+                json!({"transition_id": x.transition, "operation_id": "op",
+                    "items": [{"item_ref": "m1", "kind": "message",
+                        "disposition": "delivered"}]}),
+            ),
+            (
+                "operator",
+                "swarm.mode.commit",
+                json!({"transition_id": x.transition, "operation_id": "op"}),
+            ),
+            (
+                "operator",
+                "swarm.mode.abort",
+                json!({"transition_id": x.transition, "operation_id": "op", "reason": "r"}),
+            ),
+            (
+                "operator",
+                "swarm.mode.manifest",
+                with(&of, json!({"transition_id": x.transition})),
+            ),
+            (
+                "operator",
+                "swarm.handback.consume",
+                with(
+                    &of,
+                    json!({"handback_id": x.handback, "handback_digest": digest("aa"),
+                        "consumer_operation_id": "op"}),
+                ),
+            ),
+            (
+                "operator",
+                "shadow.window.open",
+                with(
+                    &operation,
+                    json!({"observer": OBS, "policy_revision": 1, "control_revision": 0,
+                        "mode_revision": 0, "trust": {"host": "sandboxed",
+                            "operator_approved_baseline": false, "members_sandboxed": false}}),
+                ),
+            ),
+            (
+                "operator",
+                "shadow.window.close",
+                json!({"window_id": x.window, "operation_id": "op", "reason": "r"}),
+            ),
+            (
+                "operator",
+                "shadow.window.discard",
+                json!({"window_id": x.window, "operation_id": "op"}),
+            ),
+            (
+                "observer",
+                "shadow.submit",
+                json!({"window_id": x.window, "observations": []}),
+            ),
+            (
+                "observer",
+                "shadow.gap",
+                json!({"window_id": x.window, "gap_id": "g", "reason": "restart", "count": 1,
+                    "from": NOW, "to": NOW}),
+            ),
+        ];
+        for part in ["header", "policy", "lineage", "intents", "deliveries"] {
+            let p = json!({"handback_id": x.handback, "part": part});
+            all.push(("operator", "swarm.handback.get", with(&of, p)));
+        }
+        for caller in ["driver", "operator"] {
+            let issue = with(&of, json!({"session": who}));
+            all.push((caller, "session.credential.issue", issue.clone()));
+            all.push((caller, "session.credential.revoke", issue));
+            let p = with(&of, json!({"credential_id": x.credential}));
+            all.push((caller, "session.credential.revoke", p));
+            let p = with(&operation, json!({"session": who, "reason": "lost"}));
+            all.push((caller, "session.end", p));
+        }
+        for method in ["shadow.report", "shadow.stages"] {
+            all.push((
+                "operator",
+                method,
+                with(&of, json!({"window_id": x.window})),
+            ));
+        }
+        for method in [
+            "policy.get",
+            "swarm.status",
+            "swarm.mode.get",
+            "shadow.windows",
+            "lineage.get",
+            "intent.list",
+            "member.proposals",
+        ] {
+            all.push(("operator", method, of.clone()));
+        }
+        all.push(("session", "capability.check", check));
+        all
+    }
+
+    /// The four callers. Without `access` they may touch only `GOOD`.
+    fn caller_of(h: &H, who: &str, access: bool) -> Caller {
+        let mut c = match who {
+            "session" => {
+                let swarm = if access { BAD } else { GOOD };
+                let cred = id("cred", swarm, 3).parse().unwrap();
+                Caller::session(cred, swarm.parse().unwrap()).on(ConnectionId(9))
+            }
+            _ => h
+                .caller(who)
+                .unwrap()
+                .on(ConnectionId(if who == "driver" { 1 } else { 2 })),
+        };
+        c.credential_epoch = (who != "observer").then_some(1);
+        let v = "0.4".parse().unwrap();
+        c = c.at(v);
+        if !access {
+            c.scopes.retain(|s| s.to_string() == GOOD);
+        }
+        c
+    }
+
+    /// The answer, the log lines and the events of one request.
+    fn answer(h: &mut H, c: &Caller, method: &str, p: &Value) -> (String, Vec<String>, usize) {
+        use swarm_kernel_server::conn::{Connection, Step};
+        use swarm_kernel_testkit::{fakes::SeededRandom, harness::NoTokens};
+        let mut conn = Connection::authenticated_at(c.clone(), c.version);
+        let payload = json!({"id": 1, "method": method, "params": p}).to_string();
+        match conn.on_payload(payload.as_bytes(), &SeededRandom::new(1), &NoTokens) {
+            Step::Execute { id, method, params } => {
+                let reply = h.service.handle(c, method, params);
+                let raw = conn.complete(id, &reply).unwrap_or_default();
+                let raw = String::from_utf8(raw).unwrap();
+                (raw, reply.notes, reply.events.len())
+            }
+            Step::Respond { reply, .. } => {
+                let raw = String::from_utf8(reply.unwrap_or_default()).unwrap();
+                (raw, Vec::new(), 0)
+            }
+            Step::Authenticated { .. } => unreachable!(),
+        }
+    }
+
+    /// What `operator approve` stores for a gated request.
+    fn approve(h: &mut H, method: &str, p: &Value, n: usize) {
+        let swarm = p.get("swarm_id").and_then(|s| s.as_str());
+        let operation = p.get("operation_id").and_then(|o| o.as_str());
+        let mut grant_id = [9; 32];
+        grant_id[..8].copy_from_slice(&u64::try_from(n).unwrap().to_be_bytes());
+        let grant = Grant {
+            grant_id: GrantId::from_bytes(grant_id),
+            principal: OP.parse().unwrap(),
+            node: h.node,
+            instance: h.service.config().kernel_instance.unwrap(),
+            kind: GrantKind::Operation,
+            method: method.into(),
+            swarm: swarm.map(|s| s.parse().unwrap()),
+            operation_id: operation.map(|o| o.parse().unwrap()),
+            request_digest: Some(request_digest_bytes(method, p.as_object().unwrap()).unwrap()),
+            issued_at: WallMs(NOW),
+            expires_at: WallMs(NOW + 300_000),
+            consumed_at: None,
+        };
+        h.service.store_mut().seed_grant(&grant).unwrap();
+    }
+
+    /// Every method that takes an ID is called for a row of `BAD` by callers without that
+    /// Swarm, while one stored value of `BAD` is damaged. The answer is that for an ID
+    /// nobody has, and the request leaves no mark, log line, event or change. `marked`: an
+    /// operator with access has already met the damage.
+    fn foreign(begin: impl Fn() -> H + Sync, tables: &[(&str, &str)], marked: bool) {
+        let first = begin();
+        let mut damages = every_damage(&first, tables, &VALUES);
+        // A row that does not say whose it is belongs to nobody (SPEC §15.11).
+        damages.retain(|sql| !sql.contains(" SET swarm = ") && !sql.contains(" SET swarm_id = "));
+        if marked {
+            // The mark does not depend on the row that is damaged now.
+            damages = damages.into_iter().step_by(7).collect();
+        }
+        drop(first);
+        let parts: Vec<&[String]> = damages.chunks(damages.len().div_ceil(8)).collect();
+        let failed = sweep(&parts, |part| foreign_part(&mut begin(), part, marked));
+        assert!(failed.is_empty(), "{}: {failed:#?}", failed.len());
+    }
+
+    fn foreign_part(h: &mut H, damages: &[String], marked: bool) -> Result<(), String> {
+        if marked {
+            let sql = format!("UPDATE swarms SET team_id = '' WHERE swarm_id = '{BAD}'");
+            raw(h).execute(&sql, []).unwrap();
+            let operator = caller_of(h, "operator", true);
+            answer(h, &operator, "swarm.status", &json!({"swarm_id": BAD}));
+            assert!(!h.service.is_served(&BAD.parse().unwrap()));
+        }
+        let db = raw(h);
+        db.execute("DELETE FROM grants WHERE swarm_id = ?1", [BAD])
+            .unwrap();
+        let theirs = Ids::of_bad(h);
+        let mut calls = Vec::new();
+        for swarm in [GOOD, BAD] {
+            // An unknown number in the same Swarm, and an unknown Swarm.
+            for message in [BAD, NONE] {
+                let nobody = Ids::unknown(message);
+                let beside = if swarm == GOOD { GOOD } else { NONE };
+                let unknown = by_id(&nobody, beside);
+                for ((who, method, p), (.., u)) in by_id(&theirs, swarm).into_iter().zip(unknown) {
+                    // It names nothing of another Swarm.
+                    if p == u {
+                        continue;
+                    }
+                    for (n, p) in [&p, &u].into_iter().enumerate() {
+                        approve(h, method, p, 2 * calls.len() + n);
+                    }
+                    calls.push((who, method, p, u, nobody.clone()));
+                }
+            }
+        }
+        // The rows of `BAD`, and every audit event that is not about `GOOD` or the
+        // operator's own approvals.
+        let rows = |h: &H| {
+            let sql = "SELECT kind || detail FROM audit WHERE swarm IS NOT ?1
+                 AND kind <> 'operator.grant.consumed' ORDER BY id";
+            let mut stmt = db.prepare(sql).unwrap();
+            let audits = stmt.query_map([GOOD], |r| r.get(0)).unwrap();
+            let audits: Vec<String> = audits.map(Result::unwrap).collect();
+            (state(h, BAD), audits)
+        };
+        let before = rows(h);
+        for sql in damages {
+            // The old value is put back afterwards: the calls change nothing.
+            let words: Vec<&str> = sql.split(' ').collect();
+            let (table, column) = (words[1], words[3]);
+            let row = sql.split(" WHERE ").nth(1).unwrap();
+            let read = format!("SELECT quote({column}) FROM {table} WHERE {row}");
+            let old: String = db.query_row(&read, [], |r| r.get(0)).unwrap();
+            assert_eq!(db.execute(sql, []).unwrap(), 1, "{sql}");
+            for (who, method, p, unknown, nobody) in &calls {
+                let c = caller_of(h, who, false);
+                let (theirs_raw, notes, events) = answer(h, &c, method, p);
+                let served = h.service.is_served(&BAD.parse().unwrap());
+                let (nobody_raw, ..) = answer(h, &c, method, unknown);
+                let (a, b) = (theirs.hide(&theirs_raw), nobody.hide(&nobody_raw));
+                if a != b || !notes.is_empty() || events > 0 || served == marked {
+                    return Err(format!(
+                        "{sql}: {who} {method} {p}: {a:.200}, for an unknown ID {b:.200}, \
+                         notes {notes:?} events {events} served {served}"
+                    ));
+                }
+            }
+            // The approvals can be used once; the next damage needs them again.
+            let again = "UPDATE operator_grants SET consumed_at = NULL";
+            db.execute(again, []).unwrap();
+            let back = format!("UPDATE {table} SET {column} = {old} WHERE {row}");
+            assert_eq!(db.execute(&back, []).unwrap(), 1, "{back}");
+            if rows(h) != before {
+                let new = rows(h);
+                let new: Vec<_> = (new.0.iter().chain(&new.1))
+                    .filter(|r| !before.0.contains(r) && !before.1.contains(r))
+                    .collect();
+                return Err(format!("{sql}: a request changed {new:?}"));
+            }
+        }
+        Ok(())
+    }
+
+    /// A new method fails here until it is in one of the two lists.
+    #[test]
+    fn every_method_that_takes_an_id_is_tried() {
+        use swarm_kernel_proto::envelope::Method;
+        let tried: Vec<&str> = by_id(&Ids::unknown(NONE), GOOD)
+            .iter()
+            .map(|(_, m, _)| *m)
+            .collect();
+        let mut h = harness();
+        let mut malformed = Vec::new();
+        for (who, method, p) in by_id(&Ids::unknown(NONE), GOOD) {
+            let c = caller_of(&h, who, false);
+            let raw = answer(&mut h, &c, method, &p).0;
+            let m = Method::ALL.iter().find(|m| m.as_str() == method).unwrap();
+            if raw.contains("do not match") || !m.allowed(c.role()) {
+                malformed.push(format!("{who} {method} {p}: {raw}"));
+            }
+        }
+        assert!(malformed.is_empty(), "{malformed:#?}");
+        for m in Method::ALL {
+            let m = m.as_str();
+            assert!(
+                tried.contains(&m) != NO_ROW.contains(&m),
+                "{m}: list it in `by_id` with every ID its params take, or in `NO_ROW`"
+            );
+        }
+    }
+
+    const SWEPT: [(&str, &str); 14] = [
+        ("swarms", "swarm_id"),
+        ("policies", "swarm_id"),
+        ("swarm_authority", "swarm_id"),
+        ("deliveries", "swarm"),
+        ("messages", "swarm"),
+        ("availability", "swarm_id"),
+        ("credentials", "swarm_id"),
+        ("lineage", "swarm_id"),
+        ("intents", "swarm_id"),
+        ("proposals", "swarm_id"),
+        ("sessions", "swarm_id"),
+        ("shadow_windows", "swarm_id"),
+        ("shadow_attempts", "window_id"),
+        ("lanes", "swarm"),
+    ];
+
+    #[test]
+    fn a_damaged_row_of_a_foreign_swarm_is_an_unknown_one() {
+        foreign(harness, &SWEPT, false);
+    }
+
+    #[test]
+    fn a_marked_foreign_swarm_is_an_unknown_one() {
+        foreign(harness, &SWEPT, true);
+    }
+
+    #[test]
+    fn a_damaged_switch_of_a_foreign_swarm_is_an_unknown_one() {
+        let settled = [
+            SWITCH[0],
+            SWITCH[1],
+            ("switch_settlements", "transition_id"),
+        ];
+        foreign(to_native, &SWITCH, false);
+        foreign(to_kernel, &settled, false);
+        foreign(handed_back, &[SWITCH[0], ("handbacks", "swarm_id")], false);
+    }
+
+    /// `message.send` with a `reply_to` whose delivery lost its message: an integrity
+    /// failure without a damaged row.
+    #[test]
+    fn a_foreign_delivery_without_its_message_is_an_unknown_one() {
+        let mut h = harness();
+        let sql = format!("DELETE FROM messages WHERE swarm = '{BAD}' AND seq = 3");
+        let db = raw(&h);
+        db.execute(&sql, []).unwrap();
+        db.execute("DELETE FROM grants WHERE swarm_id = ?1", [BAD])
+            .unwrap();
+        let p = json!({"message_id": {"swarm_id": BAD,
+            "origin_node": swarm_kernel_testkit::harness::NODE, "origin_seq": 3}});
+        for (access, code) in [(false, "not_found"), (true, "corrupt_store")] {
+            let c = caller_of(&h, "operator", access);
+            let (raw, ..) = answer(&mut h, &c, "message.get", &p);
+            assert!(raw.contains(code), "{raw}");
+        }
+    }
+
+    /// The natural key of a Swarm that the caller has no access to: `not_found`, as for a
+    /// sound one.
+    #[test]
+    fn a_natural_key_of_a_damaged_swarm_reveals_nothing() {
+        let mut h = harness();
+        let db = raw(&h);
+        db.execute("DELETE FROM grants WHERE swarm_id = ?1", [BAD])
+            .unwrap();
+        let sql = "SELECT locator, team_id FROM swarms WHERE swarm_id = ?1";
+        let (locator, team): (String, String) = db
+            .query_row(sql, [BAD], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap();
+        let p = json!({"locator": locator, "team_id": team, "operation_id": "op"});
+        let c = caller_of(&h, "operator", false);
+        let sound = answer(&mut h, &c, "swarm.register", &p);
+        assert!(sound.0.contains("not_found"), "{}", sound.0);
+        for sql in ["project_id = 'x'", "project_id = ''"] {
+            let sql = format!("UPDATE swarms SET {sql} WHERE swarm_id = '{BAD}'");
+            db.execute(&sql, []).unwrap();
+            assert_eq!(answer(&mut h, &c, "swarm.register", &p), sound, "{sql}");
+            assert!(h.service.is_served(&BAD.parse().unwrap()), "{sql}");
+        }
+        let c = caller_of(&h, "operator", true);
+        let (raw, notes, _) = answer(&mut h, &c, "swarm.register", &p);
+        assert!(raw.contains("corrupt_store") && notes.len() == 1, "{raw}");
+        assert!(!h.service.is_served(&BAD.parse().unwrap()));
+    }
+
+    /// The other half of the rule: for a caller with access every one of these requests
+    /// still meets damage of the Swarm, is refused, and marks it.
+    #[test]
+    fn a_caller_with_access_still_meets_the_damage() {
+        let damages = [
+            ("sessions", "swarm_id", "epoch = -1"),
+            ("deliveries", "swarm", "sender = ''"),
+            ("messages", "swarm", "admitted_at = -1"),
+            ("intents", "swarm_id", "kind = 'x'"),
+            ("proposals", "swarm_id", "state = 'x'"),
+            ("credentials", "swarm_id", "member = ''"),
+            ("shadow_windows", "swarm_id", "state = 'x'"),
+            ("swarm_transitions", "swarm_id", "phase = 'x'"),
+            ("handbacks", "swarm_id", "digest = 'x'"),
+            ("swarm_authority", "swarm_id", "authority = 'x'"),
+            ("swarms", "swarm_id", "team_id = ''"),
+        ];
+        // An entry of a damaged Swarm is ignored, and the rest of the call goes on.
+        let goes_on = ["driver.reconcile", "driver.occupancy"];
+        let sample = harness();
+        let count = by_id(&Ids::of_bad(&sample), BAD).len();
+        let cases: Vec<usize> = (0..count).collect();
+        let failed = sweep(&cases, |n| {
+            let mut last = String::new();
+            for (table, key, set) in damages {
+                let mut h = match table {
+                    "swarm_transitions" => to_native(),
+                    "handbacks" => handed_back(),
+                    _ => harness(),
+                };
+                let (who, method, p) = by_id(&Ids::of_bad(&h), BAD).swap_remove(*n);
+                approve(&mut h, method, &p, 0);
+                let sql = format!("UPDATE {table} SET {set} WHERE {key} = '{BAD}'");
+                assert!(raw(&h).execute(&sql, []).unwrap() > 0, "{sql}");
+                let c = caller_of(&h, who, true);
+                let (raw, notes, _) = answer(&mut h, &c, method, &p);
+                let marked = !h.service.is_served(&BAD.parse().unwrap());
+                if marked && notes.len() == 1 && h.service.is_served(&GOOD.parse().unwrap()) {
+                    // A session's own damaged credential ends its connection.
+                    let refused = raw.contains("corrupt_store") || raw.contains("unauthenticated");
+                    if refused || goes_on.contains(&method) {
+                        return Ok(());
+                    }
+                }
+                last = format!("{who} {method} {p}: {raw} {notes:?}");
+            }
+            Err(last)
+        });
+        assert!(failed.is_empty(), "{}: {failed:#?}", failed.len());
     }
 }
