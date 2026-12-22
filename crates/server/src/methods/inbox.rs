@@ -138,9 +138,7 @@ impl<S: Store> Service<S> {
             }
         };
         self.committed()?;
-        if !page.lost.is_empty() {
-            self.wake_if_waiting(&own.swarm, &own.member);
-        }
+        // No driver waits for what expired here: a lease settles it on its own.
         let events = self.committed_events(&page.lost);
         Ok((to_object(&page.result)?, events))
     }

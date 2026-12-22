@@ -523,8 +523,8 @@ mod tests {
         assert_eq!(numbers(&r), [2]);
     }
 
-    /// Retention removes the message a cursor names. The next page repeats nothing that
-    /// follows it and leaves nothing out.
+    /// Retention removes the message a cursor names. The next page leaves out nothing that
+    /// follows it and repeats nothing before it.
     fn pruned<S: FixtureStore>() {
         let mut f = fixture();
         let far = json!({"expires_at_utc_ms": NOW + 1_000 * HOUR});
@@ -533,8 +533,8 @@ mod tests {
         }
         let mut h = harness::<S>(&f);
         let who = bob(&mut h);
-        let first = inbox(&mut h, &who, &json!({"limit": 1}));
-        assert_eq!(ack(&mut h, &who, &[1]), ["consumed"]);
+        let first = inbox(&mut h, &who, &json!({"limit": 2}));
+        assert_eq!(ack(&mut h, &who, &[2]), ["consumed"]);
         let mut h = h
             .restart_with(|c| {
                 c.retention_ms = Some(HOUR);
@@ -545,10 +545,10 @@ mod tests {
             h.clock.advance(2 * HOUR);
             h.tick().unwrap();
         }
-        let gone = h.service.store().delivery(&dlv(1).parse().unwrap());
+        let gone = h.service.store().delivery(&dlv(2).parse().unwrap());
         assert_eq!(gone.unwrap(), None);
-        let p = json!({"limit": 1, "cursor": first["next_cursor"]});
-        assert_eq!(all_pages(&mut h, &who, &p), [vec![2], vec![3]]);
+        let p = json!({"limit": 2, "cursor": first["next_cursor"]});
+        assert_eq!(all_pages(&mut h, &who, &p), [[3]]);
     }
 
     fn later<S: FixtureStore>() {
