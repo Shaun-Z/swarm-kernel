@@ -136,6 +136,7 @@ impl Row {
             sender: parse(&text(4)?)?,
             recipient: parse(&text(5)?)?,
             status: DeliveryStatus::new(state, flag(7)?),
+            exposed: strict(24)?,
             lease_epoch: num(8)?,
             lease_open: strict(9)?,
             lease_holder: holder,
@@ -149,7 +150,10 @@ impl Row {
         // imported from a native Swarm records none.
         let lease_consistent = !record.lease_open
             || (record.lease_epoch > 0 && record.status.state != DeliveryState::Queued);
-        if record.deadline().is_consistent() && lease_consistent {
+        // Whatever was leased or acknowledged was exposed (SPEC §15.9).
+        let exposure_consistent = record.exposed
+            || (record.lease_epoch == 0 && record.status.state != DeliveryState::Consumed);
+        if record.deadline().is_consistent() && lease_consistent && exposure_consistent {
             Ok(record)
         } else {
             Err(StoreError::Corrupt)

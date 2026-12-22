@@ -565,6 +565,7 @@ impl LedgerStore for MemoryStore {
                     sender: a.sender,
                     recipient: a.recipient,
                     status: DeliveryStatus::new(DeliveryState::Queued, false),
+                    exposed: false,
                     lease_epoch: 0,
                     lease_open: false,
                     lease_holder: None,
@@ -1503,6 +1504,7 @@ fn apply_transitions(t: &mut Tables, writes: &[TransitionWrite]) -> Result<(), S
             t.terminal_at.insert(w.delivery_id, w.at);
         }
         record.status = w.next;
+        record.exposed |= w.exposes();
         if let Some(d) = &w.deadline {
             set_deadline(record, d)?;
         }

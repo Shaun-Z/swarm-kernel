@@ -5,11 +5,11 @@
 
 /// The schema version this build writes. A database with a higher version was
 /// written by a newer kernel and is refused (no downgrade).
-pub const VERSION: u32 = 17;
+pub const VERSION: u32 = 18;
 
 /// Migration `n` (index `n - 1`) moves the schema from version `n - 1` to `n`.
-pub const MIGRATIONS: [&str; 17] = [
-    V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14, V15, V16, V17,
+pub const MIGRATIONS: [&str; 18] = [
+    V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14, V15, V16, V17, V18,
 ];
 
 const V1: &str = r"
@@ -845,4 +845,14 @@ CREATE INDEX credentials_live_by_swarm ON credentials (swarm_id) WHERE state = '
 CREATE INDEX credentials_live_by_issuer ON credentials (issued_by) WHERE state = 'live';
 CREATE INDEX credentials_live_expiry ON credentials (expires_at) WHERE state = 'live';
 CREATE INDEX credentials_dead ON credentials (swarm_id, state_at) WHERE state <> 'live';
+";
+
+/// H1-5 (SPEC §15.9): whether the recipient may have seen a delivery. Before this
+/// version only a lease exposed one. `deliveries_inbox` serves `message.inbox`: the
+/// member's deliveries in the four states it lists, in admission order.
+const V18: &str = r"
+ALTER TABLE deliveries ADD COLUMN exposed INTEGER NOT NULL DEFAULT 0 CHECK (exposed IN (0, 1));
+UPDATE deliveries SET exposed = 1 WHERE lease_epoch > 0;
+CREATE INDEX deliveries_inbox ON deliveries (swarm, recipient, admission_order)
+    WHERE state IN ('queued', 'dispatching', 'handed_off', 'uncertain');
 ";

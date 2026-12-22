@@ -184,7 +184,7 @@ impl Tag {
     }
 }
 
-/// Delivery states on the wire; `consumed` is not part of 0.1.
+/// Delivery states on the wire; `consumed` is not part of 0.1 to 0.3 (SPEC §15.9).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StateWire {
@@ -195,6 +195,7 @@ pub enum StateWire {
     Uncertain,
     Failed,
     Expired,
+    Consumed,
 }
 
 impl From<DeliveryState> for StateWire {
@@ -207,6 +208,7 @@ impl From<DeliveryState> for StateWire {
             DeliveryState::Uncertain => StateWire::Uncertain,
             DeliveryState::Failed => StateWire::Failed,
             DeliveryState::Expired => StateWire::Expired,
+            DeliveryState::Consumed => StateWire::Consumed,
         }
     }
 }
@@ -221,6 +223,7 @@ impl From<StateWire> for DeliveryState {
             StateWire::Uncertain => DeliveryState::Uncertain,
             StateWire::Failed => DeliveryState::Failed,
             StateWire::Expired => DeliveryState::Expired,
+            StateWire::Consumed => DeliveryState::Consumed,
         }
     }
 }
@@ -1849,7 +1852,11 @@ mod tests {
             serde_json::from_str::<Outcome>(r#"{"kind":"handed_off","retryable":true}"#).is_err()
         );
         assert!(serde_json::from_str::<Outcome>(r#"{"kind":"consumed"}"#).is_err());
-        assert!(serde_json::from_str::<StateWire>(r#""consumed""#).is_err());
+        // A state since 0.4 (SPEC §15.9), and still no outcome.
+        assert_eq!(
+            serde_json::from_str::<StateWire>(r#""consumed""#).unwrap(),
+            StateWire::Consumed
+        );
         let resolve: DeliveryResolveParams = serde_json::from_str(
             r#"{"swarm_id":"swarm_00000000000000000000000001","delivery_id":"dlv_00000000000000000000000001","action":"abandon","accept_duplicate":true,"operation_id":"o"}"#,
         )

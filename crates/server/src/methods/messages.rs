@@ -7,7 +7,7 @@ use swarm_kernel_core::fingerprint::{SendFields, send_fingerprint};
 use swarm_kernel_core::ids::{DeliveryId, MemberId, SwarmId};
 use swarm_kernel_core::policy::Grant;
 use swarm_kernel_core::traits::{
-    Admission, AdmitOutcome, DeliveryRecord, PrincipalRef, StoreError, StoredMessage, WallMs,
+    Admission, AdmitOutcome, PrincipalRef, StoreError, StoredMessage, WallMs,
 };
 use swarm_kernel_proto::credential::SessionMessageSendParams;
 use swarm_kernel_proto::text::Str;
@@ -39,13 +39,6 @@ enum Viewer {
     Session(MemberId),
 }
 
-/// Whether the delivery was ever handed towards its recipient: a driver leased it.
-/// The one rule for a session's `message.get`, `message.list` and `reply_to` (Lead
-/// #349); the inbox's own mark joins it here (H1-5).
-fn exposed(d: &DeliveryRecord) -> bool {
-    d.lease_epoch > 0
-}
-
 impl Viewer {
     fn sees(&self, m: &StoredMessage) -> bool {
         match self {
@@ -55,7 +48,7 @@ impl Viewer {
             }
             Viewer::Session(member) => {
                 m.delivery.sender == *member
-                    || (m.delivery.recipient == *member && exposed(&m.delivery))
+                    || (m.delivery.recipient == *member && m.delivery.exposed)
             }
         }
     }

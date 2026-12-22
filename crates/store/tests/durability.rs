@@ -317,6 +317,7 @@ mod tests {
                 sender: "alice".parse().unwrap(),
                 recipient: "bob".parse().unwrap(),
                 status: DeliveryStatus::new(DeliveryState::Queued, false),
+                exposed: false,
                 lease_epoch: 0,
                 lease_open: false,
                 lease_holder: None,
@@ -491,7 +492,7 @@ mod tests {
             pragmas["user_version"],
             format!("Integer({SCHEMA_VERSION})")
         );
-        assert_eq!(SCHEMA_VERSION, 17);
+        assert_eq!(SCHEMA_VERSION, 18);
         use swarm_kernel_core::traits::{ControlStore, OutboxStore, PrincipalRef, PrincipalStore};
         assert!(store.swarm(&SWARM.parse().unwrap()).unwrap().is_some());
         assert!(store.delivery(&D1.parse().unwrap()).unwrap().is_some());
@@ -2037,6 +2038,107 @@ mod tests {
         check_invariants(&path, None);
     }
 
+    /// V18 (H1-5): what was leased is exposed, nothing else is, and every column a v17
+    /// ledger has keeps its value. A leased or consumed row without the mark is corrupt.
+    #[test]
+    fn a_v17_database_migrates_to_v18_with_leased_deliveries_exposed() {
+        use swarm_kernel_core::traits::{OutboxStore, StoreError};
+        let dir = temp_store_dir().unwrap();
+        let _guard = DirGuard(dir.clone());
+        let path = swarm_kernel_store::create_v17_database(&dir).unwrap();
+        let columns: Vec<String> = {
+            let c = Connection::open(&path).unwrap();
+            let mut stmt = c
+                .prepare("SELECT 'quote(' || name || ')' FROM pragma_table_info('deliveries')")
+                .unwrap();
+            let names = stmt.query_map([], |r| r.get(0)).unwrap();
+            names.collect::<Result<_, _>>().unwrap()
+        };
+        let rows = |what: &str| -> Vec<String> {
+            let c = Connection::open(&path).unwrap();
+            let sql = format!("SELECT {what} FROM deliveries ORDER BY delivery_id");
+            let mut stmt = c.prepare(&sql).unwrap();
+            let rows = stmt.query_map([], |r| r.get(0)).unwrap();
+            rows.collect::<Result<_, _>>().unwrap()
+        };
+        let all = format!("concat_ws(' ', {})", columns.join(", "));
+        {
+            let c = Connection::open(&path).unwrap();
+            let expires_at = i64::try_from(NOW + 1_800_000).unwrap();
+            c.execute(
+                &format!("INSERT INTO seqs VALUES ('{SWARM}', '{NODE}', 3)"),
+                [],
+            )
+            .unwrap();
+            for (id, seq, state, unknown, epoch) in [
+                (D1, 1, "queued", 0, 0),
+                (D2, 2, "queued", 1, 3),
+                (D3, 3, "uncertain", 1, 1),
+            ] {
+                c.execute(
+                    &format!(
+                        "INSERT INTO messages VALUES ('{SWARM}', '{NODE}', ?1, ?2, {NOW}, X'7B7D')"
+                    ),
+                    rusqlite::params![seq, id],
+                )
+                .unwrap();
+                c.execute(
+                    &format!(
+                        "INSERT INTO deliveries (delivery_id, swarm, node, seq, sender, recipient,
+                             state, outcome_unknown, lease_epoch, lease_open, holder_idempotent,
+                             expires_at, admission_order) VALUES
+                         (?1, '{SWARM}', '{NODE}', ?2, 'alice', 'bob', ?3, ?4, ?5, 0, 0, ?6, ?2)"
+                    ),
+                    rusqlite::params![id, seq, state, unknown, epoch, expires_at],
+                )
+                .unwrap();
+            }
+        }
+        let before = rows(&all);
+        assert_eq!(before.len(), 3);
+        assert_eq!(
+            SqliteStore::open_with(&dir, Arc::new(NoFaults), false).err(),
+            Some(OpenError::NeedsMigration(17))
+        );
+        let store = SqliteStore::open(&dir, Arc::new(NoFaults)).unwrap();
+        let read = |id: &str| {
+            let fresh = SqliteStore::open(&dir, Arc::new(NoFaults)).unwrap();
+            fresh.delivery(&id.parse().unwrap())
+        };
+        let marks = [D1, D2, D3].map(|id| store.delivery(&id.parse().unwrap()).unwrap());
+        assert_eq!(marks.map(|d| d.unwrap().exposed), [false, true, true]);
+        drop(store);
+        assert_eq!(rows(&all), before);
+        assert_eq!(rows("quote(exposed)"), ["0", "1", "1"]);
+        let c = Connection::open(&path).unwrap();
+        let version: u32 = c
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+        check_invariants(&path, None);
+
+        let set = |id: &str, what: &str| {
+            c.execute_batch(&format!(
+                "UPDATE deliveries SET {what} WHERE delivery_id = '{id}'"
+            ))
+        };
+        assert!(set(D1, "exposed = 2").is_err());
+        assert!(set(D1, "exposed = NULL").is_err());
+        // An inbox exposes without a lease.
+        set(D1, "exposed = 1").unwrap();
+        assert!(read(D1).unwrap().unwrap().exposed);
+        for (id, damage) in [
+            (D2, "exposed = 0"),
+            (D3, "exposed = 0"),
+            (D1, "exposed = 0, state = 'consumed', terminal_at = 5"),
+        ] {
+            set(id, damage).unwrap();
+            assert_eq!(read(id).err(), Some(StoreError::Corrupt), "{damage}");
+        }
+        set(D1, "exposed = 1").unwrap();
+        assert!(read(D1).unwrap().is_some());
+    }
+
     /// V13 (REQ-1k) adds the availability records and the two hold columns: the rows of
     /// a v12 ledger keep every value, no delivery is held and no member is out.
     #[test]
@@ -3081,7 +3183,7 @@ mod tests {
                 .execute(
                     &format!(
                         "UPDATE deliveries SET state = '{state}', lease_epoch = {epoch}, \
-                         lease_open = {open}, holder = {holder}"
+                         lease_open = {open}, holder = {holder}, exposed = {epoch} > 0"
                     ),
                     [],
                 )

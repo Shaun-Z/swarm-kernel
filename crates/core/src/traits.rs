@@ -166,6 +166,9 @@ pub struct DeliveryRecord {
     pub sender: MemberId,
     pub recipient: MemberId,
     pub status: DeliveryStatus,
+    /// The recipient may have seen it: it was leased, listed by `message.inbox` or
+    /// acknowledged (SPEC §15.9). Set in that transaction and never cleared.
+    pub exposed: bool,
     /// 0 until the first lease.
     pub lease_epoch: u64,
     /// The current lease is open (SPEC §7.1). Stored, never inferred: stores maintain
@@ -293,6 +296,15 @@ pub struct TransitionWrite {
     /// Effective wall time of the change; stores record it as the time a delivery
     /// became terminal (retention, SPEC §8).
     pub at: WallMs,
+}
+
+impl TransitionWrite {
+    /// Whether the change shows the delivery to its recipient, or records that the
+    /// recipient has it (SPEC §15.9): a lease and an acknowledgement.
+    #[must_use]
+    pub fn exposes(&self) -> bool {
+        self.lease.is_some() || self.next.state == DeliveryState::Consumed
+    }
 }
 
 /// The delivery table derived from the ledger (transactional outbox).

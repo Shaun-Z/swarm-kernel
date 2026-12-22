@@ -886,7 +886,8 @@ fn record_operation(tx: &Connection, op: &OperationRecord) -> Result<(), StoreEr
 const DELIVERY_COLUMNS: &str = "delivery_id, swarm, node, seq, sender, recipient, state,
     outcome_unknown, lease_epoch, lease_open, holder, holder_idempotent, expires_at,
     admission_order, holder_driver_epoch, held_remaining, hard_end, holder_attach_epoch,
-    domain_driver, domain_kind, domain_handle, stranded, lease_session_id, lease_session_epoch";
+    domain_driver, domain_kind, domain_handle, stranded, lease_session_id, lease_session_epoch,
+    exposed";
 
 fn query_deliveries(
     c: &Connection,
@@ -948,7 +949,7 @@ fn insert_delivery(
         &format!(
             "INSERT INTO deliveries ({DELIVERY_COLUMNS}, terminal_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
-                     ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25)"
+                     ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26)"
         ),
         params![
             d.delivery_id.to_string(),
@@ -984,6 +985,7 @@ fn insert_delivery(
             d.domain.stranded,
             d.domain.session.map(|l| l.session_id.to_string()),
             d.domain.session.map(|l| int(l.epoch)).transpose()?,
+            d.exposed,
             terminal_at.map(|t| int(t.0)).transpose()?,
         ],
     )
@@ -1075,6 +1077,7 @@ impl LedgerStore for SqliteStore {
                 sender: a.sender.clone(),
                 recipient: a.recipient.clone(),
                 status: DeliveryStatus::new(DeliveryState::Queued, false),
+                exposed: false,
                 lease_epoch: 0,
                 lease_open: false,
                 lease_holder: None,
@@ -2132,7 +2135,7 @@ pub(crate) fn apply_transitions(
             "UPDATE deliveries SET state = ?2, outcome_unknown = ?3, lease_epoch = ?4,
                lease_open = ?5, holder = ?6, holder_idempotent = ?7,
                terminal_at = COALESCE(?8, terminal_at), holder_driver_epoch = ?9,
-               holder_attach_epoch = ?10
+               holder_attach_epoch = ?10, exposed = ?11
              WHERE delivery_id = ?1",
             params![
                 w.delivery_id.to_string(),
@@ -2145,6 +2148,7 @@ pub(crate) fn apply_transitions(
                 terminal_at.map(|t| int(t.0)).transpose()?,
                 holder.and_then(|h| h.driver_epoch).map(int).transpose()?,
                 holder.and_then(|h| h.attach_epoch).map(int).transpose()?,
+                record.exposed || w.exposes(),
             ],
         )
         .map_err(|e| sql_err(&e))?;
@@ -3092,6 +3096,21 @@ pub fn create_v14_database(dir: &Path) -> Result<PathBuf, StoreError> {
     Ok(path)
 }
 
+/// Creates `<dir>/ledger.sqlite3` with exactly the v17 schema (the last before the
+/// exposure marks, H1-5), for migration tests. Test fixtures only.
+#[cfg(feature = "test-fixtures")]
+pub fn create_v17_database(dir: &Path) -> Result<PathBuf, StoreError> {
+    let path = dir.join(DB_FILE);
+    create_owner_only(&path).map_err(|_| StoreError::Unavailable)?;
+    let conn = Connection::open(&path).map_err(|e| sql_err(&e))?;
+    for migration in schema::MIGRATIONS.get(..17).unwrap_or_default() {
+        conn.execute_batch(migration).map_err(|e| sql_err(&e))?;
+    }
+    conn.execute_batch("PRAGMA user_version=17")
+        .map_err(|e| sql_err(&e))?;
+    Ok(path)
+}
+
 /// Creates `<dir>/ledger.sqlite3` with exactly the v16 schema (the last before
 /// session credentials, H1-4), for migration tests. Test fixtures only.
 #[cfg(feature = "test-fixtures")]
@@ -3347,7 +3366,9 @@ impl SqliteStore {
     pub fn back_to_v11(self) -> Result<(), StoreError> {
         self.conn
             .execute_batch(
-                "DROP TABLE credentials;
+                "DROP INDEX deliveries_inbox;
+                 ALTER TABLE deliveries DROP COLUMN exposed;
+                 DROP TABLE credentials;
                  ALTER TABLE swarm_authority DROP COLUMN origin;
                  ALTER TABLE swarm_authority DROP COLUMN created_title;
                  ALTER TABLE swarm_authority DROP COLUMN created_placement;

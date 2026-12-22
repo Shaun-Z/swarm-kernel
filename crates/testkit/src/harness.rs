@@ -579,6 +579,13 @@ impl<S: FixtureStore> Harness<S> {
                                 .and_then(Value::as_bool)
                                 .unwrap_or(false),
                         ),
+                        exposed: d
+                            .get("exposed")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(state == DeliveryState::Consumed)
+                            || d.get("lease_epoch")
+                                .and_then(Value::as_u64)
+                                .is_some_and(|e| e > 0),
                         lease_epoch: d.get("lease_epoch").and_then(Value::as_u64).unwrap_or(0),
                         lease_open: d
                             .get("lease_open")
@@ -605,6 +612,7 @@ impl<S: FixtureStore> Harness<S> {
                     sender: parse(from)?,
                     recipient: parse(text(m, "to_member_id")?)?,
                     status: DeliveryStatus::new(DeliveryState::HandedOff, false),
+                    exposed: true,
                     lease_epoch: 1,
                     lease_open: true,
                     lease_holder: any_driver.map(|driver| DriverRef {

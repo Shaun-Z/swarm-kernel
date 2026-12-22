@@ -8,17 +8,18 @@
 #[cfg(test)]
 mod tests {
     use std::path::Path;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Mutex, mpsc};
     use std::thread::JoinHandle;
     use std::time::Duration;
 
     use serde_json::{Value, json};
     use swarm_kernel_core::delivery::DeliveryState;
-    use swarm_kernel_core::ids::NodeId;
+    use swarm_kernel_core::ids::{DriverId, NodeId};
     use swarm_kernel_core::traits::{FaultInjector, OutboxStore, PrincipalRef, WallMs};
     use swarm_kernel_proto::handshake::Version;
     use swarm_kernel_server::caller::{Caller, ConnectionId};
-    use swarm_kernel_server::{Config, Service};
+    use swarm_kernel_server::{Config, Event, Service};
     use swarm_kernel_store::{SqliteStore, points};
     use swarm_kernel_testkit::fakes::{Failpoints, ManualClock, SeededRandom};
     use swarm_kernel_testkit::harness::{Harness, Response, SWARM};
@@ -137,6 +138,26 @@ mod tests {
     type Done = Arc<Mutex<Option<JoinHandle<Result<(), String>>>>>;
 
     fn run(case: &Case, who: &'static str, when: When) -> (H, Response) {
+        run_with(case, who, when, None)
+    }
+
+    /// The `n`th check of `point` from now on fails, and no other.
+    fn fail_nth(faults: &Arc<Failpoints>, point: &'static str, n: u64) {
+        let f = faults.clone();
+        faults.hook(point, move || match n.checked_sub(1) {
+            None => f.arm(point, 1),
+            Some(left) => fail_nth(&f, point, left),
+        });
+    }
+
+    /// With `failed_read` (only with `When::Between`), that read after the revocation
+    /// took the write lock fails, counted from 0; the counter gets the reads before it.
+    fn run_with(
+        case: &Case,
+        who: &'static str,
+        when: When,
+        failed_read: Option<(u64, Arc<AtomicU64>)>,
+    ) -> (H, Response) {
         let grants = if case.method == "member.approve" {
             json!([{"operator": "operator", "kind": "operation", "method": case.method,
                 "swarm_id": SWARM, "operation_id": case.params["operation_id"],
@@ -161,6 +182,7 @@ mod tests {
             assert_eq!(revoke(&dir, who, locked), Ok(()));
         } else {
             let slot = done.clone();
+            let faults = h.faults.clone();
             h.faults.hook(case.point, move || {
                 let Ok(mut slot) = slot.lock() else { return };
                 if slot.is_some() {
@@ -171,6 +193,10 @@ mod tests {
                 *slot = Some(std::thread::spawn(move || revoke(&dir, who, locked)));
                 held.recv_timeout(Duration::from_secs(10))
                     .expect("the other connection holds the lock");
+                if let Some((n, before)) = &failed_read {
+                    before.store(faults.hits(points::READ), Ordering::SeqCst);
+                    fail_nth(&faults, points::READ, *n);
+                }
             });
         }
         let r = h.call_at(&caller, Version::V0_3, case.method, &case.params);
@@ -382,5 +408,66 @@ mod tests {
         assert_eq!(stored(&before), stored(&between));
         let (_, unrelated) = run(&c, DRV_C, When::Between);
         assert_eq!(ok(&unrelated)["leases"].as_array().map(Vec::len), Some(1));
+    }
+
+    /// Lead #420: a lease that leaves a message out owes its driver one new hint. When
+    /// a single read after the refused write fails, the driver still gets exactly one:
+    /// with the answer, or from a tick.
+    #[test]
+    fn a_message_left_out_is_announced_once_whatever_read_fails() {
+        let c = Case {
+            point: points::APPLY,
+            prepare: |h| {
+                let d = driver(h);
+                ok(&h.call_at(&d, Version::V0_3, "message.send", &send(Some(KID))));
+                // The hint of the admission itself is out of the way.
+                h.clock
+                    .advance(h.service.config().available_interval_ms.saturating_add(1));
+                h.tick().expect("tick");
+                d
+            },
+            method: "driver.lease",
+            params: json!({"max": 8}),
+        };
+        let wakes = |events: &[Event]| {
+            let a: DriverId = DRV_A.parse().expect("driver");
+            events
+                .iter()
+                .filter(|e| matches!(e, Event::DeliveryAvailable { driver, .. } if *driver == a))
+                .count()
+        };
+        let (mut with_the_answer, mut by_a_tick) = (0, 0);
+        for n in 0.. {
+            let before = Arc::new(AtomicU64::new(0));
+            let failed_read = Some((n, before.clone()));
+            let (mut h, r) = run_with(&c, DRV_B, When::Between, failed_read);
+            let reads = h.faults.hits(points::READ) - before.load(Ordering::SeqCst);
+            // Unused hooks and faults never reach the ticks.
+            h.faults.hook(points::READ, || {});
+            h.faults.disarm(points::READ);
+            if r.ok().is_none() {
+                // The read failed before anything was decided: the driver asks again.
+                assert_eq!(error(&r)["code"].as_str(), Some("internal"), "read {n}");
+                assert_eq!(wakes(&r.events), 0, "read {n}");
+                continue;
+            }
+            assert_eq!(ok(&r)["leases"], json!([]), "read {n}");
+            let at_once = wakes(&r.events);
+            let later: usize = (0..3)
+                .map(|_| {
+                    h.clock
+                        .advance(h.service.config().available_interval_ms.saturating_add(1));
+                    wakes(&h.tick().expect("tick"))
+                })
+                .sum();
+            assert_eq!(at_once.saturating_add(later), 1, "read {n}");
+            with_the_answer += at_once;
+            by_a_tick += later;
+            // Every read had its turn.
+            if reads <= n {
+                break;
+            }
+        }
+        assert!(with_the_answer > 0 && by_a_tick > 0);
     }
 }

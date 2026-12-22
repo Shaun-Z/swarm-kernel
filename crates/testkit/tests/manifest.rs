@@ -880,10 +880,13 @@ mod tests {
         for s in IntentState::ALL {
             assert!(intent_states.contains(&s.as_str().to_owned()), "{s:?}");
         }
+        // `consumed` joins the schema with `message.ack`, the only thing that produces
+        // it (H1-5).
         for s in DeliveryState::ALL {
             let text = serde_json::to_value(StateWire::from(s)).unwrap();
-            assert!(
+            assert_eq!(
                 delivery_states.contains(&text.as_str().unwrap().to_owned()),
+                s != DeliveryState::Consumed,
                 "{s:?}"
             );
         }
