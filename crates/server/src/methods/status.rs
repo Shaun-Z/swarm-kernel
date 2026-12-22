@@ -2,6 +2,7 @@
 //! `kernel` Swarm's authorization and state.
 
 use std::collections::{BTreeMap, BTreeSet};
+use swarm_kernel_core::binding::SessionOwner;
 
 use sha2::{Digest, Sha256};
 use swarm_kernel_core::authz::{Action, Decision, DenyReason, authorize};
@@ -479,13 +480,15 @@ impl<S: Store> Service<S> {
             let kind = serde_json::from_slice::<DriverBinding>(&s.binding)
                 .map_err(|_| KernelError::CorruptStore)?
                 .kind;
-            let owner_attached = attached
-                .get(&s.driver)
+            let owner_attached = s
+                .owner
+                .driver()
+                .and_then(|d| attached.get(&d))
                 .is_some_and(|a| a.kinds.contains(&kind));
             owners.insert(
                 id,
                 OwnerStatus {
-                    owner: s.driver,
+                    owner: s.owner,
                     owner_attached,
                 },
             );
@@ -529,17 +532,17 @@ impl<S: Store> Service<S> {
             .map(|m| &m.id)
             .chain(members.latest.keys())
             .collect();
-        let mut seen: Vec<(DriverId, DriverBinding, MemberId)> = Vec::new();
+        let mut seen: Vec<(SessionOwner, DriverBinding, MemberId)> = Vec::new();
         for (id, s) in self.current_sessions_of(swarm, ids)? {
             if !members.owns(&s) {
                 continue;
             }
             let b: DriverBinding =
                 serde_json::from_slice(&s.binding).map_err(|_| KernelError::CorruptStore)?;
-            if let Some((_, _, other)) = seen.iter().find(|(d, x, _)| *d == s.driver && *x == b) {
+            if let Some((_, _, other)) = seen.iter().find(|(d, x, _)| *d == s.owner && *x == b) {
                 return Ok(Some((other.clone(), id)));
             }
-            seen.push((s.driver, b, id));
+            seen.push((s.owner, b, id));
         }
         Ok(None)
     }
@@ -555,7 +558,7 @@ pub struct Ownership {
 /// A member's current session's owner (SPEC §15.4).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OwnerStatus {
-    pub owner: DriverId,
+    pub owner: SessionOwner,
     pub owner_attached: bool,
 }
 

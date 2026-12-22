@@ -413,7 +413,7 @@ impl<S: Store> Service<S> {
                     let Some(session) = v.session_of(recipient) else {
                         continue;
                     };
-                    if Some(session.driver) != driver
+                    if session.owner.driver() != driver
                         || !v.declares(session)
                         || !v.has_slot(session)
                     {
@@ -790,7 +790,9 @@ impl<S: Store> Service<S> {
             .filter(|s| {
                 s.session_id == leased.session_id
                     && s.epoch.get() == leased.epoch
-                    && Some(s.driver) == caller.driver_id()
+                    && s.owner
+                        .driver()
+                        .is_some_and(|d| Some(d) == caller.driver_id())
             })
         {
             self.occupancy.insert(
@@ -825,7 +827,9 @@ impl<S: Store> Service<S> {
             let session = self.store.session(&e.session.session_id.0)?;
             let current = match &session {
                 Some(s)
-                    if Some(s.driver) == caller.driver_id()
+                    if s.owner
+                        .driver()
+                        .is_some_and(|d| Some(d) == caller.driver_id())
                         && !self.kind_undeclared(caller, &s.swarm, s)
                         && self.scoped(caller, &s.swarm)?
                         && !matches!(

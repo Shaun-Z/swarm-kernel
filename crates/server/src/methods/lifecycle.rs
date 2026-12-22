@@ -11,7 +11,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use swarm_kernel_core::authority::AuthorityRecord;
 use swarm_kernel_core::authz::{Action, Decision, DenyReason, authorize};
 use swarm_kernel_core::availability::AvailableCause;
-use swarm_kernel_core::binding::{EffectDomain, SessionEndReason, kind_from_0_3_input};
+use swarm_kernel_core::binding::{
+    EffectDomain, SessionEndReason, SessionOwner, kind_from_0_3_input,
+};
 use swarm_kernel_core::delivery::{DeliveryState, LossReason};
 use swarm_kernel_core::error::{KernelError, Reason};
 use swarm_kernel_core::ids::{
@@ -1668,7 +1670,7 @@ impl<S: Store> Service<S> {
             .filter(|id| *id != member)
             .collect::<BTreeSet<MemberId>>();
         for s in self.current_sessions_of(&swarm, &others)?.values() {
-            if s.driver == driver && members.owns(s) {
+            if s.owner.is_driver(driver) && members.owns(s) {
                 let bound: DriverBinding = serde_json::from_slice(&s.binding).map_err(corrupt)?;
                 if bound == p.binding {
                     return Err(refused(Reason::BindingInUse));
@@ -1720,11 +1722,13 @@ impl<S: Store> Service<S> {
             let mut seq = next_seq(self.store.intent_max_seq(&swarm)?)?;
             // The same native object only under the same owner (Lead #224 N2): a
             // `(kind, handle)` names an object within its owner's domain.
-            let same = prev.driver == driver && old == p.binding;
+            let same = prev.owner.is_driver(driver) && old == p.binding;
             self.supersede_pinned(&mut write, prev, same, Some(&intent_id), &mut seq, now)?;
             // A new owner: the old owner archives the old session, unless an archive
             // of it is already open (SPEC §15.4 "Binds", §15.8).
-            if prev.driver != driver {
+            // A pull-only session has no native object: replacing it issues no
+            // archive (SPEC §15.4).
+            if prev.owner.driver().is_some_and(|old| old != driver) {
                 let old_pin = pin(prev);
                 let stored = self.store.open_intents(&swarm)?;
                 if !archiving(&write, &stored, old_pin) {
@@ -1745,7 +1749,7 @@ impl<S: Store> Service<S> {
                         "intent.issued",
                         format!(
                             "intent {} kind archive member {member} session {} owner {} reason owner_changed",
-                            archive.intent_id, prev.session_id, prev.driver
+                            archive.intent_id, prev.session_id, prev.owner
                         ),
                     ));
                     write.intents.push(IntentUpsert {
@@ -1779,7 +1783,7 @@ impl<S: Store> Service<S> {
             swarm,
             member,
             epoch,
-            driver,
+            owner: SessionOwner::Driver(driver),
             binding: serde_json::to_vec(&p.binding).map_err(internal)?,
             ended: None,
         });

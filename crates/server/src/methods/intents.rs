@@ -1040,10 +1040,15 @@ impl<S: Store> Service<S> {
                 .filter(|s| s.swarm == i.swarm && s.epoch.get() == pin.epoch))
         };
         Ok(match i.kind {
-            IntentKind::Archive => named(i.expected_session)?.is_some_and(|s| s.driver == driver),
+            IntentKind::Archive => {
+                named(i.expected_session)?.is_some_and(|s| s.owner.is_driver(driver))
+            }
             IntentKind::Reset => match named(i.expected_session)? {
-                Some(s) if self.principal_live(s.driver) && session_kind(&s)? == intent_kind(i) => {
-                    s.driver == driver
+                Some(s)
+                    if s.owner.driver().is_some_and(|d| self.principal_live(d))
+                        && session_kind(&s)? == intent_kind(i) =>
+                {
+                    s.owner.is_driver(driver)
                 }
                 _ => true,
             },

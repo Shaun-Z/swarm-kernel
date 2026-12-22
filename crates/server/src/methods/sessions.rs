@@ -47,7 +47,9 @@ impl<S: Store> Service<S> {
             .store
             .session(&p.session.session_id.0)?
             .filter(|s| {
-                s.swarm == swarm && s.driver == driver && s.epoch.get() == p.session.epoch.get()
+                s.swarm == swarm
+                    && s.owner.is_driver(driver)
+                    && s.epoch.get() == p.session.epoch.get()
             })
             .ok_or_else(not_found)?;
         let members = self.members(&swarm)?.ok_or_else(not_found)?;
@@ -349,7 +351,7 @@ impl<S: Store> Service<S> {
         Ok(self
             .current_sessions_of(swarm, &ids)?
             .into_values()
-            .filter(|s| s.driver == driver && members.owns(s))
+            .filter(|s| s.owner.is_driver(driver) && members.owns(s))
             .collect())
     }
 
@@ -379,7 +381,7 @@ impl<S: Store> Service<S> {
                 session.session_id,
                 session.member,
                 session.epoch.get(),
-                session.driver
+                session.owner
             ),
         ));
         Ok(())

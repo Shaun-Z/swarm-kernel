@@ -950,7 +950,9 @@ fn receives(
                 && match caller.principal {
                     PrincipalRef::Driver(d) => d == *driver,
                     PrincipalRef::Operator(_) => sees_swarm(caller, swarm),
-                    PrincipalRef::Observer(_) => false,
+                    // Session principals get no delivery events before
+                    // the pull-only inbox (H1-5); they read with message.get/list.
+                    PrincipalRef::Observer(_) | PrincipalRef::Session(_) => false,
                 }
         }
         Event::LifecycleAvailable { .. } => false,

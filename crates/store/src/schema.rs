@@ -5,11 +5,11 @@
 
 /// The schema version this build writes. A database with a higher version was
 /// written by a newer kernel and is refused (no downgrade).
-pub const VERSION: u32 = 16;
+pub const VERSION: u32 = 17;
 
 /// Migration `n` (index `n - 1`) moves the schema from version `n - 1` to `n`.
-pub const MIGRATIONS: [&str; 16] = [
-    V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14, V15, V16,
+pub const MIGRATIONS: [&str; 17] = [
+    V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14, V15, V16, V17,
 ];
 
 const V1: &str = r"
@@ -813,4 +813,32 @@ ALTER TABLE swarm_authority ADD COLUMN origin TEXT NOT NULL DEFAULT 'registered'
     CHECK (origin IN ('registered', 'created'));
 ALTER TABLE swarm_authority ADD COLUMN created_title TEXT;
 ALTER TABLE swarm_authority ADD COLUMN created_placement TEXT;
+";
+
+/// H1-4 (SPEC §15.3): session credentials. A row keeps the SHA-256 of its token
+/// (unique: the lookup key) and never the token. `state` records only an explicit
+/// revocation or an observed expiry, with its time in `state_at`; whether the session
+/// is still current and the issuer still live is read at each use. `issued_by` is
+/// the issuing principal's prefixed ID; `ceiling` is canonical JSON of a grant list
+/// or NULL (the member's effective grants).
+const V17: &str = r"
+CREATE TABLE credentials (
+    credential_id TEXT PRIMARY KEY,
+    swarm_id TEXT NOT NULL,
+    member TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    epoch INTEGER NOT NULL CHECK (epoch >= 1),
+    ceiling BLOB,
+    issued_by TEXT NOT NULL,
+    issued_at INTEGER NOT NULL CHECK (issued_at >= 0),
+    expires_at INTEGER NOT NULL CHECK (expires_at > issued_at),
+    token_hash BLOB NOT NULL UNIQUE CHECK (length(token_hash) = 32),
+    state TEXT NOT NULL CHECK (state IN ('live', 'revoked', 'expired')),
+    state_at INTEGER CHECK (state_at IS NULL OR state_at >= 0),
+    CHECK ((state = 'live') = (state_at IS NULL))
+) STRICT;
+CREATE INDEX credentials_live_by_session ON credentials (session_id) WHERE state = 'live';
+CREATE INDEX credentials_live_by_swarm ON credentials (swarm_id) WHERE state = 'live';
+CREATE INDEX credentials_live_expiry ON credentials (expires_at) WHERE state = 'live';
+CREATE INDEX credentials_dead ON credentials (swarm_id, state_at) WHERE state <> 'live';
 ";

@@ -2,6 +2,7 @@
 
 use serde_json::{Map, Value};
 use swarm_kernel_core::authority::{AuthorityRecord, CreatedRegistration};
+use swarm_kernel_core::binding::SessionOwner;
 use swarm_kernel_core::error::KernelError;
 use swarm_kernel_core::error::Reason;
 use swarm_kernel_core::ids::{Epoch, ProjectId, SessionId, SwarmId};
@@ -358,7 +359,7 @@ impl<S: Store> Service<S> {
             swarm,
             member,
             epoch,
-            driver,
+            owner: SessionOwner::Driver(driver),
             binding: serde_json::to_vec(&p.binding).map_err(|_| KernelError::Internal)?,
             ended: None,
         };

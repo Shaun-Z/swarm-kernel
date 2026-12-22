@@ -16,6 +16,7 @@
 mod authority;
 mod availability;
 mod codec;
+mod credential;
 mod lifecycle;
 mod operator;
 mod schema;
@@ -28,7 +29,9 @@ use std::sync::Arc;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use swarm_kernel_core::authority::{AuthMethod, AuthorityRecord, Registration};
 use swarm_kernel_core::availability::AvailabilityWrite;
-use swarm_kernel_core::binding::{DeliveryDomain, SessionEndReason};
+use swarm_kernel_core::binding::{
+    DeliveryDomain, SessionEndReason, SessionOwner, owner_fits_bytes,
+};
 use swarm_kernel_core::delivery::{DeliveryState, DeliveryStatus, lease_open_after};
 use swarm_kernel_core::ids::{
     DeliveryId, MemberId, MessageId, NodeId, ProjectId, Seq, SessionId, SwarmId, TeamId,
@@ -124,6 +127,12 @@ pub mod points {
     /// Every point inside the write of one availability record (SPEC §14.15).
     pub const AVAILABILITY_WRITE_POINTS: [&str; 3] =
         [AVAILABILITY, AVAILABILITY_AFTER_ROW, AVAILABILITY_COMMIT];
+    pub const CREDENTIAL: &str = "store.credential";
+    pub const CREDENTIAL_AFTER_ROW: &str = "store.credential.after_row";
+    pub const CREDENTIAL_COMMIT: &str = "store.credential.commit";
+    /// Every point inside a credential write (SPEC §15.3, V17).
+    pub const CREDENTIAL_WRITE_POINTS: [&str; 3] =
+        [CREDENTIAL, CREDENTIAL_AFTER_ROW, CREDENTIAL_COMMIT];
     /// Simulated integrity failure: when it fires, the call fails with `Corrupt`.
     pub const INTEGRITY: &str = "store.integrity";
 
@@ -680,6 +689,15 @@ fn check_fence(
     let Some(fence) = fence else {
         return Ok(());
     };
+    // A session credential has no `principals` row: it is live while its own row,
+    // its session and its issuer are (SPEC §15.3).
+    if let PrincipalRef::Session(id) = &fence.principal {
+        return if credential::credential_usable_in(tx, id)? {
+            Ok(())
+        } else {
+            Err(StoreError::Revoked)
+        };
+    }
     let row: Option<(bool, i64)> = tx
         .query_row(
             "SELECT revoked, epoch FROM principals WHERE principal_id = ?1",
@@ -1384,7 +1402,12 @@ fn session_record(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<SessionRecor
             swarm: parse(&swarm)?,
             member: parse(&member)?,
             epoch: swarm_kernel_core::ids::Epoch::new(uint(epoch)?).map_err(|_| corrupt())?,
-            driver: parse(&driver)?,
+            owner: SessionOwner::parse(&driver)
+                .filter(|o| {
+                    id.parse::<SessionId>()
+                        .is_ok_and(|sid| owner_fits_bytes(o, &sid, &binding))
+                })
+                .ok_or_else(corrupt)?,
             binding,
             ended,
         })
@@ -1889,6 +1912,22 @@ pub(crate) fn end_session_in(
 /// and an attach check it again inside their own write transaction, before any
 /// write. A principal without a row is an in-process caller, which the credential
 /// check lets through as well.
+/// Refuses a write for a principal that is stored and revoked.
+pub(crate) fn fence_principal(tx: &Connection, who: &PrincipalRef) -> Result<(), StoreError> {
+    let revoked: Option<bool> = tx
+        .query_row(
+            "SELECT revoked FROM principals WHERE principal_id = ?1",
+            [principal(who)],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| sql_err(&e))?;
+    if revoked == Some(true) {
+        return Err(StoreError::Revoked);
+    }
+    Ok(())
+}
+
 pub(crate) fn fence_driver(
     tx: &Connection,
     driver: &swarm_kernel_core::ids::DriverId,
@@ -1988,7 +2027,13 @@ pub(crate) fn bind_session_in(
     session: &SessionRecord,
     at: WallMs,
 ) -> Result<(), StoreError> {
-    fence_driver(tx, &session.driver)?;
+    if !owner_fits_bytes(&session.owner, &session.session_id, &session.binding) {
+        return Err(StoreError::Corrupt);
+    }
+    match session.owner {
+        SessionOwner::Driver(d) => fence_driver(tx, &d)?,
+        SessionOwner::Operator(o) => fence_principal(tx, &PrincipalRef::Operator(o))?,
+    }
     let current =
         current_session_of(tx, &session.swarm, &session.member)?.map_or(0, |s| s.epoch.get());
     if current.checked_add(1) != Some(session.epoch.get()) {
@@ -2005,7 +2050,7 @@ pub(crate) fn bind_session_in(
                 session.swarm.to_string(),
                 session.member.as_str(),
                 int(session.epoch.get())?,
-                session.driver.to_string(),
+                session.owner.to_string(),
                 session.binding
             ],
         )
@@ -2050,6 +2095,8 @@ fn parse_principal(text: &str) -> Result<PrincipalRef, StoreError> {
         Ok(PrincipalRef::Operator(parse(text)?))
     } else if text.starts_with("obs_") {
         Ok(PrincipalRef::Observer(parse(text)?))
+    } else if text.starts_with("cred_") {
+        Ok(PrincipalRef::Session(parse(text)?))
     } else {
         Ok(PrincipalRef::Driver(parse(text)?))
     }
@@ -2577,6 +2624,21 @@ pub fn create_v14_database(dir: &Path) -> Result<PathBuf, StoreError> {
     Ok(path)
 }
 
+/// Creates `<dir>/ledger.sqlite3` with exactly the v16 schema (the last before
+/// session credentials, H1-4), for migration tests. Test fixtures only.
+#[cfg(feature = "test-fixtures")]
+pub fn create_v16_database(dir: &Path) -> Result<PathBuf, StoreError> {
+    let path = dir.join(DB_FILE);
+    create_owner_only(&path).map_err(|_| StoreError::Unavailable)?;
+    let conn = Connection::open(&path).map_err(|e| sql_err(&e))?;
+    for migration in schema::MIGRATIONS.get(..16).unwrap_or_default() {
+        conn.execute_batch(migration).map_err(|e| sql_err(&e))?;
+    }
+    conn.execute_batch("PRAGMA user_version=16")
+        .map_err(|e| sql_err(&e))?;
+    Ok(path)
+}
+
 /// Creates `<dir>/ledger.sqlite3` with exactly the v15 schema (the last before Swarm
 /// origins, H1-3), for migration tests. Test fixtures only.
 #[cfg(feature = "test-fixtures")]
@@ -2664,7 +2726,7 @@ impl SqliteStore {
                     s.swarm.to_string(),
                     s.member.as_str(),
                     int(s.epoch.get())?,
-                    s.driver.to_string(),
+                    s.owner.to_string(),
                     s.binding,
                     s.ended.map(|e| int(e.at.0)).transpose()?,
                     s.ended.map(|e| e.reason.as_str()),
@@ -2817,7 +2879,8 @@ impl SqliteStore {
     pub fn back_to_v11(self) -> Result<(), StoreError> {
         self.conn
             .execute_batch(
-                "ALTER TABLE swarm_authority DROP COLUMN origin;
+                "DROP TABLE credentials;
+                 ALTER TABLE swarm_authority DROP COLUMN origin;
                  ALTER TABLE swarm_authority DROP COLUMN created_title;
                  ALTER TABLE swarm_authority DROP COLUMN created_placement;
                  DROP INDEX sessions_open_by_driver;
@@ -2867,6 +2930,7 @@ impl SqliteStore {
             "operator_grants",
             "driver_attachments",
             "intents",
+            "credentials",
         ])?);
         Ok(out)
     }

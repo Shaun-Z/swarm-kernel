@@ -144,6 +144,15 @@ impl Caller {
             PrincipalRef::Operator(_) => ClientRole::Operator,
             PrincipalRef::Driver(_) => ClientRole::Driver,
             PrincipalRef::Observer(_) => ClientRole::Observer,
+            PrincipalRef::Session(_) => ClientRole::Session,
+        }
+    }
+
+    /// The credential of a session principal (SPEC §15.3).
+    pub fn credential_id(&self) -> Option<swarm_kernel_core::ids::CredentialId> {
+        match self.principal {
+            PrincipalRef::Session(id) => Some(id),
+            _ => None,
         }
     }
 

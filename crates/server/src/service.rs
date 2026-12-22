@@ -17,6 +17,7 @@ use swarm_kernel_core::authority::Authority;
 use swarm_kernel_core::authz::Liveness;
 use swarm_kernel_core::availability::AvailabilityStore;
 use swarm_kernel_core::binding::{DeliveryDomain, DomainCheck, check_domain};
+use swarm_kernel_core::credential::CredentialStore;
 use swarm_kernel_core::deadline::{EffectiveWall, passed};
 use swarm_kernel_core::delivery::{
     DeliveryEvent, DeliveryState, DeliveryStatus, DriverTraits, LossReason, transition,
@@ -73,6 +74,7 @@ pub trait Store:
     + OperatorStore
     + LifecycleStore
     + AvailabilityStore
+    + CredentialStore
 {
 }
 impl<
@@ -85,7 +87,8 @@ impl<
         + PrincipalStore
         + ShadowStore
         + AuthorityStore
-        + OperatorStore,
+        + OperatorStore
+        + CredentialStore,
 > Store for T
 {
 }
@@ -779,7 +782,12 @@ impl<S: Store> Service<S> {
         let session = self
             .store
             .session(&reference.session_id.0)?
-            .filter(|s| s.swarm == *swarm && Some(s.driver) == caller.driver_id())
+            .filter(|s| {
+                s.swarm == *swarm
+                    && s.owner
+                        .driver()
+                        .is_some_and(|d| Some(d) == caller.driver_id())
+            })
             .filter(|s| !self.kind_undeclared(caller, swarm, s))
             .ok_or_else(not_found)?;
         let current = self.store.current_session(swarm, &session.member)?;
@@ -971,8 +979,12 @@ impl<S: Store> Service<S> {
         if self.is_blocked(swarm, member)? {
             return Ok(());
         }
-        if let Some(session) = self.store.current_session(swarm, member)? {
-            self.mark_available_for(session.driver, swarm);
+        if let Some(driver) = self
+            .store
+            .current_session(swarm, member)?
+            .and_then(|s| s.owner.driver())
+        {
+            self.mark_available_for(driver, swarm);
         }
         Ok(())
     }

@@ -29,6 +29,9 @@ fn wire_principal(record: &PrincipalRecord) -> Option<Principal> {
         PrincipalRef::Driver(_) => (PrincipalKind::Driver, None),
         // The parent link is part of the observer's auth result (SPEC §13.2).
         PrincipalRef::Observer(_) => (PrincipalKind::Observer, Some(record.operator?.to_string())),
+        // A credential is no principal record (SPEC §15.3): it authenticates
+        // through its own table.
+        PrincipalRef::Session(_) => return None,
     };
     Some(Principal {
         kind,

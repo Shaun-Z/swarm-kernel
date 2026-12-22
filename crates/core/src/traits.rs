@@ -358,12 +358,15 @@ pub enum PrincipalRef {
     Driver(DriverId),
     /// 0.2 (SPEC §13.2): submits shadow observations only.
     Observer(ObserverId),
+    /// 0.4 (SPEC §15.2, §15.3): a session credential, acting for one member's
+    /// session with at most the member's rights.
+    Session(crate::ids::CredentialId),
 }
 
 impl PrincipalRef {
     /// Whether the principal is created under an operator (drivers and observers).
     pub fn has_operator(&self) -> bool {
-        !matches!(self, PrincipalRef::Operator(_))
+        matches!(self, PrincipalRef::Driver(_) | PrincipalRef::Observer(_))
     }
 
     /// The principal kind as written in audit details and the store.
@@ -372,6 +375,7 @@ impl PrincipalRef {
             PrincipalRef::Operator(_) => "operator",
             PrincipalRef::Driver(_) => "driver",
             PrincipalRef::Observer(_) => "observer",
+            PrincipalRef::Session(_) => "session",
         }
     }
 }
@@ -382,6 +386,7 @@ impl std::fmt::Display for PrincipalRef {
             PrincipalRef::Operator(id) => id.fmt(f),
             PrincipalRef::Driver(id) => id.fmt(f),
             PrincipalRef::Observer(id) => id.fmt(f),
+            PrincipalRef::Session(id) => id.fmt(f),
         }
     }
 }
@@ -455,8 +460,10 @@ pub struct SessionRecord {
     pub swarm: SwarmId,
     pub member: MemberId,
     pub epoch: Epoch,
-    /// The driver principal that bound the session.
-    pub driver: DriverId,
+    /// The principal that owns the session (SPEC §15.4): the driver that bound
+    /// it, or for a pull-only session (`binding_kind` `none`) the operator that
+    /// opened it.
+    pub owner: crate::binding::SessionOwner,
     /// The driver binding as canonical JSON (native IDs live only here, SPEC §2).
     pub binding: Vec<u8>,
     /// Set when the session ended without a new bind (SPEC §15.4 "A session ends"):

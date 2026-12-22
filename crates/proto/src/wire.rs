@@ -1406,6 +1406,31 @@ impl Limits for DeliveryResolveParams {
 mod tests {
     use super::*;
 
+    /// The store checks the session owner invariant on these exact bytes, without a
+    /// JSON parser (Lead #330 Q4): a pull-only binding is written as
+    /// `{"kind":"none","handle":<session_id>}`, and no other binding starts with
+    /// `{"kind":"none",`.
+    #[test]
+    fn a_pull_only_binding_is_written_as_the_store_expects() {
+        use swarm_kernel_core::binding::{
+            Binding, binding_bytes_pull_only, pull_only_binding_bytes,
+        };
+        use swarm_kernel_core::ids::SessionId;
+        let id = SessionId::from_u128(7);
+        let pull = DriverBinding::from_core(&Binding::pull_only(&id).unwrap());
+        assert_eq!(
+            serde_json::to_vec(&pull).unwrap(),
+            pull_only_binding_bytes(&id)
+        );
+        for b in [
+            DriverBinding::from_core(&Binding::paseo("agent-1").unwrap()),
+            serde_json::from_str::<DriverBinding>(r#"{"kind":"com.example.x","handle":"h"}"#)
+                .unwrap(),
+        ] {
+            assert!(!binding_bytes_pull_only(&serde_json::to_vec(&b).unwrap()));
+        }
+    }
+
     fn policy_json() -> &'static str {
         r#"{
           "format": 1,
