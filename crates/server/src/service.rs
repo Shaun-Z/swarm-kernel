@@ -350,8 +350,39 @@ impl<S: Store> Service<S> {
         faults: Arc<dyn FaultInjector>,
         config: Config,
     ) -> Result<Self, KernelError> {
+        let mut service = Self::without_leases(store, clock, random, faults, config);
+        let mut pending = BTreeMap::new();
+        for swarm in service.store.swarms()? {
+            for d in service
+                .store
+                .deliveries_in(&swarm.swarm_id, &[DeliveryState::Dispatching])?
+            {
+                pending.insert(d.delivery_id, d.lease_epoch);
+            }
+        }
+        let end = MonoMs(
+            service
+                .clock
+                .monotonic()
+                .0
+                .saturating_add(config.restart_grace_ms),
+        );
+        service.grace = Some((end, pending));
+        Ok(service)
+    }
+
+    /// A service for one offline act that neither leases nor settles a lease, such as
+    /// `principal revoke`. It reads nothing at the start, so no damaged delivery or
+    /// Swarm stops the act (Lead #399), and it gives no lease the restart grace period.
+    pub fn without_leases(
+        store: S,
+        clock: Arc<dyn Clock>,
+        random: Arc<dyn RandomSource>,
+        faults: Arc<dyn FaultInjector>,
+        config: Config,
+    ) -> Self {
         let wall = EffectiveWall::start(clock.wall(), clock.monotonic());
-        let mut service = Self {
+        Self {
             store,
             clock,
             random,
@@ -379,25 +410,7 @@ impl<S: Store> Service<S> {
             waits_checked: false,
             stranded: Vec::new(),
             landed: Vec::new(),
-        };
-        let mut pending = BTreeMap::new();
-        for swarm in service.store.swarms()? {
-            for d in service
-                .store
-                .deliveries_in(&swarm.swarm_id, &[DeliveryState::Dispatching])?
-            {
-                pending.insert(d.delivery_id, d.lease_epoch);
-            }
         }
-        let end = MonoMs(
-            service
-                .clock
-                .monotonic()
-                .0
-                .saturating_add(config.restart_grace_ms),
-        );
-        service.grace = Some((end, pending));
-        Ok(service)
     }
 
     /// Treats every delivery that was `dispatching` at start as a live lease issued by
