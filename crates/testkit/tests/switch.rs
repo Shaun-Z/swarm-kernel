@@ -634,4 +634,140 @@ mod tests {
         assert_eq!(again.code(), Some("invalid_params"));
         assert_eq!(error(&again), error(&committed));
     }
+
+    /// Lead #275/#276 D1, Lead #299: an operator caller revoked on a second
+    /// connection while its switch-commit write waits gets `unauthenticated`, the
+    /// connection closes, and nothing of the commit lands (authority stays native
+    /// at mode_revision 0 with the transition open, no operation or audit row).
+    fn wire_call_closing(
+        h: &mut swarm_kernel_testkit::harness::Harness<SqliteStore>,
+        c: &swarm_kernel_server::caller::Caller,
+        method: &str,
+        params: &Value,
+    ) -> (bool, bool) {
+        use swarm_kernel_proto::handshake::Version;
+        use swarm_kernel_server::conn::{Connection, Step};
+        use swarm_kernel_testkit::fakes::SeededRandom;
+        use swarm_kernel_testkit::harness::NoTokens;
+        let payload = json!({"id": 1, "method": method, "params": params}).to_string();
+        let mut conn = Connection::authenticated_at(c.clone(), Version::V0_3);
+        let Step::Execute { id, method, params } =
+            conn.on_payload(payload.as_bytes(), &SeededRandom::new(1), &NoTokens)
+        else {
+            panic!("{method} was not executed");
+        };
+        let digest = conn.request_digest(id);
+        let reply = h.service.handle_request(c, method, params, digest);
+        let unauthenticated = matches!(
+            reply.result,
+            Err(swarm_kernel_core::KernelError::Unauthenticated)
+        );
+        let closes = reply.closes();
+        let _ = conn.complete(id, &reply).unwrap();
+        assert_eq!(
+            conn.is_closed(),
+            closes,
+            "connection phase matches Reply::closes"
+        );
+        (unauthenticated, conn.is_closed())
+    }
+
+    #[test]
+    fn an_operator_revoked_while_the_commit_write_waits_is_refused() {
+        use std::sync::{Arc, Mutex, mpsc};
+        use std::time::Duration;
+        use swarm_kernel_core::ids::NodeId;
+        use swarm_kernel_core::traits::{
+            AuthorityStore, ControlStore, FaultInjector, OperationKey, PrincipalRef, WallMs,
+        };
+        use swarm_kernel_proto::handshake::Version;
+        use swarm_kernel_server::caller::ConnectionId;
+        use swarm_kernel_server::{Config, Service};
+        use swarm_kernel_store::points;
+        use swarm_kernel_testkit::fakes::{Failpoints, ManualClock, SeededRandom};
+        use swarm_kernel_testkit::vectors::authority_harness;
+
+        let items = manifest();
+        let m = manifest_of(&items);
+        let b = begin_params("op-b", json!(["kid"]), &m, 2);
+        let mut f = fixture();
+        grant(&mut f, "operator", &b);
+        let mut h = authority_harness::<SqliteStore>(&f).unwrap();
+        let op = h.caller("operator").unwrap().on(ConnectionId(1));
+        let begun = h.call_at(&op, Version::V0_3, "swarm.mode.begin", &b);
+        let transition = begun.ok().unwrap()["transition_id"].clone();
+        let settled = h.call_at(
+            &op,
+            Version::V0_3,
+            "swarm.mode.settle",
+            &json!({"operation_id": "op-s", "items": items, "transition_id": transition}),
+        );
+        assert!(settled.ok().is_some(), "{settled:?}");
+
+        let swarm_id: swarm_kernel_core::ids::SwarmId = SWARM.parse().unwrap();
+        let before_authority = h.service.store().authority(&swarm_id).unwrap();
+        let dir = h.service.store().dir().unwrap().to_owned();
+        type RevocationDone = Arc<Mutex<Option<std::thread::JoinHandle<Result<(), String>>>>>;
+        let slot: RevocationDone = Arc::new(Mutex::new(None));
+        let slot2 = slot.clone();
+        h.faults.hook(points::SWITCH, move || {
+            let (locked, held) = mpsc::channel::<()>();
+            let handle = std::thread::spawn(move || -> Result<(), String> {
+                let faults = Arc::new(Failpoints::new());
+                faults.hook(points::REVOKE_AFTER_ATTACHMENTS, move || {
+                    let _ = locked.send(());
+                    std::thread::sleep(Duration::from_millis(200));
+                });
+                let injector: Arc<dyn FaultInjector> = faults;
+                let store = SqliteStore::open(&dir, injector.clone()).map_err(|e| e.to_string())?;
+                let mut other = Service::new(
+                    store,
+                    Arc::new(ManualClock::new(WallMs(1_700_000_000_000))),
+                    Arc::new(SeededRandom::new(9)),
+                    injector,
+                    Config::new(NodeId::from_u128(0)),
+                )
+                .map_err(|e| e.to_string())?;
+                other
+                    .revoke_principal(&PrincipalRef::Operator(OP.parse().expect("operator id")))
+                    .map(drop)
+                    .map_err(|e| e.to_string())
+            });
+            held.recv_timeout(Duration::from_secs(10))
+                .expect("the other connection holds the lock");
+            *slot2.lock().unwrap() = Some(handle);
+        });
+        let (unauthenticated, closed) = wire_call_closing(
+            &mut h,
+            &op.clone().at(Version::V0_3),
+            "swarm.mode.commit",
+            &json!({"operation_id": "op-c", "transition_id": transition, "bindings": []}),
+        );
+        let outcome = {
+            let handle = slot.lock().unwrap().take().expect("revocation ran");
+            handle.join().expect("revocation thread")
+        };
+        assert_eq!(outcome, Ok(()));
+        assert!(unauthenticated, "expected unauthenticated");
+        assert!(closed, "unauthenticated must close the connection");
+        let store = h.service.store();
+        let record = store.authority(&swarm_id).unwrap().unwrap();
+        assert_eq!(record.mode_revision, 0);
+        assert_eq!(
+            store.authority(&swarm_id).unwrap(),
+            before_authority,
+            "the refused commit changed the authority record"
+        );
+        let key = OperationKey {
+            principal: PrincipalRef::Operator(OP.parse().expect("operator id")),
+            method: "swarm.mode.commit",
+            operation_id: "op-c".parse().expect("operation id"),
+        };
+        assert!(store.operation(&key).unwrap().is_none(), "operation landed");
+        let audits = store.audit_details().unwrap();
+        assert!(
+            !audits.iter().any(|(kind, _)| kind == "swarm.mode.commit"),
+            "audit landed: {audits:?}"
+        );
+    }
 }

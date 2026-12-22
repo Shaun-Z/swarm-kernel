@@ -430,4 +430,154 @@ mod tests {
         assert_eq!(r, Ok(()));
         nothing_left(&mut h, DRV_B);
     }
+
+    /// Lead #275/#276 D1, Lead #299: an operator-originated write,
+    /// `member.terminate` (Stop All), blocked behind an offline revocation of the
+    /// operator on a second connection gets `unauthenticated`, closes the
+    /// connection, and leaves no operation, policy change or audit row of its own.
+    /// Control: the same call without the revocation commits.
+    fn wire_call_closing(h: &mut H, c: &Caller, method: &str, params: &Value) -> (bool, bool) {
+        use swarm_kernel_server::conn::{Connection, Step};
+        use swarm_kernel_testkit::harness::NoTokens;
+        let payload = json!({"id": 1, "method": method, "params": params}).to_string();
+        let mut conn = Connection::authenticated_at(c.clone(), Version::V0_3);
+        let Step::Execute { id, method, params } =
+            conn.on_payload(payload.as_bytes(), &SeededRandom::new(1), &NoTokens)
+        else {
+            panic!("{method} was not executed");
+        };
+        let digest = conn.request_digest(id);
+        let reply = h.service.handle_request(c, method, params, digest);
+        let unauthenticated = matches!(
+            reply.result,
+            Err(swarm_kernel_core::KernelError::Unauthenticated)
+        );
+        let closes = reply.closes();
+        let _ = conn.complete(id, &reply).unwrap();
+        assert_eq!(
+            conn.is_closed(),
+            closes,
+            "connection phase matches Reply::closes"
+        );
+        (unauthenticated, conn.is_closed())
+    }
+
+    #[test]
+    fn an_operator_write_blocked_by_its_revocation_is_refused() {
+        let stop = json!({"swarm_id": SWARM, "scope": "stop_all", "operation_id": "op-stop"});
+        let mut control = harness();
+        let ok = call(&mut control, "operator", "member.terminate", &stop);
+        assert!(ok.ok().is_some(), "{ok:?}");
+
+        let mut h = harness();
+        let before_policy = h.service.store().policy(&swarm()).unwrap();
+        let done: Done = Arc::new(Mutex::new(None));
+        let (dir, done2) = (dir(&h), done.clone());
+        h.faults.hook(points::LIFECYCLE, move || {
+            let (locked, held) = mpsc::channel::<()>();
+            let done3 = done2.clone();
+            let dir = dir.clone();
+            let handle = std::thread::spawn(move || -> Result<(), String> {
+                let faults = Arc::new(Failpoints::new());
+                faults.hook(points::REVOKE_AFTER_ATTACHMENTS, move || {
+                    let _ = locked.send(());
+                    std::thread::sleep(Duration::from_millis(200));
+                });
+                let injector: Arc<dyn FaultInjector> = faults;
+                let store = SqliteStore::open(&dir, injector.clone()).map_err(|e| e.to_string())?;
+                let mut other = Service::new(
+                    store,
+                    Arc::new(ManualClock::new(WallMs(NOW))),
+                    Arc::new(SeededRandom::new(9)),
+                    injector,
+                    Config::new(NodeId::from_u128(0)),
+                )
+                .map_err(|e| e.to_string())?;
+                other
+                    .revoke_principal(&PrincipalRef::Operator(OP.parse().expect("operator id")))
+                    .map(drop)
+                    .map_err(|e| e.to_string())
+            });
+            // The revocation holds BEGIN IMMEDIATE from here.
+            held.recv_timeout(Duration::from_secs(10))
+                .expect("the other connection holds the lock");
+            *done3.lock().unwrap() = Some(handle);
+        });
+        let c = caller(&h, "operator").at(Version::V0_3);
+        let (unauthenticated, closed) = wire_call_closing(&mut h, &c, "member.terminate", &stop);
+        assert_eq!(joined(&done), Ok(()));
+        assert!(unauthenticated, "expected unauthenticated");
+        assert!(closed, "unauthenticated must close the connection");
+        let store = h.service.store();
+        let key = swarm_kernel_core::traits::OperationKey {
+            principal: PrincipalRef::Operator(OP.parse().expect("operator id")),
+            method: "member.terminate",
+            operation_id: "op-stop".parse().expect("operation id"),
+        };
+        assert!(store.operation(&key).unwrap().is_none(), "operation landed");
+        let audits = store.audit_details().unwrap();
+        assert!(
+            !audits.iter().any(|(kind, _)| kind == "member.terminate"),
+            "audit landed: {audits:?}"
+        );
+        assert_eq!(
+            store.policy(&swarm()).unwrap(),
+            before_policy,
+            "the refused Stop All changed the policy"
+        );
+        let p = store
+            .principal(&PrincipalRef::Operator(OP.parse().expect("operator id")))
+            .unwrap()
+            .unwrap();
+        assert!(p.revoked);
+    }
+
+    /// Lead #275/#276 D1, Lead #299: a Driver-originated write, `session.end`,
+    /// blocked behind an offline revocation of the Driver on a second connection
+    /// gets `unauthenticated`, closes the connection, and records no operation and
+    /// no `session.ended` audit with the request's reason (`exited`). The
+    /// revocation itself ends the session with reason `revoked`. Control: the
+    /// same call without the revocation ends the session with reason `exited`.
+    #[test]
+    fn a_driver_session_end_blocked_by_its_revocation_is_refused() {
+        let end = json!({"swarm_id": SWARM,
+            "session": {"session_id": ALICE, "epoch": 1},
+            "reason": "exited", "operation_id": "op-end"});
+        let mut control = harness();
+        let attached = attach(&mut control, "driver_a", "op-a");
+        assert!(attached.ok().is_some(), "{attached:?}");
+        let ok = call(&mut control, "driver_a", "session.end", &end);
+        assert!(ok.ok().is_some(), "{ok:?}");
+
+        let mut h = harness();
+        let attached = attach(&mut h, "driver_a", "op-a");
+        assert!(attached.ok().is_some(), "{attached:?}");
+        let done = change_while_blocked(&h, &[points::LIFECYCLE], Change::Revoke(DRV_A));
+        let c = caller(&h, "driver_a").at(Version::V0_3);
+        let (unauthenticated, closed) = wire_call_closing(&mut h, &c, "session.end", &end);
+        assert_eq!(joined(&done), Ok(()));
+        assert!(unauthenticated, "expected unauthenticated");
+        assert!(closed, "unauthenticated must close the connection");
+        let store = h.service.store();
+        let key = swarm_kernel_core::traits::OperationKey {
+            principal: PrincipalRef::Driver(driver(DRV_A)),
+            method: "session.end",
+            operation_id: "op-end".parse().expect("operation id"),
+        };
+        assert!(store.operation(&key).unwrap().is_none(), "operation landed");
+        let audits = store.audit_details().unwrap();
+        assert!(
+            !audits
+                .iter()
+                .any(|(kind, detail)| kind == "session.ended" && detail.contains("reason exited")),
+            "the refused session.end audit landed: {audits:?}"
+        );
+        assert!(
+            audits
+                .iter()
+                .any(|(kind, detail)| kind == "session.ended" && detail.contains("reason revoked")),
+            "the revocation did not end the session: {audits:?}"
+        );
+        nothing_left(&mut h, DRV_A);
+    }
 }
