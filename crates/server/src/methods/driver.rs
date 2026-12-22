@@ -5,12 +5,15 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use swarm_kernel_core::authz::{Action, authorize};
 use swarm_kernel_core::availability::AvailabilityRecord;
+use swarm_kernel_core::binding::{
+    DeliveryDomain, may_give_delivery_evidence, may_lease_delivery, may_requeue,
+};
 use swarm_kernel_core::deadline::passed;
 use swarm_kernel_core::delivery::{
     DeliveryEvent, DeliveryState, DeliveryStatus, DriverTraits, ReportContext, ReportGate,
     gate_report, transition,
 };
-use swarm_kernel_core::error::{ErrorCode, KernelError};
+use swarm_kernel_core::error::{ErrorCode, KernelError, Reason};
 use swarm_kernel_core::fifo::{FifoEntry, eligible};
 use swarm_kernel_core::ids::{BindingKind, LeaseEpoch, MemberId, PoolId, SessionId, SwarmId};
 use swarm_kernel_core::traits::{DeliveryRecord, MonoMs, SessionRecord, TransitionWrite};
@@ -24,6 +27,8 @@ use swarm_kernel_proto::wire::{
 };
 
 use super::Outcome;
+use super::domain::session_domain;
+use super::lifecycle::refused;
 use crate::caller::Caller;
 use crate::content::record;
 use crate::members::Members;
@@ -240,10 +245,12 @@ impl<S: Store> Service<S> {
                 break;
             }
             used = used.saturating_add(size);
-            leases.push((lease, epoch, next, g.record.clone()));
+            // The lease records its deduplication domain (SPEC §15.9).
+            let domain = session_domain(&g.session)?.ok_or(KernelError::Internal)?;
+            leases.push((lease, epoch, next, g.record.clone(), domain));
         }
         let mut writes = Vec::with_capacity(leases.len());
-        for (_, epoch, next, record) in &leases {
+        for (_, epoch, next, record, domain) in &leases {
             // Each lease records the capability and, for a `kernel` Swarm, the
             // attachment epoch it was issued under (SPEC §14.2).
             let access = self.driver_access(caller, &record.message_id.swarm, true);
@@ -257,7 +264,10 @@ impl<S: Store> Service<S> {
                 next: *next,
                 lease: Some((*epoch, holder)),
                 deadline: None,
-                domain: None,
+                domain: Some(DeliveryDomain {
+                    domain: Some(domain.clone()),
+                    stranded: false,
+                }),
                 at: self.wall_now(),
                 audit: audit(
                     "delivery.leased",
@@ -268,7 +278,7 @@ impl<S: Store> Service<S> {
         // Lost authorization and new leases commit together, before the response.
         let all: Vec<TransitionWrite> = lost.iter().chain(writes.iter()).cloned().collect();
         if !all.is_empty() {
-            let probes = self.probes_of(leases.iter().map(|(.., record)| record))?;
+            let probes = self.probes_of(leases.iter().map(|(_, _, _, record, _)| record))?;
             self.commit_transitions(&all, probes, None)?;
         }
         // Timers start with the commit, not with the response: a lease whose response
@@ -454,6 +464,21 @@ impl<S: Store> Service<S> {
                 .session_of(&d.recipient)
                 .ok_or(KernelError::Internal)?
                 .clone();
+            // A bound delivery is leased only in its own domain (SPEC §15.9). One the
+            // session changes did not strand (a record without a domain, from before
+            // store version 14) is stranded here, never leased into a guessed one.
+            let target = session_domain(&session)?.ok_or(KernelError::Internal)?;
+            if !may_lease_delivery(d.status, &d.domain, &target) {
+                let w = self.strand_write(&d, self.wall_now(), "lease")?;
+                if let Some(v) = views.get_mut(vi) {
+                    if let Some(slot) = v.pending.get_mut(di) {
+                        slot.status = w.next;
+                    }
+                    v.skipped.insert(di);
+                }
+                lost.push(w);
+                continue;
+            }
             // An item that could never fit (max_frame lowered after its admission) is
             // skipped without counting against `max`. It stays queued in `pending`, so
             // its pair's later messages stay behind it (FIFO, SPEC §7, f416c6e).
@@ -650,9 +675,24 @@ impl<S: Store> Service<S> {
     pub(crate) fn driver_report(&mut self, caller: &Caller, p: DriverReportParams) -> Outcome {
         let d = self.leased_to_caller(caller, &p.delivery_id.0)?;
         self.lease_gate(caller, &d.message_id.swarm, d.lease_holder, true)?;
-        let event = match p.outcome {
+        // A stranded delivery past its deadline expires first (SPEC §15.9): the
+        // report then meets the terminal rule.
+        let d = self.expire_stranded_first(d)?;
+        self.driver_report_on(caller, &p, d)
+    }
+
+    /// `driver.report` on the stored record `d` (SPEC §7.1).
+    fn driver_report_on(
+        &mut self,
+        caller: &Caller,
+        p: &DriverReportParams,
+        d: DeliveryRecord,
+    ) -> Outcome {
+        let event = match &p.outcome {
             ReportOutcome::HandedOff {} => DeliveryEvent::ReportHandedOff,
-            ReportOutcome::Refused { retryable, .. } => DeliveryEvent::ReportRefused { retryable },
+            ReportOutcome::Refused { retryable, .. } => DeliveryEvent::ReportRefused {
+                retryable: *retryable,
+            },
             ReportOutcome::Uncertain { .. } => DeliveryEvent::ReportUncertain,
         };
         let context = ReportContext {
@@ -817,12 +857,27 @@ impl<S: Store> Service<S> {
                             .lease_gate(caller, &d.message_id.swarm, d.lease_holder, false)
                             .is_ok() =>
                     {
-                        d
+                        // Expiry first (SPEC §15.9): evidence cannot win after the
+                        // deadline of a stranded delivery.
+                        self.expire_stranded_first(d)?
                     }
                     Ok(_) | Err(KernelError::NotFound) => continue,
                     Err(err) => return Err(err),
                 },
             };
+            // Evidence counts only from the principal of the delivery's domain, from
+            // an attachment that declares the domain's kind, for its open lease (SPEC
+            // §15.4 "Who may give evidence"). Entries for anything else are ignored.
+            let declared = caller
+                .driver_id()
+                .and_then(|x| self.attachments.get(&d.message_id.swarm, &x))
+                .map(|a| a.kinds.clone());
+            let from_domain = caller.driver_id().is_some_and(|principal| {
+                may_give_delivery_evidence(&d.domain, d.lease_open, &principal, declared.as_deref())
+            });
+            if !from_domain {
+                continue;
+            }
             let live_lease = d.lease_epoch == e.lease_epoch.get()
                 && d.lease_open
                 && matches!(
@@ -950,10 +1005,21 @@ impl<S: Store> Service<S> {
                 accept_duplicate: accept.unwrap_or(false),
             },
         };
+        // Expiry first (SPEC §15.9): a stranded delivery past its deadline is
+        // `expired`, and the resolve then gets `conflict`.
+        let d = self.expire_stranded_first(d)?;
         if d.status.state != DeliveryState::Uncertain {
             return Err(KernelError::Conflict(
                 "only an uncertain delivery can be resolved",
             ));
+        }
+        // No cross-domain requeue (SPEC §15.9): only an unstranded delivery whose
+        // recipient's current session is in its domain, `accept_duplicate` or not.
+        if p.action == ResolveAction::Requeue {
+            let current = self.recipient_domain(&d)?;
+            if !may_requeue(&d.domain, current.as_ref()) {
+                return Err(refused(Reason::OwnerChanged));
+            }
         }
         let last = DriverTraits {
             idempotent_deliver: d.lease_holder.is_some_and(|h| h.idempotent_deliver),

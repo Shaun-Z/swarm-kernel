@@ -1,0 +1,176 @@
+//! SPEC §15.9 "Deduplication domain": every delivery lease records the leasing
+//! principal and the recipient session's `(kind, handle)`. A delivery that may have
+//! been handed off is bound to that domain; when the recipient's current session
+//! leaves it, the delivery is stranded (`uncertain`, `owner_changed`, the permanent
+//! mark, `outcome_unknown` kept) and settles only by evidence for its open lease, its
+//! deadline or `abandon`. The pure rules are in `swarm_kernel_core::binding`.
+
+use std::collections::BTreeMap;
+
+use swarm_kernel_core::binding::{
+    Binding, DedupDomain, DeliveryDomain, DomainCheck, SessionOwner, check_domain,
+    stranded_expiry_due,
+};
+use swarm_kernel_core::delivery::{DeliveryEvent, DeliveryState, transition};
+use swarm_kernel_core::error::KernelError;
+use swarm_kernel_core::ids::{DeliveryId, MemberId};
+use swarm_kernel_core::lineage::LifecycleWrite;
+use swarm_kernel_core::traits::{DeliveryRecord, SessionRecord, TransitionWrite, WallMs};
+use swarm_kernel_proto::wire::DriverBinding;
+
+use crate::event::Event;
+use crate::service::{Service, Store, audit, holder_traits};
+
+/// The deduplication domain a lease to `session` records: its owner and binding.
+/// `None` for a pull-only session, which nothing leases.
+pub(crate) fn session_domain(session: &SessionRecord) -> Result<Option<DedupDomain>, KernelError> {
+    let binding: DriverBinding =
+        serde_json::from_slice(&session.binding).map_err(|_| KernelError::CorruptStore)?;
+    let binding: Binding = binding.to_core();
+    Ok(DedupDomain::of_session(
+        &SessionOwner::Driver(session.driver),
+        &binding,
+    ))
+}
+
+impl<S: Store> Service<S> {
+    /// The domain of `d`'s recipient's current session, `None` without one.
+    pub(crate) fn recipient_domain(
+        &self,
+        d: &DeliveryRecord,
+    ) -> Result<Option<DedupDomain>, KernelError> {
+        match self
+            .store
+            .current_session(&d.message_id.swarm, &d.recipient)?
+        {
+            Some(s) => session_domain(&s),
+            None => Ok(None),
+        }
+    }
+
+    /// The write that strands `d` (SPEC §15.9 "Stranded"): `queued` with
+    /// `outcome_unknown` becomes `uncertain`, an `uncertain` one keeps its state, and
+    /// both get the permanent mark; the recorded domain stays. `cause` names the
+    /// transition that found it outside its domain.
+    pub(crate) fn strand_write(
+        &self,
+        d: &DeliveryRecord,
+        at: WallMs,
+        cause: &str,
+    ) -> Result<TransitionWrite, KernelError> {
+        let next = transition(d.status, DeliveryEvent::Strand, holder_traits(d))
+            .map_err(|_| KernelError::Internal)?
+            .next;
+        Ok(TransitionWrite {
+            delivery_id: d.delivery_id,
+            expected: d.status,
+            expected_lease: d.lease_epoch,
+            next,
+            lease: None,
+            deadline: self.deadline_after(d, next.state)?,
+            domain: Some(DeliveryDomain {
+                domain: d.domain.domain.clone(),
+                stranded: true,
+            }),
+            audit: audit(
+                "delivery.stranded",
+                format!(
+                    "{} member {} after {cause} reason owner_changed",
+                    d.delivery_id, d.recipient
+                ),
+            ),
+            at,
+        })
+    }
+
+    /// Adds to `write` the strands its session changes cause (SPEC §15.9: "in the
+    /// transaction that changes the recipient's current session ... for every bound
+    /// delivery of the recipient"). The recipient's session after the write is the
+    /// one it binds, or none for a session it ends. Deliveries the write already
+    /// settles are left to it; a `dispatching` one is checked when its lease ends.
+    /// Returns the deliveries it strands, for their `message.state` events after the
+    /// commit.
+    pub(crate) fn strand_for_session_changes(
+        &self,
+        write: &mut LifecycleWrite,
+    ) -> Result<Vec<DeliveryId>, KernelError> {
+        let mut after: BTreeMap<MemberId, Option<DedupDomain>> = BTreeMap::new();
+        for e in write
+            .ended_sessions
+            .iter()
+            .filter(|e| e.swarm == write.swarm)
+        {
+            after.insert(e.member.clone(), None);
+        }
+        if let Some(s) = write.session.as_ref().filter(|s| s.swarm == write.swarm) {
+            after.insert(s.member.clone(), session_domain(s)?);
+        }
+        if after.is_empty() {
+            return Ok(Vec::new());
+        }
+        let bound = self.store.deliveries_in(
+            &write.swarm,
+            &[DeliveryState::Queued, DeliveryState::Uncertain],
+        )?;
+        let mut stranded = Vec::new();
+        for d in &bound {
+            let Some(current) = after.get(&d.recipient) else {
+                continue;
+            };
+            if write
+                .deliveries
+                .iter()
+                .any(|w| w.delivery_id == d.delivery_id)
+            {
+                continue;
+            }
+            if check_domain(d.status, &d.domain, current.as_ref()) == DomainCheck::Strand {
+                write
+                    .deliveries
+                    .push(self.strand_write(d, write.at, "session_change")?);
+                stranded.push(d.delivery_id);
+            }
+        }
+        Ok(stranded)
+    }
+
+    /// SPEC §15.9 "Expiry first": a request that finds a stranded `uncertain`
+    /// delivery past its deadline first settles it as `expired` (with
+    /// `outcome_unknown` kept and the timer's audit event) in its own transaction,
+    /// then acts on the stored record, which it returns. The change's
+    /// `message.state` goes out with the reply, whatever the request answers.
+    pub(crate) fn expire_stranded_first(
+        &mut self,
+        d: DeliveryRecord,
+    ) -> Result<DeliveryRecord, KernelError> {
+        if !stranded_expiry_due(d.status, &d.domain, d.expires_at, self.wall_now()) {
+            return Ok(d);
+        }
+        let note = audit("delivery.deadline", d.delivery_id.to_string());
+        let Some(w) = self.plan(&d, DeliveryEvent::StrandedDeadline, holder_traits(&d), note)?
+        else {
+            return Ok(d);
+        };
+        self.commit_transitions(std::slice::from_ref(&w), Vec::new(), None)?;
+        self.committed()?;
+        self.stranded.push(d.delivery_id);
+        self.store
+            .delivery(&d.delivery_id)?
+            .ok_or(KernelError::CorruptStore)
+    }
+
+    /// `message.state` events for the deliveries a committed change stranded or
+    /// expired first.
+    pub(crate) fn stranded_events(
+        &mut self,
+        ids: &[DeliveryId],
+    ) -> Result<Vec<Event>, KernelError> {
+        let mut events = Vec::with_capacity(ids.len());
+        for id in ids {
+            if let Some(d) = self.store.delivery(id)? {
+                events.push(self.state_event(&d)?);
+            }
+        }
+        Ok(events)
+    }
+}

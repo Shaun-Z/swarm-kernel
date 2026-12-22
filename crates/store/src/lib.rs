@@ -1199,7 +1199,9 @@ impl OutboxStore for SqliteStore {
         self.read(|c| {
             query_deliveries(
                 c,
-                "WHERE state IN ('queued', 'dispatching') AND expires_at <= ?1
+                "WHERE (state IN ('queued', 'dispatching')
+                        OR (state = 'uncertain' AND stranded = 1))
+                   AND expires_at <= ?1
                  ORDER BY admission_order",
                 &[&int(now.0)?],
             )

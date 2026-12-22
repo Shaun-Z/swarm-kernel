@@ -235,18 +235,21 @@ pub fn stranded_expiry_due(
 }
 
 /// Whether evidence or a late report from `principal` may settle a delivery (SPEC
-/// §15.4 "Who may give evidence"): only from the principal of its recorded domain, and
-/// only for an open lease (`lease_open` as §7.1 keeps it).
+/// §15.4 "Who may give evidence"): only from the principal of its recorded domain,
+/// only for an open lease (`lease_open` as §7.1 keeps it), and only from an
+/// attachment that declares the domain's kind (Lead #141 item 1). `declared` is the
+/// caller's attachment's kinds on a `kernel` Swarm, `None` where no attachment
+/// applies (a `native` Swarm's 0.2/0.3 leases).
 pub fn may_give_delivery_evidence(
     record: &DeliveryDomain,
     lease_open: bool,
     principal: &DriverId,
+    declared: Option<&[BindingKind]>,
 ) -> bool {
     lease_open
-        && record
-            .domain
-            .as_ref()
-            .is_some_and(|d| &d.principal == principal)
+        && record.domain.as_ref().is_some_and(|d| {
+            &d.principal == principal && declared.is_none_or(|kinds| kinds.contains(&d.kind))
+        })
 }
 
 // -------------------------------------------------------------------- intents
@@ -298,6 +301,10 @@ mod tests {
 
     fn driver(n: u8) -> DriverId {
         DriverId::from_u128(u128::from(n))
+    }
+
+    fn kind(k: &str) -> BindingKind {
+        BindingKind::parse(k).unwrap()
     }
 
     fn dom(principal: u8, kind: &str, handle: &str) -> DedupDomain {
@@ -528,21 +535,64 @@ mod tests {
     #[test]
     fn evidence_needs_the_domain_principal_and_an_open_lease() {
         let d = dom(1, "paseo", "a");
-        assert!(may_give_delivery_evidence(&bound_to(&d), true, &driver(1)));
+        assert!(may_give_delivery_evidence(
+            &bound_to(&d),
+            true,
+            &driver(1),
+            None
+        ));
         assert!(!may_give_delivery_evidence(
             &bound_to(&d),
             false,
-            &driver(1)
+            &driver(1),
+            None
         ));
-        assert!(!may_give_delivery_evidence(&bound_to(&d), true, &driver(2)));
+        assert!(!may_give_delivery_evidence(
+            &bound_to(&d),
+            true,
+            &driver(2),
+            None
+        ));
         let stranded = DeliveryDomain {
-            domain: Some(d),
+            domain: Some(d.clone()),
             stranded: true,
         };
         // Stranded from `queued`: the lease closed, so the domain's own principal
         // cannot settle it either.
-        assert!(!may_give_delivery_evidence(&stranded, false, &driver(1)));
-        assert!(may_give_delivery_evidence(&stranded, true, &driver(1)));
+        assert!(!may_give_delivery_evidence(
+            &stranded,
+            false,
+            &driver(1),
+            None
+        ));
+        assert!(may_give_delivery_evidence(
+            &stranded,
+            true,
+            &driver(1),
+            None
+        ));
+        // An attachment of the principal that does not declare the domain's kind
+        // gives no evidence; one that declares it does.
+        let paseo = [kind("paseo")];
+        let other = [kind("acme.chat")];
+        assert!(may_give_delivery_evidence(
+            &bound_to(&d),
+            true,
+            &driver(1),
+            Some(&paseo)
+        ));
+        assert!(!may_give_delivery_evidence(
+            &bound_to(&d),
+            true,
+            &driver(1),
+            Some(&other)
+        ));
+        assert!(!may_give_delivery_evidence(
+            &bound_to(&d),
+            true,
+            &driver(1),
+            Some(&[])
+        ));
     }
 
     #[test]

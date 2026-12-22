@@ -117,7 +117,8 @@
 //!   named as null must be absent.
 //! - `audit_counts: {kind: n}` and `delivery_states: {delivery_id: partial state}`,
 //!   a state with `state`, `outcome_unknown`, `lease_epoch`, `expires_at_ms`,
-//!   `hard_end_ms` and `held_remaining_ms` (null: absent). `delivery_states` is also
+//!   `hard_end_ms` and `held_remaining_ms` (null: absent), `stranded` and `domain`
+//!   (`{driver_id, kind, handle}` or null, SPEC §15.9). `delivery_states` is also
 //!   allowed wherever a step expectation has `availability`.
 //! - `audit_details: {kind: {count?, includes?: [..], excludes?: [..],
 //!   max_detail_bytes?}}`: every audit row of `kind` contains each `includes`

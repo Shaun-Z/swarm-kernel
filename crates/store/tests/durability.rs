@@ -136,10 +136,12 @@ mod tests {
             ),
             0
         );
-        // 8: expired never carries outcome_unknown.
+        // 8: expired never carries outcome_unknown, except a stranded delivery that
+        // its deadline settled (SPEC §15.9: `expired` with `outcome_unknown` kept).
         assert_eq!(
             scalar(
-                "SELECT COUNT(*) FROM deliveries WHERE state = 'expired' AND outcome_unknown = 1"
+                "SELECT COUNT(*) FROM deliveries WHERE state = 'expired' AND outcome_unknown = 1
+                    AND stranded = 0"
             ),
             0
         );
@@ -2455,6 +2457,38 @@ mod tests {
             Some(StoreError::Conflict)
         );
         assert_eq!(store.availability(&swarm, &member).unwrap(), Some(read));
+    }
+
+    /// Invariant 8 allows `expired` with `outcome_unknown` only for a stranded
+    /// delivery (SPEC §15.9 "The deadline settles a stranded delivery"); without the
+    /// mark it still fails.
+    #[test]
+    fn invariant_eight_allows_an_unknown_expiry_only_when_stranded() {
+        let h = H::from_fixture(&json!({
+            "policy": policy(), "principals": fixture()["principals"],
+            "messages": [msg(1, "alice", "bob")],
+            "deliveries": [dlv(D1, 1, "queued", 0)]}))
+        .unwrap();
+        let path = h.service.store().dir().unwrap().join(DB_FILE);
+        let set = |stranded: u8| {
+            Connection::open(&path)
+                .unwrap()
+                .execute(
+                    &format!(
+                        "UPDATE deliveries SET state = 'expired', outcome_unknown = 1, \
+                         terminal_at = {NOW}, stranded = {stranded}"
+                    ),
+                    [],
+                )
+                .unwrap();
+        };
+        set(1);
+        check_invariants(&path, None);
+        // The mark is permanent in the kernel; the raw write stands for a store that
+        // lost it.
+        set(0);
+        let caught = std::panic::catch_unwind(|| check_invariants(&path, None));
+        assert!(caught.is_err(), "an unstranded unknown expiry passed");
     }
 
     /// A delivery whose hold cannot be right is corrupt, and a deadline changes only

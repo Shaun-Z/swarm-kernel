@@ -214,6 +214,22 @@ pub(crate) fn check_states<S: FixtureStore>(h: &Harness<S>, want: &Value) -> R {
         if let Some(n) = e.get("lease_epoch").and_then(Value::as_u64) {
             check(&format!("{id}: lease_epoch"), rec.lease_epoch, n)?;
         }
+        // SPEC §15.9: the stranded mark and the recorded deduplication domain
+        // (`{driver_id, kind, handle}` or null).
+        if let Some(m) = e.bool("stranded") {
+            check(&format!("{id}: stranded"), rec.domain.stranded, m)?;
+        }
+        if let Some(want) = e.get("domain") {
+            let got = rec.domain.domain.as_ref().map(|d| {
+                serde_json::json!({"driver_id": d.principal.to_string(),
+                    "kind": d.kind.as_str(), "handle": d.handle.as_str()})
+            });
+            check(
+                &format!("{id}: domain"),
+                got.as_ref(),
+                Some(want).filter(|v| !v.is_null()),
+            )?;
+        }
         // SPEC §14.15; a field named as null must be absent.
         let hold = [
             ("expires_at_ms", Some(rec.expires_at.0)),

@@ -131,10 +131,13 @@ pub enum Reason {
     /// 0.4 (SPEC §15.4): the `(kind, handle)` is another current session's binding
     /// in the same (Swarm, owner).
     BindingInUse,
+    /// 0.4 (SPEC §15.9): `delivery.resolve` `requeue` of a stranded delivery, or of
+    /// one whose recipient's current session is outside its domain.
+    OwnerChanged,
 }
 
 impl Reason {
-    pub const ALL: [Reason; 45] = [
+    pub const ALL: [Reason; 46] = [
         Reason::ApprovalRequired,
         Reason::NotLive,
         Reason::NotGranted,
@@ -180,6 +183,7 @@ impl Reason {
         Reason::BindingUnknown,
         Reason::BindingKindUndeclared,
         Reason::BindingInUse,
+        Reason::OwnerChanged,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -229,6 +233,7 @@ impl Reason {
             Reason::BindingUnknown => "binding_unknown",
             Reason::BindingKindUndeclared => "binding_kind_undeclared",
             Reason::BindingInUse => "binding_in_use",
+            Reason::OwnerChanged => "owner_changed",
         }
     }
 

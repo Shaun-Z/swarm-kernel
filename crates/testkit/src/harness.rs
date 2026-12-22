@@ -8,11 +8,11 @@ use std::sync::Arc;
 
 use serde_json::{Map, Value, json};
 use swarm_kernel_core::availability::Hold;
-use swarm_kernel_core::binding::DeliveryDomain;
+use swarm_kernel_core::binding::{DedupDomain, DeliveryDomain};
 use swarm_kernel_core::delivery::{DeliveryState, DeliveryStatus};
 use swarm_kernel_core::ids::{
-    DeliveryId, DriverId, Epoch, MessageId, NodeId, ObserverId, OperatorId, ProjectId, Seq,
-    SessionId, SwarmId,
+    BindingKind, DeliveryId, DriverId, Epoch, Handle, MessageId, NodeId, ObserverId, OperatorId,
+    ProjectId, Seq, SessionId, SwarmId,
 };
 use swarm_kernel_core::operator::{Grant, GrantId, GrantKind, OperatorStore, PassphraseRecord};
 use swarm_kernel_core::traits::{
@@ -22,7 +22,7 @@ use swarm_kernel_core::traits::{
 use swarm_kernel_proto::envelope::{self, Envelope, ErrorWire, Method};
 use swarm_kernel_proto::handshake::AuthResult;
 use swarm_kernel_proto::preauth::TokenVerifier;
-use swarm_kernel_proto::wire::PolicyWire;
+use swarm_kernel_proto::wire::{DriverBinding, PolicyWire};
 use swarm_kernel_server::conn::{Connection, Step};
 use swarm_kernel_server::service::operation_digest;
 use swarm_kernel_server::{Caller, Config, Event, Service};
@@ -110,6 +110,69 @@ fn list<'a>(v: &'a Value, key: &str) -> &'a [Value] {
 
 pub fn parse<T: std::str::FromStr>(t: &str) -> Result<T, String> {
     t.parse().map_err(|_| format!("bad identifier `{t}`"))
+}
+
+/// The deduplication domain of a fixture delivery (SPEC §15.9). `domain`:
+/// `{driver_id, kind, handle}` or `null` sets it; without it a leased delivery
+/// (a `lease_holder`, or `lease_epoch` above 0) records the binding of its
+/// recipient's fixture session of the highest epoch and its `lease_holder`, or else
+/// that session's owner, as a lease to that session would have recorded it.
+/// `stranded` (default false) sets the mark.
+fn fixture_domain(
+    fixture: &Value,
+    d: &Value,
+    swarm: SwarmId,
+    recipient: &str,
+    holder: Option<DriverId>,
+) -> Result<DeliveryDomain, String> {
+    let stranded = d.get("stranded").and_then(Value::as_bool).unwrap_or(false);
+    let domain = match d.get("domain") {
+        Some(Value::Null) => None,
+        Some(x) => Some(DedupDomain {
+            principal: parse(text(x, "driver_id")?)?,
+            kind: BindingKind::parse(text(x, "kind")?).map_err(|e| format!("domain kind: {e}"))?,
+            handle: Handle::parse(text(x, "handle")?).map_err(|e| format!("domain handle: {e}"))?,
+        }),
+        None if holder.is_none()
+            && d.get("lease_epoch").and_then(Value::as_u64).unwrap_or(0) == 0 =>
+        {
+            None
+        }
+        None => {
+            let session = list(fixture, "sessions")
+                .iter()
+                .filter(|s| s.get("member_id").and_then(Value::as_str) == Some(recipient))
+                .filter(|s| {
+                    s.get("swarm_id")
+                        .and_then(Value::as_str)
+                        .map_or(Ok(true), |id| parse::<SwarmId>(id).map(|id| id == swarm))
+                        .unwrap_or(false)
+                })
+                .max_by_key(|s| s.get("epoch").and_then(Value::as_u64));
+            match session {
+                None => None,
+                Some(s) => {
+                    let principal = match holder {
+                        Some(h) => h,
+                        None => parse(text(s, "driver_id")?)?,
+                    };
+                    let binding: DriverBinding = match s.get("binding") {
+                        Some(b) => serde_json::from_value(b.clone()),
+                        None => serde_json::from_value(
+                            json!({"kind": "paseo", "agent_id": format!("fixture-agent-{recipient}")}),
+                        ),
+                    }
+                    .map_err(|e| format!("fixture session binding: {e}"))?;
+                    Some(DedupDomain {
+                        principal,
+                        kind: binding.kind,
+                        handle: binding.handle,
+                    })
+                }
+            }
+        }
+    };
+    Ok(DeliveryDomain { domain, stranded })
 }
 
 /// `hard_end_ms` and `held_remaining_ms` of a fixture delivery (SPEC §14.15).
@@ -503,7 +566,13 @@ impl<S: FixtureStore> Harness<S> {
                         admission_order: 0, // assigned by seed_message
                         expires_at: WallMs(uint(d, "expires_at_utc_ms")?),
                         hold: hold(d)?,
-                        domain: DeliveryDomain::default(),
+                        domain: fixture_domain(
+                            fixture,
+                            d,
+                            id.swarm,
+                            text(m, "to_member_id")?,
+                            holder.map(|h| h.driver),
+                        )?,
                     }
                 }
                 None => DeliveryRecord {

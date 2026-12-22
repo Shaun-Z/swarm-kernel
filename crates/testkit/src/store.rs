@@ -671,10 +671,11 @@ impl OutboxStore for MemoryStore {
             .iter()
             .filter_map(|id| t.deliveries.get(id))
             .filter(|d| {
-                matches!(
+                (matches!(
                     d.status.state,
                     DeliveryState::Queued | DeliveryState::Dispatching
-                ) && d.expires_at <= now
+                ) || (d.status.state == DeliveryState::Uncertain && d.domain.stranded))
+                    && d.expires_at <= now
             })
             .cloned()
             .collect())

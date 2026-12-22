@@ -265,7 +265,9 @@ pub trait OutboxStore {
     ) -> Result<Vec<DeliveryRecord>, StoreError>;
 
     /// `queued` and `dispatching` deliveries of every swarm whose `expires_at` is at
-    /// or before `now`, in local admission order (stores index `expires_at`).
+    /// or before `now`, and stranded `uncertain` ones (SPEC §15.9 "The deadline
+    /// settles a stranded delivery"), in local admission order (stores index
+    /// `expires_at`).
     fn deliveries_due(&self, now: WallMs) -> Result<Vec<DeliveryRecord>, StoreError>;
 
     /// Applies every write in one transaction, all or nothing: each is a compare-and-set

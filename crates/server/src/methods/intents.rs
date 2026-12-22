@@ -220,6 +220,9 @@ impl<S: Store> Service<S> {
         if !write.intents.is_empty() {
             self.cascade_dependencies(&mut write)?;
         }
+        // A change of a member's current session strands its bound deliveries in
+        // the same transaction (SPEC §15.9).
+        let stranded = self.strand_for_session_changes(&mut write)?;
         // The pin ends when the intent is proven not to have run (SPEC §15.8 "Proven no
         // effect"). A `cleanup`'s pin is a routing rule and stays.
         for u in &mut write.intents {
@@ -237,6 +240,7 @@ impl<S: Store> Service<S> {
             .any(|u| u.intent.state != IntentState::Dispatching);
         let swarm = write.swarm;
         self.store.commit_lifecycle(write)?;
+        self.stranded.extend(stranded);
         if wake {
             self.mark_lifecycle_available(swarm);
         }

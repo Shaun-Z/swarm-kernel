@@ -16,6 +16,7 @@ use sha2::{Digest, Sha256};
 use swarm_kernel_core::authority::Authority;
 use swarm_kernel_core::authz::Liveness;
 use swarm_kernel_core::availability::AvailabilityStore;
+use swarm_kernel_core::binding::{DeliveryDomain, DomainCheck, check_domain};
 use swarm_kernel_core::deadline::{EffectiveWall, passed};
 use swarm_kernel_core::delivery::{
     DeliveryEvent, DeliveryState, DeliveryStatus, DriverTraits, LossReason, transition,
@@ -230,6 +231,9 @@ pub struct Service<S: Store> {
     pub(crate) report_budget: crate::rate::Budget<(SwarmId, MemberId)>,
     /// The first timer pass checked the stored waits against the clock (SPEC §14.15).
     pub(crate) waits_checked: bool,
+    /// Deliveries a committed lifecycle write stranded (SPEC §15.9): their
+    /// `message.state` events go out with the reply or the timer pass.
+    pub(crate) stranded: Vec<DeliveryId>,
 }
 
 impl<S: Store> std::fmt::Debug for Service<S> {
@@ -304,6 +308,7 @@ impl<S: Store> Service<S> {
             check_budget: Default::default(),
             report_budget: Default::default(),
             waits_checked: false,
+            stranded: Vec::new(),
         };
         let mut pending = BTreeMap::new();
         for swarm in service.store.swarms()? {
@@ -487,6 +492,13 @@ impl<S: Store> Service<S> {
             },
             Err(e) => Reply::error(e),
         };
+        let stranded = std::mem::take(&mut self.stranded);
+        match self.stranded_events(&stranded) {
+            Ok(events) => reply.events.extend(events),
+            Err(_) => self
+                .notes
+                .push("message.state of stranded deliveries not sent".to_owned()),
+        }
         reply.events.extend(self.flush_available());
         self.fit_frame(method, operation, &mut reply);
         reply.notes = std::mem::take(&mut self.notes);
@@ -754,18 +766,46 @@ impl<S: Store> Service<S> {
         audit_event: AuditEvent,
     ) -> Result<Option<TransitionWrite>, KernelError> {
         let t = transition(record.status, event, driver).map_err(|_| KernelError::Internal)?;
-        if t.next == record.status {
+        let mut next = t.next;
+        let mut domain = None;
+        let mut audit_event = audit_event;
+        // SPEC §15.9: every exit from `dispatching` that does not reach a terminal
+        // state checks the delivery against its recipient's current session, so a
+        // lease still open when the session changed is caught when it ends.
+        if record.status.state == DeliveryState::Dispatching
+            && next.state != DeliveryState::Dispatching
+            && !next.state.is_terminal()
+        {
+            let current = self.recipient_domain(record)?;
+            match check_domain(next, &record.domain, current.as_ref()) {
+                DomainCheck::Strand => {
+                    next = transition(next, DeliveryEvent::Strand, driver)
+                        .map_err(|_| KernelError::Internal)?
+                        .next;
+                    domain = Some(DeliveryDomain {
+                        domain: record.domain.domain.clone(),
+                        stranded: true,
+                    });
+                    audit_event
+                        .detail
+                        .push_str(" stranded reason owner_changed");
+                }
+                DomainCheck::Release => domain = Some(DeliveryDomain::default()),
+                DomainCheck::Keep => {}
+            }
+        }
+        if next == record.status && domain.is_none() {
             return Ok(None);
         }
-        let deadline = self.deadline_after(record, t.next.state)?;
+        let deadline = self.deadline_after(record, next.state)?;
         Ok(Some(TransitionWrite {
             delivery_id: record.delivery_id,
             expected: record.status,
             expected_lease: record.lease_epoch,
-            next: t.next,
+            next,
             lease: None,
             deadline,
-            domain: None,
+            domain,
             audit: audit_event,
             at: self.wall.now(),
         }))
@@ -987,7 +1027,14 @@ impl<S: Store> Service<S> {
                 continue;
             }
             let note = audit("delivery.deadline", d.delivery_id.to_string());
-            if let Some(w) = self.plan(&d, DeliveryEvent::Deadline, holder_traits(&d), note)? {
+            // A stranded `uncertain` delivery expires with `outcome_unknown` kept
+            // (SPEC §15.9); every other one meets the §8 deadline.
+            let event = if d.status.state == DeliveryState::Uncertain && d.domain.stranded {
+                DeliveryEvent::StrandedDeadline
+            } else {
+                DeliveryEvent::Deadline
+            };
+            if let Some(w) = self.plan(&d, event, holder_traits(&d), note)? {
                 // Deadlines are re-derived from the store each tick, so a failed
                 // write is simply tried again.
                 if self
@@ -1010,6 +1057,8 @@ impl<S: Store> Service<S> {
         self.report_budget
             .evict_full(crate::rate::CheckRate::AVAILABILITY, mono);
         self.shadow_tick(now, mono);
+        let stranded = std::mem::take(&mut self.stranded);
+        events.extend(self.stranded_events(&stranded)?);
         events.extend(self.flush_available());
         Ok(events)
     }
