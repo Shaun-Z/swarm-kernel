@@ -297,8 +297,9 @@ fn mark_ended(
     let mut counts: BTreeMap<&'static str, u64> = BTreeMap::new();
     for (id, expires_at, cause) in ended {
         let cause = EndCause::parse(&cause).ok_or_else(corrupt)?;
-        // Its time had already passed: the end is the expiry, seen here first.
-        let expired = at.0 >= uint(expires_at)?;
+        // Its time had already passed: the end is the expiry, seen here first. A time that
+        // cannot be read never keeps a credential alive, and it is no expiry either.
+        let expired = uint(expires_at).is_ok_and(|end| at.0 >= end);
         let (state, stored, name) = if expired {
             ("expired", None, "expired")
         } else {
