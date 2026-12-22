@@ -1024,6 +1024,41 @@ mod tests {
         assert!(!h.service.is_served(&swarm));
     }
 
+    /// Content that a member or the operator reads (Lead #479).
+    #[test]
+    fn unreadable_content_marks_its_swarm_for_every_reader() {
+        let reads = |swarm: &str| {
+            let node = swarm_kernel_testkit::harness::NODE;
+            let message = json!({"swarm_id": swarm, "origin_node": node, "origin_seq": 4});
+            [
+                ("message.list", json!({"swarm_id": swarm})),
+                ("message.get", json!({"message_id": message})),
+            ]
+        };
+        for (n, (method, _)) in reads(BAD).iter().enumerate() {
+            let mut h = harness();
+            let sql = format!("UPDATE messages SET content = x'7b' WHERE swarm = '{BAD}'");
+            raw(&h).execute(&sql, []).unwrap();
+            let (_, p) = &reads(BAD)[n];
+            assert_eq!(
+                call(&mut h, "operator", method, p).code(),
+                Some("corrupt_store")
+            );
+            assert!(!h.service.is_served(&BAD.parse().unwrap()), "{method}");
+            for (method, p) in reads(GOOD) {
+                ok(&call(&mut h, "operator", method, &p));
+            }
+            // One line, without the content.
+            let mut h = h.restart().unwrap();
+            let mut notes = Vec::new();
+            for _ in 0..2 {
+                notes.extend(reply(&mut h, "operator", method, p).notes);
+            }
+            assert_eq!(notes.len(), 1, "{method} {notes:?}");
+            assert!(notes[0].contains("message") && !notes[0].contains('{'));
+        }
+    }
+
     /// The mark is in memory: a restart serves the Swarm again, until the row is met.
     #[test]
     fn a_restart_serves_the_swarm_again_until_the_row_is_met() {
@@ -1248,6 +1283,13 @@ mod tests {
 
     /// What the kernel logs for a call that succeeds.
     fn logged(h: &mut H, who: &str, method: &str, p: &Value) -> Vec<String> {
+        let reply = reply(h, who, method, p);
+        assert!(reply.result.is_ok(), "{:?}", reply.result);
+        reply.notes
+    }
+
+    /// The reply with its log lines.
+    fn reply(h: &mut H, who: &str, method: &str, p: &Value) -> swarm_kernel_server::Reply {
         use swarm_kernel_server::conn::{Connection, Step};
         use swarm_kernel_testkit::{fakes::SeededRandom, harness::NoTokens};
         let v = "0.4".parse().unwrap();
@@ -1262,9 +1304,7 @@ mod tests {
         let Step::Execute { method, params, .. } = step else {
             panic!("not executed");
         };
-        let reply = h.service.handle(&c, method, params);
-        assert!(reply.result.is_ok(), "{:?}", reply.result);
-        reply.notes
+        h.service.handle(&c, method, params)
     }
 
     /// B3 of the verifier (#459): a principal with one unreadable grant still logs in and

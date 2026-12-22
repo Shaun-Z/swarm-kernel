@@ -359,7 +359,7 @@ impl<S: Store> Service<S> {
             .message(&id)?
             .filter(|m| viewer.sees(m))
             .ok_or_else(not_found)?;
-        let (message, _) = record(&stored)?;
+        let (message, _) = self.decoded(&id.swarm, "message", record(&stored))?;
         let now = self.now();
         let as_of = self.as_of_for(caller, &id.swarm, now)?;
         let result = to_object(&MessageGetResult { message, as_of })?;
@@ -403,7 +403,7 @@ impl<S: Store> Service<S> {
             if !viewer.sees(&m) {
                 continue;
             }
-            let (message, content) = record(&m)?;
+            let (message, content) = self.decoded(&swarm, "message", record(&m))?;
             if p.thread_id
                 .as_ref()
                 .is_some_and(|t| t.0 != content.thread_id.0)

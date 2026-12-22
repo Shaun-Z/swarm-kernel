@@ -1093,7 +1093,8 @@ impl<S: Store> Service<S> {
             .store
             .message(&delivery.message_id)?
             .ok_or(KernelError::CorruptStore)?;
-        let content = StoredContent::decode(&message.content)?;
+        let content = StoredContent::decode(&message.content);
+        let content = self.decoded(&delivery.message_id.swarm, "message", content)?;
         Ok(Event::MessageState {
             swarm: delivery.message_id.swarm,
             driver: match content.sender_auth()? {
