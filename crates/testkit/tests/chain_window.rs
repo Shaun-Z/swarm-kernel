@@ -7,8 +7,8 @@
 
 #[cfg(test)]
 mod tests {
+    use std::collections::VecDeque;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicU32, Ordering};
 
     use serde_json::{Value, json};
     use swarm_kernel_core::ids::DeliveryId;
@@ -18,7 +18,7 @@ mod tests {
     use swarm_kernel_server::event::Event;
     use swarm_kernel_server::{Config, Service};
     use swarm_kernel_store::{SqliteStore, points};
-    use swarm_kernel_testkit::fakes::SeededRandom;
+    use swarm_kernel_testkit::fakes::{Failpoints, SeededRandom};
     use swarm_kernel_testkit::harness::{Harness, Response, SWARM};
     use swarm_kernel_testkit::vectors::authority_harness;
 
@@ -40,9 +40,10 @@ mod tests {
     const BOB: &str = "sess_4123456789ABCDEFGHJKMNPQRS";
     const DAN: &str = "sess_5123456789ABCDEFGHJKMNPQRS";
     const ERIN: &str = "sess_6123456789ABCDEFGHJKMNPQRS";
+    const FAY: &str = "sess_7123456789ABCDEFGHJKMNPQRS";
     const NOW: u64 = 1_700_000_000_000;
 
-    /// bob and erin share the pool `one`, which has a single slot; dan has none.
+    /// bob and erin share the pool `one`, which has a single slot; dan and fay have none.
     fn build() -> H {
         let driver = |id: &str| {
             json!({"kind": "driver", "id": id, "scopes": [SWARM], "operator": OP,
@@ -62,7 +63,8 @@ mod tests {
                 "members": [{"member_id": "lead", "role_id": "boss"},
                     {"member_id": "bob", "role_id": "boss", "pool": "one"},
                     {"member_id": "dan", "role_id": "boss"},
-                    {"member_id": "erin", "role_id": "boss", "pool": "one"}],
+                    {"member_id": "erin", "role_id": "boss", "pool": "one"},
+                    {"member_id": "fay", "role_id": "boss"}],
                 "concurrency": {"pools": {"one": 1}, "expiry_minutes": 30},
                 "spawn_policy": {"auto_approve": true, "max_generated_members": 6,
                     "max_depth": 3, "allowed_pools": ["codex"]}},
@@ -77,26 +79,26 @@ mod tests {
             "sessions": [session(LEAD, "lead", DRV_FAR), session(KID, "kid", DRV_MID),
                 session(GRANDKID, "grandkid", DRV_A), session(SIBLING, "sibling", DRV_SIB),
                 session(BOB, "bob", DRV_A), session(DAN, "dan", DRV_A),
-                session(ERIN, "erin", DRV_A)],
+                session(ERIN, "erin", DRV_A), session(FAY, "fay", DRV_A)],
             "grants": []
         }))
         .unwrap();
-        call(
-            &mut h,
-            "driver.attach",
-            &json!({"swarm_id": SWARM, "worker_generation": 1,
-                "binding_kinds": ["paseo"], "operation_id": "a"}),
-        );
+        for who in ["driver_a", "driver_sib"] {
+            let p = json!({"swarm_id": SWARM, "worker_generation": 1,
+                "binding_kinds": ["paseo"], "operation_id": who});
+            ok(&raw(&mut h, who, "driver.attach", &p));
+        }
         h
     }
 
-    fn raw(h: &mut H, method: &str, p: &Value) -> Response {
-        let c = h.caller("driver_a").unwrap().on(ConnectionId(1));
+    fn raw(h: &mut H, who: &str, method: &str, p: &Value) -> Response {
+        let connection = ConnectionId(if who == "driver_a" { 1 } else { 2 });
+        let c = h.caller(who).unwrap().on(connection);
         h.call_at(&c, Version::V0_3, method, p)
     }
 
     fn call(h: &mut H, method: &str, p: &Value) -> Value {
-        ok(&raw(h, method, p))
+        ok(&raw(h, "driver_a", method, p))
     }
 
     fn ok(r: &Response) -> Value {
@@ -104,13 +106,15 @@ mod tests {
     }
 
     fn send(h: &mut H, from: &str, to: &str) -> (Value, DeliveryId) {
-        let r = call(
-            h,
-            "message.send",
-            &json!({"swarm_id": SWARM, "from": {"session_id": from, "epoch": 1}, "to": to,
-                "thread_id": "t", "summary": "s", "body": "b",
-                "idempotency_key": format!("{from}-{to}")}),
-        );
+        let who = if from == SIBLING {
+            "driver_sib"
+        } else {
+            "driver_a"
+        };
+        let p = json!({"swarm_id": SWARM, "from": {"session_id": from, "epoch": 1}, "to": to,
+            "thread_id": "t", "summary": "s", "body": "b",
+            "idempotency_key": format!("{from}-{to}")});
+        let r = ok(&raw(h, who, "message.send", &p));
         let id = r["delivery_id"].as_str().unwrap().parse().unwrap();
         (r["message_id"].clone(), id)
     }
@@ -136,24 +140,39 @@ mod tests {
         }
     }
 
-    /// Runs `revocation` once, at the first time the next request reaches `point`.
-    /// The counter tells how often the point was reached.
-    fn at_the_write(h: &H, point: &'static str, who: &str) -> Arc<AtomicU32> {
-        let revoke = revocation(h, who);
-        let reached = Arc::new(AtomicU32::new(0));
-        let count = reached.clone();
-        h.faults.hook(point, move || {
-            if count.fetch_add(1, Ordering::SeqCst) == 0 {
-                revoke();
-            }
+    /// Runs the revocations of `who`, one each time a write reaches `point`, starting
+    /// with the next request.
+    fn at_the_write(h: &H, point: &'static str, who: &[&str]) {
+        let all = who.iter().map(|w| revocation(h, w)).collect();
+        next_at(h.faults.clone(), point, all);
+    }
+
+    fn next_at<F: Fn() + Send + Sync + 'static>(
+        faults: Arc<Failpoints>,
+        point: &'static str,
+        mut left: VecDeque<F>,
+    ) {
+        let Some(revoke) = left.pop_front() else {
+            return;
+        };
+        let again = faults.clone();
+        faults.hook(point, move || {
+            revoke();
+            next_at(again, point, left);
         });
-        reached
+    }
+
+    /// How many writes reach `point` while `f` runs.
+    fn writes<T>(h: &mut H, point: &'static str, f: impl FnOnce(&mut H) -> T) -> (T, u64) {
+        let before = h.faults.hits(point);
+        let out = f(h);
+        (out, h.faults.hits(point).saturating_sub(before))
     }
 
     /// The recipients of the deliveries leased, and whether the kernel told the driver
     /// in the same step that there is more.
     fn lease_and_hint(h: &mut H) -> (Vec<String>, bool) {
-        let r = raw(h, "driver.lease", &json!({"max": 8}));
+        let r = raw(h, "driver_a", "driver.lease", &json!({"max": 8}));
         let mut to: Vec<String> = ok(&r)["leases"]
             .as_array()
             .unwrap()
@@ -211,10 +230,10 @@ mod tests {
         while hinted(&mut h) {}
         let before = record(&h, &affected);
 
-        let reached = at_the_write(&h, points::APPLY, ends);
-        let (leased, told) = lease_and_hint(&mut h);
+        at_the_write(&h, points::APPLY, &[ends]);
+        let ((leased, told), n) = writes(&mut h, points::APPLY, lease_and_hint);
         assert_eq!(leased, ["dan"], "{ends}");
-        assert!(reached.load(Ordering::SeqCst) > 0, "the write ran");
+        assert_eq!(n, 2, "one refused write, one without the affected delivery");
         assert_eq!(record(&h, &affected), before, "{ends}");
         assert_eq!(record(&h, &other).lease_epoch, 1);
         assert_eq!(audit_of(&h, "delivery.leased").len(), 1);
@@ -265,7 +284,7 @@ mod tests {
         let (_, affected) = send(&mut h, GRANDKID, "bob");
         while hinted(&mut h) {}
         let before = record(&h, &affected);
-        at_the_write(&h, points::APPLY, DRV_FAR);
+        at_the_write(&h, points::APPLY, &[DRV_FAR]);
         let (leased, told) = lease_and_hint(&mut h);
         assert!(leased.is_empty());
         assert_eq!(record(&h, &affected), before);
@@ -282,11 +301,36 @@ mod tests {
         send(&mut h, GRANDKID, "bob");
         send(&mut h, BOB, "dan");
         while hinted(&mut h) {}
-        let reached = at_the_write(&h, points::APPLY, DRV_SIB);
-        let (leased, told) = lease_and_hint(&mut h);
+        at_the_write(&h, points::APPLY, &[DRV_SIB]);
+        let ((leased, told), n) = writes(&mut h, points::APPLY, lease_and_hint);
         assert_eq!(leased, ["bob", "dan"]);
-        assert_eq!(reached.load(Ordering::SeqCst), 1, "one selection is enough");
+        assert_eq!(n, 1, "the first write holds");
         assert!(!told && !hinted(&mut h));
+    }
+
+    /// A second ancestor's session ends while the first one's deliveries are being
+    /// left out: each round leaves out its own, and what relied on neither is leased.
+    #[test]
+    fn a_second_end_during_the_same_lease_leaves_out_its_deliveries_too() {
+        let mut h = build();
+        let (_, of_grandkid) = send(&mut h, GRANDKID, "bob");
+        let (_, of_sibling) = send(&mut h, SIBLING, "dan");
+        send(&mut h, BOB, "fay");
+        while hinted(&mut h) {}
+        let before = [record(&h, &of_grandkid), record(&h, &of_sibling)];
+
+        // Kid's end concerns grandkid only, lead's then sibling as well.
+        at_the_write(&h, points::APPLY, &[DRV_MID, DRV_FAR]);
+        let ((leased, told), n) = writes(&mut h, points::APPLY, lease_and_hint);
+        assert_eq!(leased, ["fay"]);
+        assert_eq!(n, 3, "two refused writes, then the lease");
+        let after = [record(&h, &of_grandkid), record(&h, &of_sibling)];
+        assert_eq!(after, before);
+        assert_eq!(audit_of(&h, "delivery.leased").len(), 1);
+        assert!(audit_of(&h, "delivery.authorization_lost").is_empty());
+        assert!(told || hinted(&mut h));
+        assert!(lease(&mut h).is_empty());
+        assert_eq!(audit_of(&h, "delivery.authorization_lost").len(), 2);
     }
 
     // ---------------------------------------------------------- capability.check
@@ -297,39 +341,37 @@ mod tests {
         AtTheWrite,
     }
 
-    /// The answer to grandkid's question and the audit rows it left. `credential`:
-    /// asked by grandkid itself, otherwise by its driver.
-    fn check(credential: bool, ends: &str, when: When) -> (Value, Vec<String>) {
-        let mut h = build();
-        let c = if credential {
+    /// Who asks grandkid's question, and the question.
+    fn question(h: &mut H, credential: bool) -> (Caller, Value) {
+        let mut p = json!({"capability": "web.search", "purpose": "p"});
+        if credential {
             let issued = call(
-                &mut h,
+                h,
                 "session.credential.issue",
                 &json!({"swarm_id": SWARM, "session": {"session_id": GRANDKID, "epoch": 1}}),
             );
             let id = issued["credential_id"].as_str().unwrap().parse().unwrap();
             let mut c = Caller::session(id, SWARM.parse().unwrap());
             c.credential_epoch = Some(1);
-            c
-        } else {
-            h.caller("driver_a").unwrap().on(ConnectionId(1))
-        };
-        let reached = match when {
-            When::Before => {
-                revocation(&h, ends)();
-                None
-            }
-            When::AtTheWrite => Some(at_the_write(&h, points::AUTHORITY_AUDIT, ends)),
-        };
-        let mut p = json!({"capability": "web.search", "purpose": "p"});
-        if !credential {
-            p["swarm_id"] = json!(SWARM);
-            p["actor"] = json!({"session_id": GRANDKID, "epoch": 1});
+            return (c, p);
         }
-        let answer = ok(&h.call_at(&c, Version::V0_3, "capability.check", &p));
-        if let Some(reached) = reached {
-            assert!(reached.load(Ordering::SeqCst) > 0, "the write ran");
+        p["swarm_id"] = json!(SWARM);
+        p["actor"] = json!({"session_id": GRANDKID, "epoch": 1});
+        (h.caller("driver_a").unwrap().on(ConnectionId(1)), p)
+    }
+
+    /// The answer to grandkid's question and the audit rows it left. `credential`:
+    /// asked by grandkid itself, otherwise by its driver.
+    fn check(credential: bool, ends: &str, when: When) -> (Value, Vec<String>) {
+        let mut h = build();
+        let (c, p) = question(&mut h, credential);
+        match when {
+            When::Before => revocation(&h, ends)(),
+            When::AtTheWrite => at_the_write(&h, points::AUTHORITY_AUDIT, &[ends]),
         }
+        let ask = |h: &mut H| ok(&h.call_at(&c, Version::V0_3, "capability.check", &p));
+        let (answer, n) = writes(&mut h, points::AUTHORITY_AUDIT, ask);
+        assert!(n > 0, "the write ran");
         let id = p["actor"]["session_id"]
             .as_str()
             .map_or_else(|| c.credential_id().map(|i| i.to_string()), |_| None);
@@ -359,6 +401,22 @@ mod tests {
             assert_eq!(answer["allowed"], json!(true), "{credential} {answer}");
             assert_eq!(rows.len(), 1, "{rows:?}");
             assert!(rows[0].ends_with("allowed true reason -"), "{rows:?}");
+        }
+    }
+
+    /// The caller itself is revoked between the refused write and the one that records
+    /// `not_live`: it gets no answer, and nothing is recorded in its name.
+    #[test]
+    fn a_caller_revoked_before_the_second_row_gets_no_answer() {
+        for credential in [false, true] {
+            let mut h = build();
+            let (c, p) = question(&mut h, credential);
+            at_the_write(&h, points::AUTHORITY_AUDIT, &[DRV_FAR, DRV_A]);
+            let ask = |h: &mut H| h.call_at(&c, Version::V0_3, "capability.check", &p);
+            let (r, n) = writes(&mut h, points::AUTHORITY_AUDIT, ask);
+            assert_eq!(n, 2, "{credential}");
+            assert_eq!(r.code(), Some("unauthenticated"), "{credential} {r:?}");
+            assert!(audit_of(&h, "capability.checked").is_empty());
         }
     }
 }

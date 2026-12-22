@@ -1792,7 +1792,7 @@ impl PrincipalStore for MemoryStore {
             if !t.principals.contains_key(id) {
                 return Ok(None);
             }
-            let revocation = orphaned_by(t, id)?;
+            let mut revocation = orphaned_by(t, id)?;
             let mut targets = vec![*id];
             if let PrincipalRef::Operator(op) = id {
                 targets.extend(
@@ -1839,6 +1839,7 @@ impl PrincipalStore for MemoryStore {
             for w in endings {
                 if w.sessions_only {
                     end_sessions_only(t, w)?;
+                    revocation.unsettled.push(w.swarm);
                 } else {
                     commit_lifecycle_in(t, w)?;
                 }
@@ -1851,6 +1852,19 @@ impl PrincipalStore for MemoryStore {
             }
             Ok(Some(revocation))
         })
+    }
+
+    fn drivers_revoked_with(&self, id: &PrincipalRef) -> Result<Vec<DriverId>, StoreError> {
+        let all = self.read()?.principals.iter();
+        Ok(all
+            .filter_map(|(p, row)| match (p, id) {
+                (PrincipalRef::Driver(d), PrincipalRef::Driver(_)) if p == id => Some(*d),
+                (PrincipalRef::Driver(d), PrincipalRef::Operator(op)) => {
+                    (row.operator == Some(*op)).then_some(*d)
+                }
+                _ => None,
+            })
+            .collect())
     }
 
     fn node_id(&mut self, fresh: NodeId) -> Result<NodeId, StoreError> {
@@ -2150,7 +2164,7 @@ fn orphaned_by(t: &Tables, id: &PrincipalRef) -> Result<Revocation, StoreError> 
     Ok(Revocation {
         orphaned_count,
         orphaned,
-        unsettled: Vec::new(),
+        ..Revocation::default()
     })
 }
 

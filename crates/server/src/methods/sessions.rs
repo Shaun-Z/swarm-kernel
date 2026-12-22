@@ -202,38 +202,15 @@ impl<S: Store> Service<S> {
         ),
         KernelError,
     > {
-        let drivers = self.drivers_revoked_with(id)?;
+        // Already revoked drivers are included, so their sessions end too.
+        let drivers: BTreeSet<DriverId> =
+            self.store.drivers_revoked_with(id)?.into_iter().collect();
         let now = self.now();
         let (endings, stranded, woken) = self.revocation_endings(&drivers, now)?;
-        let unsettled = endings
-            .iter()
-            .filter(|w| w.sessions_only)
-            .map(|w| w.swarm)
-            .collect();
         match self.store.revoke_principal(id, now, &endings)? {
-            Some(r) => Ok((Revocation { unsettled, ..r }, drivers, stranded, woken)),
+            Some(r) => Ok((r, drivers, stranded, woken)),
             None => Err(KernelError::NotFound),
         }
-    }
-
-    /// The driver principals that revoking `id` revokes: `id` itself when it is a
-    /// driver, the drivers created under it when it is an operator. Already revoked
-    /// ones are included, so their sessions end too.
-    fn drivers_revoked_with(&self, id: &PrincipalRef) -> Result<BTreeSet<DriverId>, KernelError> {
-        Ok(self
-            .store
-            .principals()?
-            .into_iter()
-            .filter_map(|p| match (p.id, id) {
-                (PrincipalRef::Driver(d), PrincipalRef::Driver(target)) if d == *target => Some(d),
-                (PrincipalRef::Driver(d), PrincipalRef::Operator(op))
-                    if p.operator == Some(*op) =>
-                {
-                    Some(d)
-                }
-                _ => None,
-            })
-            .collect())
     }
 
     /// One lifecycle write per Swarm in which `drivers` own open sessions, each
@@ -297,15 +274,10 @@ impl<S: Store> Service<S> {
     /// not keep the principal alive everywhere else.
     fn bare_ending(swarm: SwarmId, sessions: &[SessionRecord], now: WallMs) -> LifecycleWrite {
         let mut write = LifecycleWrite::new(swarm, now, 0);
-        write.sessions_only = true;
         for s in sessions {
             Self::mark_ended(&mut write, s, SessionEndReason::Revoked);
         }
-        write.audit.push(audit(
-            "revocation.lifecycle_unsettled",
-            format!("sessions {}", sessions.len()),
-        ));
-        write
+        write.sessions_alone()
     }
 
     // ------------------------------------------------------------ helpers

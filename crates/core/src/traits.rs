@@ -546,6 +546,8 @@ pub trait ControlStore {
     /// (P3-10b3, Lead #1546; approved Lead #186), because revocation is an operator
     /// act that must end every session the principal owns in its transaction. It is
     /// bounded by those sessions; the partial index `sessions_open_by_driver` serves it.
+    /// A row that cannot be read is left out: [`PrincipalStore::revoke_principal`] ends
+    /// it (Lead #399).
     fn open_sessions_of(&self, driver: &DriverId) -> Result<Vec<SessionRecord>, StoreError>;
     // There is no whole-Swarm session read: sessions are kept per member ever bound,
     // so every read names its member or session (P3-10b3, Lead ruling #1546).
@@ -708,8 +710,14 @@ pub struct Revocation {
     /// The first [`ORPHANED_SWARMS_LISTED`] of them, by ID.
     pub orphaned: Vec<SwarmId>,
     /// Swarms whose damaged records left the lifecycle work of an ended session
-    /// unsettled (Lead #380). Filled by the service, never by a store.
+    /// unsettled (Lead #380), in order and without repeats.
     pub unsettled: Vec<SwarmId>,
+    /// How many of the ended sessions name a Swarm that cannot be read (Lead #399).
+    pub unsettled_unnamed: u64,
+    /// Some stored principal or scope cannot be read, so the orphaned Swarms may be
+    /// incomplete, and so may the drivers and observers revoked with an operator.
+    /// Always false for a driver or an observer.
+    pub incomplete: bool,
 }
 
 /// Principals and node identity (SPEC §12). Every write is one transaction with its
@@ -820,10 +828,14 @@ pub trait PrincipalStore {
     /// revoked driver's attachment records are deleted in every Swarm, and `endings`
     /// (one lifecycle write per Swarm, built by the service: the session ends, the
     /// stale resets and the strands) are committed as [`LifecycleStore::commit_lifecycle`]
-    /// would; one marked `sessions_only` applies its session ends and audit alone.
-    /// Afterwards no revoked driver may own an open session
-    /// ([`ControlStore::open_sessions_of`]); otherwise nothing is committed and the
+    /// would; one marked `sessions_only` applies its session ends and audit alone, and
+    /// so does one whose commit meets a damaged record. An open session of a revoked
+    /// driver that is left after them ends here when its row is damaged. When it can
+    /// be read, it was bound after `endings` were built: nothing is committed and the
     /// result is `Conflict`, and the caller builds `endings` again.
+    ///
+    /// Only a damaged row of a principal that is to be revoked may stop this
+    /// (SPEC §15.4 "Damaged records", Lead #399).
     ///
     /// [`LifecycleStore::commit_lifecycle`]: crate::lineage::LifecycleStore::commit_lifecycle
     fn revoke_principal(
@@ -832,6 +844,10 @@ pub trait PrincipalStore {
         at: WallMs,
         endings: &[crate::lineage::LifecycleWrite],
     ) -> Result<Option<Revocation>, StoreError>;
+    /// The driver principals that revoking `id` revokes: `id` itself when it is a
+    /// driver, the drivers created under it when it is an operator. Already revoked
+    /// ones are included. Reads no other principal's row.
+    fn drivers_revoked_with(&self, id: &PrincipalRef) -> Result<Vec<DriverId>, StoreError>;
     /// The node's persisted `node_id`, storing `fresh` the first time (SPEC §12.1).
     fn node_id(&mut self, fresh: NodeId) -> Result<NodeId, StoreError>;
 }

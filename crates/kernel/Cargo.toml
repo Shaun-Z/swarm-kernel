@@ -29,6 +29,8 @@ rustix.workspace = true
 
 [dev-dependencies]
 swarm-kernel-testkit = { path = "../testkit" }
+# The tests damage a stored ledger, as no kernel would.
+rusqlite.workspace = true
 
 [lints]
 workspace = true

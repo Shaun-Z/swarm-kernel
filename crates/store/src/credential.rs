@@ -132,7 +132,7 @@ pub(crate) fn settle_in(tx: &Connection, swarm: &SwarmId, at: WallMs) -> Result<
                 FROM policies AS p, json_each(CAST(p.policy AS TEXT), '$.members') AS m
                 WHERE p.swarm_id = ?1)
              SELECT * FROM (
-                SELECT c.credential_id, c.expires_at, CASE
+                SELECT c.rowid AS id, c.expires_at, CASE
                     WHEN NOT EXISTS (SELECT 1 FROM swarm_authority AS a
                         WHERE a.swarm_id = c.swarm_id AND a.authority = 'kernel')
                         THEN 'authority_left'
@@ -151,32 +151,68 @@ pub(crate) fn settle_in(tx: &Connection, swarm: &SwarmId, at: WallMs) -> Result<
     )
 }
 
-/// [`settle_in`] for the revocation of a principal: only what a revocation can end,
-/// the credentials of a revoked issuer and those of a session that ended. It reads
-/// neither the policy nor the authority nor the lineage, so a damaged row of one
-/// Swarm never keeps a principal alive (SPEC §12.2 "Revocation still always
-/// succeeds"). A credential that rests on such a row stays `live` here and is refused
-/// at every request.
+/// [`settle_in`] for the revocation of `targets`, whose sessions ended in
+/// `swarms`: only what a revocation can end, the credentials of a revoked issuer and
+/// those of a session that ended. It reads neither the policy nor the authority nor the
+/// lineage, so a damaged row of one Swarm never keeps a principal alive (SPEC §12.2
+/// "Revocation still always succeeds"). A credential that rests on such a row stays
+/// `live` here and is refused at every request.
+///
+/// It looks at every Swarm where a target issued a live credential or owned the session
+/// of one, and compares the stored names as they are, so a name that cannot be read
+/// stops nothing (Lead #399). In those Swarms a credential whose own session or issuer
+/// has no readable record ends too, whoever issued it.
 pub(crate) fn settle_revoked_in(
     tx: &Connection,
-    swarm: &SwarmId,
+    targets: &[PrincipalRef],
+    swarms: &BTreeSet<SwarmId>,
     at: WallMs,
 ) -> Result<(), StoreError> {
-    settle_by(
-        tx,
-        swarm,
-        at,
-        &format!(
-            "SELECT * FROM (
-                SELECT c.credential_id, c.expires_at, CASE
+    // IDs hold letters, digits and `_` only, so they need no escaping.
+    fn json<T: std::fmt::Display>(ids: impl IntoIterator<Item = T>) -> String {
+        let quoted: Vec<String> = ids.into_iter().map(|id| format!("\"{id}\"")).collect();
+        format!("[{}]", quoted.join(","))
+    }
+    let (targets, swarms) = (json(targets), json(swarms));
+    let mut stmt = tx
+        .prepare(&format!(
+            "WITH targets AS MATERIALIZED (SELECT value FROM json_each(?1)),
+             touched AS MATERIALIZED (
+                SELECT value AS swarm FROM json_each(?2)
+                UNION SELECT swarm_id FROM credentials
+                    WHERE state = 'live' AND issued_by IN targets
+                UNION SELECT l.swarm_id FROM credentials AS l
+                    CROSS JOIN sessions AS o ON o.session_id = l.session_id
+                    WHERE l.state = 'live' AND o.driver IN targets)
+             SELECT * FROM (
+                SELECT c.rowid AS id, c.expires_at, CASE
                     {ISSUER_REVOKED}
                     {SESSION_ENDED}
-                    END AS cause
+                    END AS cause, c.swarm_id
                 FROM credentials AS c
-                WHERE c.swarm_id = ?1 AND c.state = 'live')
+                WHERE c.swarm_id IN touched AND c.state = 'live')
              WHERE cause IS NOT NULL"
-        ),
-    )
+        ))
+        .map_err(|e| sql_err(&e))?;
+    let mut ended: BTreeMap<Option<SwarmId>, Vec<Ended>> = BTreeMap::new();
+    let mut rows = stmt.query([targets, swarms]).map_err(|e| sql_err(&e))?;
+    while let Some(r) = rows.next().map_err(|e| sql_err(&e))? {
+        let swarm = r.get::<_, String>(3).ok().and_then(|s| s.parse().ok());
+        let row = ended_row(r).map_err(|e| sql_err(&e))?;
+        ended.entry(swarm).or_default().push(row);
+    }
+    drop(rows);
+    for (swarm, rows) in ended {
+        mark_ended(tx, swarm.as_ref(), at, rows)?;
+    }
+    Ok(())
+}
+
+/// A live credential that ends: its row, `expires_at` and cause.
+type Ended = (i64, i64, String);
+
+fn ended_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Ended> {
+    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
 }
 
 /// An issuer without a record is uncertain, so it counts as gone (SPEC §15.3).
@@ -188,8 +224,7 @@ const SESSION_ENDED: &str = "WHEN NOT EXISTS (SELECT 1 FROM sessions AS s
           AND s.epoch = c.epoch AND s.ended_at IS NULL AND s.replaced_at IS NULL)
     THEN 'session_ended'";
 
-/// Marks the live credentials of `swarm` that `query` (`credential_id`, `expires_at`,
-/// cause) selects.
+/// Marks the live credentials of `swarm` that `query` (row, `expires_at`, cause) selects.
 fn settle_by(tx: &Connection, swarm: &SwarmId, at: WallMs, query: &str) -> Result<(), StoreError> {
     let swarm_key = swarm.to_string();
     let any: bool = tx
@@ -204,17 +239,22 @@ fn settle_by(tx: &Connection, swarm: &SwarmId, at: WallMs, query: &str) -> Resul
     }
     let mut stmt = tx.prepare(query).map_err(|e| sql_err(&e))?;
     let ended = stmt
-        .query_map([&swarm_key], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, i64>(1)?,
-                r.get::<_, String>(2)?,
-            ))
-        })
+        .query_map([&swarm_key], ended_row)
         .map_err(|e| sql_err(&e))?
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| sql_err(&e))?;
     drop(stmt);
+    mark_ended(tx, Some(swarm), at, ended)
+}
+
+/// Ends the credentials `ended`, all of `swarm` (`None`: it cannot be read), with one
+/// audit event for all of them.
+fn mark_ended(
+    tx: &Connection,
+    swarm: Option<&SwarmId>,
+    at: WallMs,
+    ended: Vec<Ended>,
+) -> Result<(), StoreError> {
     let mut counts: BTreeMap<&'static str, u64> = BTreeMap::new();
     for (id, expires_at, cause) in ended {
         let cause = EndCause::parse(&cause).ok_or_else(corrupt)?;
@@ -228,7 +268,7 @@ fn settle_by(tx: &Connection, swarm: &SwarmId, at: WallMs, query: &str) -> Resul
         let changed = tx
             .execute(
                 "UPDATE credentials SET state = ?2, state_at = ?3, end_cause = ?4
-                 WHERE credential_id = ?1 AND state = 'live'",
+                 WHERE rowid = ?1 AND state = 'live'",
                 params![id, state, int(at.0)?, stored],
             )
             .map_err(|e| sql_err(&e))?;
@@ -241,34 +281,12 @@ fn settle_by(tx: &Connection, swarm: &SwarmId, at: WallMs, query: &str) -> Resul
     if let Some(event) = ended_event(&counts) {
         let ctx = AuditCtx {
             at,
-            swarm: Some(swarm),
+            swarm,
             delivery: None,
         };
         push_audit(tx, ctx, &event)?;
     }
     Ok(())
-}
-
-/// The Swarms with a live credential issued by one of `issuers` (stored names).
-pub(crate) fn swarms_of_issuers_in(
-    tx: &Connection,
-    issuers: &[String],
-) -> Result<BTreeSet<SwarmId>, StoreError> {
-    let mut stmt = tx
-        .prepare(
-            "SELECT DISTINCT swarm_id FROM credentials WHERE state = 'live' AND issued_by = ?1",
-        )
-        .map_err(|e| sql_err(&e))?;
-    let mut out = BTreeSet::new();
-    for issuer in issuers {
-        let rows = stmt
-            .query_map([issuer], |r| r.get::<_, String>(0))
-            .map_err(|e| sql_err(&e))?;
-        for row in rows {
-            out.insert(parse(&row.map_err(|e| sql_err(&e))?)?);
-        }
-    }
-    Ok(out)
 }
 
 /// Whether the credential works at the time of the read, apart from expiry, which

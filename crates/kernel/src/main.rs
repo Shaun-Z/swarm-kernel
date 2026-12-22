@@ -90,7 +90,15 @@ fn run(inv: Invocation) -> Result<(), String> {
             // Through the service, so every session a revoked driver owns ends in the
             // revocation's transaction (SPEC §15.4 "Revoking a driver principal").
             // While the kernel runs, its timer ends the attachments in memory.
-            let mut service = service_over(store, Config::new(NodeId::from_u128(0)))?;
+            // Without the start scan: no damaged delivery or Swarm stops a revocation
+            // (SPEC §15.4 "Damaged records").
+            let mut service = Service::without_leases(
+                store,
+                Arc::new(os::SystemClock::new()),
+                Arc::new(os::OsRandom),
+                Arc::new(NoFaults),
+                Config::new(NodeId::from_u128(0)),
+            );
             let (done, _) = service.revoke_principal(&id).map_err(|e| match e {
                 KernelError::NotFound => admin(AdminError::NotFound),
                 KernelError::Conflict(_) => {
@@ -119,6 +127,22 @@ fn run(inv: Invocation) -> Result<(), String> {
                     std::io::stderr(),
                     "swarm-kernel: the records of {swarm} are damaged. The sessions there have \
                      ended, but their open deliveries and lifecycle intents were not settled."
+                );
+            }
+            if done.unsettled_unnamed > 0 {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "swarm-kernel: {} ended session(s) belong to a Swarm that cannot be read. \
+                     Their open deliveries and lifecycle intents were not settled.",
+                    done.unsettled_unnamed
+                );
+            }
+            if done.incomplete {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "swarm-kernel: some stored principals or scopes cannot be read, so the \
+                     orphaned Swarms listed may be incomplete, and a driver or observer of this \
+                     operator may be left. Check `principal list`."
                 );
             }
             // The way back, for the human who just did this (SPEC §12.2, §12.6).

@@ -523,7 +523,7 @@ macro_rules! service_tests {
         scope(store, a, total);
         scope(store, b, total);
         assert_eq!(revoke_principal(store, &a, at).unwrap(), none);
-        let last = Revocation { orphaned_count: 1, orphaned: vec![swarm(total)], unsettled: Vec::new() };
+        let last = Revocation { orphaned_count: 1, orphaned: vec![swarm(total)], ..Revocation::default() };
         assert_eq!(revoke_principal(store, &b, at).unwrap(), last);
     }
 

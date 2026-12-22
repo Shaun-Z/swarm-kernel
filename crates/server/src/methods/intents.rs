@@ -1017,8 +1017,9 @@ impl<S: Store> Service<S> {
     /// Whether `caller` may lease the `pending` intent `i` (SPEC §15.8 routing): the
     /// pin rule, then by kind. `archive` goes only to the owner of the session it
     /// names; `reset` only to the expected session's owner while that owner is a live
-    /// principal and the kinds match, and never once that session stopped being current; `cleanup` only where its pin says; `create` and
-    /// the extension's kinds to any attachment that declared the kind.
+    /// principal and the kinds match, and never once that session stopped being
+    /// current; `cleanup` only where its pin says; `create` and the extension's kinds
+    /// to any attachment that declared the kind.
     pub(crate) fn may_lease_intent(
         &self,
         caller: &Caller,

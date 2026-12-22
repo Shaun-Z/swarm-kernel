@@ -393,6 +393,7 @@ version = "0.1.0"
 dependencies = [
  "argon2",
  "getrandom",
+ "rusqlite",
  "rustix",
  "serde_json",
  "sha2",
