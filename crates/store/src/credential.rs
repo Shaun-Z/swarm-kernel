@@ -118,8 +118,79 @@ fn issuer_live_in(c: &Connection, who: &PrincipalRef) -> Result<bool, StoreError
 /// "Revocation"). Every transaction that can end a session, a member, an issuer or a
 /// Swarm's `kernel` authority calls this once, after its last such write. It reads
 /// the resulting state instead of being told what ended, so no caller can name too
-/// little; what still holds is left alone.
+/// little; what still holds is left alone. `principal revoke` uses
+/// [`settle_revoked_in`] instead.
 pub(crate) fn settle_in(tx: &Connection, swarm: &SwarmId, at: WallMs) -> Result<(), StoreError> {
+    // The first cause in the order of `EndCause` wins.
+    settle_by(
+        tx,
+        swarm,
+        at,
+        &format!(
+            "WITH configured AS MATERIALIZED (
+                SELECT json_extract(m.value, '$.member_id') AS member
+                FROM policies AS p, json_each(CAST(p.policy AS TEXT), '$.members') AS m
+                WHERE p.swarm_id = ?1)
+             SELECT * FROM (
+                SELECT c.credential_id, c.expires_at, CASE
+                    WHEN NOT EXISTS (SELECT 1 FROM swarm_authority AS a
+                        WHERE a.swarm_id = c.swarm_id AND a.authority = 'kernel')
+                        THEN 'authority_left'
+                    {ISSUER_REVOKED}
+                    WHEN c.member NOT IN (SELECT member FROM configured WHERE member IS NOT NULL)
+                        AND NOT EXISTS (SELECT 1 FROM lineage AS l
+                            WHERE l.swarm_id = c.swarm_id AND l.member_id = c.member
+                              AND l.state = 'active' AND l.activated_epoch <= c.epoch)
+                        THEN 'member_ended'
+                    {SESSION_ENDED}
+                    END AS cause
+                FROM credentials AS c
+                WHERE c.swarm_id = ?1 AND c.state = 'live')
+             WHERE cause IS NOT NULL"
+        ),
+    )
+}
+
+/// [`settle_in`] for the revocation of a principal: only what a revocation can end,
+/// the credentials of a revoked issuer and those of a session that ended. It reads
+/// neither the policy nor the authority nor the lineage, so a damaged row of one
+/// Swarm never keeps a principal alive (SPEC §12.2 "Revocation still always
+/// succeeds"). A credential that rests on such a row stays `live` here and is refused
+/// at every request.
+pub(crate) fn settle_revoked_in(
+    tx: &Connection,
+    swarm: &SwarmId,
+    at: WallMs,
+) -> Result<(), StoreError> {
+    settle_by(
+        tx,
+        swarm,
+        at,
+        &format!(
+            "SELECT * FROM (
+                SELECT c.credential_id, c.expires_at, CASE
+                    {ISSUER_REVOKED}
+                    {SESSION_ENDED}
+                    END AS cause
+                FROM credentials AS c
+                WHERE c.swarm_id = ?1 AND c.state = 'live')
+             WHERE cause IS NOT NULL"
+        ),
+    )
+}
+
+/// An issuer without a record is uncertain, so it counts as gone (SPEC §15.3).
+const ISSUER_REVOKED: &str = "WHEN NOT EXISTS (SELECT 1 FROM principals AS p
+        WHERE p.principal_id = c.issued_by AND p.revoked = 0)
+    THEN 'issuer_revoked'";
+const SESSION_ENDED: &str = "WHEN NOT EXISTS (SELECT 1 FROM sessions AS s
+        WHERE s.session_id = c.session_id AND s.swarm_id = c.swarm_id
+          AND s.epoch = c.epoch AND s.ended_at IS NULL AND s.replaced_at IS NULL)
+    THEN 'session_ended'";
+
+/// Marks the live credentials of `swarm` that `query` (`credential_id`, `expires_at`,
+/// cause) selects.
+fn settle_by(tx: &Connection, swarm: &SwarmId, at: WallMs, query: &str) -> Result<(), StoreError> {
     let swarm_key = swarm.to_string();
     let any: bool = tx
         .query_row(
@@ -131,37 +202,7 @@ pub(crate) fn settle_in(tx: &Connection, swarm: &SwarmId, at: WallMs) -> Result<
     if !any {
         return Ok(());
     }
-    // The first cause in the order of `EndCause` wins.
-    let mut stmt = tx
-        .prepare(
-            "WITH configured AS MATERIALIZED (
-                SELECT json_extract(m.value, '$.member_id') AS member
-                FROM policies AS p, json_each(CAST(p.policy AS TEXT), '$.members') AS m
-                WHERE p.swarm_id = ?1)
-             SELECT * FROM (
-                SELECT c.credential_id, c.expires_at, CASE
-                    WHEN NOT EXISTS (SELECT 1 FROM swarm_authority AS a
-                        WHERE a.swarm_id = c.swarm_id AND a.authority = 'kernel')
-                        THEN 'authority_left'
-                    WHEN NOT EXISTS (SELECT 1 FROM principals AS p
-                        WHERE p.principal_id = c.issued_by AND p.revoked = 0)
-                        THEN 'issuer_revoked'
-                    WHEN c.member NOT IN (SELECT member FROM configured WHERE member IS NOT NULL)
-                        AND NOT EXISTS (SELECT 1 FROM lineage AS l
-                            WHERE l.swarm_id = c.swarm_id AND l.member_id = c.member
-                              AND l.state = 'active' AND l.activated_epoch <= c.epoch)
-                        THEN 'member_ended'
-                    WHEN NOT EXISTS (SELECT 1 FROM sessions AS s
-                        WHERE s.session_id = c.session_id AND s.swarm_id = c.swarm_id
-                          AND s.epoch = c.epoch
-                          AND s.ended_at IS NULL AND s.replaced_at IS NULL)
-                        THEN 'session_ended'
-                    END AS cause
-                FROM credentials AS c
-                WHERE c.swarm_id = ?1 AND c.state = 'live')
-             WHERE cause IS NOT NULL",
-        )
-        .map_err(|e| sql_err(&e))?;
+    let mut stmt = tx.prepare(query).map_err(|e| sql_err(&e))?;
     let ended = stmt
         .query_map([&swarm_key], |r| {
             Ok((

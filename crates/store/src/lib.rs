@@ -2419,7 +2419,7 @@ impl PrincipalStore for SqliteStore {
                 swarms.insert(w.swarm);
             }
             for swarm in &swarms {
-                credential::settle_in(tx, swarm, at)?;
+                credential::settle_revoked_in(tx, swarm, at)?;
             }
             for d in &drivers {
                 if !open_sessions_in(tx, d)?.is_empty() {

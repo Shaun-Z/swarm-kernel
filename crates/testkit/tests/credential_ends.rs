@@ -495,6 +495,68 @@ mod tests {
         assert!(works(&h, 1));
     }
 
+    /// The Swarm's policy row is not JSON (a damaged ledger).
+    fn damage_policy<S: FixtureStore>(h: &mut Harness<S>) {
+        let old = h
+            .service
+            .store()
+            .policy(&swarm())
+            .expect("read")
+            .expect("policy");
+        let bad = PolicyRecord {
+            policy: b"{".to_vec(),
+            ..old
+        };
+        h.service.store_mut().seed_policy(bad).expect("damaged");
+    }
+
+    /// SPEC §12.2: a revocation always succeeds. A damaged policy or authority row
+    /// keeps no issuer alive, and does not mark what the revocation did not end; that
+    /// credential is refused while the row is damaged.
+    fn damaged_revocation<S: FixtureStore>() {
+        for policy in [true, false] {
+            let mut h = harness::<S>();
+            issue(&mut h, 1, "alice", ALICE, DRV_B);
+            issue(&mut h, 2, "lead", LEAD, DRV_A);
+            if policy {
+                damage_policy(&mut h);
+            } else {
+                h.service
+                    .store_mut()
+                    .corrupt_authority(&swarm())
+                    .expect("damaged");
+            }
+            let r = h.service.revoke_principal(&driver(DRV_B));
+            assert!(r.is_ok(), "policy {policy}: {r:?}");
+            assert_eq!(state(&h, 1), ended(NOW, EndCause::IssuerRevoked));
+            assert_eq!(state(&h, 2), CredentialState::Live, "policy {policy}");
+            assert!(!works(&h, 2), "policy {policy}");
+            assert_eq!(events(&h), vec!["issuer_revoked 1".to_owned()]);
+        }
+    }
+
+    /// Every other event still refuses to decide on a policy it cannot read.
+    fn damaged_bind<S: FixtureStore>() {
+        let mut h = harness::<S>();
+        issue(&mut h, 1, "alice", ALICE, DRV_A);
+        damage_policy(&mut h);
+        let next = session("sess_7123456789ABCDEFGHJKMNPQRS", "alice", 2);
+        let r = h.service.store_mut().bind_session(next, operation(1));
+        assert!(r.is_err(), "{r:?}");
+        assert_eq!(state(&h, 1), CredentialState::Live);
+        assert!(events(&h).is_empty());
+    }
+
+    #[test]
+    fn a_damaged_row_never_blocks_a_revocation() {
+        both!(damaged_revocation);
+    }
+
+    #[test]
+    fn a_bind_still_fails_on_an_unreadable_policy() {
+        both!(damaged_bind);
+    }
+
     #[test]
     fn a_session_that_ends_marks_its_credentials() {
         both!(sessions);
