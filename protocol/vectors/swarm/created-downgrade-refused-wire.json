@@ -1,0 +1,133 @@
+{
+  "id": "created-downgrade-refused-wire",
+  "spec_section": "15.12, 15.14",
+  "applies_to": "kernel",
+  "description": "SPEC \u00a715.12, \u00a715.14 item 13 created-downgrade-refused-wire \u2014 a wire switch toward native, hand-back consume, and manifest read on a created Swarm are refused conflict/not_extension_swarm before passphrase, replay or effect; nothing changes.",
+  "input": {
+    "fixture": {
+      "clock": {
+        "now_utc_ms": 1700000000000
+      },
+      "policy": {
+        "format": 2,
+        "roles": [
+          {
+            "role_id": "worker",
+            "grants": [
+              {
+                "capability": "team.message",
+                "scope": "*"
+              }
+            ]
+          }
+        ],
+        "members": [
+          {
+            "member_id": "lead",
+            "role_id": "worker",
+            "pool": "p1"
+          }
+        ],
+        "concurrency": {
+          "pools": {
+            "p1": 4
+          },
+          "expiry_minutes": 30
+        }
+      },
+      "policy_revision": 1,
+      "authority": {
+        "swarm_0123456789ABCDEFGHJKMNPQRS": {
+          "origin": "created",
+          "created_title": "A team",
+          "created_placement": "proj-1"
+        }
+      },
+      "principals": {
+        "operator": {
+          "kind": "operator",
+          "id": "op_0123456789ABCDEFGHJKMNPQRS",
+          "scopes": [
+            "swarm_0123456789ABCDEFGHJKMNPQRS"
+          ]
+        }
+      },
+      "passphrases": [
+        "operator"
+      ]
+    },
+    "steps": [
+      {
+        "name": "begin_native",
+        "caller": "operator",
+        "method": "swarm.mode.begin",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "operation_id": "op-b",
+          "to": "native",
+          "native_mode": "off",
+          "expected_mode_revision": 0,
+          "expected_policy_revision": 1,
+          "expected_lineage_revision": 0,
+          "expected_placement_revision": 1,
+          "expected_driver_epoch": 0,
+          "drain_timeout_ms": 60000,
+          "host": {
+            "control_revision": 7,
+            "worker_ref": "worker-1",
+            "barrier": {
+              "closed_at_ms": 1700000000000,
+              "workers_quiesced": true
+            }
+          }
+        }
+      },
+      {
+        "name": "handback_consume",
+        "caller": "operator",
+        "method": "swarm.handback.consume",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "handback_id": "hbk_0123456789ABCDEFGHJKMNPQRS",
+          "handback_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "consumer_operation_id": "op-c"
+        }
+      },
+      {
+        "name": "manifest",
+        "caller": "operator",
+        "method": "swarm.mode.manifest",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+          "transition_id": "trn_0123456789ABCDEFGHJKMNPQRS"
+        }
+      }
+    ]
+  },
+  "expected": {
+    "step_expectations": [
+      {
+        "name": "begin_native",
+        "error_code": "conflict",
+        "error_reason": "not_extension_swarm",
+        "writes_nothing": true
+      },
+      {
+        "name": "handback_consume",
+        "error_code": "conflict",
+        "error_reason": "not_extension_swarm",
+        "writes_nothing": true
+      },
+      {
+        "name": "manifest",
+        "error_code": "conflict",
+        "error_reason": "not_extension_swarm",
+        "writes_nothing": true
+      }
+    ],
+    "origins": {
+      "swarm_0123456789ABCDEFGHJKMNPQRS": "created"
+    },
+    "swarm_count": 1
+  }
+}

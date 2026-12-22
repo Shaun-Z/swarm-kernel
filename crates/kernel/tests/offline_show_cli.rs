@@ -17,7 +17,9 @@ mod tests {
 
     use serde_json::{Value, json};
     use swarm_kernel::home::{self, Lock, LockState};
-    use swarm_kernel_core::authority::{Authority, AuthorityRecord, HandbackPart};
+    use swarm_kernel_core::authority::{
+        Authority, AuthorityRecord, CreatedRegistration, HandbackPart,
+    };
     use swarm_kernel_core::error::KernelError;
     use swarm_kernel_core::ids::{HandbackId, NodeId, SwarmId};
     use swarm_kernel_core::operator::{OperatorStore, PassphraseRecord};
@@ -937,5 +939,44 @@ mod tests {
             serde_json::from_slice::<Value>(&all).unwrap();
             drop(home.lock());
         }
+    }
+
+    /// SPEC §15.12, §15.14 item 13 `created-receipt-unknown`: a created Swarm
+    /// never had a hand-back record, so `swarm receipt show` and
+    /// `swarm receipt consume` answer exactly as for an unknown receipt, and
+    /// neither command changes the ledger.
+    #[test]
+    fn a_created_swarm_answers_receipts_as_unknown() {
+        let unknown_record = json!({
+            "handback": {"header": {
+                "handback_id": UNKNOWN_RECORD, "operation_id": "op-d"
+            }},
+            "handback_digest": format!("sha256:{}", "aa".repeat(32))
+        });
+        let (h, _, _) = downgraded();
+        let regular = Home::stopped(&h);
+        let regular_show = regular
+            .receipt(UNKNOWN_RECORD)
+            .refused("not_found")
+            .to_owned();
+        let regular_consume = regular.consume(&unknown_record, "c-1");
+        let regular_consume = regular_consume.refused("not_found").to_owned();
+
+        let mut h = harness(&fixture());
+        change(h.service.store_mut(), |r| {
+            let at = r.registered_at;
+            *r = AuthorityRecord::created(r.swarm, at, CreatedRegistration::default());
+        });
+        let created = Home::stopped(&h);
+        let created_show = created
+            .receipt(UNKNOWN_RECORD)
+            .refused("not_found")
+            .to_owned();
+        assert_eq!(created_show, regular_show, "receipt show differs");
+        let before = created.bytes();
+        let created_consume = created.consume(&unknown_record, "c-1");
+        let created_consume = created_consume.refused("not_found").to_owned();
+        assert_eq!(created_consume, regular_consume, "receipt consume differs");
+        assert!(created.bytes() == before, "the ledger changed");
     }
 }

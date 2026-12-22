@@ -514,12 +514,27 @@ impl<S: Store> Service<S> {
         let Some(existing) = self.store.swarm_by_key(p.locator.as_str(), &p.team_id.0)? else {
             return Ok(());
         };
-        if self.in_scope(caller, &existing.swarm_id).is_err()
-            || !self.authority_of(&existing.swarm_id)?.is_created()
-        {
+        match self.registrable(caller, &existing.swarm_id) {
+            Err(KernelError::NotFound) => Ok(()),
+            other => other,
+        }
+    }
+
+    /// Whether `swarm.register` may answer with the existing Swarm on its natural
+    /// key: `not_found` outside the caller's scopes, and for a created Swarm
+    /// `conflict` / `not_extension_swarm` (`forbidden` in a lower session, as for
+    /// every `kernel` Swarm, §14.1). The gate and the method itself both decide
+    /// here, so a register that loses the key to a concurrent `swarm.create` gets
+    /// the answer the gate would have given (Lead #334 B1).
+    pub(crate) fn registrable(
+        &self,
+        caller: &Caller,
+        existing: &SwarmId,
+    ) -> Result<(), KernelError> {
+        self.in_scope(caller, existing)?;
+        if !self.authority_of(existing)?.is_created() {
             return Ok(());
         }
-        // A lower session gets `forbidden`, as for every `kernel` Swarm (§14.1).
         if caller.version < Version::V0_3 {
             return Err(KernelError::Forbidden);
         }

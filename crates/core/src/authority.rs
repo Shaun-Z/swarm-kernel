@@ -671,6 +671,7 @@ impl AuthorityRecord {
             // Kernel from birth and never switched: no switch, no Paseo refs.
             SwarmOrigin::Created(c) => {
                 self.authority == Authority::Kernel
+                    && self.native_mode == NativeMode::Off
                     && self.mode_revision == 0
                     && self.transition.is_none()
                     && self.placement.is_none()
