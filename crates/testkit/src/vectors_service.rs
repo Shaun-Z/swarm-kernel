@@ -33,6 +33,8 @@ pub(crate) fn run<S: FixtureStore>(v: &Vector) -> Option<R> {
         "policy-policy-commit-validation-errors" => policy_validation_errors::<S>,
         "policy-policy-delegation-ancestor-chain-and-parent-exception" => delegation::<S>,
         "policy-policy-grants-omitted-vs-empty" => grants_omitted_vs_empty::<S>,
+        "policy-v04-format-2-validation-errors" => policy_validation_errors::<S>,
+        "policy-v04-contact-members-invalid" => policy_validation_errors::<S>,
         "message-send-valid-admit-and-seq" => send_valid::<S>,
         "message-send-stale-or-unknown-session-and-self-send" => send_session_checks::<S>,
         "message-send-queue-backpressure-busy" => send_busy::<S>,

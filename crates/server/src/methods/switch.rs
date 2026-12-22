@@ -630,7 +630,15 @@ impl<S: Store> Service<S> {
                 member_id: (*id).clone(),
                 generation: next,
                 parent,
-                provider: m.provider.0.clone(),
+                // A lineage generation always has a pool: format 1's provider, or
+                // format 2's pool (a format-2 member without one cannot be imported).
+                pool: m
+                    .provider
+                    .as_ref()
+                    .or(m.pool.as_ref())
+                    .ok_or_else(|| invalid("an imported member has no pool"))?
+                    .0
+                    .clone(),
                 grants_json: role_grants_json(&policy, &m.role_id.0)?,
                 depth: depths.get(*id).copied().ok_or(KernelError::Internal)?,
                 state: LineageState::Admitted,

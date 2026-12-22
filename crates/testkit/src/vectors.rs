@@ -159,6 +159,22 @@ pub fn run_with<S: crate::backend::FixtureStore>(vector: &Vector) -> Verdict {
         "version" | "authority" | "operator" | "member" | "intent" | "availability" => {
             crate::vectors_authority::run::<S>(vector)
         }
+        // Protocol 0.4 policy step vectors (SPEC §15.6, §15.7; H1-1) use the 0.3 step
+        // runner: their methods (`driver.attach`, `capability.check`) need 0.3.
+        "policy" if vector.id.starts_with("policy-v04-") && vector.input.get("steps").is_some() => {
+            crate::vectors_authority::run::<S>(vector)
+        }
+        "policy" if vector.id.starts_with("policy-v04-") => {
+            match crate::vectors_policy::run::<S>(vector) {
+                Some(r) => r,
+                None => crate::vectors_service::run::<S>(vector).unwrap_or_else(|| {
+                    Err(format!(
+                        "{}: no adapter for this 0.4 policy vector",
+                        vector.id
+                    ))
+                }),
+            }
+        }
         "driver" if single_delivery_cases(&vector.input) => run_driver_cases(vector),
         "policy" | "message" | "driver" => match crate::vectors_service::run::<S>(vector) {
             Some(r) => r,

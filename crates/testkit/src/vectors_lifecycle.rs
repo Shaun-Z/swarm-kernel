@@ -128,7 +128,7 @@ pub(crate) fn seed<S: FixtureStore>(h: &mut Harness<S>, fixture: &Value) -> R {
             member_id: parse(text(m, "member_id")?)?,
             generation: opt_u64(m, "generation").unwrap_or(1),
             parent: parse(text(m, "parent_member_id")?)?,
-            provider: parse(text(m, "provider")?)?,
+            pool: parse(text(m, "provider")?)?,
             // `"grants": null` is a member on the default rules (an imported Role
             // without grants); an absent key stays the explicit empty list.
             grants_json: if m.get("grants").is_some_and(Value::is_null) {
@@ -184,7 +184,7 @@ pub(crate) fn seed<S: FixtureStore>(h: &mut Harness<S>, fixture: &Value) -> R {
             swarm,
             parent: parse(text(p, "parent_member_id")?)?,
             member_id: parse(text(p, "member_id")?)?,
-            provider: parse(text(p, "provider")?)?,
+            pool: parse(text(p, "provider")?)?,
             grants_json: grants_json(p)?,
             depth: opt_u64(p, "depth")
                 .unwrap_or(1)

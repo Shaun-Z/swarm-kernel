@@ -25,7 +25,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
-use swarm_kernel_core::ids::{MemberId, ProviderId, RoleId};
+use swarm_kernel_core::ids::{MemberId, PoolId, RoleId};
 use swarm_kernel_core::policy::{Member, MemberOrigin, Policy, Role};
 use swarm_kernel_core::shadow::{CapturePoint, LineageRow};
 use swarm_kernel_proto::shadow::{
@@ -232,7 +232,7 @@ impl Overlay {
                     let (Ok(id), Ok(parent), Ok(provider)) = (
                         MemberId::parse(member),
                         MemberId::parse(parent),
-                        ProviderId::parse(&provider),
+                        PoolId::parse(&provider),
                     ) else {
                         continue;
                     };
@@ -264,7 +264,7 @@ impl Overlay {
                         Member {
                             id,
                             role,
-                            provider,
+                            pool: Some(provider),
                             origin: MemberOrigin::Generated {
                                 parent: Some(parent),
                             },
@@ -448,11 +448,12 @@ mod tests {
                 "worker"
             })
             .unwrap(),
-            provider: ProviderId::parse("codex").unwrap(),
+            pool: Some(PoolId::parse("codex").unwrap()),
             origin,
         };
         Policy::new(PolicyParts {
-            orchestrator: id("lead"),
+            format: swarm_kernel_core::policy::PolicyFormat::V1,
+            orchestrator: Some(id("lead")),
             roles: vec![
                 role("orchestrator", Some(vec![Grant::SwarmSpawn])),
                 role("worker", None),
@@ -469,10 +470,11 @@ mod tests {
                 ),
             ],
             concurrency: Concurrency {
-                per_provider: BTreeMap::new(),
+                pools: BTreeMap::new(),
                 expiry_minutes: 30,
             },
             spawn_policy: None,
+            contact_members: vec![],
         })
         .unwrap()
     }

@@ -184,9 +184,10 @@ name_id!(RoleId, is_valid_name);
 name_id!(TeamId, is_valid_name);
 name_id!(ThreadId, is_valid_name);
 name_id!(
-    /// `^[a-z][a-z0-9_-]{0,63}$`, as the plugin's concurrency policy keys.
-    ProviderId,
-    is_valid_provider
+    /// `^[a-z][a-z0-9_-]{0,63}$`: a concurrency pool (SPEC §15.6). The kernel does not
+    /// know whether a pool stands for a harness, an account or a model.
+    PoolId,
+    is_valid_pool
 );
 name_id!(
     /// 1–128 printable ASCII characters (0x20–0x7E), scoped to (swarm, sender member).
@@ -208,7 +209,7 @@ name_id!(
     is_valid_key
 );
 
-fn is_valid_provider(text: &str) -> bool {
+fn is_valid_pool(text: &str) -> bool {
     let bytes = text.as_bytes();
     match bytes.split_first() {
         Some((first, rest)) => {
@@ -324,9 +325,9 @@ mod tests {
 
     #[test]
     fn providers_and_keys() {
-        assert!(ProviderId::parse("claude").is_ok());
-        assert!(ProviderId::parse("Claude").is_err());
-        assert!(ProviderId::parse("1x").is_err());
+        assert!(PoolId::parse("claude").is_ok());
+        assert!(PoolId::parse("Claude").is_err());
+        assert!(PoolId::parse("1x").is_err());
         assert!(IdempotencyKey::parse("a b~").is_ok());
         assert!(IdempotencyKey::parse("").is_err());
         assert!(IdempotencyKey::parse("a\tb").is_err());

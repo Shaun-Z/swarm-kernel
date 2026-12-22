@@ -12,7 +12,7 @@ use std::fmt;
 use crate::authority::{AuthMethod, Placement};
 use crate::authz::{Entry, Membership};
 use crate::ids::{
-    IntentId, MemberId, NodeId, OperatorId, ProposalId, ProviderId, ReplayKey, SessionId, SwarmId,
+    IntentId, MemberId, NodeId, OperatorId, PoolId, ProposalId, ReplayKey, SessionId, SwarmId,
 };
 use crate::operator::GrantId;
 use crate::policy::{Grant, Policy};
@@ -133,12 +133,14 @@ wire_enum!(
 );
 
 wire_enum!(
-    /// Why a spawn is outside `spawn_policy` (§14.5), in wire order.
+    /// Why a spawn is outside `spawn_policy` (§14.5), in wire order. `Pool`: the
+    /// child's pool is not in `allowed_pools`; its 0.3 wire name is `provider`, which
+    /// 0.4 renames `pool` (SPEC §15.11) with the 0.4 wire (H1-6).
     SpawnReason {
         Disabled => "disabled",
         Count => "count",
         Depth => "depth",
-        Provider => "provider",
+        Pool => "provider",
         Rate => "rate",
     }
 );
@@ -283,7 +285,7 @@ pub struct LineageMember {
     pub member_id: MemberId,
     pub generation: u64,
     pub parent: MemberId,
-    pub provider: ProviderId,
+    pub pool: PoolId,
     /// Canonical JSON array of the wire grants (policy grant format). `None` means
     /// the default rules (a member imported from a Role without `grants`); spawned
     /// members always carry an explicit list.
@@ -328,7 +330,7 @@ pub struct Proposal {
     pub swarm: SwarmId,
     pub parent: MemberId,
     pub member_id: MemberId,
-    pub provider: ProviderId,
+    pub pool: PoolId,
     pub grants_json: Vec<u8>,
     pub depth: u32,
     pub request_digest: [u8; 32],
@@ -350,14 +352,14 @@ impl Proposal {
     pub fn same_request(
         &self,
         parent: &MemberId,
-        provider: &ProviderId,
+        pool: &PoolId,
         grants_json: &[u8],
         request_digest: &[u8; 32],
         launch: &LaunchDigests,
         replay_key: &ReplayKey,
     ) -> bool {
         &self.parent == parent
-            && &self.provider == provider
+            && &self.pool == pool
             && self.grants_json == grants_json
             && &self.request_digest == request_digest
             && &self.launch == launch
@@ -440,7 +442,7 @@ pub struct SpawnPolicy {
     pub auto_approve: bool,
     pub max_generated_members: u32,
     pub max_depth: u32,
-    pub allowed_providers: BTreeSet<ProviderId>,
+    pub allowed_pools: BTreeSet<PoolId>,
     pub rate: Option<SpawnRate>,
     pub out_of_policy: OutOfPolicy,
 }
@@ -452,7 +454,7 @@ impl Default for SpawnPolicy {
             auto_approve: false,
             max_generated_members: 6,
             max_depth: 2,
-            allowed_providers: BTreeSet::new(),
+            allowed_pools: BTreeSet::new(),
             rate: None,
             out_of_policy: OutOfPolicy::Refuse,
         }
@@ -463,9 +465,11 @@ impl SpawnPolicy {
     /// Every reason a spawn is outside the policy (`spawnPolicyReasons` in the
     /// plugin), in the order of [`SpawnReason::ALL`]. Empty: automatic admission.
     /// [`Self::out_of_policy`] decides what a reason leads to.
+    /// `pool` is the child's pool; `None` (format 2 lets a spawn omit it, SPEC §15.6)
+    /// is never in `allowed_pools`, so an omitted pool cannot sidestep the allowlist.
     pub fn reasons(
         &self,
-        provider: &ProviderId,
+        pool: Option<&PoolId>,
         depth: u32,
         non_terminated: usize,
         recent_spawns: usize,
@@ -480,8 +484,8 @@ impl SpawnPolicy {
         if depth > self.max_depth {
             out.push(SpawnReason::Depth);
         }
-        if !self.allowed_providers.contains(provider) {
-            out.push(SpawnReason::Provider);
+        if !pool.is_some_and(|p| self.allowed_pools.contains(p)) {
+            out.push(SpawnReason::Pool);
         }
         if let Some(rate) = self.rate
             && recent_spawns >= usize::try_from(rate.max_spawns).unwrap_or(usize::MAX)
@@ -591,8 +595,16 @@ impl<'a> Effective<'a> {
 }
 
 impl Membership for Effective<'_> {
-    fn orchestrator(&self) -> &MemberId {
+    fn format(&self) -> crate::policy::PolicyFormat {
+        self.policy.format()
+    }
+
+    fn orchestrator(&self) -> Option<&MemberId> {
         self.policy.orchestrator()
+    }
+
+    fn is_contact(&self, id: &MemberId) -> bool {
+        self.policy.contact_members().contains(id)
     }
 
     fn entry(&self, id: &MemberId) -> Option<Entry<'_>> {
@@ -828,7 +840,7 @@ pub trait LifecycleStore {
 mod tests {
     use super::*;
 
-    fn provider(s: &str) -> ProviderId {
+    fn pool(s: &str) -> PoolId {
         s.parse().unwrap()
     }
 
@@ -837,8 +849,8 @@ mod tests {
         let p = SpawnPolicy::default();
         assert_eq!(p.out_of_policy, OutOfPolicy::Refuse);
         assert_eq!(
-            p.reasons(&provider("claude"), 1, 0, 0),
-            vec![SpawnReason::Disabled, SpawnReason::Provider]
+            p.reasons(Some(&pool("claude")), 1, 0, 0),
+            vec![SpawnReason::Disabled, SpawnReason::Pool]
         );
     }
 
@@ -848,20 +860,20 @@ mod tests {
             auto_approve: true,
             max_generated_members: 2,
             max_depth: 1,
-            allowed_providers: [provider("codex")].into_iter().collect(),
+            allowed_pools: [pool("codex")].into_iter().collect(),
             rate: Some(SpawnRate {
                 window_minutes: 10,
                 max_spawns: 1,
             }),
             out_of_policy: OutOfPolicy::Refuse,
         };
-        assert!(p.reasons(&provider("codex"), 1, 1, 0).is_empty());
+        assert!(p.reasons(Some(&pool("codex")), 1, 1, 0).is_empty());
         assert_eq!(
-            p.reasons(&provider("claude"), 2, 2, 1),
+            p.reasons(Some(&pool("claude")), 2, 2, 1),
             vec![
                 SpawnReason::Count,
                 SpawnReason::Depth,
-                SpawnReason::Provider,
+                SpawnReason::Pool,
                 SpawnReason::Rate
             ]
         );
@@ -870,9 +882,32 @@ mod tests {
             max_spawns: 0,
         });
         assert_eq!(
-            p.reasons(&provider("codex"), 1, 0, 0),
+            p.reasons(Some(&pool("codex")), 1, 0, 0),
             vec![SpawnReason::Rate]
         );
+    }
+
+    /// SPEC §15.6: a spawn that omits its pool never sidesteps `allowed_pools`, and
+    /// an empty allowlist refuses every pool.
+    #[test]
+    fn an_omitted_pool_is_never_allowed() {
+        let mut p = SpawnPolicy {
+            auto_approve: true,
+            allowed_pools: [pool("p1")].into(),
+            ..SpawnPolicy::default()
+        };
+        assert!(p.reasons(Some(&pool("p1")), 1, 0, 0).is_empty());
+        assert_eq!(
+            p.reasons(Some(&pool("p2")), 1, 0, 0),
+            vec![SpawnReason::Pool]
+        );
+        assert_eq!(p.reasons(None, 1, 0, 0), vec![SpawnReason::Pool]);
+        p.allowed_pools.clear();
+        assert_eq!(
+            p.reasons(Some(&pool("p1")), 1, 0, 0),
+            vec![SpawnReason::Pool]
+        );
+        assert_eq!(p.reasons(None, 1, 0, 0), vec![SpawnReason::Pool]);
     }
 
     #[test]

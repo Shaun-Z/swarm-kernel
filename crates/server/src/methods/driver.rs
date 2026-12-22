@@ -12,7 +12,7 @@ use swarm_kernel_core::delivery::{
 };
 use swarm_kernel_core::error::{ErrorCode, KernelError};
 use swarm_kernel_core::fifo::{FifoEntry, eligible};
-use swarm_kernel_core::ids::{LeaseEpoch, MemberId, ProviderId, SessionId, SwarmId};
+use swarm_kernel_core::ids::{LeaseEpoch, MemberId, PoolId, SessionId, SwarmId};
 use swarm_kernel_core::traits::{DeliveryRecord, MonoMs, SessionRecord, TransitionWrite};
 use swarm_kernel_proto::envelope::Method;
 use swarm_kernel_proto::text::{Positive, Str, Uint53};
@@ -63,14 +63,14 @@ pub(crate) struct StatusView {
     pub members: Members,
     /// `queued` and `dispatching` deliveries.
     pub pending: Vec<DeliveryRecord>,
-    /// Occupied current sessions per provider, as `driver.lease` counts them.
-    pub occupied: BTreeMap<ProviderId, u64>,
+    /// Occupied current sessions per pool, as `driver.lease` counts them.
+    pub occupied: BTreeMap<PoolId, u64>,
 }
 
 struct SwarmView {
     members: Members,
     /// Every current session, including a terminated lineage member's that still
-    /// occupies its provider until archived; only owned ones are lease targets.
+    /// occupies its pool until archived; only owned ones are lease targets.
     sessions: Vec<SessionRecord>,
     live: Live,
     /// `queued` and `dispatching` deliveries in local admission order.
@@ -117,35 +117,31 @@ impl SwarmView {
             .find(|s| s.member == *member && self.members.owns(s))
     }
 
-    fn provider_of(&self, s: &SessionRecord) -> Option<swarm_kernel_core::ids::ProviderId> {
-        self.members.provider(&s.member)
+    fn pool_of(&self, s: &SessionRecord) -> Option<swarm_kernel_core::ids::PoolId> {
+        self.members.pool_of(&s.member).flatten()
     }
 
     /// A recipient the driver last reported `running` or `awaiting_permission`
     /// needs no extra slot (the harness queues the delivery into its run). Any other
     /// recipient, including an `initializing` one or one occupied only by a
-    /// `dispatching` or `handed_off` hold, needs its provider's occupied count, which
-    /// counts itself when occupied, below the cap (SPEC §7.1, f5aedfd). A provider
-    /// absent from `per_provider` is uncapped.
+    /// `dispatching` or `handed_off` hold, needs its pool's occupied count, which
+    /// counts itself when occupied, below the cap (SPEC §7.1, f5aedfd, §15.6). A
+    /// member without a pool, and a pool absent from the caps, is uncapped.
     fn has_slot(&self, session: &SessionRecord) -> bool {
         if self.in_run.contains(&session.session_id) {
             return true;
         }
-        let provider = self.provider_of(session);
-        let Some(cap) = provider.as_ref().and_then(|p| {
-            self.members
-                .policy
-                .concurrency()
-                .per_provider
-                .get(p)
-                .copied()
-        }) else {
+        let pool = self.pool_of(session);
+        let Some(cap) = pool
+            .as_ref()
+            .and_then(|p| self.members.policy.concurrency().pools.get(p).copied())
+        else {
             return true;
         };
         let used = self
             .sessions
             .iter()
-            .filter(|s| self.occupied.contains(&s.session_id) && self.provider_of(s) == provider)
+            .filter(|s| self.occupied.contains(&s.session_id) && self.pool_of(s) == pool)
             .count();
         u32::try_from(used).is_ok_and(|u| u < cap)
     }
@@ -335,7 +331,7 @@ impl<S: Store> Service<S> {
     /// eligible FIFO head whose sender was leased to that recipient least recently
     /// (never counts as least recent), ties by local admission order. Among all
     /// recipients' candidates the earliest in local admission order wins; a recipient
-    /// blocked by its provider cap is skipped. Everything is re-evaluated after each
+    /// blocked by its pool cap is skipped. Everything is re-evaluated after each
     /// selection. Heads whose sender lost authorization are planned to leave `queued`.
     fn select_leases(
         &mut self,
@@ -463,7 +459,7 @@ impl<S: Store> Service<S> {
 
     /// What `swarm.status` reports from the lease view (SPEC §14.11: "computed as
     /// for `driver.lease`"): the members, the `queued` and `dispatching` deliveries,
-    /// and the occupied current sessions per provider, exactly as a lease counts
+    /// and the occupied current sessions per pool, exactly as a lease counts
     /// them. `None` without a policy. Bounded like the lease view (P3-10b3).
     pub(crate) fn status_view(
         &mut self,
@@ -472,13 +468,13 @@ impl<S: Store> Service<S> {
         let Some(view) = self.swarm_view(swarm)? else {
             return Ok(None);
         };
-        let mut occupied: BTreeMap<ProviderId, u64> = BTreeMap::new();
+        let mut occupied: BTreeMap<PoolId, u64> = BTreeMap::new();
         for s in view
             .sessions
             .iter()
             .filter(|s| view.occupied.contains(&s.session_id))
         {
-            if let Some(p) = view.provider_of(s) {
+            if let Some(p) = view.pool_of(s) {
                 let n = occupied.entry(p).or_default();
                 *n = n.saturating_add(1);
             }
@@ -500,7 +496,7 @@ impl<S: Store> Service<S> {
         let pending = self.store.deliveries_in(&swarm, &open)?;
         // The current sessions a lease consults (P3-10b3): the pending recipients'
         // (lease targets, and the `dispatching` holds) and those this Swarm's
-        // occupancy reports mark busy (the provider counts). No other current
+        // occupancy reports mark busy (the pool counts). No other current
         // session is a target or occupied, so none other is read.
         let recipients: BTreeSet<MemberId> = pending.iter().map(|d| d.recipient.clone()).collect();
         let mut by_id: BTreeMap<SessionId, SessionRecord> = self
@@ -561,14 +557,14 @@ impl<S: Store> Service<S> {
             }
         }
         // A terminated lineage member's occupied session still counts against its
-        // provider; `members()` reads live generations only, so its provider comes
+        // pool; `members()` reads live generations only, so its pool comes
         // from one point read of its latest generation (P3-10b3).
         if members.kernel {
             for s in sessions.iter().filter(|s| occupied.contains(&s.session_id)) {
-                if members.provider(&s.member).is_none()
+                if members.pool_of(&s.member).is_none()
                     && let Some(m) = self.latest_lineage(&swarm, &s.member)?
                 {
-                    members.retired.insert(s.member.clone(), m.provider);
+                    members.retired.insert(s.member.clone(), m.pool);
                 }
             }
         }

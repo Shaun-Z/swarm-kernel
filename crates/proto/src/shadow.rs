@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use swarm_kernel_core::error::KernelError;
 use swarm_kernel_core::ids::{
-    IdempotencyKey, MemberId, ObserverId, OperationId, ProviderId, SwarmId, ThreadId, WindowId,
+    IdempotencyKey, MemberId, ObserverId, OperationId, PoolId, SwarmId, ThreadId, WindowId,
 };
 
 use crate::text::{Cursor, Digest, Positive, Reason, Str, TextError, Uint53, present};
@@ -565,7 +565,7 @@ impl Bounded for Native {
 pub struct FactSessionBoundData {
     pub member_id: Str<MemberId>,
     pub agent_ref: AgentRef,
-    pub provider: Str<ProviderId>,
+    pub provider: Str<PoolId>,
     pub generation: Uint53,
 }
 
@@ -653,7 +653,7 @@ impl Bounded for FactOccupancyData {
 pub struct SnapshotPlacement {
     pub member_id: Str<MemberId>,
     pub agent_ref: AgentRef,
-    pub provider: Str<ProviderId>,
+    pub provider: Str<PoolId>,
     pub live: bool,
     #[serde(
         default,
@@ -804,7 +804,7 @@ impl Bounded for SendSubmit {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SendEnqueue {
-    pub provider: Str<ProviderId>,
+    pub provider: Str<PoolId>,
     #[serde(
         default,
         deserialize_with = "present",
@@ -960,7 +960,7 @@ pub struct Drain {
         deserialize_with = "present",
         skip_serializing_if = "Option::is_none"
     )]
-    pub provider: Option<Str<ProviderId>>,
+    pub provider: Option<Str<PoolId>>,
     #[serde(
         default,
         deserialize_with = "present",
@@ -1095,7 +1095,7 @@ pub struct AgentEvent {
         deserialize_with = "present",
         skip_serializing_if = "Option::is_none"
     )]
-    pub provider: Option<Str<ProviderId>>,
+    pub provider: Option<Str<PoolId>>,
     #[serde(
         default,
         deserialize_with = "present",
@@ -1159,7 +1159,7 @@ pub struct Spawn {
         deserialize_with = "present",
         skip_serializing_if = "Option::is_none"
     )]
-    pub provider: Option<Str<ProviderId>>,
+    pub provider: Option<Str<PoolId>>,
     #[serde(
         default,
         deserialize_with = "present",
@@ -1527,7 +1527,7 @@ impl Bounded for Projection {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProviderCount {
-    pub provider: Str<ProviderId>,
+    pub provider: Str<PoolId>,
     pub running: Uint53,
     pub queued: Uint53,
     #[serde(

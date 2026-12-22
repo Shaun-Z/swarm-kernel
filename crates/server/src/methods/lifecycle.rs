@@ -14,7 +14,7 @@ use swarm_kernel_core::availability::AvailableCause;
 use swarm_kernel_core::delivery::{DeliveryState, LossReason};
 use swarm_kernel_core::error::{KernelError, Reason};
 use swarm_kernel_core::ids::{
-    Epoch, IntentId, MemberId, ProposalId, ProviderId, ReplayKey, SessionId, SwarmId,
+    Epoch, IntentId, MemberId, PoolId, ProposalId, ReplayKey, SessionId, SwarmId,
 };
 use swarm_kernel_core::lineage::{
     ADMISSION_DEADLINE_MS, ApprovedLaunch, DEFAULT_INTENT_BATCH, Intent, IntentKind, IntentLease,
@@ -25,7 +25,7 @@ use swarm_kernel_core::lineage::{
     ProposalState, SPAWN_HISTORY_MS, SettlementReason, SpawnHistoryRow, SpawnPolicy, SpawnReason,
     TerminateScope, TerminationReason, exempt_gate_closed,
 };
-use swarm_kernel_core::policy::{Grant, Policy};
+use swarm_kernel_core::policy::{Grant, Policy, PolicyFormat};
 use swarm_kernel_core::traits::{PolicyRecord, SessionRecord, WallMs};
 use swarm_kernel_proto::authority::PlacementWire;
 use swarm_kernel_proto::canonical;
@@ -159,7 +159,7 @@ pub(crate) fn lineage_wire(m: &LineageMember) -> Result<LineageMemberWire, Kerne
         member_id: Str(m.member_id.clone()),
         generation: positive(m.generation)?,
         parent_member_id: Str(m.parent.clone()),
-        provider: Str(m.provider.clone()),
+        provider: Str(m.pool.clone()),
         grants: m.grants_json.as_deref().map(grants_wire).transpose()?,
         depth: m.depth,
         state: Str(m.state),
@@ -174,7 +174,7 @@ pub(crate) fn proposal_wire(p: &Proposal) -> Result<ProposalWire, KernelError> {
         proposal_id: Str(p.proposal_id),
         parent_member_id: Str(p.parent.clone()),
         member_id: Str(p.member_id.clone()),
-        provider: Str(p.provider.clone()),
+        provider: Str(p.pool.clone()),
         grants: grants_wire(&p.grants_json)?,
         depth: p.depth,
         request_digest: Digest::sha256(&p.request_digest),
@@ -326,7 +326,7 @@ impl<S: Store> Service<S> {
         swarm: SwarmId,
         member_id: MemberId,
         parent: MemberId,
-        provider: swarm_kernel_core::ids::ProviderId,
+        pool: swarm_kernel_core::ids::PoolId,
         grants_json: Vec<u8>,
         depth: u32,
         now: WallMs,
@@ -349,7 +349,7 @@ impl<S: Store> Service<S> {
             member_id,
             generation,
             parent,
-            provider,
+            pool,
             grants_json: Some(grants_json),
             depth,
             state: LineageState::Admitted,
@@ -413,7 +413,7 @@ impl<S: Store> Service<S> {
         &self,
         swarm: &SwarmId,
         policy: &SpawnPolicy,
-        provider: &ProviderId,
+        pool: &PoolId,
         depth: u32,
         members: &Members,
         now: WallMs,
@@ -435,7 +435,7 @@ impl<S: Store> Service<S> {
                     .map(|at| after(at, rate.window_ms()));
             }
         }
-        let reasons = policy.reasons(provider, depth, members.entries.len(), recent);
+        let reasons = policy.reasons(Some(pool), depth, members.entries.len(), recent);
         Ok((reasons, room_at))
     }
 
@@ -458,7 +458,12 @@ impl<S: Store> Service<S> {
         if members.policy.member(&member_id).is_some() || members.entries.contains_key(&member_id) {
             return Err(refused(Reason::MemberExists));
         }
-        // 3. Chain authorization and delegation.
+        // 3. Chain authorization and delegation. The requested grants use the
+        // vocabulary of the policy's format (SPEC §15.6).
+        let format = members.policy.format();
+        if !p.grants.iter().all(|g| g.in_format(format)) {
+            return Err(invalid("a grant is not part of the policy's format"));
+        }
         let grants = core_grants(&p.grants)?;
         let live = self.live(&swarm)?;
         check(authorize(
@@ -474,7 +479,8 @@ impl<S: Store> Service<S> {
         };
         let request_digest = digest_bytes(&p.request_digest)?;
         let replay_key = p.replay_key.0.clone();
-        let provider = p.provider.0.clone();
+        // The 0.3 spawn parameter `provider` names the child's pool (SPEC §15.6).
+        let pool = p.provider.0.clone();
         let mut write = LifecycleWrite::new(swarm, now, record.lineage_revision);
         let depth = members
             .effective()
@@ -483,7 +489,7 @@ impl<S: Store> Service<S> {
             .saturating_add(1);
         let spawn_policy = members.policy.spawn_policy().cloned().unwrap_or_default();
         let (reasons, next_available_at) =
-            self.spawn_reasons(&swarm, &spawn_policy, &provider, depth, &members, now)?;
+            self.spawn_reasons(&swarm, &spawn_policy, &pool, depth, &members, now)?;
         // `refuse`: every reason at once, before the hard caps. Nothing but the audit
         // event is stored, so the same `operation_id` is evaluated afresh.
         if !reasons.is_empty() && spawn_policy.out_of_policy == OutOfPolicy::Refuse {
@@ -509,7 +515,7 @@ impl<S: Store> Service<S> {
         if let Some(existing) = pending.iter().find(|x| x.member_id == member_id) {
             if !existing.same_request(
                 &parent,
-                &provider,
+                &pool,
                 &grants_json,
                 &request_digest,
                 &launch,
@@ -545,7 +551,7 @@ impl<S: Store> Service<S> {
                 swarm,
                 member_id.clone(),
                 parent.clone(),
-                provider,
+                pool,
                 grants_json,
                 depth,
                 now,
@@ -591,7 +597,7 @@ impl<S: Store> Service<S> {
                 swarm,
                 parent: parent.clone(),
                 member_id: member_id.clone(),
-                provider,
+                pool,
                 grants_json,
                 depth,
                 request_digest,
@@ -711,7 +717,7 @@ impl<S: Store> Service<S> {
             swarm,
             member_id.clone(),
             proposal.parent.clone(),
-            proposal.provider.clone(),
+            proposal.pool.clone(),
             proposal.grants_json.clone(),
             depth,
             now,
@@ -1159,6 +1165,11 @@ impl<S: Store> Service<S> {
     ) -> Result<Option<super::intents::KernelCommit>, KernelError> {
         let record = self.authority_of(swarm)?;
         if !record.is_kernel() {
+            // Format 2 on a `native` Swarm needs the `ext.paseo` echo of a 0.4 session
+            // (SPEC §15.10, §15.12), which the 0.3 wire cannot give.
+            if next.format() == PolicyFormat::V2 {
+                return Err(refused(Reason::NotKernelPrimary));
+            }
             // The plan exists only on `kernel` Swarms (§14.8): 0.1/0.2 behaviour is
             // unchanged elsewhere.
             if p.has_plan_fields() {

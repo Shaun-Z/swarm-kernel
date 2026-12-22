@@ -4,6 +4,7 @@
 //! decision. It never reads or writes delivery state.
 
 use swarm_kernel_core::authz::{Action, Decision as CoreDecision, DenyReason, Liveness, authorize};
+use swarm_kernel_core::ext_paseo::{GuideAction, authorize_guide};
 use swarm_kernel_core::ids::MemberId;
 use swarm_kernel_core::lineage::OutOfPolicy;
 use swarm_kernel_core::policy::{Grant, Policy};
@@ -169,6 +170,19 @@ fn authz(
     actor: &str,
     action: Action<'_>,
 ) -> Draft {
+    decide_with(facts, before, actor, |live, actor| {
+        authorize(policy, live, actor, action)
+    })
+}
+
+/// The shared frame of [`authz`] and the guide rules: liveness from the facts, and
+/// `facts_missing` when one was unknown.
+fn decide_with(
+    facts: &dyn Facts,
+    before: &CapturePoint,
+    actor: &str,
+    decide: impl FnOnce(&dyn Liveness, &MemberId) -> CoreDecision,
+) -> Draft {
     let Ok(actor) = MemberId::parse(actor) else {
         return Draft::unavailable("facts_missing");
     };
@@ -177,7 +191,7 @@ fn authz(
         before,
         unknown: std::cell::RefCell::new(Vec::new()),
     };
-    let decision = authorize(policy, &live, &actor, action);
+    let decision = decide(&live, &actor);
     let unknown = !live.unknown.borrow().is_empty();
     let mut draft = if decision.is_allowed() {
         Draft::decided(KernelOutcome::Allow, None)
@@ -332,7 +346,7 @@ fn spawn_limits(
         at = policy.member(next);
     }
     Ok(limits
-        .reasons(&provider.0, depth, generated, recent)
+        .reasons(Some(&provider.0), depth, generated, recent)
         .first()
         .map(|r| r.as_str()))
 }
@@ -373,10 +387,12 @@ fn model_guide(policy: &Policy, facts: &dyn Facts, at: &CapturePoint, d: &ModelG
         return Draft::unavailable("member_missing");
     };
     let action = match d.action {
-        ModelGuideAction::Read | ModelGuideAction::List => Action::GuideRead,
-        ModelGuideAction::Propose | ModelGuideAction::Review => Action::GuidePropose,
+        ModelGuideAction::Read | ModelGuideAction::List => GuideAction::Read,
+        ModelGuideAction::Propose | ModelGuideAction::Review => GuideAction::Propose,
     };
-    authz(policy, facts, at, actor.as_str(), action)
+    decide_with(facts, at, actor.as_str(), |live, actor| {
+        authorize_guide(policy, live, actor, action)
+    })
 }
 
 fn apply(facts: &dyn Facts, stage: StageName, d: &Apply) -> Draft {
@@ -526,9 +542,14 @@ fn provider_counts(
         .map(|m| (m, facts.member(m.id.as_str(), at)))
         .filter(|(_, f)| f.live == Some(true))
         .collect();
-    let per_provider = &policy.concurrency().per_provider;
+    // Shadow comparison runs on format-1 policies, whose members all have a pool
+    // (their provider); `pools` is the extension's `provider_counts` key set.
+    let per_provider = &policy.concurrency().pools;
     let mut expected: BTreeSet<&str> = per_provider.keys().map(|p| p.as_str()).collect();
-    expected.extend(live.iter().map(|(m, _)| m.provider.as_str()));
+    expected.extend(
+        live.iter()
+            .filter_map(|(m, _)| m.pool.as_ref().map(|p| p.as_str())),
+    );
     // A provider outside the expected set is accepted only as a queued-only row
     // (running 0, queued > 0, no cap): native waiting items name their provider
     // even after its sessions ended (SPEC 66d1814, P2-9 #632). Such a row takes no
@@ -561,8 +582,11 @@ fn provider_counts(
             return;
         };
         // An occupancy fact of a replaced session does not count.
-        if in_run && f.occupancy_bound() == Some(true) {
-            let n = running.entry(m.provider.as_str()).or_insert(0);
+        if in_run
+            && f.occupancy_bound() == Some(true)
+            && let Some(pool) = &m.pool
+        {
+            let n = running.entry(pool.as_str()).or_insert(0);
             *n = n.saturating_add(1);
         }
     }

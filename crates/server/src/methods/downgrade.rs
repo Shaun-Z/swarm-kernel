@@ -155,7 +155,7 @@ fn lineage_record(m: &LineageMember) -> Result<LineageRecordWire, KernelError> {
         member_id: Str(m.member_id.clone()),
         generation: positive(m.generation)?,
         parent_member_id: Str(m.parent.clone()),
-        provider: Str(m.provider.clone()),
+        provider: Str(m.pool.clone()),
         grants: m.grants_json.as_deref().map(grants_wire).transpose()?,
         depth: m.depth,
         state: Str(m.state),

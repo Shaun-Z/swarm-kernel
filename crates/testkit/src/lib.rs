@@ -13,5 +13,6 @@ pub mod vectors;
 mod vectors_authority;
 mod vectors_availability;
 mod vectors_lifecycle;
+mod vectors_policy;
 mod vectors_service;
 mod vectors_shadow;

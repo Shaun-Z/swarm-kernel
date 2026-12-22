@@ -8,8 +8,8 @@
 use serde::{Deserialize, Serialize};
 use swarm_kernel_core::authority::AuthMethod;
 use swarm_kernel_core::ids::{
-    IntentId, MemberId, NodeId, OperationId, OperatorId, ProposalId, ProviderId, ReplayKey,
-    SessionId, SwarmId,
+    IntentId, MemberId, NodeId, OperationId, OperatorId, PoolId, ProposalId, ReplayKey, SessionId,
+    SwarmId,
 };
 use swarm_kernel_core::lineage::{
     IntentKind, IntentOrigin, IntentState, LineageState, ProposalState, SettlementReason,
@@ -40,7 +40,7 @@ pub struct LineageMemberWire {
     pub member_id: Str<MemberId>,
     pub generation: Positive,
     pub parent_member_id: Str<MemberId>,
-    pub provider: Str<ProviderId>,
+    pub provider: Str<PoolId>,
     /// Absent means the default rules (an imported member whose Role has no
     /// `grants`); spawned members always carry an explicit list.
     #[serde(
@@ -68,7 +68,7 @@ pub struct ProposalWire {
     pub proposal_id: Str<ProposalId>,
     pub parent_member_id: Str<MemberId>,
     pub member_id: Str<MemberId>,
-    pub provider: Str<ProviderId>,
+    pub provider: Str<PoolId>,
     pub grants: Vec<GrantWire>,
     pub depth: u32,
     pub request_digest: Digest,
@@ -108,7 +108,7 @@ pub struct ProposalDigestInput<'a> {
     pub proposal_id: Str<ProposalId>,
     pub parent_member_id: &'a Str<MemberId>,
     pub member_id: &'a Str<MemberId>,
-    pub provider: &'a Str<ProviderId>,
+    pub provider: &'a Str<PoolId>,
     pub grants: &'a [GrantWire],
     pub depth: u32,
     pub request_digest: &'a Digest,
@@ -211,7 +211,7 @@ pub struct MemberSpawnParams {
     pub swarm_id: Str<SwarmId>,
     pub parent: SessionRef,
     pub member_id: Str<MemberId>,
-    pub provider: Str<ProviderId>,
+    pub provider: Str<PoolId>,
     pub grants: Vec<GrantWire>,
     pub request_digest: Digest,
     pub launch_digest: Digest,
@@ -698,7 +698,7 @@ pub fn proposal_digest(
     use sha2::Digest as _;
     let parent = Str(p.parent.clone());
     let member = Str(p.member_id.clone());
-    let provider = Str(p.provider.clone());
+    let provider = Str(p.pool.clone());
     let grants: Vec<GrantWire> = serde_json::from_slice(&p.grants_json).ok()?;
     let request = Digest::sha256(&p.request_digest);
     let launch = Digest::sha256(&p.launch.launch);

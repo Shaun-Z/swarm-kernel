@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use swarm_kernel_core::error::KernelError;
-use swarm_kernel_core::ids::{MemberId, ProviderId, SwarmId};
+use swarm_kernel_core::ids::{MemberId, PoolId, SwarmId};
 use swarm_kernel_core::lineage::{Effective, LineageEntry, LineageMember};
 use swarm_kernel_core::policy::{Grant, Policy};
 use swarm_kernel_core::traits::SessionRecord;
@@ -38,9 +38,9 @@ pub(crate) struct Members {
     pub latest: BTreeMap<MemberId, LineageMember>,
     /// The same members as authorization sees them.
     pub entries: BTreeMap<MemberId, LineageEntry>,
-    /// Providers of terminated lineage members whose session still occupies its
-    /// provider (filled by the lease view only; see [`Members::provider`]).
-    pub retired: BTreeMap<MemberId, ProviderId>,
+    /// Pools of terminated lineage members whose session still occupies its
+    /// pool (filled by the lease view only; see [`Members::pool_of`]).
+    pub retired: BTreeMap<MemberId, PoolId>,
 }
 
 impl Members {
@@ -66,12 +66,15 @@ impl Members {
             || (self.kernel && self.effective().is_reachable(member))
     }
 
-    pub fn provider(&self, member: &MemberId) -> Option<ProviderId> {
+    /// The pool of a known member: `Some(pool)`, where `pool` is `None` for a member
+    /// without one (uncapped, SPEC §15.6); `None` for a member this view does not
+    /// know.
+    pub fn pool_of(&self, member: &MemberId) -> Option<Option<PoolId>> {
         self.policy
             .member(member)
-            .map(|m| m.provider.clone())
-            .or_else(|| self.latest.get(member).map(|m| m.provider.clone()))
-            .or_else(|| self.retired.get(member).cloned())
+            .map(|m| m.pool.clone())
+            .or_else(|| self.latest.get(member).map(|m| Some(m.pool.clone())))
+            .or_else(|| self.retired.get(member).map(|p| Some(p.clone())))
     }
 }
 

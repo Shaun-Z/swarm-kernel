@@ -10,8 +10,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use swarm_kernel_core::authority::NativeMode;
 use swarm_kernel_core::ids::{
-    DeliveryId, HandbackId, IntentId, MemberId, NodeId, OperationId, ProviderId, ReplayKey,
-    SwarmId, TransitionId,
+    DeliveryId, HandbackId, IntentId, MemberId, NodeId, OperationId, PoolId, ReplayKey, SwarmId,
+    TransitionId,
 };
 use swarm_kernel_core::lineage::{
     IntentKind, IntentState, LineageState, SettlementReason, TerminationReason,
@@ -169,7 +169,7 @@ pub struct LineageRecordWire {
     pub member_id: Str<MemberId>,
     pub generation: Positive,
     pub parent_member_id: Str<MemberId>,
-    pub provider: Str<ProviderId>,
+    pub provider: Str<PoolId>,
     #[serde(
         default,
         deserialize_with = "present",

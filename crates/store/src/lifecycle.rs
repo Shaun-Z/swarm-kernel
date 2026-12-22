@@ -7,7 +7,7 @@
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 use swarm_kernel_core::authority::{AuthMethod, Placement};
 use swarm_kernel_core::ids::{
-    IntentId, MemberId, NodeId, OperatorId, ProposalId, ProviderId, ReplayKey, SessionId, SwarmId,
+    IntentId, MemberId, NodeId, OperatorId, PoolId, ProposalId, ReplayKey, SessionId, SwarmId,
 };
 use swarm_kernel_core::lineage::{
     Intent, IntentFilter, IntentKind, IntentLease, IntentOrigin, IntentState, IntentUpsert,
@@ -117,7 +117,7 @@ fn lineage_from(row: LineageRow) -> Result<LineageMember, StoreError> {
         member_id: parse::<MemberId>(&member)?,
         generation,
         parent: parse::<MemberId>(&parent)?,
-        provider: parse::<ProviderId>(&provider)?,
+        pool: parse::<PoolId>(&provider)?,
         grants_json: grants,
         depth: u32::try_from(uint(depth)?).map_err(|_| corrupt())?,
         state,
@@ -148,7 +148,7 @@ fn upsert_lineage(tx: &Transaction<'_>, m: &LineageMember) -> Result<(), StoreEr
             m.member_id.as_str(),
             int(m.generation)?,
             m.parent.as_str(),
-            m.provider.as_str(),
+            m.pool.as_str(),
             m.grants_json,
             i64::from(m.depth),
             m.state.as_str(),
@@ -211,7 +211,7 @@ fn proposal_from(r: &Row<'_>) -> rusqlite::Result<Result<Proposal, StoreError>> 
             swarm: parse::<SwarmId>(&raw.1)?,
             parent: parse::<MemberId>(&raw.2)?,
             member_id: parse::<MemberId>(&raw.3)?,
-            provider: parse::<ProviderId>(&raw.4)?,
+            pool: parse::<PoolId>(&raw.4)?,
             grants_json: raw.5,
             depth: u32::try_from(uint(raw.6)?).map_err(|_| corrupt())?,
             request_digest: bytes32(raw.7)?,
@@ -256,7 +256,7 @@ fn upsert_proposal(tx: &Transaction<'_>, p: &Proposal) -> Result<(), StoreError>
             p.swarm.to_string(),
             p.parent.as_str(),
             p.member_id.as_str(),
-            p.provider.as_str(),
+            p.pool.as_str(),
             p.grants_json,
             i64::from(p.depth),
             p.request_digest.to_vec(),

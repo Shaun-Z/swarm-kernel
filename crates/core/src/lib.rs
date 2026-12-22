@@ -10,6 +10,7 @@ pub mod base32;
 pub mod deadline;
 pub mod delivery;
 pub mod error;
+pub mod ext_paseo;
 pub mod fifo;
 pub mod fingerprint;
 pub mod ids;

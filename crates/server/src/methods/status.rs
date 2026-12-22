@@ -7,7 +7,8 @@ use sha2::{Digest, Sha256};
 use swarm_kernel_core::authz::{Action, Decision, DenyReason, authorize};
 use swarm_kernel_core::delivery::DeliveryState;
 use swarm_kernel_core::error::KernelError;
-use swarm_kernel_core::ids::{MemberId, ProviderId, SwarmId};
+use swarm_kernel_core::ext_paseo::{GuideAction, authorize_guide};
+use swarm_kernel_core::ids::{MemberId, PoolId, SwarmId};
 use swarm_kernel_core::lineage::{IntentState, LineageState};
 use swarm_kernel_core::policy::MemberOrigin as PolicyOrigin;
 use swarm_kernel_core::traits::DeliveryRecord;
@@ -93,8 +94,9 @@ impl<S: Store> Service<S> {
         self.in_scope(caller, &swarm)?;
         let record = self.kernel_record(&swarm)?;
         self.check_attached(caller, &record)?;
-        // Rule (a): the guide-proposal capability takes no scope.
-        if p.capability == CheckedCapability::SwarmPropose && p.scope.is_some() {
+        let capability = &p.capability.0;
+        // Rule (a), format 1: the guide-proposal capability takes no scope.
+        if *capability == CheckedCapability::SwarmPropose && p.scope.is_some() {
             return Err(invalid("swarm.propose takes no scope"));
         }
         let mono = self.mono();
@@ -108,15 +110,23 @@ impl<S: Store> Service<S> {
             });
         }
         let members = self.members(&swarm)?.ok_or_else(not_found)?;
+        // Each policy format knows its own names (SPEC §15.6): format 1 has no
+        // `swarm.terminate` and no extension names, format 2 no `swarm.propose` and no
+        // `paseo.read`.
+        let format = members.policy.format();
+        if !capability.in_format(format) {
+            return Err(invalid("the capability is not part of the policy's format"));
+        }
         let member = self.attest_live(caller, &swarm, &p.actor, &members)?;
         let live = self.live(&swarm)?;
-        // Rules (a)–(c): the guide rules keep the plugin's Orchestrator/explicit-
-        // grant semantics (`canProposeModelGuide`, `canReadModelGuide`); every other
-        // question uses the generic grant rule.
+        // Rules (a)–(c), format 1: the guide rules keep the plugin's Orchestrator/
+        // explicit-grant semantics (`canProposeModelGuide`, `canReadModelGuide`,
+        // `ext_paseo`). Format 2 drops them (SPEC §15.6): every question, extension
+        // capabilities included, uses the generic presence rule.
         // `team.message` with a recipient scope is `message.send`'s own decision
         // (Lead ruling #1720): the same function, rule-4 topology exception
         // included. A scope that is not a member ID names no recipient.
-        let decision = match (p.capability, &p.scope) {
+        let decision = match (capability, &p.scope) {
             (CheckedCapability::TeamMessage, Some(scope)) => {
                 match MemberId::parse(scope.as_str()) {
                     Ok(to) => super::messages::send_decision(&members, &live, &member, &to),
@@ -124,17 +134,17 @@ impl<S: Store> Service<S> {
                 }
             }
             (CheckedCapability::SwarmPropose, _) => {
-                authorize(&members.effective(), &live, &member, Action::GuidePropose)
+                authorize_guide(&members.effective(), &live, &member, GuideAction::Propose)
             }
             (CheckedCapability::PaseoRead, None) => {
-                authorize(&members.effective(), &live, &member, Action::GuideRead)
+                authorize_guide(&members.effective(), &live, &member, GuideAction::Read)
             }
             (capability, scope) => authorize(
                 &members.effective(),
                 &live,
                 &member,
                 Action::Capability {
-                    kind: capability.as_str(),
+                    kind: capability.core_kind(),
                     scope: scope.as_ref().map(|s| s.as_str()),
                 },
             ),
@@ -157,8 +167,8 @@ impl<S: Store> Service<S> {
             p.actor.session_id.0,
             p.actor.epoch.get(),
             member,
-            p.capability.as_str(),
-            p.purpose.as_str(),
+            p.capability.0.as_str(),
+            p.purpose.0.as_str(),
             scope,
             allowed,
             reason
@@ -184,7 +194,7 @@ impl<S: Store> Service<S> {
     /// lease view (the `queued`/`dispatching` deliveries, ≤ `per_swarm`, and the
     /// current sessions it consults); the `uncertain` deliveries (≤ `per_swarm`);
     /// the open intents (≤ `MAX_OPEN_INTENTS`); one point read per distinct
-    /// recipient whose provider is not in the effective membership; one current-
+    /// recipient whose pool is not in the effective membership; one current-
     /// session point read per member on the page (≤ 512).
     pub(crate) fn swarm_status(&mut self, caller: &Caller, p: SwarmStatusParams) -> Outcome {
         let swarm = p.swarm_id.0;
@@ -217,46 +227,44 @@ impl<S: Store> Service<S> {
             .deliveries_in(&swarm, &[DeliveryState::Uncertain])?;
         let open: Vec<&DeliveryRecord> = view.pending.iter().chain(uncertain.iter()).collect();
 
-        // Per member and per provider counts over the non-terminal deliveries.
+        // Per member and per pool counts (0.3 wire rows `providers`) over the non-terminal deliveries.
         let mut inbound: BTreeMap<MemberId, u64> = BTreeMap::new();
         let mut held: BTreeMap<MemberId, u64> = BTreeMap::new();
         let mut outbound: BTreeMap<MemberId, u64> = BTreeMap::new();
-        let mut by_provider: BTreeMap<ProviderId, Counts> = BTreeMap::new();
-        let mut retired: BTreeMap<MemberId, Option<ProviderId>> = BTreeMap::new();
+        let mut by_pool: BTreeMap<PoolId, Counts> = BTreeMap::new();
+        let mut retired: BTreeMap<MemberId, Option<PoolId>> = BTreeMap::new();
         for d in &open {
             bump(&mut inbound, d.recipient.clone());
             if d.status.state == DeliveryState::Queued {
                 bump(&mut held, d.recipient.clone());
             }
             bump(&mut outbound, d.sender.clone());
-            let provider = match members.provider(&d.recipient) {
-                Some(p) => Some(p),
+            let pool = match members.pool_of(&d.recipient) {
+                Some(p) => p,
                 None => match retired.get(&d.recipient) {
                     Some(p) => p.clone(),
                     None => {
-                        let p = self
-                            .latest_lineage(&swarm, &d.recipient)?
-                            .map(|m| m.provider);
+                        let p = self.latest_lineage(&swarm, &d.recipient)?.map(|m| m.pool);
                         retired.insert(d.recipient.clone(), p.clone());
                         p
                     }
                 },
             };
-            if let Some(provider) = provider {
-                by_provider.entry(provider).or_default().add(d.status.state);
+            if let Some(pool) = pool {
+                by_pool.entry(pool).or_default().add(d.status.state);
             }
         }
-        let caps = &members.policy.concurrency().per_provider;
-        let names: BTreeSet<ProviderId> = caps
+        let caps = &members.policy.concurrency().pools;
+        let names: BTreeSet<PoolId> = caps
             .keys()
             .cloned()
-            .chain(by_provider.keys().cloned())
+            .chain(by_pool.keys().cloned())
             .chain(view.occupied.keys().cloned())
             .collect();
         if names.len() > SwarmStatusParams::MAX_PROVIDERS {
-            // Never truncated silently; unreachable while providers stay a handful.
+            // Never truncated silently; unreachable while pools stay a handful.
             self.notes.push(format!(
-                "swarm.status {swarm}: {} providers exceed the {} rows of the schema",
+                "swarm.status {swarm}: {} pools exceed the {} rows of the schema",
                 names.len(),
                 SwarmStatusParams::MAX_PROVIDERS
             ));
@@ -264,7 +272,7 @@ impl<S: Store> Service<S> {
         }
         let mut providers = Vec::with_capacity(names.len());
         for name in names {
-            let counts = by_provider.remove(&name).unwrap_or_default();
+            let counts = by_pool.remove(&name).unwrap_or_default();
             providers.push(ProviderStatus {
                 cap: caps.get(&name).copied(),
                 occupied: uint(view.occupied.get(&name).copied().unwrap_or(0))?,
@@ -362,7 +370,7 @@ impl<S: Store> Service<S> {
             result.members.push(row);
         }
         // Unreachable at the smallest configurable frame (16,384 bytes holds the
-        // aggregates of 64 providers and one member); refuse rather than exceed it.
+        // aggregates of 64 pools and one member); refuse rather than exceed it.
         if used > self.config.max_frame {
             self.notes.push(format!(
                 "swarm.status {swarm}: {used} bytes exceed max_frame {}",
