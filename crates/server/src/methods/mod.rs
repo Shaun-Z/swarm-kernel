@@ -14,6 +14,7 @@ mod messages;
 pub(crate) mod offline;
 pub(crate) mod operator;
 pub(crate) mod page;
+mod sessions;
 pub(crate) mod shadow;
 mod status;
 mod switch;

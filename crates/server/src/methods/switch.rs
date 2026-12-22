@@ -845,7 +845,8 @@ impl<S: Store> Service<S> {
         b: &CommitBindingWire,
     ) -> Result<SessionRecord, KernelError> {
         let driver = b.driver_id.0;
-        let epoch = match self.store.current_session(swarm, member)? {
+        // The next epoch follows the latest session, also an ended one (SPEC §15.4).
+        let epoch = match self.store.latest_session(swarm, member)? {
             None => Epoch::FIRST,
             Some(prev) => prev.epoch.next().ok_or(KernelError::Internal)?,
         };
@@ -857,6 +858,7 @@ impl<S: Store> Service<S> {
             epoch,
             driver,
             binding: serde_json::to_vec(&b.binding).map_err(|_| KernelError::Internal)?,
+            ended: None,
         })
     }
 }

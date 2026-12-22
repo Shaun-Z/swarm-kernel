@@ -687,9 +687,13 @@ pub struct LifecycleWrite {
     pub intents: Vec<IntentUpsert>,
     /// Delivery settlements, with the compare-and-set rules of `apply`.
     pub deliveries: Vec<crate::traits::TransitionWrite>,
-    /// A `session.bind` completing an intent: the epoch must be the member's current
+    /// A `session.bind` completing an intent: the epoch must be the member's latest
     /// epoch + 1 (1 if none).
     pub session: Option<crate::traits::SessionRecord>,
+    /// Sessions that end without a new bind (SPEC §15.4), each a compare-and-set:
+    /// the named session is its member's latest and has not ended. Applied before
+    /// `session`.
+    pub ended_sessions: Vec<SessionEnd>,
     /// A policy revision (`stop_all`): must be the current revision + 1.
     pub policy: Option<crate::traits::PolicyRecord>,
     /// Keep the committer of the current revision for `policy`. Stop All runs with the
@@ -716,6 +720,7 @@ impl LifecycleWrite {
             intents: Vec::new(),
             deliveries: Vec::new(),
             session: None,
+            ended_sessions: Vec::new(),
             policy: None,
             keep_policy_committer: false,
             launch: None,
@@ -744,12 +749,23 @@ impl LifecycleWrite {
             && self.intents.is_empty()
             && self.deliveries.is_empty()
             && self.session.is_none()
+            && self.ended_sessions.is_empty()
             && self.policy.is_none()
             && self.launch.is_none()
             && self.placement.is_none()
             && self.audit.is_empty()
             && self.operation.is_none()
     }
+}
+
+/// One session ending in a [`LifecycleWrite`] (SPEC §15.4 "A session ends").
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionEnd {
+    pub session_id: crate::ids::SessionId,
+    pub swarm: SwarmId,
+    pub member: MemberId,
+    pub epoch: crate::ids::Epoch,
+    pub reason: crate::binding::SessionEndReason,
 }
 
 /// The `intent.list` filter of [`LifecycleStore::intents_page`].

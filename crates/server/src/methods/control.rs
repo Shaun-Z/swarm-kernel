@@ -175,7 +175,8 @@ impl<S: Store> Service<S> {
             return Err(not_found());
         }
         let previous = self.store.current_session(&swarm, &member)?;
-        let epoch = match &previous {
+        // The next epoch follows the latest session, also an ended one (SPEC §15.4).
+        let epoch = match self.store.latest_session(&swarm, &member)? {
             None => Epoch::FIRST,
             Some(prev) => prev.epoch.next().ok_or(KernelError::Internal)?,
         };
@@ -200,6 +201,7 @@ impl<S: Store> Service<S> {
             epoch,
             driver,
             binding: serde_json::to_vec(&p.binding).map_err(|_| KernelError::Internal)?,
+            ended: None,
         };
         let op = self.operation(key, digest, &result)?;
         self.store.bind_session(record, op)?;

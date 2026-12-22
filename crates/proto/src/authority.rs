@@ -355,6 +355,65 @@ pub struct DriverAttachParams {
     pub operation_id: Str<OperationId>,
 }
 
+/// `driver.detach` (SPEC §15.4, `driver.json` `driver.detach.params`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DriverDetachParams {
+    pub swarm_id: Str<SwarmId>,
+    pub end_sessions: bool,
+    pub operation_id: Str<OperationId>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EndedSession {
+    pub member_id: Str<MemberId>,
+    pub session: SessionRef,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DriverDetachResult {
+    pub ended_sessions: Vec<EndedSession>,
+}
+
+/// `session.end` (SPEC §15.4, `session.json` `session.end.params`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionEndParams {
+    pub swarm_id: Str<SwarmId>,
+    pub session: SessionRef,
+    pub reason: SessionEndReasonWire,
+    pub operation_id: Str<OperationId>,
+}
+
+/// The reasons a driver may give (`driver.detach` has its own).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionEndReasonWire {
+    Archived,
+    Exited,
+    Lost,
+}
+
+impl SessionEndReasonWire {
+    pub fn to_core(self) -> swarm_kernel_core::binding::SessionEndReason {
+        use swarm_kernel_core::binding::SessionEndReason as R;
+        match self {
+            SessionEndReasonWire::Archived => R::Archived,
+            SessionEndReasonWire::Exited => R::Exited,
+            SessionEndReasonWire::Lost => R::Lost,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionEndResult {
+    /// `false` when the session had already ended.
+    pub ended: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DriverAttachResult {

@@ -5,10 +5,12 @@
 
 /// The schema version this build writes. A database with a higher version was
 /// written by a newer kernel and is refused (no downgrade).
-pub const VERSION: u32 = 14;
+pub const VERSION: u32 = 15;
 
 /// Migration `n` (index `n - 1`) moves the schema from version `n - 1` to `n`.
-pub const MIGRATIONS: [&str; 14] = [V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14];
+pub const MIGRATIONS: [&str; 15] = [
+    V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14, V15,
+];
 
 const V1: &str = r"
 CREATE TABLE counters (
@@ -736,4 +738,13 @@ ALTER TABLE intents ADD COLUMN lease_driver TEXT;
 ALTER TABLE intents ADD COLUMN lease_attach_epoch INTEGER;
 ALTER TABLE intents ADD COLUMN pin_driver TEXT;
 ALTER TABLE intents ADD COLUMN pin_kind TEXT;
+";
+
+/// v15 (H1-2d, SPEC §15.4 "A session ends"): a session that ended without a new
+/// bind. Its epoch is no longer current; the next bind follows it. Existing sessions
+/// have not ended.
+const V15: &str = r"
+ALTER TABLE sessions ADD COLUMN ended_at INTEGER;
+ALTER TABLE sessions ADD COLUMN end_reason TEXT
+    CHECK (end_reason IS NULL OR end_reason IN ('archived', 'exited', 'lost', 'detached'));
 ";

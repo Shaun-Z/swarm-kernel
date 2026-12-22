@@ -1,7 +1,8 @@
 //! H1-2c: several driver principals attached to one `kernel` Swarm (SPEC §15.4),
 //! through the step runner on both store backends, without Paseo: per-principal
 //! attachments and fencing, declared binding kinds, ownership, both binding shapes,
-//! `binding_in_use`, the attachment limit and availability on attach.
+//! `binding_in_use`, the attachment limit and availability on attach. H1-2d:
+//! `session.end` and `driver.detach`.
 
 use serde_json::{Value, json};
 use swarm_kernel_store::SqliteStore;
@@ -337,6 +338,220 @@ fn availability_on_attach_ends_only_the_owners_members() {
         json!({
             "availability": {"alice": {"state": "unavailable"}, "bob": null},
             "audit_counts": {"member.available": 1}
+        }),
+    );
+}
+
+fn end(name: &str, conn: &str, caller: &str, session: &str, epoch: u64, op: &str) -> Value {
+    json!({"name": name, "connection": conn, "caller": caller, "method": "session.end",
+        "params": {"swarm_id": SWARM, "session": {"session_id": session, "epoch": epoch},
+            "reason": "exited", "operation_id": op}})
+}
+
+fn detach(name: &str, conn: &str, caller: &str, end_sessions: bool, op: &str) -> Value {
+    json!({"name": name, "connection": conn, "caller": caller, "method": "driver.detach",
+        "params": {"swarm_id": SWARM, "end_sessions": end_sessions, "operation_id": op}})
+}
+
+fn send_as(name: &str, conn: &str, caller: &str, session: &str) -> Value {
+    json!({"name": name, "connection": conn, "caller": caller, "method": "message.send",
+        "params": {"swarm_id": SWARM, "from": {"session_id": session, "epoch": 1},
+            "to": "bob", "thread_id": "t1", "summary": "s", "body": "b",
+            "idempotency_key": format!("k-{name}")}})
+}
+
+fn intent_list(name: &str) -> Value {
+    json!({"name": name, "connection": "o", "caller": "operator", "method": "intent.list",
+        "params": {"swarm_id": SWARM}})
+}
+
+/// `session.end` (SPEC §15.4): only the owner ends a session, named with its exact
+/// epoch (`not_found` otherwise). The end is an ordinary operation, a later end of an
+/// ended session reports `ended: false`, and the ended session's deliveries wait. A
+/// pending `reset` that expects it is `cancelled` / `superseded` in the same
+/// transaction ("A session ends").
+#[test]
+fn only_the_owner_ends_a_session_and_its_pinned_reset_ends_with_it() {
+    let mut f = fixture();
+    f["intents"] = json!([{"intent_id": INTENT, "kind": "reset", "member_id": "alice",
+        "origin": "apply", "replay_key": "rk-alice", "state": "pending",
+        "expected_session": {"session_id": S_ALICE, "epoch": 1},
+        "launch_digest": format!("sha256:{}", "11".repeat(32)),
+        "prompt_digest": format!("sha256:{}", "22".repeat(32))}]);
+    let mut changed = end("changed", "w", "driver_a", S_ALICE, 1, "e-1");
+    changed["params"]["reason"] = json!("lost");
+    run(
+        json!({"fixture": f, "steps": [
+            attach("a1", "w", "driver_a", 1),
+            attach("b1", "x", "driver_b", 1),
+            end("not_owner", "x", "driver_b", S_ALICE, 1, "e-b"),
+            end("wrong_epoch", "w", "driver_a", S_ALICE, 2, "e-0"),
+            end("ended", "w", "driver_a", S_ALICE, 1, "e-1"),
+            end("repeat", "w", "driver_a", S_ALICE, 1, "e-1"),
+            changed,
+            end("again", "w", "driver_a", S_ALICE, 1, "e-2"),
+            lease("lease_a", "w", "driver_a"),
+            send_as("from_ended", "w", "driver_a", S_ALICE),
+            intent_list("intents")
+        ]}),
+        json!({
+            "step_expectations": [
+                {"name": "not_owner", "error_code": "not_found"},
+                {"name": "wrong_epoch", "error_code": "not_found"},
+                {"name": "ended", "result": {"ended": true}},
+                {"name": "repeat", "result": {"ended": true}},
+                {"name": "changed", "error_code": "conflict"},
+                {"name": "again", "result": {"ended": false}},
+                {"name": "lease_a", "result": {"leases": []}},
+                {"name": "from_ended", "error_code": "conflict"},
+                {"name": "intents", "result_fields": {
+                    "intents.0.intent_id": INTENT, "intents.0.state": "cancelled"}}
+            ],
+            "delivery_states": {D_TO_ALICE: {"state": "queued"}},
+            "audit_counts": {"session.ended": 1, "intent.superseded": 1},
+            "audit_details": {"session.ended": {"includes": [S_ALICE, "reason exited"]}}
+        }),
+    );
+}
+
+/// The next bind after an end continues the member's epochs (SPEC §15.4): a
+/// `create` intent is the way back, and the new session is epoch 2.
+#[test]
+fn a_bind_after_an_end_continues_the_epochs() {
+    let mut f = fixture();
+    f["intents"] = json!([{"intent_id": INTENT, "kind": "create", "member_id": "alice",
+        "origin": "apply", "replay_key": "rk-alice", "state": "pending",
+        "launch_digest": format!("sha256:{}", "11".repeat(32)),
+        "prompt_digest": format!("sha256:{}", "22".repeat(32))}]);
+    run(
+        json!({"fixture": f, "steps": [
+            attach("a1", "w", "driver_a", 1),
+            end("ended", "w", "driver_a", S_ALICE, 1, "e-1"),
+            {"name": "intents", "connection": "w", "caller": "driver_a",
+                "method": "driver.intents", "params": {"swarm_id": SWARM}},
+            {"name": "bind", "connection": "w", "caller": "driver_a", "method": "session.bind",
+                "params": {"swarm_id": SWARM, "member_id": "alice",
+                    "binding": {"kind": "acme.chat", "handle": "h-2"},
+                    "operation_id": "b-1", "intent_id": INTENT}}
+        ]}),
+        json!({
+            "step_expectations": [
+                {"name": "ended", "result": {"ended": true}},
+                {"name": "intents", "result_fields": {"intents.0.intent_id": INTENT}},
+                // `acme.chat` is undeclared by this 0.3 attach.
+                {"name": "bind", "error_code": "forbidden",
+                    "error_reason": "binding_kind_undeclared"}
+            ]
+        }),
+    );
+    let mut f = fixture();
+    f["intents"] = json!([{"intent_id": INTENT, "kind": "create", "member_id": "alice",
+        "origin": "apply", "replay_key": "rk-alice", "state": "pending",
+        "launch_digest": format!("sha256:{}", "11".repeat(32)),
+        "prompt_digest": format!("sha256:{}", "22".repeat(32))}]);
+    run(
+        json!({"fixture": f, "steps": [
+            attach_kinds("a1", "w", "driver_a", 1, json!(["acme.chat", "paseo"])),
+            end("ended", "w", "driver_a", S_ALICE, 1, "e-1"),
+            {"name": "intents", "connection": "w", "caller": "driver_a",
+                "method": "driver.intents", "params": {"swarm_id": SWARM}},
+            {"name": "bind", "connection": "w", "caller": "driver_a", "method": "session.bind",
+                "params": {"swarm_id": SWARM, "member_id": "alice",
+                    "binding": {"kind": "acme.chat", "handle": "h-2"},
+                    "operation_id": "b-1", "intent_id": INTENT}},
+            lease("lease_a", "w", "driver_a")
+        ]}),
+        json!({
+            "step_expectations": [
+                {"name": "bind", "result_fields": {"session.epoch": 2}},
+                {"name": "lease_a", "leases": [D_TO_ALICE]}
+            ]
+        }),
+    );
+}
+
+/// `driver.detach` (SPEC §15.4) with `end_sessions`: every session the principal owns
+/// ends in one transaction, its leases lapse, and the other principal's attachment
+/// and leases stay. A repeat returns the stored result after the attachment ended; a
+/// new detach on that connection is `not_attached`.
+#[test]
+fn detach_with_end_sessions_ends_the_owners_sessions_only() {
+    let ended = json!({"ended_sessions": [
+        {"member_id": "alice", "session": {"session_id": S_ALICE, "epoch": 1}},
+        {"member_id": "lead", "session": {"session_id": S_LEAD, "epoch": 1}}
+    ]});
+    run(
+        json!({"fixture": fixture(), "steps": [
+            attach("a1", "w", "driver_a", 1),
+            attach("b1", "x", "driver_b", 1),
+            lease("lease_a", "w", "driver_a"),
+            detach("detach", "w", "driver_a", true, "d-1"),
+            detach("repeat", "w", "driver_a", true, "d-1"),
+            detach("new", "w", "driver_a", true, "d-2"),
+            lease("lease_b", "x", "driver_b"),
+            report("report_b", "x", "driver_b", D_TO_BOB),
+            send_as("from_alice", "w2", "driver_a", S_ALICE)
+        ]}),
+        json!({
+            "step_expectations": [
+                {"name": "lease_a", "leases": [D_TO_ALICE]},
+                {"name": "detach", "result": ended},
+                {"name": "repeat", "result": ended},
+                {"name": "new", "error_code": "conflict", "error_reason": "not_attached"},
+                {"name": "lease_b", "leases": [D_TO_BOB]},
+                {"name": "report_b", "result_fields": {"state": "handed_off"}},
+                {"name": "from_alice", "error_code": "conflict",
+                    "error_reason": "not_attached"}
+            ],
+            "delivery_states": {
+                D_TO_ALICE: {"state": "uncertain", "outcome_unknown": true},
+                D_TO_BOB: {"state": "handed_off"}
+            },
+            "audit_counts": {"session.ended": 2, "driver.detached": 1, "delivery.lapsed": 1}
+        }),
+    );
+}
+
+/// `driver.detach` without `end_sessions` keeps the sessions current and the
+/// principal's own: a reattach continues and leases them again.
+#[test]
+fn detach_without_end_sessions_keeps_the_sessions() {
+    run(
+        json!({"fixture": fixture(), "steps": [
+            attach("a1", "w", "driver_a", 1),
+            detach("detach", "w", "driver_a", false, "d-1"),
+            lease("detached", "w", "driver_a"),
+            attach("a2", "w2", "driver_a", 1),
+            lease("lease_a", "w2", "driver_a")
+        ]}),
+        json!({
+            "step_expectations": [
+                {"name": "detach", "result": {"ended_sessions": []}},
+                {"name": "lease_a", "leases": [D_TO_ALICE]}
+            ],
+            "audit_counts": {"session.ended": 0, "driver.detached": 1}
+        }),
+    );
+}
+
+/// Acts that only remove power stay open whatever the attachment declares (SPEC
+/// §15.4): `session.end` and `driver.detach` of a session of a dropped kind.
+#[test]
+fn ending_works_for_a_kind_the_attachment_dropped() {
+    run(
+        json!({"fixture": fixture(), "steps": [
+            attach_kinds("a1", "w", "driver_a", 1, json!(["acme.chat"])),
+            end("ended", "w", "driver_a", S_ALICE, 1, "e-1"),
+            detach("detach", "w", "driver_a", true, "d-1")
+        ]}),
+        json!({
+            "step_expectations": [
+                {"name": "ended", "result": {"ended": true}},
+                {"name": "detach", "result": {"ended_sessions": [
+                    {"member_id": "lead", "session": {"session_id": S_LEAD, "epoch": 1}}
+                ]}}
+            ],
+            "audit_counts": {"session.ended": 2}
         }),
     );
 }

@@ -1353,6 +1353,21 @@ impl ControlStore for MemoryStore {
             .current
             .get(&(*swarm, member.clone()))
             .and_then(|id| t.sessions.get(id))
+            .filter(|s| s.ended.is_none())
+            .cloned();
+        Ok(self.counted(row.into_iter().collect()).pop())
+    }
+
+    fn latest_session(
+        &self,
+        swarm: &SwarmId,
+        member: &MemberId,
+    ) -> Result<Option<SessionRecord>, StoreError> {
+        let t = self.read()?;
+        let row = t
+            .current
+            .get(&(*swarm, member.clone()))
+            .and_then(|id| t.sessions.get(id))
             .cloned();
         Ok(self.counted(row.into_iter().collect()).pop())
     }
@@ -1522,6 +1537,26 @@ fn commit_policy_in(
         t.shadow.committers.insert(policy.swarm, by);
     }
     t.policies.insert(policy.swarm, policy);
+    Ok(())
+}
+
+/// SPEC §15.4 "A session ends": the named session must be its member's latest and
+/// not ended.
+fn end_in(
+    t: &mut Tables,
+    end: &swarm_kernel_core::lineage::SessionEnd,
+    at: WallMs,
+) -> Result<(), StoreError> {
+    let latest = t.current.get(&(end.swarm, end.member.clone())).copied();
+    let session = t
+        .sessions
+        .get_mut(&end.session_id)
+        .filter(|s| latest == Some(s.session_id) && s.epoch == end.epoch && s.ended.is_none())
+        .ok_or(StoreError::Conflict)?;
+    session.ended = Some(swarm_kernel_core::traits::SessionEnded {
+        at,
+        reason: end.reason,
+    });
     Ok(())
 }
 
@@ -2364,6 +2399,9 @@ fn commit_lifecycle_in(t: &mut Tables, w: &LifecycleWrite) -> Result<(), StoreEr
         a.placement = Some(pw.placement.clone());
     }
     apply_transitions(t, &w.deliveries)?;
+    for end in &w.ended_sessions {
+        end_in(t, end, w.at)?;
+    }
     if let Some(session) = &w.session {
         bind_in(t, session.clone(), w.at)?;
     }

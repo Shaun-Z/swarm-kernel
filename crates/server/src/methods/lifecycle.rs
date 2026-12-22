@@ -1582,7 +1582,8 @@ impl<S: Store> Service<S> {
                 }
             }
         }
-        let epoch = match &previous {
+        // The next epoch follows the latest session, also an ended one (SPEC §15.4).
+        let epoch = match self.store.latest_session(&swarm, &member)? {
             None => Epoch::FIRST,
             Some(prev) => prev.epoch.next().ok_or(KernelError::Internal)?,
         };
@@ -1621,7 +1622,9 @@ impl<S: Store> Service<S> {
         if let Some(prev) = &previous {
             // Parsed, not bytes: an encoding difference must not archive a live session.
             let old: DriverBinding = serde_json::from_slice(&prev.binding).map_err(corrupt)?;
-            self.supersede_pinned(&mut write, prev, old == p.binding, &intent_id, now)?;
+            let mut seq = next_seq(self.store.intent_max_seq(&swarm)?)?;
+            let same = old == p.binding;
+            self.supersede_pinned(&mut write, prev, same, Some(&intent_id), &mut seq, now)?;
         }
         let mut done = intent.clone();
         done.state = IntentState::Done;
@@ -1649,6 +1652,7 @@ impl<S: Store> Service<S> {
             epoch,
             driver,
             binding: serde_json::to_vec(&p.binding).map_err(internal)?,
+            ended: None,
         });
         write.operation = Some(self.operation(key, digest, &result)?);
         self.commit_lifecycle_write(write)?;

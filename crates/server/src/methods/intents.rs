@@ -1292,26 +1292,29 @@ impl<S: Store> Service<S> {
     /// intents pinned to it are superseded inside `write`. A `reset` or `rebind` that
     /// may have run is `failed` with a `cleanup` intent under its `replay_key`; one that
     /// never ran is `cancelled`. An `archive` stays open, since nothing else ends the
-    /// replaced native session, unless the new session uses that `same_object`.
+    /// replaced native session, unless the new session uses that `same_object`. A
+    /// session that ends without a new bind (SPEC §15.4 "A session ends") uses the
+    /// same rule with no `completing` intent. `seq` is the next free intent sequence
+    /// number, shared by every call that adds to one `write`.
     pub(crate) fn supersede_pinned(
         &self,
         write: &mut LifecycleWrite,
         previous: &SessionRecord,
         same_object: bool,
-        completing: &IntentId,
+        completing: Option<&IntentId>,
+        seq: &mut u64,
         now: WallMs,
     ) -> Result<(), KernelError> {
         let old = pin(previous);
         let intents = self.store.open_intents(&write.swarm)?;
-        let mut seq = next_seq(self.store.intent_max_seq(&write.swarm)?)?;
         for i in &intents {
-            if i.intent_id == *completing || !i.is_open() || i.expected_session != Some(old) {
+            if Some(&i.intent_id) == completing || !i.is_open() || i.expected_session != Some(old) {
                 continue;
             }
             let superseded = SettlementReason::Superseded;
             let origin = IntentOrigin::Superseded;
             if self
-                .end_with_cleanup(write, i, superseded, origin, &mut seq)?
+                .end_with_cleanup(write, i, superseded, origin, seq)?
                 .is_none()
             {
                 let archive_wanted = i.kind == IntentKind::Archive && !same_object;

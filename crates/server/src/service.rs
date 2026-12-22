@@ -454,6 +454,8 @@ impl<S: Store> Service<S> {
             Params::SwarmList(p) => self.swarm_list(caller, p),
             Params::OperationLookup(p) => self.operation_lookup(caller, p),
             Params::DriverAttach(p) => self.driver_attach(caller, p),
+            Params::DriverDetach(p) => self.driver_detach(caller, p),
+            Params::SessionEnd(p) => self.session_end(caller, p),
             Params::MemberSpawn(p) => self.member_spawn(caller, *p),
             Params::MemberApprove(p) => self.member_approve(caller, p),
             Params::MemberReject(p) => self.member_reject(caller, p),

@@ -580,6 +580,9 @@ pub(crate) fn commit_in(
     faults.check(points::LIFECYCLE_AFTER_ROWS)?;
     apply_transitions(tx, faults, &w.deliveries)?;
     faults.check(points::LIFECYCLE_AFTER_DELIVERIES)?;
+    for end in &w.ended_sessions {
+        crate::end_session_in(tx, end, w.at)?;
+    }
     if let Some(session) = &w.session {
         bind_session_in(tx, faults, session, w.at)?;
     }

@@ -30,7 +30,7 @@ use rusqlite::{
 };
 use swarm_kernel_core::authority::{AuthMethod, AuthorityRecord, Registration};
 use swarm_kernel_core::availability::AvailabilityWrite;
-use swarm_kernel_core::binding::DeliveryDomain;
+use swarm_kernel_core::binding::{DeliveryDomain, SessionEndReason};
 use swarm_kernel_core::delivery::{DeliveryState, DeliveryStatus, lease_open_after};
 use swarm_kernel_core::ids::{
     DeliveryId, MemberId, MessageId, NodeId, ProjectId, Seq, SessionId, SwarmId, TeamId,
@@ -39,8 +39,8 @@ use swarm_kernel_core::operator::{Auth, GrantId};
 use swarm_kernel_core::traits::{
     Admission, AdmitOutcome, AuditEvent, ControlStore, DeliveryRecord, FaultInjector, LedgerStore,
     MessageStore, ORPHANED_SWARMS_LISTED, OperationKey, OperationRecord, OutboxStore, PolicyRecord,
-    PrincipalRecord, PrincipalRef, PrincipalStore, PruneReport, Revocation, SessionRecord,
-    StoreError, StoredMessage, SwarmRecord, TransitionWrite, WallMs,
+    PrincipalRecord, PrincipalRef, PrincipalStore, PruneReport, Revocation, SessionEnded,
+    SessionRecord, StoreError, StoredMessage, SwarmRecord, TransitionWrite, WallMs,
 };
 
 use codec::{Row, corrupt, int, parse, principal, sql_err, uint};
@@ -1278,7 +1278,8 @@ fn swarm_record(row: (String, String, String, String)) -> Result<SwarmRecord, St
     })
 }
 
-const SESSION_COLUMNS: &str = "session_id, swarm_id, member, epoch, driver, binding";
+const SESSION_COLUMNS: &str =
+    "session_id, swarm_id, member, epoch, driver, binding, ended_at, end_reason";
 
 fn session_record(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<SessionRecord, StoreError>> {
     let (id, swarm, member, epoch, driver, binding): (
@@ -1296,7 +1297,17 @@ fn session_record(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<SessionRecor
         r.get(4)?,
         r.get(5)?,
     );
+    let (ended_at, end_reason): (Option<i64>, Option<String>) = (r.get(6)?, r.get(7)?);
     Ok((|| {
+        // Both or neither (SPEC §15.4): anything else no kernel wrote.
+        let ended = match (ended_at, end_reason) {
+            (None, None) => None,
+            (Some(at), Some(reason)) => Some(SessionEnded {
+                at: WallMs(uint(at)?),
+                reason: SessionEndReason::parse(&reason).ok_or_else(corrupt)?,
+            }),
+            _ => return Err(corrupt()),
+        };
         Ok(SessionRecord {
             session_id: parse::<SessionId>(&id)?,
             swarm: parse(&swarm)?,
@@ -1304,6 +1315,7 @@ fn session_record(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<SessionRecor
             epoch: swarm_kernel_core::ids::Epoch::new(uint(epoch)?).map_err(|_| corrupt())?,
             driver: parse(&driver)?,
             binding,
+            ended,
         })
     })())
 }
@@ -1539,6 +1551,18 @@ impl ControlStore for SqliteStore {
         swarm: &SwarmId,
         member: &MemberId,
     ) -> Result<Option<SessionRecord>, StoreError> {
+        let row = self
+            .read(|c| current_session_of(c, swarm, member))?
+            .filter(|s| s.ended.is_none());
+        self.count_rows(usize::from(row.is_some()));
+        Ok(row)
+    }
+
+    fn latest_session(
+        &self,
+        swarm: &SwarmId,
+        member: &MemberId,
+    ) -> Result<Option<SessionRecord>, StoreError> {
         let row = self.read(|c| current_session_of(c, swarm, member))?;
         self.count_rows(usize::from(row.is_some()));
         Ok(row)
@@ -1710,6 +1734,34 @@ pub(crate) fn commit_policy_in(
         },
     )?;
     Ok(())
+}
+
+/// Ends `end.session_id` (SPEC §15.4 "A session ends"): a compare-and-set on its
+/// being its member's latest session, not ended yet.
+pub(crate) fn end_session_in(
+    tx: &Transaction<'_>,
+    end: &swarm_kernel_core::lineage::SessionEnd,
+    at: WallMs,
+) -> Result<(), StoreError> {
+    let latest = current_session_of(tx, &end.swarm, &end.member)?;
+    let current = latest.is_some_and(|s| {
+        s.session_id == end.session_id && s.epoch == end.epoch && s.ended.is_none()
+    });
+    if !current {
+        return Err(StoreError::Conflict);
+    }
+    let changed = tx
+        .execute(
+            "UPDATE sessions SET ended_at = ?2, end_reason = ?3
+             WHERE session_id = ?1 AND ended_at IS NULL",
+            params![end.session_id.to_string(), int(at.0)?, end.reason.as_str()],
+        )
+        .map_err(|e| sql_err(&e))?;
+    if changed == 1 {
+        Ok(())
+    } else {
+        Err(StoreError::Conflict)
+    }
 }
 
 /// The compare-and-set epoch write of [`ControlStore::bind_session`], inside a
@@ -2214,6 +2266,21 @@ pub fn create_v12_database(dir: &Path) -> Result<PathBuf, StoreError> {
     Ok(path)
 }
 
+/// Creates `<dir>/ledger.sqlite3` with exactly the v14 schema (the last before
+/// session ends, H1-2d), for migration tests. Test fixtures only.
+#[cfg(feature = "test-fixtures")]
+pub fn create_v14_database(dir: &Path) -> Result<PathBuf, StoreError> {
+    let path = dir.join(DB_FILE);
+    create_owner_only(&path).map_err(|_| StoreError::Unavailable)?;
+    let conn = Connection::open(&path).map_err(|e| sql_err(&e))?;
+    for migration in schema::MIGRATIONS.get(..14).unwrap_or_default() {
+        conn.execute_batch(migration).map_err(|e| sql_err(&e))?;
+    }
+    conn.execute_batch("PRAGMA user_version=14")
+        .map_err(|e| sql_err(&e))?;
+    Ok(path)
+}
+
 /// Creates `<dir>/ledger.sqlite3` with exactly the v13 schema (the last before
 /// per-principal attachments and delivery domains, H1-2), for migration tests. Test
 /// fixtures only.
@@ -2278,9 +2345,19 @@ impl SqliteStore {
     pub fn seed_session(&mut self, s: &SessionRecord) -> Result<(), StoreError> {
         self.conn
             .execute(
-                "INSERT OR REPLACE INTO sessions (session_id, swarm_id, member, epoch, driver, binding)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![s.session_id.to_string(), s.swarm.to_string(), s.member.as_str(), int(s.epoch.get())?, s.driver.to_string(), s.binding],
+                "INSERT OR REPLACE INTO sessions (session_id, swarm_id, member, epoch, driver, binding,
+                   ended_at, end_reason)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    s.session_id.to_string(),
+                    s.swarm.to_string(),
+                    s.member.as_str(),
+                    int(s.epoch.get())?,
+                    s.driver.to_string(),
+                    s.binding,
+                    s.ended.map(|e| int(e.at.0)).transpose()?,
+                    s.ended.map(|e| e.reason.as_str()),
+                ],
             )
             .map_err(|e| sql_err(&e))
             .map(drop)
@@ -2411,12 +2488,15 @@ impl SqliteStore {
 
     /// Takes the ledger back to schema 11 with its rows: an older ledger that holds a
     /// Swarm. V12 only adds indexes; the availability records of V13 and the
-    /// attachments, delivery domains and intent pins of V14 are lost. Test
+    /// attachments, delivery domains and intent pins of V14 and the session ends of
+    /// V15 are lost. Test
     /// fixtures only.
     pub fn back_to_v11(self) -> Result<(), StoreError> {
         self.conn
             .execute_batch(
-                "DROP TABLE driver_attachments;
+                "ALTER TABLE sessions DROP COLUMN ended_at;
+                 ALTER TABLE sessions DROP COLUMN end_reason;
+                 DROP TABLE driver_attachments;
                  ALTER TABLE deliveries DROP COLUMN holder_attach_epoch;
                  ALTER TABLE deliveries DROP COLUMN domain_driver;
                  ALTER TABLE deliveries DROP COLUMN domain_kind;

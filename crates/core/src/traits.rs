@@ -432,6 +432,16 @@ pub struct SessionRecord {
     pub driver: DriverId,
     /// The driver binding as canonical JSON (native IDs live only here, SPEC §2).
     pub binding: Vec<u8>,
+    /// Set when the session ended without a new bind (SPEC §15.4 "A session ends"):
+    /// its epoch is no longer current, and no later session exists yet.
+    pub ended: Option<SessionEnded>,
+}
+
+/// When and why a session ended (SPEC §15.4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SessionEnded {
+    pub at: WallMs,
+    pub reason: crate::binding::SessionEndReason,
 }
 
 /// Swarms, policies, sessions, scopes and operation records. Every write is one
@@ -474,16 +484,25 @@ pub trait ControlStore {
     ) -> Result<(), StoreError>;
 
     fn session(&self, id: &SessionId) -> Result<Option<SessionRecord>, StoreError>;
-    /// The current (highest-epoch) session of `member` in `swarm`.
+    /// The current session of `member` in `swarm`: its highest-epoch session, unless
+    /// that one has ended (SPEC §15.4 "A session ends").
     fn current_session(
+        &self,
+        swarm: &SwarmId,
+        member: &MemberId,
+    ) -> Result<Option<SessionRecord>, StoreError>;
+    /// The highest-epoch session of `member` in `swarm`, ended or not: the epoch a
+    /// new bind follows.
+    fn latest_session(
         &self,
         swarm: &SwarmId,
         member: &MemberId,
     ) -> Result<Option<SessionRecord>, StoreError>;
     // There is no whole-Swarm session read: sessions are kept per member ever bound,
     // so every read names its member or session (P3-10b3, Lead ruling #1546).
-    /// Compare-and-set: `session.epoch` must be the member's current epoch + 1 (1 if
-    /// none); the earlier session stays readable but is no longer current.
+    /// Compare-and-set: `session.epoch` must be the member's latest epoch + 1 (1 if
+    /// none), ended or not; the earlier session stays readable but is no longer
+    /// current.
     fn bind_session(
         &mut self,
         session: SessionRecord,

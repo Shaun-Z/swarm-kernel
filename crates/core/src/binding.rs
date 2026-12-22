@@ -48,6 +48,47 @@ impl Binding {
     }
 }
 
+/// Why a session ended without a new bind (SPEC §15.4 "A session ends").
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SessionEndReason {
+    /// `session.end` `archived`, or the `done` of the `archive` intent that names it.
+    Archived,
+    /// `session.end` `exited`.
+    Exited,
+    /// `session.end` `lost`.
+    Lost,
+    /// `driver.detach` with `end_sessions: true`.
+    Detached,
+}
+
+impl SessionEndReason {
+    pub const ALL: [SessionEndReason; 4] = [
+        SessionEndReason::Archived,
+        SessionEndReason::Exited,
+        SessionEndReason::Lost,
+        SessionEndReason::Detached,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            SessionEndReason::Archived => "archived",
+            SessionEndReason::Exited => "exited",
+            SessionEndReason::Lost => "lost",
+            SessionEndReason::Detached => "detached",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|r| r.as_str() == text)
+    }
+}
+
+impl std::fmt::Display for SessionEndReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Who owns a session (SPEC §15.4 "Ownership"): the driver principal that bound it,
 /// or the operator that opened a pull-only session.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]

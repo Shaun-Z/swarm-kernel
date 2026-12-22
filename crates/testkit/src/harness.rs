@@ -413,6 +413,7 @@ impl<S: FixtureStore> Harness<S> {
                     None => format!(r#"{{"kind":"paseo","agent_id":"fixture-agent-{member}"}}"#)
                         .into_bytes(),
                 },
+                ended: None,
             })?;
         }
 

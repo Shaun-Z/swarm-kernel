@@ -137,6 +137,9 @@ fn is_kernel_only(method: Method) -> bool {
             | Method::CapabilityCheck
             | Method::SwarmStatus
             | Method::DriverAvailability
+            // SPEC §15.4. `driver.detach` checks its attachment after its repeat.
+            | Method::DriverDetach
+            | Method::SessionEnd
     )
 }
 
@@ -165,7 +168,8 @@ fn is_attached_only(params: &Params) -> bool {
         | Params::MessageSend(_)
         | Params::MemberSpawn(_)
         | Params::DriverIntents(_)
-        | Params::DriverAvailability(_) => true,
+        | Params::DriverAvailability(_)
+        | Params::SessionEnd(_) => true,
         Params::MemberTerminate(p) => p.scope.0 == TerminateScope::One,
         Params::MessageGet(p) => p.viewer.is_some(),
         Params::MessageList(p) => p.viewer.is_some(),

@@ -423,7 +423,7 @@ mod tests {
             pragmas["user_version"],
             format!("Integer({SCHEMA_VERSION})")
         );
-        assert_eq!(SCHEMA_VERSION, 14);
+        assert_eq!(SCHEMA_VERSION, 15);
         use swarm_kernel_core::traits::{ControlStore, OutboxStore, PrincipalRef, PrincipalStore};
         assert!(store.swarm(&SWARM.parse().unwrap()).unwrap().is_some());
         assert!(store.delivery(&D1.parse().unwrap()).unwrap().is_some());
@@ -1964,7 +1964,7 @@ mod tests {
             .unwrap()
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 14);
+        assert_eq!(version, 15);
         check_invariants(&path, None);
     }
 
@@ -2163,8 +2163,89 @@ mod tests {
             .unwrap()
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 14);
+        assert_eq!(version, 15);
         check_invariants(&path, None);
+    }
+
+    /// H1-2d (V15): a V14 database with live sessions migrates with every existing
+    /// column untouched, and no session has ended. A row with half an end mark is
+    /// corrupt, never read as a live session.
+    #[test]
+    fn a_v14_database_with_sessions_migrates_to_v15() {
+        use swarm_kernel_core::ids::MemberId;
+        use swarm_kernel_core::traits::{ControlStore, StoreError};
+        const S1: &str = "sess_0123456789ABCDEFGHJKMNPQRS";
+        const S2: &str = "sess_1123456789ABCDEFGHJKMNPQRS";
+        let dir = temp_store_dir().unwrap();
+        let _guard = DirGuard(dir.clone());
+        let path = swarm_kernel_store::create_v14_database(&dir).unwrap();
+        let rows = || -> Vec<String> {
+            let c = Connection::open(&path).unwrap();
+            let mut stmt = c
+                .prepare(
+                    "SELECT concat_ws(' ', quote(session_id), quote(swarm_id), quote(member), \
+                     quote(epoch), quote(driver), quote(binding)) FROM sessions \
+                     ORDER BY session_id",
+                )
+                .unwrap();
+            let rows = stmt.query_map([], |r| r.get(0)).unwrap();
+            rows.collect::<Result<_, _>>().unwrap()
+        };
+        {
+            let c = Connection::open(&path).unwrap();
+            c.execute_batch(&format!(
+                "INSERT INTO swarms VALUES ('{SWARM}', 'prj_0123456789ABCDEFGHJKMNPQRS', 'loc', 'team');
+                 INSERT INTO sessions VALUES ('{S1}', '{SWARM}', 'alice', 1, '{DRV}',
+                     CAST('{{\"kind\":\"paseo\",\"agent_id\":\"a\"}}' AS BLOB));
+                 INSERT INTO sessions VALUES ('{S2}', '{SWARM}', 'alice', 2, '{DRV}',
+                     CAST('{{\"kind\":\"acme.chat\",\"handle\":\"h\"}}' AS BLOB));"
+            ))
+            .unwrap();
+        }
+        let before = rows();
+        assert_eq!(before.len(), 2);
+        assert_eq!(
+            SqliteStore::open_with(&dir, Arc::new(NoFaults), false).err(),
+            Some(OpenError::NeedsMigration(14))
+        );
+        let store = SqliteStore::open(&dir, Arc::new(NoFaults)).unwrap();
+        let swarm = SWARM.parse().unwrap();
+        let alice: MemberId = "alice".parse().unwrap();
+        let current = store.current_session(&swarm, &alice).unwrap().unwrap();
+        assert_eq!(
+            (current.session_id.to_string(), current.ended),
+            (S2.to_owned(), None)
+        );
+        let latest = store.latest_session(&swarm, &alice).unwrap().unwrap();
+        assert_eq!(latest.session_id, current.session_id);
+        drop(store);
+        assert_eq!(rows(), before);
+        let c = Connection::open(&path).unwrap();
+        let marks: i64 = c
+            .query_row(
+                "SELECT count(*) FROM sessions WHERE ended_at IS NOT NULL OR end_reason IS NOT NULL",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(marks, 0);
+        let version: u32 = c
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, 15);
+        check_invariants(&path, None);
+        // Half an end mark: corrupt, not a live session.
+        c.execute(
+            &format!("UPDATE sessions SET ended_at = {NOW} WHERE session_id = '{S2}'"),
+            [],
+        )
+        .unwrap();
+        drop(c);
+        let store = SqliteStore::open(&dir, Arc::new(NoFaults)).unwrap();
+        assert_eq!(
+            store.current_session(&swarm, &alice).err(),
+            Some(StoreError::Corrupt)
+        );
     }
 
     /// An availability row that no kernel writes is reported as corrupt and never
