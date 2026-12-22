@@ -522,6 +522,9 @@ impl<S: Store> Engine<S> {
                 .log
                 .warn(&format!("tick failed: {}", e.code().as_str())),
         }
+        for note in self.service.take_notes() {
+            self.log.warn(&format!("timer: {note}"));
+        }
         self.close_stale(false);
     }
 
@@ -1365,6 +1368,50 @@ mod tests {
                 DRIVER => &["delivery.available", "lifecycle.available", "message.state"],
                 _ => &[],
             }
+        }
+
+        #[derive(Default)]
+        struct Lines(std::sync::Mutex<Vec<String>>);
+
+        impl Log for Lines {
+            fn info(&self, _: &str) {}
+            fn warn(&self, line: &str) {
+                self.0.lock().unwrap().push(line.to_owned());
+            }
+        }
+
+        /// SPEC §15.11 "A damaged Swarm": the tick that marks a Swarm logs it, once, and
+        /// does not leave the line to the next request.
+        #[test]
+        fn the_timer_logs_a_mark_at_once() {
+            use swarm_kernel_core::traits::{AuthorityStore, PolicyRecord, WallMs};
+            use swarm_kernel_testkit::backend::FixtureStore;
+            let mut kit = Kit::new();
+            let lines = Arc::new(Lines::default());
+            kit.engine.log = lines.clone();
+            let swarm: SwarmId = SWARM.parse().unwrap();
+            let store = kit.engine.service.store_mut();
+            let mut record = store.authority(&swarm).unwrap().unwrap();
+            record.authority = swarm_kernel_core::authority::Authority::Kernel;
+            record.mode_revision = 1;
+            store.seed_authority(record);
+            let policy = PolicyRecord {
+                swarm,
+                revision: 1,
+                digest: String::new(),
+                policy_digest: String::new(),
+                policy: b"secret{".to_vec(),
+                committed_at: WallMs(1),
+            };
+            FixtureStore::seed_policy(store, policy).unwrap();
+            for _ in 0..3 {
+                kit.engine.tick();
+            }
+            let lines = lines.0.lock().unwrap().clone();
+            assert_eq!(lines.len(), 1, "{lines:?}");
+            let start = format!("timer: swarm {SWARM}: a stored policy row is damaged");
+            assert!(lines.iter().all(|l| l.starts_with(&start)), "{lines:?}");
+            assert!(!lines.iter().any(|l| l.contains("secret")), "{lines:?}");
         }
 
         /// SPEC §12.2: after a rotation or a revocation, an idle connection of that

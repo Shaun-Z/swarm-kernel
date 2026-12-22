@@ -34,7 +34,7 @@ impl<S: Store> Service<S> {
     /// only removes power.
     pub(crate) fn session_end(&mut self, caller: &Caller, p: SessionEndParams) -> Outcome {
         let swarm = p.swarm_id.0;
-        self.in_scope(caller, &swarm)?;
+        self.in_scope_to_end(caller, &swarm)?;
         let owner = match (caller.driver_id(), caller.operator_id()) {
             (Some(d), _) => SessionOwner::Driver(d),
             (_, Some(o)) => SessionOwner::Operator(o),

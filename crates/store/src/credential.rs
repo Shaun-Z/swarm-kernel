@@ -16,6 +16,7 @@ use swarm_kernel_core::ids::{CredentialId, Epoch, SessionId, SwarmId};
 use swarm_kernel_core::traits::{AuditEvent, PrincipalRef, SessionRecord, StoreError, WallMs};
 
 use crate::codec::{corrupt, int, parse, principal, sql_err, uint};
+use crate::damage::served;
 use crate::{
     AuditCtx, SESSION_COLUMNS, SESSION_CURRENT, SqliteStore, live_principal_in, parse_principal,
     points, principal_live_in, push_audit, record_operation, session_record,
@@ -420,30 +421,42 @@ pub(crate) fn issue_in(
 
 impl CredentialStore for SqliteStore {
     fn credential(&self, id: &CredentialId) -> Result<Option<Credential>, StoreError> {
-        self.read(|c| by_id(c, id))
+        self.read_by_id(
+            "credential",
+            "SELECT swarm_id FROM credentials WHERE credential_id = ?1",
+            &id.to_string(),
+            |c| by_id(c, id),
+        )
     }
 
     fn credential_by_token(
         &self,
         token_hash: &[u8; 32],
     ) -> Result<Option<(Credential, [u8; 32])>, StoreError> {
-        self.read(|c| {
-            let row = c
-                .query_row(
-                    &format!("SELECT {COLUMNS}, token_hash FROM credentials WHERE token_hash = ?1"),
-                    [&token_hash[..]],
-                    |r| {
-                        Ok(decode(r).and_then(|cred| {
-                            let hash: Vec<u8> = r.get(12).map_err(|e| sql_err(&e))?;
-                            let hash: [u8; 32] = hash.try_into().map_err(|_| corrupt())?;
-                            Ok((cred, hash))
-                        }))
-                    },
-                )
-                .optional()
-                .map_err(|e| sql_err(&e))?;
-            row.transpose()
-        })
+        self.read_by_id(
+            "credential",
+            "SELECT swarm_id FROM credentials WHERE token_hash = ?1",
+            &&token_hash[..],
+            |c| {
+                let row = c
+                    .query_row(
+                        &format!(
+                            "SELECT {COLUMNS}, token_hash FROM credentials WHERE token_hash = ?1"
+                        ),
+                        [&token_hash[..]],
+                        |r| {
+                            Ok(decode(r).and_then(|cred| {
+                                let hash: Vec<u8> = r.get(12).map_err(|e| sql_err(&e))?;
+                                let hash: [u8; 32] = hash.try_into().map_err(|_| corrupt())?;
+                                Ok((cred, hash))
+                            }))
+                        },
+                    )
+                    .optional()
+                    .map_err(|e| sql_err(&e))?;
+                row.transpose()
+            },
+        )
     }
 
     fn session_current(
@@ -577,45 +590,52 @@ impl CredentialStore for SqliteStore {
     }
 
     fn credentials_expiring(&self, now: WallMs, max: usize) -> Result<Vec<Credential>, StoreError> {
-        let max = i64::try_from(max).unwrap_or(i64::MAX);
         self.read(|c| {
+            // Every Swarm, also one that is no longer served: an expiry only removes power.
             let mut stmt = c
                 .prepare(&format!(
                     "SELECT {COLUMNS} FROM credentials
                      WHERE state = 'live' AND expires_at <= ?1
-                     ORDER BY expires_at, credential_id LIMIT ?2"
+                     ORDER BY expires_at, credential_id"
                 ))
                 .map_err(|e| sql_err(&e))?;
-            stmt.query_map(params![int(now.0)?, max], |r| Ok(decode(r)))
-                .map_err(|e| sql_err(&e))?
-                .map(|r| r.map_err(|e| sql_err(&e))?)
-                .collect()
+            let rows = stmt
+                .query_map(params![int(now.0)?], |r| Ok((r.get(1).ok(), decode(r))))
+                .map_err(|e| sql_err(&e))?;
+            self.readable("credential", rows, max)
         })
     }
 
     fn prune_credentials(&mut self, before: WallMs, max: usize) -> Result<usize, StoreError> {
         let max = i64::try_from(max).unwrap_or(i64::MAX);
+        let left_out = self.left_out.clone();
         self.write(points::PRUNE, points::PRUNE_COMMIT, |tx, _| {
             let old = tx
                 .execute(
-                    "DELETE FROM credentials WHERE credential_id IN (
-                        SELECT credential_id FROM credentials
-                        WHERE state <> 'live' AND state_at < ?1
-                        ORDER BY state_at, credential_id LIMIT ?2)",
-                    params![int(before.0)?, max],
+                    concat!(
+                        "DELETE FROM credentials WHERE credential_id IN (
+                            SELECT credential_id FROM credentials
+                            WHERE state <> 'live' AND state_at < ?1 AND ",
+                        served!("swarm_id", "?3"),
+                        " ORDER BY state_at, credential_id LIMIT ?2)"
+                    ),
+                    params![int(before.0)?, max, left_out],
                 )
                 .map_err(|e| sql_err(&e))?;
             let left = max.saturating_sub(i64::try_from(old).unwrap_or(i64::MAX));
             let over = tx
                 .execute(
-                    "DELETE FROM credentials WHERE credential_id IN (
-                        SELECT credential_id FROM (
-                            SELECT credential_id, state_at, ROW_NUMBER() OVER (
-                                PARTITION BY swarm_id
-                                ORDER BY state_at DESC, credential_id DESC) AS n
-                            FROM credentials WHERE state <> 'live')
-                        WHERE n > ?1 ORDER BY state_at, credential_id LIMIT ?2)",
-                    params![int(DEAD_PER_SWARM)?, left],
+                    concat!(
+                        "DELETE FROM credentials WHERE credential_id IN (
+                            SELECT credential_id FROM (
+                                SELECT credential_id, state_at, ROW_NUMBER() OVER (
+                                    PARTITION BY swarm_id
+                                    ORDER BY state_at DESC, credential_id DESC) AS n
+                                FROM credentials WHERE state <> 'live' AND ",
+                        served!("swarm_id", "?3"),
+                        ") WHERE n > ?1 ORDER BY state_at, credential_id LIMIT ?2)"
+                    ),
+                    params![int(DEAD_PER_SWARM)?, left, left_out],
                 )
                 .map_err(|e| sql_err(&e))?;
             Ok(old.saturating_add(over))

@@ -12,6 +12,7 @@ pub mod config;
 pub mod conn;
 mod content;
 mod cursor;
+mod damage;
 pub mod event;
 mod members;
 mod methods;

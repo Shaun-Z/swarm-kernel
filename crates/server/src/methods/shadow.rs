@@ -1481,10 +1481,15 @@ impl<S: Store> Service<S> {
     /// leave the work for the next tick.
     pub(crate) fn shadow_tick(&mut self, now: WallMs, mono: MonoMs) {
         let late = self.config.shadow.late_threshold_ms;
+        self.contain_damage();
         if let Ok(due) = self.store.due_attempts(now, MISSING_BATCH) {
             let mut per_window: BTreeMap<WindowId, ShadowBatch> = BTreeMap::new();
             for row in due {
                 let Ok(mut attempt) = serde_json::from_slice::<Attempt>(&row.state) else {
+                    // Its Swarm is marked, so the row is not read again.
+                    if let Ok(Some(w)) = self.store.shadow_window(&row.window_id) {
+                        let _ = self.decoded::<(), _>(&w.swarm, "shadow attempt", Err(()));
+                    }
                     continue;
                 };
                 let missing = attempt.take_missing(now.0, late);

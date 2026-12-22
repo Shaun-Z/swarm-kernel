@@ -417,13 +417,17 @@ fn attachments_in(
     Ok(out)
 }
 
+/// The Swarm of a transition, and so of its manifest and settlements.
+const TRANSITION_SWARM: &str = "SELECT swarm_id FROM swarm_transitions WHERE transition_id = ?1";
+
 impl AuthorityStore for SqliteStore {
     fn authority(&self, swarm: &SwarmId) -> Result<Option<AuthorityRecord>, StoreError> {
-        self.read(|c| read(c, swarm))
+        let row = "SELECT swarm_id FROM swarm_authority WHERE swarm_id = ?1";
+        self.read_by_id("authority", row, &swarm.to_string(), |c| read(c, swarm))
     }
 
     fn last_transition(&self, swarm: &SwarmId) -> Result<Option<TransitionRecord>, StoreError> {
-        self.read(|c| {
+        self.read_for(swarm, "transition", |c| {
             // `mode_revision` is the one at begin, which every commit raises: it orders
             // the switches whatever the wall clock did. NULL (a row from before schema
             // V9) sorts below every number.
@@ -455,14 +459,14 @@ impl AuthorityStore for SqliteStore {
         swarm: &SwarmId,
         driver: &DriverId,
     ) -> Result<Option<AttachmentRecord>, StoreError> {
-        self.read(|c| attachment_in(c, swarm, driver))
+        self.read_for(swarm, "attachment", |c| attachment_in(c, swarm, driver))
     }
 
     fn attachments(
         &self,
         swarm: &SwarmId,
     ) -> Result<Vec<(DriverId, AttachmentRecord)>, StoreError> {
-        self.read(|c| attachments_in(c, swarm))
+        self.read_for(swarm, "attachment", |c| attachments_in(c, swarm))
     }
 
     fn authority_audit(
@@ -487,13 +491,17 @@ impl AuthorityStore for SqliteStore {
     }
 
     fn transition_detail(&self, id: &TransitionId) -> Result<Option<TransitionDetail>, StoreError> {
-        let row = self.read(|c| detail(c, id))?;
+        let row = self.read_by_id("transition", TRANSITION_SWARM, &id.to_string(), |c| {
+            detail(c, id)
+        })?;
         self.count_rows(usize::from(row.is_some()));
         Ok(row)
     }
 
     fn settlements(&self, id: &TransitionId) -> Result<Vec<SettlementRecord>, StoreError> {
-        self.read(|c| settlement_rows(c, id, "", i64::MAX))
+        self.read_by_id("settlement", TRANSITION_SWARM, &id.to_string(), |c| {
+            settlement_rows(c, id, "", i64::MAX)
+        })
     }
 
     fn settlements_page(
@@ -503,7 +511,9 @@ impl AuthorityStore for SqliteStore {
         limit: usize,
     ) -> Result<Vec<SettlementRecord>, StoreError> {
         let limit = i64::try_from(limit).unwrap_or(i64::MAX);
-        let rows = self.read(|c| settlement_rows(c, id, after.unwrap_or(""), limit))?;
+        let rows = self.read_by_id("settlement", TRANSITION_SWARM, &id.to_string(), |c| {
+            settlement_rows(c, id, after.unwrap_or(""), limit)
+        })?;
         self.count_rows(rows.len());
         Ok(rows)
     }
@@ -528,7 +538,9 @@ impl AuthorityStore for SqliteStore {
         limit: usize,
     ) -> Result<Vec<ManifestItem>, StoreError> {
         let limit = i64::try_from(limit).unwrap_or(i64::MAX);
-        let rows = self.read(|c| manifest_rows(c, id, after.unwrap_or(""), limit))?;
+        let rows = self.read_by_id("manifest item", TRANSITION_SWARM, &id.to_string(), |c| {
+            manifest_rows(c, id, after.unwrap_or(""), limit)
+        })?;
         self.count_rows(rows.len());
         Ok(rows)
     }
@@ -569,7 +581,9 @@ impl AuthorityStore for SqliteStore {
     }
 
     fn manifest(&self, id: &TransitionId) -> Result<Vec<ManifestItem>, StoreError> {
-        self.read(|c| manifest_rows(c, id, "", i64::MAX))
+        self.read_by_id("manifest item", TRANSITION_SWARM, &id.to_string(), |c| {
+            manifest_rows(c, id, "", i64::MAX)
+        })
     }
 
     fn handback(
@@ -577,11 +591,11 @@ impl AuthorityStore for SqliteStore {
         swarm: &SwarmId,
         id: &HandbackId,
     ) -> Result<Option<HandbackMeta>, StoreError> {
-        self.read(|c| handback_in(c, swarm, id))
+        self.read_for(swarm, "handback", |c| handback_in(c, swarm, id))
     }
 
     fn handbacks_of(&self, swarm: &SwarmId) -> Result<Vec<HandbackId>, StoreError> {
-        self.read(|c| {
+        self.read_for(swarm, "handback", |c| {
             let mut stmt = c
                 .prepare(
                     "SELECT handback_id FROM handbacks WHERE swarm_id = ?1 ORDER BY rowid DESC",

@@ -39,7 +39,7 @@ impl<S: Store> Service<S> {
             .store
             .current_session(&d.message_id.swarm, &d.recipient)?
         {
-            Some(s) => session_domain(&s),
+            Some(s) => self.decoded(&d.message_id.swarm, "session", session_domain(&s)),
             None => Ok(None),
         }
     }

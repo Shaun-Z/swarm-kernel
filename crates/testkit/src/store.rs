@@ -222,6 +222,8 @@ pub struct MemoryStore {
     fence: Option<swarm_kernel_core::traits::WriteFence>,
     relied: Vec<swarm_kernel_core::traits::ReliedSession>,
     fence_tripped: bool,
+    /// The Swarms the service stopped serving, as `SqliteStore` leaves them out.
+    left_out: BTreeSet<SwarmId>,
 }
 
 impl std::fmt::Debug for MemoryStore {
@@ -248,6 +250,7 @@ impl MemoryStore {
             fence: None,
             relied: Vec::new(),
             fence_tripped: false,
+            left_out: BTreeSet::new(),
         }
     }
 
@@ -480,6 +483,17 @@ fn record_operation(t: &mut Tables, op: OperationRecord) -> Result<(), StoreErro
     Ok(())
 }
 
+impl swarm_kernel_core::traits::DamageStore for MemoryStore {
+    /// Records in memory always decode.
+    fn take_damage(&self) -> BTreeSet<swarm_kernel_core::traits::Damage> {
+        BTreeSet::new()
+    }
+
+    fn leave_out(&mut self, swarms: &BTreeSet<SwarmId>) {
+        self.left_out.clone_from(swarms);
+    }
+}
+
 impl LedgerStore for MemoryStore {
     fn admit(&mut self, a: Admission) -> Result<AdmitOutcome, StoreError> {
         self.write(points::ADMIT, |t| {
@@ -592,6 +606,7 @@ impl LedgerStore for MemoryStore {
         max: u64,
         at: WallMs,
     ) -> Result<PruneReport, StoreError> {
+        let left_out = self.left_out.clone();
         self.write(points::PRUNE, |t| {
             let mut candidates: Vec<(WallMs, u64, DeliveryId)> = t
                 .terminal_at
@@ -600,7 +615,8 @@ impl LedgerStore for MemoryStore {
                 .filter_map(|(id, at)| {
                     let d = t.deliveries.get(id)?;
                     let (_, admitted, _) = t.messages.get(&d.message_id)?;
-                    (*admitted < admitted_before).then_some((*at, d.admission_order, *id))
+                    (*admitted < admitted_before && !left_out.contains(&d.message_id.swarm))
+                        .then_some((*at, d.admission_order, *id))
                 })
                 .collect();
             candidates.sort();
@@ -718,6 +734,7 @@ impl OutboxStore for MemoryStore {
                     DeliveryState::Queued | DeliveryState::Dispatching
                 ) || (d.status.state == DeliveryState::Uncertain && d.domain.stranded))
                     && d.expires_at <= now
+                    && !self.left_out.contains(&d.message_id.swarm)
             })
             .cloned()
             .collect())
@@ -1589,6 +1606,7 @@ impl AvailabilityStore for MemoryStore {
             .values()
             .filter_map(|r| Some((r.wait_end?, r.clone())))
             .filter(|(end, _)| due.is_none_or(|d| *end <= d))
+            .filter(|(_, r)| !self.left_out.contains(&r.swarm))
             .collect();
         // Stable: equal ends stay in (Swarm, member) order.
         rows.sort_by_key(|(end, _)| *end);
@@ -2449,13 +2467,15 @@ impl LifecycleStore for MemoryStore {
         history_before: WallMs,
         max: usize,
     ) -> Result<usize, StoreError> {
+        let left_out = self.left_out.clone();
         self.write(points::LIFECYCLE_PRUNE, |t| {
             let mut removed = 0usize;
             let lineage: Vec<_> = t
                 .lineage
                 .iter()
                 .filter(|(_, m)| {
-                    m.state == LineageState::Terminated
+                    !left_out.contains(&m.swarm)
+                        && m.state == LineageState::Terminated
                         && m.terminated_at.is_some_and(|at| at < before)
                 })
                 .map(|(k, _)| k.clone())
@@ -2469,7 +2489,9 @@ impl LifecycleStore for MemoryStore {
                 .proposals
                 .iter()
                 .filter(|(_, p)| {
-                    p.state != ProposalState::Pending && p.decided_at.is_some_and(|at| at < before)
+                    !left_out.contains(&p.swarm)
+                        && p.state != ProposalState::Pending
+                        && p.decided_at.is_some_and(|at| at < before)
                 })
                 .map(|(k, _)| *k)
                 .take(max.saturating_sub(removed))
@@ -2482,7 +2504,9 @@ impl LifecycleStore for MemoryStore {
                 .intents
                 .iter()
                 .filter(|(_, i)| {
-                    i.state.is_terminal() && i.settled_at.is_some_and(|at| at < before)
+                    !left_out.contains(&i.swarm)
+                        && i.state.is_terminal()
+                        && i.settled_at.is_some_and(|at| at < before)
                 })
                 .map(|(k, _)| *k)
                 .take(max.saturating_sub(removed))
@@ -2493,7 +2517,7 @@ impl LifecycleStore for MemoryStore {
             }
             let mut left = max.saturating_sub(removed);
             t.spawn_history.retain(|h| {
-                if left > 0 && h.at < history_before {
+                if left > 0 && !left_out.contains(&h.swarm) && h.at < history_before {
                     left = left.saturating_sub(1);
                     removed = removed.saturating_add(1);
                     false
@@ -3013,6 +3037,7 @@ impl CredentialStore for MemoryStore {
     }
 
     fn prune_credentials(&mut self, before: WallMs, max: usize) -> Result<usize, StoreError> {
+        let left_out = self.left_out.clone();
         self.write(points::PRUNE, |t| {
             let dead_at = |c: &Credential| match c.state {
                 CredentialState::Live => None,
@@ -3021,6 +3046,7 @@ impl CredentialStore for MemoryStore {
             let mut old: Vec<(u64, CredentialId)> = t
                 .credentials
                 .values()
+                .filter(|(c, _)| !left_out.contains(&c.swarm))
                 .filter_map(|(c, _)| {
                     dead_at(c)
                         .filter(|at| *at < before.0)
@@ -3035,6 +3061,9 @@ impl CredentialStore for MemoryStore {
             let mut left = max.saturating_sub(old.len());
             let mut per_swarm: BTreeMap<SwarmId, Vec<(u64, CredentialId)>> = BTreeMap::new();
             for (c, _) in t.credentials.values() {
+                if left_out.contains(&c.swarm) {
+                    continue;
+                }
                 if let Some(at) = dead_at(c) {
                     per_swarm
                         .entry(c.swarm)

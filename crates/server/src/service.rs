@@ -32,9 +32,9 @@ use swarm_kernel_core::operator::OperatorStore;
 use swarm_kernel_core::policy::Policy;
 use swarm_kernel_core::shadow::ShadowStore;
 use swarm_kernel_core::traits::{
-    AuditEvent, AuthorityStore, Clock, ControlStore, DeliveryRecord, FaultInjector, LedgerStore,
-    MessageStore, MonoMs, OperationKey, OperationRecord, OutboxStore, PrincipalStore, RandomSource,
-    ReliedSession, SessionRecord, TransitionWrite, WallMs, WriteFence,
+    AuditEvent, AuthorityStore, Clock, ControlStore, DamageStore, DeliveryRecord, FaultInjector,
+    LedgerStore, MessageStore, MonoMs, OperationKey, OperationRecord, OutboxStore, PrincipalStore,
+    RandomSource, ReliedSession, SessionRecord, StoreError, TransitionWrite, WallMs, WriteFence,
 };
 use swarm_kernel_proto::envelope::{Method, Params};
 use swarm_kernel_proto::handshake::Version;
@@ -76,6 +76,7 @@ pub trait Store:
     + LifecycleStore
     + AvailabilityStore
     + CredentialStore
+    + DamageStore
 {
 }
 impl<
@@ -89,7 +90,8 @@ impl<
         + ShadowStore
         + AuthorityStore
         + OperatorStore
-        + CredentialStore,
+        + CredentialStore
+        + DamageStore,
 > Store for T
 {
 }
@@ -265,6 +267,8 @@ pub struct Service<S: Store> {
     /// Events of writes that committed before a later step of the same request
     /// failed: they go out with the reply all the same (Lead #307).
     pub(crate) landed: Vec<Event>,
+    /// The Swarms this process no longer serves (SPEC §15.11 "A damaged Swarm").
+    pub(crate) damaged: crate::damage::Damaged,
 }
 
 /// Holds the service while a request's [`WriteFence`] is set, and clears the fence
@@ -428,6 +432,7 @@ impl<S: Store> Service<S> {
             waits_checked: false,
             stranded: Vec::new(),
             landed: Vec::new(),
+            damaged: Default::default(),
         }
     }
 
@@ -574,7 +579,9 @@ impl<S: Store> Service<S> {
         }
         let stranded = std::mem::take(&mut self.stranded);
         reply.events.extend(self.stranded_events(&stranded));
+        self.contain_damage();
         reply.events.extend(self.flush_available());
+        self.keep_served(&mut reply.events);
         self.fit_frame(method, operation, &mut reply);
         reply.notes = std::mem::take(&mut self.notes);
         reply
@@ -680,12 +687,35 @@ impl<S: Store> Service<S> {
 
     /// `not_found` unless `swarm` is in the caller's scopes (SPEC §7.1) and registered.
     pub(crate) fn in_scope(&self, caller: &Caller, swarm: &SwarmId) -> Result<(), KernelError> {
-        let granted = caller.scopes.contains(swarm)
-            || self.store.granted_swarms(caller.principal)?.contains(swarm);
-        if granted && self.store.swarm(swarm)?.is_some() {
-            Ok(())
-        } else {
+        if !self.is_granted(caller, swarm)? || self.store.swarm(swarm)?.is_none() {
             Err(not_found())
+        } else if self.is_damaged(swarm) {
+            Err(KernelError::CorruptStore)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn is_granted(&self, caller: &Caller, swarm: &SwarmId) -> Result<bool, KernelError> {
+        Ok(caller.scopes.contains(swarm)
+            || self.store.granted_swarms(caller.principal)?.contains(swarm))
+    }
+
+    /// As [`Self::in_scope`], for a request that only removes power: damage of the
+    /// Swarm does not refuse it (SPEC §15.11 "A damaged Swarm").
+    pub(crate) fn in_scope_to_end(
+        &self,
+        caller: &Caller,
+        swarm: &SwarmId,
+    ) -> Result<(), KernelError> {
+        if !self.is_granted(caller, swarm)? {
+            return Err(not_found());
+        }
+        match self.store.swarm(swarm) {
+            // An unreadable record still says that the Swarm exists.
+            Ok(Some(_)) | Err(StoreError::Corrupt) => Ok(()),
+            Ok(None) => Err(not_found()),
+            Err(e) => Err(e.into()),
         }
     }
 
@@ -815,10 +845,12 @@ impl<S: Store> Service<S> {
             return Ok(Some(policy.clone()));
         }
         let wire: PolicyWire =
-            serde_json::from_slice(&record.policy).map_err(|_| KernelError::CorruptStore)?;
-        Ok(Some(Arc::new(
-            wire.to_core().map_err(|_| KernelError::CorruptStore)?,
-        )))
+            self.decoded(swarm, "policy", serde_json::from_slice(&record.policy))?;
+        Ok(Some(Arc::new(self.decoded(
+            swarm,
+            "policy",
+            wire.to_core(),
+        )?)))
     }
 
     /// The current policy of `swarm`, parsed once per revision.
@@ -832,8 +864,8 @@ impl<S: Store> Service<S> {
             return Ok(Some(policy.clone()));
         }
         let wire: PolicyWire =
-            serde_json::from_slice(&record.policy).map_err(|_| KernelError::CorruptStore)?;
-        let policy = Arc::new(wire.to_core().map_err(|_| KernelError::CorruptStore)?);
+            self.decoded(swarm, "policy", serde_json::from_slice(&record.policy))?;
+        let policy = Arc::new(self.decoded(swarm, "policy", wire.to_core())?);
         self.policies
             .insert(*swarm, (record.revision, policy.clone()));
         Ok(Some(policy))
@@ -1192,6 +1224,9 @@ impl<S: Store> Service<S> {
     /// for a member that cannot get a message now (SPEC §14.15). Nothing is marked
     /// when it fails.
     fn mark_member(&mut self, swarm: &SwarmId, member: &MemberId) -> Result<(), KernelError> {
+        if self.is_damaged(swarm) {
+            return Ok(());
+        }
         if self.is_blocked(swarm, member)? {
             return Ok(());
         }
@@ -1244,6 +1279,9 @@ impl<S: Store> Service<S> {
         // `lifecycle.available` goes to the Swarm's attached connections only; with
         // no attachment the hint is dropped (an attach leases from the store).
         for (swarm, (last, pending)) in &mut self.lifecycle_available {
+            if self.damaged.contains(swarm) {
+                *pending = false;
+            }
             let due = last.is_none_or(|l| now.0 >= l.0.saturating_add(interval));
             if *pending && due {
                 *pending = false;
@@ -1307,6 +1345,12 @@ impl<S: Store> Service<S> {
                     }
                     ok
                 }
+                // Spent as well: nothing settles a delivery of a Swarm that is not
+                // served, and a restart gives the lease its grace period.
+                Err(KernelError::CorruptStore) => {
+                    self.contain_damage();
+                    true
+                }
                 Err(_) => false,
             };
             if done {
@@ -1326,8 +1370,23 @@ impl<S: Store> Service<S> {
             self.grace = None;
         }
 
-        for d in self.store.deliveries_due(now)? {
-            if !passed(now, d.expires_at) || lapsed.contains(&d.delivery_id) {
+        let due = match self.store.deliveries_due(now) {
+            Ok(due) => due,
+            // The rest of the pass does not depend on it.
+            Err(e) => {
+                self.notes.push(format!(
+                    "deadlines not read ({}); retried by the timer",
+                    KernelError::from(e).code()
+                ));
+                Vec::new()
+            }
+        };
+        self.contain_damage();
+        for d in due {
+            if !passed(now, d.expires_at)
+                || lapsed.contains(&d.delivery_id)
+                || self.is_damaged(&d.message_id.swarm)
+            {
                 continue;
             }
             let note = audit("delivery.deadline", d.delivery_id.to_string());
@@ -1338,14 +1397,20 @@ impl<S: Store> Service<S> {
             } else {
                 DeliveryEvent::Deadline
             };
-            if let Some(w) = self.plan(&d, event, holder_traits(&d), note)? {
-                // Deadlines are re-derived from the store each tick, so a failed
-                // write is simply tried again.
-                if self
-                    .commit_transitions(std::slice::from_ref(&w), Vec::new(), None)
-                    .is_ok()
-                {
-                    events.extend(self.committed_events(std::slice::from_ref(&w)));
+            // Deadlines are re-derived from the store each tick, so a failed read or
+            // write is simply tried again. It stops no other delivery.
+            match self.plan(&d, event, holder_traits(&d), note) {
+                Ok(Some(w)) => {
+                    if self
+                        .commit_transitions(std::slice::from_ref(&w), Vec::new(), None)
+                        .is_ok()
+                    {
+                        events.extend(self.committed_events(std::slice::from_ref(&w)));
+                    }
+                }
+                Ok(None) => {}
+                Err(_) => {
+                    self.contain_damage();
                 }
             }
         }
@@ -1365,7 +1430,9 @@ impl<S: Store> Service<S> {
         let stranded = std::mem::take(&mut self.stranded);
         events.extend(self.stranded_events(&stranded));
         self.retry_wakes();
+        self.contain_damage();
         events.extend(self.flush_available());
+        self.keep_served(&mut events);
         Ok(events)
     }
 
@@ -1390,6 +1457,7 @@ impl<S: Store> Service<S> {
             Ok(_) => self.last_prune = Some(mono),
             Err(_) => {}
         }
+        self.contain_damage();
     }
 
     /// The lapse rule for a lease that ended without a report, if the delivery is
@@ -1404,6 +1472,11 @@ impl<S: Store> Service<S> {
             return Ok(None);
         };
         if d.status.state != DeliveryState::Dispatching || d.lease_epoch != epoch {
+            return Ok(None);
+        }
+        // Nothing is settled in a Swarm that is not served. A restart gives the lease
+        // its grace period.
+        if self.is_damaged(&d.message_id.swarm) {
             return Ok(None);
         }
         let driver = DriverTraits {

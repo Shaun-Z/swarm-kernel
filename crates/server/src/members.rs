@@ -113,7 +113,11 @@ impl<S: Store> Service<S> {
                 id.clone(),
                 LineageEntry {
                     parent: m.parent.clone(),
-                    grants: m.grants_json.as_deref().map(lineage_grants).transpose()?,
+                    grants: m
+                        .grants_json
+                        .as_deref()
+                        .map(|g| self.decoded(swarm, "lineage member", lineage_grants(g)))
+                        .transpose()?,
                     state: m.state,
                     depth: m.depth,
                     generation: m.generation,

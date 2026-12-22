@@ -16,7 +16,7 @@ use swarm_kernel_core::delivery::DeliveryState;
 use swarm_kernel_core::error::{KernelError, Reason};
 use swarm_kernel_core::ids::{DriverId, MemberId, SwarmId};
 use swarm_kernel_core::traits::{
-    AuditEvent, DeliveryRecord, OperationRecord, QueueLimits, TransitionWrite, WallMs,
+    AuditEvent, DeliveryRecord, OperationRecord, QueueLimits, StoreError, TransitionWrite, WallMs,
 };
 use swarm_kernel_proto::availability::{
     DriverAvailabilityParams, DriverAvailabilityResult, MemberReleaseParams, MemberReleaseResult,
@@ -397,8 +397,11 @@ impl<S: Store> Service<S> {
     ) -> Result<Vec<AvailabilityWrite>, KernelError> {
         let mut closed = Vec::new();
         for (swarm, member) in idle {
-            let Some(r) = self.store.availability(swarm, member)? else {
-                continue;
+            let r = match self.store.availability(swarm, member) {
+                Ok(Some(r)) => r,
+                // Damage of one Swarm fails no entry of another.
+                Ok(None) | Err(StoreError::Corrupt) => continue,
+                Err(e) => return Err(e.into()),
             };
             let Some(probe) = r.probe else {
                 continue;
@@ -406,10 +409,11 @@ impl<S: Store> Service<S> {
             let open = match writes.iter().find(|w| w.delivery_id == probe) {
                 Some(w) => w.next.state == DeliveryState::Dispatching || ends_probe(w.next.state),
                 // A retention pass may have removed a delivery handed off long ago.
-                None => self
-                    .store
-                    .delivery(&probe)?
-                    .is_some_and(|d| d.status.state == DeliveryState::Dispatching),
+                None => match self.store.delivery(&probe) {
+                    Ok(d) => d.is_some_and(|d| d.status.state == DeliveryState::Dispatching),
+                    Err(StoreError::Corrupt) => continue,
+                    Err(e) => return Err(e.into()),
+                },
             };
             if !open {
                 closed.push(probe_closed(r, self.wall_now()));
@@ -519,7 +523,11 @@ impl<S: Store> Service<S> {
         let Ok(due) = self.store.waiting(Some(now)) else {
             return;
         };
+        self.contain_damage();
         for r in due {
+            if self.is_damaged(&r.swarm) {
+                continue;
+            }
             let next = r.probing();
             let write = to_probing(r, next, ProbingCause::Time, now);
             match self.store.write_availability(write.clone()) {
@@ -532,7 +540,13 @@ impl<S: Store> Service<S> {
     }
 
     fn clamp_waits(&mut self, now: WallMs) -> Result<(), KernelError> {
-        for r in self.store.waiting(None)? {
+        let waits = self.store.waiting(None)?;
+        self.contain_damage();
+        let mut all = Ok(());
+        for r in waits {
+            if self.is_damaged(&r.swarm) {
+                continue;
+            }
             if let Some(next) = r.clamped(now) {
                 let write = AvailabilityWrite {
                     swarm: r.swarm,
@@ -543,9 +557,12 @@ impl<S: Store> Service<S> {
                     audit: Vec::new(),
                     at: now,
                 };
-                self.store.write_availability(write)?;
+                // One that fails stops no other; the next call tries it again.
+                if let Err(e) = self.store.write_availability(write) {
+                    all = Err(e.into());
+                }
             }
         }
-        Ok(())
+        all
     }
 }

@@ -350,7 +350,7 @@ impl<S: Store> Service<S> {
         p: SessionCredentialRevokeParams,
     ) -> Outcome {
         let swarm = p.swarm_id.0;
-        self.in_scope(caller, &swarm)?;
+        self.in_scope_to_end(caller, &swarm)?;
         let which = match (&p.credential_id, &p.session) {
             (Some(id), None) => {
                 let credential = self
@@ -453,7 +453,11 @@ impl<S: Store> Service<S> {
         if c.state != CredentialState::Live || !caller.scopes.contains(&c.swarm) {
             return Ok(None);
         }
-        let ceiling = c.ceiling.as_deref().map(lineage_grants).transpose()?;
+        let ceiling = self.decoded(
+            &c.swarm,
+            "credential",
+            c.ceiling.as_deref().map(lineage_grants).transpose(),
+        )?;
         let ceiling_wire = c
             .ceiling
             .as_deref()
@@ -594,6 +598,7 @@ impl<S: Store> Service<S> {
                 let _ = self.store.expire_credential(&c.credential_id, now, event);
             }
         }
+        self.contain_damage();
         let due = self
             .last_credential_prune
             .is_none_or(|last| mono.0 >= last.0.saturating_add(PRUNE_INTERVAL_MS));

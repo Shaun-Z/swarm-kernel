@@ -22,7 +22,7 @@ use swarm_kernel_core::lineage::{
     SettlementReason, exempt_gate_closed,
 };
 use swarm_kernel_core::policy::Policy;
-use swarm_kernel_core::traits::{MonoMs, SessionRecord, TransitionWrite, WallMs};
+use swarm_kernel_core::traits::{MonoMs, SessionRecord, StoreError, TransitionWrite, WallMs};
 use swarm_kernel_proto::authority::PlacementWire;
 use swarm_kernel_proto::envelope::Method;
 use swarm_kernel_proto::lifecycle::{
@@ -577,6 +577,9 @@ impl<S: Store> Service<S> {
             .collect();
         for (id, lease_epoch) in due {
             let spent = match self.store.intent(&id) {
+                // Nothing lapses in a Swarm that is not served; after a restart no
+                // attachment has the lease, and it lapses for that.
+                Ok(Some(i)) if self.is_damaged(&i.swarm) => true,
                 Ok(Some(i))
                     if i.state == IntentState::Dispatching && i.lease_epoch == lease_epoch =>
                 {
@@ -584,8 +587,10 @@ impl<S: Store> Service<S> {
                         .is_ok()
                 }
                 Ok(_) => true,
+                Err(StoreError::Corrupt) => true,
                 Err(_) => false,
             };
+            self.contain_damage();
             if spent {
                 self.intent_leases.remove(&id);
             }
@@ -859,72 +864,89 @@ impl<S: Store> Service<S> {
             }
         }
         for (swarm, (record, items)) in by_swarm {
-            let mut write = LifecycleWrite::new(swarm, now, record.lineage_revision);
-            let mut ended: Vec<IntentId> = Vec::new();
-            let mut archived: Vec<Intent> = Vec::new();
-            for (i, evidence) in items {
-                let next = match evidence {
-                    IntentEvidence::Done
-                        if matches!(
-                            i.kind,
-                            IntentKind::Archive | IntentKind::Cleanup | IntentKind::Publish
-                        ) =>
-                    {
-                        if i.kind == IntentKind::Archive {
-                            archived.push(i.clone());
-                        }
-                        settle(&i, IntentState::Done, None, now)
+            if self.is_damaged(&swarm) {
+                continue;
+            }
+            // Damage of one Swarm keeps no evidence from another.
+            let done = self.reconcile_swarm(swarm, &record, items, now);
+            self.contained(done)?;
+        }
+        Ok(())
+    }
+
+    /// The evidence for the intents of one Swarm, in one transaction.
+    fn reconcile_swarm(
+        &mut self,
+        swarm: SwarmId,
+        record: &AuthorityRecord,
+        items: Vec<(Intent, IntentEvidence)>,
+        now: WallMs,
+    ) -> Result<(), KernelError> {
+        let mut write = LifecycleWrite::new(swarm, now, record.lineage_revision);
+        let mut ended: Vec<IntentId> = Vec::new();
+        let mut archived: Vec<Intent> = Vec::new();
+        for (i, evidence) in items {
+            let next = match evidence {
+                IntentEvidence::Done
+                    if matches!(
+                        i.kind,
+                        IntentKind::Archive | IntentKind::Cleanup | IntentKind::Publish
+                    ) =>
+                {
+                    if i.kind == IntentKind::Archive {
+                        archived.push(i.clone());
                     }
-                    // `done` for a bind-completed or workspace intent proves nothing
-                    // the kernel can apply: it needs the bind or the report.
-                    IntentEvidence::Done => {
-                        write.audit.push(audit(
-                            "intent.reconcile.ignored",
-                            format!("intent {} kind {} evidence done", i.intent_id, i.kind),
-                        ));
-                        continue;
-                    }
-                    IntentEvidence::Refused => settle(&i, IntentState::Failed, None, now),
-                    // `not_attempted` speaks for this lease only, `unknown` for none:
-                    // the outcome stays unknown, and only the operator can retry.
-                    IntentEvidence::NotAttempted | IntentEvidence::Unknown
-                        if i.state == IntentState::Uncertain =>
-                    {
-                        continue;
-                    }
-                    IntentEvidence::NotAttempted => {
-                        let mut next = i.clone();
-                        next.state = IntentState::Pending;
-                        next
-                    }
-                    IntentEvidence::Unknown => lapsed(&i),
-                };
-                write.audit.push(audit(
-                    "intent.reconcile",
-                    format!(
-                        "intent {} kind {} lease_epoch {} state {}",
-                        i.intent_id, i.kind, i.lease_epoch, next.state
-                    ),
-                ));
-                ended.push(i.intent_id);
-                let failed = next.state == IntentState::Failed;
-                write.intents.push(upsert(next, &i));
-                // Only `refused` evidence fails an intent here.
-                if failed {
-                    self.clean_up_after_refusal(&mut write, &i)?;
+                    settle(&i, IntentState::Done, None, now)
                 }
+                // `done` for a bind-completed or workspace intent proves nothing
+                // the kernel can apply: it needs the bind or the report.
+                IntentEvidence::Done => {
+                    write.audit.push(audit(
+                        "intent.reconcile.ignored",
+                        format!("intent {} kind {} evidence done", i.intent_id, i.kind),
+                    ));
+                    continue;
+                }
+                IntentEvidence::Refused => settle(&i, IntentState::Failed, None, now),
+                // `not_attempted` speaks for this lease only, `unknown` for none:
+                // the outcome stays unknown, and only the operator can retry.
+                IntentEvidence::NotAttempted | IntentEvidence::Unknown
+                    if i.state == IntentState::Uncertain =>
+                {
+                    continue;
+                }
+                IntentEvidence::NotAttempted => {
+                    let mut next = i.clone();
+                    next.state = IntentState::Pending;
+                    next
+                }
+                IntentEvidence::Unknown => lapsed(&i),
+            };
+            write.audit.push(audit(
+                "intent.reconcile",
+                format!(
+                    "intent {} kind {} lease_epoch {} state {}",
+                    i.intent_id, i.kind, i.lease_epoch, next.state
+                ),
+            ));
+            ended.push(i.intent_id);
+            let failed = next.state == IntentState::Failed;
+            write.intents.push(upsert(next, &i));
+            // Only `refused` evidence fails an intent here.
+            if failed {
+                self.clean_up_after_refusal(&mut write, &i)?;
             }
-            // After every entry: an end supersedes only intents this write leaves alone.
-            for i in &archived {
-                self.end_archived(&mut write, i)?;
-            }
-            if !write.intents.is_empty() || !write.audit.is_empty() {
-                self.commit_intents(write)?;
-            }
-            // Only now: a lease whose evidence was not stored still has to lapse.
-            for id in ended {
-                self.intent_leases.remove(&id);
-            }
+        }
+        // After every entry: an end supersedes only intents this write leaves alone.
+        for i in &archived {
+            self.end_archived(&mut write, i)?;
+        }
+        if !write.intents.is_empty() || !write.audit.is_empty() {
+            self.commit_intents(write)?;
+        }
+        // Only now: a lease whose evidence was not stored still has to lapse.
+        for id in ended {
+            self.intent_leases.remove(&id);
         }
         Ok(())
     }

@@ -9,6 +9,7 @@ use crate::ids::{
     DeliveryId, DriverId, Epoch, IdempotencyKey, LeaseEpoch, MemberId, MessageId, NodeId,
     ObserverId, OperationId, OperatorId, ProjectId, Seq, SessionId, SwarmId, TeamId, TransitionId,
 };
+use std::collections::BTreeSet;
 
 /// Milliseconds since the Unix epoch, UTC. Only for persisted deadlines and display.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -201,6 +202,27 @@ impl DeliveryRecord {
 pub struct AuditEvent {
     pub kind: &'static str,
     pub detail: String,
+}
+
+/// An unreadable or contradictory stored row that a read met.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Damage {
+    /// `None` when the row's Swarm cannot be read either.
+    pub swarm: Option<SwarmId>,
+    /// The kind of row, for the operator's log.
+    pub kind: &'static str,
+}
+
+/// Damage to one Swarm's rows, so the service can stop serving that Swarm alone (SPEC
+/// §15.11 "A damaged Swarm").
+pub trait DamageStore {
+    /// The damaged rows reads have met since the last call. Never a missing row, a
+    /// failed write or a value of a request.
+    fn take_damage(&self) -> BTreeSet<Damage>;
+
+    /// The lists over all Swarms and the retention passes leave out `swarms` from now
+    /// on. The expiry of credentials keeps them: it only removes power.
+    fn leave_out(&mut self, swarms: &BTreeSet<SwarmId>);
 }
 
 /// The append-only ledger of admitted messages (ADR 034151 §5).

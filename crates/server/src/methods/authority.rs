@@ -17,7 +17,9 @@ use swarm_kernel_core::delivery::{DeliveryEvent, DeliveryState};
 use swarm_kernel_core::error::{KernelError, Reason};
 use swarm_kernel_core::ids::{BindingKind, DriverId, SwarmId};
 use swarm_kernel_core::lineage::TerminateScope;
-use swarm_kernel_core::traits::{AttachWrite, DriverRef, OperationKey, PrincipalRef, SwarmRecord};
+use swarm_kernel_core::traits::{
+    AttachWrite, Damage, DriverRef, OperationKey, PrincipalRef, SwarmRecord,
+};
 use swarm_kernel_proto::authority::{
     AuthorityRecordWire, DriverAttachParams, DriverAttachResult, HandbackRefWire,
     OperationLookupParams, OperationLookupResult, RegistrationWire, StoredMismatch, SwarmListEntry,
@@ -30,6 +32,7 @@ use swarm_kernel_proto::text::{Digest, Str, Uint53};
 use super::Outcome;
 use super::page::{PageBudget, encoded_len};
 use crate::caller::{Caller, ConnectionId};
+use crate::damage::only_removes_power;
 use crate::event::Event;
 use crate::service::{Service, Store, audit, holder_traits, invalid, to_object};
 
@@ -469,12 +472,26 @@ impl<S: Store> Service<S> {
                 }
             }
         };
-        match self.in_scope(caller, &swarm) {
+        let to_end = only_removes_power(params);
+        let scope = if to_end {
+            self.in_scope_to_end(caller, &swarm)
+        } else {
+            self.in_scope(caller, &swarm)
+        };
+        match scope {
             Ok(()) => {}
             Err(KernelError::NotFound) => return Ok(()),
             Err(e) => return Err(e),
         }
-        let record = self.authority_of(&swarm)?;
+        let record = match self.authority_of(&swarm) {
+            // A credential dies without the authority record (SPEC §15.11).
+            Err(KernelError::CorruptStore)
+                if matches!(params, Params::SessionCredentialRevoke(_)) =>
+            {
+                return Ok(());
+            }
+            record => record?,
+        };
         // Created Swarms never had a Paseo host: the extension's methods refuse them
         // before the operation replay, any passphrase and any effect (SPEC §15.12,
         // R2 item 5). A lower session gets its usual `forbidden` below.
@@ -614,6 +631,9 @@ impl<S: Store> Service<S> {
         self.attachments.revoked.retain(|(c, _)| *c != connection);
         let mut events = Vec::new();
         for swarm in swarms {
+            if self.is_damaged(&swarm) {
+                continue;
+            }
             match self.revoke_leases(&swarm) {
                 Ok(e) => events.extend(e),
                 Err(e) => self.notes.push(format!(
@@ -632,7 +652,11 @@ impl<S: Store> Service<S> {
         };
         self.drop_revoked_attachments();
         let mut events = Vec::new();
+        self.contain_damage();
         for s in swarms {
+            if self.is_damaged(&s.swarm_id) {
+                continue;
+            }
             // Switched Swarms, and created ones, which are `kernel` with
             // `mode_revision` 0 (SPEC §15.5, Lead #224).
             let leased = matches!(
@@ -642,6 +666,7 @@ impl<S: Store> Service<S> {
             if leased && let Ok(e) = self.revoke_leases(&s.swarm_id) {
                 events.extend(e);
             }
+            self.contain_damage();
         }
         events
     }
@@ -769,7 +794,18 @@ impl<S: Store> Service<S> {
             .map(|c| crate::cursor::decode_swarm_position(c, tag))
             .transpose()?;
         let mut rows: Vec<(SwarmRecord, AuthorityRecord)> = Vec::new();
-        for swarm in self.scoped_swarms(caller)? {
+        self.contain_damage();
+        let scoped = self.scoped_swarms(caller)?;
+        let granted = self.store.granted_swarms(caller.principal)?;
+        let unnamed = |met: &BTreeSet<Damage>, kind| met.contains(&Damage { swarm: None, kind });
+        let met = self.contain_damage();
+        // Never a list that leaves out a Swarm of the caller without saying so.
+        let left_out =
+            |s: &SwarmId| self.is_damaged(s) || (unnamed(&met, "swarm") && !scoped.contains(s));
+        if unnamed(&met, "grant") || granted.iter().chain(&caller.scopes).any(left_out) {
+            return Err(KernelError::CorruptStore);
+        }
+        for swarm in scoped {
             let Some(s) = self.store.swarm(&swarm)? else {
                 continue;
             };
