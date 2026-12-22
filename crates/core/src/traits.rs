@@ -708,6 +708,9 @@ pub struct PrincipalRecord {
 /// How many orphaned Swarms a [`Revocation`] names; its count is not capped.
 pub const ORPHANED_SWARMS_LISTED: usize = 100;
 
+/// How many principals a [`Revocation`] names as left; the others are counted.
+pub const LEFT_PRINCIPALS_LISTED: usize = 20;
+
 /// What a revocation leaves behind (SPEC §12.2), read in its own transaction.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Revocation {
@@ -722,9 +725,16 @@ pub struct Revocation {
     /// How many of the ended sessions name a Swarm that cannot be read (Lead #399).
     pub unsettled_unnamed: u64,
     /// Some stored principal or scope cannot be read, so the orphaned Swarms may be
-    /// incomplete, and so may the drivers and observers revoked with an operator.
-    /// Always false for a driver or an observer.
+    /// incomplete. Always false for a driver or an observer.
     pub incomplete: bool,
+    /// After the revocation of an operator: the first [`LEFT_PRINCIPALS_LISTED`]
+    /// drivers and observers, by ID, that are not revoked and whose stored operator
+    /// cannot be read or does not exist. Each may be one of this operator (Lead #406).
+    pub left: Vec<PrincipalRef>,
+    /// How many more there are than `left` names.
+    pub left_more: u64,
+    /// How many such principals have no readable ID.
+    pub left_unnamed: u64,
 }
 
 /// Principals and node identity (SPEC §12). Every write is one transaction with its

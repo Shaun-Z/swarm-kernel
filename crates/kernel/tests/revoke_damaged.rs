@@ -346,7 +346,12 @@ mod tests {
         ));
         let (ok, stderr) = home3.revoke(OP);
         assert!(ok && stderr.contains(INCOMPLETE), "{stderr}");
+        assert!(stderr.contains(&left(OTHER)), "{stderr}");
         home3.check_revoked(&[DRV], "operator");
+        // What stderr says to do works.
+        let (ok, stderr) = home3.revoke(OTHER);
+        assert!(ok && stderr.is_empty(), "{stderr}");
+        home3.check_revoked(&[DRV, OTHER], "operator, by ID");
 
         let home4 = home();
         home4.damage(&format!(
@@ -355,6 +360,72 @@ mod tests {
         let (ok, stderr) = home4.revoke(DRV);
         assert!(ok && !stderr.contains(INCOMPLETE), "{stderr}");
         home4.check_revoked(&[DRV], "another driver");
+    }
+
+    /// The text that names the principals an operator's revocation left.
+    fn left(named: &str) -> String {
+        format!(
+            "swarm-kernel: these drivers or observers are not revoked, because the operator \
+             stored for them cannot be read or does not exist: {named}. If one of them belongs \
+             to {OP}, revoke it by its ID: swarm-kernel principal revoke --id <principal_id>\n"
+        )
+    }
+
+    /// Every way a driver can be left is named, up to 20 of them; a revoked one, another
+    /// operator's and an operator itself are not. No other revocation says so.
+    #[test]
+    fn an_operators_revocation_names_who_is_left() {
+        let home = home();
+        let unknown = "op_7123456789ABCDEFGHJKMNPQRS";
+        let live = "op_6123456789ABCDEFGHJKMNPQRS";
+        let add = |id: &str, kind: &str, operator: &str, revoked: i64| {
+            home.damage(&format!(
+                "INSERT INTO principals (principal_id, kind, operator, epoch, revoked)
+                 VALUES ({id}, '{kind}', {operator}, 1, {revoked})"
+            ));
+        };
+        add(&format!("'{live}'"), "operator", "NULL", 0);
+        let obs = "'obs_0123456789ABCDEFGHJKMNPQRS'";
+        add(obs, "observer", &format!("'{unknown}'"), 0);
+        add(
+            "'drv_3123456789ABCDEFGHJKMNPQRS'",
+            "driver",
+            &format!("'{live}'"),
+            0,
+        );
+        add("'drv_4123456789ABCDEFGHJKMNPQRS'", "driver", "'garbage'", 1);
+        add("'drv_5123456789ABCDEFGHJKMNPQRS'", "driver", NOT_TEXT, 2);
+        // A driver's ID is no operator.
+        add(
+            "'drv_6123456789ABCDEFGHJKMNPQRS'",
+            "driver",
+            &format!("'{OTHER}'"),
+            0,
+        );
+        add(NOT_TEXT, "driver", "'garbage'", 0);
+        add("'garbage'", "driver", "'garbage'", 0);
+        // An operator is under nobody, whatever its own ID says.
+        add("'op_garbage'", "operator", "NULL", 0);
+
+        let (ok, stderr) = home.revoke(IDLE);
+        assert!(ok && stderr.is_empty(), "{stderr}");
+        let (ok, stderr) = home.revoke(OP);
+        assert!(ok, "{stderr}");
+        let named = "drv_5123456789ABCDEFGHJKMNPQRS, drv_6123456789ABCDEFGHJKMNPQRS, \
+                     obs_0123456789ABCDEFGHJKMNPQRS";
+        let unnamed = format!("{named}, 2 whose ID cannot be read");
+        assert!(stderr.contains(&left(&unnamed)), "{stderr}");
+        home.check_revoked(&[DRV, OTHER], "others left");
+
+        for n in 10..29 {
+            let id = format!("'drv_7{n}3456789ABCDEFGHJKMNPQRS'");
+            add(&id, "driver", "'garbage'", 0);
+        }
+        let (ok, stderr) = home.revoke(OP);
+        assert!(ok, "{stderr}");
+        assert!(stderr.contains(", 2 more, 2 whose ID"), "{stderr}");
+        let shown = stderr.matches("drv_").count() + stderr.matches("obs_").count();
+        assert_eq!(shown, 20, "{stderr}");
     }
 
     /// The principal's own row: a damaged mark is no revocation yet, and a row that
