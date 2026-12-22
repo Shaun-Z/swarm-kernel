@@ -1,12 +1,11 @@
-//! The state `consumed` and the exposure mark (SPEC §15.9), on both stores and without
-//! Paseo. `message.ack` is not there yet: the transition it will commit is written to
-//! the store directly.
+//! What the state `consumed` and the exposure mark mean elsewhere (SPEC §15.9), on both
+//! stores and without Paseo. `message.ack` itself is in `ack.rs`.
 
 #[cfg(test)]
 mod tests {
     use serde_json::{Value, json};
-    use swarm_kernel_core::delivery::{DeliveryEvent, DeliveryState, DriverTraits, transition};
-    use swarm_kernel_core::traits::{AuditEvent, DeliveryRecord, TransitionWrite, WallMs};
+    use swarm_kernel_core::delivery::DeliveryState;
+    use swarm_kernel_core::traits::{DeliveryRecord, WallMs};
     use swarm_kernel_server::caller::{Caller, ConnectionId};
     use swarm_kernel_store::SqliteStore;
     use swarm_kernel_testkit::backend::FixtureStore;
@@ -60,7 +59,7 @@ mod tests {
             "lease_epoch": leased, "lease_open": leased == 1,
             "expires_at_utc_ms": NOW + HOUR});
         if leased == 1 {
-            d["lease_holder_driver_id"] = json!(DRV);
+            d["lease_holder"] = json!("driver");
         }
         let m = json!({"message_id": id, "from_member_id": "alice", "to_member_id": "bob",
             "thread_id": "t", "summary": "s", "body": "b", "admitted_at_utc_ms": NOW});
@@ -128,31 +127,23 @@ mod tests {
             .unwrap()
     }
 
-    /// The write of an acknowledgement.
+    /// Bob acknowledges message `n` with a new credential.
+    #[track_caller]
     fn ack<S: FixtureStore>(h: &mut Harness<S>, n: u64) {
-        let d = stored(h, n).unwrap();
-        let next = transition(
-            d.status,
-            DeliveryEvent::Acknowledge,
-            DriverTraits::default(),
-        );
-        let write = TransitionWrite {
-            delivery_id: d.delivery_id,
-            expected: d.status,
-            expected_lease: d.lease_epoch,
-            next: next.unwrap().next,
-            close_lease: false,
-            lease: None,
-            deadline: None,
-            domain: None,
-            audit: AuditEvent {
-                kind: "message.consumed",
-                detail: String::new(),
-            },
-            also_audit: None,
-            at: h.service.observe_wall(),
-        };
-        h.service.store_mut().apply(&[write], &[], None).unwrap();
+        let bob = session(h);
+        let id = json!({"swarm_id": SWARM, "origin_node": NODE, "origin_seq": n});
+        let p = json!({"message_ids": [id]});
+        let r = ok(&h.call_at(&bob, "0.4".parse().unwrap(), "message.ack", &p));
+        assert_eq!(r["results"][0]["result"], "consumed", "{r}");
+    }
+
+    fn session<S: FixtureStore>(h: &mut Harness<S>) -> Caller {
+        let p = json!({"swarm_id": SWARM, "session": {"session_id": BOB, "epoch": 1}});
+        let issued = ok(&call(h, "driver", "session.credential.issue", &p));
+        let credential = issued["credential_id"].as_str().unwrap().parse().unwrap();
+        let mut bob = Caller::session(credential, SWARM.parse().unwrap()).on(ConnectionId(9));
+        bob.credential_epoch = Some(1);
+        bob
     }
 
     fn lease<S: FixtureStore>(h: &mut Harness<S>) -> Vec<String> {
@@ -294,11 +285,7 @@ mod tests {
             let mut f = fixture(&["queued"]);
             f["deliveries"][0]["exposed"] = json!(exposed);
             let mut h = harness::<S>(&f);
-            let p = json!({"swarm_id": SWARM, "session": {"session_id": BOB, "epoch": 1}});
-            let issued = ok(&call(&mut h, "driver", "session.credential.issue", &p));
-            let credential = issued["credential_id"].as_str().unwrap().parse().unwrap();
-            let mut bob = Caller::session(credential, SWARM.parse().unwrap()).on(ConnectionId(9));
-            bob.credential_epoch = Some(1);
+            let bob = session(&mut h);
             let id = json!({"swarm_id": SWARM, "origin_node": NODE, "origin_seq": 1});
             let mut ask = |method: &str, p: Value| {
                 let r = h.call_at(&bob, "0.4".parse().unwrap(), method, &p);

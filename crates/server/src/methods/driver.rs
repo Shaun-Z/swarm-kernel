@@ -167,23 +167,32 @@ impl SwarmView {
         u32::try_from(used).is_ok_and(|u| u < cap)
     }
 
-    /// The lease-time re-check at member level: the sender's grants allow the
-    /// recipient and a generated sender's ancestor chain is active; the sender itself
-    /// need not have a current session (SPEC §7.1, e2f9a6e).
-    ///
-    /// `None` when it is not allowed, else the ancestors' sessions the answer rests on.
+    /// [`sender_allowed`] for this Swarm.
     fn allowed(&self, d: &DeliveryRecord) -> Option<Vec<ReliedSession>> {
-        let chain = self.live.assuming(&d.sender);
-        let allowed = self.members.reachable(&d.recipient)
-            && authorize(
-                &self.members.effective(),
-                &chain,
-                &d.sender,
-                Action::MessageSend { to: &d.recipient },
-            )
-            .is_allowed();
-        allowed.then(|| chain.relied())
+        sender_allowed(&self.members, &self.live, d)
     }
+}
+
+/// The check before a message is shown to its recipient, at member level: the sender's
+/// grants allow the recipient and a generated sender's ancestor chain is active; the
+/// sender itself need not have a current session (SPEC §7.1, e2f9a6e, §15.9).
+///
+/// `None` when it is not allowed, else the ancestors' sessions the answer rests on.
+pub(super) fn sender_allowed(
+    members: &Members,
+    live: &Live,
+    d: &DeliveryRecord,
+) -> Option<Vec<ReliedSession>> {
+    let chain = live.assuming(&d.sender);
+    let allowed = members.reachable(&d.recipient)
+        && authorize(
+            &members.effective(),
+            &chain,
+            &d.sender,
+            Action::MessageSend { to: &d.recipient },
+        )
+        .is_allowed();
+    allowed.then(|| chain.relied())
 }
 
 /// Occupancy to record per session once the request's transaction has committed.
@@ -866,14 +875,8 @@ impl<S: Store> Service<S> {
                 self.commit_transitions(std::slice::from_ref(&w), Vec::new(), None)?;
                 // The report committed: what follows only reads, and a failed read
                 // keeps the reply (EVENTS-AUDIT).
-                if w.next.state == DeliveryState::HandedOff
-                    && let Err(e) = self.hold_after_handoff(caller, &d)
-                {
-                    self.notes.push(format!(
-                        "occupancy after the handoff of {} not held ({})",
-                        d.delivery_id,
-                        e.code()
-                    ));
+                if w.next.state == DeliveryState::HandedOff {
+                    self.hold_leased_session(&d);
                 }
                 self.committed()?;
                 let events = self.committed_events(std::slice::from_ref(&w));
@@ -898,34 +901,40 @@ impl<S: Store> Service<S> {
         }
     }
 
-    /// After a `handed_off` report the recipient's session counts as `running` until
-    /// the driver's next occupancy report for it, so the slot does not look free
-    /// before that report (SPEC §7.1, e2f9a6e; the plugin's `reserved` flag).
+    /// After a `handed_off` report, or an acknowledgement before the report, the
+    /// recipient's session counts as `running` until the driver's next occupancy report
+    /// for it, so the slot does not look free before that report (SPEC §7.1, e2f9a6e,
+    /// §15.9; the plugin's `reserved` flag). `d` is the delivery before the change. A
+    /// failed read costs only the hold: the change is committed.
     ///
     /// Only for the exact session the lease was issued for, while it is still the
-    /// member's current session and owned by the reporter (Lead #224 B1). A late
+    /// member's current session and owned by the lease holder (Lead #224 B1). A late
     /// handoff after a reset, to another owner or to a new epoch of the same owner,
     /// settles the delivery and nothing else: the replacement's occupancy is its own
     /// driver's report.
-    fn hold_after_handoff(
-        &mut self,
-        caller: &Caller,
-        d: &DeliveryRecord,
-    ) -> Result<(), KernelError> {
-        let Some(leased) = d.domain.session else {
-            return Ok(());
+    pub(super) fn hold_leased_session(&mut self, d: &DeliveryRecord) {
+        let (Some(leased), Some(holder)) = (d.domain.session, d.lease_holder) else {
+            return;
         };
-        if let Some(s) = self
+        let current = match self
             .store
-            .current_session(&d.message_id.swarm, &d.recipient)?
-            .filter(|s| {
-                s.session_id == leased.session_id
-                    && s.epoch.get() == leased.epoch
-                    && s.owner
-                        .driver()
-                        .is_some_and(|d| Some(d) == caller.driver_id())
-            })
+            .current_session(&d.message_id.swarm, &d.recipient)
         {
+            Ok(current) => current,
+            Err(e) => {
+                self.notes.push(format!(
+                    "occupancy after the handoff of {} not held ({})",
+                    d.delivery_id,
+                    KernelError::from(e).code()
+                ));
+                return;
+            }
+        };
+        if let Some(s) = current.filter(|s| {
+            s.session_id == leased.session_id
+                && s.epoch.get() == leased.epoch
+                && s.owner.driver() == Some(holder.driver)
+        }) {
             self.occupancy.insert(
                 s.session_id,
                 Occupancy {
@@ -936,7 +945,6 @@ impl<S: Store> Service<S> {
                 },
             );
         }
-        Ok(())
     }
 
     // ------------------------------------------------------------ driver.reconcile

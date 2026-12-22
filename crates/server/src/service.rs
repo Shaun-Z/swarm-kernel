@@ -666,6 +666,7 @@ impl<S: Store> Service<S> {
             Params::CapabilityCheck(p) => self.capability_check(caller, p),
             Params::SessionCapabilityCheck(p) => self.session_capability_check(caller, p),
             Params::SessionInfo(_) => self.session_info(caller),
+            Params::MessageAck(p) => self.message_ack(caller, &p),
             Params::SwarmStatus(p) => self.swarm_status(caller, p),
         }
     }

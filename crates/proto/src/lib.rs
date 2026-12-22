@@ -12,6 +12,7 @@ pub mod envelope;
 pub mod frame;
 pub mod handback;
 pub mod handshake;
+pub mod inbox;
 pub mod lifecycle;
 pub mod preauth;
 pub mod shadow;

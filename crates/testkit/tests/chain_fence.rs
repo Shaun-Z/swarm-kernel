@@ -293,23 +293,26 @@ mod tests {
         case(&c, "forbidden", None);
     }
 
+    /// A session principal with a new credential of `sess`.
+    fn session(h: &mut H, sess: &str) -> Caller {
+        let d = driver(h);
+        let r = h.call_at(
+            &d,
+            Version::V0_3,
+            "session.credential.issue",
+            &json!({"swarm_id": SWARM, "session": {"session_id": sess, "epoch": 1}}),
+        );
+        let id = ok(&r)["credential_id"].as_str().expect("id").to_owned();
+        let mut c = Caller::session(id.parse().expect("id"), SWARM.parse().expect("swarm"));
+        c.credential_epoch = Some(1);
+        c
+    }
+
     #[test]
     fn a_session_principals_send_rests_on_the_ancestors() {
         let c = Case {
             point: points::ADMIT,
-            prepare: |h| {
-                let d = driver(h);
-                let r = h.call_at(
-                    &d,
-                    Version::V0_3,
-                    "session.credential.issue",
-                    &json!({"swarm_id": SWARM, "session": {"session_id": KID, "epoch": 1}}),
-                );
-                let id = ok(&r)["credential_id"].as_str().expect("id").to_owned();
-                let mut c = Caller::session(id.parse().expect("id"), SWARM.parse().expect("swarm"));
-                c.credential_epoch = Some(1);
-                c
-            },
+            prepare: |h| session(h, KID),
             method: "message.send",
             params: send(None),
         };
@@ -408,6 +411,38 @@ mod tests {
         assert_eq!(stored(&before), stored(&between));
         let (_, unrelated) = run(&c, DRV_C, When::Between);
         assert_eq!(ok(&unrelated)["leases"].as_array().map(Vec::len), Some(1));
+    }
+
+    /// A message of kid that alice was never shown: she can acknowledge it only while
+    /// kid's ancestors are active. The call decides again and settles the message.
+    #[test]
+    fn an_acknowledgement_rests_on_the_senders_ancestors() {
+        let c = Case {
+            point: points::APPLY,
+            prepare: |h| {
+                let d = driver(h);
+                ok(&h.call_at(&d, Version::V0_3, "message.send", &send(Some(KID))));
+                session(h, ALICE)
+            },
+            method: "message.ack",
+            params: json!({"message_ids": [{"swarm_id": SWARM,
+                "origin_node": swarm_kernel_testkit::harness::NODE, "origin_seq": 1}]}),
+        };
+        let (before, first) = run(&c, DRV_B, When::Before);
+        let (between, second) = run(&c, DRV_B, When::Between);
+        for r in [&first, &second] {
+            assert_eq!(ok(r)["results"][0]["result"], "closed", "{r:?}");
+        }
+        for h in [&before, &between] {
+            let expired = h
+                .service
+                .store()
+                .deliveries_in(&h.swarm, &[DeliveryState::Expired]);
+            assert_eq!(expired.expect("read").len(), 1);
+        }
+        assert_eq!(stored(&before), stored(&between));
+        let (_, unrelated) = run(&c, DRV_C, When::Between);
+        assert_eq!(ok(&unrelated)["results"][0]["result"], "consumed");
     }
 
     /// Lead #420: a lease that leaves a message out owes its driver one new hint. When
