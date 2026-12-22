@@ -611,16 +611,18 @@ impl<S: Store> Service<S> {
         let (i, record) = self.named_intent(caller, &p.intent_id.0)?;
         // A pinned intent, live or settled, belongs to its effect domain (SPEC §15.8
         // "Unknown outcomes never cross domains"): another principal, or the pinned
-        // principal through an attachment that does not declare the pinned kind, gets
-        // the answer for an unknown intent before any state or epoch answer (Lead #195
-        // item 3, #228 N4). The pinned principal without an attachment gets
-        // `not_attached` below; callers in the domain meet the fencing below.
+        // principal without an attachment to the intent's Swarm or through one that
+        // does not declare the pinned kind, gets the answer for an unknown intent
+        // before any state or epoch answer (Lead #195 item 3, #228 N4, #256 option B):
+        // the report names no Swarm, so any other answer would tell a known ID from an
+        // unknown one. Callers in the domain meet the fencing below. Unpinned intents
+        // keep `not_attached` (their existence is listed by `intent.list`, §14.7).
         if let Some(pin) = &i.pin {
             let foreign = caller.driver_id() != Some(pin.principal);
             let attached = caller
                 .driver_id()
                 .is_some_and(|d| self.attachments.get(&i.swarm, &d).is_some());
-            if foreign || (attached && !self.may_act_pinned(caller, &i)) {
+            if foreign || !attached || !self.may_act_pinned(caller, &i) {
                 return Err(not_found());
             }
         }

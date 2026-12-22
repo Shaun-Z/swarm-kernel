@@ -1184,7 +1184,13 @@ mod tests {
         ]);
         run(
             json!({"fixture": f, "steps": [
-                report("not_attached", json!(I1), 1, json!({"kind": "done"})),
+                // Lead #256 option B: unattached, the pinned (dispatching) intent
+                // answers as an unknown ID; the unpinned pending one keeps
+                // `not_attached`.
+                report("unknown_unattached", json!("int_7123456789ABCDEFGHJKMNPQRS"), 1,
+                    json!({"kind": "done"})),
+                report("pinned_unattached", json!(I1), 1, json!({"kind": "done"})),
+                report("not_attached", json!(I2), 1, json!({"kind": "done"})),
                 attach(),
                 report("refused", json!(I1), 1,
                     json!({"kind": "refused", "retryable": false, "reason": "write failed"})),
@@ -1197,6 +1203,9 @@ mod tests {
             ]}),
             json!({
                 "step_expectations": [
+                    {"name": "unknown_unattached", "error_code": "not_found", "writes_nothing": true},
+                    {"name": "pinned_unattached", "error_code": "not_found", "writes_nothing": true,
+                        "same_error_as": "unknown_unattached"},
                     {"name": "not_attached", "error_code": "conflict", "error_reason": "not_attached"},
                     {"name": "refused", "result": {"state": "failed"}},
                     {"name": "repeat", "result": {"state": "failed"}},
