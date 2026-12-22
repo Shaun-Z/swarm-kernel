@@ -283,10 +283,6 @@ impl<S: Store> Service<S> {
         Ok(())
     }
 
-    /// `swarm downgrade` before the passphrase (Lead ruling #1504 items 3 and 6): the
-    /// re-run lookup first (the same request prints the stored record), then the
-    /// operator, the compare-and-set and the defensive caps, so a stale request
-    /// costs no passphrase attempt. Writes nothing.
     /// A Swarm made by `swarm.create` never had a Paseo host, so the offline
     /// downgrade, the extension's way back to Paseo, refuses it first: before the
     /// replay lookup, the passphrase and any write (SPEC §15.12, R2 item 5).
@@ -297,6 +293,10 @@ impl<S: Store> Service<S> {
         }
     }
 
+    /// `swarm downgrade` before the passphrase (Lead ruling #1504 items 3 and 6): the
+    /// re-run lookup first (the same request prints the stored record), then the
+    /// operator, the compare-and-set and the defensive caps, so a stale request
+    /// costs no passphrase attempt. Writes nothing.
     pub fn offline_check(&mut self, r: &OfflineRequest) -> Result<OfflineCheck, KernelError> {
         self.offline_not_created(&r.params.swarm_id.0)?;
         if let Some(id) = self.offline_replay(r)? {

@@ -80,6 +80,8 @@ pub trait FixtureStore: Store + Sized {
     ) -> Result<(), String>;
     /// Deletes a registered Swarm's authority record (fail-closed fixtures).
     fn remove_authority(&mut self, swarm: &SwarmId) -> Result<(), String>;
+    /// Drops a principal's record, which the kernel never does (fail-closed fixtures).
+    fn remove_principal(&mut self, who: &PrincipalRef) -> Result<(), String>;
     /// Makes a registered Swarm's authority record unreadable (fail-closed fixtures).
     fn corrupt_authority(&mut self, swarm: &SwarmId) -> Result<(), String>;
     /// Inserts a grant exactly as given (SPEC §12.4 fixtures).
@@ -213,6 +215,10 @@ impl FixtureStore for MemoryStore {
     }
     fn remove_authority(&mut self, swarm: &SwarmId) -> Result<(), String> {
         MemoryStore::remove_authority(self, swarm);
+        Ok(())
+    }
+    fn remove_principal(&mut self, who: &PrincipalRef) -> Result<(), String> {
+        MemoryStore::remove_principal(self, who);
         Ok(())
     }
     fn corrupt_authority(&mut self, swarm: &SwarmId) -> Result<(), String> {
@@ -494,6 +500,9 @@ impl FixtureStore for SqliteStore {
     }
     fn remove_authority(&mut self, swarm: &SwarmId) -> Result<(), String> {
         SqliteStore::remove_authority(self, swarm).map_err(err)
+    }
+    fn remove_principal(&mut self, who: &PrincipalRef) -> Result<(), String> {
+        SqliteStore::remove_principal(self, who).map_err(err)
     }
     fn corrupt_authority(&mut self, swarm: &SwarmId) -> Result<(), String> {
         SqliteStore::corrupt_authority(self, swarm).map_err(err)

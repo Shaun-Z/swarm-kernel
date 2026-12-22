@@ -18,8 +18,8 @@ use swarm_kernel_core::availability::{
 };
 use swarm_kernel_core::binding::{DeliveryDomain, owner_fits_bytes};
 use swarm_kernel_core::credential::{
-    Credential, CredentialState, CredentialStore, DEAD_PER_SWARM, NewCredential, PER_SESSION,
-    PER_SWARM, Revoke,
+    Credential, CredentialState, CredentialStore, DEAD_PER_SWARM, EndCause, NewCredential,
+    PER_SESSION, PER_SWARM, Revoke, ended_event,
 };
 use swarm_kernel_core::delivery::{DeliveryState, DeliveryStatus, lease_open_after};
 use swarm_kernel_core::fingerprint::Fingerprint;
@@ -413,6 +413,11 @@ impl MemoryStore {
     /// Deletes the Swarm's record, leaving it registered (missing-row case).
     pub fn remove_authority(&mut self, swarm: &SwarmId) {
         self.t.authority.remove(swarm);
+    }
+
+    /// Drops a principal's record (missing-issuer case).
+    pub fn remove_principal(&mut self, who: &PrincipalRef) {
+        self.t.principals.remove(who);
     }
 
     /// Makes the Swarm's record unreadable (corrupt-row case).
@@ -869,7 +874,10 @@ impl AuthorityStore for MemoryStore {
     }
 
     fn switch(&mut self, w: SwitchWrite) -> Result<(), StoreError> {
-        self.write(points::SWITCH, |t| switch_in(t, &w))
+        self.write(points::SWITCH, |t| {
+            switch_in(t, &w)?;
+            settle_credentials(t, &w.swarm, w.at)
+        })
     }
 
     fn manifest_page(
@@ -1382,7 +1390,9 @@ impl ControlStore for MemoryStore {
         operation: OperationRecord,
     ) -> Result<(), StoreError> {
         self.write(points::COMMIT_POLICY, |t| {
+            let swarm = policy.swarm;
             commit_policy_in(t, policy, operation.at, Some(operation.key.principal))?;
+            settle_credentials(t, &swarm, operation.at)?;
             record_operation(t, operation)
         })
     }
@@ -1432,7 +1442,9 @@ impl ControlStore for MemoryStore {
         operation: OperationRecord,
     ) -> Result<(), StoreError> {
         self.write(points::BIND_SESSION, |t| {
+            let swarm = session.swarm;
             bind_in(t, session, operation.at)?;
+            settle_credentials(t, &swarm, operation.at)?;
             record_operation(t, operation)
         })
     }
@@ -1783,6 +1795,13 @@ impl PrincipalStore for MemoryStore {
                     _ => None,
                 })
                 .collect();
+            let mut swarms: BTreeSet<SwarmId> = t
+                .credentials
+                .values()
+                .filter(|(c, _)| c.state == CredentialState::Live && targets.contains(&c.issued_by))
+                .map(|(c, _)| c.swarm)
+                .chain(endings.iter().map(|w| w.swarm))
+                .collect();
             for target in targets {
                 // Revoking a revoked principal changes nothing (SPEC §12.2).
                 let Some(p) = t.principals.get_mut(&target).filter(|p| !p.revoked) else {
@@ -1805,6 +1824,9 @@ impl PrincipalStore for MemoryStore {
             t.attachments.retain(|(_, d), _| !drivers.contains(d));
             for w in endings {
                 commit_lifecycle_in(t, w)?;
+            }
+            while let Some(swarm) = swarms.pop_first() {
+                settle_credentials(t, &swarm, at)?;
             }
             if drivers.iter().any(|d| !open_sessions_in(t, d).is_empty()) {
                 return Err(StoreError::Conflict);
@@ -2363,7 +2385,10 @@ impl LifecycleStore for MemoryStore {
     }
 
     fn commit_lifecycle(&mut self, w: LifecycleWrite) -> Result<(), StoreError> {
-        self.write(points::LIFECYCLE, |t| commit_lifecycle_in(t, &w))
+        self.write(points::LIFECYCLE, |t| {
+            commit_lifecycle_in(t, &w)?;
+            settle_credentials(t, &w.swarm, w.at)
+        })
     }
 
     fn prune_lifecycle(
@@ -2611,15 +2636,76 @@ fn session_current_t(t: &Tables, swarm: &SwarmId, session: &SessionId, epoch: Ep
     })
 }
 
-fn issuer_revoked(t: &Tables, issuer: &PrincipalRef) -> bool {
-    t.principals.get(issuer).is_some_and(|p| p.revoked)
+/// An issuer without a record is uncertain, so it counts as gone (SPEC §15.3).
+fn issuer_live(t: &Tables, issuer: &PrincipalRef) -> bool {
+    t.principals.get(issuer).is_some_and(|p| !p.revoked)
+}
+
+/// The memory twin of the SQLite `credential::settle_in` (SPEC §15.3).
+fn settle_credentials(t: &mut Tables, swarm: &SwarmId, at: WallMs) -> Result<(), StoreError> {
+    let live: Vec<Credential> = t
+        .credentials
+        .values()
+        .filter(|(c, _)| c.swarm == *swarm && c.state == CredentialState::Live)
+        .map(|(c, _)| c.clone())
+        .collect();
+    if live.is_empty() {
+        return Ok(());
+    }
+    let configured: BTreeSet<String> = match t.policies.get(swarm) {
+        None => BTreeSet::new(),
+        Some(p) => serde_json::from_slice::<serde_json::Value>(&p.policy)
+            .map_err(|_| StoreError::Corrupt)?
+            .get("members")
+            .and_then(serde_json::Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|m| m.get("member_id")?.as_str().map(str::to_owned))
+            .collect(),
+    };
+    let kernel = t
+        .authority
+        .get(swarm)
+        .is_some_and(AuthorityRecord::is_kernel);
+    let mut counts: BTreeMap<&'static str, u64> = BTreeMap::new();
+    for c in live {
+        let member = configured.contains(c.member.as_str())
+            || t.lineage.values().any(|m| {
+                m.swarm == *swarm && m.member_id == c.member && m.owns_epoch(c.epoch.get())
+            });
+        let cause = if !kernel {
+            EndCause::AuthorityLeft
+        } else if !issuer_live(t, &c.issued_by) {
+            EndCause::IssuerRevoked
+        } else if !member {
+            EndCause::MemberEnded
+        } else if !session_current_t(t, &c.swarm, &c.session, c.epoch) {
+            EndCause::SessionEnded
+        } else {
+            continue;
+        };
+        let (state, name) = if c.expired_at(at) {
+            (CredentialState::Expired { at }, "expired")
+        } else {
+            (CredentialState::Revoked { at, cause }, cause.as_str())
+        };
+        if let Some((row, _)) = t.credentials.get_mut(&c.credential_id) {
+            row.state = state;
+        }
+        let n = counts.entry(name).or_default();
+        *n = n.saturating_add(1);
+    }
+    if let Some(event) = ended_event(&counts) {
+        credential_audit(t, at, *swarm, event);
+    }
+    Ok(())
 }
 
 fn credential_usable(t: &Tables, id: &CredentialId) -> bool {
     t.credentials.get(id).is_some_and(|(c, _)| {
         c.state == CredentialState::Live
             && session_current_t(t, &c.swarm, &c.session, c.epoch)
-            && !issuer_revoked(t, &c.issued_by)
+            && issuer_live(t, &c.issued_by)
     })
 }
 
@@ -2627,7 +2713,7 @@ fn counted(t: &Tables, c: &Credential, now: WallMs) -> bool {
     c.state == CredentialState::Live
         && c.expires_at.0 > now.0
         && session_current_t(t, &c.swarm, &c.session, c.epoch)
-        && !issuer_revoked(t, &c.issued_by)
+        && issuer_live(t, &c.issued_by)
 }
 
 fn credential_audit(t: &mut Tables, at: WallMs, swarm: SwarmId, event: AuditEvent) {
@@ -2671,7 +2757,7 @@ impl CredentialStore for MemoryStore {
             if c.state != CredentialState::Live || c.expires_at.0 <= c.issued_at.0 {
                 return Err(StoreError::Conflict);
             }
-            if issuer_revoked(t, &c.issued_by) {
+            if !issuer_live(t, &c.issued_by) {
                 return Err(StoreError::Revoked);
             }
             if !session_current_t(t, &c.swarm, &c.session, c.epoch) {
@@ -2724,17 +2810,27 @@ impl CredentialStore for MemoryStore {
                 })
                 .map(|(c, _)| c.credential_id)
                 .collect();
-            for id in &named {
+            let mut moved = Vec::new();
+            for id in named {
                 let event = {
-                    let Some((c, _)) = t.credentials.get_mut(id) else {
+                    let Some((c, _)) = t.credentials.get_mut(&id) else {
                         return Err(StoreError::Conflict);
                     };
-                    c.state = CredentialState::Revoked { at };
-                    audit(c)
+                    if c.expired_at(at) {
+                        c.state = CredentialState::Expired { at };
+                        c.expired_event()
+                    } else {
+                        c.state = CredentialState::Revoked {
+                            at,
+                            cause: EndCause::Revoked,
+                        };
+                        moved.push(id);
+                        audit(c)
+                    }
                 };
                 credential_audit(t, at, *swarm, event);
             }
-            Ok(named)
+            Ok(moved)
         })
     }
 
@@ -2775,7 +2871,7 @@ impl CredentialStore for MemoryStore {
         self.write(points::PRUNE, |t| {
             let dead_at = |c: &Credential| match c.state {
                 CredentialState::Live => None,
-                CredentialState::Revoked { at } | CredentialState::Expired { at } => Some(at.0),
+                CredentialState::Revoked { at, .. } | CredentialState::Expired { at } => Some(at.0),
             };
             let mut old: Vec<(u64, CredentialId)> = t
                 .credentials

@@ -7,16 +7,17 @@
 mod tests {
     use std::sync::Arc;
 
+    use swarm_kernel_core::authority::{Authority, AuthorityRecord};
     use swarm_kernel_core::binding::SessionEndReason;
     use swarm_kernel_core::binding::SessionOwner;
     use swarm_kernel_core::credential::{
-        Credential, CredentialState, CredentialStore, DEAD_RETENTION_MS, NewCredential,
+        Credential, CredentialState, CredentialStore, DEAD_RETENTION_MS, EndCause, NewCredential,
         PER_SESSION, Revoke,
     };
     use swarm_kernel_core::ids::{CredentialId, Epoch, MemberId, SessionId, SwarmId};
     use swarm_kernel_core::traits::{
-        AuditEvent, PrincipalRef, PrincipalStore, SessionEnded, SessionRecord, StoreError, WallMs,
-        WriteFence,
+        AuditEvent, PolicyRecord, PrincipalRef, PrincipalStore, SessionEnded, SessionRecord,
+        StoreError, SwarmRecord, WallMs, WriteFence,
     };
     use swarm_kernel_store::{SqliteStore, points};
     use swarm_kernel_testkit::backend::{DirGuard, FixtureStore};
@@ -44,6 +45,42 @@ mod tests {
         let faults = Arc::new(Failpoints::new());
         let mut store = S::create(faults.clone()).unwrap();
         let dir = store.temp_dir().map(DirGuard);
+        // A `kernel` Swarm with alice and bob, whose issuers have records.
+        for (n, who, under) in [
+            (0xA0, PrincipalRef::Operator(OP.parse().unwrap()), None),
+            (
+                0xA1,
+                PrincipalRef::Driver(DRV.parse().unwrap()),
+                Some(OP.parse().unwrap()),
+            ),
+        ] {
+            store
+                .create_principal(who, under, [n; 32], WallMs(NOW))
+                .unwrap();
+        }
+        let swarm: SwarmId = SWARM.parse().unwrap();
+        store
+            .seed_swarm(SwarmRecord {
+                swarm_id: swarm,
+                project_id: "proj_0123456789ABCDEFGHJKMNPQRS".parse().unwrap(),
+                locator: "l".into(),
+                team_id: "t".parse().unwrap(),
+            })
+            .unwrap();
+        let mut kernel = AuthorityRecord::registered(swarm, WallMs(0), None);
+        kernel.authority = Authority::Kernel;
+        kernel.mode_revision = 1;
+        store.seed_authority(kernel).unwrap();
+        store
+            .seed_policy(PolicyRecord {
+                swarm,
+                revision: 1,
+                digest: "d".into(),
+                policy_digest: "d".into(),
+                policy: br#"{"members":[{"member_id":"alice"},{"member_id":"bob"}]}"#.to_vec(),
+                committed_at: WallMs(NOW),
+            })
+            .unwrap();
         store
             .seed_session(session(
                 S1,
@@ -351,9 +388,7 @@ mod tests {
     fn a_revoked_issuer_issues_nothing_and_its_credentials_stop_counting() {
         both(|name, make| {
             let mut f = make();
-            let op = PrincipalRef::Operator(OP.parse().unwrap());
             let drv = PrincipalRef::Driver(ISSUER.parse().unwrap());
-            f.principal(op);
             f.principal(drv);
             for n in 1..=u8::try_from(PER_SESSION).unwrap() {
                 f.s()
@@ -418,7 +453,8 @@ mod tests {
             assert_eq!(
                 f.s().credential(&id(2)).unwrap().unwrap().state,
                 CredentialState::Revoked {
-                    at: WallMs(NOW + 1)
+                    at: WallMs(NOW + 1),
+                    cause: EndCause::Revoked,
                 },
                 "{name}"
             );

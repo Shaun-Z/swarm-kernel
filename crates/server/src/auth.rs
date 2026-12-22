@@ -5,7 +5,7 @@ use std::cell::Cell;
 
 use sha2::{Digest, Sha256};
 use swarm_kernel_core::credential::{CredentialState, CredentialStore};
-use swarm_kernel_core::ids::{DriverId, ObserverId, OperatorId};
+use swarm_kernel_core::ids::{CredentialId, DriverId, ObserverId, OperatorId};
 use swarm_kernel_core::traits::{
     PrincipalRecord, PrincipalRef, PrincipalStore, RandomSource, Revocation, StoreError, WallMs,
 };
@@ -66,6 +66,7 @@ pub struct PrincipalVerifier<'a, S: PrincipalStore + CredentialStore> {
     /// The kernel wall clock for credential expiry; without it no credential
     /// verifies (refuse when uncertain).
     now: Option<WallMs>,
+    expired: Cell<Option<CredentialId>>,
 }
 
 impl<S: PrincipalStore + CredentialStore> std::fmt::Debug for PrincipalVerifier<'_, S> {
@@ -80,6 +81,7 @@ impl<'a, S: PrincipalStore + CredentialStore> PrincipalVerifier<'a, S> {
             store,
             epoch: Cell::new(None),
             now: None,
+            expired: Cell::new(None),
         }
     }
 
@@ -88,6 +90,12 @@ impl<'a, S: PrincipalStore + CredentialStore> PrincipalVerifier<'a, S> {
     pub fn at(mut self, now: WallMs) -> Self {
         self.now = Some(now);
         self
+    }
+
+    /// A stored-live credential refused because its expiry has passed: the caller
+    /// records the expiry it observed (SPEC §15.3). The token is refused either way.
+    pub fn expired(&self) -> Option<CredentialId> {
+        self.expired.get()
     }
 
     /// The credential epoch of the last verified principal.
@@ -103,10 +111,11 @@ impl<S: PrincipalStore + CredentialStore> PrincipalVerifier<'_, S> {
     fn verify_credential(&self, hash: &[u8; 32]) -> Option<AuthResult> {
         let now = self.now?;
         let (credential, stored) = self.store.credential_by_token(hash).ok()??;
-        if !equal(&stored, hash)
-            || credential.state != CredentialState::Live
-            || credential.expired_at(now)
-        {
+        if !equal(&stored, hash) || credential.state != CredentialState::Live {
+            return None;
+        }
+        if credential.expired_at(now) {
+            self.expired.set(Some(credential.credential_id));
             return None;
         }
         let current = self
@@ -114,7 +123,8 @@ impl<S: PrincipalStore + CredentialStore> PrincipalVerifier<'_, S> {
             .session_current(&credential.swarm, &credential.session, credential.epoch)
             .ok()?;
         let issuer = self.store.principal(&credential.issued_by).ok()?;
-        if !current || issuer.is_some_and(|p| p.revoked) {
+        // An issuer without a record is uncertain, so it counts as gone.
+        if !current || issuer.is_none_or(|p| p.revoked) {
             return None;
         }
         let epoch = Positive::try_from(credential.epoch.get()).ok()?;
