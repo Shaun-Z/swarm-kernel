@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use swarm_kernel_core::authority::{AuthorityRecord, TransitionRecord};
-use swarm_kernel_core::ids::{HandbackId, MemberId, SwarmId, TransitionId};
+use swarm_kernel_core::authority::{AttachmentRecord, AuthorityRecord, TransitionRecord};
+use swarm_kernel_core::ids::{DriverId, HandbackId, MemberId, SwarmId, TransitionId};
 use swarm_kernel_core::lineage::{Intent, LineageMember, Proposal};
 use swarm_kernel_core::traits::{
     DeliveryRecord, FaultInjector, OperationRecord, PolicyRecord, PrincipalRef, SessionRecord,
@@ -59,6 +59,13 @@ pub trait FixtureStore: Store + Sized {
     /// Replaces a Swarm's authority record and its open switch exactly as given
     /// (0.3 fixtures: the only way a test gets a `kernel` Swarm before P3-10).
     fn seed_authority(&mut self, r: AuthorityRecord) -> Result<(), String>;
+    /// Stores a driver principal's attachment record (SPEC §15.4) exactly as given.
+    fn seed_attachment(
+        &mut self,
+        swarm: &SwarmId,
+        driver: &DriverId,
+        a: AttachmentRecord,
+    ) -> Result<(), String>;
     /// Records a closed switch (`last_transition` fixtures).
     fn seed_transition(&mut self, swarm: &SwarmId, t: TransitionRecord) -> Result<(), String>;
     /// Replaces the stored begin params of a switch (a transition of an earlier kernel).
@@ -175,6 +182,15 @@ impl FixtureStore for MemoryStore {
     }
     fn seed_authority(&mut self, r: AuthorityRecord) -> Result<(), String> {
         MemoryStore::seed_authority(self, r);
+        Ok(())
+    }
+    fn seed_attachment(
+        &mut self,
+        swarm: &SwarmId,
+        driver: &DriverId,
+        a: AttachmentRecord,
+    ) -> Result<(), String> {
+        MemoryStore::seed_attachment(self, *swarm, *driver, a);
         Ok(())
     }
     fn seed_transition(&mut self, swarm: &SwarmId, t: TransitionRecord) -> Result<(), String> {
@@ -451,6 +467,14 @@ impl FixtureStore for SqliteStore {
     }
     fn seed_authority(&mut self, r: AuthorityRecord) -> Result<(), String> {
         SqliteStore::seed_authority(self, &r).map_err(err)
+    }
+    fn seed_attachment(
+        &mut self,
+        swarm: &SwarmId,
+        driver: &DriverId,
+        a: AttachmentRecord,
+    ) -> Result<(), String> {
+        SqliteStore::seed_attachment(self, swarm, driver, &a).map_err(err)
     }
     fn seed_transition(&mut self, swarm: &SwarmId, t: TransitionRecord) -> Result<(), String> {
         SqliteStore::seed_transition(self, swarm, &t).map_err(err)

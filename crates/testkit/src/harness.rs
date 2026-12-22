@@ -406,7 +406,13 @@ impl<S: FixtureStore> Harness<S> {
                 member: parse(member)?,
                 epoch: Epoch::new(uint(s, "epoch")?).map_err(|_| "epoch")?,
                 driver,
-                binding: br#"{"kind":"paseo","agent_id":"fixture-agent"}"#.to_vec(),
+                // A `(kind, handle)` is one current session's binding per owner (SPEC
+                // §15.4): by default each member gets its own handle.
+                binding: match s.get("binding") {
+                    Some(b) => serde_json::to_vec(b).map_err(|e| e.to_string())?,
+                    None => format!(r#"{{"kind":"paseo","agent_id":"fixture-agent-{member}"}}"#)
+                        .into_bytes(),
+                },
             })?;
         }
 
@@ -465,7 +471,12 @@ impl<S: FixtureStore> Harness<S> {
                                 // A lease of a `kernel` Swarm records its attachment
                                 // epoch (0.3 fixtures).
                                 driver_epoch: d.get("driver_epoch").and_then(Value::as_u64),
-                                attach_epoch: d.get("attach_epoch").and_then(Value::as_u64),
+                                // One 0.3 driver: `attach_epoch` equals `driver_epoch`
+                                // (the fixture seeds the attachment records so).
+                                attach_epoch: d
+                                    .get("attach_epoch")
+                                    .or_else(|| d.get("driver_epoch"))
+                                    .and_then(Value::as_u64),
                             })
                         }
                         None => None,

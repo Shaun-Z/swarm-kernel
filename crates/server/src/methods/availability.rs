@@ -14,7 +14,7 @@ use swarm_kernel_core::availability::{
 };
 use swarm_kernel_core::delivery::DeliveryState;
 use swarm_kernel_core::error::{KernelError, Reason};
-use swarm_kernel_core::ids::{MemberId, SwarmId};
+use swarm_kernel_core::ids::{DriverId, MemberId, SwarmId};
 use swarm_kernel_core::traits::{
     AuditEvent, DeliveryRecord, OperationRecord, QueueLimits, TransitionWrite, WallMs,
 };
@@ -479,6 +479,27 @@ impl<S: Store> Service<S> {
     ) -> Result<Vec<AvailabilityWrite>, KernelError> {
         let records = self.store.availabilities(swarm)?;
         records.into_iter().map(|r| self.ended(r, cause)).collect()
+    }
+
+    /// Ends the availability records of the members whose current session `driver`
+    /// owns (SPEC §15.4 "Availability on attach"); other drivers' members keep theirs.
+    pub(super) fn availability_end_owned(
+        &self,
+        swarm: &SwarmId,
+        driver: &DriverId,
+        cause: AvailableCause,
+    ) -> Result<Vec<AvailabilityWrite>, KernelError> {
+        let mut out = Vec::new();
+        for r in self.store.availabilities(swarm)? {
+            let owner = self
+                .store
+                .current_session(swarm, &r.member)?
+                .map(|s| s.driver);
+            if owner.as_ref() == Some(driver) {
+                out.push(self.ended(r, cause)?);
+            }
+        }
+        Ok(out)
     }
 
     // ------------------------------------------------------------ timer

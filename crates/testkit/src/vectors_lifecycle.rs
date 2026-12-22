@@ -17,13 +17,16 @@
 //!   replay_key, state = "pending", lease_epoch = 0, outcome_unknown = false,
 //!   launch_digest?, prompt_digest?, expected_session?: {session_id, epoch},
 //!   issued_at_ms, expires_at_ms = issued + 15 min, driver_epoch?, idempotent?,
-//!   exempt = false}`.
+//!   exempt = false}`. A lease (`driver_epoch`) is recorded as issued to the driver
+//!   principal labelled `leased_by`, by default the first fixture driver with the
+//!   `lifecycle` capability (else the first driver), at `attach_epoch` (default:
+//!   `driver_epoch`, as for one 0.3 driver; SPEC §15.4).
 
 use std::collections::BTreeMap;
 
 use serde_json::Value;
 use swarm_kernel_core::authority::AuthMethod;
-use swarm_kernel_core::ids::{BindingKind, SwarmId};
+use swarm_kernel_core::ids::{BindingKind, DriverId, SwarmId};
 use swarm_kernel_core::lineage::{
     INTENT_TTL_MS, Intent, IntentKind, IntentLease, IntentOrigin, IntentState, IntentUpsert,
     LaunchDigests, LifecycleWrite, LineageMember, LineageState, PROPOSAL_LIFETIME_MS, Proposal,
@@ -103,6 +106,34 @@ fn ensure<S: FixtureStore>(
 }
 
 /// Seeds `fixture.lineage`, `fixture.proposals` and `fixture.intents`.
+/// The driver principal an intent lease of the fixture was issued to.
+fn lease_principal(fixture: &Value, intent: &Value) -> Result<Option<DriverId>, String> {
+    let principals = fixture.get("principals").and_then(Value::as_object);
+    let id_of = |p: &Value| -> Result<Option<DriverId>, String> {
+        p.get("id").and_then(Value::as_str).map(parse).transpose()
+    };
+    if let Some(label) = intent.get("leased_by").and_then(Value::as_str) {
+        let p = principals
+            .and_then(|m| m.get(label))
+            .ok_or(format!("fixture: unknown leased_by {label}"))?;
+        return id_of(p);
+    }
+    let drivers: Vec<&Value> = principals
+        .into_iter()
+        .flat_map(|m| m.values())
+        .filter(|p| p.get("kind").and_then(Value::as_str) == Some("driver"))
+        .collect();
+    let lifecycle = drivers.iter().find(|p| {
+        p.get("capabilities")
+            .and_then(Value::as_array)
+            .is_some_and(|c| c.iter().any(|x| x == "lifecycle"))
+    });
+    match lifecycle.or(drivers.first()) {
+        Some(p) => id_of(p),
+        None => Ok(None),
+    }
+}
+
 pub(crate) fn seed<S: FixtureStore>(h: &mut Harness<S>, fixture: &Value) -> R {
     let now = fixture
         .get("clock")
@@ -249,6 +280,7 @@ pub(crate) fn seed<S: FixtureStore>(h: &mut Harness<S>, fixture: &Value) -> R {
             Some(s) => IntentState::parse(s).ok_or("intent state")?,
             None => IntentState::Pending,
         };
+        let principal = lease_principal(fixture, i)?;
         let intent = Intent {
             intent_id: parse(text(i, "intent_id")?)?,
             swarm,
@@ -296,8 +328,8 @@ pub(crate) fn seed<S: FixtureStore>(h: &mut Harness<S>, fixture: &Value) -> R {
                     .get("idempotent")
                     .and_then(Value::as_bool)
                     .unwrap_or(false),
-                principal: None,
-                attach_epoch: opt_u64(i, "attach_epoch"),
+                principal,
+                attach_epoch: opt_u64(i, "attach_epoch").or(Some(driver_epoch)),
             }),
             binding_kind: Some(BindingKind::paseo()),
             pin: None,

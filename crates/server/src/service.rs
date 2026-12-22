@@ -702,8 +702,8 @@ impl<S: Store> Service<S> {
     }
 
     /// Resolves a session reference attested by a driver (SPEC §7.1): unknown, in
-    /// another swarm, or bound by another driver → `not_found`; known but not current
-    /// → `conflict`.
+    /// another swarm, bound by another driver, or of a kind the caller's attachment
+    /// does not declare (§15.4) → `not_found`; known but not current → `conflict`.
     pub(crate) fn attested_session(
         &mut self,
         caller: &Caller,
@@ -714,6 +714,7 @@ impl<S: Store> Service<S> {
             .store
             .session(&reference.session_id.0)?
             .filter(|s| s.swarm == *swarm && Some(s.driver) == caller.driver_id())
+            .filter(|s| !self.kind_undeclared(caller, swarm, s))
             .ok_or_else(not_found)?;
         let current = self.store.current_session(swarm, &session.member)?;
         let is_current = current.is_some_and(|c| c.session_id == session.session_id);
@@ -894,17 +895,21 @@ impl<S: Store> Service<S> {
                 });
             }
         }
-        // `lifecycle.available` goes to the Swarm's attached connection only; with
+        // `lifecycle.available` goes to the Swarm's attached connections only; with
         // no attachment the hint is dropped (an attach leases from the store).
         for (swarm, (last, pending)) in &mut self.lifecycle_available {
             let due = last.is_none_or(|l| now.0 >= l.0.saturating_add(interval));
             if *pending && due {
                 *pending = false;
-                if let Some(a) = self.attachments.by_swarm.get(swarm) {
+                if let Some(all) = self.attachments.by_swarm.get(swarm)
+                    && !all.is_empty()
+                {
                     *last = Some(now);
-                    events.push(Event::LifecycleAvailable {
-                        connection: a.connection,
-                    });
+                    for a in all.values() {
+                        events.push(Event::LifecycleAvailable {
+                            connection: a.connection,
+                        });
+                    }
                 }
             }
         }

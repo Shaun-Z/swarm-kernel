@@ -467,8 +467,8 @@ fn attach_epochs_are_stored_per_principal_and_only_rise() {
     run(
         json!({"fixture": f, "steps": [
             attach_as("a1", "w1", "driver_a", 3),
-            // Until H1-2c the worker generation is checked Swarm-wide.
-            attach_as("b1", "x1", "driver_b", 3),
+            // The worker generation is the principal's own (§15.4): below A's is fine.
+            attach_as("b1", "x1", "driver_b", 1),
             attach_as("a2", "w2", "driver_a", 3),
             attach_as("a_stale", "w3", "driver_a", 2),
             {"name": "restart", "restart": true},
@@ -484,7 +484,7 @@ fn attach_epochs_are_stored_per_principal_and_only_rise() {
             ],
             "attachments": {SWARM: {
                 DRV_A: {"attach_epoch": 3, "worker_generation": 3, "kinds": ["paseo"]},
-                DRV_B: {"attach_epoch": 1, "worker_generation": 3, "kinds": ["paseo"]}
+                DRV_B: {"attach_epoch": 1, "worker_generation": 1, "kinds": ["paseo"]}
             }}
         }),
     );

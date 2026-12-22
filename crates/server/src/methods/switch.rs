@@ -807,9 +807,7 @@ impl<S: Store> Service<S> {
             operation: None,
         })?;
         // The epoch advanced: no attachment survives the switch.
-        if let Some(prev) = self.attachments.by_swarm.remove(&swarm) {
-            self.attachments.revoked.insert((prev.connection, swarm));
-        }
+        self.attachments.revoke_all(&swarm);
         self.committed()?;
         let events = self.committed_events(&deliveries)?;
         Ok((result, events))

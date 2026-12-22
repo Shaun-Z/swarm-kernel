@@ -627,9 +627,7 @@ impl<S: Store> Service<S> {
             operation: None,
         })?;
         // The epoch advanced: no attachment and no intent lease survives.
-        if let Some(prev) = self.attachments.by_swarm.remove(&swarm) {
-            self.attachments.revoked.insert((prev.connection, swarm));
-        }
+        self.attachments.revoke_all(&swarm);
         for id in settled_intents {
             self.intent_leases.remove(&id);
         }

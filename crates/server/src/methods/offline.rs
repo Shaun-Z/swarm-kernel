@@ -491,9 +491,7 @@ impl<S: Store> Service<S> {
         })?;
         // The epoch advanced. The CLI's service has no attachment or lease; a service
         // that has them (the test runner) drops them as the online commit does.
-        if let Some(prev) = self.attachments.by_swarm.remove(&swarm) {
-            self.attachments.revoked.insert((prev.connection, swarm));
-        }
+        self.attachments.revoke_all(&swarm);
         for id in settled_intents {
             self.intent_leases.remove(&id);
         }

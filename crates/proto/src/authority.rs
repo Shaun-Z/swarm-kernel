@@ -9,7 +9,8 @@ use swarm_kernel_core::authority::{
     Placement, Registration, SettlementKind, TransitionPhase, TransitionRecord,
 };
 use swarm_kernel_core::ids::{
-    DriverId, HandbackId, MemberId, OperationId, ProjectId, SwarmId, TeamId, TransitionId,
+    BindingKind, DriverId, HandbackId, MemberId, OperationId, ProjectId, SwarmId, TeamId,
+    TransitionId,
 };
 
 use crate::shadow::OpaqueRef;
@@ -333,10 +334,24 @@ pub enum OperationLookupResult {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+/// `driver.attach` in both shapes until H1-7 (Lead #119 Q1): 0.3 with
+/// `expected_mode_revision`, 0.4 (`driver.attach.params_v0_4`) with `binding_kinds`.
+/// One of the two must be present; a 0.3 attach declares kind `paseo` only.
 pub struct DriverAttachParams {
     pub swarm_id: Str<SwarmId>,
     pub worker_generation: Uint53,
-    pub expected_mode_revision: Uint53,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub expected_mode_revision: Option<Uint53>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub binding_kinds: Option<Vec<Str<BindingKind>>>,
     pub operation_id: Str<OperationId>,
 }
 

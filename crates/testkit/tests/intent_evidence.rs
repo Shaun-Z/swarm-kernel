@@ -349,12 +349,14 @@ mod tests {
                 evidence("reconcile", "x", "driver_a", &right)
             ]),
         );
+        // Superseded by the same principal's attach on another connection (SPEC §15.4:
+        // another principal's attach supersedes nothing).
         ignored(
             "superseded",
             &f,
             json!([
                 attach("attach", "w", "driver_a", 1),
-                attach("takeover", "x", "driver_b", 2),
+                attach("takeover", "x", "driver_a", 2),
                 evidence("reconcile", "w", "driver_a", &right)
             ]),
         );
@@ -507,36 +509,55 @@ mod tests {
         );
     }
 
-    /// The new Driver principal settles what it inherits, whether the kernel restarted
-    /// or the old Driver was superseded.
+    /// After a restart the new Driver principal settles what it inherits. (H1-2e pins
+    /// an intent that may have run to the principal that leased it, SPEC §15.8; this
+    /// case changes then.)
     #[test]
     fn another_driver_settles_what_it_inherits() {
-        for (name, change) in [
-            ("superseded", json!([])),
-            ("restarted", json!([{"name": "restart", "restart": true}])),
-        ] {
-            let mut steps = vec![
+        run(
+            "restarted",
+            &fixture(json!([intent(I1, "archive")])),
+            &json!([
                 attach("attach", "w", "driver_a", 1),
                 lease("lease", "w", "driver_a"),
-            ];
-            steps.extend(change.as_array().unwrap().iter().cloned());
-            steps.extend([
+                {"name": "restart", "restart": true},
                 attach("takeover", "x", "driver_b", 2),
-                evidence("reconcile", "x", "driver_b", &[(I1, 1, "done")]),
-            ]);
-            run(
-                name,
-                &fixture(json!([intent(I1, "archive")])),
-                &json!(steps),
-                &json!({
-                    "step_expectations": [
-                        {"name": "lease", "result_fields": {"intents.0.intent_id": I1}},
-                        {"name": "takeover", "result_fields": {"driver_epoch": 2}}],
-                    "intent_counts": {"done": 1},
-                    "audit_counts": {"intent.lapsed": 1, "intent.reconcile": 1}
-                }),
-            );
-        }
+                evidence("reconcile", "x", "driver_b", &[(I1, 1, "done")])
+            ]),
+            &json!({
+                "step_expectations": [
+                    {"name": "lease", "result_fields": {"intents.0.intent_id": I1}},
+                    {"name": "takeover", "result_fields": {"driver_epoch": 2}}],
+                "intent_counts": {"done": 1},
+                "audit_counts": {"intent.lapsed": 1, "intent.reconcile": 1}
+            }),
+        );
+    }
+
+    /// Another driver's attach never touches this driver's attachment or leases (SPEC
+    /// §15.4 "Fencing per driver"): the lease stays, the other driver's evidence for
+    /// it is ignored, and the leasing driver's settles it.
+    #[test]
+    fn another_drivers_attach_leaves_the_intent_lease_alone() {
+        run(
+            "another driver attached",
+            &fixture(json!([intent(I1, "archive")])),
+            &json!([
+                attach("attach", "w", "driver_a", 1),
+                lease("lease", "w", "driver_a"),
+                attach("other", "x", "driver_b", 2),
+                evidence("ignored", "x", "driver_b", &[(I1, 1, "done")]),
+                evidence("settles", "w", "driver_a", &[(I1, 1, "done")])
+            ]),
+            &json!({
+                "step_expectations": [
+                    {"name": "lease", "result_fields": {"intents.0.intent_id": I1}},
+                    {"name": "other", "result_fields": {"driver_epoch": 2}},
+                    {"name": "ignored", "result": {"resolved": [], "stale_sessions": []}}],
+                "intent_counts": {"done": 1},
+                "audit_counts": {"intent.lapsed": 0, "intent.reconcile": 1}
+            }),
+        );
     }
 
     /// During `draining_out` the evidence settles a frozen intent too: the manifest shows

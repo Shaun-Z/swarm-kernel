@@ -355,6 +355,11 @@ impl MemoryStore {
         self.t.authority.insert(record.swarm, record);
     }
 
+    /// Stores a driver principal's attachment record exactly as given.
+    pub fn seed_attachment(&mut self, swarm: SwarmId, driver: DriverId, a: AttachmentRecord) {
+        self.t.attachments.insert((swarm, driver), a);
+    }
+
     /// Records a closed switch (fixtures for `last_transition`).
     pub fn seed_transition(&mut self, swarm: SwarmId, t: TransitionRecord) {
         self.t.transitions.push((swarm, t));

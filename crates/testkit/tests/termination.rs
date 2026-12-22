@@ -86,10 +86,10 @@ mod tests {
         f["lineage"] = json!([{"member_id": "kid", "parent_member_id": "lead",
             "provider": "codex", "depth": 1, "state": "active", "activated_epoch": 1,
             "grants": [{"capability": "team.message", "scope": "*"}]}]);
-        f["sessions"]
-            .as_array_mut()
-            .unwrap()
-            .push(json!({"session_id": KID, "member_id": "kid", "driver_id": DRV, "epoch": 1}));
+        f["sessions"].as_array_mut().unwrap().push(
+            json!({"session_id": KID, "member_id": "kid", "driver_id": DRV, "epoch": 1,
+                "binding": {"kind": "paseo", "agent_id": "fixture-agent"}}),
+        );
         f
     }
 

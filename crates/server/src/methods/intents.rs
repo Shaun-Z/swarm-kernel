@@ -484,13 +484,16 @@ impl<S: Store> Service<S> {
     /// Lapses every `dispatching` intent of `swarm` leased under a `driver_epoch`
     /// other than the current attachment's (SPEC §14.2 revocation, §14.7).
     pub(crate) fn revoke_intent_leases(&mut self, swarm: &SwarmId) -> Result<(), KernelError> {
-        let current = self.attachments.by_swarm.get(swarm).map(|a| a.epoch);
+        // Per driver (SPEC §15.4): only leases whose attachment is gone or superseded.
         let stale: Vec<Intent> = self
             .store
             .open_intents(swarm)?
             .into_iter()
             .filter(|i| {
-                i.state == IntentState::Dispatching && i.lease.map(|l| l.driver_epoch) != current
+                i.state == IntentState::Dispatching
+                    && !i
+                        .lease
+                        .is_some_and(|l| self.issued_to_current(swarm, l.principal, l.attach_epoch))
             })
             .collect();
         if stale.is_empty() {
@@ -536,7 +539,7 @@ impl<S: Store> Service<S> {
     ) -> Outcome {
         caller.driver_id().ok_or(KernelError::Forbidden)?;
         let (i, record) = self.named_intent(caller, &p.intent_id.0)?;
-        let epoch = self.check_attached(caller, &record)?;
+        self.check_attached(caller, &record)?;
         let now = self.now();
         // The terminal rule (§7.1): a repeat of the outcome that settled it answers
         // with its state; anything else on a terminal intent is `conflict`.
@@ -562,7 +565,10 @@ impl<S: Store> Service<S> {
         if p.lease_epoch.get() != i.lease_epoch || i.state != IntentState::Dispatching {
             return Err(KernelError::StaleLease);
         }
-        if i.lease.map(|l| l.driver_epoch) != Some(epoch) {
+        if !i
+            .lease
+            .is_some_and(|l| self.issued_to_caller(caller, &i.swarm, l.principal, l.attach_epoch))
+        {
             return Err(refused(Reason::EpochAdvanced));
         }
         let mut write = LifecycleWrite::new(i.swarm, now, record.lineage_revision);
@@ -667,12 +673,14 @@ impl<S: Store> Service<S> {
                 Ok(found) => found,
                 Err(_) => continue,
             };
-            let Ok(epoch) = self.check_attached(caller, &record) else {
+            if self.check_attached(caller, &record).is_err() {
                 continue;
-            };
+            }
             let live = i.lease_epoch == e.lease_epoch.get()
                 && match i.state {
-                    IntentState::Dispatching => i.lease.map(|l| l.driver_epoch) == Some(epoch),
+                    IntentState::Dispatching => i.lease.is_some_and(|l| {
+                        self.issued_to_caller(caller, &i.swarm, l.principal, l.attach_epoch)
+                    }),
                     // Only a Driver that can lease intents can have evidence for one.
                     IntentState::Uncertain => caller.lifecycle,
                     _ => false,

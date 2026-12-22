@@ -12,7 +12,7 @@ use swarm_kernel_core::delivery::{
 };
 use swarm_kernel_core::error::{ErrorCode, KernelError};
 use swarm_kernel_core::fifo::{FifoEntry, eligible};
-use swarm_kernel_core::ids::{LeaseEpoch, MemberId, PoolId, SessionId, SwarmId};
+use swarm_kernel_core::ids::{BindingKind, LeaseEpoch, MemberId, PoolId, SessionId, SwarmId};
 use swarm_kernel_core::traits::{DeliveryRecord, MonoMs, SessionRecord, TransitionWrite};
 use swarm_kernel_proto::envelope::Method;
 use swarm_kernel_proto::text::{Positive, Str, Uint53};
@@ -85,9 +85,23 @@ struct SwarmView {
     skipped: BTreeSet<usize>,
     /// The records of members that cannot work (SPEC §14.15).
     outages: BTreeMap<MemberId, AvailabilityRecord>,
+    /// The kinds the caller's attachment declared, on a `kernel` Swarm (SPEC §15.4);
+    /// `None` where no attachment applies.
+    declared: Option<Vec<BindingKind>>,
 }
 
 impl SwarmView {
+    /// Whether the caller's attachment declares `session`'s binding kind (SPEC
+    /// §15.4): a session of an undeclared kind waits as if its owner were detached.
+    /// An unreadable binding is never leased.
+    fn declares(&self, session: &SessionRecord) -> bool {
+        let Some(kinds) = &self.declared else {
+            return true;
+        };
+        serde_json::from_slice::<DriverBinding>(&session.binding)
+            .is_ok_and(|b| kinds.contains(&b.kind))
+    }
+
     /// Eligible FIFO heads (indexes into `pending`) grouped by recipient.
     fn heads(&self) -> BTreeMap<&MemberId, Vec<usize>> {
         let entries: Vec<FifoEntry<usize>> = self
@@ -348,7 +362,8 @@ impl<S: Store> Service<S> {
             // Only Swarms this session may lease from (SPEC §14.1, §14.2): never a
             // `kernel` Swarm in a lower session or from an unattached connection,
             // never a managed `native` one, and nothing from an unreadable record.
-            if let DriverAccess::Refused(r) = self.driver_access(caller, &swarm, true) {
+            let access = self.driver_access(caller, &swarm, true);
+            if let DriverAccess::Refused(r) = access {
                 if r == DriverRefusal::Corrupt {
                     self.notes.push(format!(
                         "swarm {swarm}: authority record unreadable; not leased"
@@ -356,7 +371,13 @@ impl<S: Store> Service<S> {
                 }
                 continue;
             }
-            if let Some(view) = self.swarm_view(swarm)? {
+            if let Some(mut view) = self.swarm_view(swarm)? {
+                if let DriverAccess::Attached(_) = access {
+                    let own = caller
+                        .driver_id()
+                        .and_then(|d| self.attachments.get(&swarm, &d));
+                    view.declared = Some(own.map(|a| a.kinds.clone()).unwrap_or_default());
+                }
                 views.push(view);
             }
         }
@@ -376,7 +397,10 @@ impl<S: Store> Service<S> {
                     let Some(session) = v.session_of(recipient) else {
                         continue;
                     };
-                    if Some(session.driver) != driver || !v.has_slot(session) {
+                    if Some(session.driver) != driver
+                        || !v.declares(session)
+                        || !v.has_slot(session)
+                    {
                         continue;
                     }
                     // A member that cannot work, or whose one probe is open, has no
@@ -617,6 +641,7 @@ impl<S: Store> Service<S> {
             lanes,
             skipped,
             outages,
+            declared: None,
         }))
     }
 
@@ -718,6 +743,7 @@ impl<S: Store> Service<S> {
             let current = match &session {
                 Some(s)
                     if Some(s.driver) == caller.driver_id()
+                        && !self.kind_undeclared(caller, &s.swarm, s)
                         && self.scoped(caller, &s.swarm)?
                         && !matches!(
                             self.driver_access(caller, &s.swarm, false),

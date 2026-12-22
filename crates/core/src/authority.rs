@@ -753,13 +753,14 @@ pub enum DriverAttachRefusal {
 /// record, if it ever attached; `others_attached` counts the other principals with a
 /// live attachment now. An attach supersedes only the same principal's attachment.
 /// The kinds' shape is checked before ([`validate_binding_kinds`]).
+/// `expected_mode_revision` is the 0.3 parameter; the 0.4 attach has none (`None`).
 pub fn decide_driver_attach(
     record: &AuthorityRecord,
     own: Option<&AttachmentRecord>,
     others_attached: usize,
     worker_generation: u64,
     kinds: &[BindingKind],
-    expected_mode_revision: u64,
+    expected_mode_revision: Option<u64>,
 ) -> Result<DriverAttach, DriverAttachRefusal> {
     use DriverAttachRefusal::Conflict;
     if record.open_phase() == Some(TransitionPhase::FencingIn) {
@@ -768,7 +769,7 @@ pub fn decide_driver_attach(
     if !record.is_kernel() {
         return Err(Conflict(Reason::NotKernelPrimary));
     }
-    if record.mode_revision != expected_mode_revision {
+    if expected_mode_revision.is_some_and(|r| r != record.mode_revision) {
         return Err(Conflict(Reason::RevisionMismatch));
     }
     if own.is_some_and(|a| worker_generation < a.worker_generation) {
@@ -882,7 +883,7 @@ mod tests {
     #[test]
     fn a_first_attach_starts_its_own_epoch_at_one() {
         let r = kernel(1, 4, 7);
-        let a = decide_driver_attach(&r, None, 3, 0, &kinds(&["opencode"]), 1).unwrap();
+        let a = decide_driver_attach(&r, None, 3, 0, &kinds(&["opencode"]), Some(1)).unwrap();
         assert_eq!(a.attachment.attach_epoch, 1);
         assert_eq!(a.attachment.worker_generation, 0);
         assert_eq!(a.attachment.kinds, kinds(&["opencode"]));
@@ -897,14 +898,16 @@ mod tests {
     fn generations_are_per_principal() {
         let r = kernel(1, 4, 9);
         // Another principal's higher generation does not make this one stale.
-        let a = decide_driver_attach(&r, Some(&own(3, 2)), 0, 2, &kinds(&["paseo"]), 1).unwrap();
+        let a =
+            decide_driver_attach(&r, Some(&own(3, 2)), 0, 2, &kinds(&["paseo"]), Some(1)).unwrap();
         assert!(a.reattach);
         assert_eq!(a.attachment.attach_epoch, 4);
-        let a = decide_driver_attach(&r, Some(&own(3, 2)), 0, 5, &kinds(&["paseo"]), 1).unwrap();
+        let a =
+            decide_driver_attach(&r, Some(&own(3, 2)), 0, 5, &kinds(&["paseo"]), Some(1)).unwrap();
         assert!(!a.reattach);
         assert_eq!(a.attachment.worker_generation, 5);
         assert_eq!(
-            decide_driver_attach(&r, Some(&own(3, 2)), 0, 1, &kinds(&["paseo"]), 1),
+            decide_driver_attach(&r, Some(&own(3, 2)), 0, 1, &kinds(&["paseo"]), Some(1)),
             Err(DriverAttachRefusal::Conflict(Reason::StaleWorker))
         );
     }
@@ -913,7 +916,7 @@ mod tests {
     fn the_seventeenth_principal_is_refused_but_a_reattach_is_not() {
         let r = kernel(1, 4, 0);
         assert_eq!(
-            decide_driver_attach(&r, None, MAX_ATTACHMENTS, 0, &kinds(&["paseo"]), 1),
+            decide_driver_attach(&r, None, MAX_ATTACHMENTS, 0, &kinds(&["paseo"]), Some(1)),
             Err(DriverAttachRefusal::Full)
         );
         // `others_attached` excludes the principal itself, so 15 others plus a reattach
@@ -925,7 +928,7 @@ mod tests {
                 MAX_ATTACHMENTS - 1,
                 0,
                 &kinds(&["paseo"]),
-                1
+                Some(1)
             )
             .is_ok()
         );
@@ -935,13 +938,17 @@ mod tests {
     fn driver_attach_keeps_the_swarm_level_checks_and_never_wraps() {
         let mut r = kernel(1, 4, 0);
         assert_eq!(
-            decide_driver_attach(&r, None, 0, 0, &kinds(&["paseo"]), 2),
+            decide_driver_attach(&r, None, 0, 0, &kinds(&["paseo"]), Some(2)),
             Err(DriverAttachRefusal::Conflict(Reason::RevisionMismatch))
         );
         r.authority = Authority::Native;
         assert_eq!(
-            decide_driver_attach(&r, None, 0, 0, &kinds(&["paseo"]), 1),
+            decide_driver_attach(&r, None, 0, 0, &kinds(&["paseo"]), Some(1)),
             Err(DriverAttachRefusal::Conflict(Reason::NotKernelPrimary))
+        );
+        // The 0.4 attach has no mode revision to compare.
+        assert!(
+            decide_driver_attach(&kernel(1, 4, 0), None, 0, 0, &kinds(&["paseo"]), None).is_ok()
         );
         let r = kernel(1, 4, 0);
         assert_eq!(
@@ -951,13 +958,13 @@ mod tests {
                 0,
                 0,
                 &kinds(&["paseo"]),
-                1
+                Some(1)
             ),
             Err(DriverAttachRefusal::Exhausted)
         );
         let r = kernel(1, MAX_SAFE_INTEGER, 0);
         assert_eq!(
-            decide_driver_attach(&r, None, 0, 0, &kinds(&["paseo"]), 1),
+            decide_driver_attach(&r, None, 0, 0, &kinds(&["paseo"]), Some(1)),
             Err(DriverAttachRefusal::Exhausted)
         );
     }

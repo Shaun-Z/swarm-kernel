@@ -307,9 +307,9 @@ impl<S: Store> Service<S> {
 
         let attached = self
             .attachments
-            .by_swarm
-            .get(&swarm)
-            .is_some_and(|a| a.epoch == record.driver_epoch);
+            .current(&swarm, record.driver_epoch)
+            .next()
+            .is_some();
         let mut result = SwarmStatusResult {
             record: AuthorityRecordWire::from_core(&record)
                 .map_err(|_| KernelError::CorruptStore)?,

@@ -1,19 +1,20 @@
 //! Protocol 0.3 authority methods and gates (SPEC §14.1, §14.2): `swarm.mode.get`,
-//! `swarm.list`, `operation.lookup`, `driver.attach`, the single attached Driver
-//! connection per `kernel` Swarm, lease revocation, and the version, managed-native,
-//! attachment and admission gates in front of the 0.1/0.2 methods.
+//! `swarm.list`, `operation.lookup`, `driver.attach`, the attached Driver connections
+//! of a `kernel` Swarm (one per driver principal, SPEC §15.4), lease revocation, and
+//! the version, managed-native, attachment and admission gates in front of the
+//! 0.1/0.2 methods.
 //!
 //! No production path makes a Swarm `kernel` yet (P3-10); only test fixtures do.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use swarm_kernel_core::authority::{
-    AttachRefusal, AttachmentRecord, AuthorityRecord, decide_attach,
+    AuthorityRecord, DriverAttachRefusal, KindsError, decide_driver_attach, validate_binding_kinds,
 };
 use swarm_kernel_core::availability::AvailableCause;
 use swarm_kernel_core::delivery::{DeliveryEvent, DeliveryState};
 use swarm_kernel_core::error::{KernelError, Reason};
-use swarm_kernel_core::ids::{BindingKind, SwarmId};
+use swarm_kernel_core::ids::{BindingKind, DriverId, SwarmId};
 use swarm_kernel_core::lineage::TerminateScope;
 use swarm_kernel_core::traits::{AttachWrite, DriverRef, OperationKey, SwarmRecord};
 use swarm_kernel_proto::authority::{
@@ -31,23 +32,61 @@ use crate::caller::{Caller, ConnectionId};
 use crate::event::Event;
 use crate::service::{Service, Store, audit, holder_traits, to_object};
 
-/// The Driver connection attached to a `kernel` Swarm, at the epoch its attach set.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// A driver principal's attached connection to a `kernel` Swarm (SPEC §15.4).
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Attachment {
     pub connection: ConnectionId,
+    /// The Swarm-level `driver_epoch` this attachment is valid under. Its own attach
+    /// sets it, and every later attach of another principal carries it forward (that
+    /// attach never touches this one, §15.4). A switch, hand-back or downgrade raises
+    /// the Swarm's `driver_epoch` without carrying it, which revokes every attachment
+    /// at once (§14.2).
     pub epoch: u64,
-    /// The attaching principal's `attach_epoch` (SPEC §15.4), stored per principal.
+    /// The principal's `attach_epoch` (SPEC §15.4), which fences its leases.
     pub attach_epoch: u64,
+    /// The binding kinds this attachment declared.
+    pub kinds: Vec<BindingKind>,
 }
 
 /// Volatile attachment state. Attachments belong to live connections, so a restart
-/// starts with none: every lease issued to an attachment lapses (no revival).
+/// starts with none: every lease issued to an attachment lapses (no revival). The
+/// principals' `attach_epoch` counters are stored (`driver_attachments`).
 #[derive(Debug, Default)]
 pub(crate) struct Attachments {
-    pub by_swarm: BTreeMap<SwarmId, Attachment>,
+    pub by_swarm: BTreeMap<SwarmId, BTreeMap<DriverId, Attachment>>,
     /// Connections whose attachment to a Swarm was superseded while they stayed open
     /// (`attachment_revoked` rather than `not_attached`).
     pub revoked: BTreeSet<(ConnectionId, SwarmId)>,
+}
+
+impl Attachments {
+    /// The principal's attachment to `swarm`, whatever its connection.
+    pub fn get(&self, swarm: &SwarmId, driver: &DriverId) -> Option<&Attachment> {
+        self.by_swarm.get(swarm).and_then(|m| m.get(driver))
+    }
+
+    /// The attachments of `swarm` still valid under its `driver_epoch`.
+    pub fn current<'a>(
+        &'a self,
+        swarm: &SwarmId,
+        driver_epoch: u64,
+    ) -> impl Iterator<Item = (&'a DriverId, &'a Attachment)> + 'a {
+        self.by_swarm
+            .get(swarm)
+            .into_iter()
+            .flat_map(|m| m.iter())
+            .filter(move |(_, a)| a.epoch == driver_epoch)
+    }
+
+    /// Ends every attachment of `swarm` (a switch, hand-back or downgrade committed):
+    /// their connections get `attachment_revoked`.
+    pub fn revoke_all(&mut self, swarm: &SwarmId) {
+        if let Some(all) = self.by_swarm.remove(swarm) {
+            for a in all.into_values() {
+                self.revoked.insert((a.connection, *swarm));
+            }
+        }
+    }
 }
 
 fn refused(reason: Reason) -> KernelError {
@@ -173,17 +212,18 @@ impl<S: Store> Service<S> {
             .ok_or(KernelError::CorruptStore)
     }
 
-    /// `not_attached` or `attachment_revoked` unless `caller`'s connection holds the
-    /// Swarm's attachment at its current `driver_epoch`.
+    /// `not_attached` or `attachment_revoked` unless `caller`'s connection holds its
+    /// principal's attachment to the Swarm, still valid under the current
+    /// `driver_epoch`. Returns that `driver_epoch`.
     pub(crate) fn check_attached(
         &self,
         caller: &Caller,
         record: &AuthorityRecord,
     ) -> Result<u64, KernelError> {
-        let Some(connection) = caller.connection else {
+        let (Some(connection), Some(driver)) = (caller.connection, caller.driver_id()) else {
             return Err(refused(Reason::NotAttached));
         };
-        match self.attachments.by_swarm.get(&record.swarm) {
+        match self.attachments.get(&record.swarm, &driver) {
             Some(a) if a.connection == connection && a.epoch == record.driver_epoch => Ok(a.epoch),
             // Attached, but the epoch moved on without this connection.
             Some(a) if a.connection == connection => Err(refused(Reason::AttachmentRevoked)),
@@ -233,14 +273,70 @@ impl<S: Store> Service<S> {
         }
     }
 
-    /// The `attach_epoch` of the caller's attachment to `swarm`, if it holds one.
+    /// The `attach_epoch` of the caller's attachment to `swarm`, if its connection
+    /// holds one.
     pub(crate) fn attach_epoch_of(&self, caller: &Caller, swarm: &SwarmId) -> Option<u64> {
         let connection = caller.connection?;
         self.attachments
-            .by_swarm
-            .get(swarm)
+            .get(swarm, &caller.driver_id()?)
             .filter(|a| a.connection == connection)
             .map(|a| a.attach_epoch)
+    }
+
+    /// Whether `caller` is attached to `swarm` with an attachment that does not
+    /// declare `session`'s binding kind (SPEC §15.4 "Kinds"): the session is then
+    /// treated as if its owner were detached. An unreadable binding counts as
+    /// undeclared. Without an attachment (a `native` Swarm) nothing is undeclared.
+    pub(crate) fn kind_undeclared(
+        &self,
+        caller: &Caller,
+        swarm: &SwarmId,
+        session: &swarm_kernel_core::traits::SessionRecord,
+    ) -> bool {
+        let Some(a) = caller
+            .driver_id()
+            .and_then(|d| self.attachments.get(swarm, &d))
+        else {
+            return false;
+        };
+        !serde_json::from_slice::<swarm_kernel_proto::wire::DriverBinding>(&session.binding)
+            .is_ok_and(|b| a.kinds.contains(&b.kind))
+    }
+
+    /// Whether a lease or intent lease recorded as issued to `(principal,
+    /// attach_epoch)` was issued to `caller`'s current attachment to `swarm` (SPEC
+    /// §15.4 "Fencing per driver"). A lease without an `attach_epoch` predates the
+    /// per-driver attachments and was issued to a superseded attachment.
+    pub(crate) fn issued_to_caller(
+        &self,
+        caller: &Caller,
+        swarm: &SwarmId,
+        principal: Option<DriverId>,
+        attach_epoch: Option<u64>,
+    ) -> bool {
+        principal.is_some()
+            && principal == caller.driver_id()
+            && attach_epoch.is_some()
+            && attach_epoch == self.attach_epoch_of(caller, swarm)
+    }
+
+    /// Whether a lease recorded as issued to `(principal, attach_epoch)` still
+    /// belongs to that principal's attachment to `swarm` (revocation, §15.4).
+    pub(crate) fn issued_to_current(
+        &self,
+        swarm: &SwarmId,
+        principal: Option<DriverId>,
+        attach_epoch: Option<u64>,
+    ) -> bool {
+        let Some(principal) = principal else {
+            return false;
+        };
+        attach_epoch.is_some()
+            && self
+                .attachments
+                .get(swarm, &principal)
+                .map(|a| a.attach_epoch)
+                == attach_epoch
     }
 
     /// The lease holder for a lease of `swarm` under `access`.
@@ -264,8 +360,9 @@ impl<S: Store> Service<S> {
     }
 
     /// A report or reconcile entry on a lease of `swarm`: the Driver access rules,
-    /// then, for a report (`require_epoch`), `epoch_advanced` when the lease was issued
-    /// under an older `driver_epoch` (SPEC §14.2 old epochs).
+    /// then, for a report (`require_epoch`), `epoch_advanced` when the lease was not
+    /// issued to the caller's current attachment (SPEC §14.2 old epochs, per driver
+    /// by `attach_epoch`, §15.4).
     pub(crate) fn lease_gate(
         &self,
         caller: &Caller,
@@ -276,9 +373,11 @@ impl<S: Store> Service<S> {
         match self.driver_access(caller, swarm, false) {
             DriverAccess::Native => Ok(()),
             DriverAccess::Refused(r) => Err(r.error()),
-            DriverAccess::Attached(epoch) => {
-                let issued = holder.and_then(|h| h.driver_epoch);
-                if require_epoch && issued != Some(epoch) {
+            DriverAccess::Attached(_) => {
+                let current = holder.is_some_and(|h| {
+                    self.issued_to_caller(caller, swarm, Some(h.driver), h.attach_epoch)
+                });
+                if require_epoch && !current {
                     Err(refused(Reason::EpochAdvanced))
                 } else {
                     Ok(())
@@ -360,30 +459,36 @@ impl<S: Store> Service<S> {
 
     // ------------------------------------------------------------ revocation
 
-    /// Lapses every `dispatching` lease of `swarm` issued under a `driver_epoch` that
-    /// is not the current attachment's (SPEC §14.2 revocation): `uncertain`, or
-    /// `queued` with `outcome_unknown`, by the lease's recorded capability. Nothing is
-    /// re-issued without that flag and no lease is ever revived.
+    /// Lapses every `dispatching` lease of `swarm` that was issued to an attachment
+    /// that is no longer its principal's current one (SPEC §14.2 revocation, per
+    /// driver by `attach_epoch`, §15.4): `uncertain`, or `queued` with
+    /// `outcome_unknown`, by the lease's recorded capability. Other drivers' leases
+    /// are untouched. Nothing is re-issued without that flag and no lease is ever
+    /// revived.
     pub(crate) fn revoke_leases(&mut self, swarm: &SwarmId) -> Result<Vec<Event>, KernelError> {
         // Intent leases follow the same rule (§14.7).
         if self.authority_of(swarm)?.is_kernel() {
             self.revoke_intent_leases(swarm)?;
         }
-        let current = self.attachments.by_swarm.get(swarm).map(|a| a.epoch);
         let mut writes = Vec::new();
         for d in self
             .store
             .deliveries_in(swarm, &[DeliveryState::Dispatching])?
         {
-            let Some(issued) = d.lease_holder.and_then(|h| h.driver_epoch) else {
+            // Only leases of the `kernel` authority carry a `driver_epoch`.
+            let Some(h) = d.lease_holder.filter(|h| h.driver_epoch.is_some()) else {
                 continue;
             };
-            if Some(issued) == current {
+            if self.issued_to_current(swarm, Some(h.driver), h.attach_epoch) {
                 continue;
             }
+            let issued = h.attach_epoch.map_or("none".to_owned(), |e| e.to_string());
             let note = audit(
                 "delivery.lapsed",
-                format!("{} attachment epoch {issued} revoked", d.delivery_id),
+                format!(
+                    "{} attachment {} attach_epoch {issued} revoked",
+                    d.delivery_id, h.driver
+                ),
             );
             if let Some(w) = self.plan(&d, DeliveryEvent::LeaseLapsed, holder_traits(&d), note)? {
                 writes.push(w);
@@ -397,19 +502,21 @@ impl<S: Store> Service<S> {
     }
 
     /// A transport connection closed: its attachments end and their leases lapse at
-    /// once (SPEC §14.2). Failed lapses are retried by [`Service::tick`].
+    /// once (SPEC §14.2); other drivers' attachments stay (§15.4). Failed lapses are
+    /// retried by [`Service::tick`].
     pub fn connection_closed(&mut self, connection: ConnectionId) -> Vec<Event> {
-        let swarms: Vec<SwarmId> = self
-            .attachments
-            .by_swarm
-            .iter()
-            .filter(|(_, a)| a.connection == connection)
-            .map(|(s, _)| *s)
-            .collect();
+        let mut swarms = Vec::new();
+        for (swarm, by_driver) in &mut self.attachments.by_swarm {
+            let before = by_driver.len();
+            by_driver.retain(|_, a| a.connection != connection);
+            if by_driver.len() != before {
+                swarms.push(*swarm);
+            }
+        }
+        self.attachments.by_swarm.retain(|_, m| !m.is_empty());
         self.attachments.revoked.retain(|(c, _)| *c != connection);
         let mut events = Vec::new();
         for swarm in swarms {
-            self.attachments.by_swarm.remove(&swarm);
             match self.revoke_leases(&swarm) {
                 Ok(e) => events.extend(e),
                 Err(e) => self.notes.push(format!(
@@ -609,9 +716,11 @@ impl<S: Store> Service<S> {
         Ok((to_object(&out)?, Vec::new()))
     }
 
-    /// `driver.attach` (SPEC §14.2): makes the calling connection the Swarm's only
-    /// attached Driver connection, advancing `driver_epoch`; the previous attachment
-    /// is revoked and its leases lapse.
+    /// `driver.attach` (SPEC §14.2, §15.4): makes the calling connection its driver
+    /// principal's one attachment to the Swarm, advancing the principal's
+    /// `attach_epoch` and the Swarm-level `driver_epoch`. The principal's previous
+    /// attachment is revoked and its leases lapse; other principals' attachments and
+    /// leases are untouched.
     pub(crate) fn driver_attach(&mut self, caller: &Caller, p: DriverAttachParams) -> Outcome {
         let swarm = p.swarm_id.0;
         self.in_scope(caller, &swarm)?;
@@ -627,84 +736,116 @@ impl<S: Store> Service<S> {
         {
             return Err(refused(Reason::OperationConflict));
         }
+        // Both shapes until H1-7 (Lead #119 Q1): 0.3 names the mode revision and
+        // declares kind `paseo`; 0.4 declares its kinds and names no revision.
+        let kinds: Vec<BindingKind> = match (&p.binding_kinds, &p.expected_mode_revision) {
+            (Some(kinds), _) => kinds.iter().map(|k| k.0.clone()).collect(),
+            (None, Some(_)) => vec![BindingKind::paseo()],
+            (None, None) => {
+                return Err(KernelError::InvalidParams(
+                    "binding_kinds or expected_mode_revision is required".into(),
+                ));
+            }
+        };
+        validate_binding_kinds(&kinds).map_err(|e| {
+            KernelError::InvalidParams(
+                match e {
+                    KindsError::Count => "binding_kinds must hold 1-8 kinds",
+                    KindsError::Duplicate => "binding_kinds must be distinct",
+                    KindsError::ReservedNone => "binding kind none is reserved",
+                }
+                .into(),
+            )
+        })?;
         // In-process callers have no connection to attach.
         let Some(connection) = caller.connection else {
             return Err(refused(Reason::NotAttached));
         };
+        let driver = caller.driver_id().ok_or(KernelError::Forbidden)?;
         let record = self.authority_of(&swarm)?;
         let generation = p.worker_generation.get();
-        let attach = match decide_attach(&record, generation, p.expected_mode_revision.get()) {
-            Ok(a) => a,
-            Err(AttachRefusal::Conflict(Reason::StaleWorker)) => {
-                let note = audit(
-                    "driver.attach.stale_worker",
-                    format!(
-                        "{} worker_generation {generation} below {}",
-                        Self::who(caller),
-                        record.worker_generation
-                    ),
-                );
-                let now = self.wall_now();
-                self.store.authority_audit(&swarm, note, now)?;
-                return Err(refused(Reason::StaleWorker));
-            }
-            Err(AttachRefusal::Conflict(reason)) => return Err(refused(reason)),
-            Err(AttachRefusal::Exhausted) => return Err(KernelError::Internal),
-        };
-        // The principal's own attachment record (SPEC §15.4): its `attach_epoch` only
-        // ever rises. 0.3 attaches declare no kinds and bind only kind `paseo`.
-        let driver = caller.driver_id().ok_or(KernelError::Internal)?;
+        // The principal's own record (SPEC §15.4): its worker generation and its
+        // `attach_epoch`, which only ever rises, survive restarts.
         let own = self.store.attachment(&swarm, &driver)?;
-        let attach_epoch = own
-            .as_ref()
-            .map_or(0, |a| a.attach_epoch)
-            .checked_add(1)
-            .filter(|e| *e <= swarm_kernel_core::ids::MAX_SAFE_INTEGER)
-            .ok_or(KernelError::Internal)?;
-        let attachment = AttachmentRecord {
-            attach_epoch,
-            worker_generation: generation,
-            kinds: vec![BindingKind::paseo()],
-        };
+        let others = self
+            .attachments
+            .current(&swarm, record.driver_epoch)
+            .filter(|(d, _)| **d != driver)
+            .count();
+        let expected = p.expected_mode_revision.map(|r| r.get());
+        let attach =
+            match decide_driver_attach(&record, own.as_ref(), others, generation, &kinds, expected)
+            {
+                Ok(a) => a,
+                Err(DriverAttachRefusal::Conflict(Reason::StaleWorker)) => {
+                    let below = own.as_ref().map_or(0, |a| a.worker_generation);
+                    let note = audit(
+                        "driver.attach.stale_worker",
+                        format!(
+                            "{} worker_generation {generation} below {below}",
+                            Self::who(caller),
+                        ),
+                    );
+                    let now = self.wall_now();
+                    self.store.authority_audit(&swarm, note, now)?;
+                    return Err(refused(Reason::StaleWorker));
+                }
+                Err(DriverAttachRefusal::Conflict(reason)) => return Err(refused(reason)),
+                Err(DriverAttachRefusal::Full) => return Err(self.busy()),
+                Err(DriverAttachRefusal::Exhausted) => return Err(KernelError::Internal),
+            };
+        let attach_epoch = attach.attachment.attach_epoch;
         let result = to_object(&DriverAttachResult {
-            driver_epoch: uint(attach.driver_epoch)?,
+            driver_epoch: uint(attach.swarm.driver_epoch)?,
             mode_revision: uint(record.mode_revision)?,
         })?;
         let op = self.operation(key, digest, &result)?;
-        // This Driver cannot report that a member works again, so none may wait for it.
+        // This Driver cannot report that a member works again, so none of its members
+        // may wait for it (SPEC §15.4 "Availability on attach").
         let availability = if caller.availability {
             Vec::new()
         } else {
-            self.availability_end_all(&swarm, AvailableCause::DriverWithoutAvailability)?
+            self.availability_end_owned(&swarm, &driver, AvailableCause::DriverWithoutAvailability)?
         };
+        let names: Vec<&str> = kinds.iter().map(BindingKind::as_str).collect();
         self.store.attach(AttachWrite {
             swarm,
             expected_driver_epoch: record.driver_epoch,
             expected_worker_generation: record.worker_generation,
             expected_mode_revision: record.mode_revision,
-            driver_epoch: attach.driver_epoch,
-            worker_generation: attach.worker_generation,
+            driver_epoch: attach.swarm.driver_epoch,
+            worker_generation: attach.swarm.worker_generation,
             driver,
-            expected_attach_epoch: own.map(|a| a.attach_epoch),
-            attachment,
+            expected_attach_epoch: own.as_ref().map(|a| a.attach_epoch),
+            attachment: attach.attachment.clone(),
             availability: availability.clone(),
             audit: audit(
                 "driver.attached",
                 format!(
-                    "{} worker_generation {generation} driver_epoch {}{}",
+                    "{} worker_generation {generation} driver_epoch {} attach_epoch \
+                     {attach_epoch} kinds {}{}",
                     Self::who(caller),
-                    attach.driver_epoch,
+                    attach.swarm.driver_epoch,
+                    names.join(","),
                     if attach.reattach { " reattach" } else { "" }
                 ),
             ),
             operation: op,
         })?;
-        let previous = self.attachments.by_swarm.insert(
-            swarm,
+        let by_driver = self.attachments.by_swarm.entry(swarm).or_default();
+        // The other principals' attachments stay valid: carried to the new epoch.
+        for a in by_driver.values_mut() {
+            if a.epoch == record.driver_epoch {
+                a.epoch = attach.swarm.driver_epoch;
+            }
+        }
+        let previous = by_driver.insert(
+            driver,
             Attachment {
                 connection,
-                epoch: attach.driver_epoch,
+                epoch: attach.swarm.driver_epoch,
                 attach_epoch,
+                kinds,
             },
         );
         if let Some(prev) = previous

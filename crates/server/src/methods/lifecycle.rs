@@ -1506,6 +1506,14 @@ impl<S: Store> Service<S> {
     ) -> Outcome {
         let swarm = p.swarm_id.0;
         let driver = caller.driver_id().ok_or(KernelError::Forbidden)?;
+        // The caller's attachment must declare the binding's kind (SPEC §15.4).
+        if !self
+            .attachments
+            .get(&swarm, &driver)
+            .is_some_and(|a| a.kinds.contains(&p.binding.kind))
+        {
+            return Err(refused(Reason::BindingKindUndeclared));
+        }
         let intent_id = p
             .intent_id
             .as_ref()
@@ -1550,10 +1558,29 @@ impl<S: Store> Service<S> {
             && intent.state == IntentState::Dispatching
             && intent.member.as_ref() == Some(&member)
             && intent.generation == lineage.as_ref().map(|m| m.generation)
-            && intent.lease.map(|l| l.driver_epoch) == Some(record.driver_epoch)
+            && intent.lease.is_some_and(|l| {
+                self.issued_to_caller(caller, &swarm, l.principal, l.attach_epoch)
+            })
             && pinned;
         if !current {
             return Err(refused(Reason::IntentStale));
+        }
+        // A `(kind, handle)` is the current binding of at most one session per (Swarm,
+        // owner) (SPEC §15.4). The member's own current session is the one replaced.
+        let others = members
+            .policy
+            .members()
+            .map(|m| m.id.clone())
+            .chain(members.latest.keys().cloned())
+            .filter(|id| *id != member)
+            .collect::<BTreeSet<MemberId>>();
+        for s in self.current_sessions_of(&swarm, &others)?.values() {
+            if s.driver == driver && members.owns(s) {
+                let bound: DriverBinding = serde_json::from_slice(&s.binding).map_err(corrupt)?;
+                if bound == p.binding {
+                    return Err(refused(Reason::BindingInUse));
+                }
+            }
         }
         let epoch = match &previous {
             None => Epoch::FIRST,

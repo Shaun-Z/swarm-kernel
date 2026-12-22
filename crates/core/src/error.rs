@@ -125,10 +125,16 @@ pub enum Reason {
     PlanIncomplete,
     PlanInvalid,
     BindingUnknown,
+    /// 0.4 (SPEC §15.4): `session.bind` with a kind the caller's attachment did not
+    /// declare.
+    BindingKindUndeclared,
+    /// 0.4 (SPEC §15.4): the `(kind, handle)` is another current session's binding
+    /// in the same (Swarm, owner).
+    BindingInUse,
 }
 
 impl Reason {
-    pub const ALL: [Reason; 43] = [
+    pub const ALL: [Reason; 45] = [
         Reason::ApprovalRequired,
         Reason::NotLive,
         Reason::NotGranted,
@@ -172,6 +178,8 @@ impl Reason {
         Reason::PlanIncomplete,
         Reason::PlanInvalid,
         Reason::BindingUnknown,
+        Reason::BindingKindUndeclared,
+        Reason::BindingInUse,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -219,6 +227,8 @@ impl Reason {
             Reason::PlanIncomplete => "plan_incomplete",
             Reason::PlanInvalid => "plan_invalid",
             Reason::BindingUnknown => "binding_unknown",
+            Reason::BindingKindUndeclared => "binding_kind_undeclared",
+            Reason::BindingInUse => "binding_in_use",
         }
     }
 
@@ -236,7 +246,8 @@ impl Reason {
             | Reason::InvalidChain
             | Reason::NotAncestor
             | Reason::ConfiguredTarget
-            | Reason::SpawnRefused => ErrorCode::Forbidden,
+            | Reason::SpawnRefused
+            | Reason::BindingKindUndeclared => ErrorCode::Forbidden,
             Reason::SelfTarget
             | Reason::GeneratedMemberInPolicy
             | Reason::PlanIncomplete

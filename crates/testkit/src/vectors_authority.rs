@@ -22,10 +22,18 @@
 //!   `{"unreadable": true}` stores a corrupt one; both must fail closed.
 //! - `transitions`: `[{swarm_id, ...transition}]`, extra (e.g. committed) history.
 //! - `operations[].pre_v6: true` stores the operation without a request digest;
-//!   `deliveries[].driver_epoch` sets the lease holder's attachment epoch.
+//!   `deliveries[].driver_epoch` sets the lease holder's attachment epoch, and
+//!   `deliveries[].attach_epoch` its `attach_epoch` (default: `driver_epoch`).
+//! - Per-driver attachments (SPEC §15.4, H1-2): a `kernel` Swarm with a
+//!   `driver_epoch` above 0 gets a stored attachment record for every fixture driver
+//!   principal, with that epoch as `attach_epoch`, the Swarm's `worker_generation`
+//!   and kind `paseo`. A 0.3 fixture with one driver then keeps `attach_epoch` equal to
+//!   `driver_epoch` through its attaches, and its worker-generation rule unchanged.
 //! - `deliveries[].hard_end_ms` and `held_remaining_ms` (SPEC §14.15): the hold of a
 //!   delivery; with `held_remaining_ms` its `expires_at_utc_ms` must be the hard end.
-//! - `sessions[].swarm_id`: the session's Swarm, the harness Swarm when absent.
+//! - `sessions[].swarm_id`: the session's Swarm, the harness Swarm when absent;
+//!   `sessions[].binding`: its driver binding, by default kind `paseo` with the handle
+//!   `fixture-agent-<member>` (one handle per member, SPEC §15.4 `binding_in_use`).
 //! - `availability`: `{member: {state, reason?, epoch?, report_id?, since_ms?,
 //!   reported_at_ms?, retry_after_ms?, wait_end_ms?, probe?}}` (SPEC §14.15): stored
 //!   records, written without an audit event. `member` is a member of the harness
@@ -119,11 +127,13 @@ use std::collections::BTreeMap;
 
 use serde_json::{Map, Value, json};
 use swarm_kernel_core::authority::{
-    AuthMethod, Authority, AuthorityRecord, HandbackPart as StorePart, NativeMode, Placement,
-    Registration, TransitionPhase, TransitionRecord,
+    AttachmentRecord, AuthMethod, Authority, AuthorityRecord, HandbackPart as StorePart,
+    NativeMode, Placement, Registration, TransitionPhase, TransitionRecord,
 };
 use swarm_kernel_core::error::KernelError;
-use swarm_kernel_core::ids::{HandbackId, OperationId, SwarmId, TransitionId};
+use swarm_kernel_core::ids::{
+    BindingKind, DriverId, HandbackId, OperationId, SwarmId, TransitionId,
+};
 use swarm_kernel_core::traits::{AuthorityStore, PrincipalRef, WallMs};
 use swarm_kernel_proto::authority::{AuthorityRecordWire, RegistrationWire};
 use swarm_kernel_proto::envelope::{self, Envelope, ErrorWire, Method};
@@ -260,6 +270,22 @@ pub fn authority_harness<S: FixtureStore>(fixture: &Value) -> Result<Harness<S>,
     Ok(h)
 }
 
+/// The fixture's driver principals, by label order.
+pub(crate) fn fixture_drivers(fixture: &Value) -> Result<Vec<DriverId>, String> {
+    let mut out = Vec::new();
+    for p in fixture
+        .get("principals")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flat_map(|m| m.values())
+    {
+        if p.get("kind").and_then(Value::as_str) == Some("driver") {
+            out.push(parse(text(p, "id")?)?);
+        }
+    }
+    Ok(out)
+}
+
 fn seed<S: FixtureStore>(h: &mut Harness<S>, fixture: &Value) -> R {
     if let Some(map) = fixture.get("authority").and_then(Value::as_object) {
         for (id, v) in map {
@@ -270,7 +296,20 @@ fn seed<S: FixtureStore>(h: &mut Harness<S>, fixture: &Value) -> R {
             } else if v.get("unreadable").and_then(Value::as_bool) == Some(true) {
                 store.corrupt_authority(&swarm)?;
             } else {
-                store.seed_authority(record(swarm, v)?)?;
+                let r = record(swarm, v)?;
+                let seeded = (r.authority == Authority::Kernel && r.driver_epoch > 0).then(|| {
+                    AttachmentRecord {
+                        attach_epoch: r.driver_epoch,
+                        worker_generation: r.worker_generation,
+                        kinds: vec![BindingKind::paseo()],
+                    }
+                });
+                store.seed_authority(r)?;
+                if let Some(a) = seeded {
+                    for driver in fixture_drivers(fixture)? {
+                        store.seed_attachment(&swarm, &driver, a.clone())?;
+                    }
+                }
             }
         }
     }

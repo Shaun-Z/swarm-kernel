@@ -1194,6 +1194,30 @@ impl SqliteStore {
         tx.commit().map_err(|e| sql_err(&e))
     }
 
+    /// Stores a driver principal's attachment record exactly as given (test-only).
+    pub fn seed_attachment(
+        &mut self,
+        swarm: &SwarmId,
+        driver: &DriverId,
+        a: &AttachmentRecord,
+    ) -> Result<(), StoreError> {
+        self.conn
+            .execute(
+                "INSERT OR REPLACE INTO driver_attachments
+                   (swarm_id, driver, attach_epoch, worker_generation, kinds)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    swarm.to_string(),
+                    driver.to_string(),
+                    int(a.attach_epoch)?,
+                    int(a.worker_generation)?,
+                    join_kinds(&a.kinds),
+                ],
+            )
+            .map(drop)
+            .map_err(|e| sql_err(&e))
+    }
+
     /// Inserts a switch record exactly as given (test-only).
     pub fn seed_transition(
         &mut self,
