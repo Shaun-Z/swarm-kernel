@@ -707,6 +707,9 @@ pub struct Revocation {
     pub orphaned_count: u64,
     /// The first [`ORPHANED_SWARMS_LISTED`] of them, by ID.
     pub orphaned: Vec<SwarmId>,
+    /// Swarms whose damaged records left the lifecycle work of an ended session
+    /// unsettled (Lead #380). Filled by the service, never by a store.
+    pub unsettled: Vec<SwarmId>,
 }
 
 /// Principals and node identity (SPEC §12). Every write is one transaction with its
@@ -817,7 +820,8 @@ pub trait PrincipalStore {
     /// revoked driver's attachment records are deleted in every Swarm, and `endings`
     /// (one lifecycle write per Swarm, built by the service: the session ends, the
     /// stale resets and the strands) are committed as [`LifecycleStore::commit_lifecycle`]
-    /// would. Afterwards no revoked driver may own an open session
+    /// would; one marked `sessions_only` applies its session ends and audit alone.
+    /// Afterwards no revoked driver may own an open session
     /// ([`ControlStore::open_sessions_of`]); otherwise nothing is committed and the
     /// result is `Conflict`, and the caller builds `endings` again.
     ///

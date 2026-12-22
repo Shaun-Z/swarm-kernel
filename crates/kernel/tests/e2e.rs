@@ -633,6 +633,46 @@ mod tests {
         assert_eq!(revoke(&s.op_id), (true, none(&s.op_id)));
     }
 
+    /// `principal revoke` names a Swarm whose damaged records left work unsettled on
+    /// stderr only; its JSON is the same as without damage (Lead #380).
+    #[test]
+    fn revocation_names_a_damaged_swarm_on_stderr() {
+        use swarm_kernel_core::traits::{ControlStore, NoFaults};
+        let home = Home::new(None);
+        let kernel = home.serve();
+        let s = setup(&home);
+        drop(kernel);
+        let damaged = "swarm_1123456789ABCDEFGHJKMNPQRS";
+        {
+            let mut store =
+                swarm_kernel_store::SqliteStore::open_with(&home.path, Arc::new(NoFaults), false)
+                    .unwrap();
+            let swarm = s.swarm.parse().unwrap();
+            let alice = "alice".parse().unwrap();
+            let mut session = store.current_session(&swarm, &alice).unwrap().unwrap();
+            // A session in a Swarm that has no authority record.
+            session.swarm = damaged.parse().unwrap();
+            session.session_id = "sess_7123456789ABCDEFGHJKMNPQRS".parse().unwrap();
+            store.seed_session(&session).unwrap();
+        }
+        let out = Command::new(BIN)
+            .arg("--home")
+            .arg(&home.path)
+            .args(["principal", "revoke", "--id", &s.driver_id])
+            .env("XDG_RUNTIME_DIR", &home.root)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{stderr}");
+        assert!(stderr.contains(damaged), "{stderr}");
+        assert!(!stderr.contains(&s.swarm), "{stderr}");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&out.stdout).unwrap(),
+            json!({"principal_id": s.driver_id, "revoked": true,
+                "orphaned_swarm_count": 0, "orphaned_swarms": []})
+        );
+    }
+
     /// A revocation succeeds even when neither its result nor the diagnostic can be
     /// written (SPEC §12.3).
     #[cfg(target_os = "linux")]

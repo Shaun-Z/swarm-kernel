@@ -1861,9 +1861,17 @@ impl<S: Store> Service<S> {
             .filter(|p| p.state == ProposalState::Pending && now.0 >= p.expires_at.0)
             .collect();
         let gone: BTreeSet<&MemberId> = never.iter().map(|(id, _)| id).collect();
-        let intents: Vec<Intent> = self
-            .store
-            .open_intents(swarm)?
+        let open = self.store.open_intents(swarm)?;
+        // Left over where a revocation met damaged records (SPEC §15.4).
+        let mut ended: Vec<SessionRecord> = Vec::new();
+        for i in &open {
+            if let Some(s) = self.replaces_ended(i)?
+                && !ended.iter().any(|e| e.session_id == s.session_id)
+            {
+                ended.push(s);
+            }
+        }
+        let intents: Vec<Intent> = open
             .into_iter()
             .filter(|i| {
                 i.state == IntentState::Pending
@@ -1871,7 +1879,7 @@ impl<S: Store> Service<S> {
                     && i.member.as_ref().is_none_or(|m| !gone.contains(m))
             })
             .collect();
-        if never.is_empty() && proposals.is_empty() && intents.is_empty() {
+        if never.is_empty() && proposals.is_empty() && intents.is_empty() && ended.is_empty() {
             return Ok(Vec::new());
         }
         let mut write = LifecycleWrite::new(*swarm, now, record.lineage_revision);
@@ -1918,6 +1926,9 @@ impl<S: Store> Service<S> {
                 "intent.expired",
                 format!("intent {} kind {}", i.intent_id, i.kind),
             ));
+        }
+        for s in &ended {
+            self.supersede_pinned(&mut write, s, false, None, &mut seq, now)?;
         }
         let deliveries = write.deliveries.clone();
         self.commit_intents(write)?;

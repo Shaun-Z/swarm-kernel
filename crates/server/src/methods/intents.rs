@@ -1017,7 +1017,7 @@ impl<S: Store> Service<S> {
     /// Whether `caller` may lease the `pending` intent `i` (SPEC §15.8 routing): the
     /// pin rule, then by kind. `archive` goes only to the owner of the session it
     /// names; `reset` only to the expected session's owner while that owner is a live
-    /// principal and the kinds match; `cleanup` only where its pin says; `create` and
+    /// principal and the kinds match, and never once that session stopped being current; `cleanup` only where its pin says; `create` and
     /// the extension's kinds to any attachment that declared the kind.
     pub(crate) fn may_lease_intent(
         &self,
@@ -1039,6 +1039,9 @@ impl<S: Store> Service<S> {
                 .session(&pin.session_id)?
                 .filter(|s| s.swarm == i.swarm && s.epoch.get() == pin.epoch))
         };
+        if self.replaces_ended(i)?.is_some() {
+            return Ok(false);
+        }
         Ok(match i.kind {
             IntentKind::Archive => {
                 named(i.expected_session)?.is_some_and(|s| s.owner.is_driver(driver))
@@ -1055,6 +1058,27 @@ impl<S: Store> Service<S> {
             // The pin (checked above) is the cleanup's whole routing rule.
             _ => true,
         })
+    }
+
+    /// The session an open `reset` or `rebind` was to replace, when it is no longer the
+    /// member's current one, so that the intent can never bind. The end of a session
+    /// settles these with it (§15.4), except where a revocation met damaged records:
+    /// then the tick settles them once the records are readable (Lead #391).
+    pub(crate) fn replaces_ended(&self, i: &Intent) -> Result<Option<SessionRecord>, KernelError> {
+        if !matches!(i.kind, IntentKind::Reset | IntentKind::Rebind) || !i.is_open() {
+            return Ok(None);
+        }
+        let (Some(named), Some(member)) = (i.expected_session, &i.member) else {
+            return Ok(None);
+        };
+        let current = self.store.current_session(&i.swarm, member)?;
+        if current.is_some_and(|s| pin(&s) == named) {
+            return Ok(None);
+        }
+        Ok(self
+            .store
+            .session(&named.session_id)?
+            .filter(|s| s.swarm == i.swarm && pin(s) == named))
     }
 
     /// Whether `driver` is not a stored, revoked principal. An unstored principal

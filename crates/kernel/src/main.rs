@@ -114,6 +114,13 @@ fn run(inv: Invocation) -> Result<(), String> {
                     name(&id)
                 );
             }
+            for swarm in &done.unsettled {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "swarm-kernel: the records of {swarm} are damaged. The sessions there have \
+                     ended, but their open deliveries and lifecycle intents were not settled."
+                );
+            }
             // The way back, for the human who just did this (SPEC §12.2, §12.6).
             if done.orphaned_count > 0 {
                 let _ = writeln!(

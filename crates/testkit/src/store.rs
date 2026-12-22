@@ -1837,7 +1837,11 @@ impl PrincipalStore for MemoryStore {
             // SPEC §15.4 "Revoking a driver principal", as the SQLite store does.
             t.attachments.retain(|(_, d), _| !drivers.contains(d));
             for w in endings {
-                commit_lifecycle_in(t, w)?;
+                if w.sessions_only {
+                    end_sessions_only(t, w)?;
+                } else {
+                    commit_lifecycle_in(t, w)?;
+                }
             }
             while let Some(swarm) = swarms.pop_first() {
                 settle_revoked_credentials(t, &swarm, at);
@@ -2146,6 +2150,7 @@ fn orphaned_by(t: &Tables, id: &PrincipalRef) -> Result<Revocation, StoreError> 
     Ok(Revocation {
         orphaned_count,
         orphaned,
+        unsettled: Vec::new(),
     })
 }
 
@@ -2524,7 +2529,28 @@ fn create_swarm_in(
     Ok(())
 }
 
+/// As the SQLite store's `end_sessions_in`.
+fn end_sessions_only(t: &mut Tables, w: &LifecycleWrite) -> Result<(), StoreError> {
+    for end in &w.ended_sessions {
+        end_in(t, end, w.at)?;
+    }
+    lifecycle_audit(t, w);
+    Ok(())
+}
+
+fn lifecycle_audit(t: &mut Tables, w: &LifecycleWrite) {
+    t.audit.extend(w.audit.iter().map(|event| AuditRow {
+        at: w.at,
+        swarm: Some(w.swarm),
+        delivery: None,
+        event: event.clone(),
+    }));
+}
+
 fn commit_lifecycle_in(t: &mut Tables, w: &LifecycleWrite) -> Result<(), StoreError> {
+    if w.sessions_only {
+        return Err(StoreError::Conflict);
+    }
     if let Some(create) = &w.create {
         if create.swarm.swarm_id != w.swarm || w.expected_lineage_revision != 0 {
             return Err(StoreError::Conflict);
@@ -2604,14 +2630,7 @@ fn commit_lifecycle_in(t: &mut Tables, w: &LifecycleWrite) -> Result<(), StoreEr
         commit_policy_in(t, policy.clone(), w.at, by)?;
     }
     availability_in(t, &w.availability)?;
-    for event in &w.audit {
-        t.audit.push(AuditRow {
-            at: w.at,
-            swarm: Some(w.swarm),
-            delivery: None,
-            event: event.clone(),
-        });
-    }
+    lifecycle_audit(t, w);
     if let Some(op) = &w.operation {
         record_operation(t, op.clone())?;
     }

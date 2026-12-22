@@ -2204,6 +2204,7 @@ fn orphaned_by(tx: &Connection, id: &PrincipalRef) -> Result<Revocation, StoreEr
     Ok(Revocation {
         orphaned_count: uint(count)?,
         orphaned: names.iter().filter_map(|s| parse(s).ok()).collect(),
+        unsettled: Vec::new(),
     })
 }
 
@@ -2440,7 +2441,11 @@ impl PrincipalStore for SqliteStore {
             // The credentials the targets issued, and those of the sessions that end.
             let mut swarms = credential::swarms_of_issuers_in(tx, &targets)?;
             for w in endings {
-                crate::lifecycle::commit_in(tx, faults, w)?;
+                if w.sessions_only {
+                    crate::lifecycle::end_sessions_in(tx, w)?;
+                } else {
+                    crate::lifecycle::commit_in(tx, faults, w)?;
+                }
                 swarms.insert(w.swarm);
             }
             for swarm in &swarms {

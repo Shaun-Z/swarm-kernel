@@ -205,8 +205,13 @@ impl<S: Store> Service<S> {
         let drivers = self.drivers_revoked_with(id)?;
         let now = self.now();
         let (endings, stranded, woken) = self.revocation_endings(&drivers, now)?;
+        let unsettled = endings
+            .iter()
+            .filter(|w| w.sessions_only)
+            .map(|w| w.swarm)
+            .collect();
         match self.store.revoke_principal(id, now, &endings)? {
-            Some(r) => Ok((r, drivers, stranded, woken)),
+            Some(r) => Ok((Revocation { unsettled, ..r }, drivers, stranded, woken)),
             None => Err(KernelError::NotFound),
         }
     }
@@ -250,22 +255,57 @@ impl<S: Store> Service<S> {
         let mut stranded = Vec::new();
         let mut woken = Vec::new();
         for (swarm, sessions) in by_swarm {
-            // Only a Swarm with an authority record has sessions (they are bound
-            // under kernel authority); a missing one is refused by the store.
-            let record = self.authority_of(&swarm)?;
-            let mut write = LifecycleWrite::new(swarm, now, record.lineage_revision);
-            let mut seq = self.next_free_seq(&write)?;
-            for s in &sessions {
-                self.end_session(&mut write, s, SessionEndReason::Revoked, None, &mut seq)?;
-            }
-            let (s, wake) = self.prepare_lifecycle_write(&mut write)?;
-            stranded.extend(s);
-            if wake {
-                woken.push(swarm);
-            }
+            let write = match self.planned_ending(swarm, &sessions, now) {
+                Ok((write, s, wake)) => {
+                    stranded.extend(s);
+                    if wake {
+                        woken.push(swarm);
+                    }
+                    write
+                }
+                // Only for damaged records: any other failure ends the revocation.
+                Err(KernelError::CorruptStore) => Self::bare_ending(swarm, &sessions, now),
+                Err(e) => return Err(e),
+            };
             endings.push(write);
         }
         Ok((endings, stranded, woken))
+    }
+
+    /// The whole ending of `sessions` in `swarm`: their stale resets, the deliveries
+    /// they strand, and whether intents wait for another driver.
+    fn planned_ending(
+        &self,
+        swarm: SwarmId,
+        sessions: &[SessionRecord],
+        now: WallMs,
+    ) -> Result<(LifecycleWrite, Vec<DeliveryId>, bool), KernelError> {
+        // Only a Swarm with an authority record has sessions (they are bound under
+        // kernel authority); a missing one is a damaged ledger.
+        let record = self.authority_of(&swarm)?;
+        let mut write = LifecycleWrite::new(swarm, now, record.lineage_revision);
+        let mut seq = self.next_free_seq(&write)?;
+        for s in sessions {
+            self.end_session(&mut write, s, SessionEndReason::Revoked, None, &mut seq)?;
+        }
+        let (stranded, wake) = self.prepare_lifecycle_write(&mut write)?;
+        Ok((write, stranded, wake))
+    }
+
+    /// The ending of `sessions` when the records of `swarm` are damaged (Lead #380):
+    /// the sessions end and nothing else of the Swarm is touched, so its damage does
+    /// not keep the principal alive everywhere else.
+    fn bare_ending(swarm: SwarmId, sessions: &[SessionRecord], now: WallMs) -> LifecycleWrite {
+        let mut write = LifecycleWrite::new(swarm, now, 0);
+        write.sessions_only = true;
+        for s in sessions {
+            Self::mark_ended(&mut write, s, SessionEndReason::Revoked);
+        }
+        write.audit.push(audit(
+            "revocation.lifecycle_unsettled",
+            format!("sessions {}", sessions.len()),
+        ));
+        write
     }
 
     // ------------------------------------------------------------ helpers
@@ -355,16 +395,8 @@ impl<S: Store> Service<S> {
             .collect())
     }
 
-    /// Adds the end of `session` to `write`: the mark, the open intents pinned to it
-    /// (§15.4 "A session ends"), and the audit event.
-    pub(crate) fn end_session(
-        &self,
-        write: &mut LifecycleWrite,
-        session: &SessionRecord,
-        reason: SessionEndReason,
-        completing: Option<&IntentId>,
-        seq: &mut u64,
-    ) -> Result<(), KernelError> {
+    /// The end of `session` and its audit event, without what follows from it.
+    fn mark_ended(write: &mut LifecycleWrite, session: &SessionRecord, reason: SessionEndReason) {
         write.ended_sessions.push(SessionEnd {
             session_id: session.session_id,
             swarm: session.swarm,
@@ -372,8 +404,6 @@ impl<S: Store> Service<S> {
             epoch: session.epoch,
             reason,
         });
-        let at = write.at;
-        self.supersede_pinned(write, session, false, completing, seq, at)?;
         write.audit.push(audit(
             "session.ended",
             format!(
@@ -384,6 +414,21 @@ impl<S: Store> Service<S> {
                 session.owner
             ),
         ));
+    }
+
+    /// Adds the end of `session` to `write`: the mark, the open intents pinned to it
+    /// (§15.4 "A session ends"), and the audit event.
+    pub(crate) fn end_session(
+        &self,
+        write: &mut LifecycleWrite,
+        session: &SessionRecord,
+        reason: SessionEndReason,
+        completing: Option<&IntentId>,
+        seq: &mut u64,
+    ) -> Result<(), KernelError> {
+        Self::mark_ended(write, session, reason);
+        let at = write.at;
+        self.supersede_pinned(write, session, false, completing, seq, at)?;
         Ok(())
     }
 }

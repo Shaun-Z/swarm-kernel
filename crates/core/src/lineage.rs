@@ -713,6 +713,12 @@ pub struct LifecycleWrite {
     pub availability: Vec<crate::availability::AvailabilityWrite>,
     pub audit: Vec<crate::traits::AuditEvent>,
     pub operation: Option<crate::traits::OperationRecord>,
+    /// The Swarm's records are damaged, so nothing could be planned from them (Lead
+    /// #380). Only `ended_sessions` and `audit` apply, without the lineage
+    /// compare-and-set, and only [`PrincipalStore::revoke_principal`] accepts it.
+    ///
+    /// [`PrincipalStore::revoke_principal`]: crate::traits::PrincipalStore::revoke_principal
+    pub sessions_only: bool,
 }
 
 impl LifecycleWrite {
@@ -737,6 +743,7 @@ impl LifecycleWrite {
             availability: Vec::new(),
             audit: Vec::new(),
             operation: None,
+            sessions_only: false,
         }
     }
 
