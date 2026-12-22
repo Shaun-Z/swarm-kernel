@@ -13,6 +13,7 @@ use swarm_kernel_proto::text::{Digest, Str, Uint53};
 use swarm_kernel_server::{OfflineCheck, OfflineState, OfflineView, Service, Store};
 
 use crate::downgrade::{kernel_err, parse_request};
+use crate::operator;
 
 /// The arguments of the command.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -89,7 +90,7 @@ fn transition(state: &OfflineState) -> Option<Value> {
 /// The text for the human. Free text from the store is JSON-encoded, so no control
 /// character reaches the terminal.
 fn text(a: &Args, s: &OfflineState, path: &Path, digest: &str, passphrase: bool) -> String {
-    let quoted = |s: &str| Value::String(s.to_owned()).to_string();
+    let quoted = |s: &str| operator::shown(&[Value::String(s.to_owned()).to_string()]);
     let open = s.transition.as_ref().map_or_else(
         || "none".to_owned(),
         |t| {

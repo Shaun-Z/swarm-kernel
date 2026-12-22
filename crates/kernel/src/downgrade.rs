@@ -124,7 +124,7 @@ fn hex(bytes: &[u8]) -> String {
 pub fn summary(r: &Request) -> String {
     let p = &r.offline.params;
     let quoted = |s: &str| Value::String(s.to_owned()).to_string();
-    [
+    operator::shown(&[
         "Downgrade this Swarm offline (the kernel is stopped)?".to_owned(),
         format!("  operator:                    {}", r.offline.operator),
         format!("  method:                      {DOWNGRADE_METHOD}"),
@@ -168,8 +168,7 @@ pub fn summary(r: &Request) -> String {
          is settled without replay; the plugin must have stopped its own Driver path."
             .to_owned(),
         String::new(),
-    ]
-    .join("\n")
+    ])
 }
 
 /// Writes the receipt file; a failure leaves the committed downgrade standing.

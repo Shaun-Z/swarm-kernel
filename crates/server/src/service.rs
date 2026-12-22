@@ -23,7 +23,7 @@ use swarm_kernel_core::deadline::{EffectiveWall, passed};
 use swarm_kernel_core::delivery::{
     DeliveryEvent, DeliveryState, DeliveryStatus, DriverTraits, LossReason, transition,
 };
-use swarm_kernel_core::error::KernelError;
+use swarm_kernel_core::error::{KernelError, Reason};
 use swarm_kernel_core::ids::{
     DeliveryId, DriverId, Epoch, MemberId, OperationId, SessionId, SwarmId,
 };
@@ -754,9 +754,8 @@ impl<S: Store> Service<S> {
                     _ => Err(KernelError::CorruptStore),
                 }
             }
-            Some(_) => Err(KernelError::Conflict(
-                "operation_id was used with different params",
-            )),
+            // Used with other params (SPEC §7.1).
+            Some(_) => Err(KernelError::Refused(Reason::OperationConflict)),
         }
     }
 

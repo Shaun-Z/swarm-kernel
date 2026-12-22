@@ -41,7 +41,7 @@ pub fn summary(v: &AdoptView) -> String {
         },
     );
     let title = v.team_title.as_deref().unwrap_or(v.swarm.team_id.as_str());
-    [
+    operator::shown(&[
         "Give this Swarm to another operator (the kernel is stopped)?".to_owned(),
         format!("  swarm_id:              {}", v.swarm.swarm_id),
         format!("  team:                  {}", quoted(title)),
@@ -60,8 +60,7 @@ pub fn summary(v: &AdoptView) -> String {
          earlier operator's driver."
             .to_owned(),
         String::new(),
-    ]
-    .join("\n")
+    ])
 }
 
 /// `swarm adopt` steps after the lock and the store: the checks, then the summary,

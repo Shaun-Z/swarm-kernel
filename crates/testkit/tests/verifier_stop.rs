@@ -162,14 +162,14 @@ mod tests {
             json!("approval_required"),
         );
 
-        // Same `operation_id`, different `member.terminate` scope: `conflict` (no reason field).
+        // Same `operation_id`, different `member.terminate` scope (SPEC §7.1, Lead #327).
         let stop = json!({"swarm_id": SWARM, "scope": "stop_all", "operation_id": "op-x"});
         k.refused(
             "operator",
             "member.terminate",
             &stop,
             "conflict",
-            Value::Null,
+            json!("operation_conflict"),
         );
     }
 
