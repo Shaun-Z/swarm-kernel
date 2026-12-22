@@ -10,8 +10,8 @@ use serde_json::{Map, Value, json};
 use swarm_kernel_core::authz::{
     Action, Decision, Liveness, authorize_with_ceiling, ceiling_delegable,
 };
-use swarm_kernel_core::ids::MemberId;
-use swarm_kernel_core::lineage::{Effective, LineageEntry, LineageState};
+use swarm_kernel_core::ids::{MemberId, PoolId};
+use swarm_kernel_core::lineage::{Effective, LineageEntry, LineageState, SpawnPolicy, SpawnReason};
 use swarm_kernel_core::policy::{Grant, Policy};
 use swarm_kernel_proto::wire::{GrantWire, PolicyWire, grant_to_core};
 
@@ -26,6 +26,7 @@ pub(crate) fn run<S: FixtureStore>(v: &Vector) -> Option<R> {
         }
         "policy-v04-omitted-delegates-implied" => delegation_cases,
         "policy-v04-pool-allowlist-omitted" => step_cases::<S>,
+        "policy-v04-pool-allowlist-omitted-core" => spawn_pool_cases,
         _ => return None,
     };
     Some(f(v))
@@ -240,6 +241,58 @@ fn step_cases<S: FixtureStore>(v: &Vector) -> R {
             expected: field(case, "expected")?.clone(),
         };
         crate::vectors_authority::run::<S>(&one).map_err(|e| format!("{name}: {e}"))?;
+    }
+    Ok(())
+}
+
+/// Cases `{allowed_pools, child_pool (null: omitted), expected_allowed,
+/// expected_reason?}` over [`SpawnPolicy::reasons`] with spawning on and nothing
+/// else outside the policy (SPEC §15.6, R2 item 8). `expected_reason` names the core
+/// reason: `pool` is [`SpawnReason::Pool`], whose 0.3 wire token is `provider`.
+fn spawn_pool_cases(v: &Vector) -> R {
+    let cases = field(&v.input, "cases")?
+        .as_array()
+        .ok_or("`cases` is not an array")?;
+    if cases.is_empty() {
+        return Err("no cases".into());
+    }
+    let pool = |t: &str| PoolId::parse(t).map_err(|e| format!("pool {t:?}: {e}"));
+    for case in cases {
+        let name = text(case, "name")?;
+        let allowed_pools = field(case, "allowed_pools")?
+            .as_array()
+            .ok_or("`allowed_pools` is not an array")?
+            .iter()
+            .map(|p| {
+                p.as_str()
+                    .ok_or("pool is not a string".to_owned())
+                    .and_then(pool)
+            })
+            .collect::<Result<_, _>>()?;
+        let child = match field(case, "child_pool")? {
+            Value::Null => None,
+            Value::String(t) => Some(pool(t)?),
+            _ => return Err(format!("{name}: `child_pool` is not a string or null")),
+        };
+        let policy = SpawnPolicy {
+            auto_approve: true,
+            allowed_pools,
+            ..SpawnPolicy::default()
+        };
+        let reasons = policy.reasons(child.as_ref(), 1, 0, 0);
+        let want = field(case, "expected_allowed")?
+            .as_bool()
+            .ok_or("`expected_allowed` is not a boolean")?;
+        expect(name, "allowed", reasons.is_empty(), want)?;
+        if let Some(reason) = case.get("expected_reason") {
+            let want = match reason.as_str() {
+                Some("pool") => vec![SpawnReason::Pool],
+                other => return Err(format!("{name}: unknown expected_reason {other:?}")),
+            };
+            if reasons != want {
+                return Err(format!("{name}: reasons {reasons:?}, want {want:?}"));
+            }
+        }
     }
     Ok(())
 }
