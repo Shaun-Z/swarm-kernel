@@ -146,7 +146,7 @@ pub enum Reason {
     /// 0.4 (SPEC §15.3 check 8): a credential ceiling entry is not delegable from
     /// the member's effective grants.
     CeilingExceeds,
-    /// 0.4 (SPEC §15.3 check 9): the session or the Swarm holds its live credential
+    /// 0.4 (SPEC §15.3 check 10): the session or the Swarm holds its live credential
     /// limit. The one reason under `busy`, without `retry_after_ms`.
     CredentialLimit,
 }

@@ -151,7 +151,7 @@ impl<S: Store> Service<S> {
         if let Some(entries) = ceiling {
             self.check_ceiling(&members, &swarm, &session.member, entries)?;
         }
-        // 9 (counted again by the store, inside the write) and 10, then the write.
+        // 9, the result size, then the write, which counts the limits of 10.
         let now = self.now();
         let ttl = p.ttl_ms.map_or(TTL_DEFAULT_MS, Uint53::get);
         let issued = self.new_credential(&Issuing {
@@ -536,7 +536,7 @@ const PRUNE_INTERVAL_MS: u64 = 60_000;
 impl<S: Store> Service<S> {
     /// Whether session credential `id` still works (SPEC §15.3 "Revocation"):
     /// stored live, bound to `epoch` when given, not expired by the effective wall
-    /// clock, its session current, its issuer not revoked, its Swarm under `kernel`
+    /// clock, its session current, its issuer able to act, its Swarm under `kernel`
     /// authority, and its member a policy member or the `active` lineage generation
     /// owning the session's epoch. Reads only; the caller records an expiry.
     pub(crate) fn session_live(
@@ -550,12 +550,7 @@ impl<S: Store> Service<S> {
         if c.state != CredentialState::Live
             || epoch.is_some_and(|e| e != c.epoch.get())
             || c.expired_at(self.wall_now())
-            || !self.store.session_current(&c.swarm, &c.session, c.epoch)?
-            || self
-                .store
-                .principal(&c.issued_by)?
-                // No record: uncertain, so refused (SPEC §15.3).
-                .is_none_or(|p| p.revoked)
+            || !self.store.credential_stands(&c)?
         {
             return Ok(false);
         }

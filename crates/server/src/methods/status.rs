@@ -154,9 +154,8 @@ impl<S: Store> Service<S> {
         self.take_check(CheckKey::Member(own.swarm, own.member.clone()))?;
         let members = self.members(&own.swarm)?.ok_or_else(not_found)?;
         let who = format!(
-            "{} credential {} actor {}/{}",
+            "{} actor {}/{}",
             Self::who(caller),
-            own.credential_id,
             own.session.session_id.0,
             own.session.epoch.get()
         );

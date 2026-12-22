@@ -482,7 +482,55 @@ mod tests {
         let rows = audits(&h, "capability.checked");
         assert_eq!(rows.len(), 62);
         let id = first.credential_id().expect("id").to_string();
-        assert!(rows[0].contains(&format!("credential {id}")), "{}", rows[0]);
+        assert!(rows[0].starts_with(&format!("{id} actor ")), "{}", rows[0]);
+        assert_eq!(rows[0].matches(&id).count(), 1, "{}", rows[0]);
+    }
+
+    /// The longest `capability.checked` row that a session and a driver can write stays
+    /// within the bound of SPEC §14.11: a 64-byte member ID, purpose and capability name,
+    /// the longest namespace and a 53-bit epoch.
+    fn check_detail_bound<S: FixtureStore>() {
+        let long = "m".repeat(64);
+        let session = "sess_4123456789ABCDEFGHJKMNPQRS";
+        let epoch = 9_007_199_254_740_991_u64;
+        let mut f = fixture();
+        f["policy"]["members"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"member_id": long, "role_id": "worker"}));
+        f["sessions"].as_array_mut().unwrap().push(
+            json!({"session_id": session, "member_id": long, "driver_id": DRV_A, "epoch": epoch}),
+        );
+        let mut h = attached::<S>(&f);
+        let at = json!({"session_id": session, "epoch": epoch});
+        let r = call(
+            &mut h,
+            "driver_a",
+            "session.credential.issue",
+            &json!({"swarm_id": SWARM, "session": at}),
+        );
+        let id = admitted(&r)["credential_id"].as_str().unwrap().to_owned();
+        let mut c = Caller::session(id.parse().unwrap(), SWARM.parse().unwrap());
+        c.credential_epoch = Some(epoch);
+        let q = json!({"capability": format!("{}:{}", "n".repeat(32), "c".repeat(64)),
+            "scope": "x".repeat(1_024), "purpose": "p".repeat(64)});
+        let r = act(&mut h, &c, "capability.check", &q);
+        assert_eq!(admitted(&r)["allowed"], json!(false));
+        let q = with(with(q, "swarm_id", json!(SWARM)), "actor", at);
+        let r = call(&mut h, "driver_a", "capability.check", &q);
+        assert_eq!(admitted(&r)["allowed"], json!(false));
+        let rows = audits(&h, "capability.checked");
+        let sizes: Vec<usize> = rows.iter().map(String::len).collect();
+        // Only the reason varies beyond this. `delegation_exceeds` is its longest name,
+        // seven bytes longer.
+        let longest: Vec<usize> = sizes.iter().map(|n| n.saturating_add(7)).collect();
+        assert!(rows.iter().all(|r| r.ends_with("reason not_granted")));
+        assert_eq!((sizes, longest), (vec![451, 450], vec![458, 457]));
+    }
+
+    #[test]
+    fn the_audit_row_of_a_check_is_bounded() {
+        both!(check_detail_bound);
     }
 
     fn info<S: FixtureStore>(h: &mut Harness<S>, c: &Caller) -> Value {

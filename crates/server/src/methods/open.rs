@@ -133,7 +133,7 @@ impl<S: Store> Service<S> {
             expires_at_ms: issued.as_ref().map(|i| i.expires_at_ms),
             credential_withheld: None,
         };
-        // Before anything commits (SPEC §15.3 check 10).
+        // Before anything commits (SPEC §15.3 check 9).
         if encoded_len(&fresh)?.saturating_add(ENVELOPE) > self.config.max_frame {
             return Err(invalid("the session.open result would exceed max_frame"));
         }

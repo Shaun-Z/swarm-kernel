@@ -750,7 +750,8 @@ pub struct Revocation {
 /// and refuses with [`StoreError::Revoked`] before writing anything when it is no
 /// longer live:
 ///
-/// - a stored principal that is revoked is never live;
+/// - a stored principal that is revoked, or whose operator is not stored or revoked, is
+///   never live;
 /// - with a `credential_epoch` (an authenticated connection), the principal must be
 ///   stored, not revoked, and at that epoch (a rotation ends it);
 /// - without one (an in-process caller, which the credential check lets through as
@@ -770,7 +771,7 @@ pub struct ReliedSession {
 }
 
 impl WriteFence {
-    /// Whether the principal is live given its stored `(revoked, epoch)`, if any.
+    /// Whether the principal is live given its stored `(may not act, epoch)`, if any.
     ///
     /// The two cases without an epoch, `(None, None)` and `(Some(not revoked),
     /// None)`, are reached only by in-process callers: every connection the
@@ -818,6 +819,11 @@ pub trait PrincipalStore {
     /// Whether a write was refused by the fence since the last call; resets it.
     fn take_fence_tripped(&mut self) -> bool;
     fn principal(&self, id: &PrincipalRef) -> Result<Option<PrincipalRecord>, StoreError>;
+    /// The record of `id` if it may act now (SPEC §12.2): stored, not revoked and, for a
+    /// driver or an observer, under an operator that is stored and not revoked. The write
+    /// fence asks the same. [`Self::principal`] and [`Self::principals`] show the record
+    /// whether or not it may act.
+    fn live_principal(&self, id: &PrincipalRef) -> Result<Option<PrincipalRecord>, StoreError>;
     /// The live (not revoked) principal whose current token hashes to `token_hash`.
     fn principal_by_token(
         &self,

@@ -106,7 +106,7 @@ impl<'a, S: PrincipalStore + CredentialStore> PrincipalVerifier<'a, S> {
 
 impl<S: PrincipalStore + CredentialStore> PrincipalVerifier<'_, S> {
     /// A session credential: its row, compared in constant time, live and not
-    /// expired, its session current and its issuer not revoked. The member's state
+    /// expired, its session current and its issuer able to act. The member's state
     /// is checked by the service, at authentication and at every request.
     fn verify_credential(&self, hash: &[u8; 32]) -> Option<AuthResult> {
         let now = self.now?;
@@ -118,13 +118,7 @@ impl<S: PrincipalStore + CredentialStore> PrincipalVerifier<'_, S> {
             self.expired.set(Some(credential.credential_id));
             return None;
         }
-        let current = self
-            .store
-            .session_current(&credential.swarm, &credential.session, credential.epoch)
-            .ok()?;
-        let issuer = self.store.principal(&credential.issued_by).ok()?;
-        // An issuer without a record is uncertain, so it counts as gone.
-        if !current || issuer.is_none_or(|p| p.revoked) {
+        if !self.store.credential_stands(&credential).ok()? {
             return None;
         }
         let epoch = Positive::try_from(credential.epoch.get()).ok()?;
@@ -158,6 +152,7 @@ impl<S: PrincipalStore + CredentialStore> TokenVerifier for PrincipalVerifier<'_
         if record.revoked || !equal(&stored, &hash) {
             return None;
         }
+        self.store.live_principal(&record.id).ok()??;
         let principal = wire_principal(&record)?;
         self.epoch.set(Some(record.epoch));
         Some(AuthResult {
