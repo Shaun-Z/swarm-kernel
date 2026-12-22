@@ -397,9 +397,9 @@ pub fn summary_of<S: ControlStore + AuthorityStore>(
     store: &S,
     r: &Request,
 ) -> Result<String, String> {
-    let facts = match envelope::parse_params(r.method, r.params.clone()) {
-        Ok(Params::SessionCredentialIssue(p)) => issue_facts(store, &p)?,
-        Ok(Params::SessionOpen(p)) => open_facts(store, &p)?,
+    let (facts, issues) = match envelope::parse_params(r.method, r.params.clone()) {
+        Ok(Params::SessionCredentialIssue(p)) => (issue_facts(store, &p)?, true),
+        Ok(Params::SessionOpen(p)) => (open_facts(store, &p)?, p.credential.is_some()),
         _ => return Ok(summary(r)),
     };
     let op = r.params.get("operation_id").map(Value::to_string);
@@ -409,8 +409,10 @@ pub fn summary_of<S: ControlStore + AuthorityStore>(
         format!("  kind:           {}", r.kind.as_str()),
         format!("  method:         {}", r.method.as_str()),
         format!("  operation_id:   {}", op.unwrap_or_else(|| "-".to_owned())),
-        "  Whoever holds the credential acts as this member.".to_owned(),
     ];
+    if issues {
+        lines.push("  Whoever holds the credential acts as this member.".to_owned());
+    }
     lines.extend(facts);
     lines.push(format!("  request digest: sha256:{}", hex(&r.digest)));
     lines.push(String::new());

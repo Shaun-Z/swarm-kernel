@@ -203,8 +203,8 @@ impl<S: Store> Service<S> {
         self.store.rely_on_sessions(relied);
         match self.commit_lifecycle_write(write) {
             // The answer the check would have given (Lead #364): the compare-and-set
-            // when the replaced session ended meanwhile, else the ceiling's.
-            Err(KernelError::Refused(Reason::NotLive)) => {
+            // when the member's session changed meanwhile, else the ceiling's.
+            Err(e @ (KernelError::Refused(Reason::NotLive) | KernelError::Conflict(_))) => {
                 let unchanged = self
                     .store
                     .current_session(&swarm, &member)?
@@ -212,11 +212,11 @@ impl<S: Store> Service<S> {
                     .as_ref()
                     .map(pin)
                     == previous.as_ref().map(pin);
-                return Err(refused(if unchanged {
-                    Reason::CeilingExceeds
-                } else {
-                    Reason::RevisionMismatch
-                }));
+                return Err(match e {
+                    _ if !unchanged => refused(Reason::RevisionMismatch),
+                    KernelError::Refused(_) => refused(Reason::CeilingExceeds),
+                    e => e,
+                });
             }
             other => other?,
         }

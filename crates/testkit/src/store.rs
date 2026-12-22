@@ -39,8 +39,8 @@ use swarm_kernel_core::traits::{
     Admission, AdmitOutcome, AttachWrite, AuditEvent, AuthorityStore, ControlStore, DeliveryRecord,
     FaultInjector, LedgerStore, MessageStore, NoFaults, ORPHANED_SWARMS_LISTED, OperationKey,
     OperationRecord, OutboxStore, PolicyRecord, PrincipalRecord, PrincipalRef, PrincipalStore,
-    PruneReport, QueueLimits, Revocation, SessionRecord, StoreError, StoredMessage, SwarmRecord,
-    TransitionWrite, WallMs,
+    PruneReport, QueueLimits, Revocation, SessionKey, SessionRecord, StoreError, StoredMessage,
+    SwarmRecord, TransitionWrite, WallMs,
 };
 
 mod shadow;
@@ -1408,6 +1408,14 @@ impl ControlStore for MemoryStore {
     fn session(&self, id: &SessionId) -> Result<Option<SessionRecord>, StoreError> {
         let row = self.read()?.sessions.get(id).cloned();
         Ok(self.counted(row.into_iter().collect()).pop())
+    }
+
+    fn session_key(&self, id: &SessionId) -> Result<Option<SessionKey>, StoreError> {
+        Ok(self.session(id)?.map(|s| SessionKey {
+            swarm: Some(s.swarm),
+            epoch: Some(s.epoch),
+            owner: Some(s.owner),
+        }))
     }
 
     fn current_session(
