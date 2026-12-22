@@ -384,16 +384,18 @@ mod tests {
         }
         assert!(stdout_s.len() <= 1_114_112);
 
-        // Broken stdout -> exit 1 with output_failed on stderr.
-        let mut child = Command::new(BIN)
+        // Broken stdout -> exit 1 with output_failed on stderr. The read end is closed
+        // before the child starts, so no write can reach the pipe first.
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let child = Command::new(BIN)
             .arg("--home")
             .arg(&home.path)
             .args(["swarm", "show", "--swarm", SWARM])
-            .stdout(Stdio::piped())
+            .stdout(writer)
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
-        drop(child.stdout.take());
         let broken = child.wait_with_output().unwrap();
         assert_eq!(broken.status.code(), Some(1));
         let b_err = String::from_utf8_lossy(&broken.stderr);
