@@ -159,6 +159,32 @@ mod tests {
             ),
             0
         );
+        // H1-2 (Lead #168): no two current sessions of a Swarm share (owner, kind,
+        // handle). Current: the member's latest epoch, not ended, of a member whose
+        // latest lineage generation (if any) is not terminated. Bindings are stored
+        // in the 0.3 (`agent_id`) or 0.4 (`handle`) shape.
+        assert_eq!(
+            scalar(
+                "WITH cur AS (
+                    SELECT s.swarm_id, s.driver,
+                        json_extract(CAST(s.binding AS TEXT), '$.kind') AS kind,
+                        COALESCE(json_extract(CAST(s.binding AS TEXT), '$.handle'),
+                                 json_extract(CAST(s.binding AS TEXT), '$.agent_id')) AS handle
+                    FROM sessions s
+                    WHERE s.ended_at IS NULL
+                      AND s.epoch = (SELECT MAX(t.epoch) FROM sessions t
+                                     WHERE t.swarm_id = s.swarm_id AND t.member = s.member)
+                      AND NOT EXISTS (SELECT 1 FROM lineage l
+                          WHERE l.swarm_id = s.swarm_id AND l.member_id = s.member
+                            AND l.state = 'terminated'
+                            AND l.generation = (SELECT MAX(g.generation) FROM lineage g
+                                WHERE g.swarm_id = l.swarm_id AND g.member_id = l.member_id)))
+                 SELECT COUNT(*) FROM (SELECT 1 FROM cur
+                    GROUP BY swarm_id, driver, kind, handle HAVING COUNT(*) > 1)"
+            ),
+            0,
+            "two current sessions share (owner, kind, handle)"
+        );
         // 1, 2: nothing regressed relative to `before`.
         if let Some(before) = before {
             let after = states(db);
@@ -2164,6 +2190,32 @@ mod tests {
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
         assert_eq!(version, 15);
+        check_invariants(&path, None);
+    }
+
+    /// The SQL form of the binding invariant (Lead #168) fails on two current
+    /// sessions of one owner with one `(kind, handle)`, across both binding shapes.
+    #[test]
+    #[should_panic(expected = "two current sessions share (owner, kind, handle)")]
+    fn the_sql_binding_invariant_catches_a_shared_current_handle() {
+        const S1: &str = "sess_0123456789ABCDEFGHJKMNPQRS";
+        const S2: &str = "sess_1123456789ABCDEFGHJKMNPQRS";
+        let dir = temp_store_dir().unwrap();
+        let _guard = DirGuard(dir.clone());
+        drop(SqliteStore::open(&dir, Arc::new(NoFaults)).unwrap());
+        let path = dir.join("ledger.sqlite3");
+        let c = Connection::open(&path).unwrap();
+        c.execute_batch(&format!(
+            "INSERT INTO swarms VALUES ('{SWARM}', 'prj_0123456789ABCDEFGHJKMNPQRS', 'loc', 'team');
+             INSERT INTO sessions (session_id, swarm_id, member, epoch, driver, binding)
+                 VALUES ('{S1}', '{SWARM}', 'alice', 1, '{DRV}',
+                 CAST('{{\"kind\":\"paseo\",\"agent_id\":\"x\"}}' AS BLOB));
+             INSERT INTO sessions (session_id, swarm_id, member, epoch, driver, binding)
+                 VALUES ('{S2}', '{SWARM}', 'bob', 1, '{DRV}',
+                 CAST('{{\"kind\":\"paseo\",\"handle\":\"x\"}}' AS BLOB));"
+        ))
+        .unwrap();
+        drop(c);
         check_invariants(&path, None);
     }
 

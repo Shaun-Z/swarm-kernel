@@ -810,6 +810,15 @@ fn record_json<S: FixtureStore>(h: &Harness<S>, swarm: &SwarmId) -> Result<Value
 }
 
 fn check_final<S: FixtureStore>(h: &mut Harness<S>, e: &Expect<'_>) -> R {
+    // Every run: no two current sessions share (owner, kind, handle) (SPEC §15.4
+    // `binding_in_use`, Lead #168), on both stores. A store that the vector made
+    // unreadable on purpose has no state to check.
+    let swarm = h.swarm;
+    if let Ok(Some((a, b))) = h.service.duplicate_current_binding(&swarm) {
+        return Err(format!(
+            "binding invariant: members {a} and {b} share one current binding"
+        ));
+    }
     if let Some(want) = e.get("authority").and_then(Value::as_object) {
         for (id, w) in want {
             let got = record_json(h, &parse(id)?)?;

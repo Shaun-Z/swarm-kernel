@@ -300,8 +300,9 @@ fn bind_checks_the_declared_kind_and_the_owners_handles() {
     );
 }
 
-/// At most 16 principals are attached to a Swarm at once (`busy` beyond, SPEC
-/// §15.4); a closed attachment frees its place.
+/// At most 16 attachment records per Swarm (`busy` beyond, SPEC §15.4, Lead #160):
+/// a closed attachment's record still counts, and a principal with a record may
+/// always reattach. (The restart case is vector `authority/attach-limit`.)
 #[test]
 fn a_swarm_holds_at_most_sixteen_attachments() {
     let mut f = fixture();
@@ -316,12 +317,14 @@ fn a_swarm_holds_at_most_sixteen_attachments() {
         .collect();
     steps.push(json!({"name": "close", "close": "c0"}));
     steps.push(attach("again", "c16", &label(16), 1));
+    steps.push(attach("reattach", "c0b", &label(0), 1));
     run(
         json!({"fixture": f, "steps": steps}),
         json!({"step_expectations": [
             {"name": "a15", "result_has": ["driver_epoch"]},
             {"name": "a16", "error_code": "busy"},
-            {"name": "again", "result_has": ["driver_epoch"]}
+            {"name": "again", "error_code": "busy"},
+            {"name": "reattach", "result_has": ["driver_epoch"]}
         ]}),
     );
 }
@@ -653,4 +656,123 @@ fn a_revoked_drivers_attachment_ends_and_only_its_leases_lapse() {
             "audit_counts": {"delivery.lapsed": 1}
         }),
     );
+}
+
+const S_ALICE_2: &str = "sess_3123456789ABCDEFGHJKMNPQRS";
+const RESET: &str = "int_1123456789ABCDEFGHJKMNPQRS";
+
+/// The fixture with an `archive` intent for alice's epoch-1 session and a pending
+/// `reset` that expects the same session; `rebound` gives alice a later epoch.
+fn archive_fixture(rebound: bool) -> Value {
+    let mut f = fixture();
+    let pin = json!({"session_id": S_ALICE, "epoch": 1});
+    let intents = json!([
+        {"intent_id": INTENT, "kind": "archive", "member_id": "alice", "origin": "apply",
+            "replay_key": "rk-archive", "state": "pending", "expected_session": pin},
+        {"intent_id": RESET, "kind": "reset", "member_id": "alice", "origin": "apply",
+            "replay_key": "rk-reset", "state": "pending", "expected_session": pin,
+            "launch_digest": format!("sha256:{}", "11".repeat(32)),
+            "prompt_digest": format!("sha256:{}", "22".repeat(32))}
+    ]);
+    if let Some(map) = f.as_object_mut() {
+        map.insert("intents".into(), intents);
+    }
+    if rebound && let Some(sessions) = f.get_mut("sessions").and_then(Value::as_array_mut) {
+        sessions.push(json!({"session_id": S_ALICE_2, "member_id": "alice",
+            "driver_id": DRV_A, "epoch": 2}));
+    }
+    f
+}
+
+fn archive_done(path: &str) -> Value {
+    match path {
+        "report" => json!({"name": "done", "connection": "w", "caller": "driver_a",
+            "method": "driver.intent_report",
+            "params": {"intent_id": INTENT, "lease_epoch": 1, "outcome": {"kind": "done"}}}),
+        _ => json!({"name": "done", "connection": "w", "caller": "driver_a",
+            "method": "driver.reconcile",
+            "params": {"sessions": [], "deliveries": [],
+                "intents": [{"intent_id": INTENT, "lease_epoch": 1, "evidence": "done"}]}}),
+    }
+}
+
+/// An `archive` intent's `done`, by report and by reconcile evidence, ends the exact
+/// session it names while that session is current, in the same transaction (SPEC
+/// §15.4 `session.end`, R3 #104 item 4; Lead #160): `session.end` then finds it
+/// ended, and the `reset` that expected it ends as "A session ends" says.
+#[test]
+fn an_archive_done_ends_the_session_it_names() {
+    for path in ["report", "reconcile"] {
+        run(
+            json!({"fixture": archive_fixture(false), "steps": [
+                attach("a1", "w", "driver_a", 1),
+                {"name": "intents", "connection": "w", "caller": "driver_a",
+                    "method": "driver.intents", "params": {"swarm_id": SWARM}},
+                archive_done(path),
+                end("after", "w", "driver_a", S_ALICE, 1, "e-1"),
+                intent_list("list")
+            ]}),
+            json!({
+                "step_expectations": [
+                    {"name": "intents", "result_fields": {"intents.0.intent_id": INTENT}},
+                    {"name": "after", "result": {"ended": false}},
+                    {"name": "list", "result_fields": {
+                        "intents.0.intent_id": RESET, "intents.0.state": "cancelled",
+                        "intents.1.intent_id": INTENT, "intents.1.state": "done"}}
+                ],
+                "audit_counts": {"session.ended": 1, "intent.superseded": 1},
+                "audit_details": {"session.ended": {"count": 1,
+                    "includes": [S_ALICE, "reason archived"]}}
+            }),
+        );
+    }
+}
+
+/// When the member has been bound again, the `done` settles the intent and ends
+/// nothing: the later session stays current.
+#[test]
+fn an_archive_done_after_a_rebind_ends_nothing() {
+    for path in ["report", "reconcile"] {
+        run(
+            json!({"fixture": archive_fixture(true), "steps": [
+                attach("a1", "w", "driver_a", 1),
+                {"name": "intents", "connection": "w", "caller": "driver_a",
+                    "method": "driver.intents", "params": {"swarm_id": SWARM}},
+                archive_done(path),
+                intent_list("list"),
+                end("later", "w", "driver_a", S_ALICE_2, 2, "e-2")
+            ]}),
+            json!({
+                "step_expectations": [
+                    {"name": "list", "result_fields": {"intents.1.intent_id": INTENT,
+                        "intents.1.state": "done"}},
+                    {"name": "later", "result": {"ended": true}}
+                ],
+                "audit_details": {"session.ended": {"count": 1, "includes": [S_ALICE_2]}}
+            }),
+        );
+    }
+}
+
+/// The state invariant every run checks (Lead #168) catches two current sessions of
+/// one owner that share `(kind, handle)`, whatever the binding shape, on both stores.
+#[test]
+fn the_binding_invariant_catches_a_shared_current_handle() {
+    let mut f = fixture();
+    f["sessions"][0]["binding"] = json!({"kind": "paseo", "agent_id": "shared"});
+    f["sessions"][1]["binding"] = json!({"kind": "paseo", "handle": "shared"});
+    let v = Vector {
+        path: "inline.json".into(),
+        id: "inline".into(),
+        applies_to: "kernel".into(),
+        area: "authority".into(),
+        input: json!({"fixture": f, "steps": []}),
+        expected: json!({}),
+    };
+    for verdict in [run_with::<MemoryStore>(&v), run_with::<SqliteStore>(&v)] {
+        match verdict {
+            Verdict::Failed(why) => assert!(why.contains("binding invariant"), "{why}"),
+            other => panic!("{other:?}"),
+        }
+    }
 }

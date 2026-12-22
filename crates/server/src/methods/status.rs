@@ -509,6 +509,42 @@ impl<S: Store> Service<S> {
     }
 }
 
+impl<S: Store> Service<S> {
+    /// A state check for tests (Lead #168): no two current sessions of `swarm` that
+    /// their members own share `(owner, kind, handle)` (SPEC §15.4 `binding_in_use`).
+    /// The store has no unique index for this: "current" is not a column, and a
+    /// same-object reset repeats a handle in history rows. Returns the first pair
+    /// found. Unknown or native Swarms pass.
+    #[doc(hidden)]
+    pub fn duplicate_current_binding(
+        &mut self,
+        swarm: &SwarmId,
+    ) -> Result<Option<(MemberId, MemberId)>, KernelError> {
+        let Some(members) = self.members(swarm)? else {
+            return Ok(None);
+        };
+        let ids: BTreeSet<&MemberId> = members
+            .policy
+            .members()
+            .map(|m| &m.id)
+            .chain(members.latest.keys())
+            .collect();
+        let mut seen: Vec<(DriverId, DriverBinding, MemberId)> = Vec::new();
+        for (id, s) in self.current_sessions_of(swarm, ids)? {
+            if !members.owns(&s) {
+                continue;
+            }
+            let b: DriverBinding =
+                serde_json::from_slice(&s.binding).map_err(|_| KernelError::CorruptStore)?;
+            if let Some((_, _, other)) = seen.iter().find(|(d, x, _)| *d == s.driver && *x == b) {
+                return Ok(Some((other.clone(), id)));
+            }
+            seen.push((s.driver, b, id));
+        }
+        Ok(None)
+    }
+}
+
 /// See [`Service::swarm_ownership`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Ownership {

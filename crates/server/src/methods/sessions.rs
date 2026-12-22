@@ -7,8 +7,8 @@
 
 use swarm_kernel_core::binding::SessionEndReason;
 use swarm_kernel_core::error::KernelError;
-use swarm_kernel_core::ids::{DriverId, MemberId, SwarmId};
-use swarm_kernel_core::lineage::{LifecycleWrite, SessionEnd};
+use swarm_kernel_core::ids::{DriverId, IntentId, MemberId, SwarmId};
+use swarm_kernel_core::lineage::{Intent, IntentKind, LifecycleWrite, SessionEnd};
 use swarm_kernel_core::traits::SessionRecord;
 use swarm_kernel_proto::authority::{
     DriverDetachParams, DriverDetachResult, EndedSession, SessionEndParams, SessionEndResult,
@@ -52,8 +52,8 @@ impl<S: Store> Service<S> {
         let mut write = LifecycleWrite::new(swarm, now, record.lineage_revision);
         let ends = self.still_current(&members, &session)?;
         if ends {
-            let mut seq = next_seq(self.store.intent_max_seq(&swarm)?)?;
-            self.end_session(&mut write, &session, p.reason.to_core(), &mut seq)?;
+            let mut seq = self.next_free_seq(&write)?;
+            self.end_session(&mut write, &session, p.reason.to_core(), None, &mut seq)?;
         }
         let result = to_object(&SessionEndResult { ended: ends })?;
         write.operation = Some(self.operation(key, digest, &result)?);
@@ -81,9 +81,9 @@ impl<S: Store> Service<S> {
         let mut write = LifecycleWrite::new(swarm, now, record.lineage_revision);
         let mut ended = Vec::new();
         if p.end_sessions {
-            let mut seq = next_seq(self.store.intent_max_seq(&swarm)?)?;
+            let mut seq = self.next_free_seq(&write)?;
             for s in self.owned_sessions(&swarm, driver)? {
-                self.end_session(&mut write, &s, SessionEndReason::Detached, &mut seq)?;
+                self.end_session(&mut write, &s, SessionEndReason::Detached, None, &mut seq)?;
                 ended.push(EndedSession {
                     member_id: Str(s.member.clone()),
                     session: session_wire(s.session_id, s.epoch.get())?,
@@ -121,6 +121,56 @@ impl<S: Store> Service<S> {
     }
 
     // ------------------------------------------------------------ helpers
+
+    /// The `done` of an `archive` intent ends the exact session it names
+    /// (`expected_session`, epoch included) while that session is current, in the
+    /// transaction that settles the intent (SPEC §15.4 `session.end`, R3 #104 item
+    /// 4). When the member has been bound again, or the session has already ended,
+    /// it ends nothing.
+    pub(crate) fn end_archived(
+        &mut self,
+        write: &mut LifecycleWrite,
+        archive: &Intent,
+    ) -> Result<(), KernelError> {
+        let Some(pin) = archive
+            .expected_session
+            .filter(|_| archive.kind == IntentKind::Archive)
+        else {
+            return Ok(());
+        };
+        if write
+            .ended_sessions
+            .iter()
+            .any(|e| e.session_id == pin.session_id)
+        {
+            return Ok(());
+        }
+        let Some(session) = self
+            .store
+            .session(&pin.session_id)?
+            .filter(|s| s.swarm == archive.swarm && s.epoch.get() == pin.epoch)
+        else {
+            return Ok(());
+        };
+        let members = self.members(&archive.swarm)?.ok_or_else(not_found)?;
+        if !self.still_current(&members, &session)? {
+            return Ok(());
+        }
+        let mut seq = self.next_free_seq(write)?;
+        self.end_session(
+            write,
+            &session,
+            SessionEndReason::Archived,
+            Some(&archive.intent_id),
+            &mut seq,
+        )
+    }
+
+    /// The next intent sequence number free in the store and in `write`.
+    fn next_free_seq(&self, write: &LifecycleWrite) -> Result<u64, KernelError> {
+        let issued = write.intents.iter().map(|u| u.intent.seq).max();
+        next_seq(self.store.intent_max_seq(&write.swarm)?.max(issued))
+    }
 
     /// Whether `session` is its member's current session: the latest, not ended, and
     /// owned by its member (§14.3: a terminated generation's epochs are revoked).
@@ -164,6 +214,7 @@ impl<S: Store> Service<S> {
         write: &mut LifecycleWrite,
         session: &SessionRecord,
         reason: SessionEndReason,
+        completing: Option<&IntentId>,
         seq: &mut u64,
     ) -> Result<(), KernelError> {
         write.ended_sessions.push(SessionEnd {
@@ -174,7 +225,7 @@ impl<S: Store> Service<S> {
             reason,
         });
         let at = write.at;
-        self.supersede_pinned(write, session, false, None, seq, at)?;
+        self.supersede_pinned(write, session, false, completing, seq, at)?;
         write.audit.push(audit(
             "session.ended",
             format!(

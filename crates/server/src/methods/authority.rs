@@ -804,33 +804,37 @@ impl<S: Store> Service<S> {
         // The principal's own record (SPEC §15.4): its worker generation and its
         // `attach_epoch`, which only ever rises, survive restarts.
         let own = self.store.attachment(&swarm, &driver)?;
-        let others = self
-            .attachments
-            .current(&swarm, record.driver_epoch)
-            .filter(|(d, _)| **d != driver)
-            .count();
+        // The cap counts stored records, attached or not, so a restart or a closed
+        // connection frees nothing; only revoking the principal deletes its records
+        // (SPEC §15.4, Lead #160).
+        let records = self.store.attachments(&swarm)?.len();
         let expected = p.expected_mode_revision.map(|r| r.get());
-        let attach =
-            match decide_driver_attach(&record, own.as_ref(), others, generation, &kinds, expected)
-            {
-                Ok(a) => a,
-                Err(DriverAttachRefusal::Conflict(Reason::StaleWorker)) => {
-                    let below = own.as_ref().map_or(0, |a| a.worker_generation);
-                    let note = audit(
-                        "driver.attach.stale_worker",
-                        format!(
-                            "{} worker_generation {generation} below {below}",
-                            Self::who(caller),
-                        ),
-                    );
-                    let now = self.wall_now();
-                    self.store.authority_audit(&swarm, note, now)?;
-                    return Err(refused(Reason::StaleWorker));
-                }
-                Err(DriverAttachRefusal::Conflict(reason)) => return Err(refused(reason)),
-                Err(DriverAttachRefusal::Full) => return Err(self.busy()),
-                Err(DriverAttachRefusal::Exhausted) => return Err(KernelError::Internal),
-            };
+        let attach = match decide_driver_attach(
+            &record,
+            own.as_ref(),
+            records,
+            generation,
+            &kinds,
+            expected,
+        ) {
+            Ok(a) => a,
+            Err(DriverAttachRefusal::Conflict(Reason::StaleWorker)) => {
+                let below = own.as_ref().map_or(0, |a| a.worker_generation);
+                let note = audit(
+                    "driver.attach.stale_worker",
+                    format!(
+                        "{} worker_generation {generation} below {below}",
+                        Self::who(caller),
+                    ),
+                );
+                let now = self.wall_now();
+                self.store.authority_audit(&swarm, note, now)?;
+                return Err(refused(Reason::StaleWorker));
+            }
+            Err(DriverAttachRefusal::Conflict(reason)) => return Err(refused(reason)),
+            Err(DriverAttachRefusal::Full) => return Err(self.busy()),
+            Err(DriverAttachRefusal::Exhausted) => return Err(KernelError::Internal),
+        };
         let attach_epoch = attach.attachment.attach_epoch;
         let result = to_object(&DriverAttachResult {
             driver_epoch: uint(attach.swarm.driver_epoch)?,

@@ -678,7 +678,8 @@ pub fn decide_attach(
     })
 }
 
-/// At most this many attachments per Swarm, one per driver principal (SPEC §15.4).
+/// At most this many attachment records per Swarm, one per driver principal, attached
+/// or not (SPEC §15.4, Lead #160).
 pub const MAX_ATTACHMENTS: usize = 16;
 /// At most this many binding kinds per attachment (SPEC §15.4).
 pub const MAX_BINDING_KINDS: usize = 8;
@@ -739,8 +740,8 @@ pub fn validate_binding_kinds(kinds: &[BindingKind]) -> Result<(), KindsError> {
 pub enum DriverAttachRefusal {
     /// `conflict` with this reason.
     Conflict(Reason),
-    /// `busy`: the Swarm already has [`MAX_ATTACHMENTS`] attachments of other
-    /// principals.
+    /// `busy`: the Swarm already has [`MAX_ATTACHMENTS`] attachment records and the
+    /// principal has none.
     Full,
     /// An epoch cannot advance within the protocol's integer range.
     Exhausted,
@@ -750,14 +751,16 @@ pub enum DriverAttachRefusal {
 /// the Swarm-level checks of §14.2 (`fencing_in`, `native`, mode revision), the
 /// principal's own worker generation (`stale_worker` when lower; equal reattaches;
 /// higher supersedes), then the attachment limit. `own` is the principal's stored
-/// record, if it ever attached; `others_attached` counts the other principals with a
-/// live attachment now. An attach supersedes only the same principal's attachment.
+/// record, if it ever attached; `records` counts the Swarm's stored attachment
+/// records, attached or not (Lead #160). A principal with a record always fits; a
+/// new one beyond [`MAX_ATTACHMENTS`] records is `busy`. An attach supersedes only
+/// the same principal's attachment.
 /// The kinds' shape is checked before ([`validate_binding_kinds`]).
 /// `expected_mode_revision` is the 0.3 parameter; the 0.4 attach has none (`None`).
 pub fn decide_driver_attach(
     record: &AuthorityRecord,
     own: Option<&AttachmentRecord>,
-    others_attached: usize,
+    records: usize,
     worker_generation: u64,
     kinds: &[BindingKind],
     expected_mode_revision: Option<u64>,
@@ -775,7 +778,7 @@ pub fn decide_driver_attach(
     if own.is_some_and(|a| worker_generation < a.worker_generation) {
         return Err(Conflict(Reason::StaleWorker));
     }
-    if others_attached >= MAX_ATTACHMENTS {
+    if own.is_none() && records >= MAX_ATTACHMENTS {
         return Err(DriverAttachRefusal::Full);
     }
     let bump = |e: u64| {
@@ -913,19 +916,18 @@ mod tests {
     }
 
     #[test]
-    fn the_seventeenth_principal_is_refused_but_a_reattach_is_not() {
+    fn a_seventeenth_record_is_refused_but_a_reattach_is_not() {
         let r = kernel(1, 4, 0);
         assert_eq!(
             decide_driver_attach(&r, None, MAX_ATTACHMENTS, 0, &kinds(&["paseo"]), Some(1)),
             Err(DriverAttachRefusal::Full)
         );
-        // `others_attached` excludes the principal itself, so 15 others plus a reattach
-        // still fit.
+        // A principal that already has one of the 16 records always fits.
         assert!(
             decide_driver_attach(
                 &r,
                 Some(&own(1, 0)),
-                MAX_ATTACHMENTS - 1,
+                MAX_ATTACHMENTS,
                 0,
                 &kinds(&["paseo"]),
                 Some(1)

@@ -611,6 +611,7 @@ impl<S: Store> Service<S> {
                     (_, None) => {}
                 }
                 write.audit.push(audit("intent.done", detail));
+                self.end_archived(&mut write, &i)?;
                 settle(&i, IntentState::Done, None, now)
             }
             IntentOutcomeWire::Refused { retryable, reason } => {
@@ -696,6 +697,7 @@ impl<S: Store> Service<S> {
         for (swarm, (record, items)) in by_swarm {
             let mut write = LifecycleWrite::new(swarm, now, record.lineage_revision);
             let mut ended: Vec<IntentId> = Vec::new();
+            let mut archived: Vec<Intent> = Vec::new();
             for (i, evidence) in items {
                 let next = match evidence {
                     IntentEvidence::Done
@@ -704,6 +706,9 @@ impl<S: Store> Service<S> {
                             IntentKind::Archive | IntentKind::Cleanup | IntentKind::Publish
                         ) =>
                     {
+                        if i.kind == IntentKind::Archive {
+                            archived.push(i.clone());
+                        }
                         settle(&i, IntentState::Done, None, now)
                     }
                     // `done` for a bind-completed or workspace intent proves nothing
@@ -744,6 +749,10 @@ impl<S: Store> Service<S> {
                 if failed {
                     self.clean_up_after_refusal(&mut write, &i)?;
                 }
+            }
+            // After every entry: an end supersedes only intents this write leaves alone.
+            for i in &archived {
+                self.end_archived(&mut write, i)?;
             }
             if !write.intents.is_empty() || !write.audit.is_empty() {
                 self.commit_intents(write)?;
@@ -1308,7 +1317,16 @@ impl<S: Store> Service<S> {
         let old = pin(previous);
         let intents = self.store.open_intents(&write.swarm)?;
         for i in &intents {
-            if Some(&i.intent_id) == completing || !i.is_open() || i.expected_session != Some(old) {
+            // An intent this write already settles is left to that settlement.
+            let settled_here = write
+                .intents
+                .iter()
+                .any(|u| u.intent.intent_id == i.intent_id);
+            if Some(&i.intent_id) == completing
+                || settled_here
+                || !i.is_open()
+                || i.expected_session != Some(old)
+            {
                 continue;
             }
             let superseded = SettlementReason::Superseded;
