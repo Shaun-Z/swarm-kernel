@@ -13,7 +13,7 @@ use swarm_kernel_core::ext_paseo::{GuideAction, authorize_guide};
 use swarm_kernel_core::ids::{BindingKind, DriverId, MemberId, PoolId, SwarmId};
 use swarm_kernel_core::lineage::{IntentState, LineageState};
 use swarm_kernel_core::policy::{Grant, MemberOrigin as PolicyOrigin};
-use swarm_kernel_core::traits::DeliveryRecord;
+use swarm_kernel_core::traits::{DeliveryRecord, StoreError};
 use swarm_kernel_proto::authority::{
     AuthorityRecordWire, CapabilityCheckParams, CapabilityCheckResult, CheckedCapability,
     IntentCounts, MemberOrigin, MemberStatus, MemberStatusState, ProviderStatus, SwarmStatusParams,
@@ -41,11 +41,14 @@ fn bump<K: Ord>(map: &mut BTreeMap<K, u64>, key: K) {
     *n = n.saturating_add(1);
 }
 
+/// The audit name of [`DenyReason::NotLive`].
+const NOT_LIVE: &str = "not_live";
+
 /// The audit name of an internal deny reason (never on the wire, SPEC §6).
 fn deny_name(reason: &DenyReason) -> &'static str {
     match reason {
         DenyReason::UnknownPrincipal => "unknown_principal",
-        DenyReason::NotLive(_) => "not_live",
+        DenyReason::NotLive(_) => NOT_LIVE,
         DenyReason::InvalidChain => "invalid_chain",
         DenyReason::NotGranted => "not_granted",
         DenyReason::SelfTarget => "self_target",
@@ -255,24 +258,43 @@ impl<S: Store> Service<S> {
         let scope = q
             .scope
             .map_or_else(|| "-".to_owned(), |s| hex(&Sha256::digest(s.as_str())));
-        let (allowed, reason) = match &decision {
-            Decision::Allow => (true, "-"),
-            Decision::Deny(r) => (false, deny_name(r)),
-        };
         // Identifiers and the scope's SHA-256 only, never the scope itself.
-        let detail = format!(
-            "{} member {} capability {} purpose {} scope_sha256 {} allowed {} reason {}",
-            q.who,
-            q.member,
-            q.capability.as_str(),
-            q.purpose,
-            scope,
-            allowed,
-            reason
-        );
+        let row = |allowed: bool, reason: &str| {
+            let detail = format!(
+                "{} member {} capability {} purpose {} scope_sha256 {} allowed {} reason {}",
+                q.who,
+                q.member,
+                q.capability.as_str(),
+                q.purpose,
+                scope,
+                allowed,
+                reason
+            );
+            audit("capability.checked", detail)
+        };
         let at = self.wall_now();
-        self.store
-            .authority_audit(&swarm, audit("capability.checked", detail), at)?;
+        let allowed = match &decision {
+            Decision::Allow => {
+                self.rely_on(&live, q.member);
+                match self.store.authority_audit(&swarm, row(true, "-"), at) {
+                    Ok(()) => true,
+                    // A session of the chain ended since the evaluation, for good: the
+                    // answer and its row say so (SPEC §14.11).
+                    Err(StoreError::NotLive) => {
+                        self.store.rely_on_sessions(Vec::new());
+                        self.store
+                            .authority_audit(&swarm, row(false, NOT_LIVE), at)?;
+                        false
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            Decision::Deny(r) => {
+                self.store
+                    .authority_audit(&swarm, row(false, deny_name(r)), at)?;
+                false
+            }
+        };
         let result = to_object(&CapabilityCheckResult {
             allowed,
             actor_epoch: q.actor.epoch,

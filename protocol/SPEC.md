@@ -904,6 +904,13 @@ States: `admitted` → `active` → `terminated`; `admitted` → `terminated`. `
 - `terminated`: frees its cap slot; binds, sends and leases for it fail. A later spawn may reuse the `member_id` as a new generation.
 - **Admission deadline:** an `admitted` member not bound within 15 minutes of `admitted_at_ms` (kernel wall clock) is terminated by the kernel tick with reason `never_bound`, an audit event and its open intents settled (§14.7). The tick resumes after a restart. A backward clock step can delay it (R1).
 
+**One state of the live chain.** A decision that depends on the live chain (the member and each of its ancestors has a current session) and the write that decision allows use the same state of the chain: when one of those sessions ends before the write commits, the write does not happen, and no idempotency key or `operation_id` is recorded. `member.spawn`, `member.approve` and `member.terminate` then answer `forbidden` / `not_live`. The other methods answer as their own check does:
+
+- `message.send`: `forbidden`.
+- `session.credential.issue` with a `ceiling`: `forbidden` / `ceiling_exceeds` (§15.3).
+- `driver.lease`: the delivery is left out and stays as it was, `queued` and without a new lease epoch; the other deliveries are leased. The kernel signals `delivery.available` again, and the next lease settles the delivery (§7.1).
+- `capability.check`: `allowed: false`, in the result and in the audit row (§14.11).
+
 **`lineage_revision`** is per (Swarm, `origin_node`), separate from `policy_revision`, and raised by every transaction that changes lineage state (admit, activate, terminate, expire, import). Automatic spawns never change the policy revision. Audit events carry both revisions.
 
 **Caps** (constants; SPEC §7.1 intent-table rule):
@@ -1411,7 +1418,7 @@ The kernel checks every row at each request from a session principal, and at eac
 | Method | Rule |
 |---|---|
 | `message.send` | Neither `from` nor `swarm_id` is accepted (`invalid_params`): the sender is the credential's session, in the credential's Swarm. Checks as §7.1 and §14.3, with the member's effective grants narrowed by `ceiling`. The stored message records `sender_auth: "session"` and the `credential_id`. **`reply_to` (R3, #104 item 3)** uses exactly the visibility of the session's `message.get` (§15.9 "History is not pending delivery"): an inbound message whose delivery was never exposed or acknowledged is not visible, so naming it gets `not_found`, the same as an unknown or pruned ID (§7.1 rule 4) |
-| `message.get`, `message.list` | `viewer` is not accepted (`invalid_params`): the viewer is the credential's member (§7.1 read rules). The visible messages are exactly those the member sent or received |
+| `message.get`, `message.list` | `viewer` is not accepted (`invalid_params`): the viewer is the credential's member (§7.1 read rules). The visible messages are exactly those the member sent, and those it received once they were exposed to it (§15.9): a message no driver has leased yet stays hidden |
 | `message.inbox` | §15.9 |
 | `message.ack` | §15.9 |
 | `session.info` | No params. Result: `{swarm_id, member_id, session, credential_id, expires_at_ms, ceiling?, effective: <the grants that apply now>, as_of}` |

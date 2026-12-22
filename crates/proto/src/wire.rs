@@ -615,10 +615,6 @@ fn unique<T: Ord>(items: &[T]) -> bool {
     items.iter().collect::<BTreeSet<_>>().len() == items.len()
 }
 
-/// The core grant of a wire grant. Format 1's `paseo.read` and `swarm.propose` become
-/// the extension capabilities `paseo:read` and `paseo:swarm.propose` (SPEC §15.12),
-/// with `paseo.read`'s tool names as scope strings. Whether the grant belongs to a
-/// policy's format is [`GrantWire::in_format`].
 /// The wire form of a core grant, in the 0.4 names (`policy.json` `grant_v0_4`).
 /// `None` only for a value no committed policy can hold.
 pub fn grant_from_core(grant: &Grant) -> Option<GrantWire> {
@@ -631,6 +627,10 @@ pub fn grant_from_core(grant: &Grant) -> Option<GrantWire> {
     serde_json::from_value(wire).ok()
 }
 
+/// The core grant of a wire grant. Format 1's `paseo.read` and `swarm.propose` become
+/// the extension capabilities `paseo:read` and `paseo:swarm.propose` (SPEC §15.12),
+/// with `paseo.read`'s tool names as scope strings. Whether the grant belongs to a
+/// policy's format is [`GrantWire::in_format`].
 pub fn grant_to_core(grant: &GrantWire) -> Result<Grant, PolicyWireError> {
     let strings = |scope: &Option<Vec<ScopeText>>| -> Result<Option<Vec<String>>, PolicyWireError> {
         match scope {

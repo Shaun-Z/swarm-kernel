@@ -350,8 +350,8 @@ mod tests {
         case(&c, "forbidden", Some("ceiling_exceeds"));
     }
 
-    /// `driver.lease` has no answer for one message: it selects again, and the message
-    /// leaves the queue as when the ancestor had ended before.
+    /// `driver.lease` leaves the message out as it was, still `queued` and with a new
+    /// hint, and the next lease settles it as if the ancestor had ended before.
     #[test]
     fn a_lease_rests_on_the_senders_ancestors() {
         let c = Case {
@@ -365,19 +365,21 @@ mod tests {
             params: json!({"max": 8}),
         };
         let (before, first) = run(&c, DRV_B, When::Before);
-        let (between, second) = run(&c, DRV_B, When::Between);
+        let (mut between, second) = run(&c, DRV_B, When::Between);
         for r in [&first, &second] {
             assert_eq!(ok(r)["leases"], json!([]));
         }
+        let queued = between
+            .service
+            .store()
+            .deliveries_in(&between.swarm, &[DeliveryState::Queued])
+            .expect("read");
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].lease_epoch, 0);
+        let d = driver(&between);
+        let next = between.call_at(&d, Version::V0_3, c.method, &c.params);
+        assert_eq!(ok(&next)["leases"], json!([]));
         assert_eq!(stored(&before), stored(&between));
-        let lost = |h: &H| {
-            let audit = h.service.store().audit_details().expect("audit");
-            audit
-                .iter()
-                .filter(|(k, _)| k == "delivery.authorization_lost")
-                .count()
-        };
-        assert_eq!(lost(&between), 1);
         let (_, unrelated) = run(&c, DRV_C, When::Between);
         assert_eq!(ok(&unrelated)["leases"].as_array().map(Vec::len), Some(1));
     }

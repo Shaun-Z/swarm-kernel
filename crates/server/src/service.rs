@@ -322,12 +322,6 @@ impl Live {
         }
     }
 
-    /// Counts what `other` relied on as relied on here as well.
-    pub(crate) fn also(&self, other: &Self) {
-        let theirs = other.relied.borrow().clone();
-        self.relied.borrow_mut().extend(theirs);
-    }
-
     pub(crate) fn relied(&self) -> Vec<ReliedSession> {
         self.relied.borrow().values().copied().collect()
     }
@@ -860,6 +854,20 @@ impl<S: Store> Service<S> {
     pub(crate) fn rely_on(&mut self, live: &Live, actor: &MemberId) {
         live.is_live(actor);
         self.store.rely_on_sessions(live.relied());
+    }
+
+    /// Whether every one of `sessions` is current at this read. Only to find out which
+    /// one a refused write relied on: the write itself asks inside its transaction.
+    pub(crate) fn all_current(&self, sessions: &[ReliedSession]) -> Result<bool, KernelError> {
+        for s in sessions {
+            if !self
+                .store
+                .session_current(&s.swarm, &s.session_id, s.epoch)?
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// The current sessions of `ids` (one indexed point read each), by member.
