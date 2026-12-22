@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use serde_json::{Map, Value, json};
 use swarm_kernel_core::availability::Hold;
-use swarm_kernel_core::binding::{DedupDomain, DeliveryDomain};
+use swarm_kernel_core::binding::{DedupDomain, DeliveryDomain, LeaseSession};
 use swarm_kernel_core::delivery::{DeliveryState, DeliveryStatus};
 use swarm_kernel_core::ids::{
     BindingKind, DeliveryId, DriverId, Epoch, Handle, MessageId, NodeId, ObserverId, OperatorId,
@@ -117,6 +117,9 @@ pub fn parse<T: std::str::FromStr>(t: &str) -> Result<T, String> {
 /// (a `lease_holder`, or `lease_epoch` above 0) records the binding of its
 /// recipient's fixture session of the highest epoch and its `lease_holder`, or else
 /// that session's owner, as a lease to that session would have recorded it.
+/// `lease_session`: `{session_id, epoch}` or `null` sets the session the lease was
+/// issued for (Lead #224 B1); without it a delivery with a domain records that
+/// fixture session when its domain is the one that session's lease would record.
 /// `stranded` (default false) sets the mark.
 fn fixture_domain(
     fixture: &Value,
@@ -126,6 +129,38 @@ fn fixture_domain(
     holder: Option<DriverId>,
 ) -> Result<DeliveryDomain, String> {
     let stranded = d.get("stranded").and_then(Value::as_bool).unwrap_or(false);
+    let latest = list(fixture, "sessions")
+        .iter()
+        .filter(|s| s.get("member_id").and_then(Value::as_str) == Some(recipient))
+        .filter(|s| {
+            s.get("swarm_id")
+                .and_then(Value::as_str)
+                .map_or(Ok(true), |id| parse::<SwarmId>(id).map(|id| id == swarm))
+                .unwrap_or(false)
+        })
+        .max_by_key(|s| s.get("epoch").and_then(Value::as_u64));
+    // The domain a lease to the latest fixture session would record.
+    let derived = match latest {
+        None => None,
+        Some(s) => {
+            let principal = match holder {
+                Some(h) => h,
+                None => parse(text(s, "driver_id")?)?,
+            };
+            let binding: DriverBinding = match s.get("binding") {
+                Some(b) => serde_json::from_value(b.clone()),
+                None => serde_json::from_value(
+                    json!({"kind": "paseo", "agent_id": format!("fixture-agent-{recipient}")}),
+                ),
+            }
+            .map_err(|e| format!("fixture session binding: {e}"))?;
+            Some(DedupDomain {
+                principal,
+                kind: binding.kind,
+                handle: binding.handle,
+            })
+        }
+    };
     let domain = match d.get("domain") {
         Some(Value::Null) => None,
         Some(x) => Some(DedupDomain {
@@ -138,41 +173,27 @@ fn fixture_domain(
         {
             None
         }
-        None => {
-            let session = list(fixture, "sessions")
-                .iter()
-                .filter(|s| s.get("member_id").and_then(Value::as_str) == Some(recipient))
-                .filter(|s| {
-                    s.get("swarm_id")
-                        .and_then(Value::as_str)
-                        .map_or(Ok(true), |id| parse::<SwarmId>(id).map(|id| id == swarm))
-                        .unwrap_or(false)
-                })
-                .max_by_key(|s| s.get("epoch").and_then(Value::as_u64));
-            match session {
-                None => None,
-                Some(s) => {
-                    let principal = match holder {
-                        Some(h) => h,
-                        None => parse(text(s, "driver_id")?)?,
-                    };
-                    let binding: DriverBinding = match s.get("binding") {
-                        Some(b) => serde_json::from_value(b.clone()),
-                        None => serde_json::from_value(
-                            json!({"kind": "paseo", "agent_id": format!("fixture-agent-{recipient}")}),
-                        ),
-                    }
-                    .map_err(|e| format!("fixture session binding: {e}"))?;
-                    Some(DedupDomain {
-                        principal,
-                        kind: binding.kind,
-                        handle: binding.handle,
-                    })
-                }
-            }
-        }
+        None => derived.clone(),
     };
-    Ok(DeliveryDomain { domain, stranded })
+    let session = match d.get("lease_session") {
+        Some(Value::Null) => None,
+        Some(x) => Some(LeaseSession {
+            session_id: parse(text(x, "session_id")?)?,
+            epoch: uint(x, "epoch")?,
+        }),
+        None => match latest {
+            Some(s) if domain.is_some() && domain == derived => Some(LeaseSession {
+                session_id: parse(text(s, "session_id")?)?,
+                epoch: uint(s, "epoch")?,
+            }),
+            _ => None,
+        },
+    };
+    Ok(DeliveryDomain {
+        domain,
+        session,
+        stranded,
+    })
 }
 
 /// `hard_end_ms` and `held_remaining_ms` of a fixture delivery (SPEC §14.15).

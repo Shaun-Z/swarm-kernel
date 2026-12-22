@@ -784,6 +784,7 @@ impl<S: Store> Service<S> {
                         .next;
                     domain = Some(DeliveryDomain {
                         domain: record.domain.domain.clone(),
+                        session: record.domain.session,
                         stranded: true,
                     });
                     audit_event

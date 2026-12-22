@@ -753,6 +753,11 @@ ALTER TABLE intents ADD COLUMN pin_kind TEXT;
 /// #201). `member_launch` is rebuilt because SQLite adds a NOT NULL column only with
 /// a default.
 ///
+/// A delivery lease records the exact recipient session it was issued for
+/// (`lease_session_id`, `lease_session_epoch`; Lead #224 B1), so the occupancy a late
+/// handoff implies never lands on a replacement session. Existing leases have none
+/// and imply no occupancy.
+///
 /// No unique index enforces SPEC §15.4 `binding_in_use` (one current session per
 /// (Swarm, owner, kind, handle)): "current" is not a column (the latest epoch, not
 /// ended), and a same-object reset legitimately repeats a handle in history rows.
@@ -782,4 +787,7 @@ DROP TABLE member_launch;
 ALTER TABLE member_launch_v15 RENAME TO member_launch;
 
 UPDATE intents SET binding_kind = 'paseo' WHERE binding_kind IS NULL;
+
+ALTER TABLE deliveries ADD COLUMN lease_session_id TEXT;
+ALTER TABLE deliveries ADD COLUMN lease_session_epoch INTEGER;
 ";

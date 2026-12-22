@@ -153,11 +153,23 @@ impl DedupDomain {
 
 // ----------------------------------------------------------------- deliveries
 
+/// The exact recipient session (and epoch) a delivery lease was issued for (SPEC
+/// §15.4 "Who may give evidence", Lead #224 B1). Occupancy that the lease's late
+/// evidence implies belongs to this session only, never to a replacement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct LeaseSession {
+    pub session_id: SessionId,
+    pub epoch: u64,
+}
+
 /// What a delivery records about its deduplication domain (SPEC §15.9).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct DeliveryDomain {
     /// The domain of the lease that may have handed it off; set by every lease.
     pub domain: Option<DedupDomain>,
+    /// The recipient session that lease was issued for; set with `domain`. `None`
+    /// for a lease recorded before the kernel kept it: no occupancy follows from it.
+    pub session: Option<LeaseSession>,
     /// Permanent: the delivery was found outside its domain while bound.
     pub stranded: bool,
 }
@@ -337,6 +349,7 @@ mod tests {
     fn bound_to(d: &DedupDomain) -> DeliveryDomain {
         DeliveryDomain {
             domain: Some(d.clone()),
+            session: None,
             stranded: false,
         }
     }
@@ -438,6 +451,7 @@ mod tests {
         let d = dom(1, "paseo", "a");
         let stranded = DeliveryDomain {
             domain: Some(d.clone()),
+            session: None,
             stranded: true,
         };
         assert_eq!(
@@ -489,6 +503,7 @@ mod tests {
         // Stranded or not queued: never.
         let stranded = DeliveryDomain {
             domain: Some(d.clone()),
+            session: None,
             stranded: true,
         };
         assert!(!may_lease_delivery(st(S::Queued, false), &stranded, &d));
@@ -508,6 +523,7 @@ mod tests {
         assert!(!may_requeue(&DeliveryDomain::default(), None));
         let stranded = DeliveryDomain {
             domain: Some(d.clone()),
+            session: None,
             stranded: true,
         };
         assert!(!may_requeue(&stranded, Some(&d)));
@@ -518,6 +534,7 @@ mod tests {
         let d = dom(1, "paseo", "a");
         let stranded = DeliveryDomain {
             domain: Some(d.clone()),
+            session: None,
             stranded: true,
         };
         let at = WallMs(1_000);
@@ -570,6 +587,7 @@ mod tests {
         ));
         let stranded = DeliveryDomain {
             domain: Some(d.clone()),
+            session: None,
             stranded: true,
         };
         // Stranded from `queued`: the lease closed, so the domain's own principal

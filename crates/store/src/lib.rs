@@ -740,7 +740,7 @@ fn record_operation(tx: &Transaction<'_>, op: &OperationRecord) -> Result<(), St
 const DELIVERY_COLUMNS: &str = "delivery_id, swarm, node, seq, sender, recipient, state,
     outcome_unknown, lease_epoch, lease_open, holder, holder_idempotent, expires_at,
     admission_order, holder_driver_epoch, held_remaining, hard_end, holder_attach_epoch,
-    domain_driver, domain_kind, domain_handle, stranded";
+    domain_driver, domain_kind, domain_handle, stranded, lease_session_id, lease_session_epoch";
 
 fn query_deliveries(
     c: &Connection,
@@ -797,7 +797,7 @@ fn insert_delivery(
         &format!(
             "INSERT INTO deliveries ({DELIVERY_COLUMNS}, terminal_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
-                     ?18, ?19, ?20, ?21, ?22, ?23)"
+                     ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25)"
         ),
         params![
             d.delivery_id.to_string(),
@@ -831,6 +831,8 @@ fn insert_delivery(
                 .as_ref()
                 .map(|x| x.handle.as_str().to_owned()),
             d.domain.stranded,
+            d.domain.session.map(|l| l.session_id.to_string()),
+            d.domain.session.map(|l| int(l.epoch)).transpose()?,
             terminal_at.map(|t| int(t.0)).transpose()?,
         ],
     )
@@ -1625,7 +1627,7 @@ fn write_domain(
     let changed = tx
         .execute(
             "UPDATE deliveries SET domain_driver = ?2, domain_kind = ?3, domain_handle = ?4,
-               stranded = ?5
+               stranded = ?5, lease_session_id = ?6, lease_session_epoch = ?7
              WHERE delivery_id = ?1 AND (stranded = 0 OR ?5 = 1)",
             params![
                 id.to_string(),
@@ -1633,6 +1635,8 @@ fn write_domain(
                 domain.domain.as_ref().map(|x| x.kind.as_str().to_owned()),
                 domain.domain.as_ref().map(|x| x.handle.as_str().to_owned()),
                 domain.stranded,
+                domain.session.map(|l| l.session_id.to_string()),
+                domain.session.map(|l| int(l.epoch)).transpose()?,
             ],
         )
         .map_err(|e| sql_err(&e))?;
@@ -2559,6 +2563,8 @@ impl SqliteStore {
         self.conn
             .execute_batch(
                 "DROP INDEX sessions_open_by_driver;
+                 ALTER TABLE deliveries DROP COLUMN lease_session_id;
+                 ALTER TABLE deliveries DROP COLUMN lease_session_epoch;
                  ALTER TABLE member_launch DROP COLUMN binding_kind;
                  ALTER TABLE sessions DROP COLUMN ended_at;
                  ALTER TABLE sessions DROP COLUMN end_reason;

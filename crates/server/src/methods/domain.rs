@@ -70,6 +70,7 @@ impl<S: Store> Service<S> {
             deadline: self.deadline_after(d, next.state)?,
             domain: Some(DeliveryDomain {
                 domain: d.domain.domain.clone(),
+                session: d.domain.session,
                 stranded: true,
             }),
             audit: audit(

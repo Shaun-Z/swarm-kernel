@@ -4,7 +4,7 @@
 
 use rusqlite::ErrorCode;
 use swarm_kernel_core::availability::Hold;
-use swarm_kernel_core::binding::{DedupDomain, DeliveryDomain};
+use swarm_kernel_core::binding::{DedupDomain, DeliveryDomain, LeaseSession};
 use swarm_kernel_core::delivery::{DeliveryState, DeliveryStatus};
 use swarm_kernel_core::ids::{BindingKind, DriverId, Handle, MessageId, Seq};
 use swarm_kernel_core::traits::{DeliveryRecord, DriverRef, PrincipalRef, StoreError, WallMs};
@@ -100,8 +100,22 @@ impl Row {
             (None, None, None) => None,
             _ => return Err(StoreError::Corrupt),
         };
+        // The lease's recipient session (Lead #224 B1): both columns or neither, and
+        // only with a domain.
+        let session = match (
+            r.get::<_, Option<String>>(22).map_err(g)?,
+            r.get::<_, Option<i64>>(23).map_err(g)?,
+        ) {
+            (Some(id), Some(epoch)) if domain.is_some() => Some(LeaseSession {
+                session_id: parse(&id)?,
+                epoch: uint(epoch)?,
+            }),
+            (None, None) => None,
+            _ => return Err(StoreError::Corrupt),
+        };
         let domain = DeliveryDomain {
             domain,
+            session,
             stranded: flag(21)?,
         };
         let record = DeliveryRecord {

@@ -457,3 +457,100 @@ fn a_bound_delivery_without_a_domain_is_stranded_at_its_lease() {
         }),
     );
 }
+
+fn status(name: &str) -> Value {
+    json!({"name": name, "caller": "operator", "method": "swarm.status",
+        "params": {"swarm_id": SWARM}})
+}
+
+/// The `codex` pool's occupied count (alice's pool) after the step `name`.
+fn codex_occupied(name: &str, n: u64) -> Value {
+    json!({"name": name, "result_fields": {"providers.1.provider": "codex",
+        "providers.1.occupied": n}})
+}
+
+/// Lead #224 B1: a lease records the exact recipient session it was issued for. While
+/// D1 is dispatching on alice's first session it holds that session; once a reset to
+/// another owner (driver_b, kind `acme.chat`) replaced it, the old dispatch counts
+/// against nothing current, and driver_a's late `handed_off` on its still-valid lease
+/// settles D1 without writing occupancy onto driver_b's session.
+#[test]
+fn a_late_handoff_after_a_reset_to_another_owner_leaves_the_replacement_alone() {
+    let mut f = fixture(false);
+    f["intents"][0]["binding_kind"] = json!("acme.chat");
+    run(
+        "late handoff, other owner",
+        json!({"fixture": f, "steps": [
+            attach("a", "w", "driver_a", 1, &["paseo"]),
+            lease("lease", "w"),
+            status("before"),
+            attach("b", "x", "driver_b", 1, &["acme.chat"]),
+            step("intents", "x", "driver_b", "driver.intents", json!({"swarm_id": SWARM})),
+            step("bind", "x", "driver_b", "session.bind",
+                json!({"swarm_id": SWARM, "member_id": "alice",
+                    "binding": {"kind": "acme.chat", "handle": "h-b"},
+                    "operation_id": "op-bind", "intent_id": RESET})),
+            status("during"),
+            report("late", "w", D1, 1, json!({"kind": "handed_off"})),
+            status("after")
+        ]}),
+        json!({
+            "step_expectations": [
+                {"name": "lease", "leases": [D1]},
+                codex_occupied("before", 1),
+                {"name": "bind", "result_fields": {"session.epoch": 2}},
+                codex_occupied("during", 0),
+                {"name": "late", "result": {"state": "handed_off"}},
+                codex_occupied("after", 0)
+            ],
+            "delivery_states": {D1: {"state": "handed_off"}}
+        }),
+    );
+}
+
+/// Lead #224 B1, the same with a same-owner reset to a new epoch (a new handle):
+/// the late handoff of the first epoch's lease writes no occupancy for the second.
+/// Without a reset the same handoff holds the session (control).
+#[test]
+fn a_late_handoff_after_a_same_owner_reset_leaves_the_new_epoch_alone() {
+    let mut steps = vec![
+        attach("a", "w", "driver_a", 1, &["paseo"]),
+        lease("lease", "w"),
+    ];
+    steps.extend(rebind("w", "h-2"));
+    steps.extend([
+        status("during"),
+        report("late", "w", D1, 1, json!({"kind": "handed_off"})),
+        status("after"),
+    ]);
+    run(
+        "late handoff, same owner",
+        json!({"fixture": fixture(false), "steps": steps}),
+        json!({
+            "step_expectations": [
+                {"name": "lease", "leases": [D1]},
+                {"name": "bind", "result_fields": {"session.epoch": 2}},
+                codex_occupied("during", 0),
+                {"name": "late", "result": {"state": "handed_off"}},
+                codex_occupied("after", 0)
+            ],
+            "delivery_states": {D1: {"state": "handed_off"}}
+        }),
+    );
+    run(
+        "handoff without a reset",
+        json!({"fixture": fixture(false), "steps": [
+            attach("a", "w", "driver_a", 1, &["paseo"]),
+            lease("lease", "w"),
+            report("handoff", "w", D1, 1, json!({"kind": "handed_off"})),
+            status("after")
+        ]}),
+        json!({
+            "step_expectations": [
+                {"name": "lease", "leases": [D1]},
+                {"name": "handoff", "result": {"state": "handed_off"}},
+                codex_occupied("after", 1)
+            ]
+        }),
+    );
+}

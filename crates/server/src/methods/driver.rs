@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use swarm_kernel_core::authz::{Action, authorize};
 use swarm_kernel_core::availability::AvailabilityRecord;
 use swarm_kernel_core::binding::{
-    DeliveryDomain, may_give_delivery_evidence, may_lease_delivery, may_requeue,
+    DeliveryDomain, LeaseSession, may_give_delivery_evidence, may_lease_delivery, may_requeue,
 };
 use swarm_kernel_core::deadline::passed;
 use swarm_kernel_core::delivery::{
@@ -246,7 +246,14 @@ impl<S: Store> Service<S> {
             }
             used = used.saturating_add(size);
             // The lease records its deduplication domain (SPEC §15.9).
-            let domain = session_domain(&g.session)?.ok_or(KernelError::Internal)?;
+            let domain = DeliveryDomain {
+                domain: Some(session_domain(&g.session)?.ok_or(KernelError::Internal)?),
+                session: Some(LeaseSession {
+                    session_id: g.session.session_id,
+                    epoch: g.session.epoch.get(),
+                }),
+                stranded: false,
+            };
             leases.push((lease, epoch, next, g.record.clone(), domain));
         }
         let mut writes = Vec::with_capacity(leases.len());
@@ -264,10 +271,7 @@ impl<S: Store> Service<S> {
                 next: *next,
                 lease: Some((*epoch, holder)),
                 deadline: None,
-                domain: Some(DeliveryDomain {
-                    domain: Some(domain.clone()),
-                    stranded: false,
-                }),
+                domain: Some(domain.clone()),
                 at: self.wall_now(),
                 audit: audit(
                     "delivery.leased",
@@ -600,11 +604,21 @@ impl<S: Store> Service<S> {
             })
             .map(|s| s.session_id)
             .collect();
+        // A dispatching delivery holds the session its lease was issued for, never a
+        // replacement (Lead #224 B1). A lease recorded before the kernel kept that
+        // session counts against the recipient's current session while its domain is
+        // that session's: counting it is the safe side of a cap.
         for d in pending
             .iter()
             .filter(|d| d.status.state == DeliveryState::Dispatching)
         {
-            if let Some(s) = sessions.iter().find(|s| s.member == d.recipient) {
+            let held = sessions.iter().find(|s| match d.domain.session {
+                Some(l) => s.session_id == l.session_id && s.epoch.get() == l.epoch,
+                None => {
+                    s.member == d.recipient && session_domain(s).ok().flatten() == d.domain.domain
+                }
+            });
+            if let Some(s) = held {
                 occupied.insert(s.session_id);
             }
         }
@@ -717,7 +731,7 @@ impl<S: Store> Service<S> {
                 };
                 self.commit_transitions(std::slice::from_ref(&w), Vec::new(), None)?;
                 if w.next.state == DeliveryState::HandedOff {
-                    self.hold_after_handoff(&d)?;
+                    self.hold_after_handoff(caller, &d)?;
                 }
                 self.committed()?;
                 let events = self.committed_events(std::slice::from_ref(&w))?;
@@ -745,10 +759,28 @@ impl<S: Store> Service<S> {
     /// After a `handed_off` report the recipient's session counts as `running` until
     /// the driver's next occupancy report for it, so the slot does not look free
     /// before that report (SPEC §7.1, e2f9a6e; the plugin's `reserved` flag).
-    fn hold_after_handoff(&mut self, d: &DeliveryRecord) -> Result<(), KernelError> {
+    ///
+    /// Only for the exact session the lease was issued for, while it is still the
+    /// member's current session and owned by the reporter (Lead #224 B1). A late
+    /// handoff after a reset, to another owner or to a new epoch of the same owner,
+    /// settles the delivery and nothing else: the replacement's occupancy is its own
+    /// driver's report.
+    fn hold_after_handoff(
+        &mut self,
+        caller: &Caller,
+        d: &DeliveryRecord,
+    ) -> Result<(), KernelError> {
+        let Some(leased) = d.domain.session else {
+            return Ok(());
+        };
         if let Some(s) = self
             .store
             .current_session(&d.message_id.swarm, &d.recipient)?
+            .filter(|s| {
+                s.session_id == leased.session_id
+                    && s.epoch.get() == leased.epoch
+                    && Some(s.driver) == caller.driver_id()
+            })
         {
             self.occupancy.insert(
                 s.session_id,
