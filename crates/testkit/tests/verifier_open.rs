@@ -353,6 +353,56 @@ mod tests {
         assert!(current(&h, "bob").is_none());
     }
 
+    /// Lead #438, V2: a session that another store commits between the check and the write
+    /// gets the answer of the check, against absence and against a named session. The
+    /// session that won stays, and no credential is left.
+    #[test]
+    fn an_open_that_loses_gets_the_answer_of_the_check() {
+        for (member, expected, epoch) in [("bob", Value::Null, 1), ("alice", alice(), 2)] {
+            let mut h = harness::<SqliteStore>(json!([]));
+            let dir = h.service.store().dir().expect("dir").to_owned();
+            let model = stored(&h, ALICE);
+            let done = Arc::new(AtomicU32::new(0));
+            let d = done.clone();
+            let winner = "sess_7123456789ABCDEFGHJKMNPQRS";
+            h.faults.hook(points::LIFECYCLE, move || {
+                if d.fetch_add(1, Ordering::SeqCst) > 0 {
+                    return;
+                }
+                let mut other = SqliteStore::open(&dir, Arc::new(NoFaults)).expect("store");
+                let id = winner.parse().expect("id");
+                let member = member.parse().expect("member");
+                let s = SessionRecord {
+                    session_id: id,
+                    member,
+                    epoch: swarm_kernel_core::ids::Epoch::new(epoch).expect("epoch"),
+                    owner: SessionOwner::Operator(OP.parse().expect("op")),
+                    binding: swarm_kernel_core::binding::pull_only_binding_bytes(&id),
+                    ..model.clone()
+                };
+                let row = other.authority(&s.swarm).expect("a").expect("row");
+                let mut w = swarm_kernel_core::lineage::LifecycleWrite::new(
+                    s.swarm,
+                    WallMs(NOW),
+                    row.lineage_revision,
+                );
+                w.session = Some(s);
+                other.commit_lifecycle(w).expect("the other wins");
+            });
+            let p = with(params(member, &expected, 1), "credential", json!({}));
+            let e = error(&open(&mut h, &p, 1));
+            assert!(done.load(Ordering::SeqCst) > 0);
+            assert_eq!(e, refused("conflict", "revision_mismatch"), "{member}");
+            let now = current(&h, member).expect("session");
+            assert_eq!(now.session_id.to_string(), winner, "{member}");
+            let left = h.service.store().audit_details();
+            assert!(
+                left.iter().flatten().all(|a| a.0 != "credential.issued"),
+                "{left:?}"
+            );
+        }
+    }
+
     /// a failure at every write point leaves everything but the approval.
     #[test]
     fn a_crash_at_any_point_changes_nothing() {

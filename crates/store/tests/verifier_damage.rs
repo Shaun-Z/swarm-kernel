@@ -36,6 +36,8 @@ mod tests {
     const KID: &str = "sess_3123456789ABCDEFGHJKMNPQRS";
     const DAVE: &str = "sess_4123456789ABCDEFGHJKMNPQRS";
 
+    /// A second Swarm of every principal, without members.
+    const OTHER: &str = "swarm_1123456789ABCDEFGHJKMNPQRS";
     const INTENT: &str = "int_0123456789ABCDEFGHJKMNPQRS";
 
     fn digest(byte: &str) -> String {
@@ -46,11 +48,13 @@ mod tests {
         h: H,
         /// The credential of alice, bob, carol and kid.
         agents: Vec<(&'static str, Caller)>,
+        /// The ID of bob's pull-only session.
+        bob: String,
     }
 
     fn harness() -> H {
         let driver = |id: &str| {
-            json!({"kind": "driver", "id": id, "scopes": [SWARM], "operator": OP,
+            json!({"kind": "driver", "id": id, "scopes": [SWARM, OTHER], "operator": OP,
                 "capabilities": ["ack", "lifecycle"]})
         };
         let member = |m: &str| json!({"member_id": m, "role_id": "r"});
@@ -64,11 +68,12 @@ mod tests {
                 "concurrency": {"pools": {"codex": 1}, "expiry_minutes": 30},
                 "spawn_policy": {"auto_approve": true, "max_generated_members": 6,
                     "max_depth": 2, "allowed_pools": ["codex"]}},
-            "principals": {"operator": {"kind": "operator", "id": OP, "scopes": [SWARM]},
-                "second": {"kind": "operator", "id": OP2, "scopes": [SWARM]},
+            "principals": {"operator": {"kind": "operator", "id": OP, "scopes": [SWARM, OTHER]},
+                "second": {"kind": "operator", "id": OP2, "scopes": [SWARM, OTHER]},
                 "driver_a": driver(DRV_A), "driver_b": driver(DRV_B), "idle": driver(IDLE)},
             "authority": {SWARM: {"origin": "created", "authority": "kernel",
-                "native_mode": "off"}},
+                "native_mode": "off"},
+                OTHER: {"origin": "created", "authority": "kernel", "native_mode": "off"}},
             "sessions": [
                 {"session_id": LEAD, "member_id": "lead", "driver_id": DRV_A, "epoch": 1},
                 {"session_id": ALICE, "member_id": "alice", "driver_id": DRV_A, "epoch": 1},
@@ -109,7 +114,8 @@ mod tests {
         approve(&mut h, OP2, "session.open", &p, 1);
         let bob = ok(&mut h, "second", "session.open", &p);
         agents.push(("bob", agent(&bob)));
-        let mut w = World { h, agents };
+        let bob = bob["session"]["session_id"].as_str().unwrap().to_owned();
+        let mut w = World { h, agents, bob };
         for (member, answers) in w.ask("sound") {
             assert_eq!(answers, [const { Ok(()) }; 3], "{member}");
         }
@@ -498,6 +504,110 @@ mod tests {
         assert!(ran > 100, "{ran}");
     }
 
+    /// Puts back the sessions alone, as a repair does.
+    fn repair(r: &Restored) {
+        let c = columns(&r.db, "sessions").join(", ");
+        let sql = format!(
+            "BEGIN IMMEDIATE; DELETE FROM main.sessions; INSERT INTO main.sessions (rowid, {c})
+             SELECT r_, {c} FROM sound.sessions; COMMIT"
+        );
+        r.db.execute_batch(&sql).unwrap();
+    }
+
+    /// One damaged session row, the credential that rests on it, and everybody who may
+    /// or may not revoke it.
+    fn revokes(r: &mut Restored, sql: &str) -> Vec<String> {
+        let mut bad = Vec::new();
+        let damaged = |c: &str| sql.contains(&format!("SET {c} = "));
+        let deleted = sql.starts_with("DELETE");
+        let row = sql.rsplit(' ').next().unwrap();
+        for (member, session, owner) in [
+            ("alice", ALICE.to_owned(), Some("driver_a")),
+            ("bob", r.w.bob.clone(), None),
+        ] {
+            let of = "SELECT CAST(r_ AS TEXT) FROM sound.sessions WHERE session_id";
+            if strings(&r.db, &format!("{of} = '{session}'")) != [row] {
+                continue;
+            }
+            let agent = r.w.agents.iter().find(|a| a.0 == member).unwrap().1.clone();
+            let id = agent.credential_id().unwrap().to_string();
+            let by_id = json!({"swarm_id": SWARM, "credential_id": id});
+            let by_ref = json!({"swarm_id": SWARM, "session": {"session_id": session, "epoch": 1}});
+            let named = !deleted
+                && !["session_id", "swarm_id", "epoch"]
+                    .iter()
+                    .any(|c| damaged(c));
+            let owned = named && !damaged("driver");
+            // Who, how, and whether it must work.
+            let mut tries = vec![
+                ("operator", &by_id, Some(true)),
+                ("second", &by_id, Some(true)),
+                ("operator", &by_ref, Some(named)),
+            ];
+            if let Some(owner) = owner {
+                // By ID it needs the owner; whether it also looks at the epoch is open.
+                let open = damaged("epoch") && !deleted;
+                tries.push((owner, &by_id, if open { None } else { Some(owned) }));
+                tries.push((owner, &by_ref, Some(owned)));
+            }
+            for (who, p, works) in tries {
+                assert!(r.damage(sql));
+                let c = by(&r.w.h, who);
+                let got = call(&mut r.w.h, &c, "session.credential.revoke", p);
+                let case = format!("{who} {member} {p}: {got:?}");
+                let live = r.live().contains(&id);
+                if works.is_some_and(|w| w != got.is_ok()) || live == got.is_ok() {
+                    bad.push(format!("{case}, live {live}"));
+                    continue;
+                }
+                if let Ok(first) = &got {
+                    if *first != json!({"revoked": [id]}) {
+                        bad.push(case.clone());
+                    }
+                    let again = call(&mut r.w.h, &c, "session.credential.revoke", p);
+                    if again != Ok(json!({"revoked": []})) {
+                        bad.push(format!("{case}, again {again:?}"));
+                    }
+                }
+                repair(r);
+                let asked = r.w.ask("repaired");
+                let answers = &asked.iter().find(|a| a.0 == member).unwrap().1;
+                if answers.iter().any(|a| a.is_ok() == got.is_ok()) {
+                    bad.push(format!("{case}, after the repair {answers:?}"));
+                }
+            }
+            // Not the caller's, or not of the named Swarm: as an unknown one.
+            let mut foreign = vec![("driver_b", by_id.clone()), ("driver_b", by_ref.clone())];
+            for who in ["operator", "driver_a"] {
+                for p in [&by_id, &by_ref] {
+                    let mut p = p.clone();
+                    p["swarm_id"] = json!(OTHER);
+                    foreign.push((who, p));
+                }
+            }
+            for (who, p) in foreign {
+                assert!(r.damage(sql));
+                let c = by(&r.w.h, who);
+                let got = call(&mut r.w.h, &c, "session.credential.revoke", &p);
+                // An owner that cannot be read is refused, whoever asks (Lead #438).
+                let unread = damaged("driver") || damaged("swarm_id") || damaged("epoch");
+                let hidden = got == Err("not_found".to_owned()) || (unread && got.is_err());
+                if !hidden || !r.live().contains(&id) {
+                    bad.push(format!("foreign {who} {p}: {got:?}"));
+                }
+            }
+        }
+        bad
+    }
+
+    /// Lead #438, V1: a revocation takes power away and rests on nothing. It works
+    /// whatever the credential's own session row holds, and outlives the repair.
+    #[test]
+    fn a_credential_is_revoked_whatever_its_session_row_holds() {
+        let ran = sweep(Some("sessions"), revokes);
+        assert!(ran > 100, "{ran}");
+    }
+
     /// Lead #423, D2: the operator's record vanishes after the check of a request and
     /// before its write. The driver, and an agent whose credential it issued, write
     /// nothing; without the damage the same request succeeds.
@@ -538,7 +648,7 @@ mod tests {
         ];
         for (name, point, p) in requests {
             for gone in [false, true] {
-                let World { mut h, agents } = world();
+                let World { mut h, agents, .. } = world();
                 ok(
                     &mut h,
                     "driver_a",
