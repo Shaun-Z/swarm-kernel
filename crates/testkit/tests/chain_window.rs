@@ -404,6 +404,26 @@ mod tests {
         }
     }
 
+    /// SPEC §14.4, §14.11 (Lead #423, D5): a denial allows nothing, so it is not checked
+    /// again at its write and keeps the reason that the evaluation found.
+    #[test]
+    fn a_denial_keeps_its_reason_when_the_chain_ends_at_its_write() {
+        for credential in [false, true] {
+            let mut h = build();
+            let (c, mut p) = question(&mut h, credential);
+            p["capability"] = json!("files.read");
+            at_the_write(&h, points::AUTHORITY_AUDIT, &[DRV_FAR]);
+            let ask = |h: &mut H| ok(&h.call_at(&c, Version::V0_3, "capability.check", &p));
+            let (answer, n) = writes(&mut h, points::AUTHORITY_AUDIT, ask);
+            assert_eq!(n, 1, "{credential}: written once");
+            assert_eq!(answer["allowed"], json!(false), "{credential} {answer}");
+            let rows = audit_of(&h, "capability.checked");
+            assert_eq!(rows.len(), 1, "{rows:?}");
+            let kept = rows[0].ends_with("allowed false reason not_granted");
+            assert!(kept, "{rows:?}");
+        }
+    }
+
     /// The caller itself is revoked between the refused write and the one that records
     /// `not_live`: it gets no answer, and nothing is recorded in its name.
     #[test]

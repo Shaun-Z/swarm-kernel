@@ -427,7 +427,7 @@ mod tests {
         ceilings::<SqliteStore>();
     }
 
-    /// §15.3 check 9: 1,024 live credentials per Swarm; only a revocation or an
+    /// §15.3 check 10: 1,024 live credentials per Swarm; only a revocation or an
     /// expiry makes room. At the store: a policy has too few members to reach it
     /// with four credentials each and one more session.
     fn per_swarm<S: FixtureStore>() {
