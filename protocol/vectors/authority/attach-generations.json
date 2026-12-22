@@ -79,12 +79,6 @@
       },
       "sessions": [
         {
-          "session_id": "sess_0123456789ABCDEFGHJKMNPQRS",
-          "member_id": "alice",
-          "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS",
-          "epoch": 1
-        },
-        {
           "session_id": "sess_1123456789ABCDEFGHJKMNPQRS",
           "member_id": "bob",
           "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS",

@@ -2,7 +2,7 @@
   "id": "intent-reconcile-uncertain",
   "spec_section": "14.2, 14.7",
   "applies_to": "kernel",
-  "description": "SPEC §14.2 & §14.7 (P3-34) — After a connection loss and reconnect (or Driver adoption), driver.reconcile settles uncertain intents at their current lease_epoch for lifecycle Drivers across older driver_epochs (archive/cleanup/publish done -> done, refused -> failed), leaves not_attempted/unknown unchanged (first matching entry decides), ignores+audits done on create/reset/rebind/workspace, keeps driver.intent_report returning stale_lease, and ignores pending(outcome_unknown).",
+  "description": "SPEC \u00a714.2, \u00a714.7 & \u00a715.8 (P3-34, R3 #104 item 1) \u2014 After a connection loss and reconnect by the same lifecycle principal (driver_b leases its intents, then reattaches at a newer Swarm driver_epoch with an attachment that declares paseo), driver.reconcile settles its own pinned uncertain intents at their current lease_epoch (archive/cleanup/publish done -> done, refused -> failed), leaves not_attempted/unknown unchanged (first matching entry decides), ignores+audits done on create/reset/rebind/workspace, keeps driver.intent_report returning stale_lease, and ignores pending(outcome_unknown). Evidence from another principal is ignored (\u00a715.8).",
   "input": {
     "fixture": {
       "policy": {
@@ -128,7 +128,8 @@
           "state": "uncertain",
           "lease_epoch": 1,
           "driver_epoch": 1,
-          "outcome_unknown": true
+          "outcome_unknown": true,
+          "leased_by": "driver_b"
         },
         {
           "intent_id": "int_2123456789ABCDEFGHJKMNPQRS",
@@ -139,7 +140,8 @@
           "state": "uncertain",
           "lease_epoch": 1,
           "driver_epoch": 1,
-          "outcome_unknown": true
+          "outcome_unknown": true,
+          "leased_by": "driver_b"
         },
         {
           "intent_id": "int_3123456789ABCDEFGHJKMNPQRS",
@@ -150,7 +152,8 @@
           "state": "uncertain",
           "lease_epoch": 1,
           "driver_epoch": 1,
-          "outcome_unknown": true
+          "outcome_unknown": true,
+          "leased_by": "driver_b"
         },
         {
           "intent_id": "int_4123456789ABCDEFGHJKMNPQRS",
@@ -163,7 +166,8 @@
           "state": "uncertain",
           "lease_epoch": 1,
           "driver_epoch": 1,
-          "outcome_unknown": true
+          "outcome_unknown": true,
+          "leased_by": "driver_b"
         },
         {
           "intent_id": "int_5123456789ABCDEFGHJKMNPQRS",
@@ -178,7 +182,8 @@
           "state": "pending",
           "lease_epoch": 1,
           "driver_epoch": 1,
-          "outcome_unknown": true
+          "outcome_unknown": true,
+          "leased_by": "driver_b"
         }
       ],
       "grants": []
