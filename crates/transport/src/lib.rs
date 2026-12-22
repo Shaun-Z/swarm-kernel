@@ -14,6 +14,9 @@
 //!   connection whose responses do not fit is closed (the client is not reading).
 //!
 //! The authenticated-connection cap and event routing live on the service thread.
+//!
+//! [`Service`]: swarm_kernel_server::Service
+//! [`Connection`]: swarm_kernel_server::conn::Connection
 
 #[cfg(unix)]
 mod unix;

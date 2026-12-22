@@ -298,8 +298,9 @@ pub struct HandbackConsumption {
     pub principal: String,
 }
 
-/// Marks a hand-back record consumed, with its audit event; [`StoreError::Conflict`]
-/// if it is already consumed or its digest differs.
+/// Marks a hand-back record consumed, with its audit event;
+/// [`crate::traits::StoreError::Conflict`] if it is already consumed or its digest
+/// differs.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HandbackConsume {
     pub swarm: SwarmId,
