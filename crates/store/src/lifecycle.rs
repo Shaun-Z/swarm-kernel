@@ -999,7 +999,8 @@ impl LifecycleStore for SqliteStore {
 
     fn commit_lifecycle(&mut self, write: LifecycleWrite) -> Result<(), StoreError> {
         self.write(points::LIFECYCLE, points::LIFECYCLE_COMMIT, |tx, faults| {
-            commit_in(tx, faults, &write)
+            commit_in(tx, faults, &write)?;
+            crate::credential::settle_in(tx, &write.swarm, write.at)
         })
     }
 

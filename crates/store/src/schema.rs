@@ -816,10 +816,10 @@ ALTER TABLE swarm_authority ADD COLUMN created_placement TEXT;
 ";
 
 /// H1-4 (SPEC §15.3): session credentials. A row keeps the SHA-256 of its token
-/// (unique: the lookup key) and never the token. `state` records only an explicit
-/// revocation or an observed expiry, with its time in `state_at`; whether the session
-/// is still current and the issuer still live is read at each use. `issued_by` is
-/// the issuing principal's prefixed ID; `ceiling` is canonical JSON of a grant list
+/// (unique: the lookup key) and never the token. `state` records its end with the time
+/// in `state_at`: an observed expiry, or `revoked` with the row of the §15.3 table
+/// that ended it in `end_cause`, written by the transaction that caused it.
+/// `issued_by` is the issuing principal's prefixed ID; `ceiling` is canonical JSON of a grant list
 /// or NULL (the member's effective grants).
 const V17: &str = r"
 CREATE TABLE credentials (
@@ -835,10 +835,14 @@ CREATE TABLE credentials (
     token_hash BLOB NOT NULL UNIQUE CHECK (length(token_hash) = 32),
     state TEXT NOT NULL CHECK (state IN ('live', 'revoked', 'expired')),
     state_at INTEGER CHECK (state_at IS NULL OR state_at >= 0),
-    CHECK ((state = 'live') = (state_at IS NULL))
+    end_cause TEXT CHECK (end_cause IS NULL OR end_cause IN
+        ('revoked', 'authority_left', 'issuer_revoked', 'member_ended', 'session_ended')),
+    CHECK ((state = 'live') = (state_at IS NULL)),
+    CHECK ((state = 'revoked') = (end_cause IS NOT NULL))
 ) STRICT;
 CREATE INDEX credentials_live_by_session ON credentials (session_id) WHERE state = 'live';
 CREATE INDEX credentials_live_by_swarm ON credentials (swarm_id) WHERE state = 'live';
+CREATE INDEX credentials_live_by_issuer ON credentials (issued_by) WHERE state = 'live';
 CREATE INDEX credentials_live_expiry ON credentials (expires_at) WHERE state = 'live';
 CREATE INDEX credentials_dead ON credentials (swarm_id, state_at) WHERE state <> 'live';
 ";

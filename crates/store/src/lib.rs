@@ -1646,6 +1646,7 @@ impl ControlStore for SqliteStore {
             |tx, faults| {
                 let by = Some(&operation.key.principal);
                 commit_policy_in(tx, faults, &policy, operation.at, by)?;
+                credential::settle_in(tx, &policy.swarm, operation.at)?;
                 record_operation(tx, &operation)
             },
         )
@@ -1704,6 +1705,7 @@ impl ControlStore for SqliteStore {
     ) -> Result<(), StoreError> {
         self.write(points::BIND_SESSION, points::BIND_COMMIT, |tx, faults| {
             bind_session_in(tx, faults, &session, operation.at)?;
+            credential::settle_in(tx, &session.swarm, operation.at)?;
             record_operation(tx, &operation)
         })
     }
@@ -2410,8 +2412,14 @@ impl PrincipalStore for SqliteStore {
                 .map_err(|e| sql_err(&e))?;
             }
             faults.check(points::REVOKE_AFTER_ATTACHMENTS)?;
+            // The credentials the targets issued, and those of the sessions that end.
+            let mut swarms = credential::swarms_of_issuers_in(tx, &targets)?;
             for w in endings {
                 crate::lifecycle::commit_in(tx, faults, w)?;
+                swarms.insert(w.swarm);
+            }
+            for swarm in &swarms {
+                credential::settle_in(tx, swarm, at)?;
             }
             for d in &drivers {
                 if !open_sessions_in(tx, d)?.is_empty() {

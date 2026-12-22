@@ -233,6 +233,9 @@ impl<S: Store> Engine<S> {
             .conn
             .on_payload(payload, self.service.random(), &verifier);
         let epoch = verifier.epoch();
+        if let (Some(id), Some(now)) = (verifier.expired(), now) {
+            self.service.record_expiry(&id, now);
+        }
         // Every state change happens before the response is written: a client may send
         // its next request (or reuse the id) as soon as it reads the response.
         let release = || {

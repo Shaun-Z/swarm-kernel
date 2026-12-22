@@ -1254,6 +1254,7 @@ fn switch_in(
         SwitchStep::Offline(o) => offline_in(tx, faults, w, o)?,
         SwitchStep::Adopt(a) => adopt_in(tx, faults, w, a)?,
     }
+    crate::credential::settle_in(tx, &w.swarm, w.at)?;
     faults.check(points::SWITCH_AFTER_ROWS)?;
     for event in &w.audit {
         let ctx = AuditCtx {
@@ -1369,6 +1370,21 @@ impl SqliteStore {
             .execute(
                 "DELETE FROM swarm_authority WHERE swarm_id = ?1",
                 [swarm.to_string()],
+            )
+            .map_err(|e| sql_err(&e))
+            .map(drop)
+    }
+
+    /// Deletes a principal's row, which nothing in the kernel does (test-only: the
+    /// missing-issuer fail-closed case).
+    pub fn remove_principal(
+        &mut self,
+        who: &swarm_kernel_core::traits::PrincipalRef,
+    ) -> Result<(), StoreError> {
+        self.conn
+            .execute(
+                "DELETE FROM principals WHERE principal_id = ?1",
+                [who.to_string()],
             )
             .map_err(|e| sql_err(&e))
             .map(drop)

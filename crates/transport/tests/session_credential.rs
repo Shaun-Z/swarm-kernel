@@ -113,6 +113,19 @@ mod tests {
         clock: Arc<ManualClock>,
         stop: Option<tokio::sync::oneshot::Sender<()>>,
         thread: Option<std::thread::JoinHandle<()>>,
+        /// The stored state of credential 1 once `serve` has returned.
+        first: std::sync::mpsc::Receiver<CredentialState>,
+    }
+
+    impl Kernel {
+        fn stopped(mut self) -> CredentialState {
+            if let Some(s) = self.stop.take() {
+                let _ = s.send(());
+            }
+            self.first
+                .recv_timeout(Duration::from_secs(10))
+                .expect("the kernel stopped")
+        }
     }
 
     impl Drop for Kernel {
@@ -212,6 +225,7 @@ mod tests {
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
         let sock = path.clone();
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (first_tx, first) = std::sync::mpsc::channel();
         let thread = std::thread::spawn(move || {
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -227,7 +241,7 @@ mod tests {
                 let shutdown = async {
                     let _ = stopped.await;
                 };
-                let _ = swarm_kernel_transport::serve(
+                let report = swarm_kernel_transport::serve(
                     listener,
                     service,
                     hello,
@@ -237,6 +251,9 @@ mod tests {
                     Arc::new(NoLog),
                 )
                 .await;
+                if let Ok(Some(c)) = report.unwrap().service.store().credential(&id(1)) {
+                    let _ = first_tx.send(c.state);
+                }
             });
         });
         ready_rx.recv().unwrap();
@@ -246,6 +263,7 @@ mod tests {
             clock,
             stop: Some(stop),
             thread: Some(thread),
+            first,
         }
     }
 
@@ -361,6 +379,26 @@ mod tests {
         // Reserved before 0.3: refused at `hello` or at `auth`, never served.
         let early = Client::open(&k, "session", "0.2", &b64::encode(&token(1)));
         assert!(early.is_err(), "0.2");
+    }
+
+    /// An expiry first seen at `auth` is recorded, not only refused: no timer runs
+    /// here, and the kernel stops with the row `expired`.
+    #[test]
+    fn an_expiry_first_seen_at_auth_is_recorded() {
+        let limits = Limits {
+            tick_interval: Duration::from_secs(3_600),
+            ..Limits::default()
+        };
+        let k = start("auth-expiry", limits);
+        // The first timer pass runs at the start, before the expiry.
+        drop(Client::session(&k, 1).unwrap());
+        k.clock.advance(TTL);
+        assert!(Client::session(&k, 1).is_err());
+        let state = k.stopped();
+        assert!(
+            matches!(state, CredentialState::Expired { .. }),
+            "{state:?}"
+        );
     }
 
     /// At most four connections per credential; the fifth is closed with `busy`,

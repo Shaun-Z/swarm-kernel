@@ -5,21 +5,21 @@
 //! audit event, an error or a log. A row that does not decode is
 //! [`StoreError::Corrupt`].
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use rusqlite::{Connection, OptionalExtension, params};
 use swarm_kernel_core::credential::{
-    Credential, CredentialState, CredentialStore, DEAD_PER_SWARM, NewCredential, PER_SESSION,
-    PER_SWARM, Revoke,
+    Credential, CredentialState, CredentialStore, DEAD_PER_SWARM, EndCause, NewCredential,
+    PER_SESSION, PER_SWARM, Revoke, ended_event,
 };
 use swarm_kernel_core::ids::{CredentialId, Epoch, SessionId, SwarmId};
 use swarm_kernel_core::traits::{AuditEvent, PrincipalRef, StoreError, WallMs};
 
 use crate::codec::{corrupt, int, parse, principal, sql_err, uint};
-use crate::{
-    AuditCtx, SqliteStore, fence_principal, parse_principal, points, push_audit, record_operation,
-};
+use crate::{AuditCtx, SqliteStore, parse_principal, points, push_audit, record_operation};
 
 const COLUMNS: &str = "credential_id, swarm_id, member, session_id, epoch, ceiling, issued_by,
-    issued_at, expires_at, state, state_at";
+    issued_at, expires_at, state, state_at, end_cause";
 
 fn decode(r: &rusqlite::Row<'_>) -> Result<Credential, StoreError> {
     let g = |e: rusqlite::Error| sql_err(&e);
@@ -30,10 +30,18 @@ fn decode(r: &rusqlite::Row<'_>) -> Result<Credential, StoreError> {
         .map_err(g)?
         .map(uint)
         .transpose()?;
-    let state = match (text(9)?.as_str(), state_at) {
-        ("live", None) => CredentialState::Live,
-        ("revoked", Some(at)) => CredentialState::Revoked { at: WallMs(at) },
-        ("expired", Some(at)) => CredentialState::Expired { at: WallMs(at) },
+    let cause = r
+        .get::<_, Option<String>>(11)
+        .map_err(g)?
+        .map(|c| EndCause::parse(&c).ok_or_else(corrupt))
+        .transpose()?;
+    let state = match (text(9)?.as_str(), state_at, cause) {
+        ("live", None, None) => CredentialState::Live,
+        ("revoked", Some(at), Some(cause)) => CredentialState::Revoked {
+            at: WallMs(at),
+            cause,
+        },
+        ("expired", Some(at), None) => CredentialState::Expired { at: WallMs(at) },
         _ => return Err(corrupt()),
     };
     let issued_by = parse_principal(&text(6)?)?;
@@ -94,10 +102,139 @@ pub(crate) fn session_current_in(
     .map_err(|e| sql_err(&e))
 }
 
+/// Whether the stored principal `who` exists and is not revoked. A credential's
+/// issuer without a record is uncertain, so it counts as gone (SPEC §15.3).
+fn issuer_live_in(c: &Connection, who: &PrincipalRef) -> Result<bool, StoreError> {
+    c.query_row(
+        "SELECT EXISTS (SELECT 1 FROM principals WHERE principal_id = ?1 AND revoked = 0)",
+        [principal(who)],
+        |r| r.get(0),
+    )
+    .map_err(|e| sql_err(&e))
+}
+
+/// Records the end of every live credential of `swarm` that the writes made so far in
+/// this transaction ended, at `at`, with one audit event for all of them (SPEC §15.3
+/// "Revocation"). Every transaction that can end a session, a member, an issuer or a
+/// Swarm's `kernel` authority calls this once, after its last such write. It reads
+/// the resulting state instead of being told what ended, so no caller can name too
+/// little; what still holds is left alone.
+pub(crate) fn settle_in(tx: &Connection, swarm: &SwarmId, at: WallMs) -> Result<(), StoreError> {
+    let swarm_key = swarm.to_string();
+    let any: bool = tx
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM credentials WHERE swarm_id = ?1 AND state = 'live')",
+            [&swarm_key],
+            |r| r.get(0),
+        )
+        .map_err(|e| sql_err(&e))?;
+    if !any {
+        return Ok(());
+    }
+    // The first cause in the order of `EndCause` wins.
+    let mut stmt = tx
+        .prepare(
+            "WITH configured AS MATERIALIZED (
+                SELECT json_extract(m.value, '$.member_id') AS member
+                FROM policies AS p, json_each(CAST(p.policy AS TEXT), '$.members') AS m
+                WHERE p.swarm_id = ?1)
+             SELECT * FROM (
+                SELECT c.credential_id, c.expires_at, CASE
+                    WHEN NOT EXISTS (SELECT 1 FROM swarm_authority AS a
+                        WHERE a.swarm_id = c.swarm_id AND a.authority = 'kernel')
+                        THEN 'authority_left'
+                    WHEN NOT EXISTS (SELECT 1 FROM principals AS p
+                        WHERE p.principal_id = c.issued_by AND p.revoked = 0)
+                        THEN 'issuer_revoked'
+                    WHEN c.member NOT IN (SELECT member FROM configured WHERE member IS NOT NULL)
+                        AND NOT EXISTS (SELECT 1 FROM lineage AS l
+                            WHERE l.swarm_id = c.swarm_id AND l.member_id = c.member
+                              AND l.state = 'active' AND l.activated_epoch <= c.epoch)
+                        THEN 'member_ended'
+                    WHEN NOT EXISTS (SELECT 1 FROM sessions AS s
+                        WHERE s.session_id = c.session_id AND s.swarm_id = c.swarm_id
+                          AND s.epoch = c.epoch
+                          AND s.ended_at IS NULL AND s.replaced_at IS NULL)
+                        THEN 'session_ended'
+                    END AS cause
+                FROM credentials AS c
+                WHERE c.swarm_id = ?1 AND c.state = 'live')
+             WHERE cause IS NOT NULL",
+        )
+        .map_err(|e| sql_err(&e))?;
+    let ended = stmt
+        .query_map([&swarm_key], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })
+        .map_err(|e| sql_err(&e))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| sql_err(&e))?;
+    drop(stmt);
+    let mut counts: BTreeMap<&'static str, u64> = BTreeMap::new();
+    for (id, expires_at, cause) in ended {
+        let cause = EndCause::parse(&cause).ok_or_else(corrupt)?;
+        // Its time had already passed: the end is the expiry, seen here first.
+        let expired = at.0 >= uint(expires_at)?;
+        let (state, stored, name) = if expired {
+            ("expired", None, "expired")
+        } else {
+            ("revoked", Some(cause.as_str()), cause.as_str())
+        };
+        let changed = tx
+            .execute(
+                "UPDATE credentials SET state = ?2, state_at = ?3, end_cause = ?4
+                 WHERE credential_id = ?1 AND state = 'live'",
+                params![id, state, int(at.0)?, stored],
+            )
+            .map_err(|e| sql_err(&e))?;
+        if changed != 1 {
+            return Err(StoreError::Conflict);
+        }
+        let n = counts.entry(name).or_default();
+        *n = n.saturating_add(1);
+    }
+    if let Some(event) = ended_event(&counts) {
+        let ctx = AuditCtx {
+            at,
+            swarm: Some(swarm),
+            delivery: None,
+        };
+        push_audit(tx, ctx, &event)?;
+    }
+    Ok(())
+}
+
+/// The Swarms with a live credential issued by one of `issuers` (stored names).
+pub(crate) fn swarms_of_issuers_in(
+    tx: &Connection,
+    issuers: &[String],
+) -> Result<BTreeSet<SwarmId>, StoreError> {
+    let mut stmt = tx
+        .prepare(
+            "SELECT DISTINCT swarm_id FROM credentials WHERE state = 'live' AND issued_by = ?1",
+        )
+        .map_err(|e| sql_err(&e))?;
+    let mut out = BTreeSet::new();
+    for issuer in issuers {
+        let rows = stmt
+            .query_map([issuer], |r| r.get::<_, String>(0))
+            .map_err(|e| sql_err(&e))?;
+        for row in rows {
+            out.insert(parse(&row.map_err(|e| sql_err(&e))?)?);
+        }
+    }
+    Ok(out)
+}
+
 /// Whether the credential works at the time of the read, apart from expiry, which
-/// the caller compares with its own clock: stored live, its session current and
-/// its issuer not revoked (SPEC §15.3 revocation table). The write fence of a
-/// `session` principal reads this inside each write transaction.
+/// the caller compares with its own clock: stored live, its session current and its
+/// issuer live. The end of its member and of the Swarm's `kernel` authority are on
+/// the row ([`settle_in`]). The write fence of a `session` principal reads this
+/// inside each write transaction.
 pub(crate) fn credential_usable_in(c: &Connection, id: &CredentialId) -> Result<bool, StoreError> {
     let Some(cred) = by_id(c, id)? else {
         return Ok(false);
@@ -105,24 +242,20 @@ pub(crate) fn credential_usable_in(c: &Connection, id: &CredentialId) -> Result<
     if cred.state != CredentialState::Live {
         return Ok(false);
     }
-    if !session_current_in(c, &cred.swarm, &cred.session, cred.epoch)? {
-        return Ok(false);
-    }
-    match fence_principal(c, &cred.issued_by) {
-        Ok(()) => Ok(true),
-        Err(StoreError::Revoked) => Ok(false),
-        Err(e) => Err(e),
-    }
+    Ok(
+        session_current_in(c, &cred.swarm, &cred.session, cred.epoch)?
+            && issuer_live_in(c, &cred.issued_by)?,
+    )
 }
 
 /// Live credentials that still count against the limits at `now`: not expired,
-/// their session current, their issuer not revoked.
+/// their session current, their issuer live.
 const COUNTED: &str = "c.state = 'live' AND c.expires_at > ?2
     AND EXISTS (SELECT 1 FROM sessions AS s
         WHERE s.session_id = c.session_id AND s.swarm_id = c.swarm_id AND s.epoch = c.epoch
           AND s.ended_at IS NULL AND s.replaced_at IS NULL)
-    AND NOT EXISTS (SELECT 1 FROM principals AS p
-        WHERE p.principal_id = c.issued_by AND p.revoked)";
+    AND EXISTS (SELECT 1 FROM principals AS p
+        WHERE p.principal_id = c.issued_by AND p.revoked = 0)";
 
 fn count(c: &Connection, filter: &str, key: &str, now: WallMs) -> Result<u64, StoreError> {
     let n: i64 = c
@@ -142,7 +275,9 @@ fn issue_in(tx: &Connection, new: &NewCredential, now: WallMs) -> Result<(), Sto
     }
     // The issuer is read again under the write lock (`principal revoke` runs in
     // another process), and so is the session.
-    fence_principal(tx, &c.issued_by)?;
+    if !issuer_live_in(tx, &c.issued_by)? {
+        return Err(StoreError::Revoked);
+    }
     if !session_current_in(tx, &c.swarm, &c.session, c.epoch)? {
         return Err(StoreError::Conflict);
     }
@@ -154,7 +289,7 @@ fn issue_in(tx: &Connection, new: &NewCredential, now: WallMs) -> Result<(), Sto
     tx.execute(
         &format!(
             "INSERT INTO credentials ({COLUMNS}, token_hash)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'live', NULL, ?10)"
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'live', NULL, NULL, ?10)"
         ),
         params![
             c.credential_id.to_string(),
@@ -201,7 +336,7 @@ impl CredentialStore for SqliteStore {
                     [&token_hash[..]],
                     |r| {
                         Ok(decode(r).and_then(|cred| {
-                            let hash: Vec<u8> = r.get(11).map_err(|e| sql_err(&e))?;
+                            let hash: Vec<u8> = r.get(12).map_err(|e| sql_err(&e))?;
                             let hash: [u8; 32] = hash.try_into().map_err(|_| corrupt())?;
                             Ok((cred, hash))
                         }))
@@ -264,11 +399,18 @@ impl CredentialStore for SqliteStore {
                 drop(stmt);
                 let mut moved = Vec::with_capacity(live.len());
                 for cred in live {
+                    // An expiry observed here first is recorded as one (SPEC §15.3).
+                    let expired = cred.expired_at(at);
+                    let (state, cause) = if expired {
+                        ("expired", None)
+                    } else {
+                        ("revoked", Some(EndCause::Revoked.as_str()))
+                    };
                     let changed = tx
                         .execute(
-                            "UPDATE credentials SET state = 'revoked', state_at = ?2
+                            "UPDATE credentials SET state = ?2, state_at = ?3, end_cause = ?4
                          WHERE credential_id = ?1 AND state = 'live'",
-                            params![cred.credential_id.to_string(), int(at.0)?],
+                            params![cred.credential_id.to_string(), state, int(at.0)?, cause],
                         )
                         .map_err(|e| sql_err(&e))?;
                     if changed != 1 {
@@ -281,10 +423,16 @@ impl CredentialStore for SqliteStore {
                             swarm: Some(swarm),
                             delivery: None,
                         },
-                        &audit(&cred),
+                        &if expired {
+                            cred.expired_event()
+                        } else {
+                            audit(&cred)
+                        },
                     )?;
                     faults.check(points::CREDENTIAL_AFTER_ROW)?;
-                    moved.push(cred.credential_id);
+                    if !expired {
+                        moved.push(cred.credential_id);
+                    }
                 }
                 Ok(moved)
             },

@@ -36,13 +36,12 @@ fn random_error(_: swarm_kernel_core::traits::RandomError) -> KernelError {
     KernelError::Internal
 }
 
-/// How the audit names a ceiling: never its grants' scopes in full, only the mode
-/// and the number of entries.
-fn ceiling_mode(ceiling: Option<&[GrantWire]>) -> String {
+/// The ceiling as the audit records it: every entry (SPEC §15.3 "The event holds
+/// every field"; bounded by the 32 entries and the request frame), or `none`.
+fn ceiling_text(ceiling: Option<&[GrantWire]>) -> Result<String, KernelError> {
     match ceiling {
-        None => "member".to_owned(),
-        Some([]) => "receive_only".to_owned(),
-        Some(c) => format!("entries:{}", c.len()),
+        None => Ok("none".to_owned()),
+        Some(c) => serde_json::to_string(c).map_err(|_| KernelError::Internal),
     }
 }
 
@@ -149,7 +148,7 @@ impl<S: Store> Service<S> {
             session.epoch.get(),
             Self::who(caller),
             expires_at.0,
-            ceiling_mode(ceiling),
+            ceiling_text(ceiling)?,
         );
         let new = NewCredential {
             credential: Credential {
@@ -460,7 +459,8 @@ impl<S: Store> Service<S> {
             || self
                 .store
                 .principal(&c.issued_by)?
-                .is_some_and(|p| p.revoked)
+                // No record: uncertain, so refused (SPEC §15.3).
+                .is_none_or(|p| p.revoked)
         {
             return Ok(false);
         }
@@ -486,12 +486,12 @@ impl<S: Store> Service<S> {
     /// Records the first observation of `id`'s expiry at `now` (SPEC §15.3): from
     /// then on it stays dead whatever the clock does. A failed write is left to the
     /// timer; the credential is refused either way.
-    pub(crate) fn record_expiry(&mut self, id: &CredentialId, now: WallMs) {
+    pub fn record_expiry(&mut self, id: &CredentialId, now: WallMs) {
         let Ok(Some(c)) = self.store.credential(id) else {
             return;
         };
         if c.state == CredentialState::Live && c.expired_at(now) {
-            let event = expired_event(&c);
+            let event = c.expired_event();
             let _ = self.store.expire_credential(id, now, event);
         }
     }
@@ -500,7 +500,7 @@ impl<S: Store> Service<S> {
     pub(crate) fn credential_tick(&mut self, now: WallMs, mono: MonoMs) {
         if let Ok(due) = self.store.credentials_expiring(now, EXPIRE_BATCH) {
             for c in due {
-                let event = expired_event(&c);
+                let event = c.expired_event();
                 let _ = self.store.expire_credential(&c.credential_id, now, event);
             }
         }
@@ -518,18 +518,4 @@ impl<S: Store> Service<S> {
             Err(_) => {}
         }
     }
-}
-
-fn expired_event(c: &Credential) -> swarm_kernel_core::traits::AuditEvent {
-    audit(
-        "credential.expired",
-        format!(
-            "credential {} member {} session {}/{} expires_at_ms {}",
-            c.credential_id,
-            c.member,
-            c.session,
-            c.epoch.get(),
-            c.expires_at.0
-        ),
-    )
 }
