@@ -659,4 +659,149 @@ mod tests {
         check::<MemoryStore>("memory");
         check::<SqliteStore>("sqlite");
     }
+
+    /// Verifier #319: another connection commits a Swarm with the same natural key
+    /// (`loc-1`, `team-a`) after this request's checks, while its write waits.
+    /// The answer is the one the checks would have given: in the caller's scopes,
+    /// `swarm.create` gets `conflict`/`swarm_exists` with that Swarm's id and
+    /// `swarm.register` gets it with `created: false`; outside them, both get
+    /// `not_found` without data, as for any Swarm the caller may not see. Never a
+    /// bare `conflict`. SQLite only (two connections); a hook, no sleeps.
+    mod natural_key_race {
+        use std::sync::{Arc, Mutex};
+
+        use serde_json::{Value, json};
+        use swarm_kernel_core::ids::{OperatorId, ProjectId, SwarmId};
+        use swarm_kernel_core::traits::{
+            ControlStore, NoFaults, OperationKey, OperationRecord, PrincipalRef, WallMs,
+        };
+        use swarm_kernel_proto::handshake::Version;
+        use swarm_kernel_server::caller::ConnectionId;
+        use swarm_kernel_store::{SqliteStore, points};
+        use swarm_kernel_testkit::harness::{Harness, Response};
+        use swarm_kernel_testkit::vectors::authority_harness;
+
+        use super::{OP, OP2, create_entry, fixture, grant, params};
+
+        const RACER: u128 = 0x5eed;
+
+        fn racer() -> SwarmId {
+            SwarmId::from_u128(RACER)
+        }
+
+        /// At the first check of `at`, another connection registers the natural
+        /// key for `owner` (it is then in `owner`'s scopes).
+        fn race(h: &Harness<SqliteStore>, at: &'static str, owner: &str) -> Arc<Mutex<bool>> {
+            let dir = h.service.store().dir().unwrap().to_owned();
+            let owner: OperatorId = owner.parse().unwrap();
+            let done = Arc::new(Mutex::new(false));
+            let flag = done.clone();
+            h.faults.hook(at, move || {
+                let mut store = SqliteStore::open(&dir, Arc::new(NoFaults)).unwrap();
+                let record = swarm_kernel_core::traits::SwarmRecord {
+                    swarm_id: racer(),
+                    project_id: ProjectId::from_u128(RACER),
+                    locator: "loc-1".to_owned(),
+                    team_id: "team-a".parse().unwrap(),
+                };
+                let op = OperationRecord {
+                    key: OperationKey {
+                        principal: PrincipalRef::Operator(owner),
+                        method: "swarm.register",
+                        operation_id: "op-racer".parse().unwrap(),
+                    },
+                    params_digest: [0; 32],
+                    request_digest: None,
+                    result: b"{}".to_vec(),
+                    at: WallMs(1_700_000_000_000),
+                    auth: None,
+                };
+                store
+                    .register_swarm(record, None, PrincipalRef::Operator(owner), op)
+                    .unwrap();
+                *flag.lock().unwrap() = true;
+            });
+            done
+        }
+
+        fn call(h: &mut Harness<SqliteStore>, method: &str, p: &Value) -> Response {
+            let c = h.caller("operator").unwrap().on(ConnectionId(1));
+            h.call_at(&c, Version::V0_3, method, p)
+        }
+
+        fn error(r: &Response) -> Value {
+            serde_json::from_slice::<Value>(&r.raw).unwrap()["error"].clone()
+        }
+
+        fn swarm_ids(h: &Harness<SqliteStore>) -> Vec<SwarmId> {
+            h.service
+                .store()
+                .swarms()
+                .unwrap()
+                .into_iter()
+                .map(|s| s.swarm_id)
+                .collect()
+        }
+
+        fn create_case(owner: &str) -> (Response, Harness<SqliteStore>) {
+            let mut f = fixture();
+            let p = params("op-c", "team-a", json!([create_entry("alice", "paseo")]));
+            grant(&mut f, "operator", &p);
+            let mut h = authority_harness::<SqliteStore>(&f).unwrap();
+            let done = race(&h, points::LIFECYCLE, owner);
+            let r = call(&mut h, "swarm.create", &p);
+            assert!(*done.lock().unwrap(), "the other connection ran");
+            (r, h)
+        }
+
+        #[test]
+        fn a_create_that_loses_the_race_in_scope_gets_swarm_exists() {
+            let (r, h) = create_case(OP);
+            let e = error(&r);
+            assert_eq!(e["code"], json!("conflict"), "{e}");
+            assert_eq!(e["data"]["reason"], json!("swarm_exists"), "{e}");
+            assert_eq!(e["data"]["swarm_id"], json!(racer().to_string()), "{e}");
+            assert_eq!(swarm_ids(&h).len(), 2, "the fixture Swarm and the racer");
+        }
+
+        #[test]
+        fn a_create_that_loses_the_race_out_of_scope_gets_not_found() {
+            let (r, h) = create_case(OP2);
+            let e = error(&r);
+            assert_eq!(e["code"], json!("not_found"), "{e}");
+            assert!(e.get("data").is_none(), "{e}");
+            assert_eq!(swarm_ids(&h).len(), 2);
+        }
+
+        fn register_case(owner: &str) -> (Response, Harness<SqliteStore>) {
+            let p = json!({"locator": "loc-1", "team_id": "team-a", "operation_id": "op-reg"});
+            let mut f = fixture();
+            f["grants"] = json!([{"operator": "operator", "kind": "operation",
+                "method": "swarm.register", "operation_id": "op-reg",
+                "request": {"method": "swarm.register", "params": p}}]);
+            let mut h = authority_harness::<SqliteStore>(&f).unwrap();
+            let done = race(&h, points::REGISTER_SWARM, owner);
+            let r = call(&mut h, "swarm.register", &p);
+            assert!(*done.lock().unwrap(), "the other connection ran");
+            (r, h)
+        }
+
+        #[test]
+        fn a_register_that_loses_the_race_in_scope_gets_the_existing_swarm() {
+            let (r, h) = register_case(OP);
+            let ok = r.ok().unwrap_or_else(|| panic!("{r:?}"));
+            assert_eq!(ok["swarm_id"], json!(racer().to_string()), "{r:?}");
+            assert_eq!(ok["created"], json!(false), "{r:?}");
+            assert_eq!(swarm_ids(&h).len(), 2);
+        }
+
+        #[test]
+        fn a_register_that_loses_the_race_out_of_scope_gets_not_found() {
+            let (r, h) = register_case(OP2);
+            let e = error(&r);
+            assert_eq!(e["code"], json!("not_found"), "{e}");
+            assert!(e.get("data").is_none(), "{e}");
+            assert_eq!(swarm_ids(&h).len(), 2);
+        }
+    }
 }
