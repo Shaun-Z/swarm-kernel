@@ -57,7 +57,7 @@ All four must pass after the final edit of any kernel change. Cross checks of cr
 
 ## Kernel homes for tests
 
-- A newer kernel binary changes the schema of a ledger for good, and the older binary then refuses it. Starting the new kernel is enough, and so is almost every command that only shows something. The exceptions and the only way back are in `docs/phase3-activation.md`, §8.
+- A newer kernel binary changes the schema of a ledger for good, and the older binary then refuses it. Starting the new kernel is enough, and so is almost every command that only shows something. The exceptions and the only way back are in `docs/phase3-activation.md`, §8, paragraphs "A new kernel version: the ledger cannot go back" and "Schemas 14 and 15".
 - So run a binary that is not the pinned one only on a kernel home made for that test. Never point it at the home of the development daemon, of a trial or of a Swarm that somebody uses, not even to look.
 
 ## Safety policy
