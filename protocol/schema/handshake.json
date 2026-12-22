@@ -3,6 +3,54 @@
   "$id": "urn:swarm-kernel:0.1:handshake",
   "title": "Swarm Kernel Protocol 0.1 — handshake and authentication (SPEC §5)",
   "$defs": {
+    "auth.result_session": {
+      "x-since": "0.4",
+      "description": "auth result for role session (SPEC §15.3). hello.role must name the kind of the token's principal.",
+      "type": "object",
+      "properties": {
+        "principal": {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "session"
+            },
+            "id": {
+              "$ref": "urn:swarm-kernel:0.1:common#/$defs/credential_id"
+            },
+            "swarm_id": {
+              "$ref": "urn:swarm-kernel:0.1:common#/$defs/swarm_id"
+            },
+            "member_id": {
+              "$ref": "urn:swarm-kernel:0.1:common#/$defs/member_id"
+            },
+            "session": {
+              "$ref": "urn:swarm-kernel:0.1:common#/$defs/session_ref"
+            }
+          },
+          "required": [
+            "kind",
+            "id",
+            "swarm_id",
+            "member_id",
+            "session"
+          ],
+          "additionalProperties": false
+        },
+        "scopes": {
+          "type": "array",
+          "items": {
+            "$ref": "urn:swarm-kernel:0.1:common#/$defs/swarm_id"
+          },
+          "minItems": 1,
+          "maxItems": 1
+        }
+      },
+      "required": [
+        "principal",
+        "scopes"
+      ],
+      "additionalProperties": false
+    },
     "hello.params": {
       "type": "object",
       "properties": {

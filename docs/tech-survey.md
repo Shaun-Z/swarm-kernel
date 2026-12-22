@@ -21,7 +21,7 @@ Every crate or package named below is a *candidate*. Adopting one needs the Lead
 
 | # | Area | Recommendation | Needs |
 |---|------|----------------|-------|
-| 1 | Toolchain | rustup-installed stable pinned to an exact version in `kernel/rust-toolchain.toml` (1.100.0 today, or the newest stable on the day of approval); `rust-version` (MSRV) equal to the pin; edition 2024; committed `Cargo.lock`. Claim targets in three evidence levels; only `aarch64-unknown-linux-gnu` can be *tested* here. | Human: toolchain install. |
+| 1 | Toolchain | rustup-installed stable pinned to an exact version in `rust-toolchain.toml` (1.100.0 today, or the newest stable on the day of approval); `rust-version` (MSRV) equal to the pin; edition 2024; committed `Cargo.lock`. Claim targets in three evidence levels; only `aarch64-unknown-linux-gnu` can be *tested* here. | Human: toolchain install. |
 | 1 | Platforms | Target set: Linux x86_64/aarch64 (gnu for dev, musl for distributed binaries), macOS aarch64, Windows x86_64/aarch64 MSVC. macOS x86_64 best-effort (upstream Tier 2 since Rust 1.90). | Human: platform claims, CI. |
 | 2 | Local IPC | Unix domain sockets (Linux/macOS) and Windows named pipes, both behind one `Transport` trait; peer credentials (uid/SID) as a coarse same-user gate only; per-session kernel-issued credentials for agent identity; mutual challenge-response handshake so clients also authenticate the kernel. | Lead: identity model. |
 | 2 | Network (reserved) | Kernel-to-kernel only (the TS client always talks local IPC to its local kernel). Node identity = Ed25519 key from day one. Choose Noise (`snow`) or mutual TLS with pinned keys (`rustls`) / QUIC (`quinn`) when multi-device is scheduled. | Later ADR. |
@@ -89,7 +89,7 @@ Running tests for other platforms needs real machines. Options: (a) GitHub-hoste
 Host facts **[verified]**: Raspberry Pi 5, 4 cores, 7.9 GiB RAM (~4.1 GiB available with the swarm running), swap 199 MiB and fully used, 72 GiB free disk, 16 KiB page kernel `6.12.75+rpt-rpi-2712`, gcc and cmake present, clang absent.
 
 - **Page size risk [unknown]:** jemalloc compiled for 4 KiB pages aborts with "Unsupported system page size" on 16 KiB kernels; this has hit rustc on aarch64 before **[sourced: S43]**. First action after installing: run `rustc -V` and `cargo -V`. If they abort, options are a 4 KiB-page kernel (`kernel=kernel8.img` in the Pi firmware config **[recalled]**, a human decision because it reboots the agent host) or a different toolchain source. Our own binaries should use the system allocator (default) to stay page-size agnostic.
-- **Memory:** parallel `rustc` jobs plus linking can each take hundreds of MiB to over 1 GiB on dependency-heavy crates **[assumed]**. With no swap headroom, an OOM kill could hit an agent session. Mitigations: `CARGO_BUILD_JOBS=2` (in `kernel/.cargo/config.toml` as `[build] jobs = 2`), `[profile.dev] debug = "line-tables-only"`, no LTO in dev, iterate with `cargo check` and focused `cargo test -p <crate> <filter>`.
+- **Memory:** parallel `rustc` jobs plus linking can each take hundreds of MiB to over 1 GiB on dependency-heavy crates **[assumed]**. With no swap headroom, an OOM kill could hit an agent session. Mitigations: `CARGO_BUILD_JOBS=2` (in `.cargo/config.toml` as `[build] jobs = 2`), `[profile.dev] debug = "line-tables-only"`, no LTO in dev, iterate with `cargo check` and focused `cargo test -p <crate> <filter>`.
 - **Time [unknown]:** a cold debug build of tokio + rusqlite (bundled C) is expected to take minutes, not hours **[assumed]**. Measure the first clean `cargo build` and `cargo test` and record wall-clock and peak RSS (`/usr/bin/time -v`) in PROJECT_STATE.md.
 - **Shared checkout:** Cargo locks the target directory, so concurrent builds serialize ("Blocking waiting for file lock") rather than corrupt **[recalled]**. Still announce long builds.
 - **Disk:** toolchain ~1–1.5 GiB, target directory several GiB over time **[assumed]**; 72 GiB free is ample.
@@ -173,7 +173,7 @@ TS interop without a native build step; schema-first so Rust and TS cannot diver
 - Envelope: JSON-RPC 2.0 shape (`jsonrpc`, `id`, `method`, `params` / `result` / `error`) for requests, responses and notifications **[recalled: S18]**; kernel-specific error codes in a reserved range.
 - Unknown fields: ignored inside extensible objects, rejected for unknown `method`s; a `critical` extension list (JOSE `crit` style) lets a sender require understanding.
 - If signatures arrive (multi-device), sign either a JCS (RFC 8785) canonicalisation or switch only the signed artefacts (tokens) to deterministic CBOR; keep the transport JSON.
-- Conformance vectors under `kernel/protocol/vectors/`: `{ name, direction, bytes_hex | json, expect: ok | error_code }`, consumed by both `cargo test` and `vitest`. Divergence is caught by shared vectors, not by trusting codegen.
+- Conformance vectors under `protocol/vectors/`: `{ name, direction, bytes_hex | json, expect: ok | error_code }`, consumed by both `cargo test` and `vitest`. Divergence is caught by shared vectors, not by trusting codegen.
 
 ### 3.3 Version negotiation
 
@@ -246,7 +246,7 @@ Delegation may only narrow permissions (ADR 261203-053435 T2: a child's grants �
 
 **Recommendation: A**, pinned to a tokio LTS line at adoption time (re-check the README's LTS list then). SQLite work runs on a dedicated thread (`spawn_blocking` or an owned thread with a channel) so the executor never blocks.
 
-### 6.2 Footprint and safety policy (proposal for `kernel/AGENTS.md`)
+### 6.2 Footprint and safety policy (proposal for `AGENTS.md`)
 
 - `#![forbid(unsafe_code)]` in every kernel crate except one `platform` crate that wraps Windows pipe ACL/peer-SID FFI (`windows-sys`) with each `unsafe` block justified to the Lead. Dependencies with internal `unsafe` (tokio, rusqlite FFI) are accepted per crate approval.
 - `default-features = false` everywhere; review `cargo tree -e features` in each dependency approval.
@@ -266,7 +266,7 @@ Git installs run only `npm ci --omit=dev --ignore-scripts`. No postinstall scrip
 
 | Option | How | Pros | Cons |
 |--------|-----|------|------|
-| **A. User-installed binary** | User builds (`cargo install --locked --path kernel/...`) or downloads a release asset manually; plugin finds it via a configured path or the kernel's discovery file and checks the version in `hello`. | No install-time network or scripts; honest opt-in; works now. | Friction; users must update it themselves (the handshake must refuse mismatches). |
+| **A. User-installed binary** | User builds (`cargo install --locked --path crates/kernel`) or downloads a release asset manually; plugin finds it via a configured path or the kernel's discovery file and checks the version in `hello`. | No install-time network or scripts; honest opt-in; works now. | Friction; users must update it themselves (the handshake must refuse mismatches). |
 | **B. Release assets + pinned checksums, fetched on explicit user action** | Release workflow builds per-target archives; the plugin source contains `kernel-release.json` (version → target → URL → SHA-256). A UI action downloads, verifies the SHA-256 (trust root = the Git-installed plugin source itself), stores it in the daemon-home plugin data directory `0700`. Optional provenance via GitHub artifact attestations, verifiable with `gh attestation verify` / `gh release verify-asset` **[sourced: S32]**. | One click; tamper-evident; versions locked to the plugin tag. | Runtime network fetch (human approval); needs a release pipeline (CI) to be trustworthy; per-platform signing questions below. |
 | C. Optional per-platform npm packages (esbuild model) | `optionalDependencies` on `@scope/kernel-<os>-<cpu>` packages with `os`/`cpu` fields; npm installs only the matching one and needs no scripts **[sourced: S31]**. | Works with `npm ci --ignore-scripts`; offline from the npm cache. | Requires publishing to npm (account, a new external service); lockfiles generated on one platform have historically missed other platforms' optional packages **[recalled: S31]**; adds packages to the plugin's dependency tree. |
 | D. Binaries committed to Git (or LFS) | — | Immediate. | Repository bloat on every release; unreviewable diffs; LFS may not be fetched by Git installs. Reject. |

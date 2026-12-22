@@ -4,6 +4,81 @@
   "title": "Swarm Kernel Protocol 0.3 — authority record, lookup, Driver attachment, reconcile, switch, hand-back, capability check and status (SPEC §14.2, §14.9, §14.11). DRAFT (P3-3); not normative until the Lead accepts it.",
   "description": "`x-methods` lists each method's first protocol version and the roles that may call it; SPEC §14 is normative and the registry must match it. Gating (passphrase grants) is in SPEC §12.4 and is not expressed here.",
   "$defs": {
+    "capability.check.params_v0_4": {
+      "x-since": "0.4",
+      "description": "Driver form; purpose is opaque (SPEC §15.6). The session form is in credential.json.",
+      "type": "object",
+      "properties": {
+        "swarm_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/swarm_id"
+        },
+        "actor": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/session_ref"
+        },
+        "capability": {
+          "oneOf": [
+            {
+              "enum": [
+                "team.message",
+                "swarm.spawn",
+                "swarm.terminate",
+                "shell",
+                "web.search",
+                "web.fetch",
+                "files.read",
+                "files.write"
+              ]
+            },
+            {
+              "$ref": "urn:swarm-kernel:0.1:common#/$defs/extension_capability"
+            }
+          ]
+        },
+        "scope": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024,
+          "pattern": "^[^\\u0000-\\u001F\\u007F-\\u009F]+$"
+        },
+        "purpose": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/purpose"
+        }
+      },
+      "required": [
+        "swarm_id",
+        "actor",
+        "capability",
+        "purpose"
+      ],
+      "additionalProperties": false
+    },
+    "swarm.status.member_owner_v0_4": {
+      "x-since": "0.4",
+      "description": "Fields every swarm.status member row with a session gains in 0.4 (SPEC §15.4): owner is a driver_id, or the operator_id of a pull-only session (pull_only true, no owner_attached). Provider rows become pool rows keyed by pool_id.",
+      "type": "object",
+      "properties": {
+        "owner": {
+          "oneOf": [
+            {
+              "$ref": "urn:swarm-kernel:0.1:common#/$defs/driver_id"
+            },
+            {
+              "$ref": "urn:swarm-kernel:0.1:common#/$defs/operator_id"
+            }
+          ]
+        },
+        "owner_attached": {
+          "type": "boolean"
+        },
+        "pull_only": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "owner"
+      ],
+      "additionalProperties": false
+    },
     "authority_record": {
       "type": "object",
       "properties": {

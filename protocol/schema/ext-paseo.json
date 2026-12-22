@@ -1,0 +1,449 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:swarm-kernel:0.4:ext-paseo",
+  "title": "Swarm Kernel Protocol 0.4 — Paseo migration extension ext.paseo (SPEC §15.12)",
+  "description": "Every method here needs the ext.paseo capability echo (SPEC §15.1) and refuses Swarms made by swarm.create (not_extension_swarm). The 0.3 definitions are taken over by reference from authority.json, shadow.json and lifecycle.json; the implementation task moves them into this file. swarm.reconcile is removed (SPEC §15.12). x-since 0.4 throughout. Staging (SPEC §15.14 item 11, design §7 item 8): methods whose 0.3 shape differs in 0.4 have their own def here (paseo.swarm.mode.commit.params, paseo.swarm.register.params); the others reference the 0.3 defs unchanged until H1-6 moves them. In 0.4 the comparator's status stage field provider_counts is named pool_counts (renamed when H1-6 moves shadow.json).",
+  "$defs": {
+    "paseo_binding": {
+      "description": "A binding imported by paseo.swarm.mode.commit: kind is always paseo (SPEC §15.12).",
+      "type": "object",
+      "properties": {
+        "kind": {
+          "const": "paseo"
+        },
+        "handle": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/driver_binding_v0_4/properties/handle"
+        }
+      },
+      "required": [
+        "kind",
+        "handle"
+      ],
+      "additionalProperties": false
+    },
+    "paseo_placement": {
+      "description": "The extension's placement; the core placement_ref of an extension Swarm is the digest of this pair (SPEC §15.12).",
+      "type": "object",
+      "properties": {
+        "project_ref": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/opaque_ref"
+        },
+        "workspace_ref": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/opaque_ref"
+        }
+      },
+      "required": [
+        "project_ref",
+        "workspace_ref"
+      ],
+      "additionalProperties": false
+    },
+    "paseo_registration": {
+      "type": "object",
+      "properties": {
+        "project_ref": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/opaque_ref"
+        },
+        "workspace_ref": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/opaque_ref"
+        },
+        "team_title": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/thread_title"
+        }
+      },
+      "required": [
+        "project_ref",
+        "workspace_ref",
+        "team_title"
+      ],
+      "additionalProperties": false
+    },
+    "paseo.swarm.register.params": {
+      "description": "0.3 swarm.register; makes a native Swarm (origin registered).",
+      "type": "object",
+      "properties": {
+        "locator": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/locator"
+        },
+        "team_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/team_id"
+        },
+        "registration": {
+          "$ref": "#/$defs/paseo_registration"
+        },
+        "operation_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/operation_id"
+        }
+      },
+      "required": [
+        "locator",
+        "team_id",
+        "operation_id"
+      ],
+      "additionalProperties": false
+    },
+    "paseo.swarm.register.result": {
+      "$ref": "urn:swarm-kernel:0.1:policy#/$defs/swarm.register.result"
+    },
+    "paseo.swarm.mode.commit.binding": {
+      "description": "driver_id must have declared paseo at its attachment.",
+      "type": "object",
+      "properties": {
+        "member_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/member_id"
+        },
+        "driver_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/driver_id"
+        },
+        "binding": {
+          "$ref": "#/$defs/paseo_binding"
+        }
+      },
+      "required": [
+        "member_id",
+        "driver_id",
+        "binding"
+      ],
+      "additionalProperties": false
+    },
+    "paseo_intent_kind": {
+      "enum": [
+        "rebind",
+        "publish",
+        "workspace"
+      ]
+    },
+    "paseo_plan_fields": {
+      "description": "policy.commit fields allowed only on extension Swarms with the echo (0.3 §14.8).",
+      "type": "object",
+      "properties": {
+        "publication": {
+          "type": "object",
+          "properties": {
+            "publication_digest": {
+              "$ref": "urn:swarm-kernel:0.1:common#/$defs/digest"
+            },
+            "replay_key": {
+              "$ref": "urn:swarm-kernel:0.1:common#/$defs/replay_key"
+            }
+          },
+          "required": [
+            "publication_digest",
+            "replay_key"
+          ],
+          "additionalProperties": false
+        },
+        "workspace": {
+          "type": "object",
+          "properties": {
+            "project_ref": {
+              "$ref": "urn:swarm-kernel:0.1:common#/$defs/opaque_ref"
+            },
+            "replay_key": {
+              "$ref": "urn:swarm-kernel:0.1:common#/$defs/replay_key"
+            }
+          },
+          "required": [
+            "project_ref",
+            "replay_key"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "paseo.swarm.mode.commit.params": {
+      "description": "0.3 swarm.mode.commit params with 0.4 bindings (SPEC §15.12).",
+      "type": "object",
+      "properties": {
+        "transition_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/transition_id"
+        },
+        "operation_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/operation_id"
+        },
+        "bindings": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/paseo.swarm.mode.commit.binding"
+          },
+          "maxItems": 512
+        }
+      },
+      "required": [
+        "transition_id",
+        "operation_id"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "x-methods": {
+    "paseo.swarm.register": {
+      "since": "0.4",
+      "roles": [
+        "operator"
+      ],
+      "replaces": "swarm.register"
+    },
+    "paseo.swarm.mode.get": {
+      "since": "0.4",
+      "roles": [
+        "operator",
+        "driver"
+      ],
+      "replaces": "swarm.mode.get",
+      "schema": {
+        "params": {
+          "$ref": "urn:swarm-kernel:0.3:authority#/$defs/swarm.mode.get.params"
+        },
+        "result": {
+          "$ref": "urn:swarm-kernel:0.3:authority#/$defs/swarm.mode.get.result"
+        }
+      }
+    },
+    "paseo.swarm.mode.begin": {
+      "since": "0.4",
+      "roles": [
+        "operator"
+      ],
+      "replaces": "swarm.mode.begin",
+      "schema": {
+        "params": {
+          "$ref": "urn:swarm-kernel:0.3:authority#/$defs/swarm.mode.begin.params"
+        },
+        "result": {
+          "$ref": "urn:swarm-kernel:0.3:authority#/$defs/swarm.mode.begin.result"
+        }
+      }
+    },
+    "paseo.swarm.mode.settle": {
+      "since": "0.4",
+      "roles": [
+        "operator"
+      ],
+      "replaces": "swarm.mode.settle",
+      "schema": {
+        "params": {
+          "$ref": "urn:swarm-kernel:0.3:authority#/$defs/swarm.mode.settle.params"
+        },
+        "result": {
+          "$ref": "urn:swarm-kernel:0.3:authority#/$defs/swarm.mode.settle.result"
+        }
+      }
+    },
+    "paseo.swarm.mode.commit": {
+      "since": "0.4",
+      "roles": [
+        "operator"
+      ],
+      "replaces": "swarm.mode.commit",
+      "schema": {
+        "params": {
+          "$ref": "#/$defs/paseo.swarm.mode.commit.params"
+        },
+        "result": {
+          "$ref": "urn:swarm-kernel:0.3:authority#/$defs/swarm.mode.commit.result"
+        }
+      }
+    },
+    "paseo.swarm.mode.abort": {
+      "since": "0.4",
+      "roles": [
+        "operator"
+      ],
+      "replaces": "swarm.mode.abort",
+      "schema": {
+        "params": {
+          "$ref": "urn:swarm-kernel:0.3:authority#/$defs/swarm.mode.abort.params"
+        },
+        "result": {
+          "$ref": "urn:swarm-kernel:0.3:authority#/$defs/swarm.mode.abort.result"
+        }
+      }
+    },
+    "paseo.swarm.mode.manifest": {
+      "since": "0.4",
+      "roles": [
+        "operator"
+      ],
+      "replaces": "swarm.mode.manifest",
+      "schema": {
+        "params": {
+          "$ref": "urn:swarm-kernel:0.3:authority#/$defs/swarm.mode.manifest.params"
+        },
+        "result": {
+          "$ref": "urn:swarm-kernel:0.3:authority#/$defs/swarm.mode.manifest.result"
+        }
+      }
+    },
+    "paseo.swarm.handback.get": {
+      "since": "0.4",
+      "roles": [
+        "operator"
+      ],
+      "replaces": "swarm.handback.get",
+      "schema": {
+        "params": {
+          "$ref": "urn:swarm-kernel:0.3:authority#/$defs/swarm.handback.get.params"
+        },
+        "result": {
+          "$ref": "urn:swarm-kernel:0.3:authority#/$defs/swarm.handback.get.result"
+        }
+      }
+    },
+    "paseo.swarm.handback.consume": {
+      "since": "0.4",
+      "roles": [
+        "operator"
+      ],
+      "replaces": "swarm.handback.consume",
+      "schema": {
+        "params": {
+          "$ref": "urn:swarm-kernel:0.3:authority#/$defs/swarm.handback.consume.params"
+        },
+        "result": {
+          "$ref": "urn:swarm-kernel:0.3:authority#/$defs/swarm.handback.consume.result"
+        }
+      }
+    },
+    "paseo.placement.change": {
+      "since": "0.4",
+      "roles": [
+        "operator"
+      ],
+      "replaces": "placement.change",
+      "schema": {
+        "params": {
+          "$ref": "urn:swarm-kernel:0.3:lifecycle#/$defs/placement.change.params"
+        },
+        "result": {
+          "$ref": "urn:swarm-kernel:0.3:lifecycle#/$defs/placement.change.result"
+        }
+      }
+    },
+    "paseo.shadow.window.open": {
+      "since": "0.4",
+      "roles": [
+        "operator"
+      ],
+      "replaces": "shadow.window.open",
+      "schema": {
+        "params": {
+          "$ref": "urn:swarm-kernel:0.2:shadow#/$defs/shadow.window.open.params"
+        },
+        "result": {
+          "$ref": "urn:swarm-kernel:0.2:shadow#/$defs/shadow.window.open.result"
+        }
+      }
+    },
+    "paseo.shadow.window.close": {
+      "since": "0.4",
+      "roles": [
+        "operator"
+      ],
+      "replaces": "shadow.window.close",
+      "schema": {
+        "params": {
+          "$ref": "urn:swarm-kernel:0.2:shadow#/$defs/shadow.window.close.params"
+        },
+        "result": {
+          "$ref": "urn:swarm-kernel:0.2:shadow#/$defs/shadow.window.close.result"
+        }
+      }
+    },
+    "paseo.shadow.window.discard": {
+      "since": "0.4",
+      "roles": [
+        "operator"
+      ],
+      "replaces": "shadow.window.discard",
+      "schema": {
+        "params": {
+          "$ref": "urn:swarm-kernel:0.2:shadow#/$defs/shadow.window.discard.params"
+        },
+        "result": {
+          "$ref": "urn:swarm-kernel:0.2:shadow#/$defs/shadow.window.discard.result"
+        }
+      }
+    },
+    "paseo.shadow.submit": {
+      "since": "0.4",
+      "roles": [
+        "observer"
+      ],
+      "replaces": "shadow.submit",
+      "schema": {
+        "params": {
+          "$ref": "urn:swarm-kernel:0.2:shadow#/$defs/shadow.submit.params"
+        },
+        "result": {
+          "$ref": "urn:swarm-kernel:0.2:shadow#/$defs/shadow.submit.result"
+        }
+      }
+    },
+    "paseo.shadow.gap": {
+      "since": "0.4",
+      "roles": [
+        "observer"
+      ],
+      "replaces": "shadow.gap",
+      "schema": {
+        "params": {
+          "$ref": "urn:swarm-kernel:0.2:shadow#/$defs/shadow.gap.params"
+        },
+        "result": {
+          "$ref": "urn:swarm-kernel:0.2:shadow#/$defs/shadow.gap.result"
+        }
+      }
+    },
+    "paseo.shadow.report": {
+      "since": "0.4",
+      "roles": [
+        "operator"
+      ],
+      "replaces": "shadow.report",
+      "schema": {
+        "params": {
+          "$ref": "urn:swarm-kernel:0.2:shadow#/$defs/shadow.report.params"
+        },
+        "result": {
+          "$ref": "urn:swarm-kernel:0.2:shadow#/$defs/shadow.report.result"
+        }
+      }
+    },
+    "paseo.shadow.stages": {
+      "since": "0.4",
+      "roles": [
+        "operator"
+      ],
+      "replaces": "shadow.stages",
+      "schema": {
+        "params": {
+          "$ref": "urn:swarm-kernel:0.2:shadow#/$defs/shadow.stages.params"
+        },
+        "result": {
+          "$ref": "urn:swarm-kernel:0.2:shadow#/$defs/shadow.stages.result"
+        }
+      }
+    },
+    "paseo.shadow.windows": {
+      "since": "0.4",
+      "roles": [
+        "operator"
+      ],
+      "replaces": "shadow.windows",
+      "schema": {
+        "params": {
+          "$ref": "urn:swarm-kernel:0.2:shadow#/$defs/shadow.windows.params"
+        },
+        "result": {
+          "$ref": "urn:swarm-kernel:0.2:shadow#/$defs/shadow.windows.result"
+        }
+      }
+    }
+  },
+  "x-removed": {
+    "swarm.reconcile": "SPEC §15.12: removed in 0.4, not moved."
+  }
+}

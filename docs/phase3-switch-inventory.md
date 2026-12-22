@@ -18,7 +18,7 @@ idempotency and recovery. These are design inputs. Nothing here implies a
 new method already exists, or settles a human decision.
 [Existing methods](../protocol/SPEC.md#7-methods-01) ·
 [Member-lifecycle draft and Lead rulings](phase3-member-lifecycle.md#8-lead-rulings-on-7-2026-12-09) ·
-[SessionDriver ADR](../../.forge/adr/261208-034152-kernel-session-driver-project-and-operations.md#1-会话驱动接口sessiondriver)
+[SessionDriver ADR](https://github.com/Shaun-Z/paseo-agent-swarm/blob/main/.forge/adr/261208-034152-kernel-session-driver-project-and-operations.md#1-会话驱动接口sessiondriver)
 
 ## Messaging and delivery
 
@@ -272,7 +272,7 @@ no authority.
    each Shadow expected-difference code for this Swarm. If downgrade is
    approved as an outage escape hatch, the ADR still needs to identify
    what can prove kernel arrest and authorize the fence when the kernel
-   itself cannot answer. [Phase-3 ADR draft §6, §10](../../.forge/adr/261209-140000-kernel-phase3-kernel-primary.md) ·
+   itself cannot answer. [Phase-3 ADR draft §6, §10](https://github.com/Shaun-Z/paseo-agent-swarm/blob/main/.forge/adr/261209-140000-kernel-phase3-kernel-primary.md) ·
    [ATK-026](threat-model.md#atk-026-switch-point-double-delivery-or-loss-in-flight-work-and-rollback) ·
    [ATK-028](threat-model.md#atk-028-switch-fence-proof-and-rollback-replay)
 3. **Visibility and outages.** Show mode, transition/revision, old work

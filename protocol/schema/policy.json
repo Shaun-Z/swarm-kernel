@@ -3,6 +3,473 @@
   "$id": "urn:swarm-kernel:0.1:policy",
   "title": "Swarm Kernel Protocol 0.1 — swarm registration and policy snapshots (SPEC §7; ADR 034149 §3)",
   "$defs": {
+    "grant_v0_4": {
+      "x-since": "0.4",
+      "description": "0.4 grant (SPEC §15.6): core capabilities plus namespaced extension capabilities. Absent grants = default rules, which never imply swarm.spawn, swarm.terminate or any extension capability.",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "capability": {
+              "enum": [
+                "shell",
+                "web.search",
+                "swarm.spawn",
+                "swarm.terminate"
+              ]
+            }
+          },
+          "required": [
+            "capability"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "capability": {
+              "enum": [
+                "files.read",
+                "files.write",
+                "web.fetch"
+              ]
+            },
+            "scope": {
+              "$ref": "#/$defs/string_scope"
+            }
+          },
+          "required": [
+            "capability"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "capability": {
+              "const": "team.message"
+            },
+            "scope": {
+              "oneOf": [
+                {
+                  "const": "*"
+                },
+                {
+                  "type": "array",
+                  "items": {
+                    "$ref": "urn:swarm-kernel:0.1:common#/$defs/member_id"
+                  },
+                  "minItems": 1,
+                  "maxItems": 256,
+                  "uniqueItems": true
+                }
+              ]
+            }
+          },
+          "required": [
+            "capability"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "capability": {
+              "$ref": "urn:swarm-kernel:0.1:common#/$defs/extension_capability"
+            },
+            "scope": {
+              "$ref": "#/$defs/string_scope"
+            }
+          },
+          "required": [
+            "capability"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "role_v0_4": {
+      "x-since": "0.4",
+      "type": "object",
+      "properties": {
+        "role_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/role_id"
+        },
+        "grants": {
+          "description": "Absent = default rules; [] = no grants.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/grant_v0_4"
+          },
+          "maxItems": 32
+        }
+      },
+      "required": [
+        "role_id"
+      ],
+      "additionalProperties": false
+    },
+    "member_v0_4": {
+      "x-since": "0.4",
+      "type": "object",
+      "properties": {
+        "member_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/member_id"
+        },
+        "role_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/role_id"
+        },
+        "pool": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/pool_id"
+        },
+        "parent_member_id": {
+          "description": "Extension (native) policies only; refused on kernel-authority Swarms (SPEC §14.5, §15.6).",
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/member_id"
+        }
+      },
+      "required": [
+        "member_id",
+        "role_id"
+      ],
+      "additionalProperties": false
+    },
+    "spawn_policy_v0_4": {
+      "x-since": "0.4",
+      "description": "As spawn_policy with allowed_pools in place of allowed_providers; reason provider becomes pool (SPEC §15.6).",
+      "type": "object",
+      "properties": {
+        "auto_approve": {
+          "type": "boolean"
+        },
+        "max_generated_members": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 256
+        },
+        "max_depth": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 16
+        },
+        "allowed_pools": {
+          "type": "array",
+          "items": {
+            "$ref": "urn:swarm-kernel:0.1:common#/$defs/pool_id"
+          },
+          "maxItems": 64,
+          "uniqueItems": true
+        },
+        "rate": {
+          "type": "object",
+          "properties": {
+            "window_minutes": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 1440
+            },
+            "max_spawns": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 1000
+            }
+          },
+          "required": [
+            "window_minutes",
+            "max_spawns"
+          ],
+          "additionalProperties": false
+        },
+        "out_of_policy": {
+          "enum": [
+            "refuse",
+            "propose"
+          ]
+        }
+      },
+      "required": [
+        "auto_approve",
+        "max_generated_members",
+        "max_depth",
+        "allowed_pools"
+      ],
+      "additionalProperties": false
+    },
+    "policy_v0_4": {
+      "x-since": "0.4",
+      "description": "Policy format 2 (SPEC §15.6). 0.4 refuses format 1.",
+      "type": "object",
+      "properties": {
+        "format": {
+          "const": 2
+        },
+        "orchestrator_member_id": {
+          "description": "Optional; display only, no rule reads it (SPEC §15.6).",
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/member_id"
+        },
+        "contact_members": {
+          "description": "Members every generated member may message under the topology exception (SPEC §15.6).",
+          "type": "array",
+          "items": {
+            "$ref": "urn:swarm-kernel:0.1:common#/$defs/member_id"
+          },
+          "maxItems": 16,
+          "uniqueItems": true
+        },
+        "roles": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/role_v0_4"
+          },
+          "minItems": 1,
+          "maxItems": 256
+        },
+        "members": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/member_v0_4"
+          },
+          "minItems": 1,
+          "maxItems": 256
+        },
+        "concurrency": {
+          "type": "object",
+          "properties": {
+            "pools": {
+              "type": "object",
+              "propertyNames": {
+                "$ref": "urn:swarm-kernel:0.1:common#/$defs/pool_id"
+              },
+              "additionalProperties": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 1024
+              },
+              "maxProperties": 64
+            },
+            "expiry_minutes": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 10080
+            }
+          },
+          "required": [
+            "pools",
+            "expiry_minutes"
+          ],
+          "additionalProperties": false
+        },
+        "spawn_policy": {
+          "$ref": "#/$defs/spawn_policy_v0_4"
+        }
+      },
+      "required": [
+        "format",
+        "roles",
+        "members",
+        "concurrency"
+      ],
+      "additionalProperties": false
+    },
+    "plan_entry_v0_4": {
+      "x-since": "0.4",
+      "description": "Core plan entry in 0.4; publication and workspace are extension fields (SPEC §15.8, §15.12).",
+      "type": "object",
+      "properties": {
+        "action": {
+          "enum": [
+            "create",
+            "reset",
+            "archive"
+          ]
+        },
+        "member_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/member_id"
+        },
+        "expected_session": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/session_ref"
+        },
+        "launch_digest": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/digest"
+        },
+        "prompt_digest": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/digest"
+        },
+        "binding_kind": {
+          "description": "create and reset: the kind of the new session (SPEC §15.8).",
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/binding_kind"
+        },
+        "replay_key": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/replay_key"
+        }
+      },
+      "required": [
+        "action",
+        "member_id",
+        "replay_key"
+      ],
+      "additionalProperties": false
+    },
+    "registration_v0_4": {
+      "x-since": "0.4",
+      "description": "swarm.create registration: the natural key (locator, team_id) plus a title and the Project location recorded as data (SPEC §15.5).",
+      "type": "object",
+      "properties": {
+        "locator": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/locator"
+        },
+        "team_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/team_id"
+        },
+        "title": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/thread_title"
+        },
+        "placement": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/placement_ref"
+        }
+      },
+      "required": [
+        "locator",
+        "team_id"
+      ],
+      "additionalProperties": false
+    },
+    "swarm_definition": {
+      "x-since": "0.4",
+      "description": "The harness-neutral Swarm definition a human writes and the operator CLI reads (SPEC §15.5).",
+      "type": "object",
+      "properties": {
+        "registration": {
+          "$ref": "#/$defs/registration_v0_4"
+        },
+        "policy": {
+          "$ref": "#/$defs/policy_v0_4"
+        },
+        "plan": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/plan_entry_v0_4"
+          },
+          "maxItems": 512
+        }
+      },
+      "required": [
+        "registration",
+        "policy"
+      ],
+      "additionalProperties": false
+    },
+    "swarm.create.params": {
+      "x-since": "0.4",
+      "type": "object",
+      "properties": {
+        "operation_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/operation_id"
+        },
+        "registration": {
+          "$ref": "#/$defs/registration_v0_4"
+        },
+        "policy": {
+          "$ref": "#/$defs/policy_v0_4"
+        },
+        "plan": {
+          "description": "create entries only.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/plan_entry_v0_4"
+          },
+          "maxItems": 512
+        }
+      },
+      "required": [
+        "operation_id",
+        "registration",
+        "policy"
+      ],
+      "additionalProperties": false
+    },
+    "swarm.create.result": {
+      "x-since": "0.4",
+      "type": "object",
+      "properties": {
+        "project_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/project_id"
+        },
+        "swarm_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/swarm_id"
+        },
+        "policy_revision": {
+          "const": 1
+        },
+        "lineage_revision": {
+          "const": 0
+        },
+        "intents": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "member_id": {
+                "$ref": "urn:swarm-kernel:0.1:common#/$defs/member_id"
+              },
+              "intent_id": {
+                "$ref": "urn:swarm-kernel:0.1:common#/$defs/intent_id"
+              }
+            },
+            "required": [
+              "member_id",
+              "intent_id"
+            ],
+            "additionalProperties": false
+          },
+          "maxItems": 512
+        }
+      },
+      "required": [
+        "project_id",
+        "swarm_id",
+        "policy_revision",
+        "lineage_revision",
+        "intents"
+      ],
+      "additionalProperties": false
+    },
+    "policy.commit.params_v0_4": {
+      "x-since": "0.4",
+      "description": "As policy.commit with format 2; extension Swarms add publication/workspace through ext-paseo.json.",
+      "type": "object",
+      "properties": {
+        "swarm_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/swarm_id"
+        },
+        "expected_revision": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+        },
+        "digest": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/digest"
+        },
+        "policy": {
+          "$ref": "#/$defs/policy_v0_4"
+        },
+        "operation_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/operation_id"
+        },
+        "plan": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/plan_entry_v0_4"
+          },
+          "maxItems": 512
+        }
+      },
+      "required": [
+        "swarm_id",
+        "expected_revision",
+        "digest",
+        "policy",
+        "operation_id"
+      ],
+      "additionalProperties": false
+    },
     "grant": {
       "description": "The T1 vocabulary of ADR 261203-053435, mirroring shared/swarm-grants.ts. In 0.1 the kernel enforces only team.message; the others are carried for the record and for the driver.",
       "oneOf": [
@@ -323,6 +790,14 @@
       },
       "required": ["revision", "digest", "policy_digest", "policy", "committed_at_ms"],
       "additionalProperties": false
+    }
+  },
+  "x-methods": {
+    "swarm.create": {
+      "since": "0.4",
+      "roles": [
+        "operator"
+      ]
     }
   }
 }

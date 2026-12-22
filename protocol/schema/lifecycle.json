@@ -4,6 +4,199 @@
   "title": "Swarm Kernel Protocol 0.3 — lineage, member methods and lifecycle intents (SPEC §14.4–§14.8). DRAFT (P3-3); not normative until the Lead accepts it.",
   "description": "No view carries prompt text or launch details, only digests. Every object denies unknown members. `x-methods` lists each method's first protocol version and the roles that may call it; SPEC §14 is normative. member.terminate: scope one is a driver call, remove and stop_all are operator calls.",
   "$defs": {
+    "intent_v0_4": {
+      "x-since": "0.4",
+      "description": "Core intent in 0.4: kinds create/reset/archive/cleanup, opaque placement_ref, binding_kind, attach_epoch; extension kinds and fields are in ext-paseo.json (SPEC §15.8, §15.12).",
+      "type": "object",
+      "properties": {
+        "intent_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/intent_id"
+        },
+        "swarm_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/swarm_id"
+        },
+        "kind": {
+          "$ref": "#/$defs/intent_kind_v0_4"
+        },
+        "member_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/member_id"
+        },
+        "generation": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "origin": {
+          "enum": [
+            "spawn",
+            "approve",
+            "apply",
+            "restore",
+            "reset",
+            "placement",
+            "terminate",
+            "remove",
+            "stop_all",
+            "parent_removed",
+            "never_bound",
+            "superseded"
+          ]
+        },
+        "expected_session": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/session_ref"
+        },
+        "binding": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/driver_binding_v0_4"
+        },
+        "launch_digest": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/digest"
+        },
+        "prompt_digest": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/digest"
+        },
+        "placement": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/placement_ref"
+        },
+        "depends_on": {
+          "type": "array",
+          "items": {
+            "$ref": "urn:swarm-kernel:0.1:common#/$defs/intent_id"
+          },
+          "maxItems": 2,
+          "uniqueItems": true
+        },
+        "replay_key": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/replay_key"
+        },
+        "state": {
+          "$ref": "#/$defs/intent_state"
+        },
+        "lease_epoch": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+        },
+        "outcome_unknown": {
+          "type": "boolean"
+        },
+        "issued_at_ms": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/timestamp_ms"
+        },
+        "expires_at_ms": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/timestamp_ms"
+        },
+        "settled_at_ms": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/timestamp_ms"
+        },
+        "reason": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/settlement_reason"
+        },
+        "binding_kind": {
+          "description": "create and reset: the kind of the new session; leased only to attachments that declared it (SPEC §15.8).",
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/binding_kind"
+        },
+        "attach_epoch": {
+          "description": "Present while leased: the attachment the lease was issued to (SPEC §15.4).",
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+        }
+      },
+      "required": [
+        "intent_id",
+        "swarm_id",
+        "kind",
+        "origin",
+        "replay_key",
+        "state",
+        "lease_epoch",
+        "outcome_unknown",
+        "issued_at_ms",
+        "expires_at_ms"
+      ],
+      "additionalProperties": false
+    },
+    "driver.intents.result_v0_4": {
+      "x-since": "0.4",
+      "type": "object",
+      "properties": {
+        "intents": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/intent_v0_4"
+          },
+          "maxItems": 64
+        }
+      },
+      "required": [
+        "intents"
+      ],
+      "additionalProperties": false
+    },
+    "intent_kind_v0_4": {
+      "x-since": "0.4",
+      "description": "Core intent kinds; rebind, publish and workspace are extension kinds (SPEC §15.8, §15.12).",
+      "enum": [
+        "create",
+        "reset",
+        "archive",
+        "cleanup"
+      ]
+    },
+    "member.spawn.params_v0_4": {
+      "x-since": "0.4",
+      "description": "member.spawn with pool in place of provider and the child's binding_kind (SPEC §15.8).",
+      "type": "object",
+      "properties": {
+        "swarm_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/swarm_id"
+        },
+        "parent": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/session_ref"
+        },
+        "member_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/member_id"
+        },
+        "pool": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/pool_id"
+        },
+        "binding_kind": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/binding_kind"
+        },
+        "grants": {
+          "type": "array",
+          "items": {
+            "$ref": "urn:swarm-kernel:0.1:policy#/$defs/grant_v0_4"
+          },
+          "maxItems": 32
+        },
+        "request_digest": {
+          "description": "SHA-256 of the spawner's full spawn request; opaque.",
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/digest"
+        },
+        "launch_digest": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/digest"
+        },
+        "prompt_digest": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/digest"
+        },
+        "replay_key": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/replay_key"
+        },
+        "operation_id": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/operation_id"
+        }
+      },
+      "required": [
+        "swarm_id",
+        "parent",
+        "member_id",
+        "binding_kind",
+        "grants",
+        "request_digest",
+        "launch_digest",
+        "prompt_digest",
+        "replay_key",
+        "operation_id"
+      ],
+      "additionalProperties": false
+    },
     "intent_kind": {
       "enum": [
         "create",
