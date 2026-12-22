@@ -636,6 +636,9 @@ pub(crate) fn commit_in(
     if let Some(session) = &w.session {
         bind_session_in(tx, faults, session, w.at)?;
     }
+    if let Some(new) = &w.credential {
+        crate::credential::issue_in(tx, new, w.at)?;
+    }
     if let Some(policy) = &w.policy {
         let by = w
             .operation

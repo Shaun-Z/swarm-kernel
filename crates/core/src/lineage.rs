@@ -698,6 +698,10 @@ pub struct LifecycleWrite {
     /// A `session.bind` completing an intent: the epoch must be the member's latest
     /// epoch + 1 (1 if none).
     pub session: Option<crate::traits::SessionRecord>,
+    /// The first credential of `session` (`session.open`, SPEC §15.4), stored right
+    /// after it under the rules of `CredentialStore::issue_credential`. Its own
+    /// `operation` is unused: the write has one.
+    pub credential: Option<Box<crate::credential::NewCredential>>,
     /// Sessions that end without a new bind (SPEC §15.4), each a compare-and-set:
     /// the named session is its member's latest and has not ended. Applied before
     /// `session`.
@@ -735,6 +739,7 @@ impl LifecycleWrite {
             intents: Vec::new(),
             deliveries: Vec::new(),
             session: None,
+            credential: None,
             ended_sessions: Vec::new(),
             policy: None,
             keep_policy_committer: false,

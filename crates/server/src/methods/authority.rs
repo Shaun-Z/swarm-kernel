@@ -193,14 +193,15 @@ fn is_driver_feed_read(params: &Params) -> bool {
 
 /// Methods accepted on a `kernel` Swarm only from its attached connection, among
 /// those that name their Swarm (SPEC §14.2).
-fn is_attached_only(params: &Params) -> bool {
+fn is_attached_only(caller: &Caller, params: &Params) -> bool {
     match params {
         Params::SessionBind(_)
         | Params::MessageSend(_)
         | Params::MemberSpawn(_)
         | Params::DriverIntents(_)
-        | Params::DriverAvailability(_)
-        | Params::SessionEnd(_) => true,
+        | Params::DriverAvailability(_) => true,
+        // An operator ends its pull-only sessions without an attachment (§15.4).
+        Params::SessionEnd(_) => caller.driver_id().is_some(),
         Params::MemberTerminate(p) => p.scope.0 == TerminateScope::One,
         Params::MessageGet(p) => p.viewer.is_some(),
         Params::MessageList(p) => p.viewer.is_some(),
@@ -505,7 +506,7 @@ impl<S: Store> Service<S> {
             {
                 return Err(refused(Reason::NotNative));
             }
-            if record.is_kernel() && is_attached_only(params) {
+            if record.is_kernel() && is_attached_only(caller, params) {
                 self.check_attached(caller, &record)?;
             }
         }

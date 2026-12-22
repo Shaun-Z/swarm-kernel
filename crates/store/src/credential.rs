@@ -309,7 +309,11 @@ fn count(c: &Connection, filter: &str, key: &str, now: WallMs) -> Result<u64, St
     uint(n)
 }
 
-fn issue_in(tx: &Connection, new: &NewCredential, now: WallMs) -> Result<(), StoreError> {
+pub(crate) fn issue_in(
+    tx: &Connection,
+    new: &NewCredential,
+    now: WallMs,
+) -> Result<(), StoreError> {
     let c = &new.credential;
     if c.state != CredentialState::Live || c.expires_at.0 <= c.issued_at.0 {
         return Err(StoreError::Conflict);

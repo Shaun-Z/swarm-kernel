@@ -14,6 +14,7 @@ mod lifecycle;
 mod manifest;
 mod messages;
 pub(crate) mod offline;
+mod open;
 pub(crate) mod operator;
 pub(crate) mod page;
 mod sessions;

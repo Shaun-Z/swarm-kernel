@@ -47,7 +47,7 @@ use swarm_kernel_proto::wire::{
 };
 
 use super::Outcome;
-use super::intents::{Spec, archiving, bump, intent_kind, pin, settle, upsert};
+use super::intents::{archiving, bump, intent_kind, pin, settle, upsert};
 use super::page::{PageBudget, encoded_len};
 use crate::caller::Caller;
 use crate::cursor;
@@ -1031,20 +1031,11 @@ impl<S: Store> Service<S> {
             if let Some(session) = sessions.iter().find(|s| s.member == *id && members.owns(s)) {
                 self.end_session(write, session, SessionEndReason::Terminated, None, &mut seq)?;
                 let pin = pin(session);
-                if !archiving(write, &intents, pin) {
-                    let key = ReplayKey::parse(&format!(
-                        "kernel-archive:{}:{}",
-                        session.session_id,
-                        session.epoch.get()
-                    ))
-                    .map_err(internal)?;
-                    let mut spec = Spec::new(IntentKind::Archive, origin, key);
-                    spec.member = Some(id.clone());
-                    spec.generation = Some(m.generation);
-                    spec.expected_session = Some(pin);
-                    spec.binding = Some(session.binding.clone());
-                    spec.exempt = true;
-                    let archive = self.issue(spec, swarm, bump(&mut seq)?, now)?;
+                // Nothing native exists behind a pull-only session (§15.4).
+                if session.owner.driver().is_some() && !archiving(write, &intents, pin) {
+                    let generation = Some(m.generation);
+                    let archive =
+                        self.archive_of(session, generation, origin, bump(&mut seq)?, now)?;
                     settled.intents.push(archive.intent_id);
                     write.intents.push(IntentUpsert {
                         intent: archive,
@@ -1735,19 +1726,13 @@ impl<S: Store> Service<S> {
                 let old_pin = pin(prev);
                 let stored = self.store.open_intents(&swarm)?;
                 if !archiving(&write, &stored, old_pin) {
-                    let key = ReplayKey::parse(&format!(
-                        "kernel-archive:{}:{}",
-                        prev.session_id,
-                        prev.epoch.get()
-                    ))
-                    .map_err(internal)?;
-                    let mut spec = Spec::new(IntentKind::Archive, IntentOrigin::Superseded, key);
-                    spec.member = Some(member.clone());
-                    spec.generation = lineage.as_ref().map(|m| m.generation);
-                    spec.expected_session = Some(old_pin);
-                    spec.binding = Some(prev.binding.clone());
-                    spec.exempt = true;
-                    let archive = self.issue(spec, swarm, bump(&mut seq)?, now)?;
+                    let archive = self.archive_of(
+                        prev,
+                        lineage.as_ref().map(|m| m.generation),
+                        IntentOrigin::Superseded,
+                        bump(&mut seq)?,
+                        now,
+                    )?;
                     write.audit.push(audit(
                         "intent.issued",
                         format!(

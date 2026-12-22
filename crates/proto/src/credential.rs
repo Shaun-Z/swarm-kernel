@@ -17,6 +17,94 @@ use crate::wire::{GrantWire, Limits, MessageIdWire, MessageSendParams, SessionRe
 /// At most this many entries in a ceiling (`credential.json` `ceiling.maxItems`).
 pub const MAX_CEILING: usize = 32;
 
+/// `session.open.params` (SPEC §15.4 "Pull-only sessions").
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionOpenParams {
+    pub swarm_id: Str<SwarmId>,
+    pub member_id: Str<MemberId>,
+    /// Required: `null` says that the member has no current session.
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub expected_session: Option<SessionRef>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub credential: Option<OpenCredential>,
+    pub operation_id: Str<OperationId>,
+}
+
+/// The first credential of the session a `session.open` makes.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OpenCredential {
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub ceiling: Option<Vec<GrantWire>>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub ttl_ms: Option<Uint53>,
+}
+
+impl Limits for SessionOpenParams {
+    fn within_limits(&self) -> bool {
+        self.credential
+            .as_ref()
+            .is_none_or(|c| credential_limits(c.ceiling.as_deref(), c.ttl_ms))
+    }
+}
+
+/// `session.open.result`: a fresh call that asked for a credential carries the
+/// `token`; its replay carries `credential_withheld: true` instead.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionOpenResult {
+    pub session: SessionRef,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub revoked: Option<SessionRef>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub credential_id: Option<Str<CredentialId>>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub token: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub expires_at_ms: Option<Uint53>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub credential_withheld: Option<Withheld>,
+}
+
+/// `ceiling` at most 32 entries; `ttl_ms` within 60,000–604,800,000.
+fn credential_limits(ceiling: Option<&[GrantWire]>, ttl_ms: Option<Uint53>) -> bool {
+    ceiling.is_none_or(|c| c.len() <= MAX_CEILING)
+        && ttl_ms.is_none_or(|t| (TTL_MIN_MS..=TTL_MAX_MS).contains(&t.get()))
+}
+
 /// `session.credential.issue.params`. `operation_id` is required on an operator
 /// call and refused on a driver call; the service checks that (SPEC §15.3 check 1).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -45,12 +133,8 @@ pub struct SessionCredentialIssueParams {
 }
 
 impl Limits for SessionCredentialIssueParams {
-    /// `ceiling` at most 32 entries; `ttl_ms` within 60,000–604,800,000.
     fn within_limits(&self) -> bool {
-        self.ceiling.as_ref().is_none_or(|c| c.len() <= MAX_CEILING)
-            && self
-                .ttl_ms
-                .is_none_or(|t| (TTL_MIN_MS..=TTL_MAX_MS).contains(&t.get()))
+        credential_limits(self.ceiling.as_deref(), self.ttl_ms)
     }
 }
 

@@ -593,6 +593,7 @@ impl<S: Store> Service<S> {
             Params::DriverAttach(p) => self.driver_attach(caller, p),
             Params::DriverDetach(p) => self.driver_detach(caller, p),
             Params::SessionEnd(p) => self.session_end(caller, p),
+            Params::SessionOpen(p) => self.session_open(caller, *p),
             Params::SessionCredentialIssue(p) => self.session_credential_issue(caller, *p),
             Params::SessionCredentialRevoke(p) => self.session_credential_revoke(caller, p),
             Params::MemberSpawn(p) => self.member_spawn(caller, *p),

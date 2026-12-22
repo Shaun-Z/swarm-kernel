@@ -1459,7 +1459,7 @@ fn current_session_of(
 /// invariant: a row not marked replaced is its member's latest (Lead #168).
 fn open_sessions_in(
     c: &Connection,
-    driver: &swarm_kernel_core::ids::DriverId,
+    owner: &SessionOwner,
 ) -> Result<Vec<SessionRecord>, StoreError> {
     let mut stmt = c
         .prepare(&format!(
@@ -1471,7 +1471,7 @@ fn open_sessions_in(
         ))
         .map_err(|e| sql_err(&e))?;
     let rows = stmt
-        .query_map([driver.to_string()], session_record)
+        .query_map([owner.to_string()], session_record)
         .map_err(|e| sql_err(&e))?
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| sql_err(&e))?;
@@ -1709,11 +1709,11 @@ impl ControlStore for SqliteStore {
         Ok(row)
     }
 
-    fn open_sessions_of(
+    fn open_sessions_owned_by(
         &self,
-        driver: &swarm_kernel_core::ids::DriverId,
+        owner: &SessionOwner,
     ) -> Result<Vec<SessionRecord>, StoreError> {
-        let rows = self.read(|c| open_sessions_in(c, driver))?;
+        let rows = self.read(|c| open_sessions_in(c, owner))?;
         self.count_rows(rows.len());
         Ok(rows)
     }
@@ -2451,8 +2451,13 @@ impl PrincipalStore for SqliteStore {
             for swarm in &swarms {
                 credential::settle_revoked_in(tx, swarm, at)?;
             }
-            for d in &drivers {
-                if !open_sessions_in(tx, d)?.is_empty() {
+            let operator = match id {
+                PrincipalRef::Operator(o) => Some(SessionOwner::Operator(*o)),
+                _ => None,
+            };
+            let owners = drivers.iter().map(|d| SessionOwner::Driver(*d));
+            for owner in owners.chain(operator) {
+                if !open_sessions_in(tx, &owner)?.is_empty() {
                     return Err(StoreError::Conflict);
                 }
             }

@@ -539,14 +539,21 @@ pub trait ControlStore {
         swarm: &SwarmId,
         member: &MemberId,
     ) -> Result<Option<SessionRecord>, StoreError>;
-    /// The current sessions `driver` owns, in every Swarm: each member's latest
-    /// session that has not ended, bound by `driver` (SPEC §15.4 "Revoking a driver
-    /// principal"). Only driver-principal revocation (`Service::revoke_principal`)
+    /// The current sessions `owner` owns, in every Swarm: each member's latest
+    /// session that has not ended (SPEC §15.4 "Revoking a driver principal", and an
+    /// operator's pull-only sessions). Only principal revocation (`Service::revoke_principal`)
     /// may call it: it is the one exception to the no-whole-Swarm-session-read rule
     /// (P3-10b3, Lead #1546; approved Lead #186), because revocation is an operator
     /// act that must end every session the principal owns in its transaction. It is
     /// bounded by those sessions; the partial index `sessions_open_by_driver` serves it.
-    fn open_sessions_of(&self, driver: &DriverId) -> Result<Vec<SessionRecord>, StoreError>;
+    fn open_sessions_owned_by(
+        &self,
+        owner: &crate::binding::SessionOwner,
+    ) -> Result<Vec<SessionRecord>, StoreError>;
+    /// [`Self::open_sessions_owned_by`] for a driver.
+    fn open_sessions_of(&self, driver: &DriverId) -> Result<Vec<SessionRecord>, StoreError> {
+        self.open_sessions_owned_by(&crate::binding::SessionOwner::Driver(*driver))
+    }
     // There is no whole-Swarm session read: sessions are kept per member ever bound,
     // so every read names its member or session (P3-10b3, Lead ruling #1546).
     /// Compare-and-set: `session.epoch` must be the member's latest epoch + 1 (1 if
@@ -821,8 +828,8 @@ pub trait PrincipalStore {
     /// (one lifecycle write per Swarm, built by the service: the session ends, the
     /// stale resets and the strands) are committed as [`LifecycleStore::commit_lifecycle`]
     /// would; one marked `sessions_only` applies its session ends and audit alone.
-    /// Afterwards no revoked driver may own an open session
-    /// ([`ControlStore::open_sessions_of`]); otherwise nothing is committed and the
+    /// Afterwards no revoked principal may own an open session
+    /// ([`ControlStore::open_sessions_owned_by`]); otherwise nothing is committed and the
     /// result is `Conflict`, and the caller builds `endings` again.
     ///
     /// [`LifecycleStore::commit_lifecycle`]: crate::lineage::LifecycleStore::commit_lifecycle

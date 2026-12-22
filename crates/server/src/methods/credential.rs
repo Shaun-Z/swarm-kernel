@@ -10,8 +10,11 @@ use swarm_kernel_core::credential::{
 };
 use swarm_kernel_core::error::{KernelError, Reason};
 use swarm_kernel_core::ids::{CredentialId, MemberId, SwarmId};
+use swarm_kernel_core::lineage::{Effective, LineageState};
 use swarm_kernel_core::policy::Grant;
-use swarm_kernel_core::traits::{MonoMs, PrincipalRef, SessionRecord, StoreError, WallMs};
+use swarm_kernel_core::traits::{
+    MonoMs, PrincipalRef, ReliedSession, SessionRecord, StoreError, WallMs,
+};
 use swarm_kernel_proto::b64;
 use swarm_kernel_proto::credential::{
     SessionCredentialIssueParams, SessionCredentialIssueResult, SessionCredentialRevokeParams,
@@ -45,6 +48,38 @@ fn ceiling_text(ceiling: Option<&[GrantWire]>) -> Result<String, KernelError> {
     }
 }
 
+/// The entries as grants, each part of the policy's format (SPEC §15.7).
+fn ceiling_grants(members: &Members, entries: &[GrantWire]) -> Result<Vec<Grant>, KernelError> {
+    let format = members.policy.format();
+    if !entries.iter().all(|g| g.in_format(format)) {
+        return Err(invalid(
+            "a ceiling entry is not part of the policy's format",
+        ));
+    }
+    entries
+        .iter()
+        .map(grant_to_core)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| invalid("a ceiling entry is not a valid grant"))
+}
+
+/// What a new credential is drawn from.
+pub(super) struct Issuing<'a> {
+    pub caller: &'a Caller,
+    pub session: &'a SessionRecord,
+    pub ceiling: Option<&'a [GrantWire]>,
+    pub ttl: u64,
+    pub now: WallMs,
+}
+
+/// A drawn credential. `token` goes into the one fresh result and nowhere else.
+pub(super) struct Issued {
+    pub id: Str<CredentialId>,
+    pub token: String,
+    pub expires_at_ms: Uint53,
+    pub new: NewCredential,
+}
+
 impl<S: Store> Service<S> {
     /// SPEC §15.3 checks 1–2 of `session.credential.issue`, before the replay and
     /// the gate: the shape (`operation_id` exactly on an operator call) and the
@@ -54,8 +89,20 @@ impl<S: Store> Service<S> {
         caller: &Caller,
         params: &Params,
     ) -> Result<(), KernelError> {
-        let Params::SessionCredentialIssue(p) = params else {
-            return Ok(());
+        let p = match params {
+            Params::SessionCredentialIssue(p) => p,
+            // `session.open` is gated in the same order (SPEC §15.3, R2 item 7).
+            Params::SessionOpen(p) => {
+                self.in_scope(caller, &p.swarm_id.0)?;
+                // A registered Swarm needs the `ext.paseo` echo, which no connection has
+                // before H1-6. Refused here, so that no grant is spent on it (Lead #395).
+                return if self.authority_of(&p.swarm_id.0)?.is_created() {
+                    Ok(())
+                } else {
+                    Err(KernelError::Forbidden)
+                };
+            }
+            _ => return Ok(()),
         };
         let operator = matches!(caller.principal, PrincipalRef::Operator(_));
         if operator != p.operation_id.is_some() {
@@ -107,16 +154,17 @@ impl<S: Store> Service<S> {
         // 9 (counted again by the store, inside the write) and 10, then the write.
         let now = self.now();
         let ttl = p.ttl_ms.map_or(TTL_DEFAULT_MS, Uint53::get);
-        let expires_at = WallMs(now.0.checked_add(ttl).ok_or(KernelError::Internal)?);
-        let credential_id = CredentialId::generate(self.random.as_ref()).map_err(random_error)?;
-        let mut token = [0u8; 32];
-        self.random.fill(&mut token).map_err(random_error)?;
-        let hash = token_hash(&token);
-        let expires_at_ms = Uint53::try_from(expires_at.0).map_err(|_| KernelError::Internal)?;
+        let issued = self.new_credential(&Issuing {
+            caller,
+            session: &session,
+            ceiling,
+            ttl,
+            now,
+        })?;
         let fresh = SessionCredentialIssueResult {
-            credential_id: Str(credential_id),
-            token: Some(b64::encode(&token)),
-            expires_at_ms,
+            credential_id: issued.id,
+            token: Some(issued.token),
+            expires_at_ms: issued.expires_at_ms,
             ceiling: p.ceiling.clone(),
             credential_withheld: None,
         };
@@ -137,35 +185,9 @@ impl<S: Store> Service<S> {
             }
             None => None,
         };
-        let ceiling_bytes = match &p.ceiling {
-            Some(c) => Some(serde_json::to_vec(c).map_err(|_| KernelError::Internal)?),
-            None => None,
-        };
-        let detail = format!(
-            "credential {credential_id} member {} session {}/{} issued_by {} ttl_ms {ttl} expires_at_ms {} ceiling {}",
-            session.member,
-            session.session_id,
-            session.epoch.get(),
-            Self::who(caller),
-            expires_at.0,
-            ceiling_text(ceiling)?,
-        );
         let new = NewCredential {
-            credential: Credential {
-                credential_id,
-                swarm,
-                member: session.member.clone(),
-                session: session.session_id,
-                epoch: session.epoch,
-                ceiling: ceiling_bytes,
-                issued_by: caller.principal,
-                issued_at: now,
-                expires_at,
-                state: CredentialState::Live,
-            },
-            token_hash: hash,
-            audit: audit("credential.issued", detail),
             operation,
+            ..issued.new
         };
         match self.store.issue_credential(new, now) {
             Ok(()) => {}
@@ -197,6 +219,51 @@ impl<S: Store> Service<S> {
         }
         self.committed()?;
         Ok((to_object(&fresh)?, Vec::new()))
+    }
+
+    /// Draws a credential for `session` with a fresh token. Nothing is stored yet.
+    pub(super) fn new_credential(&self, i: &Issuing<'_>) -> Result<Issued, KernelError> {
+        let expires_at = WallMs(i.now.0.checked_add(i.ttl).ok_or(KernelError::Internal)?);
+        let credential_id = CredentialId::generate(self.random.as_ref()).map_err(random_error)?;
+        let mut token = [0u8; 32];
+        self.random.fill(&mut token).map_err(random_error)?;
+        let ceiling = i
+            .ceiling
+            .map(serde_json::to_vec)
+            .transpose()
+            .map_err(|_| KernelError::Internal)?;
+        let detail = format!(
+            "credential {credential_id} member {} session {}/{} issued_by {} ttl_ms {} expires_at_ms {} ceiling {}",
+            i.session.member,
+            i.session.session_id,
+            i.session.epoch.get(),
+            Self::who(i.caller),
+            i.ttl,
+            expires_at.0,
+            ceiling_text(i.ceiling)?,
+        );
+        Ok(Issued {
+            id: Str(credential_id),
+            token: b64::encode(&token),
+            expires_at_ms: Uint53::try_from(expires_at.0).map_err(|_| KernelError::Internal)?,
+            new: NewCredential {
+                credential: Credential {
+                    credential_id,
+                    swarm: i.session.swarm,
+                    member: i.session.member.clone(),
+                    session: i.session.session_id,
+                    epoch: i.session.epoch,
+                    ceiling,
+                    issued_by: i.caller.principal,
+                    issued_at: i.now,
+                    expires_at,
+                    state: CredentialState::Live,
+                },
+                token_hash: token_hash(&token),
+                audit: audit("credential.issued", detail),
+                operation: None,
+            },
+        })
     }
 
     /// SPEC §15.3 check 6: the named session, bound in `swarm` and current. A driver
@@ -240,23 +307,36 @@ impl<S: Store> Service<S> {
         member: &MemberId,
         entries: &[GrantWire],
     ) -> Result<(), KernelError> {
-        let format = members.policy.format();
-        if !entries.iter().all(|g| g.in_format(format)) {
-            return Err(invalid(
-                "a ceiling entry is not part of the policy's format",
-            ));
-        }
-        let grants: Vec<Grant> = entries
-            .iter()
-            .map(grant_to_core)
-            .collect::<Result<_, _>>()
-            .map_err(|_| invalid("a ceiling entry is not a valid grant"))?;
+        let grants = ceiling_grants(members, entries)?;
         let live = self.live(swarm)?;
         match ceiling_delegable(&members.effective(), &live, member, &grants) {
             Decision::Allow => {
                 self.rely_on(&live, member);
                 Ok(())
             }
+            Decision::Deny(_) => Err(refused(Reason::CeilingExceeds)),
+        }
+    }
+
+    /// [`Self::check_ceiling`] for the session that `session.open` is about to make:
+    /// `member` counts as live, and as `active` if it is `admitted`. Returns the
+    /// sessions the decision relied on.
+    pub(super) fn open_ceiling(
+        &mut self,
+        members: &Members,
+        swarm: &SwarmId,
+        member: &MemberId,
+        entries: &[GrantWire],
+    ) -> Result<Vec<ReliedSession>, KernelError> {
+        let grants = ceiling_grants(members, entries)?;
+        let live = self.live(swarm)?.assuming(member);
+        let mut lineage = members.entries.clone();
+        if let Some(e) = lineage.get_mut(member) {
+            e.state = LineageState::Active;
+        }
+        let after = Effective::new(&members.policy, lineage);
+        match ceiling_delegable(&after, &live, member, &grants) {
+            Decision::Allow => Ok(live.relied()),
             Decision::Deny(_) => Err(refused(Reason::CeilingExceeds)),
         }
     }

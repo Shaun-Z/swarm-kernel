@@ -42,9 +42,12 @@
 //!
 //! `input.steps` run in order; each is one of:
 //!
-//! - a request `{name, method, params, caller | caller_role, connection?, version?,
-//!   fail_point?, advance_ms?}`. `params.use_cursor_from: "<step>"` takes `next_cursor` from that
-//!   step's result. `params.forge_cursor_from: {step, position_hex}` keeps the 8-byte
+//! - a request `{name, method, params, caller | caller_role | session_of, connection?,
+//!   version?, fail_point?, advance_ms?}`. `session_of: "<step>"` calls as the session
+//!   principal of the credential that step issued (`session.credential.issue` or
+//!   `session.open`, SPEC §15.3), whether or not it is still live; its token is not
+//!   checked, because the handshake is not part of these vectors.
+//!   `params.use_cursor_from: "<step>"` takes `next_cursor` from that step's result. `params.forge_cursor_from: {step, position_hex}` keeps the 8-byte
 //!   binding tag of that step's `next_cursor` and replaces everything after it with
 //!   the hex bytes (a client-constructed position, SPEC §7.1; may be empty). A named `connection` keeps its principal and version across
 //!   steps; after `close` the same name reopens as a new connection (a reconnect).
@@ -144,9 +147,10 @@ use swarm_kernel_core::authority::{
     HandbackPart as StorePart, NativeMode, Placement, Registration, SwarmOrigin, TransitionPhase,
     TransitionRecord,
 };
+use swarm_kernel_core::credential::CredentialStore;
 use swarm_kernel_core::error::KernelError;
 use swarm_kernel_core::ids::{
-    BindingKind, DriverId, HandbackId, OperationId, SwarmId, TransitionId,
+    BindingKind, CredentialId, DriverId, HandbackId, OperationId, SwarmId, TransitionId,
 };
 use swarm_kernel_core::traits::{AuthorityStore, PrincipalRef, WallMs};
 use swarm_kernel_proto::authority::{AuthorityRecordWire, RegistrationWire};
@@ -388,7 +392,27 @@ impl<S: FixtureStore> Runner<S> {
     }
 
     /// The caller of a step: `caller` label, else `caller_role`, else the operator.
-    fn caller(&self, step: &Value) -> Result<(String, Caller), String> {
+    /// `session_of: "<step>"` is the session principal of the `credential_id` in that
+    /// step's result.
+    fn caller(
+        &self,
+        step: &Value,
+        results: &BTreeMap<String, Map<String, Value>>,
+    ) -> Result<(String, Caller), String> {
+        if let Some(from) = step.get("session_of").and_then(Value::as_str) {
+            let id = results
+                .get(from)
+                .and_then(|r| r.get("credential_id"))
+                .and_then(Value::as_str)
+                .ok_or(format!("no credential_id from {from}"))?;
+            let id: CredentialId = id.parse().map_err(|_| "credential_id")?;
+            let credential = CredentialStore::credential(self.h.service.store(), &id)
+                .map_err(|e| format!("{e:?}"))?
+                .ok_or(format!("no credential {id}"))?;
+            let mut c = Caller::session(id, credential.swarm);
+            c.credential_epoch = Some(1);
+            return Ok((format!("session:{id}"), c));
+        }
         if let Some(label) = step.get("caller").and_then(Value::as_str) {
             return Ok((label.to_owned(), self.h.caller(label)?));
         }
@@ -459,7 +483,7 @@ impl<S: FixtureStore> Runner<S> {
         step: &Value,
         results: &BTreeMap<String, Map<String, Value>>,
     ) -> Result<Response, String> {
-        let (label, caller) = self.caller(step)?;
+        let (label, caller) = self.caller(step, results)?;
         let (id, version) = self.connection(step, &label)?;
         let caller = caller.on(id).at(version);
         let mut params = step.get("params").cloned().ok_or("params")?;

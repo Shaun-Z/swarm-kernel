@@ -81,13 +81,14 @@ pub enum Method {
     SwarmModeManifest,
     DriverDetach,
     SessionEnd,
+    SessionOpen,
     SessionCredentialIssue,
     SessionCredentialRevoke,
     SessionInfo,
 }
 
 impl Method {
-    pub const ALL: [Method; 55] = [
+    pub const ALL: [Method; 56] = [
         Method::Hello,
         Method::Auth,
         Method::PolicyCommit,
@@ -140,6 +141,7 @@ impl Method {
         Method::SwarmModeManifest,
         Method::DriverDetach,
         Method::SessionEnd,
+        Method::SessionOpen,
         Method::SessionCredentialIssue,
         Method::SessionCredentialRevoke,
         Method::SessionInfo,
@@ -189,6 +191,7 @@ impl Method {
             Method::MemberRelease => "member.release",
             Method::DriverDetach => "driver.detach",
             Method::SessionEnd => "session.end",
+            Method::SessionOpen => "session.open",
             Method::SessionCredentialIssue => "session.credential.issue",
             Method::SessionCredentialRevoke => "session.credential.revoke",
             Method::SessionInfo => "session.info",
@@ -248,6 +251,7 @@ impl Method {
             // 0.4 (Lead #119 Q1).
             | Method::DriverDetach
             | Method::SessionEnd
+            | Method::SessionOpen
             | Method::SwarmCreate
             // SPEC §15.3, served in 0.3 sessions until H1-7 (Lead #330 Q1).
             | Method::SessionCredentialIssue
@@ -312,7 +316,9 @@ impl Method {
             Method::DriverAvailability => role == ClientRole::Driver,
             Method::MemberRelease => role == ClientRole::Operator,
             // SPEC §15.4, `driver.json` and `session.json` `x-methods`.
-            Method::DriverDetach | Method::SessionEnd => role == ClientRole::Driver,
+            Method::DriverDetach => role == ClientRole::Driver,
+            Method::SessionEnd => matches!(role, ClientRole::Operator | ClientRole::Driver),
+            Method::SessionOpen => role == ClientRole::Operator,
             // SPEC §15.3, `credential.json` `x-methods`.
             Method::SessionCredentialIssue | Method::SessionCredentialRevoke => {
                 matches!(role, ClientRole::Operator | ClientRole::Driver)
@@ -761,6 +767,7 @@ pub enum Params {
     MemberRelease(availability::MemberReleaseParams),
     DriverDetach(authority::DriverDetachParams),
     SessionEnd(authority::SessionEndParams),
+    SessionOpen(Box<credential::SessionOpenParams>),
     SessionCredentialIssue(Box<credential::SessionCredentialIssueParams>),
     SessionCredentialRevoke(credential::SessionCredentialRevokeParams),
     SessionInfo(wire::Empty),
@@ -820,6 +827,7 @@ impl Params {
             Params::MemberRelease(p) => Named::Swarm(p.swarm_id.0),
             Params::DriverDetach(p) => Named::Swarm(p.swarm_id.0),
             Params::SessionEnd(p) => Named::Swarm(p.swarm_id.0),
+            Params::SessionOpen(p) => Named::Swarm(p.swarm_id.0),
             Params::SessionCredentialIssue(p) => Named::Swarm(p.swarm_id.0),
             Params::SessionCredentialRevoke(p) => Named::Swarm(p.swarm_id.0),
             Params::PlacementChange(p) => Named::Swarm(p.swarm_id.0),
@@ -936,6 +944,7 @@ pub fn parse_params(method: Method, params: Object) -> Result<Params, KernelErro
         Method::MemberRelease => Params::MemberRelease(typed(params)?),
         Method::DriverDetach => Params::DriverDetach(typed(params)?),
         Method::SessionEnd => Params::SessionEnd(typed(params)?),
+        Method::SessionOpen => Params::SessionOpen(Box::new(typed_checked(params)?)),
         Method::SessionCredentialIssue => {
             Params::SessionCredentialIssue(Box::new(typed_checked(params)?))
         }

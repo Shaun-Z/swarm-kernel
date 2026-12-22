@@ -228,6 +228,7 @@ pub fn gate_kind(method: &str) -> Option<GateKind> {
         | "intent.resolve"
         | "swarm.mode.begin"
         | "swarm.create"
+        | "session.open"
         | "session.credential.issue" => Some(GateKind::Operation),
         m if READ_METHODS.contains(&m) => Some(GateKind::Read),
         _ => None,
@@ -252,8 +253,8 @@ pub fn needs_grant(
         return true;
     }
     // A new impersonation power: every operator call, with or without a
-    // passphrase, whatever the Swarm (SPEC §15.3 check 4).
-    if method == "session.credential.issue" {
+    // passphrase, whatever the Swarm (SPEC §15.3 check 4, §15.4 `session.open`).
+    if matches!(method, "session.credential.issue" | "session.open") {
         return true;
     }
     let switched = authority.is_some_and(|a| a.is_kernel() || a.is_managed_native());

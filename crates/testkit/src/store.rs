@@ -16,7 +16,7 @@ use swarm_kernel_core::authority::{
 use swarm_kernel_core::availability::{
     AvailabilityRecord, AvailabilityStore, AvailabilityWrite, Deadline,
 };
-use swarm_kernel_core::binding::{DeliveryDomain, owner_fits_bytes};
+use swarm_kernel_core::binding::{DeliveryDomain, SessionOwner, owner_fits_bytes};
 use swarm_kernel_core::credential::{
     Credential, CredentialState, CredentialStore, DEAD_PER_SWARM, EndCause, NewCredential,
     PER_SESSION, PER_SWARM, Revoke, ended_event,
@@ -1426,8 +1426,11 @@ impl ControlStore for MemoryStore {
         Ok(self.counted(row.into_iter().collect()).pop())
     }
 
-    fn open_sessions_of(&self, driver: &DriverId) -> Result<Vec<SessionRecord>, StoreError> {
-        let rows = open_sessions_in(self.read()?, driver);
+    fn open_sessions_owned_by(
+        &self,
+        owner: &SessionOwner,
+    ) -> Result<Vec<SessionRecord>, StoreError> {
+        let rows = open_sessions_in(self.read()?, owner);
         Ok(self.counted(rows))
     }
 
@@ -1846,7 +1849,15 @@ impl PrincipalStore for MemoryStore {
             while let Some(swarm) = swarms.pop_first() {
                 settle_revoked_credentials(t, &swarm, at);
             }
-            if drivers.iter().any(|d| !open_sessions_in(t, d).is_empty()) {
+            let owners = drivers.iter().map(|d| SessionOwner::Driver(*d));
+            let operator = match id {
+                PrincipalRef::Operator(o) => Some(SessionOwner::Operator(*o)),
+                _ => None,
+            };
+            if owners
+                .chain(operator)
+                .any(|o| !open_sessions_in(t, &o).is_empty())
+            {
                 return Err(StoreError::Conflict);
             }
             Ok(Some(revocation))
@@ -2476,11 +2487,11 @@ impl LifecycleStore for MemoryStore {
 /// One lifecycle transaction on the write's copy (`commit_lifecycle`, and the
 /// lifecycle part of a switch commit).
 /// The latest session of each member that `driver` bound and that has not ended.
-fn open_sessions_in(t: &Tables, driver: &DriverId) -> Vec<SessionRecord> {
+fn open_sessions_in(t: &Tables, owner: &SessionOwner) -> Vec<SessionRecord> {
     t.current
         .values()
         .filter_map(|id| t.sessions.get(id))
-        .filter(|s| s.owner.is_driver(*driver) && s.ended.is_none())
+        .filter(|s| s.owner == *owner && s.ended.is_none())
         .cloned()
         .collect()
 }
@@ -2526,6 +2537,43 @@ fn create_swarm_in(
     ));
     t.authority.insert(swarm.swarm_id, c.authority.clone());
     t.swarms.insert(swarm.swarm_id, swarm.clone());
+    Ok(())
+}
+
+/// As the SQLite store's `issue_in`.
+fn issue_credential_in(t: &mut Tables, new: &NewCredential, now: WallMs) -> Result<(), StoreError> {
+    let c = &new.credential;
+    if c.state != CredentialState::Live || c.expires_at.0 <= c.issued_at.0 {
+        return Err(StoreError::Conflict);
+    }
+    if !issuer_live(t, &c.issued_by) {
+        return Err(StoreError::Revoked);
+    }
+    if !session_current_t(t, &c.swarm, &c.session, c.epoch) {
+        return Err(StoreError::Conflict);
+    }
+    let live = |key: &dyn Fn(&Credential) -> bool| {
+        t.credentials
+            .values()
+            .filter(|(x, _)| key(x) && counted(t, x, now))
+            .count() as u64
+    };
+    if live(&|x| x.session == c.session) >= PER_SESSION
+        || live(&|x| x.swarm == c.swarm) >= PER_SWARM
+    {
+        return Err(StoreError::Exhausted);
+    }
+    if t.credentials.contains_key(&c.credential_id)
+        || t.credentials.values().any(|(_, h)| *h == new.token_hash)
+    {
+        return Err(StoreError::Conflict);
+    }
+    t.credentials
+        .insert(c.credential_id, (c.clone(), new.token_hash));
+    credential_audit(t, c.issued_at, c.swarm, new.audit.clone());
+    if let Some(op) = &new.operation {
+        record_operation(t, op.clone())?;
+    }
     Ok(())
 }
 
@@ -2619,6 +2667,9 @@ fn commit_lifecycle_in(t: &mut Tables, w: &LifecycleWrite) -> Result<(), StoreEr
     }
     if let Some(session) = &w.session {
         bind_in(t, session.clone(), w.at)?;
+    }
+    if let Some(new) = &w.credential {
+        issue_credential_in(t, new, w.at)?;
     }
     if let Some(policy) = &w.policy {
         let by = w
@@ -2816,41 +2867,7 @@ impl CredentialStore for MemoryStore {
     }
 
     fn issue_credential(&mut self, new: NewCredential, now: WallMs) -> Result<(), StoreError> {
-        self.write(points::CREDENTIAL, |t| {
-            let c = &new.credential;
-            if c.state != CredentialState::Live || c.expires_at.0 <= c.issued_at.0 {
-                return Err(StoreError::Conflict);
-            }
-            if !issuer_live(t, &c.issued_by) {
-                return Err(StoreError::Revoked);
-            }
-            if !session_current_t(t, &c.swarm, &c.session, c.epoch) {
-                return Err(StoreError::Conflict);
-            }
-            let live = |key: &dyn Fn(&Credential) -> bool| {
-                t.credentials
-                    .values()
-                    .filter(|(x, _)| key(x) && counted(t, x, now))
-                    .count() as u64
-            };
-            if live(&|x| x.session == c.session) >= PER_SESSION
-                || live(&|x| x.swarm == c.swarm) >= PER_SWARM
-            {
-                return Err(StoreError::Exhausted);
-            }
-            if t.credentials.contains_key(&c.credential_id)
-                || t.credentials.values().any(|(_, h)| *h == new.token_hash)
-            {
-                return Err(StoreError::Conflict);
-            }
-            t.credentials
-                .insert(c.credential_id, (c.clone(), new.token_hash));
-            credential_audit(t, c.issued_at, c.swarm, new.audit.clone());
-            if let Some(op) = &new.operation {
-                record_operation(t, op.clone())?;
-            }
-            Ok(())
-        })
+        self.write(points::CREDENTIAL, |t| issue_credential_in(t, &new, now))
     }
 
     fn revoke_credentials(
