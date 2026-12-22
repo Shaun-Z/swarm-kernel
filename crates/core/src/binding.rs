@@ -72,15 +72,19 @@ pub enum SessionEndReason {
     Detached,
     /// The revocation of the driver principal that owned it (SPEC §15.4).
     Revoked,
+    /// The member's termination or its removal from the policy (Lead #224 B2): the
+    /// session's member is gone, so no later member with its ID inherits it.
+    Terminated,
 }
 
 impl SessionEndReason {
-    pub const ALL: [SessionEndReason; 5] = [
+    pub const ALL: [SessionEndReason; 6] = [
         SessionEndReason::Archived,
         SessionEndReason::Exited,
         SessionEndReason::Lost,
         SessionEndReason::Detached,
         SessionEndReason::Revoked,
+        SessionEndReason::Terminated,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -90,6 +94,7 @@ impl SessionEndReason {
             SessionEndReason::Lost => "lost",
             SessionEndReason::Detached => "detached",
             SessionEndReason::Revoked => "revoked",
+            SessionEndReason::Terminated => "terminated",
         }
     }
 

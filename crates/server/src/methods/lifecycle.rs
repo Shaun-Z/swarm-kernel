@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use swarm_kernel_core::authority::AuthorityRecord;
 use swarm_kernel_core::authz::{Action, Decision, DenyReason, authorize};
 use swarm_kernel_core::availability::AvailableCause;
-use swarm_kernel_core::binding::{EffectDomain, kind_from_0_3_input};
+use swarm_kernel_core::binding::{EffectDomain, SessionEndReason, kind_from_0_3_input};
 use swarm_kernel_core::delivery::{DeliveryState, LossReason};
 use swarm_kernel_core::error::{KernelError, Reason};
 use swarm_kernel_core::ids::{
@@ -1019,9 +1019,12 @@ impl<S: Store> Service<S> {
                     .intents
                     .push(upsert(settle(i, state, Some(reason), now), i));
             }
-            // Archive the generation's current session, unless an archive of it is
-            // already open.
+            // End the generation's current session in this write (Lead #224 B2): its
+            // bound deliveries strand here, and no later member with this ID inherits
+            // it. Its binding stays readable, so the archive below still goes to the
+            // owner. Then archive it, unless an archive of it is already open.
             if let Some(session) = sessions.iter().find(|s| s.member == *id && members.owns(s)) {
+                self.end_session(write, session, SessionEndReason::Terminated, None, &mut seq)?;
                 let pin = pin(session);
                 let archiving = intents.iter().any(|i| {
                     i.is_open() && i.kind == IntentKind::Archive && i.expected_session == Some(pin)
@@ -1227,6 +1230,9 @@ impl<S: Store> Service<S> {
         }
         self.close_refused_proposals(&mut write, next)?;
         self.apply_plan(&mut write, members.as_ref(), next, p)?;
+        if let Some(members) = &members {
+            self.end_removed_sessions(&mut write, members, next)?;
+        }
         let deliveries = write.deliveries.clone();
         let intents = super::intents::member_intents(&write);
         Ok(Some(super::intents::KernelCommit {
@@ -1234,6 +1240,48 @@ impl<S: Store> Service<S> {
             deliveries,
             intents,
         }))
+    }
+
+    /// Ends, in the commit's write, the current session of every configured member
+    /// the new policy removes (Lead #224 B2), with end reason `terminated`: a later
+    /// policy that reuses the member ID starts without a session instead of
+    /// inheriting the old epoch. The plan's `archive` of it (§14.8 step 3) stays
+    /// open and still routes to the owner through the historical binding.
+    fn end_removed_sessions(
+        &self,
+        write: &mut LifecycleWrite,
+        members: &Members,
+        next: &Policy,
+    ) -> Result<(), KernelError> {
+        let removed: Vec<MemberId> = members
+            .policy
+            .members()
+            .filter(|m| next.member(&m.id).is_none())
+            .map(|m| m.id.clone())
+            .collect();
+        if removed.is_empty() {
+            return Ok(());
+        }
+        let mut seq = self.next_free_seq(write)?;
+        for session in self
+            .current_sessions_of(&write.swarm, &removed)?
+            .into_values()
+        {
+            let ended = write
+                .ended_sessions
+                .iter()
+                .any(|e| e.session_id == session.session_id);
+            if !ended {
+                self.end_session(
+                    write,
+                    &session,
+                    SessionEndReason::Terminated,
+                    None,
+                    &mut seq,
+                )?;
+            }
+        }
+        Ok(())
     }
 
     // ------------------------------------------------------------ reads

@@ -1464,4 +1464,170 @@ mod tests {
             }),
         );
     }
+
+    const D_Q: &str = "dlv_2123456789ABCDEFGHJKMNPQRS";
+    const D_D: &str = "dlv_3123456789ABCDEFGHJKMNPQRS";
+    const D_U: &str = "dlv_4123456789ABCDEFGHJKMNPQRS";
+    const STRANDED_DEADLINE: u64 = 1_800_000;
+
+    /// `with_lineage` plus three deliveries lead → kid leased by `driver_a` to kid's
+    /// session: queued with an unknown outcome, dispatching, and `uncertain`.
+    fn bound_to_kid() -> Value {
+        let mut f = with_lineage(fixture());
+        for (seq, id, state, unknown, open) in [
+            (2, D_Q, "queued", true, false),
+            (3, D_D, "dispatching", false, true),
+            (4, D_U, "uncertain", true, false),
+        ] {
+            let message_id = json!({"swarm_id": SWARM, "origin_node": NODE, "origin_seq": seq});
+            f["messages"].as_array_mut().unwrap().push(json!({
+                "message_id": message_id, "thread_id": "t1", "summary": "s", "body": "b",
+                "from_member_id": "lead", "to_member_id": "kid", "admitted_at_utc_ms": NOW}));
+            f["deliveries"].as_array_mut().unwrap().push(json!({
+                "delivery_id": id, "message_id": message_id, "state": state,
+                "outcome_unknown": unknown, "lease_epoch": 1, "lease_open": open,
+                "lease_holder": "driver_a", "driver_epoch": 1,
+                "expires_at_utc_ms": NOW + STRANDED_DEADLINE}));
+        }
+        f
+    }
+
+    fn terminate_kid() -> Value {
+        json!({"name": "t", "connection": "w", "caller": "driver_a", "method": "member.terminate",
+            "params": {"swarm_id": SWARM, "scope": "one", "actor": {"session_id": LEAD, "epoch": 1},
+                "target_member_id": "kid", "operation_id": "op-t"}})
+    }
+
+    fn list(name: &str) -> Value {
+        json!({"name": name, "caller": "operator", "method": "message.list",
+            "params": {"swarm_id": SWARM}})
+    }
+
+    /// The deliveries' states as `message.list` shows them (index 0 is alice → bob).
+    fn listed(state: &str) -> Value {
+        let mut fields = serde_json::Map::new();
+        for i in 1..=3 {
+            fields.insert(format!("messages.{i}.delivery.state"), json!(state));
+            fields.insert(
+                format!("messages.{i}.delivery.outcome_unknown"),
+                json!(true),
+            );
+        }
+        Value::Object(fields)
+    }
+
+    fn all_three(state: &str) -> Value {
+        let one = json!({"state": state, "outcome_unknown": true, "stranded": true});
+        json!({D_Q: one, D_D: one, D_U: one})
+    }
+
+    /// Lead #224 B2: termination ends the member's current session in its own write
+    /// (end reason `terminated`), so its bound deliveries strand there: a queued one
+    /// with an unknown outcome and a dispatching one (both settled by the
+    /// termination in the same write) and an already `uncertain` one. They keep
+    /// `outcome_unknown` and carry the mark; the archive still routes to the old
+    /// owner.
+    #[test]
+    fn termination_strands_the_recipients_bound_deliveries_in_its_write() {
+        run(
+            json!({"fixture": bound_to_kid(), "steps": [
+                attach(),
+                {"name": "before", "caller": "operator", "method": "message.list",
+                    "params": {"swarm_id": SWARM}},
+                terminate_kid(),
+                list("after")
+            ]}),
+            json!({
+                "step_expectations": [
+                    {"name": "before", "result_fields": {
+                        "messages.1.delivery.state": "queued",
+                        "messages.2.delivery.state": "dispatching",
+                        "messages.3.delivery.state": "uncertain"}},
+                    {"name": "t", "result_has": ["terminated"]},
+                    {"name": "after", "result_fields": listed("uncertain")}
+                ],
+                "delivery_states": all_three("uncertain"),
+                "intents_of": {"kid": [{"kind": "archive", "state": "pending", "origin": "terminate"}]},
+                "audit_counts": {"delivery.stranded": 3},
+                "audit_details": {"session.ended": {"count": 1,
+                    "includes": [" member kid epoch 1 ", " reason terminated"]}}
+            }),
+        );
+    }
+
+    /// Lead #224 B2: the stranded deadline settles them as `expired`, with
+    /// `outcome_unknown` and the mark kept, while the archive is still pending; one
+    /// millisecond earlier they are still `uncertain`.
+    #[test]
+    fn deliveries_stranded_by_termination_expire_on_the_stranded_deadline() {
+        run(
+            json!({"fixture": bound_to_kid(), "steps": [
+                attach(),
+                terminate_kid(),
+                {"name": "early", "tick": true, "advance_ms": STRANDED_DEADLINE - 1},
+                list("before_deadline"),
+                {"name": "deadline", "tick": true, "advance_ms": 1},
+                list("after_deadline")
+            ]}),
+            json!({
+                "step_expectations": [
+                    {"name": "before_deadline", "result_fields": listed("uncertain")},
+                    {"name": "after_deadline", "result_fields": listed("expired")}
+                ],
+                "delivery_states": all_three("expired"),
+                "intents_of": {"kid": [{"kind": "archive", "state": "pending", "origin": "terminate"}]},
+                // The fourth deadline is the queued alice → bob delivery's own.
+                "audit_counts": {"delivery.stranded": 3, "delivery.deadline": 4}
+            }),
+        );
+    }
+
+    /// Lead #224 B2: removing a configured member ends its session in the commit's
+    /// write, so a later policy that adds the same member ID back does not inherit
+    /// the old epoch: the old session can no longer send, while the plan's archive
+    /// stays open for the owner. Bob, kept, still sends.
+    #[test]
+    fn a_member_id_reused_after_removal_does_not_inherit_the_old_session() {
+        let mut f = fixture();
+        let full = f["policy"].clone();
+        let mut without = full.clone();
+        without["members"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|m| m["member_id"] != "alice");
+        let remove = json!({"swarm_id": SWARM, "expected_revision": 1, "digest": d("dd"),
+            "policy": without, "operation_id": "op-remove",
+            "plan": [{"action": "archive", "member_id": "alice",
+                "expected_session": {"session_id": ALICE, "epoch": 1}, "replay_key": "rk-a-alice"}]});
+        let readd = json!({"swarm_id": SWARM, "expected_revision": 2, "digest": d("de"),
+            "policy": full, "operation_id": "op-readd", "plan": []});
+        grant(&mut f, "policy.commit", &remove);
+        grant(&mut f, "policy.commit", &readd);
+        let send = |name: &str, from: &str, to: &str| {
+            json!({"name": name, "connection": "w", "caller": "driver_a", "method": "message.send",
+                "params": {"swarm_id": SWARM, "from": {"session_id": from, "epoch": 1}, "to": to,
+                    "thread_id": "t", "summary": "s", "body": "b",
+                    "idempotency_key": format!("k-{name}")}})
+        };
+        run(
+            json!({"fixture": f, "steps": [
+                attach(),
+                {"name": "remove", "caller": "operator", "method": "policy.commit", "params": remove},
+                {"name": "readd", "caller": "operator", "method": "policy.commit", "params": readd},
+                send("old_epoch", ALICE, "lead"),
+                send("kept", BOB, "lead")
+            ]}),
+            json!({
+                "step_expectations": [
+                    {"name": "remove", "result_fields": {"revision": 2}},
+                    {"name": "readd", "result_fields": {"revision": 3}},
+                    {"name": "old_epoch", "error_code": "conflict"},
+                    {"name": "kept", "result_has": ["message_id"]}
+                ],
+                "intents_of": {"alice": [{"kind": "archive", "state": "pending", "origin": "apply"}]},
+                "audit_details": {"session.ended": {"count": 1,
+                    "includes": [" member alice epoch 1 ", " reason terminated"]}}
+            }),
+        );
+    }
 }

@@ -87,10 +87,13 @@ impl<S: Store> Service<S> {
     /// Adds to `write` the strands its session changes cause (SPEC §15.9: "in the
     /// transaction that changes the recipient's current session ... for every bound
     /// delivery of the recipient"). The recipient's session after the write is the
-    /// one it binds, or none for a session it ends. Deliveries the write already
-    /// settles are left to it; a `dispatching` one is checked when its lease ends.
-    /// Returns the deliveries it strands, for their `message.state` events after the
-    /// commit.
+    /// one it binds, or none for a session it ends (termination included). The rules
+    /// run on each delivery's state as the write leaves it (Lead #224 B2): a delivery
+    /// the write already settles, for example a termination's `dispatching` →
+    /// `uncertain`, is stranded by merging into that settlement, keeping its
+    /// compare-and-set. Returns the deliveries it strands that the write did not
+    /// already change, for their `message.state` events after the commit; the
+    /// others get theirs from the write that changed them.
     pub(crate) fn strand_for_session_changes(
         &self,
         write: &mut LifecycleWrite,
@@ -109,27 +112,50 @@ impl<S: Store> Service<S> {
         if after.is_empty() {
             return Ok(Vec::new());
         }
-        let bound = self.store.deliveries_in(
+        let open = self.store.deliveries_in(
             &write.swarm,
-            &[DeliveryState::Queued, DeliveryState::Uncertain],
+            &[
+                DeliveryState::Queued,
+                DeliveryState::Dispatching,
+                DeliveryState::Uncertain,
+            ],
         )?;
         let mut stranded = Vec::new();
-        for d in &bound {
+        for d in &open {
             let Some(current) = after.get(&d.recipient) else {
                 continue;
             };
-            if write
+            let planned = write
                 .deliveries
                 .iter()
-                .any(|w| w.delivery_id == d.delivery_id)
+                .position(|w| w.delivery_id == d.delivery_id);
+            // The delivery as this write leaves it.
+            let mut projected = d.clone();
+            if let Some(w) = planned.and_then(|i| write.deliveries.get(i)) {
+                projected.status = w.next;
+                if let Some(domain) = &w.domain {
+                    projected.domain = domain.clone();
+                }
+            }
+            if check_domain(projected.status, &projected.domain, current.as_ref())
+                != DomainCheck::Strand
             {
                 continue;
             }
-            if check_domain(d.status, &d.domain, current.as_ref()) == DomainCheck::Strand {
-                write
-                    .deliveries
-                    .push(self.strand_write(d, write.at, "session_change")?);
-                stranded.push(d.delivery_id);
+            let strand = self.strand_write(&projected, write.at, "session_change")?;
+            match planned.and_then(|i| write.deliveries.get_mut(i)) {
+                Some(w) => {
+                    w.next = strand.next;
+                    w.domain = strand.domain;
+                    if strand.deadline.is_some() {
+                        w.deadline = strand.deadline;
+                    }
+                    write.audit.push(strand.audit);
+                }
+                None => {
+                    write.deliveries.push(strand);
+                    stranded.push(d.delivery_id);
+                }
             }
         }
         Ok(stranded)

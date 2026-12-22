@@ -286,7 +286,7 @@ impl<S: Store> Service<S> {
     }
 
     /// The next intent sequence number free in the store and in `write`.
-    fn next_free_seq(&self, write: &LifecycleWrite) -> Result<u64, KernelError> {
+    pub(crate) fn next_free_seq(&self, write: &LifecycleWrite) -> Result<u64, KernelError> {
         let issued = write.intents.iter().map(|u| u.intent.seq).max();
         next_seq(self.store.intent_max_seq(&write.swarm)?.max(issued))
     }
@@ -328,7 +328,7 @@ impl<S: Store> Service<S> {
 
     /// Adds the end of `session` to `write`: the mark, the open intents pinned to it
     /// (§15.4 "A session ends"), and the audit event.
-    fn end_session(
+    pub(crate) fn end_session(
         &self,
         write: &mut LifecycleWrite,
         session: &SessionRecord,

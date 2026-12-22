@@ -767,7 +767,7 @@ const V15: &str = r"
 ALTER TABLE sessions ADD COLUMN ended_at INTEGER;
 ALTER TABLE sessions ADD COLUMN end_reason TEXT
     CHECK (end_reason IS NULL OR end_reason IN ('archived', 'exited', 'lost', 'detached',
-        'revoked'));
+        'revoked', 'terminated'));
 CREATE INDEX sessions_open_by_driver ON sessions (driver) WHERE ended_at IS NULL;
 
 CREATE TABLE member_launch_v15 (
