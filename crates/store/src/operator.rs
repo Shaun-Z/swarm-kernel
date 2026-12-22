@@ -3,7 +3,7 @@
 //! Hashes are stored as PHC strings and never leave this module except to the CLI
 //! that verifies them. A row that does not decode is [`StoreError::Corrupt`].
 
-use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use swarm_kernel_core::ids::{KernelInstanceId, OperatorId, SwarmId};
 use swarm_kernel_core::operator::{
     Attempts, Grant, GrantId, GrantKind, OperatorStore, PassphraseRecord,
@@ -13,7 +13,7 @@ use swarm_kernel_core::traits::{AuditEvent, StoreError, WallMs};
 use crate::codec::{corrupt, int, parse, sql_err, uint};
 use crate::{AuditCtx, SqliteStore, points, push_audit};
 
-fn audit(tx: &Transaction<'_>, at: WallMs, event: &AuditEvent) -> Result<(), StoreError> {
+fn audit(tx: &Connection, at: WallMs, event: &AuditEvent) -> Result<(), StoreError> {
     push_audit(
         tx,
         AuditCtx {
@@ -27,7 +27,7 @@ fn audit(tx: &Transaction<'_>, at: WallMs, event: &AuditEvent) -> Result<(), Sto
 
 /// The operator must exist, be live and still be at `epoch`.
 pub(crate) fn check_operator(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     op: &OperatorId,
     epoch: u64,
 ) -> Result<(), StoreError> {
@@ -45,7 +45,7 @@ pub(crate) fn check_operator(
     }
 }
 
-pub(crate) fn reset_attempts(tx: &Transaction<'_>) -> Result<(), StoreError> {
+pub(crate) fn reset_attempts(tx: &Connection) -> Result<(), StoreError> {
     tx.execute("DELETE FROM operator_attempts", [])
         .map_err(|e| sql_err(&e))
         .map(drop)
@@ -53,7 +53,7 @@ pub(crate) fn reset_attempts(tx: &Transaction<'_>) -> Result<(), StoreError> {
 
 /// Deletes the passphrase and every grant of `principal` (rotation and revocation,
 /// inside their transaction).
-pub(crate) fn forget_operator(tx: &Transaction<'_>, principal: &str) -> Result<(), StoreError> {
+pub(crate) fn forget_operator(tx: &Connection, principal: &str) -> Result<(), StoreError> {
     tx.execute(
         "DELETE FROM operator_passphrase WHERE principal_id = ?1",
         [principal],

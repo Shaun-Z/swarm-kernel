@@ -543,4 +543,80 @@ mod tests {
             }),
         );
     }
+
+    /// Lead #224 B3: a revocation that another connection (the `principal revoke`
+    /// CLI) commits after the commit's checks and before its write refuses the
+    /// import: the binding principal is checked again inside the switch's own
+    /// transaction, the refusal is the one at authentication, and nothing is
+    /// written: the Swarm stays `native`, the transition stays open, and the revoked
+    /// driver owns no session. SQLite only (two connections); hooks, no sleeps.
+    #[test]
+    fn a_revocation_before_the_import_write_refuses_it() {
+        use std::sync::{Arc, Mutex};
+        use swarm_kernel_core::ids::NodeId;
+        use swarm_kernel_core::traits::{
+            AuthorityStore, ControlStore, NoFaults, PrincipalRef, WallMs,
+        };
+        use swarm_kernel_proto::handshake::Version;
+        use swarm_kernel_server::caller::ConnectionId;
+        use swarm_kernel_server::{Config, Service};
+        use swarm_kernel_store::points;
+        use swarm_kernel_testkit::fakes::{ManualClock, SeededRandom};
+        use swarm_kernel_testkit::vectors::authority_harness;
+
+        let items = manifest();
+        let m = manifest_of(&items);
+        let b = begin_params("op-b", json!(["kid"]), &m, 2);
+        let mut f = fixture();
+        grant(&mut f, "operator", &b);
+        let mut h = authority_harness::<SqliteStore>(&f).unwrap();
+        let op = h.caller("operator").unwrap().on(ConnectionId(1));
+        let begun = h.call_at(&op, Version::V0_3, "swarm.mode.begin", &b);
+        let transition = begun.ok().unwrap()["transition_id"].clone();
+        let settled = h.call_at(
+            &op,
+            Version::V0_3,
+            "swarm.mode.settle",
+            &json!({"operation_id": "op-s", "items": items, "transition_id": transition}),
+        );
+        assert!(settled.ok().is_some(), "{settled:?}");
+
+        let dir = h.service.store().dir().unwrap().to_owned();
+        let drv: swarm_kernel_core::ids::DriverId = DRV.parse().unwrap();
+        let slot: Arc<Mutex<Option<Result<(), String>>>> = Arc::new(Mutex::new(None));
+        let out = slot.clone();
+        h.faults.hook(points::SWITCH, move || {
+            let store = SqliteStore::open(&dir, Arc::new(NoFaults)).unwrap();
+            let mut other = Service::new(
+                store,
+                Arc::new(ManualClock::new(WallMs(1_700_000_000_000))),
+                Arc::new(SeededRandom::new(9)),
+                Arc::new(NoFaults),
+                Config::new(NodeId::from_u128(0)),
+            )
+            .unwrap();
+            let r = other
+                .revoke_principal(&PrincipalRef::Driver(drv))
+                .map(drop)
+                .map_err(|e| e.to_string());
+            *out.lock().unwrap() = Some(r);
+        });
+        let committed = h.call_at(&op, Version::V0_3, "swarm.mode.commit",
+            &json!({"operation_id": "op-c", "transition_id": transition,
+                "bindings": [binding("kid", DRV, "agent-kid"), binding("alice", DRV, "agent-alice")]}));
+        assert_eq!(slot.lock().unwrap().take(), Some(Ok(())));
+        assert_eq!(committed.code(), Some("unauthenticated"), "{committed:?}");
+        let store = h.service.store();
+        assert_eq!(store.open_sessions_of(&drv).unwrap(), Vec::new());
+        let swarm = SWARM.parse().unwrap();
+        let record = store.authority(&swarm).unwrap().unwrap();
+        assert_eq!(record.mode_revision, 0);
+        let get = h.call_at(
+            &op,
+            Version::V0_3,
+            "swarm.mode.get",
+            &json!({"swarm_id": SWARM}),
+        );
+        assert!(get.ok().unwrap().get("last_transition").is_none());
+    }
 }

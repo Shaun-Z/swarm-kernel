@@ -673,6 +673,20 @@ pub struct Revocation {
 /// Principals and node identity (SPEC §12). Every write is one transaction with its
 /// audit event (`principal.*`, no secrets).
 pub trait PrincipalStore {
+    /// Holds the store's write lock until [`Self::release_writes`] (Lead #224 B3):
+    /// reads in between see one state that no other connection can change, and the
+    /// writes in between commit or roll back together. Revocation computes its
+    /// settlements under it, so a change by another process cannot land between
+    /// what it read and what it writes. A store with one in-process writer needs
+    /// nothing here.
+    fn hold_writes(&mut self) -> Result<(), StoreError> {
+        Ok(())
+    }
+    /// Ends [`Self::hold_writes`]: commits everything written since, or rolls it
+    /// back. Without a hold it does nothing.
+    fn release_writes(&mut self, _commit: bool) -> Result<(), StoreError> {
+        Ok(())
+    }
     fn principal(&self, id: &PrincipalRef) -> Result<Option<PrincipalRecord>, StoreError>;
     /// The live (not revoked) principal whose current token hashes to `token_hash`.
     fn principal_by_token(

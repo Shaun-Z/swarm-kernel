@@ -4,7 +4,7 @@
 //! delivery settlements, an optional bind and policy revision, audit and the
 //! operation record.
 
-use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, Row, params};
 use swarm_kernel_core::authority::{AuthMethod, Placement};
 use swarm_kernel_core::binding::EffectDomain;
 use swarm_kernel_core::ids::{
@@ -133,7 +133,7 @@ fn lineage_from(row: LineageRow) -> Result<LineageMember, StoreError> {
     })
 }
 
-fn upsert_lineage(tx: &Transaction<'_>, m: &LineageMember) -> Result<(), StoreError> {
+fn upsert_lineage(tx: &Connection, m: &LineageMember) -> Result<(), StoreError> {
     tx.execute(
         &format!(
             "INSERT INTO lineage ({LINEAGE_COLUMNS})
@@ -243,7 +243,7 @@ fn proposal_from(r: &Row<'_>) -> rusqlite::Result<Result<Proposal, StoreError>> 
     })())
 }
 
-fn upsert_proposal(tx: &Transaction<'_>, p: &Proposal) -> Result<(), StoreError> {
+fn upsert_proposal(tx: &Connection, p: &Proposal) -> Result<(), StoreError> {
     tx.execute(
         &format!(
             "INSERT INTO proposals ({PROPOSAL_COLUMNS})
@@ -429,7 +429,7 @@ fn intent_from(r: &Row<'_>) -> rusqlite::Result<Result<Intent, StoreError>> {
     })())
 }
 
-fn upsert_intent(tx: &Transaction<'_>, u: &IntentUpsert) -> Result<(), StoreError> {
+fn upsert_intent(tx: &Connection, u: &IntentUpsert) -> Result<(), StoreError> {
     let i = &u.intent;
     let stored: Option<(String, i64)> = tx
         .query_row(
@@ -509,7 +509,7 @@ fn lineage_revision(tx: &Connection, swarm: &SwarmId) -> Result<u64, StoreError>
 }
 
 pub(crate) fn commit_in(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     faults: &dyn swarm_kernel_core::traits::FaultInjector,
     w: &LifecycleWrite,
 ) -> Result<(), StoreError> {

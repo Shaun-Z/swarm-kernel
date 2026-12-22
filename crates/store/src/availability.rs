@@ -1,6 +1,6 @@
 //! The availability records (SPEC §14.15) in SQLite, schema V13.
 
-use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, Row, params};
 use swarm_kernel_core::availability::{
     AvailabilityRecord, AvailabilityStore, AvailabilityWrite, Deadline, ReportRef,
 };
@@ -84,7 +84,7 @@ fn list(
 
 /// Stores the deadline of one delivery.
 pub(crate) fn set_deadline(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     delivery: &DeliveryId,
     d: &Deadline,
 ) -> Result<(), StoreError> {
@@ -108,10 +108,7 @@ pub(crate) fn set_deadline(
 
 /// Applies `writes` inside a caller's transaction, each as a compare-and-set on the
 /// whole record and on the deadlines it changes, with their audit events.
-pub(crate) fn write_in(
-    tx: &Transaction<'_>,
-    writes: &[AvailabilityWrite],
-) -> Result<(), StoreError> {
+pub(crate) fn write_in(tx: &Connection, writes: &[AvailabilityWrite]) -> Result<(), StoreError> {
     for w in writes {
         if read(tx, &w.swarm, &w.member)? != w.expected {
             return Err(StoreError::Conflict);

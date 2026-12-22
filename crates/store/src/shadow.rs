@@ -1,7 +1,7 @@
 //! [`ShadowStore`] over SQLite (SPEC §13). Shadow rows live in their own tables and
 //! their own transactions; only window open, close and discard write audit events.
 
-use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use swarm_kernel_core::ids::{SwarmId, WindowId};
 use swarm_kernel_core::shadow::{
     AggregateKey, AliasRow, AttemptRow, CapturePoint, CaptureRow, FactRow, GapRow, LineageRow,
@@ -96,7 +96,7 @@ fn query_windows(
     rows.into_iter().collect()
 }
 
-fn window_state(tx: &Transaction<'_>, id: &WindowId) -> Result<Option<WindowState>, StoreError> {
+fn window_state(tx: &Connection, id: &WindowId) -> Result<Option<WindowState>, StoreError> {
     let state: Option<String> = tx
         .query_row(
             "SELECT state FROM shadow_windows WHERE window_id = ?1",
@@ -118,7 +118,7 @@ fn window_audit<'a>(swarm: &'a SwarmId, at: WallMs) -> AuditCtx<'a> {
     }
 }
 
-fn window_swarm(tx: &Transaction<'_>, id: &WindowId) -> Result<SwarmId, StoreError> {
+fn window_swarm(tx: &Connection, id: &WindowId) -> Result<SwarmId, StoreError> {
     let swarm: String = tx
         .query_row(
             "SELECT swarm_id FROM shadow_windows WHERE window_id = ?1",
@@ -130,7 +130,7 @@ fn window_swarm(tx: &Transaction<'_>, id: &WindowId) -> Result<SwarmId, StoreErr
 }
 
 /// Deletes every detail row of `window` and returns the deleted (observations, gaps).
-fn delete_rows(tx: &Transaction<'_>, window: &str) -> Result<(u64, u64), StoreError> {
+fn delete_rows(tx: &Connection, window: &str) -> Result<(u64, u64), StoreError> {
     let observations = tx
         .execute(
             "DELETE FROM shadow_observations WHERE window_id = ?1",
@@ -159,7 +159,7 @@ fn delete_rows(tx: &Transaction<'_>, window: &str) -> Result<(u64, u64), StoreEr
     Ok((n(observations)?, n(gaps)?))
 }
 
-fn add_gap(tx: &Transaction<'_>, window: &str, gap: &GapRow) -> Result<(), StoreError> {
+fn add_gap(tx: &Connection, window: &str, gap: &GapRow) -> Result<(), StoreError> {
     tx.execute(
         "INSERT INTO shadow_gaps (window_id, gap_id, source, digest, reason, count, from_ms, to_ms)
          VALUES (?1, ?2, 'kernel', NULL, ?3, ?4, ?5, ?6)
@@ -178,7 +178,7 @@ fn add_gap(tx: &Transaction<'_>, window: &str, gap: &GapRow) -> Result<(), Store
     .map(drop)
 }
 
-fn write_batch(tx: &Transaction<'_>, window: &str, batch: &ShadowBatch) -> Result<(), StoreError> {
+fn write_batch(tx: &Connection, window: &str, batch: &ShadowBatch) -> Result<(), StoreError> {
     let mut stored: u64 = 0;
     let mut facts: u64 = 0;
     for o in &batch.observations {

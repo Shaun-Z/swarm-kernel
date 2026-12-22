@@ -6,7 +6,7 @@
 
 use std::collections::BTreeSet;
 
-use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use swarm_kernel_core::authority::{
     ADOPTED_ABORT_REASON, ADOPTED_EVENT, Adoption, AttachmentRecord, AuthMethod, Authority,
     AuthorityRecord, Disposition, HandbackConsume, HandbackConsumption, HandbackMeta, HandbackPart,
@@ -48,7 +48,7 @@ fn pair(a: Option<String>, b: Option<String>) -> Result<Option<(String, String)>
 
 /// Inserts the record of a newly registered Swarm (inside the registration
 /// transaction).
-pub(crate) fn insert(tx: &Transaction<'_>, r: &AuthorityRecord) -> Result<(), StoreError> {
+pub(crate) fn insert(tx: &Connection, r: &AuthorityRecord) -> Result<(), StoreError> {
     let (rp, rw, rt) = match &r.registration {
         Some(g) => (
             Some(g.project_ref.as_str()),
@@ -251,10 +251,11 @@ pub(crate) fn read(c: &Connection, swarm: &SwarmId) -> Result<Option<AuthorityRe
 }
 
 fn attach_in(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     faults: &dyn FaultInjector,
     w: &AttachWrite,
 ) -> Result<(), StoreError> {
+    crate::fence_driver(tx, &w.driver)?;
     let current = read(tx, &w.swarm)?.ok_or(StoreError::Conflict)?;
     let unchanged = current.driver_epoch == w.expected_driver_epoch
         && current.worker_generation == w.expected_worker_generation
@@ -695,7 +696,7 @@ fn handback_in(
 }
 
 /// Writes a hand-back record, one row per item, inside the commit transaction.
-fn insert_handback(tx: &Transaction<'_>, h: &HandbackRecord) -> Result<(), StoreError> {
+fn insert_handback(tx: &Connection, h: &HandbackRecord) -> Result<(), StoreError> {
     let m = &h.meta;
     let count = |items: &[Vec<u8>]| u64::try_from(items.len()).map_err(|_| corrupt());
     if m.consumed.is_some()
@@ -846,7 +847,7 @@ fn open_detail(
     }
 }
 
-fn insert_detail(tx: &Transaction<'_>, d: &TransitionDetail) -> Result<(), StoreError> {
+fn insert_detail(tx: &Connection, d: &TransitionDetail) -> Result<(), StoreError> {
     let t = &d.record;
     tx.execute(
         &format!(
@@ -882,7 +883,7 @@ fn insert_detail(tx: &Transaction<'_>, d: &TransitionDetail) -> Result<(), Store
 }
 
 fn close_transition(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     id: &TransitionId,
     phase: TransitionPhase,
     at: WallMs,
@@ -911,7 +912,7 @@ fn close_transition(
 }
 
 /// Checks and raises the own node's message counter (SPEC §14.9), see [`OwnCounter`].
-fn counter_in(tx: &Transaction<'_>, swarm: &SwarmId, c: &OwnCounter) -> Result<(), StoreError> {
+fn counter_in(tx: &Connection, swarm: &SwarmId, c: &OwnCounter) -> Result<(), StoreError> {
     let last: Option<i64> = tx
         .query_row(
             "SELECT last FROM seqs WHERE swarm = ?1 AND node = ?2",
@@ -935,7 +936,7 @@ fn counter_in(tx: &Transaction<'_>, swarm: &SwarmId, c: &OwnCounter) -> Result<(
 }
 
 fn commit_in(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     faults: &dyn FaultInjector,
     w: &SwitchWrite,
     c: &SwitchCommit,
@@ -995,7 +996,7 @@ fn commit_in(
 /// The offline downgrade (SPEC §12.5): the compare-and-set on the authority record,
 /// the open transition and the operator, then every write in this transaction.
 fn offline_in(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     faults: &dyn FaultInjector,
     w: &SwitchWrite,
     o: &OfflineDowngrade,
@@ -1059,7 +1060,7 @@ fn offline_in(
 /// The offline adoption (SPEC §12.6): the compare-and-set, then the scopes, the
 /// transition and the attempt counter. No authority, revision or epoch changes.
 fn adopt_in(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     faults: &dyn FaultInjector,
     w: &SwitchWrite,
     a: &Adoption,
@@ -1122,7 +1123,7 @@ fn adopt_in(
 }
 
 fn switch_in(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     faults: &dyn FaultInjector,
     w: &SwitchWrite,
 ) -> Result<(), StoreError> {
@@ -1335,7 +1336,7 @@ impl SqliteStore {
 
 #[cfg(feature = "test-fixtures")]
 fn insert_transition(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     swarm: &SwarmId,
     t: &TransitionRecord,
 ) -> Result<(), StoreError> {

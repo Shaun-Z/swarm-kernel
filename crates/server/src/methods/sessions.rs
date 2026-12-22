@@ -11,7 +11,7 @@ use swarm_kernel_core::binding::SessionEndReason;
 use swarm_kernel_core::error::KernelError;
 use swarm_kernel_core::ids::{DeliveryId, DriverId, IntentId, MemberId, SwarmId};
 use swarm_kernel_core::lineage::{Intent, IntentKind, LifecycleWrite, SessionEnd};
-use swarm_kernel_core::traits::{PrincipalRef, Revocation, SessionRecord, StoreError, WallMs};
+use swarm_kernel_core::traits::{PrincipalRef, Revocation, SessionRecord, WallMs};
 use swarm_kernel_proto::authority::{
     DriverDetachParams, DriverDetachResult, EndedSession, SessionEndParams, SessionEndResult,
 };
@@ -131,8 +131,13 @@ impl<S: Store> Service<S> {
     /// follows "A session ends" (its stale resets end by the §14.7 rule, its member's
     /// bound deliveries strand, §15.9), and the driver's attachment records go
     /// (Lead #154, #160). Its live attachments in this service end after the commit,
-    /// which lapses their leases. A concurrent change to one of those sessions makes
-    /// the store refuse; the ends are then built again, a few times at most.
+    /// which lapses their leases.
+    ///
+    /// The store's write lock is held from the first read to the commit (Lead #224
+    /// B3): the ends are computed from a state no other process can change before
+    /// they commit, so a reset, a delivery change or a bind that another process
+    /// writes lands either before (and is read) or after (and meets the revoked
+    /// principal). Any error rolls everything back.
     ///
     /// Returns the [`Revocation`] and the events of the change. `NotFound` for an
     /// unknown principal.
@@ -140,22 +145,16 @@ impl<S: Store> Service<S> {
         &mut self,
         id: &PrincipalRef,
     ) -> Result<(Revocation, Vec<Event>), KernelError> {
-        const TRIES: usize = 3;
-        let mut outcome = Err(KernelError::from(StoreError::Conflict));
-        let mut drivers = BTreeSet::new();
-        for _ in 0..TRIES {
-            drivers = self.drivers_revoked_with(id)?;
-            let now = self.now();
-            let (endings, stranded, woken) = self.revocation_endings(&drivers, now)?;
-            outcome = match self.store.revoke_principal(id, now, &endings) {
-                Ok(Some(r)) => Ok((r, stranded, woken)),
-                Ok(None) => return Err(KernelError::NotFound),
-                Err(StoreError::Conflict) => continue,
-                Err(e) => return Err(e.into()),
-            };
-            break;
+        self.store.hold_writes()?;
+        let held = self.revoke_held(id);
+        match &held {
+            Ok(_) => self.store.release_writes(true)?,
+            // The error is the one to report; the rollback only undoes the hold.
+            Err(_) => {
+                let _ = self.store.release_writes(false);
+            }
         }
-        let (revocation, stranded, woken) = outcome?;
+        let (revocation, drivers, stranded, woken) = held?;
         self.committed()?;
         for swarm in woken {
             self.mark_lifecycle_available(swarm);
@@ -180,6 +179,30 @@ impl<S: Store> Service<S> {
             }
         }
         Ok((revocation, events))
+    }
+
+    /// The reads and the write of [`Self::revoke_principal`], run while the store's
+    /// writes are held.
+    #[allow(clippy::type_complexity)]
+    fn revoke_held(
+        &mut self,
+        id: &PrincipalRef,
+    ) -> Result<
+        (
+            Revocation,
+            BTreeSet<DriverId>,
+            Vec<DeliveryId>,
+            Vec<SwarmId>,
+        ),
+        KernelError,
+    > {
+        let drivers = self.drivers_revoked_with(id)?;
+        let now = self.now();
+        let (endings, stranded, woken) = self.revocation_endings(&drivers, now)?;
+        match self.store.revoke_principal(id, now, &endings)? {
+            Some(r) => Ok((r, drivers, stranded, woken)),
+            None => Err(KernelError::NotFound),
+        }
     }
 
     /// The driver principals that revoking `id` revokes: `id` itself when it is a

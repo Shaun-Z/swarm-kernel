@@ -25,9 +25,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use rusqlite::{
-    Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
-};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use swarm_kernel_core::authority::{AuthMethod, AuthorityRecord, Registration};
 use swarm_kernel_core::availability::AvailabilityWrite;
 use swarm_kernel_core::binding::{DeliveryDomain, SessionEndReason};
@@ -276,6 +274,9 @@ pub struct SqliteStore {
     /// Lifecycle rows (lineage, proposals, intents) returned by reads since open,
     /// so tests can show that reads stay bounded (P3-10b3).
     rows_counter: std::sync::atomic::AtomicU64,
+    /// A `BEGIN IMMEDIATE` held by [`PrincipalStore::hold_writes`] (Lead #224 B3):
+    /// reads see it, and each write runs in a savepoint inside it.
+    held: bool,
 }
 
 impl std::fmt::Debug for SqliteStore {
@@ -424,6 +425,7 @@ impl SqliteStore {
             faults,
             path,
             rows_counter: std::sync::atomic::AtomicU64::new(0),
+            held: false,
         };
         store.configure()?;
         store.migrate(migrate)?;
@@ -457,6 +459,7 @@ impl SqliteStore {
             faults,
             path,
             rows_counter: std::sync::atomic::AtomicU64::new(0),
+            held: false,
         };
         store
             .conn
@@ -481,6 +484,16 @@ impl SqliteStore {
     /// The directory the store was opened in.
     pub fn dir(&self) -> Option<&Path> {
         self.path.parent()
+    }
+
+    /// Sets how long a write on this connection waits for another connection's
+    /// write lock (the kernel keeps 5 s). Test fixtures only: with 0 a write that
+    /// meets a held lock fails at once, so a test can show the lock without sleeps.
+    #[doc(hidden)]
+    pub fn set_busy_timeout_ms(&self, ms: u64) -> Result<(), StoreError> {
+        self.conn
+            .busy_timeout(std::time::Duration::from_millis(ms))
+            .map_err(|e| sql_err(&e))
     }
 
     /// The fault injector, for reopening the same store.
@@ -605,16 +618,26 @@ impl SqliteStore {
     }
 
     /// Runs `f` in one `BEGIN IMMEDIATE` transaction. `point` fires before it begins
-    /// and `commit` right before `COMMIT`; any error rolls everything back.
+    /// and `commit` right before `COMMIT`; any error rolls everything back. While
+    /// writes are held, `f` runs in a savepoint of the held transaction instead.
     fn write<T>(
         &mut self,
         point: &'static str,
         commit: &'static str,
-        f: impl FnOnce(&Transaction<'_>, &dyn FaultInjector) -> Result<T, StoreError>,
+        f: impl FnOnce(&Connection, &dyn FaultInjector) -> Result<T, StoreError>,
     ) -> Result<T, StoreError> {
         self.check_integrity_point()?;
         self.faults.check(point)?;
         let faults = self.faults.clone();
+        if self.held {
+            // Inside the held transaction: a savepoint, so a failed write leaves the
+            // rest of it as it was; the held transaction commits it.
+            let sp = self.conn.savepoint().map_err(|e| sql_err(&e))?;
+            let out = f(&sp, faults.as_ref())?;
+            faults.check(commit)?;
+            sp.commit().map_err(|e| sql_err(&e))?;
+            return Ok(out);
+        }
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -628,7 +651,7 @@ impl SqliteStore {
 
 // ---------------------------------------------------------------- helpers
 
-fn counter_next(tx: &Transaction<'_>, name: &str) -> Result<u64, StoreError> {
+fn counter_next(tx: &Connection, name: &str) -> Result<u64, StoreError> {
     let current: Option<i64> = tx
         .query_row("SELECT value FROM counters WHERE name = ?1", [name], |r| {
             r.get(0)
@@ -655,11 +678,7 @@ struct AuditCtx<'a> {
     delivery: Option<&'a DeliveryId>,
 }
 
-fn push_audit(
-    tx: &Transaction<'_>,
-    ctx: AuditCtx<'_>,
-    audit: &AuditEvent,
-) -> Result<(), StoreError> {
+fn push_audit(tx: &Connection, ctx: AuditCtx<'_>, audit: &AuditEvent) -> Result<(), StoreError> {
     tx.execute(
         "INSERT INTO audit (at, swarm, delivery_id, kind, detail) VALUES (?1, ?2, ?3, ?4, ?5)",
         params![
@@ -677,10 +696,7 @@ fn push_audit(
 /// Records an operation that is evaluated afresh on every call (`driver.attach`, SPEC
 /// §14.2): a repeat with the same params replaces the stored result, so lookup shows
 /// the latest commit; different params are a conflict.
-pub(crate) fn upsert_operation(
-    tx: &Transaction<'_>,
-    op: &OperationRecord,
-) -> Result<(), StoreError> {
+pub(crate) fn upsert_operation(tx: &Connection, op: &OperationRecord) -> Result<(), StoreError> {
     let written = tx
         .execute(
             "INSERT INTO operations (principal, method, operation_id, params_digest, result, at,
@@ -711,7 +727,7 @@ pub(crate) fn upsert_operation(
     }
 }
 
-fn record_operation(tx: &Transaction<'_>, op: &OperationRecord) -> Result<(), StoreError> {
+fn record_operation(tx: &Connection, op: &OperationRecord) -> Result<(), StoreError> {
     let inserted = tx
         .execute(
             "INSERT INTO operations (principal, method, operation_id, params_digest, result, at,
@@ -788,7 +804,7 @@ fn stored_message(c: &Connection, d: DeliveryRecord) -> Result<StoredMessage, St
 }
 
 fn insert_delivery(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     d: &DeliveryRecord,
     terminal_at: Option<WallMs>,
 ) -> Result<(), StoreError> {
@@ -1069,7 +1085,7 @@ pub fn prune_detail(report: &PruneReport) -> String {
     format!("{} messages; {}", report.messages, ranges.join(", "))
 }
 
-fn within_limits(tx: &Transaction<'_>, a: &Admission) -> Result<bool, StoreError> {
+fn within_limits(tx: &Connection, a: &Admission) -> Result<bool, StoreError> {
     let count = |sql: &str, args: &[&dyn rusqlite::ToSql]| -> Result<u64, StoreError> {
         let n: i64 = tx
             .query_row(sql, args, |r| r.get(0))
@@ -1623,7 +1639,7 @@ impl ControlStore for SqliteStore {
 /// Writes a delivery's deduplication domain and stranded mark (SPEC §15.9). The
 /// mark is permanent: a write that would clear it is refused as corrupt.
 fn write_domain(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     id: &DeliveryId,
     domain: &DeliveryDomain,
 ) -> Result<(), StoreError> {
@@ -1653,7 +1669,7 @@ fn write_domain(
 /// The compare-and-set delivery transitions of [`OutboxStore::apply`], inside a
 /// caller's transaction (also used by lifecycle settlements).
 pub(crate) fn apply_transitions(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     faults: &dyn FaultInjector,
     writes: &[TransitionWrite],
 ) -> Result<(), StoreError> {
@@ -1725,7 +1741,7 @@ pub(crate) fn apply_transitions(
 /// caller's transaction (also used by `member.terminate` `stop_all`). Without `by` the
 /// revision keeps the committer of the one it replaces.
 pub(crate) fn commit_policy_in(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     faults: &dyn FaultInjector,
     policy: &PolicyRecord,
     at: WallMs,
@@ -1781,7 +1797,7 @@ pub(crate) fn commit_policy_in(
 /// Ends `end.session_id` (SPEC §15.4 "A session ends"): a compare-and-set on its
 /// being its member's latest session, not ended yet.
 pub(crate) fn end_session_in(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     end: &swarm_kernel_core::lineage::SessionEnd,
     at: WallMs,
 ) -> Result<(), StoreError> {
@@ -1808,12 +1824,37 @@ pub(crate) fn end_session_in(
 
 /// The compare-and-set epoch write of [`ControlStore::bind_session`], inside a
 /// caller's transaction (also used by intent-completing binds).
+/// Refuses with [`StoreError::Revoked`] when `driver` is a stored principal that is
+/// revoked (Lead #224 B3): `principal revoke` runs in another process and may have
+/// committed since the request's credential was checked, so a bind, a switch import
+/// and an attach check it again inside their own write transaction, before any
+/// write. A principal without a row is an in-process caller, which the credential
+/// check lets through as well.
+pub(crate) fn fence_driver(
+    tx: &Connection,
+    driver: &swarm_kernel_core::ids::DriverId,
+) -> Result<(), StoreError> {
+    let revoked: Option<bool> = tx
+        .query_row(
+            "SELECT revoked FROM principals WHERE principal_id = ?1",
+            [principal(&PrincipalRef::Driver(*driver))],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| sql_err(&e))?;
+    if revoked == Some(true) {
+        return Err(StoreError::Revoked);
+    }
+    Ok(())
+}
+
 pub(crate) fn bind_session_in(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     faults: &dyn FaultInjector,
     session: &SessionRecord,
     at: WallMs,
 ) -> Result<(), StoreError> {
+    fence_driver(tx, &session.driver)?;
     let current =
         current_session_of(tx, &session.swarm, &session.member)?.map_or(0, |s| s.epoch.get());
     if current.checked_add(1) != Some(session.epoch.get()) {
@@ -1911,7 +1952,7 @@ fn principal_from(c: &Connection, row: PrincipalRow) -> Result<PrincipalRecord, 
 }
 
 fn principal_audit(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     kind: &'static str,
     id: &PrincipalRef,
     at: WallMs,
@@ -1933,7 +1974,7 @@ fn principal_audit(
 /// The Swarms left without a live operator once `id` is revoked; call it before the
 /// revocation deletes the scopes. A stored ID that does not parse is counted but not
 /// named, so it cannot block the revocation.
-fn orphaned_by(tx: &Transaction<'_>, id: &PrincipalRef) -> Result<Revocation, StoreError> {
+fn orphaned_by(tx: &Connection, id: &PrincipalRef) -> Result<Revocation, StoreError> {
     if !matches!(id, PrincipalRef::Operator(_)) {
         return Ok(Revocation::default());
     }
@@ -1964,6 +2005,34 @@ fn orphaned_by(tx: &Transaction<'_>, id: &PrincipalRef) -> Result<Revocation, St
 }
 
 impl PrincipalStore for SqliteStore {
+    fn hold_writes(&mut self) -> Result<(), StoreError> {
+        if self.held {
+            return Err(StoreError::Conflict);
+        }
+        self.check_integrity_point()?;
+        self.conn
+            .execute_batch("BEGIN IMMEDIATE")
+            .map_err(|e| sql_err(&e))?;
+        self.held = true;
+        Ok(())
+    }
+
+    fn release_writes(&mut self, commit: bool) -> Result<(), StoreError> {
+        if !self.held {
+            return Ok(());
+        }
+        self.held = false;
+        if commit {
+            if let Err(e) = self.conn.execute_batch("COMMIT") {
+                // Nothing of it may stay half done.
+                let _ = self.conn.execute_batch("ROLLBACK");
+                return Err(sql_err(&e));
+            }
+            return Ok(());
+        }
+        self.conn.execute_batch("ROLLBACK").map_err(|e| sql_err(&e))
+    }
+
     fn principal(&self, id: &PrincipalRef) -> Result<Option<PrincipalRecord>, StoreError> {
         self.read(|c| {
             c.query_row(
