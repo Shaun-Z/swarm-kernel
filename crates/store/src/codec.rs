@@ -47,8 +47,12 @@ pub fn uint(v: i64) -> Result<u64, StoreError> {
 /// it could only fail as the kernel's own error.
 const MAX_NUMBER: u64 = (1 << 53) - 1;
 
-/// A `u64` for SQLite; values above `i64::MAX` cannot be stored.
+/// A `u64` for SQLite. One above [`MAX_NUMBER`] is refused: the kernel would take its own
+/// row for damage ([`uint`]).
 pub fn int(v: u64) -> Result<i64, StoreError> {
+    if v > MAX_NUMBER {
+        return Err(StoreError::Exhausted);
+    }
     i64::try_from(v).map_err(|_| StoreError::Exhausted)
 }
 

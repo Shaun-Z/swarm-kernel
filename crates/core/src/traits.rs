@@ -877,6 +877,7 @@ pub trait PrincipalStore {
         &self,
         token_hash: &[u8; 32],
     ) -> Result<Option<PrincipalRecord>, StoreError>;
+    /// Every principal.
     ///
     /// It also answers who holds a Swarm, so a grant that cannot be read makes the list
     /// `Corrupt`: it may be the one that is asked for. Every other read of a principal

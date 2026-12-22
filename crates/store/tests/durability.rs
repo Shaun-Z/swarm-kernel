@@ -10,7 +10,9 @@ mod tests {
 
     use rusqlite::Connection;
     use serde_json::{Value, json};
-    use swarm_kernel_core::traits::{FaultInjector, LedgerStore, NoFaults, WallMs};
+    use swarm_kernel_core::traits::{
+        FaultInjector, InjectedFault, LedgerStore, NoFaults, StoreError, WallMs,
+    };
     use swarm_kernel_server::service::AFTER_COMMIT;
     use swarm_kernel_store::{DB_FILE, OpenError, SCHEMA_VERSION, SqliteStore, points};
     use swarm_kernel_testkit::backend::{DirGuard, FixtureStore, make_private_dir, temp_store_dir};
@@ -1471,15 +1473,12 @@ mod tests {
         drop(store);
         let mut store = SqliteStore::open(&dir, faults.clone()).unwrap();
         faults.arm(points::PRUNE_COMMIT, 1);
-        assert!(
-            store
-                .prune(
-                    WallMs(u64::MAX / 2),
-                    WallMs(u64::MAX / 2),
-                    1_000,
-                    WallMs(NOW)
-                )
-                .is_err()
+        let all = WallMs((1 << 53) - 1);
+        assert_eq!(
+            store.prune(all, all, 1_000, WallMs(NOW)),
+            Err(StoreError::Injected(InjectedFault {
+                point: points::PRUNE_COMMIT
+            }))
         );
         assert_eq!(store.snapshot().unwrap(), before);
     }

@@ -1177,6 +1177,39 @@ mod tests {
         }
     }
 
+    /// The kernel never writes a number that it would take for damage (Lead #467): the
+    /// request fails instead, and the Swarm is served as before.
+    #[test]
+    fn a_number_that_could_not_be_read_back_is_not_written() {
+        const LARGEST: u64 = (1 << 53) - 1;
+        const EXPIRY: u64 = 30 * 60_000;
+        let mut f = fixture();
+        f["clock"]["now_utc_ms"] = json!(LARGEST - EXPIRY);
+        for rows in ["messages", "deliveries", "lineage", "proposals", "intents"] {
+            f[rows] = json!([]);
+        }
+        f["availability"] = json!({});
+        let mut h = authority_harness::<SqliteStore>(&f).unwrap();
+        let attach = json!({"swarm_id": BAD, "worker_generation": 1,
+            "binding_kinds": ["paseo"], "operation_id": "attach"});
+        ok(&call(&mut h, "driver", "driver.attach", &attach));
+        let send = |h: &mut H, key: &str| {
+            let p = json!({"swarm_id": BAD, "to": "bob", "thread_id": "t",
+                "from": {"session_id": session(BAD, "alice"), "epoch": 1}, "summary": "s",
+                "body": "b", "idempotency_key": key});
+            call(h, "driver", "message.send", &p)
+        };
+        ok(&send(&mut h, "largest"));
+        h.clock.advance(1);
+        assert_eq!(send(&mut h, "above").code(), Some("internal"));
+        let leases = ok(&call(&mut h, "driver", "driver.lease", &json!({"max": 8})));
+        let ends: i64 = raw(&h)
+            .query_row("SELECT expires_at FROM deliveries", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(u64::try_from(ends), Ok(LARGEST));
+        assert_eq!(leases["leases"].as_array().unwrap().len(), 1, "{leases}");
+    }
+
     /// `swarm.list` leaves out no Swarm without saying so.
     /// B2 of the verifier (#459): a number that no lease can follow, and a row that
     /// contradicts itself, mark their Swarm. The other one gets its leases in the same
