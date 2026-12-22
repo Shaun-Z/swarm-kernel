@@ -97,7 +97,9 @@
 //!   exact; P3-21), `error_data_absent`, `result` (exact),
 //!   `result_fields` (subset; a dotted key walks into the result and a numeric
 //!   segment indexes an array, e.g. `handback.header.offline`), `result_has` /
-//!   `result_absent` (keys), `same_result_as` (another step's result), `swarm_ids` (`swarm.list` order), `leases` (leased
+//!   `result_absent` (keys), `same_result_as` (another step's result), `same_error_as` (another step's
+//!   `error` object, field for field), `writes_nothing: true` (the store, audit
+//!   included, is unchanged by the step), `swarm_ids` (`swarm.list` order), `leases` (leased
 //!   delivery IDs in order), `events` (the names of the events routed with a
 //!   successful reply, in order), `event_versions` (the same events with their
 //!   internal routing tag, e.g. `message.state 0.3`; P3-11a), `rows_read_at_most` (the lineage,
@@ -120,6 +122,8 @@
 //!   `hard_end_ms` and `held_remaining_ms` (null: absent), `stranded` and `domain`
 //!   (`{driver_id, kind, handle}` or null, SPEC §15.9). `delivery_states` is also
 //!   allowed wherever a step expectation has `availability`.
+//! - `audit_deliveries: {kind: [delivery_id | null, ..]}`: the delivery each audit
+//!   row of `kind` links to, sorted (Lead #243).
 //! - `audit_details: {kind: {count?, includes?: [..], excludes?: [..],
 //!   max_detail_bytes?}}`: every audit row of `kind` contains each `includes`
 //!   string, none of the `excludes` strings, and at most `max_detail_bytes` bytes
@@ -644,11 +648,21 @@ fn error_of<'a>(r: &'a Response, what: &str) -> Result<&'a ErrorWire, String> {
         .ok_or_else(|| format!("{what}: expected an error, got {:?}", r.ok()))
 }
 
+/// The `error` object of a response as written, `None` for a success.
+fn error_body(r: &Response) -> Option<Value> {
+    serde_json::from_slice::<Value>(&r.raw)
+        .ok()?
+        .get_mut("error")
+        .map(Value::take)
+}
+
 fn check_step(w: &Value, r: &Response, results: &BTreeMap<String, Map<String, Value>>) -> R {
     let e = Expect::new(w)?;
     e.ignore(&[
         "name",
         "rows_read_at_most",
+        "writes_nothing",
+        "same_error_as",
         "availability",
         "delivery_states",
     ]);
@@ -888,6 +902,24 @@ fn check_final<S: FixtureStore>(h: &mut Harness<S>, e: &Expect<'_>) -> R {
                 &format!("audit {kind}"),
                 u64::try_from(count).ok(),
                 n.as_u64(),
+            )?;
+        }
+    }
+    // Lead #243: the delivery each audit row of a kind links to, sorted; `null` is a
+    // row with no delivery.
+    if let Some(want) = e.get("audit_deliveries").and_then(Value::as_object) {
+        let rows = h.service.store().audit_view();
+        for (kind, w) in want {
+            let mut got: Vec<Value> = rows
+                .iter()
+                .filter(|r| r.3 == *kind)
+                .map(|r| r.2.clone().map_or(Value::Null, Value::String))
+                .collect();
+            got.sort_by_key(Value::to_string);
+            check(
+                &format!("audit_deliveries {kind}"),
+                Some(&Value::Array(got)),
+                Some(w),
             )?;
         }
     }
@@ -1158,6 +1190,7 @@ fn run_one<S: FixtureStore>(
         return Err(format!("step expectation `{orphan}` names no step"));
     }
     let mut results: BTreeMap<String, Map<String, Value>> = BTreeMap::new();
+    let mut errors: BTreeMap<String, Value> = BTreeMap::new();
     for step in steps {
         let name = text(step, "name")?;
         let silent;
@@ -1184,6 +1217,10 @@ fn run_one<S: FixtureStore>(
             runner.h.clock.advance(ms);
         }
         let rows_before = runner.h.service.store().rows_read();
+        let snapshot_before = want
+            .get(name)
+            .and_then(|w| w.get("writes_nothing"))
+            .map(|_| runner.h.service.store().snapshot_text());
         let r = if let Some(spec) = step.get("offline_downgrade") {
             runner.offline_downgrade(step, spec, &results)
         } else if let Some(spec) = step.get("swarm_show") {
@@ -1213,6 +1250,26 @@ fn run_one<S: FixtureStore>(
                 }
             }
             check_step(w, &r, &results).map_err(|m| format!("{name}: {m}"))?;
+            // `writes_nothing: true`: the store, audit included, is as before the
+            // step (Lead #238 N4).
+            if let Some(before) = snapshot_before {
+                let after = runner.h.service.store().snapshot_text();
+                if after != before {
+                    return Err(format!("{name}: the step changed the store"));
+                }
+            }
+            // `same_error_as: step`: the error object equals that earlier step's,
+            // field for field (code, message and data).
+            if let Some(other) = w.get("same_error_as").and_then(Value::as_str) {
+                let earlier = errors
+                    .get(other)
+                    .ok_or(format!("{name}: no error from {other}"))?;
+                check(
+                    &format!("{name}: same error as {other}"),
+                    error_body(&r).as_ref(),
+                    Some(earlier),
+                )?;
+            }
             if let Some(records) = w.get("availability") {
                 crate::vectors_availability::check_records(&runner.h, records)
                     .map_err(|m| format!("{name}: {m}"))?;
@@ -1224,6 +1281,9 @@ fn run_one<S: FixtureStore>(
         }
         if let Some(map) = r.ok() {
             results.insert(name.to_owned(), map.clone());
+        }
+        if let Some(body) = error_body(&r) {
+            errors.insert(name.to_owned(), body);
         }
     }
     check_final(&mut runner.h, &exp)?;

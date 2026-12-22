@@ -785,7 +785,16 @@ fn a_pinned_intent_report_from_another_domain_is_not_found() {
             "state": "done", "lease_epoch": 1, "driver_epoch": 1,
             "leased_by": "driver_a", "pin": pin}
     ]);
-    let not_found = |name: &str| json!({"name": name, "error_code": "not_found"});
+    // Lead #238 N4: field for field the unknown ID's answer, with no state change and
+    // no audit.
+    let not_found = |name: &str| {
+        if name == "unknown" {
+            json!({"name": name, "error_code": "not_found", "writes_nothing": true})
+        } else {
+            json!({"name": name, "error_code": "not_found", "writes_nothing": true,
+                "same_error_as": "unknown"})
+        }
+    };
     run(
         "another principal",
         json!({"fixture": f.clone(), "steps": [

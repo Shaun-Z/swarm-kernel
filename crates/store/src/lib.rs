@@ -1733,6 +1733,14 @@ pub(crate) fn apply_transitions(
             delivery: Some(&w.delivery_id),
         };
         push_audit(tx, ctx, &w.audit)?;
+        if let Some(also) = &w.also_audit {
+            let ctx = AuditCtx {
+                at: w.at,
+                swarm: Some(&record.message_id.swarm),
+                delivery: Some(&w.delivery_id),
+            };
+            push_audit(tx, ctx, also)?;
+        }
         faults.check(points::APPLY_AFTER_AUDIT)?;
     }
     Ok(())

@@ -23,7 +23,7 @@ use swarm_kernel_core::lineage::{
     MAX_LINEAGE_DEPTH, MAX_LINEAGE_GRANTS_BYTES, PlacementWrite, SettlementReason,
     TerminationReason,
 };
-use swarm_kernel_core::traits::{PolicyRecord, PrincipalRef, SessionRecord, WallMs};
+use swarm_kernel_core::traits::{PolicyRecord, PrincipalRef, SessionRecord, StoreError, WallMs};
 use swarm_kernel_proto::authority::{
     CommitBindingWire, CommitSessionWire, SettledCount, SettledKind, SwarmModeAbortParams,
     SwarmModeAbortResult, SwarmModeBeginParams, SwarmModeBeginResult, SwarmModeCommitParams,
@@ -786,27 +786,36 @@ impl<S: Store> Service<S> {
         }
         write.operation = Some(self.operation(key, digest, &result)?);
         let deliveries = write.deliveries.clone();
-        self.store.switch(SwitchWrite {
-            swarm,
-            at: now,
-            step: SwitchStep::Commit(Box::new(SwitchCommit {
-                transition: p.transition_id.0,
-                expected: current,
-                change: ModeChange {
-                    authority: Authority::Kernel,
-                    native_mode: record.native_mode,
-                    mode_revision,
-                    driver_epoch,
-                },
-                lifecycle: write,
-                sessions,
-                close_window: window.map(|_| p.operation_id.0.as_str().to_owned()),
-                handback: None,
-                counter,
-            })),
-            audit: events,
-            operation: None,
-        })?;
+        self.store
+            .switch(SwitchWrite {
+                swarm,
+                at: now,
+                step: SwitchStep::Commit(Box::new(SwitchCommit {
+                    transition: p.transition_id.0,
+                    expected: current,
+                    change: ModeChange {
+                        authority: Authority::Kernel,
+                        native_mode: record.native_mode,
+                        mode_revision,
+                        driver_epoch,
+                    },
+                    lifecycle: write,
+                    sessions,
+                    close_window: window.map(|_| p.operation_id.0.as_str().to_owned()),
+                    handback: None,
+                    counter,
+                })),
+                audit: events,
+                operation: None,
+            })
+            .map_err(|e| match e {
+                // Lead #238: a Driver revoked after the pre-write check but before this
+                // write is refused as the pre-write check refuses one revoked earlier.
+                // The caller is the operator, who is not revoked, so the answer must not
+                // depend on timing.
+                StoreError::Revoked => invalid("a driver is not a live driver of the operator"),
+                e => e.into(),
+            })?;
         // The epoch advanced: no attachment survives the switch.
         self.attachments.revoke_all(&swarm);
         self.committed()?;

@@ -722,7 +722,12 @@ The human chose the recommended option (1) for Q1a, Q1b and Q2 on 2026-12-12 (AD
 - **Schema 15 also records the binding kind of each approved launch** (SPEC §15.8 `member.reset`). Existing approved launches and intents without a kind were written by 0.3, which had only Paseo bindings, so the migration gives them kind `paseo`. A token-only Reset (`member.reset`) whose approved launch has another kind than the member's current session gets `conflict` / `kind_change_gated`, also for a pull-only session; such a member is Reset through a `reset` entry in a gated `policy.commit`.
 - **Revoking a driver principal now changes Swarms.** With the new binary, `principal revoke` for a driver, or for an operator with drivers, also ends those sessions, strands their bound deliveries, ends the resets that expected them and removes the principal's attachment records, in the revocation's transaction. Each member affected needs a `create` intent to work again. A revocation made with an older binary ended no session; running `principal revoke` again with the new binary ends them.
 - **Revoking while the kernel runs.** `principal revoke` works while `serve` runs. Until H2, the running kernel then sends no `message.state` events for the deliveries that the revocation stranded. A panel that relies on those events shows the new states only after its next read.
-- Ledgers that a development build of the H1-2 branch changed to schema 15 before the `revoked` end reason or the launch kind existed cannot record a revocation that ends a session, or read an approved launch. Use a fresh kernel home for such tests.
+- **Schema 15 was amended during H1-2** (Lead #224, #243), without a new schema number. The amendments are:
+  - `lease_session_id` and `lease_session_epoch` on each delivery: the recipient session its lease was issued to, which occupancy and accounting use (SPEC §15.9);
+  - `replaced_at` on each session, the time a later bind replaced it; the migration backfills 0 for every existing session that a later bind already replaced, so the revocation's index skips them;
+  - the end reason `terminated`, for a session ended by termination or by removal from the policy (SPEC §15.4);
+  - the end reason `revoked` and the binding kind of each approved launch (above).
+- A development ledger at schema 15 that was created before these amendments lacks them, and the binary does not change it again because its schema number is already 15. It may refuse writes or read wrong values. Use a fresh kernel home for such tests.
 
 **Never automatic.** If the kernel is unreachable, the Swarm refuses new work and says so. It does not fall back to Paseo.
 

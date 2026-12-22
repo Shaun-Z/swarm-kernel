@@ -63,6 +63,7 @@ impl<S: Store> Service<S> {
             .next;
         Ok(TransitionWrite {
             close_lease: false,
+            also_audit: None,
             delivery_id: d.delivery_id,
             expected: d.status,
             expected_lease: d.lease_epoch,
@@ -151,7 +152,8 @@ impl<S: Store> Service<S> {
                     if strand.deadline.is_some() {
                         w.deadline = strand.deadline;
                     }
-                    write.audit.push(strand.audit);
+                    // Linked to the delivery, as a strand of its own would be.
+                    w.also_audit = Some(strand.audit);
                 }
                 None => {
                     write.deliveries.push(strand);

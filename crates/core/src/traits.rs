@@ -253,6 +253,10 @@ pub struct TransitionWrite {
     /// stranded. `None` keeps the stored one.
     pub domain: Option<crate::binding::DeliveryDomain>,
     pub audit: AuditEvent,
+    /// A second audit event of the same change, recorded with the same delivery
+    /// (Lead #243): the `delivery.stranded` of a strand merged into another
+    /// settlement of the delivery in one write.
+    pub also_audit: Option<AuditEvent>,
     /// Effective wall time of the change; stores record it as the time a delivery
     /// became terminal (retention, SPEC §8).
     pub at: WallMs,

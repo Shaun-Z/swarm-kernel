@@ -809,6 +809,7 @@ impl<S: Store> Service<S> {
             expected: record.status,
             expected_lease: record.lease_epoch,
             close_lease,
+            also_audit: None,
             next,
             lease: None,
             deadline,

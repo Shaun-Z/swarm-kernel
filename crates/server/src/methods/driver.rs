@@ -266,6 +266,7 @@ impl<S: Store> Service<S> {
                 Self::holder_for(caller, access, attach_epoch).ok_or(KernelError::Internal)?;
             writes.push(TransitionWrite {
                 close_lease: false,
+                also_audit: None,
                 delivery_id: record.delivery_id,
                 expected: record.status,
                 expected_lease: record.lease_epoch,
@@ -1064,6 +1065,7 @@ impl<S: Store> Service<S> {
         })?;
         let w = TransitionWrite {
             close_lease: false,
+            also_audit: None,
             delivery_id: d.delivery_id,
             expected: d.status,
             expected_lease: d.lease_epoch,

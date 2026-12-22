@@ -1450,6 +1450,14 @@ fn apply_transitions(t: &mut Tables, writes: &[TransitionWrite]) -> Result<(), S
             delivery: Some(w.delivery_id),
             event: w.audit.clone(),
         });
+        if let Some(also) = &w.also_audit {
+            t.audit.push(AuditRow {
+                at: w.at,
+                swarm: Some(record.message_id.swarm),
+                delivery: Some(w.delivery_id),
+                event: also.clone(),
+            });
+        }
     }
     Ok(())
 }
@@ -2561,6 +2569,7 @@ mod tests {
     ) -> TransitionWrite {
         TransitionWrite {
             close_lease: false,
+            also_audit: None,
             delivery_id: id,
             expected: DeliveryStatus::new(from.0, from.0 != DeliveryState::Queued),
             expected_lease: from.1,

@@ -547,7 +547,8 @@ mod tests {
     /// Lead #224 B3: a revocation that another connection (the `principal revoke`
     /// CLI) commits after the commit's checks and before its write refuses the
     /// import: the binding principal is checked again inside the switch's own
-    /// transaction, the refusal is the one at authentication, and nothing is
+    /// transaction, the refusal is the pre-write check's `invalid_params` (Lead #238:
+    /// the caller is the operator, not the revoked Driver), and nothing is
     /// written: the Swarm stays `native`, the transition stays open, and the revoked
     /// driver owns no session. SQLite only (two connections); hooks, no sleeps.
     #[test]
@@ -605,7 +606,8 @@ mod tests {
             &json!({"operation_id": "op-c", "transition_id": transition,
                 "bindings": [binding("kid", DRV, "agent-kid"), binding("alice", DRV, "agent-alice")]}));
         assert_eq!(slot.lock().unwrap().take(), Some(Ok(())));
-        assert_eq!(committed.code(), Some("unauthenticated"), "{committed:?}");
+        // Lead #238: the same answer as for a Driver revoked before the commit.
+        assert_eq!(committed.code(), Some("invalid_params"), "{committed:?}");
         let store = h.service.store();
         assert_eq!(store.open_sessions_of(&drv).unwrap(), Vec::new());
         let swarm = SWARM.parse().unwrap();
@@ -617,6 +619,19 @@ mod tests {
             "swarm.mode.get",
             &json!({"swarm_id": SWARM}),
         );
-        assert!(get.ok().unwrap().get("last_transition").is_none());
+        let get = get.ok().unwrap();
+        assert!(get.get("last_transition").is_none());
+        // The transition stays open, so the operator can commit again without it.
+        assert_eq!(get["record"]["transition"]["transition_id"], transition);
+        assert_eq!(get["record"]["transition"]["phase"], "fencing_in");
+        // Field for field the refusal a commit gets once the revocation is stored.
+        let again = h.call_at(&op, Version::V0_3, "swarm.mode.commit",
+            &json!({"operation_id": "op-c2", "transition_id": transition,
+                "bindings": [binding("kid", DRV, "agent-kid"), binding("alice", DRV, "agent-alice")]}));
+        let error = |r: &swarm_kernel_testkit::harness::Response| {
+            serde_json::from_slice::<serde_json::Value>(&r.raw).unwrap()["error"].clone()
+        };
+        assert_eq!(again.code(), Some("invalid_params"));
+        assert_eq!(error(&again), error(&committed));
     }
 }

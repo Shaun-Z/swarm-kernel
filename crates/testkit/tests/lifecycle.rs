@@ -1549,6 +1549,9 @@ mod tests {
                 "delivery_states": all_three("uncertain"),
                 "intents_of": {"kid": [{"kind": "archive", "state": "pending", "origin": "terminate"}]},
                 "audit_counts": {"delivery.stranded": 3},
+                // Lead #243: a strand merged into the termination's own write keeps
+                // its delivery link.
+                "audit_deliveries": {"delivery.stranded": [D_Q, D_D, D_U]},
                 "audit_details": {"session.ended": {"count": 1,
                     "includes": [" member kid epoch 1 ", " reason terminated"]}}
             }),
@@ -1578,6 +1581,111 @@ mod tests {
                 "intents_of": {"kid": [{"kind": "archive", "state": "pending", "origin": "terminate"}]},
                 // The fourth deadline is the queued alice → bob delivery's own.
                 "audit_counts": {"delivery.stranded": 3, "delivery.deadline": 4}
+            }),
+        );
+    }
+
+    /// Lead #243 B2 gap: after termination the pending `archive` is leased by the
+    /// old owner through the session's historical binding, and its `done` settles it.
+    #[test]
+    fn the_termination_archive_is_leased_through_the_historical_binding() {
+        run(
+            json!({"fixture": bound_to_kid(), "steps": [
+                attach(),
+                terminate_kid(),
+                lease("l"),
+                report("done", json!("l.intents.0.intent_id"), 1, json!({"kind": "done"})),
+                report("again", json!("l.intents.0.intent_id"), 1, json!({"kind": "done"}))
+            ]}),
+            json!({
+                "step_expectations": [
+                    {"name": "t", "result_has": ["terminated"]},
+                    {"name": "l", "result_fields": {"intents.0.kind": "archive",
+                        "intents.0.member_id": "kid",
+                        "intents.0.expected_session.session_id": KID,
+                        "intents.0.expected_session.epoch": 1}},
+                    {"name": "done", "result": {"state": "done"}},
+                    {"name": "again", "result": {"state": "done"}}
+                ],
+                "intents_of": {"kid": [{"kind": "archive", "state": "done", "origin": "terminate"}]},
+                "lineage": {"kid": {"state": "terminated"}}
+            }),
+        );
+    }
+
+    /// Lead #243 B2 gap: after removal and re-add, the reused member ID binds a new
+    /// session at the next epoch through the re-add's `create`, which the plan
+    /// refuses as `member_busy` until the removal's archive is done; the old epoch
+    /// stays refused.
+    #[test]
+    fn a_member_id_reused_after_removal_binds_a_new_epoch() {
+        let mut f = fixture();
+        let full = f["policy"].clone();
+        let mut without = full.clone();
+        without["members"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|m| m["member_id"] != "alice");
+        let remove = json!({"swarm_id": SWARM, "expected_revision": 1, "digest": d("dd"),
+            "policy": without, "operation_id": "op-remove",
+            "plan": [{"action": "archive", "member_id": "alice",
+                "expected_session": {"session_id": ALICE, "epoch": 1}, "replay_key": "rk-a-alice"}]});
+        let readd = json!({"swarm_id": SWARM, "expected_revision": 2, "digest": d("de"),
+            "policy": full, "operation_id": "op-readd",
+            "plan": [{"action": "create", "member_id": "alice", "launch_digest": d("bb"),
+                "prompt_digest": d("cc"), "replay_key": "rk-c-alice"}],
+            "publication": {"publication_digest": d("ee"), "replay_key": "rk-pub"}});
+        let mut readd_busy = readd.clone();
+        readd_busy["operation_id"] = json!("op-readd-busy");
+        grant(&mut f, "policy.commit", &remove);
+        grant(&mut f, "policy.commit", &readd_busy);
+        grant(&mut f, "policy.commit", &readd);
+        let old_send = json!({"name": "old_epoch", "connection": "w", "caller": "driver_a",
+            "method": "message.send",
+            "params": {"swarm_id": SWARM, "from": {"session_id": ALICE, "epoch": 1}, "to": "lead",
+                "thread_id": "t", "summary": "s", "body": "b", "idempotency_key": "k-old"}});
+        run(
+            json!({"fixture": f, "steps": [
+                attach(),
+                {"name": "remove", "caller": "operator", "method": "policy.commit", "params": remove},
+                // While the archive is open the member is busy for a create.
+                {"name": "readd_busy", "caller": "operator", "method": "policy.commit", "params": readd_busy},
+                lease("l1"),
+                report("archive_done", json!("l1.intents.0.intent_id"), 1, json!({"kind": "done"})),
+                {"name": "readd", "caller": "operator", "method": "policy.commit", "params": readd},
+                lease("l2"),
+                report("pub_done", json!("l2.intents.0.intent_id"), 1, json!({"kind": "done"})),
+                lease("l3"),
+                {"name": "bind", "connection": "w", "caller": "driver_a", "method": "session.bind",
+                    "params": {"swarm_id": SWARM, "member_id": "alice",
+                        "binding": {"kind": "paseo", "agent_id": "agent-alice-2"},
+                        "operation_id": "op-bind-alice",
+                        "use_results": {"intent_id": "l3.intents.0.intent_id"}}},
+                {"name": "new_epoch", "connection": "w", "caller": "driver_a", "method": "message.send",
+                    "params": {"swarm_id": SWARM, "to": "lead", "thread_id": "t", "summary": "s",
+                        "body": "b", "idempotency_key": "k-new",
+                        "use_results": {"from": "bind.session"}}},
+                old_send
+            ]}),
+            json!({
+                "step_expectations": [
+                    {"name": "remove", "result_fields": {"revision": 2}},
+                    {"name": "readd_busy", "error_code": "conflict", "error_reason": "member_busy"},
+                    {"name": "l1", "result_fields": {"intents.0.kind": "archive",
+                        "intents.0.member_id": "alice"}},
+                    {"name": "archive_done", "result": {"state": "done"}},
+                    {"name": "readd", "result_fields": {"revision": 3}},
+                    {"name": "pub_done", "result": {"state": "done"}},
+                    {"name": "l3", "result_fields": {"intents.0.kind": "create",
+                        "intents.0.member_id": "alice"}},
+                    {"name": "bind", "result_fields": {"session.epoch": 2}, "result_absent": ["revoked"]},
+                    {"name": "new_epoch", "result_has": ["message_id"]},
+                    {"name": "old_epoch", "error_code": "conflict"}
+                ],
+                "intents_of": {"alice": [{"kind": "archive", "state": "done", "origin": "apply"},
+                    {"kind": "create", "state": "done", "origin": "apply"}]},
+                "audit_details": {"session.ended": {"count": 1,
+                    "includes": [" member alice epoch 1 ", " reason terminated"]}}
             }),
         );
     }

@@ -308,6 +308,7 @@ mod tests {
             let current = other.delivery(&d2).unwrap().unwrap();
             let change = TransitionWrite {
                 close_lease: false,
+                also_audit: None,
                 delivery_id: d2,
                 expected: current.status,
                 expected_lease: current.lease_epoch,
