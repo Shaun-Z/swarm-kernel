@@ -209,6 +209,63 @@ name_id!(
     is_valid_key
 );
 
+name_id!(
+    /// A `binding_kind` (SPEC §15.4): 1–64 bytes of
+    /// `^[a-z][a-z0-9]*(-[a-z0-9]+)*(\.[a-z][a-z0-9]*(-[a-z0-9]+)*)*$`. The kernel
+    /// compares kinds byte for byte and never interprets them. `none` is valid here
+    /// and marks a pull-only session; whether a context accepts it is the caller's rule.
+    BindingKind,
+    is_valid_binding_kind
+);
+name_id!(
+    /// A native session handle (SPEC §15.4): 1–256 printable ASCII bytes
+    /// (0x21–0x7E), opaque. It replaces the 0.3 `agent_id`.
+    Handle,
+    is_valid_handle
+);
+
+impl BindingKind {
+    /// The reserved kind of a pull-only session (SPEC §15.4).
+    pub const NONE: &'static str = "none";
+
+    /// The kind of every 0.3 binding (`{kind: "paseo", agent_id}`).
+    pub const PASEO: &'static str = "paseo";
+
+    pub fn none() -> Self {
+        Self(Self::NONE.to_owned())
+    }
+
+    pub fn paseo() -> Self {
+        Self(Self::PASEO.to_owned())
+    }
+
+    pub fn is_none(&self) -> bool {
+        self.0 == Self::NONE
+    }
+}
+
+/// One dot-separated part of a binding kind: `[a-z][a-z0-9]*(-[a-z0-9]+)*`.
+fn is_valid_kind_part(part: &str) -> bool {
+    let bytes = part.as_bytes();
+    let Some(first) = bytes.first() else {
+        return false;
+    };
+    first.is_ascii_lowercase()
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
+        && !part.ends_with('-')
+        && !part.contains("--")
+}
+
+fn is_valid_binding_kind(text: &str) -> bool {
+    (1..=64).contains(&text.len()) && text.split('.').all(is_valid_kind_part)
+}
+
+fn is_valid_handle(text: &str) -> bool {
+    (1..=256).contains(&text.len()) && text.bytes().all(|b| (0x21..=0x7e).contains(&b))
+}
+
 fn is_valid_pool(text: &str) -> bool {
     let bytes = text.as_bytes();
     match bytes.split_first() {
@@ -342,5 +399,51 @@ mod tests {
         let last = Seq::new(MAX_SAFE_INTEGER).unwrap();
         assert_eq!(last.next(), None);
         assert_eq!(Seq::FIRST.next().map(Seq::get), Some(2));
+    }
+
+    #[test]
+    fn binding_kinds_follow_the_pattern() {
+        for good in [
+            "paseo",
+            "claude-code",
+            "codex-app-server",
+            "pi-rpc",
+            "none",
+            "com.example.agent",
+            "a1.b2-c3",
+            &"a".repeat(64),
+        ] {
+            assert!(BindingKind::parse(good).is_ok(), "{good}");
+        }
+        for bad in [
+            "",
+            "Paseo",
+            "1abc",
+            "-abc",
+            "abc-",
+            "a--b",
+            "a.",
+            ".a",
+            "a..b",
+            "a.-b",
+            "a.1b",
+            "a_b",
+            "a b",
+            &"a".repeat(65),
+        ] {
+            assert!(BindingKind::parse(bad).is_err(), "{bad:?}");
+        }
+        assert!(BindingKind::none().is_none());
+        assert!(!BindingKind::paseo().is_none());
+    }
+
+    #[test]
+    fn handles_are_printable_ascii_up_to_256_bytes() {
+        assert!(Handle::parse("agent-1/x:y").is_ok());
+        assert!(Handle::parse(&"h".repeat(256)).is_ok());
+        for bad in ["", " ", "a b", "tab\t", "\u{7f}", "é"] {
+            assert!(Handle::parse(bad).is_err(), "{bad:?}");
+        }
+        assert!(Handle::parse(&"h".repeat(257)).is_err());
     }
 }

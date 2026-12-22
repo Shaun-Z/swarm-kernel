@@ -7,6 +7,7 @@ pub mod authority;
 pub mod authz;
 pub mod availability;
 pub mod base32;
+pub mod binding;
 pub mod deadline;
 pub mod delivery;
 pub mod error;

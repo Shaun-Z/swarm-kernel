@@ -123,6 +123,14 @@ pub enum DeliveryEvent {
     OperatorAbandon,
     /// `delivery.resolve` with `requeue`.
     OperatorRequeue { accept_duplicate: bool },
+    /// SPEC §15.9 "Stranded": a bound delivery was found outside its deduplication
+    /// domain. `queued` with `outcome_unknown` becomes `uncertain`; an `uncertain` one
+    /// keeps its state (the caller records the mark and `owner_changed`).
+    Strand,
+    /// SPEC §15.9: the deadline of a stranded `uncertain` delivery. It becomes
+    /// `expired` with `outcome_unknown` kept, the one exception to §8. The caller
+    /// checks that the delivery is stranded.
+    StrandedDeadline,
 }
 
 /// Why the kernel settled a delivery by the authorization-loss rule (SPEC §8,
@@ -153,7 +161,7 @@ impl LossReason {
 
 impl DeliveryEvent {
     /// Every event value, for exhaustive tests.
-    pub const ALL: [DeliveryEvent; 20] = [
+    pub const ALL: [DeliveryEvent; 22] = [
         DeliveryEvent::Enqueue,
         DeliveryEvent::Lease,
         DeliveryEvent::ReportHandedOff,
@@ -184,6 +192,8 @@ impl DeliveryEvent {
         DeliveryEvent::OperatorRequeue {
             accept_duplicate: false,
         },
+        DeliveryEvent::Strand,
+        DeliveryEvent::StrandedDeadline,
     ];
 }
 
@@ -306,6 +316,12 @@ pub fn transition(
                 Err(TransitionError::RequiresAcceptDuplicate)
             }
         }
+
+        // SPEC §15.9: only a bound delivery is stranded; an open lease is checked when
+        // it ends, so `dispatching` is refused here.
+        (S::Queued, E::Strand) if unknown => Ok(Transition::to(S::Uncertain, true)),
+        (S::Uncertain, E::Strand) => Ok(Transition { next: current }),
+        (S::Uncertain, E::StrandedDeadline) => Ok(Transition::to(S::Expired, unknown)),
 
         _ => refuse,
     }
@@ -723,6 +739,36 @@ mod tests {
                 },
                 Some(true),
                 (S::Queued, true),
+            ),
+            // SPEC §15.9 (R3): stranding and the stranded deadline.
+            (S::Queued, Some(true), E::Strand, None, (S::Uncertain, true)),
+            (
+                S::Uncertain,
+                Some(true),
+                E::Strand,
+                None,
+                (S::Uncertain, true),
+            ),
+            (
+                S::Uncertain,
+                Some(false),
+                E::Strand,
+                None,
+                (S::Uncertain, false),
+            ),
+            (
+                S::Uncertain,
+                Some(true),
+                E::StrandedDeadline,
+                None,
+                (S::Expired, true),
+            ),
+            (
+                S::Uncertain,
+                Some(false),
+                E::StrandedDeadline,
+                None,
+                (S::Expired, false),
             ),
         ];
         // The reason never changes the transition: every reason uses the rows

@@ -4,7 +4,9 @@
 //! attached connection per Swarm, and [`decide_attach`] / [`admission`] decide.
 
 use crate::error::Reason;
-use crate::ids::{MAX_SAFE_INTEGER, NodeId, OperationId, OperatorId, SwarmId, TransitionId};
+use crate::ids::{
+    BindingKind, MAX_SAFE_INTEGER, NodeId, OperationId, OperatorId, SwarmId, TransitionId,
+};
 use crate::operator::GrantId;
 use crate::traits::WallMs;
 
@@ -676,6 +678,127 @@ pub fn decide_attach(
     })
 }
 
+/// At most this many attachments per Swarm, one per driver principal (SPEC §15.4).
+pub const MAX_ATTACHMENTS: usize = 16;
+/// At most this many binding kinds per attachment (SPEC §15.4).
+pub const MAX_BINDING_KINDS: usize = 8;
+
+/// What the store keeps about one driver principal's attachment to a Swarm (SPEC
+/// §15.4). It survives restarts so that `attach_epoch` only ever rises; the
+/// connection that holds it lives in memory only.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AttachmentRecord {
+    /// Rises with each accepted attach of this principal; never reused.
+    pub attach_epoch: u64,
+    /// The principal's highest accepted `worker_generation` in this Swarm.
+    pub worker_generation: u64,
+    /// The kinds the current (or last) attachment declared.
+    pub kinds: Vec<BindingKind>,
+}
+
+/// What an accepted 0.4 `driver.attach` writes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DriverAttach {
+    /// The Swarm-level fields: `driver_epoch` rises with every accepted attach of any
+    /// driver (§15.4); `worker_generation` keeps the Swarm's highest.
+    pub swarm: Attach,
+    /// The principal's new record.
+    pub attachment: AttachmentRecord,
+    /// The same worker of the same principal reattached (equal generation).
+    pub reattach: bool,
+}
+
+/// Why the declared kinds are not acceptable (`invalid_params`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KindsError {
+    /// Not 1–8 kinds.
+    Count,
+    /// A kind appears twice.
+    Duplicate,
+    /// `none` is reserved for pull-only sessions.
+    ReservedNone,
+}
+
+/// The `binding_kinds` shape of SPEC §15.4: 1–8 distinct kinds, none of them `none`.
+pub fn validate_binding_kinds(kinds: &[BindingKind]) -> Result<(), KindsError> {
+    if kinds.is_empty() || kinds.len() > MAX_BINDING_KINDS {
+        return Err(KindsError::Count);
+    }
+    if kinds.iter().any(BindingKind::is_none) {
+        return Err(KindsError::ReservedNone);
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    if !kinds.iter().all(|kind| seen.insert(kind)) {
+        return Err(KindsError::Duplicate);
+    }
+    Ok(())
+}
+
+/// Why a 0.4 `driver.attach` was refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DriverAttachRefusal {
+    /// `conflict` with this reason.
+    Conflict(Reason),
+    /// `busy`: the Swarm already has [`MAX_ATTACHMENTS`] attachments of other
+    /// principals.
+    Full,
+    /// An epoch cannot advance within the protocol's integer range.
+    Exhausted,
+}
+
+/// The `driver.attach` rules of SPEC §15.4 for one driver principal, in check order:
+/// the Swarm-level checks of §14.2 (`fencing_in`, `native`, mode revision), the
+/// principal's own worker generation (`stale_worker` when lower; equal reattaches;
+/// higher supersedes), then the attachment limit. `own` is the principal's stored
+/// record, if it ever attached; `others_attached` counts the other principals with a
+/// live attachment now. An attach supersedes only the same principal's attachment.
+/// The kinds' shape is checked before ([`validate_binding_kinds`]).
+pub fn decide_driver_attach(
+    record: &AuthorityRecord,
+    own: Option<&AttachmentRecord>,
+    others_attached: usize,
+    worker_generation: u64,
+    kinds: &[BindingKind],
+    expected_mode_revision: u64,
+) -> Result<DriverAttach, DriverAttachRefusal> {
+    use DriverAttachRefusal::Conflict;
+    if record.open_phase() == Some(TransitionPhase::FencingIn) {
+        return Err(Conflict(Reason::TransitionInProgress));
+    }
+    if !record.is_kernel() {
+        return Err(Conflict(Reason::NotKernelPrimary));
+    }
+    if record.mode_revision != expected_mode_revision {
+        return Err(Conflict(Reason::RevisionMismatch));
+    }
+    if own.is_some_and(|a| worker_generation < a.worker_generation) {
+        return Err(Conflict(Reason::StaleWorker));
+    }
+    if others_attached >= MAX_ATTACHMENTS {
+        return Err(DriverAttachRefusal::Full);
+    }
+    let bump = |e: u64| {
+        e.checked_add(1)
+            .filter(|e| *e <= MAX_SAFE_INTEGER)
+            .ok_or(DriverAttachRefusal::Exhausted)
+    };
+    let driver_epoch = bump(record.driver_epoch)?;
+    let attach_epoch = bump(own.map_or(0, |a| a.attach_epoch))?;
+    Ok(DriverAttach {
+        swarm: Attach {
+            driver_epoch,
+            worker_generation: record.worker_generation.max(worker_generation),
+            reattach: own.is_some_and(|a| a.worker_generation == worker_generation),
+        },
+        attachment: AttachmentRecord {
+            attach_epoch,
+            worker_generation,
+            kinds: kinds.to_vec(),
+        },
+        reattach: own.is_some_and(|a| a.worker_generation == worker_generation),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -717,6 +840,126 @@ mod tests {
         );
         assert!(!r.is_managed_native() && r.is_consistent());
         assert_eq!(admission(&r), Err(Reason::NotKernelPrimary));
+    }
+
+    fn kinds(names: &[&str]) -> Vec<BindingKind> {
+        names
+            .iter()
+            .map(|n| BindingKind::parse(n).unwrap())
+            .collect()
+    }
+
+    fn own(epoch: u64, generation: u64) -> AttachmentRecord {
+        AttachmentRecord {
+            attach_epoch: epoch,
+            worker_generation: generation,
+            kinds: kinds(&["paseo"]),
+        }
+    }
+
+    #[test]
+    fn binding_kinds_are_one_to_eight_distinct_and_never_none() {
+        assert_eq!(validate_binding_kinds(&kinds(&["paseo"])), Ok(()));
+        assert_eq!(
+            validate_binding_kinds(&kinds(&["a", "b", "c", "d", "e", "f", "g", "h"])),
+            Ok(())
+        );
+        assert_eq!(validate_binding_kinds(&[]), Err(KindsError::Count));
+        assert_eq!(
+            validate_binding_kinds(&kinds(&["a", "b", "c", "d", "e", "f", "g", "h", "i"])),
+            Err(KindsError::Count)
+        );
+        assert_eq!(
+            validate_binding_kinds(&kinds(&["paseo", "paseo"])),
+            Err(KindsError::Duplicate)
+        );
+        assert_eq!(
+            validate_binding_kinds(&kinds(&["paseo", "none"])),
+            Err(KindsError::ReservedNone)
+        );
+    }
+
+    #[test]
+    fn a_first_attach_starts_its_own_epoch_at_one() {
+        let r = kernel(1, 4, 7);
+        let a = decide_driver_attach(&r, None, 3, 0, &kinds(&["opencode"]), 1).unwrap();
+        assert_eq!(a.attachment.attach_epoch, 1);
+        assert_eq!(a.attachment.worker_generation, 0);
+        assert_eq!(a.attachment.kinds, kinds(&["opencode"]));
+        // The Swarm-level epoch rises with every attach; the Swarm keeps its highest
+        // generation.
+        assert_eq!(a.swarm.driver_epoch, 5);
+        assert_eq!(a.swarm.worker_generation, 7);
+        assert!(!a.reattach);
+    }
+
+    #[test]
+    fn generations_are_per_principal() {
+        let r = kernel(1, 4, 9);
+        // Another principal's higher generation does not make this one stale.
+        let a = decide_driver_attach(&r, Some(&own(3, 2)), 0, 2, &kinds(&["paseo"]), 1).unwrap();
+        assert!(a.reattach);
+        assert_eq!(a.attachment.attach_epoch, 4);
+        let a = decide_driver_attach(&r, Some(&own(3, 2)), 0, 5, &kinds(&["paseo"]), 1).unwrap();
+        assert!(!a.reattach);
+        assert_eq!(a.attachment.worker_generation, 5);
+        assert_eq!(
+            decide_driver_attach(&r, Some(&own(3, 2)), 0, 1, &kinds(&["paseo"]), 1),
+            Err(DriverAttachRefusal::Conflict(Reason::StaleWorker))
+        );
+    }
+
+    #[test]
+    fn the_seventeenth_principal_is_refused_but_a_reattach_is_not() {
+        let r = kernel(1, 4, 0);
+        assert_eq!(
+            decide_driver_attach(&r, None, MAX_ATTACHMENTS, 0, &kinds(&["paseo"]), 1),
+            Err(DriverAttachRefusal::Full)
+        );
+        // `others_attached` excludes the principal itself, so 15 others plus a reattach
+        // still fit.
+        assert!(
+            decide_driver_attach(
+                &r,
+                Some(&own(1, 0)),
+                MAX_ATTACHMENTS - 1,
+                0,
+                &kinds(&["paseo"]),
+                1
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn driver_attach_keeps_the_swarm_level_checks_and_never_wraps() {
+        let mut r = kernel(1, 4, 0);
+        assert_eq!(
+            decide_driver_attach(&r, None, 0, 0, &kinds(&["paseo"]), 2),
+            Err(DriverAttachRefusal::Conflict(Reason::RevisionMismatch))
+        );
+        r.authority = Authority::Native;
+        assert_eq!(
+            decide_driver_attach(&r, None, 0, 0, &kinds(&["paseo"]), 1),
+            Err(DriverAttachRefusal::Conflict(Reason::NotKernelPrimary))
+        );
+        let r = kernel(1, 4, 0);
+        assert_eq!(
+            decide_driver_attach(
+                &r,
+                Some(&own(MAX_SAFE_INTEGER, 0)),
+                0,
+                0,
+                &kinds(&["paseo"]),
+                1
+            ),
+            Err(DriverAttachRefusal::Exhausted)
+        );
+        let r = kernel(1, MAX_SAFE_INTEGER, 0);
+        assert_eq!(
+            decide_driver_attach(&r, None, 0, 0, &kinds(&["paseo"]), 1),
+            Err(DriverAttachRefusal::Exhausted)
+        );
     }
 
     #[test]
