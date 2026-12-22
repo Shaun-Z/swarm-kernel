@@ -2237,7 +2237,7 @@ Interfaces reserved now (under `R1`–`R4`) so `v1` does not become multi-device
   at `max_frame` as `message.list` with at-least-one/next_cursor and skip rule
   after lowered max_frame (ack-by-ID still works); `message.send` admission
   requires fit as single lease item AND single inbox item; ack result ≤64
-  fixed entries; check 10 encodes the complete issue result incl token before
+  fixed entries; check 9 encodes the complete issue result incl token before
   commit and returns `invalid_params` with nothing committed if too large.
   Tests in plan §14.11. **Residual:** same-UID can still open sockets directly
   (R1); disk growth within configured caps remains.
