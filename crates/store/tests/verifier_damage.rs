@@ -210,7 +210,7 @@ mod tests {
 
     /// A world whose tables are put back before each case. The audit log only grows.
     struct Restored {
-        w: World,
+        w: Option<World>,
         db: Connection,
         /// The tables with a row.
         tables: Vec<String>,
@@ -244,19 +244,53 @@ mod tests {
             });
             restore += "COMMIT";
             Self {
-                w,
+                w: Some(w),
                 db,
                 tables,
                 restore,
             }
         }
 
-        fn restore(&self) {
+        fn w(&mut self) -> &mut World {
+            self.w.as_mut().unwrap()
+        }
+
+        /// A kernel that starts on the ledger as it is: no mark is left.
+        fn restart(&mut self) -> bool {
+            self.restart_as(true)
+        }
+
+        fn restart_as(&mut self, attach: bool) -> bool {
+            let World { h, agents, bob } = self.w.take().unwrap();
+            match h.restart() {
+                Ok(mut h) => {
+                    for who in ["driver_a", "driver_b", "idle"]
+                        .into_iter()
+                        .filter(|_| attach)
+                    {
+                        let p = json!({"swarm_id": SWARM, "worker_generation": 1,
+                            "binding_kinds": ["paseo"], "operation_id": "att"});
+                        let c = by(&h, who);
+                        let _ = call(&mut h, &c, "driver.attach", &p);
+                    }
+                    self.w = Some(World { h, agents, bob });
+                    true
+                }
+                Err(e) => {
+                    println!("not started: {e}");
+                    *self = Self::new();
+                    false
+                }
+            }
+        }
+
+        fn restore(&mut self) {
             self.db.execute_batch(&self.restore).unwrap();
+            assert!(self.restart());
         }
 
         /// Whether the ledger can hold the damage.
-        fn damage(&self, sql: &str) -> bool {
+        fn damage(&mut self, sql: &str) -> bool {
             self.restore();
             self.db.execute(sql, []).is_ok_and(|n| n == 1)
         }
@@ -268,7 +302,7 @@ mod tests {
         }
 
         fn revoke(&mut self, id: &str) -> bool {
-            self.w.h.service.revoke_principal(&principal(id)).is_ok()
+            self.w().h.service.revoke_principal(&principal(id)).is_ok()
         }
     }
 
@@ -356,7 +390,7 @@ mod tests {
 
     fn unrelated(r: &mut Restored, sql: &str) -> Vec<String> {
         let mut bad = Vec::new();
-        let (live, before) = (r.live(), r.w.ask("before"));
+        let (live, before) = (r.live(), r.w().ask("before"));
         let own = format!(
             "SELECT CAST(rowid AS TEXT) FROM sound.principals WHERE principal_id = '{IDLE}'"
         );
@@ -367,9 +401,13 @@ mod tests {
             }
             return bad;
         }
-        let (left, after) = (r.live(), r.w.ask("after"));
+        let left = r.live();
+        if !r.restart_as(false) {
+            return bad;
+        }
+        let after = r.w().ask("after");
         for (i, (member, was)) in before.iter().enumerate() {
-            let id = r.w.agents[i].1.credential_id().unwrap().to_string();
+            let id = r.w().agents[i].1.credential_id().unwrap().to_string();
             if was.iter().any(Result::is_ok) && live.contains(&id) && !left.contains(&id) {
                 bad.push(format!("{member}'s credential worked and was ended"));
             }
@@ -417,7 +455,7 @@ mod tests {
             if !left.is_empty() {
                 bad.push(format!("{id}: sessions {left:?} stay open"));
             }
-            for (member, answers) in r.w.ask("owner") {
+            for (member, answers) in r.w().ask("owner") {
                 if members.contains(&member) && answers.iter().any(Result::is_ok) {
                     bad.push(format!("{id}: {member} still gets {answers:?}"));
                 }
@@ -439,7 +477,7 @@ mod tests {
     fn removals(r: &mut Restored, sql: &str) -> Vec<String> {
         let mut bad = Vec::new();
         let alice = json!({"session_id": ALICE, "epoch": 1});
-        let credential = r.w.agents[0].1.credential_id().unwrap().to_string();
+        let credential = r.w().agents[0].1.credential_id().unwrap().to_string();
         let stop = json!({"swarm_id": SWARM, "scope": "stop_all", "operation_id": "stop"});
         for (who, method, p, gone) in [
             (
@@ -465,14 +503,14 @@ mod tests {
         ] {
             assert!(r.damage(sql));
             if method == "member.terminate" {
-                approve(&mut r.w.h, OP, method, &p, 7);
+                approve(&mut r.w().h, OP, method, &p, 7);
             }
-            let c = by(&r.w.h, who);
-            if let Err(e) = call(&mut r.w.h, &c, method, &p) {
+            let c = by(&r.w().h, who);
+            if let Err(e) = call(&mut r.w().h, &c, method, &p) {
                 bad.push(format!("{who} {method}: {e}"));
                 continue;
             }
-            for (member, answers) in r.w.ask("removed") {
+            for (member, answers) in r.w().ask("removed") {
                 if gone == Some(member) && answers.iter().any(Result::is_ok) {
                     bad.push(format!("{method}: {member} still gets {answers:?}"));
                 }
@@ -505,13 +543,15 @@ mod tests {
     }
 
     /// Puts back the sessions alone, as a repair does.
-    fn repair(r: &Restored) {
+    fn repair(r: &mut Restored) {
         let c = columns(&r.db, "sessions").join(", ");
         let sql = format!(
             "BEGIN IMMEDIATE; DELETE FROM main.sessions; INSERT INTO main.sessions (rowid, {c})
              SELECT r_, {c} FROM sound.sessions; COMMIT"
         );
         r.db.execute_batch(&sql).unwrap();
+        // A Swarm whose damage was met is served again only after a restart.
+        assert!(r.restart());
     }
 
     /// One damaged session row, the credential that rests on it, and everybody who may
@@ -523,13 +563,20 @@ mod tests {
         let row = sql.rsplit(' ').next().unwrap();
         for (member, session, owner) in [
             ("alice", ALICE.to_owned(), Some("driver_a")),
-            ("bob", r.w.bob.clone(), None),
+            ("bob", r.w().bob.clone(), None),
         ] {
             let of = "SELECT CAST(r_ AS TEXT) FROM sound.sessions WHERE session_id";
             if strings(&r.db, &format!("{of} = '{session}'")) != [row] {
                 continue;
             }
-            let agent = r.w.agents.iter().find(|a| a.0 == member).unwrap().1.clone();
+            let agent = r
+                .w()
+                .agents
+                .iter()
+                .find(|a| a.0 == member)
+                .unwrap()
+                .1
+                .clone();
             let id = agent.credential_id().unwrap().to_string();
             let by_id = json!({"swarm_id": SWARM, "credential_id": id});
             let by_ref = json!({"swarm_id": SWARM, "session": {"session_id": session, "epoch": 1}});
@@ -552,8 +599,8 @@ mod tests {
             }
             for (who, p, works) in tries {
                 assert!(r.damage(sql));
-                let c = by(&r.w.h, who);
-                let got = call(&mut r.w.h, &c, "session.credential.revoke", p);
+                let c = by(&r.w().h, who);
+                let got = call(&mut r.w().h, &c, "session.credential.revoke", p);
                 let case = format!("{who} {member} {p}: {got:?}");
                 let live = r.live().contains(&id);
                 if works.is_some_and(|w| w != got.is_ok()) || live == got.is_ok() {
@@ -564,13 +611,13 @@ mod tests {
                     if *first != json!({"revoked": [id]}) {
                         bad.push(case.clone());
                     }
-                    let again = call(&mut r.w.h, &c, "session.credential.revoke", p);
+                    let again = call(&mut r.w().h, &c, "session.credential.revoke", p);
                     if again != Ok(json!({"revoked": []})) {
                         bad.push(format!("{case}, again {again:?}"));
                     }
                 }
                 repair(r);
-                let asked = r.w.ask("repaired");
+                let asked = r.w().ask("repaired");
                 let answers = &asked.iter().find(|a| a.0 == member).unwrap().1;
                 if answers.iter().any(|a| a.is_ok() == got.is_ok()) {
                     bad.push(format!("{case}, after the repair {answers:?}"));
@@ -587,10 +634,15 @@ mod tests {
             }
             for (who, p) in foreign {
                 assert!(r.damage(sql));
-                let c = by(&r.w.h, who);
-                let got = call(&mut r.w.h, &c, "session.credential.revoke", &p);
-                // An owner that cannot be read is refused, whoever asks (Lead #438).
-                let unread = damaged("driver") || damaged("swarm_id") || damaged("epoch");
+                let c = by(&r.w().h, who);
+                let got = call(&mut r.w().h, &c, "session.credential.revoke", &p);
+                // Only an unreadable value that alone would refuse the caller may give
+                // another answer: the owner, or the Swarm of a named session (Lead #438).
+                let unread = if who == "driver_b" {
+                    damaged("driver")
+                } else {
+                    damaged("swarm_id") && p.get("session").is_some()
+                };
                 let hidden = got == Err("not_found".to_owned()) || (unread && got.is_err());
                 if !hidden || !r.live().contains(&id) {
                     bad.push(format!("foreign {who} {p}: {got:?}"));
