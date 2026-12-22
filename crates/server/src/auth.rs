@@ -174,12 +174,18 @@ pub fn rotate_principal(
 
 /// Revokes `id` (and, for an operator, its drivers and observers) and returns the
 /// Swarms that leaves without an operator.
+///
+/// This ends no session: when a driver it revokes still owns an open session, the
+/// store refuses (`Store(Conflict)`) and nothing changes. `Service::revoke_principal`
+/// ends those sessions in the same transaction (SPEC §15.4).
 pub fn revoke_principal(
     store: &mut impl PrincipalStore,
     id: &PrincipalRef,
     at: WallMs,
 ) -> Result<Revocation, AdminError> {
-    store.revoke_principal(id, at)?.ok_or(AdminError::NotFound)
+    store
+        .revoke_principal(id, at, &[])?
+        .ok_or(AdminError::NotFound)
 }
 
 /// Every principal, without hashes (for `principal list`).

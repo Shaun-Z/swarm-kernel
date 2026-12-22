@@ -12,7 +12,8 @@ mod tests {
         Adoption, AuthorityRecord, SwitchStep, SwitchWrite, TransitionPhase,
     };
     use swarm_kernel_core::error::{KernelError, Reason};
-    use swarm_kernel_core::ids::{OperationId, OperatorId, SwarmId};
+    use swarm_kernel_core::ids::{IntentId, OperationId, OperatorId, SwarmId};
+    use swarm_kernel_core::lineage::{IntentState, SettlementReason};
     use swarm_kernel_core::operator::{Attempts, Grant, GrantId, GrantKind};
     use swarm_kernel_core::traits::{
         AuditEvent, AuthorityStore, Clock, PrincipalRef, PrincipalStore, StoreError, WallMs,
@@ -23,7 +24,7 @@ mod tests {
     use swarm_kernel_proto::envelope::Method;
     use swarm_kernel_proto::handshake::{PrincipalKind, Version};
     use swarm_kernel_proto::wire::PolicyWire;
-    use swarm_kernel_server::auth::{create_principal, revoke_principal, rotate_principal};
+    use swarm_kernel_server::auth::{create_principal, rotate_principal};
     use swarm_kernel_server::caller::ConnectionId;
     use swarm_kernel_server::conn::{Connection, Step};
     use swarm_kernel_server::service::AFTER_COMMIT;
@@ -132,17 +133,22 @@ mod tests {
             id
         }
 
-        /// The number of Swarms the revocation leaves without an operator.
+        /// The number of Swarms the revocation leaves without an operator. As
+        /// `principal revoke` does, through the service: the sessions of its drivers
+        /// end in the same transaction (SPEC §15.4, H1-2g).
         fn revoke(&mut self, op: OperatorId) -> u64 {
             let id = PrincipalRef::Operator(op);
-            revoke_principal(self.h.service.store_mut(), &id, WallMs(NOW))
+            self.h
+                .service
+                .revoke_principal(&id)
                 .unwrap()
+                .0
                 .orphaned_count
         }
 
         /// Revokes a driver or an observer.
         fn end(&mut self, who: PrincipalRef) {
-            revoke_principal(self.h.service.store_mut(), &who, WallMs(NOW)).unwrap();
+            self.h.service.revoke_principal(&who).unwrap();
         }
 
         fn rotate(&mut self, op: OperatorId) {
@@ -231,7 +237,7 @@ mod tests {
             let driver = k.create(Some(op), PrincipalKind::Driver);
             let observer = k.create(Some(op), PrincipalKind::Observer);
             let gone = k.create(Some(op), PrincipalKind::Driver);
-            revoke_principal(k.h.service.store_mut(), &gone, WallMs(NOW)).unwrap();
+            k.end(gone);
             let other = k.operator();
             k.create(Some(other), PrincipalKind::Driver);
             assert!(k.holders(&swarm()).is_empty());
@@ -742,8 +748,10 @@ mod tests {
             .unwrap_err();
         assert_eq!(refused["code"], "not_found");
 
-        // The hand-back: the drain offers the frozen reset, waits for the message until
-        // the deadline, and then ends it without the driver.
+        // The hand-back: the drain waits for the message until the deadline, and then
+        // ends it without the driver. It offers no reset: the revocation ended the
+        // sessions, and the reset that expected alice's with them (SPEC §15.4 "A
+        // session ends").
         let out = k.grant(
             op,
             "swarm.mode.begin",
@@ -754,10 +762,13 @@ mod tests {
         );
         let out = k.ask(&operator, "swarm.mode.begin", &out).unwrap();
         let intents = k.ask(&driver, "driver.intents", &get).unwrap();
-        assert_eq!(intents["intents"][0]["replay_key"], "rk-old", "{intents}");
-        let report = json!({"intent_id": intents["intents"][0]["intent_id"], "lease_epoch": 1,
-            "outcome": {"kind": "refused", "retryable": false, "reason": "not mine"}});
-        k.ask(&driver, "driver.intent_report", &report).unwrap();
+        assert_eq!(intents["intents"], json!([]), "{intents}");
+        let reset: IntentId = "int_1123456789ABCDEFGHJKMNPQRS".parse().unwrap();
+        let ended = k.h.service.store().intent(&reset).unwrap().unwrap();
+        assert_eq!(
+            (ended.state, ended.reason),
+            (IntentState::Cancelled, Some(SettlementReason::Superseded))
+        );
         let commit = json!({"transition_id": out["transition_id"], "operation_id": "op-out-2"});
         let early = k.ask(&operator, "swarm.mode.commit", &commit).unwrap_err();
         assert_eq!(early["data"]["reason"], "drain_pending", "{early}");

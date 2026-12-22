@@ -500,6 +500,11 @@ pub trait ControlStore {
         swarm: &SwarmId,
         member: &MemberId,
     ) -> Result<Option<SessionRecord>, StoreError>;
+    /// The current sessions `driver` owns, in every Swarm: each member's latest
+    /// session that has not ended, bound by `driver` (SPEC §15.4 "Revoking a driver
+    /// principal"). Only the revocation path reads this; it is an operator action,
+    /// not a request under a read budget.
+    fn open_sessions_of(&self, driver: &DriverId) -> Result<Vec<SessionRecord>, StoreError>;
     // There is no whole-Swarm session read: sessions are kept per member ever bound,
     // so every read names its member or session (P3-10b3, Lead ruling #1546).
     /// Compare-and-set: `session.epoch` must be the member's latest epoch + 1 (1 if
@@ -692,10 +697,21 @@ pub trait PrincipalStore {
     /// Revokes: the token stops working, the scopes are emptied and the epoch rises.
     /// Revoking an operator also revokes every driver and observer under it. `None` if
     /// unknown.
+    ///
+    /// In the same transaction (SPEC §15.4 "Revoking a driver principal"): every
+    /// revoked driver's attachment records are deleted in every Swarm, and `endings`
+    /// (one lifecycle write per Swarm, built by the service: the session ends, the
+    /// stale resets and the strands) are committed as [`LifecycleStore::commit_lifecycle`]
+    /// would. Afterwards no revoked driver may own an open session
+    /// ([`ControlStore::open_sessions_of`]); otherwise nothing is committed and the
+    /// result is `Conflict`, and the caller builds `endings` again.
+    ///
+    /// [`LifecycleStore::commit_lifecycle`]: crate::lineage::LifecycleStore::commit_lifecycle
     fn revoke_principal(
         &mut self,
         id: &PrincipalRef,
         at: WallMs,
+        endings: &[crate::lineage::LifecycleWrite],
     ) -> Result<Option<Revocation>, StoreError>;
     /// The node's persisted `node_id`, storing `fresh` the first time (SPEC §12.1).
     fn node_id(&mut self, fresh: NodeId) -> Result<NodeId, StoreError>;

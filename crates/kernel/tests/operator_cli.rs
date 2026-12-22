@@ -313,7 +313,7 @@ mod tests {
         assert!(!s.has_passphrase(&op()).unwrap());
         assert!(s.operation_grants(&op(), &r.digest).unwrap().is_empty());
         set(&mut s);
-        s.revoke_principal(&PrincipalRef::Operator(op()), WallMs(NOW))
+        s.revoke_principal(&PrincipalRef::Operator(op()), WallMs(NOW), &[])
             .unwrap();
         assert!(!s.has_passphrase(&op()).unwrap());
         assert!(operator::status(&s, &op(), WallMs(NOW)).is_err());

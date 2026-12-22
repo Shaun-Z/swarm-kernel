@@ -59,14 +59,17 @@ pub enum SessionEndReason {
     Lost,
     /// `driver.detach` with `end_sessions: true`.
     Detached,
+    /// The revocation of the driver principal that owned it (SPEC §15.4).
+    Revoked,
 }
 
 impl SessionEndReason {
-    pub const ALL: [SessionEndReason; 4] = [
+    pub const ALL: [SessionEndReason; 5] = [
         SessionEndReason::Archived,
         SessionEndReason::Exited,
         SessionEndReason::Lost,
         SessionEndReason::Detached,
+        SessionEndReason::Revoked,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -75,6 +78,7 @@ impl SessionEndReason {
             SessionEndReason::Exited => "exited",
             SessionEndReason::Lost => "lost",
             SessionEndReason::Detached => "detached",
+            SessionEndReason::Revoked => "revoked",
         }
     }
 

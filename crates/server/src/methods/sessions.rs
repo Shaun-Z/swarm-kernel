@@ -1,15 +1,17 @@
-//! Ends of sessions and attachments without a new bind (SPEC §15.4): `session.end`
-//! and `driver.detach`.
+//! Ends of sessions and attachments without a new bind (SPEC §15.4): `session.end`,
+//! `driver.detach` and the revocation of a driver principal.
 //!
 //! A session that ends stops being current, and no later session replaces it; the
 //! member's next epoch still follows it. In the ending transaction the open intents
 //! pinned to it end by the §14.7 revocation rule ("A session ends").
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use swarm_kernel_core::binding::SessionEndReason;
 use swarm_kernel_core::error::KernelError;
-use swarm_kernel_core::ids::{DriverId, IntentId, MemberId, SwarmId};
+use swarm_kernel_core::ids::{DeliveryId, DriverId, IntentId, MemberId, SwarmId};
 use swarm_kernel_core::lineage::{Intent, IntentKind, LifecycleWrite, SessionEnd};
-use swarm_kernel_core::traits::SessionRecord;
+use swarm_kernel_core::traits::{PrincipalRef, Revocation, SessionRecord, StoreError, WallMs};
 use swarm_kernel_proto::authority::{
     DriverDetachParams, DriverDetachResult, EndedSession, SessionEndParams, SessionEndResult,
 };
@@ -19,6 +21,7 @@ use swarm_kernel_proto::text::Str;
 use super::Outcome;
 use super::lifecycle::{next_seq, session_wire};
 use crate::caller::Caller;
+use crate::event::Event;
 use crate::members::Members;
 use crate::service::{Service, Store, audit, not_found, to_object};
 
@@ -118,6 +121,122 @@ impl<S: Store> Service<S> {
             }
         };
         Ok((result, events))
+    }
+
+    // ------------------------------------------------------------ revocation
+
+    /// Revokes the principal `id` (SPEC §12.2; for an operator, also its drivers and
+    /// observers) and, in the same transaction, ends every session a revoked driver
+    /// owns in every Swarm (SPEC §15.4 "Revoking a driver principal"): each end
+    /// follows "A session ends" (its stale resets end by the §14.7 rule, its member's
+    /// bound deliveries strand, §15.9), and the driver's attachment records go
+    /// (Lead #154, #160). Its live attachments in this service end after the commit,
+    /// which lapses their leases. A concurrent change to one of those sessions makes
+    /// the store refuse; the ends are then built again, a few times at most.
+    ///
+    /// Returns the [`Revocation`] and the events of the change. `NotFound` for an
+    /// unknown principal.
+    pub fn revoke_principal(
+        &mut self,
+        id: &PrincipalRef,
+    ) -> Result<(Revocation, Vec<Event>), KernelError> {
+        const TRIES: usize = 3;
+        let mut outcome = Err(KernelError::from(StoreError::Conflict));
+        let mut drivers = BTreeSet::new();
+        for _ in 0..TRIES {
+            drivers = self.drivers_revoked_with(id)?;
+            let now = self.now();
+            let (endings, stranded, woken) = self.revocation_endings(&drivers, now)?;
+            outcome = match self.store.revoke_principal(id, now, &endings) {
+                Ok(Some(r)) => Ok((r, stranded, woken)),
+                Ok(None) => return Err(KernelError::NotFound),
+                Err(StoreError::Conflict) => continue,
+                Err(e) => return Err(e.into()),
+            };
+            break;
+        }
+        let (revocation, stranded, woken) = outcome?;
+        self.committed()?;
+        for swarm in woken {
+            self.mark_lifecycle_available(swarm);
+        }
+        let mut swarms = BTreeSet::new();
+        for (swarm, by_driver) in &mut self.attachments.by_swarm {
+            let before = by_driver.len();
+            by_driver.retain(|d, _| !drivers.contains(d));
+            if by_driver.len() != before {
+                swarms.insert(*swarm);
+            }
+        }
+        self.attachments.by_swarm.retain(|_, m| !m.is_empty());
+        let mut events = self.stranded_events(&stranded)?;
+        for swarm in swarms {
+            match self.revoke_leases(&swarm) {
+                Ok(e) => events.extend(e),
+                Err(e) => self.notes.push(format!(
+                    "lease revocation for {swarm} failed ({}); retried by the timer",
+                    e.code()
+                )),
+            }
+        }
+        Ok((revocation, events))
+    }
+
+    /// The driver principals that revoking `id` revokes: `id` itself when it is a
+    /// driver, the drivers created under it when it is an operator. Already revoked
+    /// ones are included, so their sessions end too.
+    fn drivers_revoked_with(&self, id: &PrincipalRef) -> Result<BTreeSet<DriverId>, KernelError> {
+        Ok(self
+            .store
+            .principals()?
+            .into_iter()
+            .filter_map(|p| match (p.id, id) {
+                (PrincipalRef::Driver(d), PrincipalRef::Driver(target)) if d == *target => Some(d),
+                (PrincipalRef::Driver(d), PrincipalRef::Operator(op))
+                    if p.operator == Some(*op) =>
+                {
+                    Some(d)
+                }
+                _ => None,
+            })
+            .collect())
+    }
+
+    /// One lifecycle write per Swarm in which `drivers` own open sessions, each
+    /// ending them with reason `revoked`, prepared as a commit would prepare it.
+    /// Also returns the deliveries they strand and the Swarms whose intents change.
+    #[allow(clippy::type_complexity)]
+    fn revocation_endings(
+        &self,
+        drivers: &BTreeSet<DriverId>,
+        now: WallMs,
+    ) -> Result<(Vec<LifecycleWrite>, Vec<DeliveryId>, Vec<SwarmId>), KernelError> {
+        let mut by_swarm: BTreeMap<SwarmId, Vec<SessionRecord>> = BTreeMap::new();
+        for d in drivers {
+            for s in self.store.open_sessions_of(d)? {
+                by_swarm.entry(s.swarm).or_default().push(s);
+            }
+        }
+        let mut endings = Vec::with_capacity(by_swarm.len());
+        let mut stranded = Vec::new();
+        let mut woken = Vec::new();
+        for (swarm, sessions) in by_swarm {
+            // Only a Swarm with an authority record has sessions (they are bound
+            // under kernel authority); a missing one is refused by the store.
+            let record = self.authority_of(&swarm)?;
+            let mut write = LifecycleWrite::new(swarm, now, record.lineage_revision);
+            let mut seq = self.next_free_seq(&write)?;
+            for s in &sessions {
+                self.end_session(&mut write, s, SessionEndReason::Revoked, None, &mut seq)?;
+            }
+            let (s, wake) = self.prepare_lifecycle_write(&mut write)?;
+            stranded.extend(s);
+            if wake {
+                woken.push(swarm);
+            }
+            endings.push(write);
+        }
+        Ok((endings, stranded, woken))
     }
 
     // ------------------------------------------------------------ helpers

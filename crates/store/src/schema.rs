@@ -742,7 +742,8 @@ ALTER TABLE intents ADD COLUMN pin_kind TEXT;
 
 /// v15 (H1-2d, SPEC §15.4 "A session ends"): a session that ended without a new
 /// bind. Its epoch is no longer current; the next bind follows it. Existing sessions
-/// have not ended.
+/// have not ended. `sessions_open_by_driver` serves the revocation of a driver
+/// principal (H1-2g), which ends every open session it owns.
 ///
 /// No unique index enforces SPEC §15.4 `binding_in_use` (one current session per
 /// (Swarm, owner, kind, handle)): "current" is not a column (the latest epoch, not
@@ -752,5 +753,7 @@ ALTER TABLE intents ADD COLUMN pin_kind TEXT;
 const V15: &str = r"
 ALTER TABLE sessions ADD COLUMN ended_at INTEGER;
 ALTER TABLE sessions ADD COLUMN end_reason TEXT
-    CHECK (end_reason IS NULL OR end_reason IN ('archived', 'exited', 'lost', 'detached'));
+    CHECK (end_reason IS NULL OR end_reason IN ('archived', 'exited', 'lost', 'detached',
+        'revoked'));
+CREATE INDEX sessions_open_by_driver ON sessions (driver) WHERE ended_at IS NULL;
 ";

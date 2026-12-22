@@ -627,12 +627,14 @@ fn ownership_shows_each_sessions_owner_and_every_attachment_record() {
     );
 }
 
-/// A revoked driver principal's attachments end at the next timer pass, and its
-/// leases lapse with them (SPEC §12.2, §15.4; Lead #154 first step). The other
-/// principal keeps its attachment and leases. Ending the revoked principal's
-/// sessions is H1-2g: they stay current and its own, as for a detached driver.
+/// Revoking a stored driver principal ends its attachment, its leases and every
+/// session it owns in the revocation's transaction (SPEC §12.2, §15.4 "Revoking a
+/// driver principal"; Lead #154, #160, #174). Its attachment record goes. The
+/// delivery its lease held lapses to `uncertain` and strands, since its recipient's
+/// session ended (§15.9). The other principal keeps its attachment, session and
+/// leases.
 #[test]
-fn a_revoked_drivers_attachment_ends_and_only_its_leases_lapse() {
+fn a_revoked_driver_loses_its_attachment_leases_and_sessions() {
     // A stored driver principal under the operator, so that it can be revoked.
     let mut f = fixture();
     f["principals"]["driver_a"]["operator"] = json!("op_0123456789ABCDEFGHJKMNPQRS");
@@ -653,21 +655,16 @@ fn a_revoked_drivers_attachment_ends_and_only_its_leases_lapse() {
                 {"name": "report_b", "result_fields": {"state": "handed_off"}}
             ],
             "delivery_states": {
-                D_TO_ALICE: {"state": "uncertain", "outcome_unknown": true},
+                D_TO_ALICE: {"state": "uncertain", "outcome_unknown": true, "stranded": true},
                 D_TO_BOB: {"state": "handed_off"}
             },
             "ownership": {SWARM: {
-                "members": {
-                    "alice": owner(DRV_A, false),
-                    "bob": owner(DRV_B, true),
-                    "lead": owner(DRV_A, false)
-                },
-                "drivers": [
-                    driver_row(DRV_A, false, 1, json!(["paseo"])),
-                    driver_row(DRV_B, true, 1, json!(["paseo"]))
-                ]
+                "members": {"bob": owner(DRV_B, true)},
+                "drivers": [driver_row(DRV_B, true, 1, json!(["paseo"]))]
             }},
-            "audit_counts": {"delivery.lapsed": 1}
+            "audit_counts": {"delivery.lapsed": 1, "session.ended": 2},
+            "audit_details": {"session.ended": {"count": 2,
+                "includes": [DRV_A, "reason revoked"]}}
         }),
     );
 }

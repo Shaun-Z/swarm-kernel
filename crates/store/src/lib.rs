@@ -82,6 +82,7 @@ pub mod points {
     pub const PRUNE_COMMIT: &str = "store.prune.commit";
     pub const PRINCIPAL: &str = "store.principal";
     pub const PRINCIPAL_COMMIT: &str = "store.principal.commit";
+    pub const REVOKE_AFTER_ATTACHMENTS: &str = "store.principal.revoke.after_attachments";
     pub const SHADOW_WINDOW: &str = "store.shadow_window";
     pub const SHADOW_WINDOW_COMMIT: &str = "store.shadow_window.commit";
     pub const SHADOW_RECORD: &str = "store.shadow_record";
@@ -1340,6 +1341,29 @@ fn current_session_of(
     .transpose()
 }
 
+/// The latest session of each member that `driver` bound and that has not ended
+/// (SPEC §15.4), in every Swarm.
+fn open_sessions_in(
+    c: &Connection,
+    driver: &swarm_kernel_core::ids::DriverId,
+) -> Result<Vec<SessionRecord>, StoreError> {
+    let mut stmt = c
+        .prepare(&format!(
+            "SELECT {SESSION_COLUMNS} FROM sessions AS s
+             WHERE s.driver = ?1 AND s.ended_at IS NULL
+               AND s.epoch = (SELECT MAX(epoch) FROM sessions AS t
+                              WHERE t.swarm_id = s.swarm_id AND t.member = s.member)
+             ORDER BY s.swarm_id, s.member"
+        ))
+        .map_err(|e| sql_err(&e))?;
+    let rows = stmt
+        .query_map([driver.to_string()], session_record)
+        .map_err(|e| sql_err(&e))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| sql_err(&e))?;
+    rows.into_iter().collect()
+}
+
 impl ControlStore for SqliteStore {
     fn operation(&self, key: &OperationKey) -> Result<Option<OperationRecord>, StoreError> {
         let row = self.operation_row(key)?;
@@ -1568,6 +1592,15 @@ impl ControlStore for SqliteStore {
         let row = self.read(|c| current_session_of(c, swarm, member))?;
         self.count_rows(usize::from(row.is_some()));
         Ok(row)
+    }
+
+    fn open_sessions_of(
+        &self,
+        driver: &swarm_kernel_core::ids::DriverId,
+    ) -> Result<Vec<SessionRecord>, StoreError> {
+        let rows = self.read(|c| open_sessions_in(c, driver))?;
+        self.count_rows(rows.len());
+        Ok(rows)
     }
 
     fn bind_session(
@@ -2044,8 +2077,9 @@ impl PrincipalStore for SqliteStore {
         &mut self,
         id: &PrincipalRef,
         at: WallMs,
+        endings: &[swarm_kernel_core::lineage::LifecycleWrite],
     ) -> Result<Option<Revocation>, StoreError> {
-        self.write(points::PRINCIPAL, points::PRINCIPAL_COMMIT, |tx, _| {
+        self.write(points::PRINCIPAL, points::PRINCIPAL_COMMIT, |tx, faults| {
             let mut targets: Vec<String> = {
                 let mut stmt = tx
                     .prepare("SELECT principal_id FROM principals WHERE principal_id = ?1 OR operator = ?1")
@@ -2060,6 +2094,14 @@ impl PrincipalStore for SqliteStore {
             }
             let revocation = orphaned_by(tx, id)?;
             targets.sort();
+            let drivers = targets
+                .iter()
+                .filter_map(|t| match parse_principal(t) {
+                    Ok(PrincipalRef::Driver(d)) => Some(Ok(d)),
+                    Ok(_) => None,
+                    Err(e) => Some(Err(e)),
+                })
+                .collect::<Result<Vec<_>, _>>()?;
             for target in &targets {
                 // Revoking a revoked principal changes nothing (SPEC §12.2).
                 let changed = tx
@@ -2076,6 +2118,26 @@ impl PrincipalStore for SqliteStore {
                     .map_err(|e| sql_err(&e))?;
                 operator::forget_operator(tx, target)?;
                 principal_audit(tx, "principal.revoked", &parse_principal(target)?, at)?;
+            }
+            // SPEC §15.4 "Revoking a driver principal": its attachment records go (which
+            // frees their slots, Lead #160), and every session it owns ends, in this
+            // transaction. A revoked principal never attaches again, so its
+            // `attach_epoch` counter is not needed any more.
+            for d in &drivers {
+                tx.execute(
+                    "DELETE FROM driver_attachments WHERE driver = ?1",
+                    [d.to_string()],
+                )
+                .map_err(|e| sql_err(&e))?;
+            }
+            faults.check(points::REVOKE_AFTER_ATTACHMENTS)?;
+            for w in endings {
+                crate::lifecycle::commit_in(tx, faults, w)?;
+            }
+            for d in &drivers {
+                if !open_sessions_in(tx, d)?.is_empty() {
+                    return Err(StoreError::Conflict);
+                }
             }
             Ok(Some(revocation))
         })
@@ -2496,7 +2558,8 @@ impl SqliteStore {
     pub fn back_to_v11(self) -> Result<(), StoreError> {
         self.conn
             .execute_batch(
-                "ALTER TABLE sessions DROP COLUMN ended_at;
+                "DROP INDEX sessions_open_by_driver;
+                 ALTER TABLE sessions DROP COLUMN ended_at;
                  ALTER TABLE sessions DROP COLUMN end_reason;
                  DROP TABLE driver_attachments;
                  ALTER TABLE deliveries DROP COLUMN holder_attach_epoch;
@@ -2536,6 +2599,8 @@ impl SqliteStore {
             "operator_passphrase",
             "operator_attempts",
             "operator_grants",
+            "driver_attachments",
+            "intents",
         ])?);
         Ok(out)
     }

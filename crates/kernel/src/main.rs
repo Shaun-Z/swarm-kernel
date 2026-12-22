@@ -17,6 +17,7 @@ use swarm_kernel::cli::{self, Command, Invocation, PassphraseAction};
 use swarm_kernel::home::{self, LockState};
 use swarm_kernel::{config, log, os, reading};
 use swarm_kernel::{operator, terminal};
+use swarm_kernel_core::error::KernelError;
 use swarm_kernel_core::ids::{NodeId, OperatorId};
 use swarm_kernel_core::traits::PrincipalStore;
 
@@ -85,8 +86,19 @@ fn run(inv: Invocation) -> Result<(), String> {
             let home = home::resolve(inv.home.as_deref())?;
             home::check_home(&home)?;
             let id = parse_principal(&id)?;
-            let (mut store, _lock) = open_store(&home)?;
-            let done = auth::revoke_principal(&mut store, &id, os::now()).map_err(admin)?;
+            let (store, _lock) = open_store(&home)?;
+            // Through the service, so every session a revoked driver owns ends in the
+            // revocation's transaction (SPEC §15.4 "Revoking a driver principal").
+            // While the kernel runs, its timer ends the attachments in memory.
+            let mut service = service_over(store, Config::new(NodeId::from_u128(0)))?;
+            let (done, _) = service.revoke_principal(&id).map_err(|e| match e {
+                KernelError::NotFound => admin(AdminError::NotFound),
+                KernelError::Conflict(_) => {
+                    "the store refused the change: a session changed meanwhile; try again"
+                        .to_owned()
+                }
+                _ => format!("the store refused the change ({})", e.code().as_str()),
+            })?;
             let out = json!({
                 "principal_id": name(&id),
                 "revoked": true,

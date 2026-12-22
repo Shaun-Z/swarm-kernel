@@ -9,6 +9,7 @@ mod tests {
     use std::os::unix::net::UnixStream;
     use std::path::{Path, PathBuf};
     use std::process::{Child, Command, Stdio};
+    use std::sync::Arc;
     use std::time::{Duration, Instant};
 
     use serde_json::{Value, json};
@@ -609,6 +610,23 @@ mod tests {
         };
         let revoke = |id: &str| home.cli(&["principal", "revoke", "--id", id]);
         assert_eq!(revoke(&s.driver_id), (true, none(&s.driver_id)));
+        // The command, a second process while serve runs, ended the driver's sessions
+        // in the revocation's transaction (SPEC §15.4, H1-2g).
+        {
+            use swarm_kernel_core::traits::{ControlStore, NoFaults};
+            let store =
+                swarm_kernel_store::SqliteStore::open_with(&home.path, Arc::new(NoFaults), false)
+                    .unwrap();
+            let swarm = s.swarm.parse().unwrap();
+            for member in ["alice", "bob"] {
+                let member = member.parse().unwrap();
+                assert!(store.current_session(&swarm, &member).unwrap().is_none());
+            }
+            let ended = store.audit_details().unwrap();
+            let ended: Vec<_> = ended.iter().filter(|(k, _)| k == "session.ended").collect();
+            assert_eq!(ended.len(), 2);
+            assert!(ended.iter().all(|(_, d)| d.contains("reason revoked")));
+        }
         let orphaned = json!({"principal_id": s.op_id, "revoked": true,
             "orphaned_swarm_count": 1, "orphaned_swarms": [s.swarm]});
         assert_eq!(revoke(&s.op_id), (true, orphaned));

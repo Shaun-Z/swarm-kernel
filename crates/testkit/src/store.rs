@@ -1372,6 +1372,11 @@ impl ControlStore for MemoryStore {
         Ok(self.counted(row.into_iter().collect()).pop())
     }
 
+    fn open_sessions_of(&self, driver: &DriverId) -> Result<Vec<SessionRecord>, StoreError> {
+        let rows = open_sessions_in(self.read()?, driver);
+        Ok(self.counted(rows))
+    }
+
     fn latest_session(
         &self,
         swarm: &SwarmId,
@@ -1700,6 +1705,7 @@ impl PrincipalStore for MemoryStore {
         &mut self,
         id: &PrincipalRef,
         at: WallMs,
+        endings: &[LifecycleWrite],
     ) -> Result<Option<Revocation>, StoreError> {
         self.write(points::PRINCIPAL, |t| {
             if !t.principals.contains_key(id) {
@@ -1715,6 +1721,13 @@ impl PrincipalStore for MemoryStore {
                         .map(|(d, _)| *d),
                 );
             }
+            let drivers: Vec<DriverId> = targets
+                .iter()
+                .filter_map(|p| match p {
+                    PrincipalRef::Driver(d) => Some(*d),
+                    _ => None,
+                })
+                .collect();
             for target in targets {
                 // Revoking a revoked principal changes nothing (SPEC §12.2).
                 let Some(p) = t.principals.get_mut(&target).filter(|p| !p.revoked) else {
@@ -1732,6 +1745,14 @@ impl PrincipalStore for MemoryStore {
                     "principal.revoked",
                     principal_name(&target),
                 ));
+            }
+            // SPEC §15.4 "Revoking a driver principal", as the SQLite store does.
+            t.attachments.retain(|(_, d), _| !drivers.contains(d));
+            for w in endings {
+                commit_lifecycle_in(t, w)?;
+            }
+            if drivers.iter().any(|d| !open_sessions_in(t, d).is_empty()) {
+                return Err(StoreError::Conflict);
             }
             Ok(Some(revocation))
         })
@@ -2355,6 +2376,16 @@ impl LifecycleStore for MemoryStore {
 
 /// One lifecycle transaction on the write's copy (`commit_lifecycle`, and the
 /// lifecycle part of a switch commit).
+/// The latest session of each member that `driver` bound and that has not ended.
+fn open_sessions_in(t: &Tables, driver: &DriverId) -> Vec<SessionRecord> {
+    t.current
+        .values()
+        .filter_map(|id| t.sessions.get(id))
+        .filter(|s| s.driver == *driver && s.ended.is_none())
+        .cloned()
+        .collect()
+}
+
 fn commit_lifecycle_in(t: &mut Tables, w: &LifecycleWrite) -> Result<(), StoreError> {
     let record = authority_of(t, &w.swarm)?.ok_or(StoreError::Conflict)?;
     if record.lineage_revision != w.expected_lineage_revision

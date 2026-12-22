@@ -15,7 +15,9 @@ use swarm_kernel_core::binding::{
     EffectDomain, intent_may_have_run, may_abandon_intent, may_act_on_intent,
 };
 use swarm_kernel_core::error::{KernelError, Reason};
-use swarm_kernel_core::ids::{BindingKind, DriverId, IntentId, MemberId, ReplayKey, SwarmId};
+use swarm_kernel_core::ids::{
+    BindingKind, DeliveryId, DriverId, IntentId, MemberId, ReplayKey, SwarmId,
+};
 use swarm_kernel_core::lineage::{
     Intent, IntentFilter, IntentKind, IntentOrigin, IntentState, IntentUpsert, LaunchDigests,
     LifecycleWrite, LineageState, MAX_INTENTS_PER_SWARM, PlacementWrite, SessionPin,
@@ -217,12 +219,29 @@ impl<S: Store> Service<S> {
     /// (`dependency_failed`). Marks `lifecycle.available` when an intent leaves
     /// `dispatching` or is issued, since that can make another one leasable.
     pub(crate) fn commit_intents(&mut self, mut write: LifecycleWrite) -> Result<(), KernelError> {
+        let (stranded, wake) = self.prepare_lifecycle_write(&mut write)?;
+        let swarm = write.swarm;
+        self.store.commit_lifecycle(write)?;
+        self.stranded.extend(stranded);
+        if wake {
+            self.mark_lifecycle_available(swarm);
+        }
+        Ok(())
+    }
+
+    /// What [`Self::commit_intents`] adds to `write` before the store commits it: the
+    /// cascade, the strands and the pins that end. Returns the stranded deliveries and
+    /// whether the commit may make another intent leasable.
+    pub(crate) fn prepare_lifecycle_write(
+        &self,
+        write: &mut LifecycleWrite,
+    ) -> Result<(Vec<DeliveryId>, bool), KernelError> {
         if !write.intents.is_empty() {
-            self.cascade_dependencies(&mut write)?;
+            self.cascade_dependencies(write)?;
         }
         // A change of a member's current session strands its bound deliveries in
         // the same transaction (SPEC §15.9).
-        let stranded = self.strand_for_session_changes(&mut write)?;
+        let stranded = self.strand_for_session_changes(write)?;
         // The pin ends when the intent is proven not to have run (SPEC §15.8 "Proven no
         // effect"). A `cleanup`'s pin is a routing rule and stays.
         for u in &mut write.intents {
@@ -238,13 +257,7 @@ impl<S: Store> Service<S> {
             .intents
             .iter()
             .any(|u| u.intent.state != IntentState::Dispatching);
-        let swarm = write.swarm;
-        self.store.commit_lifecycle(write)?;
-        self.stranded.extend(stranded);
-        if wake {
-            self.mark_lifecycle_available(swarm);
-        }
-        Ok(())
+        Ok((stranded, wake))
     }
 
     /// [`Self::commit_intents`] for a request: the after-commit fault point follows.

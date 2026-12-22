@@ -887,15 +887,17 @@ mod tests {
             // Creating the principals passed the same points.
             let hits = h.faults.hits(point);
             h.faults.arm(point, 1);
-            let failed = h.service.store_mut().revoke_principal(&op, WallMs(NOW));
+            // Through the service, as `principal revoke` does: the driver's sessions end
+            // in the same transaction (SPEC §15.4, H1-2g).
+            let failed = h.service.revoke_principal(&op);
             assert!(failed.is_err(), "{point}");
             assert_eq!(h.faults.hits(point), hits + 1, "{point} was not reached");
             let mut h = reopen(h);
             let reopened = h.service.store().snapshot_text();
             assert_eq!(reopened, before, "{point}: partial state");
 
+            let (done, _) = h.service.revoke_principal(&op).unwrap();
             let store = h.service.store_mut();
-            let done = store.revoke_principal(&op, WallMs(NOW)).unwrap().unwrap();
             assert_eq!(done.orphaned_count, 1, "{point}");
             assert_eq!(done.orphaned, [SWARM.parse().unwrap()], "{point}");
             for id in [op, driver, observer] {
@@ -904,6 +906,94 @@ mod tests {
             }
             assert!(store.passphrase(&OP.parse().unwrap()).unwrap().is_none());
         }
+    }
+
+    /// Revoking a stored driver principal (SPEC §15.4 "Revoking a driver principal",
+    /// H1-2g) is one transaction with the ends of its sessions, the strand of a bound
+    /// delivery and the removal of its attachment record: a failure at any point
+    /// leaves every table as it was after a reopen, and the retry ends all of it.
+    #[test]
+    fn a_failed_driver_revocation_changes_nothing_and_the_retry_ends_its_sessions() {
+        use swarm_kernel_core::authority::AttachmentRecord;
+        use swarm_kernel_core::binding::SessionEndReason;
+        use swarm_kernel_core::ids::BindingKind;
+        use swarm_kernel_core::traits::{
+            AuthorityStore, ControlStore, OutboxStore, PrincipalRef, PrincipalStore,
+        };
+        let drv: swarm_kernel_core::ids::DriverId = DRV.parse().unwrap();
+        let swarm: swarm_kernel_core::ids::SwarmId = SWARM.parse().unwrap();
+        let id = PrincipalRef::Driver(drv);
+        let points = [
+            points::PRINCIPAL,
+            points::REVOKE_AFTER_ATTACHMENTS,
+            points::LIFECYCLE_AFTER_CAS,
+            points::LIFECYCLE_AFTER_DELIVERIES,
+            points::PRINCIPAL_COMMIT,
+        ];
+        for point in points {
+            let mut fx = fixture();
+            // Stored, as `principal revoke` finds it (Lead #174).
+            fx["principals"]["driver"]["operator"] = json!("op_0123456789ABCDEFGHJKMNPQRS");
+            // D1 (alice → bob) is bound to bob's session by an earlier lease.
+            fx["deliveries"][0]["outcome_unknown"] = json!(true);
+            fx["deliveries"][0]["lease_epoch"] = json!(1);
+            let mut h = H::from_fixture(&fx).unwrap();
+            let record = AttachmentRecord {
+                attach_epoch: 1,
+                worker_generation: 1,
+                kinds: vec![BindingKind::paseo()],
+            };
+            h.service
+                .store_mut()
+                .seed_attachment(&swarm, &drv, &record)
+                .unwrap();
+            let before = h.service.store().snapshot_text();
+            let hits = h.faults.hits(point);
+            h.faults.arm(point, 1);
+            assert!(h.service.revoke_principal(&id).is_err(), "{point}");
+            assert_eq!(h.faults.hits(point), hits + 1, "{point} was not reached");
+            let mut h = reopen(h);
+            assert_eq!(
+                h.service.store().snapshot_text(),
+                before,
+                "{point}: partial state"
+            );
+
+            h.service.revoke_principal(&id).unwrap();
+            let store = h.service.store();
+            for member in ["alice", "bob", "carol"] {
+                let member = member.parse().unwrap();
+                assert!(store.current_session(&swarm, &member).unwrap().is_none());
+                let ended = store
+                    .latest_session(&swarm, &member)
+                    .unwrap()
+                    .unwrap()
+                    .ended;
+                assert_eq!(ended.map(|e| e.reason), Some(SessionEndReason::Revoked));
+            }
+            assert!(store.attachment(&swarm, &drv).unwrap().is_none(), "{point}");
+            assert!(store.principal(&id).unwrap().unwrap().revoked, "{point}");
+            let d1 = store.delivery(&D1.parse().unwrap()).unwrap().unwrap();
+            assert!(d1.domain.stranded, "{point}: D1 strands");
+        }
+    }
+
+    /// A store asked to revoke a driver that still owns an open session, with no
+    /// lifecycle writes that end it, refuses: nothing changes (H1-2g).
+    #[test]
+    fn a_driver_revocation_without_its_session_ends_is_refused() {
+        use swarm_kernel_core::traits::{PrincipalRef, PrincipalStore, StoreError};
+        let mut fx = fixture();
+        fx["principals"]["driver"]["operator"] = json!("op_0123456789ABCDEFGHJKMNPQRS");
+        let mut h = H::from_fixture(&fx).unwrap();
+        let before = h.service.store().snapshot_text();
+        let id = PrincipalRef::Driver(DRV.parse().unwrap());
+        let refused = h
+            .service
+            .store_mut()
+            .revoke_principal(&id, WallMs(NOW), &[]);
+        assert_eq!(refused, Err(StoreError::Conflict));
+        assert_eq!(h.service.store().snapshot_text(), before);
     }
 
     /// A stored Swarm ID that does not parse is counted but not named, and does not stop
@@ -925,7 +1015,10 @@ mod tests {
         drop(c);
         let store = h.service.store_mut();
         assert!(store.principal(&op).is_err(), "the row is unreadable");
-        let done = store.revoke_principal(&op, WallMs(NOW)).unwrap().unwrap();
+        let done = store
+            .revoke_principal(&op, WallMs(NOW), &[])
+            .unwrap()
+            .unwrap();
         assert_eq!(done.orphaned_count, 2);
         assert_eq!(done.orphaned, [SWARM.parse().unwrap()]);
         let p = store.principal(&op).unwrap().unwrap();

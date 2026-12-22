@@ -1072,15 +1072,14 @@ fn silent_step<S: FixtureStore>(
             .get(label)
             .ok_or_else(|| format!("{name}: revoke names no principal `{label}`"))?
             .principal;
-        let at = swarm_kernel_core::traits::Clock::wall(&*runner.h.clock);
-        let revoked = swarm_kernel_core::traits::PrincipalStore::revoke_principal(
-            runner.h.service.store_mut(),
-            &id,
-            at,
-        )
-        .map_err(|e| format!("{name}: revoke: {e}"))?;
-        if revoked.is_none() {
-            return Err(format!("{name}: revoke: `{label}` is not stored"));
+        // The `principal revoke` command's path (SPEC §15.4 "Revoking a driver
+        // principal"): the sessions end in the revocation's transaction.
+        match runner.h.service.revoke_principal(&id) {
+            Ok(_) => {}
+            Err(KernelError::NotFound) => {
+                return Err(format!("{name}: revoke: `{label}` is not stored"));
+            }
+            Err(e) => return Err(format!("{name}: revoke: {e}")),
         }
         return Ok((runner, true));
     }
