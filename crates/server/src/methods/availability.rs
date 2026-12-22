@@ -494,7 +494,7 @@ impl<S: Store> Service<S> {
             let owner = self
                 .store
                 .current_session(swarm, &r.member)?
-                .map(|s| s.driver);
+                .and_then(|s| s.owner.driver());
             if owner.as_ref() == Some(driver) {
                 out.push(self.ended(r, cause)?);
             }

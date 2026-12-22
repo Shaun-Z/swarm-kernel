@@ -615,6 +615,18 @@ fn unique<T: Ord>(items: &[T]) -> bool {
     items.iter().collect::<BTreeSet<_>>().len() == items.len()
 }
 
+/// The wire form of a core grant, in the 0.4 names (`policy.json` `grant_v0_4`).
+/// `None` only for a value no committed policy can hold.
+pub fn grant_from_core(grant: &Grant) -> Option<GrantWire> {
+    let kind = grant.kind();
+    let wire = match grant.scope_values() {
+        Some(scope) => serde_json::json!({"capability": kind, "scope": scope}),
+        None if kind == "team.message" => serde_json::json!({"capability": kind, "scope": "*"}),
+        None => serde_json::json!({"capability": kind}),
+    };
+    serde_json::from_value(wire).ok()
+}
+
 /// The core grant of a wire grant. Format 1's `paseo.read` and `swarm.propose` become
 /// the extension capabilities `paseo:read` and `paseo:swarm.propose` (SPEC §15.12),
 /// with `paseo.read`'s tool names as scope strings. Whether the grant belongs to a
@@ -1405,6 +1417,31 @@ impl Limits for DeliveryResolveParams {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The store checks the session owner invariant on these exact bytes, without a
+    /// JSON parser (Lead #330 Q4): a pull-only binding is written as
+    /// `{"kind":"none","handle":<session_id>}`, and no other binding starts with
+    /// `{"kind":"none",`.
+    #[test]
+    fn a_pull_only_binding_is_written_as_the_store_expects() {
+        use swarm_kernel_core::binding::{
+            Binding, binding_bytes_pull_only, pull_only_binding_bytes,
+        };
+        use swarm_kernel_core::ids::SessionId;
+        let id = SessionId::from_u128(7);
+        let pull = DriverBinding::from_core(&Binding::pull_only(&id).unwrap());
+        assert_eq!(
+            serde_json::to_vec(&pull).unwrap(),
+            pull_only_binding_bytes(&id)
+        );
+        for b in [
+            DriverBinding::from_core(&Binding::paseo("agent-1").unwrap()),
+            serde_json::from_str::<DriverBinding>(r#"{"kind":"com.example.x","handle":"h"}"#)
+                .unwrap(),
+        ] {
+            assert!(!binding_bytes_pull_only(&serde_json::to_vec(&b).unwrap()));
+        }
+    }
 
     fn policy_json() -> &'static str {
         r#"{

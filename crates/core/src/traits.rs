@@ -70,8 +70,16 @@ pub enum StoreError {
     /// The acting principal is unknown, or was revoked after its credential was checked.
     #[error("the principal is unknown or revoked")]
     Revoked,
+    /// A session an authorization relied on is no longer current
+    /// ([`PrincipalStore::rely_on_sessions`]). Nothing was written.
+    #[error("a session the authorization relied on has ended")]
+    NotLive,
     #[error("a sequence space is exhausted")]
     Exhausted,
+    /// A lifecycle write would issue a credential above the limits of
+    /// [`NewCredential`](crate::credential::NewCredential). Nothing was written.
+    #[error("the credential limit is reached")]
+    CredentialLimit,
     /// A switch step on a created Swarm, which never switches (SPEC §15.12).
     #[error("a created swarm never switches")]
     CreatedSwarm,
@@ -361,12 +369,15 @@ pub enum PrincipalRef {
     Driver(DriverId),
     /// 0.2 (SPEC §13.2): submits shadow observations only.
     Observer(ObserverId),
+    /// 0.4 (SPEC §15.2, §15.3): a session credential, acting for one member's
+    /// session with at most the member's rights.
+    Session(crate::ids::CredentialId),
 }
 
 impl PrincipalRef {
     /// Whether the principal is created under an operator (drivers and observers).
     pub fn has_operator(&self) -> bool {
-        !matches!(self, PrincipalRef::Operator(_))
+        matches!(self, PrincipalRef::Driver(_) | PrincipalRef::Observer(_))
     }
 
     /// The principal kind as written in audit details and the store.
@@ -375,6 +386,7 @@ impl PrincipalRef {
             PrincipalRef::Operator(_) => "operator",
             PrincipalRef::Driver(_) => "driver",
             PrincipalRef::Observer(_) => "observer",
+            PrincipalRef::Session(_) => "session",
         }
     }
 }
@@ -385,6 +397,7 @@ impl std::fmt::Display for PrincipalRef {
             PrincipalRef::Operator(id) => id.fmt(f),
             PrincipalRef::Driver(id) => id.fmt(f),
             PrincipalRef::Observer(id) => id.fmt(f),
+            PrincipalRef::Session(id) => id.fmt(f),
         }
     }
 }
@@ -450,6 +463,15 @@ pub struct PolicyRecord {
     pub committed_at: WallMs,
 }
 
+/// Whose a stored session is, whatever the rest of its row holds. `None` stands for a
+/// value that cannot be read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SessionKey {
+    pub swarm: Option<SwarmId>,
+    pub epoch: Option<Epoch>,
+    pub owner: Option<crate::binding::SessionOwner>,
+}
+
 /// A bound member session. Sessions of earlier epochs stay readable so a stale
 /// reference gets `conflict` rather than `not_found` (SPEC §7.1).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -458,8 +480,10 @@ pub struct SessionRecord {
     pub swarm: SwarmId,
     pub member: MemberId,
     pub epoch: Epoch,
-    /// The driver principal that bound the session.
-    pub driver: DriverId,
+    /// The principal that owns the session (SPEC §15.4): the driver that bound
+    /// it, or for a pull-only session (`binding_kind` `none`) the operator that
+    /// opened it.
+    pub owner: crate::binding::SessionOwner,
     /// The driver binding as canonical JSON (native IDs live only here, SPEC §2).
     pub binding: Vec<u8>,
     /// Set when the session ended without a new bind (SPEC §15.4 "A session ends"):
@@ -514,6 +538,9 @@ pub trait ControlStore {
     ) -> Result<(), StoreError>;
 
     fn session(&self, id: &SessionId) -> Result<Option<SessionRecord>, StoreError>;
+    /// Whose the session `id` is. Only for what takes power away: a damaged row must not
+    /// keep its credentials alive (SPEC §15.3 "Revocation").
+    fn session_key(&self, id: &SessionId) -> Result<Option<SessionKey>, StoreError>;
     /// The current session of `member` in `swarm`: its highest-epoch session, unless
     /// that one has ended (SPEC §15.4 "A session ends").
     fn current_session(
@@ -528,14 +555,23 @@ pub trait ControlStore {
         swarm: &SwarmId,
         member: &MemberId,
     ) -> Result<Option<SessionRecord>, StoreError>;
-    /// The current sessions `driver` owns, in every Swarm: each member's latest
-    /// session that has not ended, bound by `driver` (SPEC §15.4 "Revoking a driver
-    /// principal"). Only driver-principal revocation (`Service::revoke_principal`)
+    /// The current sessions `owner` owns, in every Swarm: each member's latest
+    /// session that has not ended (SPEC §15.4 "Revoking a driver principal", and an
+    /// operator's pull-only sessions). Only principal revocation (`Service::revoke_principal`)
     /// may call it: it is the one exception to the no-whole-Swarm-session-read rule
     /// (P3-10b3, Lead #1546; approved Lead #186), because revocation is an operator
     /// act that must end every session the principal owns in its transaction. It is
     /// bounded by those sessions; the partial index `sessions_open_by_driver` serves it.
-    fn open_sessions_of(&self, driver: &DriverId) -> Result<Vec<SessionRecord>, StoreError>;
+    /// A row that cannot be read is left out: [`PrincipalStore::revoke_principal`] ends
+    /// it (Lead #399).
+    fn open_sessions_owned_by(
+        &self,
+        owner: &crate::binding::SessionOwner,
+    ) -> Result<Vec<SessionRecord>, StoreError>;
+    /// [`Self::open_sessions_owned_by`] for a driver.
+    fn open_sessions_of(&self, driver: &DriverId) -> Result<Vec<SessionRecord>, StoreError> {
+        self.open_sessions_owned_by(&crate::binding::SessionOwner::Driver(*driver))
+    }
     // There is no whole-Swarm session read: sessions are kept per member ever bound,
     // so every read names its member or session (P3-10b3, Lead ruling #1546).
     /// Compare-and-set: `session.epoch` must be the member's latest epoch + 1 (1 if
@@ -688,6 +724,9 @@ pub struct PrincipalRecord {
 /// How many orphaned Swarms a [`Revocation`] names; its count is not capped.
 pub const ORPHANED_SWARMS_LISTED: usize = 100;
 
+/// How many principals a [`Revocation`] names as left; the others are counted.
+pub const LEFT_PRINCIPALS_LISTED: usize = 20;
+
 /// What a revocation leaves behind (SPEC §12.2), read in its own transaction.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Revocation {
@@ -696,6 +735,22 @@ pub struct Revocation {
     pub orphaned_count: u64,
     /// The first [`ORPHANED_SWARMS_LISTED`] of them, by ID.
     pub orphaned: Vec<SwarmId>,
+    /// Swarms whose damaged records left the lifecycle work of an ended session
+    /// unsettled (Lead #380), in order and without repeats.
+    pub unsettled: Vec<SwarmId>,
+    /// How many of the ended sessions name a Swarm that cannot be read (Lead #399).
+    pub unsettled_unnamed: u64,
+    /// Some stored principal or scope cannot be read, so the orphaned Swarms may be
+    /// incomplete. Always false for a driver or an observer.
+    pub incomplete: bool,
+    /// After the revocation of an operator: the first [`LEFT_PRINCIPALS_LISTED`]
+    /// drivers and observers, by ID, that are not revoked and whose stored operator
+    /// cannot be read or does not exist. Each may be one of this operator (Lead #406).
+    pub left: Vec<PrincipalRef>,
+    /// How many more there are than `left` names.
+    pub left_more: u64,
+    /// How many such principals have no readable ID.
+    pub left_unnamed: u64,
 }
 
 /// Principals and node identity (SPEC §12). Every write is one transaction with its
@@ -707,7 +762,8 @@ pub struct Revocation {
 /// and refuses with [`StoreError::Revoked`] before writing anything when it is no
 /// longer live:
 ///
-/// - a stored principal that is revoked is never live;
+/// - a stored principal that is revoked, or whose operator is not stored or revoked, is
+///   never live;
 /// - with a `credential_epoch` (an authenticated connection), the principal must be
 ///   stored, not revoked, and at that epoch (a rotation ends it);
 /// - without one (an in-process caller, which the credential check lets through as
@@ -718,8 +774,16 @@ pub struct WriteFence {
     pub credential_epoch: Option<u64>,
 }
 
+/// A session that was current when an authorization decision relied on it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReliedSession {
+    pub swarm: SwarmId,
+    pub session_id: SessionId,
+    pub epoch: Epoch,
+}
+
 impl WriteFence {
-    /// Whether the principal is live given its stored `(revoked, epoch)`, if any.
+    /// Whether the principal is live given its stored `(may not act, epoch)`, if any.
     ///
     /// The two cases without an epoch, `(None, None)` and `(Some(not revoked),
     /// None)`, are reached only by in-process callers: every connection the
@@ -755,10 +819,23 @@ pub trait PrincipalStore {
     /// Sets or clears the [`WriteFence`] that every following write checks inside its
     /// own transaction (Lead #275 D1). The service sets it for the duration of one
     /// request; writes made for nobody (the tick, recovery) run without one.
+    /// Also forgets the sessions of [`Self::rely_on_sessions`].
     fn set_write_fence(&mut self, fence: Option<WriteFence>);
+    /// Names the sessions the authorization of the current request relied on (its
+    /// live chain, SPEC §15.6), replacing any named before (Lead #364). `principal
+    /// revoke` can end them in another process after the decision, so every write
+    /// until the fence is set again or cleared requires each to be current, inside
+    /// its own transaction and after the [`WriteFence`], and otherwise refuses with
+    /// [`StoreError::NotLive`] before writing anything.
+    fn rely_on_sessions(&mut self, sessions: Vec<ReliedSession>);
     /// Whether a write was refused by the fence since the last call; resets it.
     fn take_fence_tripped(&mut self) -> bool;
     fn principal(&self, id: &PrincipalRef) -> Result<Option<PrincipalRecord>, StoreError>;
+    /// The record of `id` if it may act now (SPEC §12.2): stored, not revoked and, for a
+    /// driver or an observer, under an operator that is stored and not revoked. The write
+    /// fence asks the same. [`Self::principal`] and [`Self::principals`] show the record
+    /// whether or not it may act.
+    fn live_principal(&self, id: &PrincipalRef) -> Result<Option<PrincipalRecord>, StoreError>;
     /// The live (not revoked) principal whose current token hashes to `token_hash`.
     fn principal_by_token(
         &self,
@@ -790,9 +867,14 @@ pub trait PrincipalStore {
     /// revoked driver's attachment records are deleted in every Swarm, and `endings`
     /// (one lifecycle write per Swarm, built by the service: the session ends, the
     /// stale resets and the strands) are committed as [`LifecycleStore::commit_lifecycle`]
-    /// would. Afterwards no revoked driver may own an open session
-    /// ([`ControlStore::open_sessions_of`]); otherwise nothing is committed and the
-    /// result is `Conflict`, and the caller builds `endings` again.
+    /// would; one marked `sessions_only` applies its session ends and audit alone, and
+    /// so does one whose commit meets a damaged record. An open session of a revoked
+    /// driver or operator that is left after them ends here when its row is damaged.
+    /// When it can be read, it was made after `endings` were built: nothing is committed
+    /// and the result is `Conflict`, and the caller builds `endings` again.
+    ///
+    /// Only a damaged row of a principal that is to be revoked may stop this
+    /// (SPEC §15.4 "Damaged records", Lead #399).
     ///
     /// [`LifecycleStore::commit_lifecycle`]: crate::lineage::LifecycleStore::commit_lifecycle
     fn revoke_principal(
@@ -801,6 +883,10 @@ pub trait PrincipalStore {
         at: WallMs,
         endings: &[crate::lineage::LifecycleWrite],
     ) -> Result<Option<Revocation>, StoreError>;
+    /// The driver principals that revoking `id` revokes: `id` itself when it is a
+    /// driver, the drivers created under it when it is an operator. Already revoked
+    /// ones are included. Reads no other principal's row.
+    fn drivers_revoked_with(&self, id: &PrincipalRef) -> Result<Vec<DriverId>, StoreError>;
     /// The node's persisted `node_id`, storing `fresh` the first time (SPEC §12.1).
     fn node_id(&mut self, fresh: NodeId) -> Result<NodeId, StoreError>;
 }

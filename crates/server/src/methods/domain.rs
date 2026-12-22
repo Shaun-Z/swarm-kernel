@@ -8,8 +8,7 @@
 use std::collections::BTreeMap;
 
 use swarm_kernel_core::binding::{
-    Binding, DedupDomain, DeliveryDomain, DomainCheck, SessionOwner, check_domain,
-    stranded_expiry_due,
+    Binding, DedupDomain, DeliveryDomain, DomainCheck, check_domain, stranded_expiry_due,
 };
 use swarm_kernel_core::delivery::{DeliveryEvent, DeliveryState, transition};
 use swarm_kernel_core::error::KernelError;
@@ -27,10 +26,7 @@ pub(crate) fn session_domain(session: &SessionRecord) -> Result<Option<DedupDoma
     let binding: DriverBinding =
         serde_json::from_slice(&session.binding).map_err(|_| KernelError::CorruptStore)?;
     let binding: Binding = binding.to_core();
-    Ok(DedupDomain::of_session(
-        &SessionOwner::Driver(session.driver),
-        &binding,
-    ))
+    Ok(DedupDomain::of_session(&session.owner, &binding))
 }
 
 impl<S: Store> Service<S> {

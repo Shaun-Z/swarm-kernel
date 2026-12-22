@@ -227,7 +227,9 @@ pub fn gate_kind(method: &str) -> Option<GateKind> {
         | "placement.change"
         | "intent.resolve"
         | "swarm.mode.begin"
-        | "swarm.create" => Some(GateKind::Operation),
+        | "swarm.create"
+        | "session.open"
+        | "session.credential.issue" => Some(GateKind::Operation),
         m if READ_METHODS.contains(&m) => Some(GateKind::Read),
         _ => None,
     }
@@ -248,6 +250,11 @@ pub fn needs_grant(
     // creation, gated as `policy.commit` on a `kernel` Swarm through a pre-creation
     // grant (SPEC §15.5).
     if method == "swarm.mode.begin" || method == "swarm.create" {
+        return true;
+    }
+    // A new impersonation power: every operator call, with or without a
+    // passphrase, whatever the Swarm (SPEC §15.3 check 4, §15.4 `session.open`).
+    if matches!(method, "session.credential.issue" | "session.open") {
         return true;
     }
     let switched = authority.is_some_and(|a| a.is_kernel() || a.is_managed_native());

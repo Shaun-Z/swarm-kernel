@@ -8,7 +8,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use serde_json::{Value, json};
-use swarm_kernel_core::traits::{FaultInjector, NoFaults, PrincipalRef};
+use swarm_kernel_core::traits::{FaultInjector, NoFaults, PrincipalRef, Revocation};
 use swarm_kernel_server::auth::{self, AdminError};
 use swarm_kernel_server::{Config, Service};
 use swarm_kernel_store::{OpenError, SqliteStore};
@@ -90,7 +90,15 @@ fn run(inv: Invocation) -> Result<(), String> {
             // Through the service, so every session a revoked driver owns ends in the
             // revocation's transaction (SPEC §15.4 "Revoking a driver principal").
             // While the kernel runs, its timer ends the attachments in memory.
-            let mut service = service_over(store, Config::new(NodeId::from_u128(0)))?;
+            // Without the start scan: no damaged delivery or Swarm stops a revocation
+            // (SPEC §15.4 "Damaged records").
+            let mut service = Service::without_leases(
+                store,
+                Arc::new(os::SystemClock::new()),
+                Arc::new(os::OsRandom),
+                Arc::new(NoFaults),
+                Config::new(NodeId::from_u128(0)),
+            );
             let (done, _) = service.revoke_principal(&id).map_err(|e| match e {
                 KernelError::NotFound => admin(AdminError::NotFound),
                 KernelError::Conflict(_) => {
@@ -113,6 +121,31 @@ fn run(inv: Invocation) -> Result<(), String> {
                     "swarm-kernel: {} is revoked, but {e}",
                     name(&id)
                 );
+            }
+            for swarm in &done.unsettled {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "swarm-kernel: the records of {swarm} are damaged. The sessions there have \
+                     ended, but their open deliveries and lifecycle intents were not settled."
+                );
+            }
+            if done.unsettled_unnamed > 0 {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "swarm-kernel: {} ended session(s) belong to a Swarm that cannot be read. \
+                     Their open deliveries and lifecycle intents were not settled.",
+                    done.unsettled_unnamed
+                );
+            }
+            if done.incomplete {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "swarm-kernel: some stored principals or scopes cannot be read, so the \
+                     orphaned Swarms listed may be incomplete."
+                );
+            }
+            if let Some(text) = left_text(&id, &done) {
+                let _ = writeln!(std::io::stderr(), "swarm-kernel: {text}");
             }
             // The way back, for the human who just did this (SPEC §12.2, §12.6).
             if done.orphaned_count > 0 {
@@ -806,4 +839,27 @@ impl Drop for Created {
             let _ = std::fs::remove_file(path);
         }
     }
+}
+
+/// The drivers and observers that `principal revoke` of the operator `id` could not tell
+/// to be its own (SPEC §15.4 "Damaged records"). `principal list` stops at such a row, so
+/// this is where a human learns their IDs.
+fn left_text(id: &PrincipalRef, done: &Revocation) -> Option<String> {
+    let mut parts: Vec<String> = done.left.iter().map(name).collect();
+    if done.left_more > 0 {
+        parts.push(format!("{} more", done.left_more));
+    }
+    if done.left_unnamed > 0 {
+        parts.push(format!("{} whose ID cannot be read", done.left_unnamed));
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "these drivers or observers are not revoked, because the operator stored for them \
+         cannot be read or does not exist: {}. If one of them belongs to {}, revoke it by \
+         its ID: swarm-kernel principal revoke --id <principal_id>",
+        parts.join(", "),
+        name(id)
+    ))
 }

@@ -7,6 +7,7 @@
 //! policy cache, event pacing) is rebuilt or safely reset on restart; the lease service
 //! order for fairness is persisted by the store.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -17,11 +18,12 @@ use swarm_kernel_core::authority::Authority;
 use swarm_kernel_core::authz::Liveness;
 use swarm_kernel_core::availability::AvailabilityStore;
 use swarm_kernel_core::binding::{DeliveryDomain, DomainCheck, check_domain};
+use swarm_kernel_core::credential::CredentialStore;
 use swarm_kernel_core::deadline::{EffectiveWall, passed};
 use swarm_kernel_core::delivery::{
     DeliveryEvent, DeliveryState, DeliveryStatus, DriverTraits, LossReason, transition,
 };
-use swarm_kernel_core::error::KernelError;
+use swarm_kernel_core::error::{KernelError, Reason};
 use swarm_kernel_core::ids::{
     DeliveryId, DriverId, Epoch, MemberId, OperationId, SessionId, SwarmId,
 };
@@ -32,7 +34,7 @@ use swarm_kernel_core::shadow::ShadowStore;
 use swarm_kernel_core::traits::{
     AuditEvent, AuthorityStore, Clock, ControlStore, DeliveryRecord, FaultInjector, LedgerStore,
     MessageStore, MonoMs, OperationKey, OperationRecord, OutboxStore, PrincipalStore, RandomSource,
-    SessionRecord, TransitionWrite, WallMs, WriteFence,
+    ReliedSession, SessionRecord, TransitionWrite, WallMs, WriteFence,
 };
 use swarm_kernel_proto::envelope::{Method, Params};
 use swarm_kernel_proto::handshake::Version;
@@ -40,7 +42,7 @@ use swarm_kernel_proto::wire::{OccupancyState, PolicyWire, SessionRef};
 
 use crate::caller::Caller;
 use crate::config::Config;
-use crate::content::{StoredContent, state_params};
+use crate::content::{SenderAuth, StoredContent, state_params};
 use crate::event::{Event, Reply};
 use crate::methods::page::{ENVELOPE, encoded_len};
 
@@ -73,6 +75,7 @@ pub trait Store:
     + OperatorStore
     + LifecycleStore
     + AvailabilityStore
+    + CredentialStore
 {
 }
 impl<
@@ -85,7 +88,8 @@ impl<
         + PrincipalStore
         + ShadowStore
         + AuthorityStore
-        + OperatorStore,
+        + OperatorStore
+        + CredentialStore,
 > Store for T
 {
 }
@@ -217,6 +221,8 @@ pub struct Service<S: Store> {
     last_prune: Option<MonoMs>,
     /// The last lifecycle retention pass (SPEC §14.4).
     pub(crate) last_lifecycle_prune: Option<MonoMs>,
+    /// The last pass that pruned revoked or expired credentials (SPEC §15.3).
+    pub(crate) last_credential_prune: Option<MonoMs>,
     /// Diagnostics gathered while handling the current request.
     pub(crate) notes: Vec<String>,
     /// Shadow comparison rate buckets and pending counters (SPEC §13.7).
@@ -229,9 +235,8 @@ pub struct Service<S: Store> {
     /// How the request being handled was authorized (SPEC §12.4), recorded with its
     /// operation.
     pub(crate) auth: Option<swarm_kernel_core::operator::Auth>,
-    /// `capability.check` budgets per (principal, Swarm) (SPEC §14.11).
-    pub(crate) check_budget:
-        crate::rate::Budget<(swarm_kernel_core::traits::PrincipalRef, SwarmId)>,
+    /// `capability.check` budgets (SPEC §14.11, §15.3).
+    pub(crate) check_budget: crate::rate::Budget<crate::rate::CheckKey>,
     /// `unavailable` reports per (Swarm, member) (SPEC §14.15).
     pub(crate) report_budget: crate::rate::Budget<(SwarmId, MemberId)>,
     /// The first timer pass checked the stored waits against the clock (SPEC §14.15).
@@ -297,11 +302,41 @@ pub(crate) fn to_object<T: Serialize>(value: &T) -> Result<Map<String, Value>, K
 }
 
 /// Sessions with a current epoch, for [`swarm_kernel_core::authz::authorize`].
-pub(crate) struct Live(pub BTreeSet<MemberId>);
+/// It remembers which sessions a decision relied on, so that the write that follows
+/// can require them again ([`Service::rely_on`]).
+#[derive(Default)]
+pub(crate) struct Live {
+    sessions: BTreeMap<MemberId, ReliedSession>,
+    /// A member taken as live without a session (the sender at lease time, §7.1).
+    assumed: Option<MemberId>,
+    relied: RefCell<BTreeMap<MemberId, ReliedSession>>,
+}
+
+impl Live {
+    /// The same sessions, with `member` taken as live and nothing relied on yet.
+    pub(crate) fn assuming(&self, member: &MemberId) -> Self {
+        Self {
+            sessions: self.sessions.clone(),
+            assumed: Some(member.clone()),
+            relied: RefCell::default(),
+        }
+    }
+
+    pub(crate) fn relied(&self) -> Vec<ReliedSession> {
+        self.relied.borrow().values().copied().collect()
+    }
+}
 
 impl Liveness for Live {
     fn is_live(&self, member: &MemberId) -> bool {
-        self.0.contains(member)
+        if self.assumed.as_ref() == Some(member) {
+            return true;
+        }
+        let Some(session) = self.sessions.get(member) else {
+            return false;
+        };
+        self.relied.borrow_mut().insert(member.clone(), *session);
+        true
     }
 }
 
@@ -315,35 +350,7 @@ impl<S: Store> Service<S> {
         faults: Arc<dyn FaultInjector>,
         config: Config,
     ) -> Result<Self, KernelError> {
-        let wall = EffectiveWall::start(clock.wall(), clock.monotonic());
-        let mut service = Self {
-            store,
-            clock,
-            random,
-            faults,
-            config,
-            wall,
-            leases: BTreeMap::new(),
-            grace: None,
-            occupancy: BTreeMap::new(),
-            policies: BTreeMap::new(),
-            available: BTreeMap::new(),
-            missed_wakes: BTreeSet::new(),
-            lifecycle_available: BTreeMap::new(),
-            intent_leases: BTreeMap::new(),
-            last_prune: None,
-            last_lifecycle_prune: None,
-            notes: Vec::new(),
-            shadow: Default::default(),
-            attachments: Default::default(),
-            request_digest: None,
-            auth: None,
-            check_budget: Default::default(),
-            report_budget: Default::default(),
-            waits_checked: false,
-            stranded: Vec::new(),
-            landed: Vec::new(),
-        };
+        let mut service = Self::without_leases(store, clock, random, faults, config);
         let mut pending = BTreeMap::new();
         for swarm in service.store.swarms()? {
             for d in service
@@ -362,6 +369,48 @@ impl<S: Store> Service<S> {
         );
         service.grace = Some((end, pending));
         Ok(service)
+    }
+
+    /// A service for one offline act that neither leases nor settles a lease, such as
+    /// `principal revoke`. It reads nothing at the start, so no damaged delivery or
+    /// Swarm stops the act (Lead #399), and it gives no lease the restart grace period.
+    pub fn without_leases(
+        store: S,
+        clock: Arc<dyn Clock>,
+        random: Arc<dyn RandomSource>,
+        faults: Arc<dyn FaultInjector>,
+        config: Config,
+    ) -> Self {
+        let wall = EffectiveWall::start(clock.wall(), clock.monotonic());
+        Self {
+            store,
+            clock,
+            random,
+            faults,
+            config,
+            wall,
+            leases: BTreeMap::new(),
+            grace: None,
+            occupancy: BTreeMap::new(),
+            policies: BTreeMap::new(),
+            available: BTreeMap::new(),
+            missed_wakes: BTreeSet::new(),
+            lifecycle_available: BTreeMap::new(),
+            intent_leases: BTreeMap::new(),
+            last_prune: None,
+            last_credential_prune: None,
+            last_lifecycle_prune: None,
+            notes: Vec::new(),
+            shadow: Default::default(),
+            attachments: Default::default(),
+            request_digest: None,
+            auth: None,
+            check_budget: Default::default(),
+            report_budget: Default::default(),
+            waits_checked: false,
+            stranded: Vec::new(),
+            landed: Vec::new(),
+        }
     }
 
     /// Treats every delivery that was `dispatching` at start as a live lease issued by
@@ -404,6 +453,12 @@ impl<S: Store> Service<S> {
     pub(crate) fn now(&mut self) -> WallMs {
         let (now, _jump) = self.wall.observe(self.clock.wall(), self.clock.monotonic());
         now
+    }
+
+    /// Observes the kernel wall clock (the transport's `auth`, which verifies
+    /// session credentials against it, SPEC §15.3).
+    pub fn observe_wall(&mut self) -> WallMs {
+        self.now()
     }
 
     /// The effective wall time last observed (by this request or tick).
@@ -450,9 +505,20 @@ impl<S: Store> Service<S> {
         });
         // The principal's credential must still be current (SPEC §12.2): a rotated
         // or revoked principal gets `unauthenticated`, and the connection closes.
+        // A session credential is checked against the kernel clock of this request,
+        // and an expiry seen for the first time is recorded (SPEC §15.3).
+        if let Some(id) = caller.credential_id() {
+            let now = self.now();
+            self.record_expiry(&id, now);
+        }
         match self.credential_current(caller) {
             Ok(true) => {}
+            // Refuse when uncertain: a credential that cannot be read consistently
+            // is `unauthenticated`, never a partial answer (SPEC §15.3).
             Ok(false) => return Reply::error(KernelError::Unauthenticated),
+            Err(_) if caller.credential_id().is_some() => {
+                return Reply::error(KernelError::Unauthenticated);
+            }
             Err(e) => return Reply::error(e),
         }
         // Observe the clock once, so every write of this request carries its time.
@@ -504,6 +570,9 @@ impl<S: Store> Service<S> {
         params: Params,
     ) -> crate::methods::Outcome {
         self.authority_gate(caller, method, &params)?;
+        // The shape and scope checks of `session.credential.issue` come before its
+        // replay and its gate (SPEC §15.3 checks 1–2).
+        self.credential_pre_gate(caller, &params)?;
         // Role authorization is done; the grant comes before any resource check
         // (SPEC §12.4 check order).
         self.operator_gate(caller, method, &params)?;
@@ -514,6 +583,7 @@ impl<S: Store> Service<S> {
             Params::PolicyGet(p) => self.policy_get(caller, p),
             Params::SessionBind(p) => self.session_bind(caller, p),
             Params::MessageSend(p) => self.message_send(caller, *p),
+            Params::SessionMessageSend(p) => self.session_message_send(caller, *p),
             Params::MessageGet(p) => self.message_get(caller, p),
             Params::MessageList(p) => self.message_list(caller, p),
             Params::DriverLease(p) => self.driver_lease(caller, p),
@@ -536,6 +606,9 @@ impl<S: Store> Service<S> {
             Params::DriverAttach(p) => self.driver_attach(caller, p),
             Params::DriverDetach(p) => self.driver_detach(caller, p),
             Params::SessionEnd(p) => self.session_end(caller, p),
+            Params::SessionOpen(p) => self.session_open(caller, *p),
+            Params::SessionCredentialIssue(p) => self.session_credential_issue(caller, *p),
+            Params::SessionCredentialRevoke(p) => self.session_credential_revoke(caller, p),
             Params::MemberSpawn(p) => self.member_spawn(caller, *p),
             Params::MemberApprove(p) => self.member_approve(caller, p),
             Params::MemberReject(p) => self.member_reject(caller, p),
@@ -557,6 +630,8 @@ impl<S: Store> Service<S> {
             Params::SwarmModeManifest(p) => self.swarm_mode_manifest(caller, p),
             Params::SwarmHandbackConsume(p) => self.swarm_handback_consume(caller, p),
             Params::CapabilityCheck(p) => self.capability_check(caller, p),
+            Params::SessionCapabilityCheck(p) => self.session_capability_check(caller, p),
+            Params::SessionInfo(_) => self.session_info(caller),
             Params::SwarmStatus(p) => self.swarm_status(caller, p),
         }
     }
@@ -609,13 +684,19 @@ impl<S: Store> Service<S> {
     }
 
     /// Whether the credential `caller` authenticated with is still the principal's
-    /// current one: neither rotated nor revoked since (SPEC §12.2).
+    /// current one: neither rotated nor revoked since, and its operator may act (SPEC
+    /// §12.2).
     pub fn credential_current(&self, caller: &Caller) -> Result<bool, KernelError> {
+        // A session credential has no principal row: every row of the SPEC §15.3
+        // revocation table is read instead.
+        if let Some(id) = caller.credential_id() {
+            return self.session_live(&id, caller.credential_epoch);
+        }
         let Some(epoch) = caller.credential_epoch else {
             return Ok(true);
         };
-        let principal = self.store.principal(&caller.principal)?;
-        Ok(principal.is_some_and(|p| !p.revoked && p.epoch == epoch))
+        let principal = self.store.live_principal(&caller.principal)?;
+        Ok(principal.is_some_and(|p| p.epoch == epoch))
     }
 
     /// Whether `caller` may see events of `swarm` (event routing, SPEC §7.1).
@@ -674,9 +755,8 @@ impl<S: Store> Service<S> {
                     _ => Err(KernelError::CorruptStore),
                 }
             }
-            Some(_) => Err(KernelError::Conflict(
-                "operation_id was used with different params",
-            )),
+            // Used with other params (SPEC §7.1).
+            Some(_) => Err(KernelError::Refused(Reason::OperationConflict)),
         }
     }
 
@@ -704,6 +784,24 @@ impl<S: Store> Service<S> {
     }
 
     // ------------------------------------------------------------ policy and sessions
+
+    /// The current policy of `swarm` without touching the cache: the cached parse
+    /// when it is of the stored revision, else a fresh one.
+    pub(crate) fn policy_now(&self, swarm: &SwarmId) -> Result<Option<Arc<Policy>>, KernelError> {
+        let Some(record) = self.store.policy(swarm)? else {
+            return Ok(None);
+        };
+        if let Some((revision, policy)) = self.policies.get(swarm)
+            && *revision == record.revision
+        {
+            return Ok(Some(policy.clone()));
+        }
+        let wire: PolicyWire =
+            serde_json::from_slice(&record.policy).map_err(|_| KernelError::CorruptStore)?;
+        Ok(Some(Arc::new(
+            wire.to_core().map_err(|_| KernelError::CorruptStore)?,
+        )))
+    }
 
     /// The current policy of `swarm`, parsed once per revision.
     pub(crate) fn policy(&mut self, swarm: &SwarmId) -> Result<Option<Arc<Policy>>, KernelError> {
@@ -737,7 +835,7 @@ impl<S: Store> Service<S> {
             // Unreachable: every caller resolves a committed policy first. Kept
             // deliberately empty (deny by default) if that ever changes.
             debug_assert!(false, "live() reached without a committed policy");
-            return Ok(Live(BTreeSet::new()));
+            return Ok(Live::default());
         };
         let ids: Vec<MemberId> = members
             .policy
@@ -745,15 +843,45 @@ impl<S: Store> Service<S> {
             .map(|m| m.id.clone())
             .chain(members.latest.keys().cloned())
             .collect();
-        let mut live = BTreeSet::new();
+        let mut sessions = BTreeMap::new();
         for id in ids {
             if let Some(s) = self.store.current_session(swarm, &id)?
                 && members.owns(&s)
             {
-                live.insert(id);
+                let relied = ReliedSession {
+                    swarm: *swarm,
+                    session_id: s.session_id,
+                    epoch: s.epoch,
+                };
+                sessions.insert(id, relied);
             }
         }
-        Ok(Live(live))
+        Ok(Live {
+            sessions,
+            ..Live::default()
+        })
+    }
+
+    /// The writes that follow in this request require every session the decisions on
+    /// `live` relied on, and the one of `actor`, to be current still (Lead #364). When
+    /// one is not, the store writes nothing and answers [`StoreError::NotLive`].
+    pub(crate) fn rely_on(&mut self, live: &Live, actor: &MemberId) {
+        live.is_live(actor);
+        self.store.rely_on_sessions(live.relied());
+    }
+
+    /// Whether every one of `sessions` is current at this read. Only to find out which
+    /// one a refused write relied on: the write itself asks inside its transaction.
+    pub(crate) fn all_current(&self, sessions: &[ReliedSession]) -> Result<bool, KernelError> {
+        for s in sessions {
+            if !self
+                .store
+                .session_current(&s.swarm, &s.session_id, s.epoch)?
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// The current sessions of `ids` (one indexed point read each), by member.
@@ -783,7 +911,12 @@ impl<S: Store> Service<S> {
         let session = self
             .store
             .session(&reference.session_id.0)?
-            .filter(|s| s.swarm == *swarm && Some(s.driver) == caller.driver_id())
+            .filter(|s| {
+                s.swarm == *swarm
+                    && s.owner
+                        .driver()
+                        .is_some_and(|d| Some(d) == caller.driver_id())
+            })
             .filter(|s| !self.kind_undeclared(caller, swarm, s))
             .ok_or_else(not_found)?;
         let current = self.store.current_session(swarm, &session.member)?;
@@ -894,7 +1027,7 @@ impl<S: Store> Service<S> {
     }
 
     /// `message.state` for a delivery whose stored record is now `delivery`, sent to
-    /// the swarm's operators and the driver that attested the sender.
+    /// the swarm's operators and the driver that attested the sender, if one did.
     pub(crate) fn state_event(&self, delivery: &DeliveryRecord) -> Result<Event, KernelError> {
         let message = self
             .store
@@ -903,7 +1036,10 @@ impl<S: Store> Service<S> {
         let content = StoredContent::decode(&message.content)?;
         Ok(Event::MessageState {
             swarm: delivery.message_id.swarm,
-            driver: content.attested_by.0,
+            driver: match content.sender_auth()? {
+                SenderAuth::Driver(d) => Some(d),
+                SenderAuth::Session(_) => None,
+            },
             params: state_params(delivery.message_id, delivery)?,
             min_version: self.event_floor(&delivery.message_id.swarm),
         })
@@ -995,8 +1131,12 @@ impl<S: Store> Service<S> {
         if self.is_blocked(swarm, member)? {
             return Ok(());
         }
-        if let Some(session) = self.store.current_session(swarm, member)? {
-            self.mark_available_for(session.driver, swarm);
+        if let Some(driver) = self
+            .store
+            .current_session(swarm, member)?
+            .and_then(|s| s.owner.driver())
+        {
+            self.mark_available_for(driver, swarm);
         }
         Ok(())
     }
@@ -1147,6 +1287,7 @@ impl<S: Store> Service<S> {
         }
         // After the deadlines (SPEC §14.15): at the same instant a deadline wins.
         self.availability_tick(now);
+        self.credential_tick(now, mono);
         events.extend(self.revoke_tick());
         self.intent_lease_tick(now, mono);
         events.extend(self.lifecycle_tick(now));

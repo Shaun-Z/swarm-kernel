@@ -21,11 +21,18 @@
 
 use std::collections::BTreeMap;
 
-#[cfg(test)]
-use swarm_kernel_core::ids::SwarmId;
-use swarm_kernel_core::traits::MonoMs;
-#[cfg(test)]
-use swarm_kernel_core::traits::PrincipalRef;
+use swarm_kernel_core::ids::{MemberId, SwarmId};
+use swarm_kernel_core::traits::{MonoMs, PrincipalRef};
+
+/// Whose `capability.check` budget a call spends.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum CheckKey {
+    /// A driver's, per Swarm (SPEC §14.11).
+    Driver(PrincipalRef, SwarmId),
+    /// A member's, per Swarm, shared by all its session credentials, so revoking and
+    /// issuing again never refills it (SPEC §15.3).
+    Member(SwarmId, MemberId),
+}
 
 /// Units per call: a refill of `per_minute` units per millisecond adds `per_minute`
 /// calls per 60,000 ms, so the arithmetic stays in integers.

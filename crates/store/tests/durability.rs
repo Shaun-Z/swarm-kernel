@@ -208,6 +208,25 @@ mod tests {
             0,
             "two current sessions share (owner, kind, handle)"
         );
+        // H1-4 (Lead #330 Q4): an operator owner means a pull-only binding (kind
+        // `none`), and kind `none` means an operator owner.
+        assert_eq!(
+            scalar(
+                "SELECT COUNT(*) FROM sessions
+                    WHERE (json_extract(CAST(binding AS TEXT), '$.kind') IS 'none')
+                       <> (substr(driver, 1, 3) = 'op_')"
+            ),
+            0,
+            "a session owner does not fit its binding"
+        );
+        // H1-4 (SPEC §15.3): only an operator or a driver issues a credential.
+        assert_eq!(
+            scalar(
+                "SELECT COUNT(*) FROM credentials
+                    WHERE substr(issued_by, 1, 3) <> 'op_' AND substr(issued_by, 1, 4) <> 'drv_'"
+            ),
+            0
+        );
         // 1, 2: nothing regressed relative to `before`.
         if let Some(before) = before {
             let after = states(db);
@@ -472,7 +491,7 @@ mod tests {
             pragmas["user_version"],
             format!("Integer({SCHEMA_VERSION})")
         );
-        assert_eq!(SCHEMA_VERSION, 16);
+        assert_eq!(SCHEMA_VERSION, 17);
         use swarm_kernel_core::traits::{ControlStore, OutboxStore, PrincipalRef, PrincipalStore};
         assert!(store.swarm(&SWARM.parse().unwrap()).unwrap().is_some());
         assert!(store.delivery(&D1.parse().unwrap()).unwrap().is_some());
@@ -2597,6 +2616,145 @@ mod tests {
             .unwrap();
         }
         assert!(fresh().authority(&switched).unwrap().is_some());
+    }
+
+    /// H1-4 (V17): a v16 database migrates with an empty credentials table and its
+    /// sessions untouched. Corruption probes: the CHECKs refuse a credential row
+    /// whose state and state time disagree, an epoch of 0, an expiry not after the
+    /// issue, a short token hash and a repeated token hash; a row whose issuer is a
+    /// credential reads as corrupt. A session whose owner does not fit its binding
+    /// (an operator with a driver binding, a driver with kind `none`) reads as
+    /// corrupt (Lead #330 Q4).
+    #[test]
+    fn a_v16_database_migrates_to_v17_with_no_credentials() {
+        use swarm_kernel_core::credential::{CredentialState, CredentialStore};
+        use swarm_kernel_core::ids::{CredentialId, SessionId};
+        use swarm_kernel_core::traits::{ControlStore, StoreError};
+        const S1: &str = "sess_0123456789ABCDEFGHJKMNPQRS";
+        const S2: &str = "sess_1123456789ABCDEFGHJKMNPQRS";
+        const OP: &str = "op_0123456789ABCDEFGHJKMNPQRS";
+        const C1: &str = "cred_0123456789ABCDEFGHJKMNPQRS";
+        const C2: &str = "cred_1123456789ABCDEFGHJKMNPQRS";
+        let dir = temp_store_dir().unwrap();
+        let _guard = DirGuard(dir.clone());
+        let path = swarm_kernel_store::create_v16_database(&dir).unwrap();
+        {
+            let c = Connection::open(&path).unwrap();
+            c.execute_batch(&format!(
+                "INSERT INTO swarms VALUES ('{SWARM}', 'prj_0123456789ABCDEFGHJKMNPQRS', 'loc', 'team');
+                 INSERT INTO sessions (session_id, swarm_id, member, epoch, driver, binding)
+                 VALUES ('{S1}', '{SWARM}', 'alice', 1, '{DRV}',
+                     CAST('{{\"kind\":\"acme.chat\",\"handle\":\"h\"}}' AS BLOB));"
+            ))
+            .unwrap();
+        }
+        assert_eq!(
+            SqliteStore::open_with(&dir, Arc::new(NoFaults), false).err(),
+            Some(OpenError::NeedsMigration(16))
+        );
+        let store = SqliteStore::open(&dir, Arc::new(NoFaults)).unwrap();
+        let s1: SessionId = S1.parse().unwrap();
+        assert!(store.session(&s1).unwrap().is_some());
+        let c1: CredentialId = C1.parse().unwrap();
+        assert_eq!(store.credential(&c1).unwrap(), None);
+        drop(store);
+        let c = Connection::open(&path).unwrap();
+        let version: u32 = c
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+        let count: i64 = c
+            .query_row("SELECT COUNT(*) FROM credentials", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 0);
+        check_invariants(&path, None);
+
+        let row = |id: &str,
+                   epoch: i64,
+                   issued_by: &str,
+                   expires: i64,
+                   hash: &str,
+                   state: &str,
+                   state_at: &str| {
+            format!(
+                "INSERT INTO credentials (credential_id, swarm_id, member, session_id, epoch,
+                     ceiling, issued_by, issued_at, expires_at, token_hash, state, state_at)
+                 VALUES ('{id}', '{SWARM}', 'alice', '{S1}', {epoch}, NULL, '{issued_by}',
+                     1000, {expires}, {hash}, '{state}', {state_at})"
+            )
+        };
+        let h1 = "zeroblob(32)";
+        let h2 = "randomblob(32)";
+        for bad in [
+            row(C1, 1, OP, 2000, h1, "live", "5"),
+            row(C1, 1, OP, 2000, h1, "revoked", "NULL"),
+            row(C1, 1, OP, 2000, h1, "lost", "5"),
+            row(C1, 0, OP, 2000, h1, "live", "NULL"),
+            row(C1, 1, OP, 1000, h1, "live", "NULL"),
+            row(C1, 1, OP, 2000, "zeroblob(31)", "live", "NULL"),
+        ] {
+            assert!(c.execute_batch(&bad).is_err(), "{bad}");
+        }
+        c.execute_batch(&row(C1, 1, OP, 2000, h1, "live", "NULL"))
+            .unwrap();
+        assert!(
+            c.execute_batch(&row(C2, 1, DRV, 2000, h1, "live", "NULL"))
+                .is_err()
+        );
+        c.execute_batch(&row(C2, 1, DRV, 2000, h2, "expired", "3000"))
+            .unwrap();
+        let fresh = || SqliteStore::open(&dir, Arc::new(NoFaults)).unwrap();
+        let c2: CredentialId = C2.parse().unwrap();
+        assert_eq!(
+            fresh().credential(&c1).unwrap().unwrap().state,
+            CredentialState::Live
+        );
+        assert_eq!(
+            fresh().credential(&c2).unwrap().unwrap().state,
+            CredentialState::Expired { at: WallMs(3000) }
+        );
+        let (found, hash) = fresh().credential_by_token(&[0; 32]).unwrap().unwrap();
+        assert_eq!((found.credential_id, hash), (c1, [0; 32]));
+        check_invariants(&path, None);
+        c.execute_batch(&format!(
+            "UPDATE credentials SET issued_by = '{C2}' WHERE credential_id = '{C1}'"
+        ))
+        .unwrap();
+        assert_eq!(fresh().credential(&c1).err(), Some(StoreError::Corrupt));
+        c.execute_batch(&format!("UPDATE credentials SET issued_by = '{OP}'"))
+            .unwrap();
+
+        // The session owner invariant.
+        let s2: SessionId = S2.parse().unwrap();
+        for (owner, binding) in [
+            (OP, r#"{"kind":"acme.chat","handle":"h2"}"#),
+            (
+                DRV,
+                &format!(r#"{{"kind":"none","handle":"{S2}"}}"#) as &str,
+            ),
+        ] {
+            c.execute_batch(&format!(
+                "INSERT INTO sessions (session_id, swarm_id, member, epoch, driver, binding)
+                 VALUES ('{S2}', '{SWARM}', 'bob', 1, '{owner}', CAST('{binding}' AS BLOB))"
+            ))
+            .unwrap();
+            assert_eq!(
+                fresh().session(&s2).err(),
+                Some(StoreError::Corrupt),
+                "{owner} {binding}"
+            );
+            c.execute_batch(&format!("DELETE FROM sessions WHERE session_id = '{S2}'"))
+                .unwrap();
+        }
+        // The fitting pull-only shape reads.
+        c.execute_batch(&format!(
+            "INSERT INTO sessions (session_id, swarm_id, member, epoch, driver, binding)
+             VALUES ('{S2}', '{SWARM}', 'bob', 1, '{OP}',
+                 CAST('{{\"kind\":\"none\",\"handle\":\"{S2}\"}}' AS BLOB))"
+        ))
+        .unwrap();
+        assert!(fresh().session(&s2).unwrap().is_some());
+        check_invariants(&path, None);
     }
 
     #[test]

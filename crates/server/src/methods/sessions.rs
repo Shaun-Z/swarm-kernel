@@ -7,7 +7,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use swarm_kernel_core::binding::SessionEndReason;
+use swarm_kernel_core::binding::{SessionEndReason, SessionOwner};
 use swarm_kernel_core::error::KernelError;
 use swarm_kernel_core::ids::{DeliveryId, DriverId, IntentId, MemberId, SwarmId};
 use swarm_kernel_core::lineage::{Intent, IntentKind, LifecycleWrite, SessionEnd};
@@ -29,12 +29,17 @@ impl<S: Store> Service<S> {
     // ------------------------------------------------------------ session.end
 
     /// SPEC §15.4. Order: scope and attachment (the gate), repeat, authority,
-    /// ownership, then the end. Allowed whatever kinds the attachment declares: it
+    /// ownership, then the end. An operator ends its own pull-only sessions; it has no
+    /// attachment. Allowed whatever kinds the attachment declares: it
     /// only removes power.
     pub(crate) fn session_end(&mut self, caller: &Caller, p: SessionEndParams) -> Outcome {
         let swarm = p.swarm_id.0;
         self.in_scope(caller, &swarm)?;
-        let driver = caller.driver_id().ok_or(KernelError::Forbidden)?;
+        let owner = match (caller.driver_id(), caller.operator_id()) {
+            (Some(d), _) => SessionOwner::Driver(d),
+            (_, Some(o)) => SessionOwner::Operator(o),
+            _ => return Err(KernelError::Forbidden),
+        };
         let key = Self::op_key(caller, Method::SessionEnd, &p.operation_id.0);
         let digest = Self::params_digest(&p)?;
         if let Some(result) = self.replay(&key, &digest)? {
@@ -47,7 +52,7 @@ impl<S: Store> Service<S> {
             .store
             .session(&p.session.session_id.0)?
             .filter(|s| {
-                s.swarm == swarm && s.driver == driver && s.epoch.get() == p.session.epoch.get()
+                s.swarm == swarm && s.owner == owner && s.epoch.get() == p.session.epoch.get()
             })
             .ok_or_else(not_found)?;
         let members = self.members(&swarm)?.ok_or_else(not_found)?;
@@ -127,7 +132,8 @@ impl<S: Store> Service<S> {
 
     /// Revokes the principal `id` (SPEC §12.2; for an operator, also its drivers and
     /// observers) and, in the same transaction, ends every session a revoked driver
-    /// owns in every Swarm (SPEC §15.4 "Revoking a driver principal"): each end
+    /// or the revoked operator owns in every Swarm (SPEC §15.4 "Revoking a driver
+    /// principal", "Pull-only sessions"): each end
     /// follows "A session ends" (its stale resets end by the §14.7 rule, its member's
     /// bound deliveries strand, §15.9), and the driver's attachment records go
     /// (Lead #154, #160). Its live attachments in this service end after the commit,
@@ -200,47 +206,35 @@ impl<S: Store> Service<S> {
         ),
         KernelError,
     > {
-        let drivers = self.drivers_revoked_with(id)?;
+        // Already revoked drivers are included, so their sessions end too.
+        let drivers: BTreeSet<DriverId> =
+            self.store.drivers_revoked_with(id)?.into_iter().collect();
         let now = self.now();
-        let (endings, stranded, woken) = self.revocation_endings(&drivers, now)?;
+        // The revoked drivers' sessions, and an operator's own pull-only ones (Lead #364).
+        let mut owners: Vec<SessionOwner> =
+            drivers.iter().map(|d| SessionOwner::Driver(*d)).collect();
+        if let PrincipalRef::Operator(o) = id {
+            owners.push(SessionOwner::Operator(*o));
+        }
+        let (endings, stranded, woken) = self.revocation_endings(&owners, now)?;
         match self.store.revoke_principal(id, now, &endings)? {
             Some(r) => Ok((r, drivers, stranded, woken)),
             None => Err(KernelError::NotFound),
         }
     }
 
-    /// The driver principals that revoking `id` revokes: `id` itself when it is a
-    /// driver, the drivers created under it when it is an operator. Already revoked
-    /// ones are included, so their sessions end too.
-    fn drivers_revoked_with(&self, id: &PrincipalRef) -> Result<BTreeSet<DriverId>, KernelError> {
-        Ok(self
-            .store
-            .principals()?
-            .into_iter()
-            .filter_map(|p| match (p.id, id) {
-                (PrincipalRef::Driver(d), PrincipalRef::Driver(target)) if d == *target => Some(d),
-                (PrincipalRef::Driver(d), PrincipalRef::Operator(op))
-                    if p.operator == Some(*op) =>
-                {
-                    Some(d)
-                }
-                _ => None,
-            })
-            .collect())
-    }
-
-    /// One lifecycle write per Swarm in which `drivers` own open sessions, each
+    /// One lifecycle write per Swarm in which `owners` own open sessions, each
     /// ending them with reason `revoked`, prepared as a commit would prepare it.
     /// Also returns the deliveries they strand and the Swarms whose intents change.
     #[allow(clippy::type_complexity)]
     fn revocation_endings(
         &self,
-        drivers: &BTreeSet<DriverId>,
+        owners: &[SessionOwner],
         now: WallMs,
     ) -> Result<(Vec<LifecycleWrite>, Vec<DeliveryId>, Vec<SwarmId>), KernelError> {
         let mut by_swarm: BTreeMap<SwarmId, Vec<SessionRecord>> = BTreeMap::new();
-        for d in drivers {
-            for s in self.store.open_sessions_of(d)? {
+        for owner in owners {
+            for s in self.store.open_sessions_owned_by(owner)? {
                 by_swarm.entry(s.swarm).or_default().push(s);
             }
         }
@@ -248,22 +242,52 @@ impl<S: Store> Service<S> {
         let mut stranded = Vec::new();
         let mut woken = Vec::new();
         for (swarm, sessions) in by_swarm {
-            // Only a Swarm with an authority record has sessions (they are bound
-            // under kernel authority); a missing one is refused by the store.
-            let record = self.authority_of(&swarm)?;
-            let mut write = LifecycleWrite::new(swarm, now, record.lineage_revision);
-            let mut seq = self.next_free_seq(&write)?;
-            for s in &sessions {
-                self.end_session(&mut write, s, SessionEndReason::Revoked, None, &mut seq)?;
-            }
-            let (s, wake) = self.prepare_lifecycle_write(&mut write)?;
-            stranded.extend(s);
-            if wake {
-                woken.push(swarm);
-            }
+            let write = match self.planned_ending(swarm, &sessions, now) {
+                Ok((write, s, wake)) => {
+                    stranded.extend(s);
+                    if wake {
+                        woken.push(swarm);
+                    }
+                    write
+                }
+                // Only for damaged records: any other failure ends the revocation.
+                Err(KernelError::CorruptStore) => Self::bare_ending(swarm, &sessions, now),
+                Err(e) => return Err(e),
+            };
             endings.push(write);
         }
         Ok((endings, stranded, woken))
+    }
+
+    /// The whole ending of `sessions` in `swarm`: their stale resets, the deliveries
+    /// they strand, and whether intents wait for another driver.
+    fn planned_ending(
+        &self,
+        swarm: SwarmId,
+        sessions: &[SessionRecord],
+        now: WallMs,
+    ) -> Result<(LifecycleWrite, Vec<DeliveryId>, bool), KernelError> {
+        // Only a Swarm with an authority record has sessions (they are bound under
+        // kernel authority); a missing one is a damaged ledger.
+        let record = self.authority_of(&swarm)?;
+        let mut write = LifecycleWrite::new(swarm, now, record.lineage_revision);
+        let mut seq = self.next_free_seq(&write)?;
+        for s in sessions {
+            self.end_session(&mut write, s, SessionEndReason::Revoked, None, &mut seq)?;
+        }
+        let (stranded, wake) = self.prepare_lifecycle_write(&mut write)?;
+        Ok((write, stranded, wake))
+    }
+
+    /// The ending of `sessions` when the records of `swarm` are damaged (Lead #380):
+    /// the sessions end and nothing else of the Swarm is touched, so its damage does
+    /// not keep the principal alive everywhere else.
+    fn bare_ending(swarm: SwarmId, sessions: &[SessionRecord], now: WallMs) -> LifecycleWrite {
+        let mut write = LifecycleWrite::new(swarm, now, 0);
+        for s in sessions {
+            Self::mark_ended(&mut write, s, SessionEndReason::Revoked);
+        }
+        write.sessions_alone()
     }
 
     // ------------------------------------------------------------ helpers
@@ -349,8 +373,29 @@ impl<S: Store> Service<S> {
         Ok(self
             .current_sessions_of(swarm, &ids)?
             .into_values()
-            .filter(|s| s.driver == driver && members.owns(s))
+            .filter(|s| s.owner.is_driver(driver) && members.owns(s))
             .collect())
+    }
+
+    /// The end of `session` and its audit event, without what follows from it.
+    fn mark_ended(write: &mut LifecycleWrite, session: &SessionRecord, reason: SessionEndReason) {
+        write.ended_sessions.push(SessionEnd {
+            session_id: session.session_id,
+            swarm: session.swarm,
+            member: session.member.clone(),
+            epoch: session.epoch,
+            reason,
+        });
+        write.audit.push(audit(
+            "session.ended",
+            format!(
+                "session {} member {} epoch {} driver {} reason {reason}",
+                session.session_id,
+                session.member,
+                session.epoch.get(),
+                session.owner
+            ),
+        ));
     }
 
     /// Adds the end of `session` to `write`: the mark, the open intents pinned to it
@@ -363,25 +408,9 @@ impl<S: Store> Service<S> {
         completing: Option<&IntentId>,
         seq: &mut u64,
     ) -> Result<(), KernelError> {
-        write.ended_sessions.push(SessionEnd {
-            session_id: session.session_id,
-            swarm: session.swarm,
-            member: session.member.clone(),
-            epoch: session.epoch,
-            reason,
-        });
+        Self::mark_ended(write, session, reason);
         let at = write.at;
         self.supersede_pinned(write, session, false, completing, seq, at)?;
-        write.audit.push(audit(
-            "session.ended",
-            format!(
-                "session {} member {} epoch {} driver {} reason {reason}",
-                session.session_id,
-                session.member,
-                session.epoch.get(),
-                session.driver
-            ),
-        ));
         Ok(())
     }
 }

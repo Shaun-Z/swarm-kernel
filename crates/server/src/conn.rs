@@ -236,7 +236,7 @@ impl Connection {
                             return respond(reply, false);
                         }
                         let digest = canonical::request_digest_bytes(method.as_str(), &params);
-                        match envelope::parse_params(method, params) {
+                        match envelope::parse_params_as(role, method, params) {
                             // A field of a later version is outside this session's
                             // schema for the method.
                             Ok(params) if params.min_version() > self.version => {

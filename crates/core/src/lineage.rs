@@ -698,6 +698,10 @@ pub struct LifecycleWrite {
     /// A `session.bind` completing an intent: the epoch must be the member's latest
     /// epoch + 1 (1 if none).
     pub session: Option<crate::traits::SessionRecord>,
+    /// The first credential of `session` (`session.open`, SPEC §15.4), stored right
+    /// after it under the rules of `CredentialStore::issue_credential`. Its own
+    /// `operation` is unused: the write has one.
+    pub credential: Option<Box<crate::credential::NewCredential>>,
     /// Sessions that end without a new bind (SPEC §15.4), each a compare-and-set:
     /// the named session is its member's latest and has not ended. Applied before
     /// `session`.
@@ -713,6 +717,21 @@ pub struct LifecycleWrite {
     pub availability: Vec<crate::availability::AvailabilityWrite>,
     pub audit: Vec<crate::traits::AuditEvent>,
     pub operation: Option<crate::traits::OperationRecord>,
+    /// The Swarm's records are damaged, so nothing could be planned from them (Lead
+    /// #380). Only `ended_sessions` and `audit` apply, without the lineage
+    /// compare-and-set, and only [`PrincipalStore::revoke_principal`] accepts it.
+    ///
+    /// [`PrincipalStore::revoke_principal`]: crate::traits::PrincipalStore::revoke_principal
+    pub sessions_only: bool,
+}
+
+/// The audit event of a revocation that ended `sessions` sessions of a Swarm and could
+/// settle nothing else there (SPEC §15.4 "Damaged records").
+pub fn lifecycle_unsettled(sessions: usize) -> crate::traits::AuditEvent {
+    crate::traits::AuditEvent {
+        kind: "revocation.lifecycle_unsettled",
+        detail: format!("sessions {sessions}"),
+    }
 }
 
 impl LifecycleWrite {
@@ -729,6 +748,7 @@ impl LifecycleWrite {
             intents: Vec::new(),
             deliveries: Vec::new(),
             session: None,
+            credential: None,
             ended_sessions: Vec::new(),
             policy: None,
             keep_policy_committer: false,
@@ -737,7 +757,22 @@ impl LifecycleWrite {
             availability: Vec::new(),
             audit: Vec::new(),
             operation: None,
+            sessions_only: false,
         }
+    }
+
+    /// What is left of this write in a Swarm whose damaged records stop the rest
+    /// (Lead #380, #399): the session ends with their audit events, and one more event
+    /// that says so.
+    pub fn sessions_alone(&self) -> Self {
+        let mut bare = Self::new(self.swarm, self.at, 0);
+        bare.sessions_only = true;
+        bare.ended_sessions.clone_from(&self.ended_sessions);
+        let ended = self.audit.iter().filter(|e| e.kind == "session.ended");
+        bare.audit = ended.cloned().collect();
+        bare.audit
+            .push(lifecycle_unsettled(self.ended_sessions.len()));
+        bare
     }
 
     /// Raises `lineage_revision` once (idempotent within one write).

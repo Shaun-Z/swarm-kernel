@@ -508,11 +508,39 @@ fn lineage_revision(tx: &Connection, swarm: &SwarmId) -> Result<u64, StoreError>
         .ok_or(StoreError::Conflict)
 }
 
+/// What a revocation still does in a Swarm whose records are damaged: it ends the
+/// sessions and writes the audit events, and reads nothing else ([`LifecycleWrite`]
+/// `sessions_only`).
+pub(crate) fn end_sessions_in(tx: &Connection, w: &LifecycleWrite) -> Result<(), StoreError> {
+    for end in &w.ended_sessions {
+        crate::end_session_in(tx, end, w.at)?;
+    }
+    audit_in(tx, w)
+}
+
+fn audit_in(tx: &Connection, w: &LifecycleWrite) -> Result<(), StoreError> {
+    for event in &w.audit {
+        push_audit(
+            tx,
+            AuditCtx {
+                at: w.at,
+                swarm: Some(&w.swarm),
+                delivery: None,
+            },
+            event,
+        )?;
+    }
+    Ok(())
+}
+
 pub(crate) fn commit_in(
     tx: &Connection,
     faults: &dyn swarm_kernel_core::traits::FaultInjector,
     w: &LifecycleWrite,
 ) -> Result<(), StoreError> {
+    if w.sessions_only {
+        return Err(StoreError::Conflict);
+    }
     if let Some(create) = &w.create {
         if create.swarm.swarm_id != w.swarm || w.expected_lineage_revision != 0 {
             return Err(StoreError::Conflict);
@@ -608,6 +636,9 @@ pub(crate) fn commit_in(
     if let Some(session) = &w.session {
         bind_session_in(tx, faults, session, w.at)?;
     }
+    if let Some(new) = &w.credential {
+        crate::credential::issue_in(tx, new, w.at)?;
+    }
     if let Some(policy) = &w.policy {
         let by = w
             .operation
@@ -618,17 +649,7 @@ pub(crate) fn commit_in(
         commit_policy_in(tx, faults, policy, w.at, by)?;
     }
     crate::availability::write_in(tx, &w.availability)?;
-    for event in &w.audit {
-        push_audit(
-            tx,
-            AuditCtx {
-                at: w.at,
-                swarm: Some(&w.swarm),
-                delivery: None,
-            },
-            event,
-        )?;
-    }
+    audit_in(tx, w)?;
     if let Some(op) = &w.operation {
         record_operation(tx, op)?;
     }
@@ -999,7 +1020,8 @@ impl LifecycleStore for SqliteStore {
 
     fn commit_lifecycle(&mut self, write: LifecycleWrite) -> Result<(), StoreError> {
         self.write(points::LIFECYCLE, points::LIFECYCLE_COMMIT, |tx, faults| {
-            commit_in(tx, faults, &write)
+            commit_in(tx, faults, &write)?;
+            crate::credential::settle_in(tx, &write.swarm, write.at)
         })
     }
 

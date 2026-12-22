@@ -23,7 +23,7 @@
 //! A session credential's `ceiling` (SPEC §15.7) counts as one more chain link with
 //! explicit grants: [`authorize_with_ceiling`].
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::ids::MemberId;
 use crate::policy::{Grant, PolicyFormat};
@@ -161,6 +161,75 @@ pub fn ceiling_delegable(
         Ok(()) => Decision::Allow,
         Err(reason) => Decision::Deny(reason),
     }
+}
+
+/// The grants that apply to `member` now under `ceiling` (SPEC §15.7, `session.info`):
+/// what every link of its chain and the ceiling hold, one entry per capability. `None`
+/// when no link names grants: the default rules. The topology exception of §15.6 is
+/// not a grant and is not shown.
+pub fn effective_grants(
+    policy: &dyn Membership,
+    liveness: &dyn Liveness,
+    member: &MemberId,
+    ceiling: Option<&[Grant]>,
+) -> Result<Option<Vec<Grant>>, DenyReason> {
+    let format = policy.format();
+    let mut chain = actor_chain(policy, liveness, member)?;
+    push_ceiling(&mut chain, member, ceiling);
+    let mut explicit = chain.iter().filter_map(|l| l.grants);
+    let Some(first) = explicit.next() else {
+        return Ok(None);
+    };
+    let mut held = by_capability(first);
+    for grants in explicit {
+        let link = by_capability(grants);
+        held.retain(|kind, (_, scope)| match (link.get(kind), &mut *scope) {
+            (None, _) => false,
+            (Some((_, None)), _) => true,
+            (Some((_, Some(theirs))), None) => {
+                *scope = Some(theirs.clone());
+                true
+            }
+            (Some((_, Some(theirs))), Some(ours)) => {
+                ours.retain(|v| theirs.contains(v));
+                !ours.is_empty()
+            }
+        });
+    }
+    if chain.iter().any(|l| l.grants.is_none()) {
+        held.retain(|kind, _| holds(None, format, kind, None));
+    }
+    let mut out = Vec::new();
+    for (grant, scope) in held.into_values() {
+        match scope {
+            None => out.push(grant.scoped(None)),
+            // At most 256 values per entry (`policy.json`), as in the source grants.
+            Some(values) => {
+                let values: Vec<String> = values.into_iter().collect();
+                out.extend(values.chunks(256).map(|c| grant.scoped(Some(c.to_vec()))));
+            }
+        }
+    }
+    Ok(Some(out))
+}
+
+/// The union of `grants` per capability: an entry of it, and the scope values (`None`
+/// is unscoped).
+fn by_capability(grants: &[Grant]) -> BTreeMap<&str, (&Grant, Option<BTreeSet<String>>)> {
+    let mut out: BTreeMap<&str, (&Grant, Option<BTreeSet<String>>)> = BTreeMap::new();
+    for g in grants {
+        let scope = g.scope_values().map(BTreeSet::from_iter);
+        match out.get_mut(g.kind()) {
+            None => {
+                out.insert(g.kind(), (g, scope));
+            }
+            Some((_, held)) => match (held.as_mut(), scope) {
+                (Some(held), Some(more)) => held.extend(more),
+                _ => *held = None,
+            },
+        }
+    }
+    out
 }
 
 fn decide(
@@ -1288,6 +1357,79 @@ pub(crate) mod tests {
             ceiling_delegable(&p, &dead, &id("child"), &[]),
             Decision::Deny(DenyReason::NotLive(id("spawner")))
         );
+    }
+
+    /// `session.info` shows exactly what the rules decide: for every member, ceiling
+    /// and scoped question, the shown grants and the authorization agree.
+    #[test]
+    fn effective_grants_agree_with_every_scoped_question() {
+        let some = |v: &[&str]| Some(v.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>());
+        let ceilings: Vec<Option<Vec<Grant>>> = vec![
+            None,
+            Some(vec![]),
+            Some(vec![
+                msg(MessageScope::Any),
+                Grant::Shell,
+                Grant::SwarmSpawn,
+            ]),
+            Some(vec![
+                msg(only(&["dev"])),
+                msg(only(&["verifier", "lead"])),
+                Grant::FilesRead {
+                    scope: some(&["a", "b"]),
+                },
+                Grant::FilesRead {
+                    scope: some(&["c"]),
+                },
+                ext("acme:tool", Some(&["a"])),
+            ]),
+            Some(vec![
+                Grant::FilesRead { scope: None },
+                ext("acme:tool", None),
+                ext("paseo:read", None),
+            ]),
+        ];
+        let kinds = [
+            "team.message",
+            "files.read",
+            "shell",
+            "swarm.spawn",
+            "swarm.terminate",
+            "acme:tool",
+            "paseo:read",
+        ];
+        let mut shown = 0_usize;
+        for p in [sample(), sample_v2()] {
+            let live = all_live(&p);
+            for m in p.members() {
+                for c in &ceilings {
+                    let effective = effective_grants(&p, &live, &m.id, c.as_deref());
+                    for kind in kinds {
+                        for scope in ["a", "b", "c", "dev", "lead", "verifier", "nobody"] {
+                            let action = Action::Capability {
+                                kind,
+                                scope: Some(scope),
+                            };
+                            let decided =
+                                authorize_with_ceiling(&p, &live, &m.id, action, c.as_deref())
+                                    .is_allowed();
+                            let displayed = effective
+                                .as_ref()
+                                .is_ok_and(|e| holds(e.as_deref(), p.format(), kind, Some(scope)));
+                            assert_eq!(displayed, decided, "{} {kind} {scope} {c:?}", m.id);
+                            shown = shown.saturating_add(usize::from(displayed));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            shown > 50,
+            "the questions must include allowed ones: {shown}"
+        );
+        // A chain with a link that is not live holds nothing.
+        let p = sample();
+        assert!(effective_grants(&p, &Live(BTreeSet::new()), &id("child"), None).is_err());
     }
 
     #[test]

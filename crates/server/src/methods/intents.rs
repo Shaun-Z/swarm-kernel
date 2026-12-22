@@ -15,16 +15,14 @@ use swarm_kernel_core::binding::{
     EffectDomain, intent_may_have_run, kind_from_0_3_input, may_abandon_intent, may_act_on_intent,
 };
 use swarm_kernel_core::error::{KernelError, Reason};
-use swarm_kernel_core::ids::{
-    BindingKind, DeliveryId, DriverId, IntentId, MemberId, ReplayKey, SwarmId,
-};
+use swarm_kernel_core::ids::{BindingKind, DeliveryId, IntentId, MemberId, ReplayKey, SwarmId};
 use swarm_kernel_core::lineage::{
     Intent, IntentFilter, IntentKind, IntentOrigin, IntentState, IntentUpsert, LaunchDigests,
     LifecycleWrite, LineageState, MAX_INTENTS_PER_SWARM, PlacementWrite, SessionPin,
     SettlementReason, exempt_gate_closed,
 };
 use swarm_kernel_core::policy::Policy;
-use swarm_kernel_core::traits::{MonoMs, PrincipalRef, SessionRecord, TransitionWrite, WallMs};
+use swarm_kernel_core::traits::{MonoMs, SessionRecord, TransitionWrite, WallMs};
 use swarm_kernel_proto::authority::PlacementWire;
 use swarm_kernel_proto::envelope::Method;
 use swarm_kernel_proto::lifecycle::{
@@ -122,7 +120,7 @@ pub(super) fn pin(s: &SessionRecord) -> SessionPin {
     }
 }
 
-fn pin_of(r: &SessionRef) -> SessionPin {
+pub(super) fn pin_of(r: &SessionRef) -> SessionPin {
     SessionPin {
         session_id: r.session_id.0,
         epoch: r.epoch.get(),
@@ -153,7 +151,7 @@ fn lapsed(i: &Intent) -> Intent {
 /// Whether ending the open intent `i` can leave a native session nobody owns: a
 /// `create`, `reset` or `rebind` that is `dispatching`, `uncertain`, or `pending` with
 /// `outcome_unknown`. Its `replay_key` then needs a `cleanup` (SPEC §14.7).
-fn may_have_run(i: &Intent) -> bool {
+pub(super) fn may_have_run(i: &Intent) -> bool {
     i.kind.completes_by_bind()
         && match i.state {
             IntentState::Dispatching | IntentState::Uncertain => true,
@@ -460,6 +458,30 @@ impl<S: Store> Service<S> {
             expected: None,
         });
         Ok(id)
+    }
+
+    /// The `archive` of the native object behind `session`, for its owner (SPEC §15.8).
+    pub(super) fn archive_of(
+        &self,
+        session: &SessionRecord,
+        generation: Option<u64>,
+        origin: IntentOrigin,
+        seq: u64,
+        now: WallMs,
+    ) -> Result<Intent, KernelError> {
+        let key = ReplayKey::parse(&format!(
+            "kernel-archive:{}:{}",
+            session.session_id,
+            session.epoch.get()
+        ))
+        .map_err(super::lifecycle::internal)?;
+        let mut spec = Spec::new(IntentKind::Archive, origin, key);
+        spec.member = Some(session.member.clone());
+        spec.generation = generation;
+        spec.expected_session = Some(pin(session));
+        spec.binding = Some(session.binding.clone());
+        spec.exempt = true;
+        self.issue(spec, session.swarm, seq, now)
     }
 
     /// After a definite refusal ended `i` (its stored form) as `failed` in `write`: when
@@ -1016,9 +1038,10 @@ impl<S: Store> Service<S> {
 
     /// Whether `caller` may lease the `pending` intent `i` (SPEC §15.8 routing): the
     /// pin rule, then by kind. `archive` goes only to the owner of the session it
-    /// names; `reset` only to the expected session's owner while that owner is a live
-    /// principal and the kinds match; `cleanup` only where its pin says; `create` and
-    /// the extension's kinds to any attachment that declared the kind.
+    /// names. `reset` goes to nobody once its expected session stopped being current;
+    /// until then only to that session's owner when the kinds match, else to any
+    /// attachment that declared the kind. `cleanup` goes only where its pin says;
+    /// `create` and the extension's kinds to any attachment that declared the kind.
     pub(crate) fn may_lease_intent(
         &self,
         caller: &Caller,
@@ -1039,12 +1062,15 @@ impl<S: Store> Service<S> {
                 .session(&pin.session_id)?
                 .filter(|s| s.swarm == i.swarm && s.epoch.get() == pin.epoch))
         };
+        if self.replaces_ended(i)?.is_some() {
+            return Ok(false);
+        }
         Ok(match i.kind {
-            IntentKind::Archive => named(i.expected_session)?.is_some_and(|s| s.driver == driver),
+            IntentKind::Archive => {
+                named(i.expected_session)?.is_some_and(|s| s.owner.is_driver(driver))
+            }
             IntentKind::Reset => match named(i.expected_session)? {
-                Some(s) if self.principal_live(s.driver) && session_kind(&s)? == intent_kind(i) => {
-                    s.driver == driver
-                }
+                Some(s) if session_kind(&s)? == intent_kind(i) => s.owner.is_driver(driver),
                 _ => true,
             },
             // The pin (checked above) is the cleanup's whole routing rule.
@@ -1052,13 +1078,25 @@ impl<S: Store> Service<S> {
         })
     }
 
-    /// Whether `driver` is not a stored, revoked principal. An unstored principal
-    /// is an in-process caller, which the credential check also lets through.
-    pub(crate) fn principal_live(&self, driver: DriverId) -> bool {
-        !matches!(
-            self.store.principal(&PrincipalRef::Driver(driver)),
-            Ok(Some(p)) if p.revoked
-        )
+    /// The session an open `reset` or `rebind` was to replace, when it is no longer the
+    /// member's current one, so that the intent can never bind. The end of a session
+    /// settles these with it (§15.4), except where a revocation met damaged records:
+    /// then the tick settles them once the records are readable (Lead #391).
+    pub(crate) fn replaces_ended(&self, i: &Intent) -> Result<Option<SessionRecord>, KernelError> {
+        if !matches!(i.kind, IntentKind::Reset | IntentKind::Rebind) || !i.is_open() {
+            return Ok(None);
+        }
+        let (Some(named), Some(member)) = (i.expected_session, &i.member) else {
+            return Ok(None);
+        };
+        let current = self.store.current_session(&i.swarm, member)?;
+        if current.is_some_and(|s| pin(&s) == named) {
+            return Ok(None);
+        }
+        Ok(self
+            .store
+            .session(&named.session_id)?
+            .filter(|s| s.swarm == i.swarm && pin(s) == named))
     }
 
     // ------------------------------------------------------------ intent.list
@@ -1148,6 +1186,10 @@ impl<S: Store> Service<S> {
         let session = session
             .filter(|s| pin(s) == pin_of(&p.expected_session))
             .ok_or_else(|| refused(Reason::RevisionMismatch))?;
+        // Whatever launch an earlier driver session left behind (SPEC §15.4 "Resets").
+        if session.owner.driver().is_none() {
+            return Err(refused(Reason::KindChangeGated));
+        }
         let launch = self
             .store
             .approved_launch(&swarm, &member, generation.unwrap_or(0))?
@@ -1348,17 +1390,22 @@ impl<S: Store> Service<S> {
             let id = &e.member_id.0;
             let kept = next.member(id).is_some();
             let session = sessions.get(id).filter(|_| in_current(id));
+            // A pull-only session has nothing to archive, and only a named driver's kind
+            // replaces it (SPEC §15.4).
+            let pull_only = session.is_some_and(|s| s.owner.driver().is_none());
             let ok = match e.action {
                 PlanAction::Create => kept && session.is_none(),
                 PlanAction::Reset => {
-                    kept && session.is_some_and(|s| {
-                        e.expected_session
-                            .as_ref()
-                            .is_some_and(|x| pin(s) == pin_of(x))
-                    })
+                    kept && !(pull_only && e.binding_kind.is_none())
+                        && session.is_some_and(|s| {
+                            e.expected_session
+                                .as_ref()
+                                .is_some_and(|x| pin(s) == pin_of(x))
+                        })
                 }
                 PlanAction::Archive => {
                     (kept || in_current(id))
+                        && !pull_only
                         && session.is_some_and(|s| {
                             e.expected_session
                                 .as_ref()
@@ -1370,14 +1417,18 @@ impl<S: Store> Service<S> {
                 return Err(refused(Reason::PlanInvalid));
             }
         }
-        // 3. Every removed configured member with a current session is archived.
+        // 3. Every removed configured member with a driver's current session is archived.
+        // A pull-only one only ends (`end_removed_sessions`).
         if let Some(current) = &current_policy {
             for m in current.members() {
                 let removed = next.member(&m.id).is_none();
                 let archived = plan
                     .iter()
                     .any(|e| e.action == PlanAction::Archive && e.member_id.0 == m.id);
-                if removed && sessions.contains_key(&m.id) && !archived {
+                let native = sessions
+                    .get(&m.id)
+                    .is_some_and(|s| s.owner.driver().is_some());
+                if removed && native && !archived {
                     return Err(refused(Reason::PlanIncomplete));
                 }
             }

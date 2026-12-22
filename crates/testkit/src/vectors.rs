@@ -157,9 +157,8 @@ pub fn run_with<S: crate::backend::FixtureStore>(vector: &Vector) -> Verdict {
         },
         // Protocol 0.3 step vectors (SPEC §14.1, §14.2; P3-5 runner extensions).
         // `swarm`: `swarm.create` and created Swarms (SPEC §15.5, §15.12; H1-3).
-        "version" | "authority" | "operator" | "member" | "intent" | "availability" | "swarm" => {
-            crate::vectors_authority::run::<S>(vector)
-        }
+        "version" | "authority" | "operator" | "credential" | "member" | "intent"
+        | "availability" | "swarm" => crate::vectors_authority::run::<S>(vector),
         // Protocol 0.4 policy step vectors (SPEC §15.6, §15.7; H1-1) use the 0.3 step
         // runner: their methods (`driver.attach`, `capability.check`) need 0.3.
         "policy" if vector.id.starts_with("policy-v04-") && vector.input.get("steps").is_some() => {
@@ -177,6 +176,14 @@ pub fn run_with<S: crate::backend::FixtureStore>(vector: &Vector) -> Verdict {
             }
         }
         "driver" if single_delivery_cases(&vector.input) => run_driver_cases(vector),
+        // Pull-only sessions (SPEC §15.4, §15.14; H1-4) are step vectors of the 0.3 runner,
+        // recognised by the `authority` of their fixture.
+        "message"
+            if vector.input.get("steps").is_some()
+                && vector.input.pointer("/fixture/authority").is_some() =>
+        {
+            crate::vectors_authority::run::<S>(vector)
+        }
         "policy" | "message" | "driver" => match crate::vectors_service::run::<S>(vector) {
             Some(r) => r,
             None => return Verdict::Deferred("no service-layer adapter for this vector id"),

@@ -31,7 +31,7 @@ use super::Outcome;
 use super::page::{PageBudget, encoded_len};
 use crate::caller::{Caller, ConnectionId};
 use crate::event::Event;
-use crate::service::{Service, Store, audit, holder_traits, to_object};
+use crate::service::{Service, Store, audit, holder_traits, invalid, to_object};
 
 /// A driver principal's attached connection to a `kernel` Swarm (SPEC §15.4).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -129,6 +129,9 @@ fn is_extension(method: Method) -> bool {
     )
 }
 
+/// The viewer of a session's read is its credential's member (SPEC §15.3).
+pub(super) const SESSION_VIEWER: &str = "sessions must not send viewer";
+
 /// Methods that admit new work: refused while a switch is open (SPEC §14.2
 /// admission gate).
 fn is_admission(method: Method) -> bool {
@@ -190,14 +193,15 @@ fn is_driver_feed_read(params: &Params) -> bool {
 
 /// Methods accepted on a `kernel` Swarm only from its attached connection, among
 /// those that name their Swarm (SPEC §14.2).
-fn is_attached_only(params: &Params) -> bool {
+fn is_attached_only(caller: &Caller, params: &Params) -> bool {
     match params {
         Params::SessionBind(_)
         | Params::MessageSend(_)
         | Params::MemberSpawn(_)
         | Params::DriverIntents(_)
-        | Params::DriverAvailability(_)
-        | Params::SessionEnd(_) => true,
+        | Params::DriverAvailability(_) => true,
+        // An operator ends its pull-only sessions without an attachment (§15.4).
+        Params::SessionEnd(_) => caller.driver_id().is_some(),
         Params::MemberTerminate(p) => p.scope.0 == TerminateScope::One,
         Params::MessageGet(p) => p.viewer.is_some(),
         Params::MessageList(p) => p.viewer.is_some(),
@@ -440,6 +444,11 @@ impl<S: Store> Service<S> {
                 return Err(KernelError::Forbidden);
             }
         }
+        // A shape error comes before every state gate, also for the methods a session
+        // shares with drivers (SPEC §15.3).
+        if caller.credential_id().is_some() && is_driver_feed_read(params) {
+            return Err(invalid(SESSION_VIEWER));
+        }
         let swarm = match params.named() {
             Named::Swarm(s) => s,
             Named::Window(w) => match self.store.shadow_window(&w)? {
@@ -453,7 +462,11 @@ impl<S: Store> Service<S> {
                 if let Params::SwarmRegister(p) = params {
                     return self.register_gate(caller, p);
                 }
-                return Ok(());
+                // A session's own calls act in its credential's one Swarm.
+                match (caller.credential_id(), caller.scopes.first()) {
+                    (Some(_), Some(s)) => *s,
+                    _ => return Ok(()),
+                }
             }
         };
         match self.in_scope(caller, &swarm) {
@@ -493,7 +506,7 @@ impl<S: Store> Service<S> {
             {
                 return Err(refused(Reason::NotNative));
             }
-            if record.is_kernel() && is_attached_only(params) {
+            if record.is_kernel() && is_attached_only(caller, params) {
                 self.check_attached(caller, &record)?;
             }
         }

@@ -143,10 +143,16 @@ pub enum Reason {
     /// 0.4 (SPEC §15.5): `swarm.create` with the natural key of a Swarm in the
     /// caller's scopes; the error carries that Swarm ([`KernelError::SwarmExists`]).
     SwarmExists,
+    /// 0.4 (SPEC §15.3 check 8): a credential ceiling entry is not delegable from
+    /// the member's effective grants.
+    CeilingExceeds,
+    /// 0.4 (SPEC §15.3 check 10): the session or the Swarm holds its live credential
+    /// limit. The one reason under `busy`, without `retry_after_ms`.
+    CredentialLimit,
 }
 
 impl Reason {
-    pub const ALL: [Reason; 49] = [
+    pub const ALL: [Reason; 51] = [
         Reason::ApprovalRequired,
         Reason::NotLive,
         Reason::NotGranted,
@@ -196,6 +202,8 @@ impl Reason {
         Reason::OwnerChanged,
         Reason::NotExtensionSwarm,
         Reason::SwarmExists,
+        Reason::CeilingExceeds,
+        Reason::CredentialLimit,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -249,6 +257,8 @@ impl Reason {
             Reason::OwnerChanged => "owner_changed",
             Reason::NotExtensionSwarm => "not_extension_swarm",
             Reason::SwarmExists => "swarm_exists",
+            Reason::CeilingExceeds => "ceiling_exceeds",
+            Reason::CredentialLimit => "credential_limit",
         }
     }
 
@@ -267,7 +277,9 @@ impl Reason {
             | Reason::NotAncestor
             | Reason::ConfiguredTarget
             | Reason::SpawnRefused
-            | Reason::BindingKindUndeclared => ErrorCode::Forbidden,
+            | Reason::BindingKindUndeclared
+            | Reason::CeilingExceeds => ErrorCode::Forbidden,
+            Reason::CredentialLimit => ErrorCode::Busy,
             Reason::SelfTarget
             | Reason::GeneratedMemberInPolicy
             | Reason::PlanIncomplete
@@ -366,6 +378,8 @@ impl From<crate::traits::StoreError> for KernelError {
             StoreError::Corrupt => KernelError::CorruptStore,
             StoreError::Conflict => KernelError::Conflict("the stored state changed"),
             StoreError::Revoked => KernelError::Unauthenticated,
+            StoreError::NotLive => KernelError::Refused(Reason::NotLive),
+            StoreError::CredentialLimit => KernelError::Refused(Reason::CredentialLimit),
             StoreError::CreatedSwarm => KernelError::Refused(Reason::NotExtensionSwarm),
             StoreError::Exhausted | StoreError::Injected(_) | StoreError::Unavailable => {
                 KernelError::Internal
@@ -390,10 +404,15 @@ mod tests {
     fn reasons_round_trip_and_map_to_their_code() {
         for r in Reason::ALL {
             assert_eq!(Reason::parse(r.as_str()), Some(r));
-            assert!(matches!(
-                r.code(),
-                ErrorCode::Forbidden | ErrorCode::Conflict | ErrorCode::InvalidParams
-            ));
+            // `credential_limit` is the one reason under `busy` (SPEC §15.11).
+            let expected = match r {
+                Reason::CredentialLimit => r.code() == ErrorCode::Busy,
+                _ => matches!(
+                    r.code(),
+                    ErrorCode::Forbidden | ErrorCode::Conflict | ErrorCode::InvalidParams
+                ),
+            };
+            assert!(expected, "{r:?}");
             assert_eq!(KernelError::Refused(r).code(), r.code());
         }
         assert_eq!(Reason::NotAttached.code(), ErrorCode::Conflict);

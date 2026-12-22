@@ -80,6 +80,8 @@ pub trait FixtureStore: Store + Sized {
     ) -> Result<(), String>;
     /// Deletes a registered Swarm's authority record (fail-closed fixtures).
     fn remove_authority(&mut self, swarm: &SwarmId) -> Result<(), String>;
+    /// Drops a principal's record, which the kernel never does (fail-closed fixtures).
+    fn remove_principal(&mut self, who: &PrincipalRef) -> Result<(), String>;
     /// Makes a registered Swarm's authority record unreadable (fail-closed fixtures).
     fn corrupt_authority(&mut self, swarm: &SwarmId) -> Result<(), String>;
     /// Inserts a grant exactly as given (SPEC §12.4 fixtures).
@@ -147,6 +149,7 @@ fn sql_point(name: &str) -> Option<&'static str> {
         .chain(sql_points::LIFECYCLE_WRITE_POINTS.iter())
         .chain(sql_points::SWITCH_WRITE_POINTS.iter())
         .chain(sql_points::AVAILABILITY_WRITE_POINTS.iter())
+        .chain(sql_points::CREDENTIAL_WRITE_POINTS.iter())
         .copied()
         .find(|p| *p == name)
 }
@@ -214,6 +217,10 @@ impl FixtureStore for MemoryStore {
         MemoryStore::remove_authority(self, swarm);
         Ok(())
     }
+    fn remove_principal(&mut self, who: &PrincipalRef) -> Result<(), String> {
+        MemoryStore::remove_principal(self, who);
+        Ok(())
+    }
     fn corrupt_authority(&mut self, swarm: &SwarmId) -> Result<(), String> {
         MemoryStore::corrupt_authority(self, *swarm);
         Ok(())
@@ -228,6 +235,7 @@ impl FixtureStore for MemoryStore {
             .chain(crate::store::points::LIFECYCLE_POINTS.iter())
             .chain(crate::store::points::SWITCH_POINTS.iter())
             .chain(crate::store::points::AVAILABILITY_POINTS.iter())
+            .chain(crate::store::points::CREDENTIAL_POINTS.iter())
             .copied()
             .filter(|p| {
                 sql == *p
@@ -492,6 +500,9 @@ impl FixtureStore for SqliteStore {
     }
     fn remove_authority(&mut self, swarm: &SwarmId) -> Result<(), String> {
         SqliteStore::remove_authority(self, swarm).map_err(err)
+    }
+    fn remove_principal(&mut self, who: &PrincipalRef) -> Result<(), String> {
+        SqliteStore::remove_principal(self, who).map_err(err)
     }
     fn corrupt_authority(&mut self, swarm: &SwarmId) -> Result<(), String> {
         SqliteStore::corrupt_authority(self, swarm).map_err(err)

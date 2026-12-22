@@ -11,7 +11,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use swarm_kernel_core::authority::AuthorityRecord;
 use swarm_kernel_core::authz::{Action, Decision, DenyReason, authorize};
 use swarm_kernel_core::availability::AvailableCause;
-use swarm_kernel_core::binding::{EffectDomain, SessionEndReason, kind_from_0_3_input};
+use swarm_kernel_core::binding::{
+    EffectDomain, SessionEndReason, SessionOwner, kind_from_0_3_input,
+};
 use swarm_kernel_core::delivery::{DeliveryState, LossReason};
 use swarm_kernel_core::error::{KernelError, Reason};
 use swarm_kernel_core::ids::{
@@ -45,7 +47,7 @@ use swarm_kernel_proto::wire::{
 };
 
 use super::Outcome;
-use super::intents::{Spec, archiving, bump, intent_kind, pin, settle, upsert};
+use super::intents::{archiving, bump, intent_kind, pin, settle, upsert};
 use super::page::{PageBudget, encoded_len};
 use crate::caller::Caller;
 use crate::cursor;
@@ -477,6 +479,7 @@ impl<S: Store> Service<S> {
             &parent,
             Action::MemberSpawn { grants: &grants },
         ))?;
+        self.rely_on(&live, &parent);
         let grants_json = grants_json(&p.grants)?;
         let launch = LaunchDigests {
             launch: digest_bytes(&p.launch_digest)?,
@@ -686,6 +689,7 @@ impl<S: Store> Service<S> {
             &proposal.parent,
             Action::MemberSpawn { grants: &grants },
         ))?;
+        self.rely_on(&live, &proposal.parent);
         let mut write = LifecycleWrite::new(swarm, now, record.lineage_revision);
         // 4. The member ID is still free; otherwise the proposal is superseded.
         let member_id = proposal.member_id.clone();
@@ -867,6 +871,7 @@ impl<S: Store> Service<S> {
                         actor,
                         Action::MemberTerminate { target: &target },
                     ))?;
+                    self.rely_on(&live, actor);
                 }
                 let mut out: Vec<(MemberId, TerminationReason)> = members
                     .effective()
@@ -1026,20 +1031,11 @@ impl<S: Store> Service<S> {
             if let Some(session) = sessions.iter().find(|s| s.member == *id && members.owns(s)) {
                 self.end_session(write, session, SessionEndReason::Terminated, None, &mut seq)?;
                 let pin = pin(session);
-                if !archiving(write, &intents, pin) {
-                    let key = ReplayKey::parse(&format!(
-                        "kernel-archive:{}:{}",
-                        session.session_id,
-                        session.epoch.get()
-                    ))
-                    .map_err(internal)?;
-                    let mut spec = Spec::new(IntentKind::Archive, origin, key);
-                    spec.member = Some(id.clone());
-                    spec.generation = Some(m.generation);
-                    spec.expected_session = Some(pin);
-                    spec.binding = Some(session.binding.clone());
-                    spec.exempt = true;
-                    let archive = self.issue(spec, swarm, bump(&mut seq)?, now)?;
+                // Nothing native exists behind a pull-only session (§15.4).
+                if session.owner.driver().is_some() && !archiving(write, &intents, pin) {
+                    let generation = Some(m.generation);
+                    let archive =
+                        self.archive_of(session, generation, origin, bump(&mut seq)?, now)?;
                     settled.intents.push(archive.intent_id);
                     write.intents.push(IntentUpsert {
                         intent: archive,
@@ -1668,7 +1664,7 @@ impl<S: Store> Service<S> {
             .filter(|id| *id != member)
             .collect::<BTreeSet<MemberId>>();
         for s in self.current_sessions_of(&swarm, &others)?.values() {
-            if s.driver == driver && members.owns(s) {
+            if s.owner.is_driver(driver) && members.owns(s) {
                 let bound: DriverBinding = serde_json::from_slice(&s.binding).map_err(corrupt)?;
                 if bound == p.binding {
                     return Err(refused(Reason::BindingInUse));
@@ -1720,32 +1716,28 @@ impl<S: Store> Service<S> {
             let mut seq = next_seq(self.store.intent_max_seq(&swarm)?)?;
             // The same native object only under the same owner (Lead #224 N2): a
             // `(kind, handle)` names an object within its owner's domain.
-            let same = prev.driver == driver && old == p.binding;
+            let same = prev.owner.is_driver(driver) && old == p.binding;
             self.supersede_pinned(&mut write, prev, same, Some(&intent_id), &mut seq, now)?;
             // A new owner: the old owner archives the old session, unless an archive
             // of it is already open (SPEC §15.4 "Binds", §15.8).
-            if prev.driver != driver {
+            // A pull-only session has no native object: replacing it issues no
+            // archive (SPEC §15.4).
+            if prev.owner.driver().is_some_and(|old| old != driver) {
                 let old_pin = pin(prev);
                 let stored = self.store.open_intents(&swarm)?;
                 if !archiving(&write, &stored, old_pin) {
-                    let key = ReplayKey::parse(&format!(
-                        "kernel-archive:{}:{}",
-                        prev.session_id,
-                        prev.epoch.get()
-                    ))
-                    .map_err(internal)?;
-                    let mut spec = Spec::new(IntentKind::Archive, IntentOrigin::Superseded, key);
-                    spec.member = Some(member.clone());
-                    spec.generation = lineage.as_ref().map(|m| m.generation);
-                    spec.expected_session = Some(old_pin);
-                    spec.binding = Some(prev.binding.clone());
-                    spec.exempt = true;
-                    let archive = self.issue(spec, swarm, bump(&mut seq)?, now)?;
+                    let archive = self.archive_of(
+                        prev,
+                        lineage.as_ref().map(|m| m.generation),
+                        IntentOrigin::Superseded,
+                        bump(&mut seq)?,
+                        now,
+                    )?;
                     write.audit.push(audit(
                         "intent.issued",
                         format!(
                             "intent {} kind archive member {member} session {} owner {} reason owner_changed",
-                            archive.intent_id, prev.session_id, prev.driver
+                            archive.intent_id, prev.session_id, prev.owner
                         ),
                     ));
                     write.intents.push(IntentUpsert {
@@ -1779,7 +1771,7 @@ impl<S: Store> Service<S> {
             swarm,
             member,
             epoch,
-            driver,
+            owner: SessionOwner::Driver(driver),
             binding: serde_json::to_vec(&p.binding).map_err(internal)?,
             ended: None,
         });
@@ -1854,9 +1846,17 @@ impl<S: Store> Service<S> {
             .filter(|p| p.state == ProposalState::Pending && now.0 >= p.expires_at.0)
             .collect();
         let gone: BTreeSet<&MemberId> = never.iter().map(|(id, _)| id).collect();
-        let intents: Vec<Intent> = self
-            .store
-            .open_intents(swarm)?
+        let open = self.store.open_intents(swarm)?;
+        // Left over where a revocation met damaged records (SPEC §15.4).
+        let mut ended: Vec<SessionRecord> = Vec::new();
+        for i in &open {
+            if let Some(s) = self.replaces_ended(i)?
+                && !ended.iter().any(|e| e.session_id == s.session_id)
+            {
+                ended.push(s);
+            }
+        }
+        let intents: Vec<Intent> = open
             .into_iter()
             .filter(|i| {
                 i.state == IntentState::Pending
@@ -1864,7 +1864,7 @@ impl<S: Store> Service<S> {
                     && i.member.as_ref().is_none_or(|m| !gone.contains(m))
             })
             .collect();
-        if never.is_empty() && proposals.is_empty() && intents.is_empty() {
+        if never.is_empty() && proposals.is_empty() && intents.is_empty() && ended.is_empty() {
             return Ok(Vec::new());
         }
         let mut write = LifecycleWrite::new(*swarm, now, record.lineage_revision);
@@ -1911,6 +1911,9 @@ impl<S: Store> Service<S> {
                 "intent.expired",
                 format!("intent {} kind {}", i.intent_id, i.kind),
             ));
+        }
+        for s in &ended {
+            self.supersede_pinned(&mut write, s, false, None, &mut seq, now)?;
         }
         let deliveries = write.deliveries.clone();
         self.commit_intents(write)?;

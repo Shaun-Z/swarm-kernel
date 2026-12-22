@@ -16,7 +16,9 @@ use swarm_kernel_core::delivery::{
 use swarm_kernel_core::error::{ErrorCode, KernelError, Reason};
 use swarm_kernel_core::fifo::{FifoEntry, eligible};
 use swarm_kernel_core::ids::{BindingKind, LeaseEpoch, MemberId, PoolId, SessionId, SwarmId};
-use swarm_kernel_core::traits::{DeliveryRecord, MonoMs, SessionRecord, TransitionWrite};
+use swarm_kernel_core::traits::{
+    DeliveryRecord, MonoMs, ReliedSession, SessionRecord, TransitionWrite,
+};
 use swarm_kernel_proto::envelope::Method;
 use swarm_kernel_proto::text::{Positive, Str, Uint53};
 use swarm_kernel_proto::wire::{
@@ -168,19 +170,19 @@ impl SwarmView {
     /// The lease-time re-check at member level: the sender's grants allow the
     /// recipient and a generated sender's ancestor chain is active; the sender itself
     /// need not have a current session (SPEC §7.1, e2f9a6e).
-    fn allowed(&self, d: &DeliveryRecord) -> bool {
-        let mut chain = Live(self.live.0.clone());
-        chain.0.insert(d.sender.clone());
-        if !self.members.reachable(&d.recipient) {
-            return false;
-        }
-        authorize(
-            &self.members.effective(),
-            &chain,
-            &d.sender,
-            Action::MessageSend { to: &d.recipient },
-        )
-        .is_allowed()
+    ///
+    /// `None` when it is not allowed, else the ancestors' sessions the answer rests on.
+    fn allowed(&self, d: &DeliveryRecord) -> Option<Vec<ReliedSession>> {
+        let chain = self.live.assuming(&d.sender);
+        let allowed = self.members.reachable(&d.recipient)
+            && authorize(
+                &self.members.effective(),
+                &chain,
+                &d.sender,
+                Action::MessageSend { to: &d.recipient },
+            )
+            .is_allowed();
+        allowed.then(|| chain.relied())
     }
 }
 
@@ -200,6 +202,18 @@ struct OccupancyPlan {
 struct Grant {
     record: DeliveryRecord,
     session: SessionRecord,
+    /// The sessions of the sender's ancestors that allow it.
+    relied: Vec<ReliedSession>,
+}
+
+/// A chosen delivery as its lease commits it.
+struct Planned {
+    lease: Lease,
+    epoch: LeaseEpoch,
+    next: DeliveryStatus,
+    record: DeliveryRecord,
+    domain: DeliveryDomain,
+    relied: Vec<ReliedSession>,
 }
 
 impl<S: Store> Service<S> {
@@ -254,38 +268,53 @@ impl<S: Store> Service<S> {
                 }),
                 stranded: false,
             };
-            leases.push((lease, epoch, next, g.record.clone(), domain));
-        }
-        let mut writes = Vec::with_capacity(leases.len());
-        for (_, epoch, next, record, domain) in &leases {
-            // Each lease records the capability and, for a `kernel` Swarm, the
-            // attachment epoch it was issued under (SPEC §14.2).
-            let access = self.driver_access(caller, &record.message_id.swarm, true);
-            let attach_epoch = self.attach_epoch_of(caller, &record.message_id.swarm);
-            let holder =
-                Self::holder_for(caller, access, attach_epoch).ok_or(KernelError::Internal)?;
-            writes.push(TransitionWrite {
-                close_lease: false,
-                also_audit: None,
-                delivery_id: record.delivery_id,
-                expected: record.status,
-                expected_lease: record.lease_epoch,
-                next: *next,
-                lease: Some((*epoch, holder)),
-                deadline: None,
-                domain: Some(domain.clone()),
-                at: self.wall_now(),
-                audit: audit(
-                    "delivery.leased",
-                    format!("{} epoch {}", Self::who(caller), epoch.get()),
-                ),
+            leases.push(Planned {
+                lease,
+                epoch,
+                next,
+                record: g.record.clone(),
+                domain,
+                relied: g.relied.clone(),
             });
         }
         // Lost authorization and new leases commit together, before the response.
-        let all: Vec<TransitionWrite> = lost.iter().chain(writes.iter()).cloned().collect();
-        if !all.is_empty() {
-            let probes = self.probes_of(leases.iter().map(|(_, _, _, record, _)| record))?;
-            self.commit_transitions(&all, probes, None)?;
+        let mut left_out: Vec<DeliveryRecord> = Vec::new();
+        let (writes, all) = loop {
+            let writes = self.lease_writes(caller, &leases)?;
+            let all: Vec<TransitionWrite> = lost.iter().chain(writes.iter()).cloned().collect();
+            if all.is_empty() {
+                break (writes, all);
+            }
+            let relied = leases.iter().flat_map(|l| l.relied.iter().copied());
+            self.store.rely_on_sessions(relied.collect());
+            let probes = self.probes_of(leases.iter().map(|l| &l.record))?;
+            match self.commit_transitions(&all, probes, None) {
+                Ok(()) => break (writes, all),
+                // The session of a sender's ancestor ended since the selection, and
+                // nothing was written. Its deliveries stay as they are (all of that
+                // sender's, so FIFO holds); the next lease settles them. A session
+                // never becomes current again, so every round leaves out at least one.
+                Err(KernelError::Refused(Reason::NotLive)) => {
+                    let before = left_out.len();
+                    let mut kept = Vec::with_capacity(leases.len());
+                    for l in leases {
+                        if self.all_current(&l.relied)? {
+                            kept.push(l);
+                        } else {
+                            left_out.push(l.record);
+                        }
+                    }
+                    leases = kept;
+                    if left_out.len() == before {
+                        return Err(KernelError::Internal);
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        };
+        // Only a hint, so a failed read costs the hint, never the leases.
+        for d in &left_out {
+            let _ = self.mark_available(d);
         }
         // Timers start with the commit, not with the response: a lease whose response
         // is lost still lapses after its TTL.
@@ -299,8 +328,43 @@ impl<S: Store> Service<S> {
         }
         self.committed()?;
         let events = self.committed_events(&all);
-        let leases: Vec<Lease> = leases.into_iter().map(|(l, ..)| l).collect();
+        let leases: Vec<Lease> = leases.into_iter().map(|l| l.lease).collect();
         Ok((to_object(&DriverLeaseResult { leases })?, events))
+    }
+
+    /// The writes that commit `leases`.
+    fn lease_writes(
+        &self,
+        caller: &Caller,
+        leases: &[Planned],
+    ) -> Result<Vec<TransitionWrite>, KernelError> {
+        let mut writes = Vec::with_capacity(leases.len());
+        for l in leases {
+            let record = &l.record;
+            // Each lease records the capability and, for a `kernel` Swarm, the
+            // attachment epoch it was issued under (SPEC §14.2).
+            let access = self.driver_access(caller, &record.message_id.swarm, true);
+            let attach_epoch = self.attach_epoch_of(caller, &record.message_id.swarm);
+            let holder =
+                Self::holder_for(caller, access, attach_epoch).ok_or(KernelError::Internal)?;
+            writes.push(TransitionWrite {
+                close_lease: false,
+                also_audit: None,
+                delivery_id: record.delivery_id,
+                expected: record.status,
+                expected_lease: record.lease_epoch,
+                next: l.next,
+                lease: Some((l.epoch, holder)),
+                deadline: None,
+                domain: Some(l.domain.clone()),
+                at: self.wall_now(),
+                audit: audit(
+                    "delivery.leased",
+                    format!("{} epoch {}", Self::who(caller), l.epoch.get()),
+                ),
+            });
+        }
+        Ok(writes)
     }
 
     /// The lease of `record` to `session` as it will be after the commit, with its new
@@ -413,7 +477,7 @@ impl<S: Store> Service<S> {
                     let Some(session) = v.session_of(recipient) else {
                         continue;
                     };
-                    if Some(session.driver) != driver
+                    if session.owner.driver() != driver
                         || !v.declares(session)
                         || !v.has_slot(session)
                     {
@@ -436,7 +500,7 @@ impl<S: Store> Service<S> {
                     else {
                         continue;
                     };
-                    if !v.allowed(d) {
+                    if v.allowed(d).is_none() {
                         denied = Some((vi, di));
                         break 'views;
                     }
@@ -497,6 +561,7 @@ impl<S: Store> Service<S> {
                 continue;
             }
             let v = views.get_mut(vi).ok_or(KernelError::Internal)?;
+            let relied = v.allowed(&d).ok_or(KernelError::Internal)?;
             served = served.checked_add(1).ok_or(KernelError::Internal)?;
             v.lanes
                 .entry(d.recipient.clone())
@@ -510,7 +575,11 @@ impl<S: Store> Service<S> {
                 slot.status =
                     DeliveryStatus::new(DeliveryState::Dispatching, d.status.outcome_unknown);
             }
-            grants.push(Grant { record: d, session });
+            grants.push(Grant {
+                record: d,
+                session,
+                relied,
+            });
         }
         Ok(())
     }
@@ -790,7 +859,9 @@ impl<S: Store> Service<S> {
             .filter(|s| {
                 s.session_id == leased.session_id
                     && s.epoch.get() == leased.epoch
-                    && Some(s.driver) == caller.driver_id()
+                    && s.owner
+                        .driver()
+                        .is_some_and(|d| Some(d) == caller.driver_id())
             })
         {
             self.occupancy.insert(
@@ -825,7 +896,9 @@ impl<S: Store> Service<S> {
             let session = self.store.session(&e.session.session_id.0)?;
             let current = match &session {
                 Some(s)
-                    if Some(s.driver) == caller.driver_id()
+                    if s.owner
+                        .driver()
+                        .is_some_and(|d| Some(d) == caller.driver_id())
                         && !self.kind_undeclared(caller, &s.swarm, s)
                         && self.scoped(caller, &s.swarm)?
                         && !matches!(

@@ -1,0 +1,221 @@
+//! Session credentials (SPEC §15.3): the `session` principal.
+//!
+//! A credential binds a token to `{swarm_id, member_id, session_ref, ceiling,
+//! expires_at_ms}`. The store keeps only the SHA-256 of the token, in the credential
+//! row that verification reads; neither the token nor its hash goes anywhere else.
+//!
+//! A credential works while every row of the §15.3 revocation table holds. Its end
+//! is recorded on its row, with the cause and the time, by the transaction that
+//! causes it: an explicit revocation, an observed expiry, or the end of its session,
+//! its member, its issuer or its Swarm's `kernel` authority. Dead is final: nothing
+//! that comes back later revives it. The service reads the same state again at each
+//! request, as a second defence. A rotation ends nothing (§12.2).
+
+use std::collections::BTreeMap;
+
+use crate::ids::{CredentialId, Epoch, MemberId, SessionId, SwarmId};
+use crate::traits::{AuditEvent, OperationRecord, PrincipalRef, StoreError, WallMs};
+
+/// At most this many live credentials per session (SPEC §15.11).
+pub const PER_SESSION: u64 = 4;
+/// At most this many live credentials per Swarm (SPEC §15.11).
+pub const PER_SWARM: u64 = 1_024;
+/// Revoked or expired records kept per Swarm; the oldest beyond are pruned first.
+pub const DEAD_PER_SWARM: u64 = 8_192;
+/// How long a revoked or expired record is kept (SPEC §15.3), in milliseconds.
+pub const DEAD_RETENTION_MS: u64 = 30 * 24 * 60 * 60 * 1_000;
+/// `ttl_ms` bounds and default (SPEC §15.3).
+pub const TTL_MIN_MS: u64 = 60_000;
+pub const TTL_MAX_MS: u64 = 604_800_000;
+pub const TTL_DEFAULT_MS: u64 = 86_400_000;
+/// Authenticated connections per credential (SPEC §15.3 "Presentation").
+pub const CONNECTIONS_PER_CREDENTIAL: usize = 4;
+/// Authenticated connections kept for `operator`, `driver` and `observer`
+/// principals out of the connection cap.
+pub const RESERVED_CONNECTIONS: usize = 16;
+
+/// The stored state of a credential. Every end but an expiry is `Revoked`, with its
+/// cause.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CredentialState {
+    Live,
+    Revoked { at: WallMs, cause: EndCause },
+    Expired { at: WallMs },
+}
+
+/// Which row of the SPEC §15.3 table ended a credential. When one transaction makes
+/// several true (a termination also ends the session), the first in this order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum EndCause {
+    /// `session.credential.revoke` named it.
+    Revoked,
+    /// The Swarm left `kernel` authority.
+    AuthorityLeft,
+    /// The issuing driver or operator was revoked, or has no record.
+    IssuerRevoked,
+    /// Its member is neither in the policy nor the `active` lineage generation that
+    /// owns the session's epoch.
+    MemberEnded,
+    /// Its session ended or was replaced.
+    SessionEnded,
+}
+
+impl EndCause {
+    pub const ALL: [EndCause; 5] = [
+        EndCause::Revoked,
+        EndCause::AuthorityLeft,
+        EndCause::IssuerRevoked,
+        EndCause::MemberEnded,
+        EndCause::SessionEnded,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            EndCause::Revoked => "revoked",
+            EndCause::AuthorityLeft => "authority_left",
+            EndCause::IssuerRevoked => "issuer_revoked",
+            EndCause::MemberEnded => "member_ended",
+            EndCause::SessionEnded => "session_ended",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|c| c.as_str() == s)
+    }
+}
+
+/// The one audit event of a transaction that ended credentials of a Swarm other than
+/// by an explicit revocation: how many, by cause (`expired`: their TTL had passed
+/// unobserved). `None` when it ended none.
+pub fn ended_event(ended: &BTreeMap<&'static str, u64>) -> Option<AuditEvent> {
+    if ended.is_empty() {
+        return None;
+    }
+    let causes: Vec<String> = ended.iter().map(|(c, n)| format!("{c} {n}")).collect();
+    Some(AuditEvent {
+        kind: "credential.ended",
+        detail: causes.join(" "),
+    })
+}
+
+impl CredentialState {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            CredentialState::Live => "live",
+            CredentialState::Revoked { .. } => "revoked",
+            CredentialState::Expired { .. } => "expired",
+        }
+    }
+}
+
+/// A stored credential, without its token hash.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Credential {
+    pub credential_id: CredentialId,
+    pub swarm: SwarmId,
+    pub member: MemberId,
+    pub session: SessionId,
+    pub epoch: Epoch,
+    /// The ceiling as canonical JSON of a grant list (`credential.json` `ceiling`);
+    /// `None` follows the member's effective grants (SPEC §15.7).
+    pub ceiling: Option<Vec<u8>>,
+    pub issued_by: PrincipalRef,
+    pub issued_at: WallMs,
+    pub expires_at: WallMs,
+    pub state: CredentialState,
+}
+
+impl Credential {
+    /// Whether `now` is at or past the expiry (kernel wall clock).
+    pub fn expired_at(&self, now: WallMs) -> bool {
+        now.0 >= self.expires_at.0
+    }
+
+    /// The audit event of its recorded expiry.
+    pub fn expired_event(&self) -> AuditEvent {
+        AuditEvent {
+            kind: "credential.expired",
+            detail: format!(
+                "credential {} member {} session {}/{} expires_at_ms {}",
+                self.credential_id,
+                self.member,
+                self.session,
+                self.epoch.get(),
+                self.expires_at.0
+            ),
+        }
+    }
+}
+
+/// A credential to create, with the SHA-256 of its token. The store refuses it when the
+/// session already holds [`PER_SESSION`] live credentials or the Swarm [`PER_SWARM`]
+/// (counted in the write's transaction: live rows of current sessions, not expired at
+/// `now`). [`CredentialStore::issue_credential`] then fails with
+/// [`StoreError::Exhausted`]. A lifecycle write fails with
+/// [`StoreError::CredentialLimit`], because it can exhaust other sequences too.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NewCredential {
+    pub credential: Credential,
+    pub token_hash: [u8; 32],
+    pub audit: AuditEvent,
+    /// The stored result of an operator call (without the token); `None` for a
+    /// driver call, which is never answered from a stored result.
+    pub operation: Option<OperationRecord>,
+}
+
+/// Which credentials a revocation names (SPEC §15.3 `session.credential.revoke`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Revoke {
+    One(CredentialId),
+    /// Every credential of the session (every epoch of it).
+    Session(SessionId),
+}
+
+/// The credential rows (SPEC §15.3).
+pub trait CredentialStore {
+    fn credential(&self, id: &CredentialId) -> Result<Option<Credential>, StoreError>;
+    /// The credential whose token hashes to `token_hash`, with the stored hash for
+    /// the caller's constant-time comparison.
+    fn credential_by_token(
+        &self,
+        token_hash: &[u8; 32],
+    ) -> Result<Option<(Credential, [u8; 32])>, StoreError>;
+    /// Whether the session is the member's current session and has not ended. A row
+    /// that cannot be read or contradicts itself is not current.
+    fn session_current(
+        &self,
+        swarm: &SwarmId,
+        session: &SessionId,
+        epoch: Epoch,
+    ) -> Result<bool, StoreError>;
+    /// Whether what `credential` rests on holds now: its session is its member's current
+    /// one, and its issuer may act ([`crate::traits::PrincipalStore::live_principal`]).
+    /// The write fence of a session principal asks the same.
+    fn credential_stands(&self, credential: &Credential) -> Result<bool, StoreError>;
+    /// Creates a credential in one transaction with its audit event and, for an
+    /// operator call, the operation. Re-checks that the session is current and the
+    /// issuer may act, and counts the limits at `now`.
+    fn issue_credential(&mut self, new: NewCredential, now: WallMs) -> Result<(), StoreError>;
+    /// Moves the named live credentials of `swarm` to revoked, with one audit event
+    /// each (`audit` builds it); returns the ones it moved. One whose expiry passed
+    /// by `at` is recorded as expired instead and not returned.
+    fn revoke_credentials(
+        &mut self,
+        swarm: &SwarmId,
+        which: Revoke,
+        at: WallMs,
+        audit: &dyn Fn(&Credential) -> AuditEvent,
+    ) -> Result<Vec<CredentialId>, StoreError>;
+    /// Records the first observation of an expiry; idempotent.
+    fn expire_credential(
+        &mut self,
+        id: &CredentialId,
+        at: WallMs,
+        audit: AuditEvent,
+    ) -> Result<bool, StoreError>;
+    /// Live rows whose `expires_at` has passed at `now` (the expiry timer).
+    fn credentials_expiring(&self, now: WallMs, max: usize) -> Result<Vec<Credential>, StoreError>;
+    /// Deletes revoked or expired records older than `before`, and beyond
+    /// [`DEAD_PER_SWARM`] per Swarm the oldest; at most `max`. Returns how many.
+    fn prune_credentials(&mut self, before: WallMs, max: usize) -> Result<usize, StoreError>;
+}

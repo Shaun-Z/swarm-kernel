@@ -4,14 +4,16 @@
 use std::cell::Cell;
 
 use sha2::{Digest, Sha256};
-use swarm_kernel_core::ids::{DriverId, ObserverId, OperatorId};
+use swarm_kernel_core::credential::{CredentialState, CredentialStore};
+use swarm_kernel_core::ids::{CredentialId, DriverId, ObserverId, OperatorId};
 use swarm_kernel_core::traits::{
     PrincipalRecord, PrincipalRef, PrincipalStore, RandomSource, Revocation, StoreError, WallMs,
 };
 use swarm_kernel_proto::b64;
 use swarm_kernel_proto::handshake::{AuthResult, Principal, PrincipalKind};
 use swarm_kernel_proto::preauth::TokenVerifier;
-use swarm_kernel_proto::text::Str;
+use swarm_kernel_proto::text::{Positive, Str};
+use swarm_kernel_proto::wire::SessionRef;
 
 /// SHA-256 of a token: the only form in which tokens are stored.
 pub fn token_hash(token: &[u8; 32]) -> [u8; 32] {
@@ -29,12 +31,11 @@ fn wire_principal(record: &PrincipalRecord) -> Option<Principal> {
         PrincipalRef::Driver(_) => (PrincipalKind::Driver, None),
         // The parent link is part of the observer's auth result (SPEC §13.2).
         PrincipalRef::Observer(_) => (PrincipalKind::Observer, Some(record.operator?.to_string())),
+        // A credential is no principal record (SPEC §15.3): it authenticates
+        // through its own table.
+        PrincipalRef::Session(_) => return None,
     };
-    Some(Principal {
-        kind,
-        id: record.id.to_string(),
-        operator,
-    })
+    Some(Principal::new(kind, record.id.to_string(), operator))
 }
 
 /// A new principal ID of `kind`.
@@ -49,28 +50,52 @@ fn generate(random: &dyn RandomSource, kind: PrincipalKind) -> Result<PrincipalR
         PrincipalKind::Observer => {
             PrincipalRef::Observer(ObserverId::generate(random).map_err(|_| AdminError::Random)?)
         }
+        // A credential comes only from `session.credential.issue` (SPEC §15.3);
+        // the CLI never asks for one.
+        PrincipalKind::Session => return Err(AdminError::NotFound),
     })
 }
 
-/// Verifies `auth` tokens against the principal store. After a successful
-/// verification, [`PrincipalVerifier::epoch`] is the principal's credential epoch.
-pub struct PrincipalVerifier<'a, S: PrincipalStore> {
+/// Verifies `auth` tokens against the principal store and, for `role: session`,
+/// the credential rows (SPEC §15.3). After a successful verification,
+/// [`PrincipalVerifier::epoch`] is the principal's credential epoch; for a session
+/// credential it is the epoch of the session the credential is bound to.
+pub struct PrincipalVerifier<'a, S: PrincipalStore + CredentialStore> {
     store: &'a S,
     epoch: Cell<Option<u64>>,
+    /// The kernel wall clock for credential expiry; without it no credential
+    /// verifies (refuse when uncertain).
+    now: Option<WallMs>,
+    expired: Cell<Option<CredentialId>>,
 }
 
-impl<S: PrincipalStore> std::fmt::Debug for PrincipalVerifier<'_, S> {
+impl<S: PrincipalStore + CredentialStore> std::fmt::Debug for PrincipalVerifier<'_, S> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PrincipalVerifier").finish_non_exhaustive()
     }
 }
 
-impl<'a, S: PrincipalStore> PrincipalVerifier<'a, S> {
+impl<'a, S: PrincipalStore + CredentialStore> PrincipalVerifier<'a, S> {
     pub fn new(store: &'a S) -> Self {
         Self {
             store,
             epoch: Cell::new(None),
+            now: None,
+            expired: Cell::new(None),
         }
+    }
+
+    /// The same verifier with the kernel wall clock, so that session credentials
+    /// can be verified.
+    pub fn at(mut self, now: WallMs) -> Self {
+        self.now = Some(now);
+        self
+    }
+
+    /// A stored-live credential refused because its expiry has passed: the caller
+    /// records the expiry it observed (SPEC §15.3). The token is refused either way.
+    pub fn expired(&self) -> Option<CredentialId> {
+        self.expired.get()
     }
 
     /// The credential epoch of the last verified principal.
@@ -79,15 +104,55 @@ impl<'a, S: PrincipalStore> PrincipalVerifier<'a, S> {
     }
 }
 
-impl<S: PrincipalStore> TokenVerifier for PrincipalVerifier<'_, S> {
+impl<S: PrincipalStore + CredentialStore> PrincipalVerifier<'_, S> {
+    /// A session credential: its row, compared in constant time, live and not
+    /// expired, its session current and its issuer able to act. The member's state
+    /// is checked by the service, at authentication and at every request.
+    fn verify_credential(&self, hash: &[u8; 32]) -> Option<AuthResult> {
+        let now = self.now?;
+        let (credential, stored) = self.store.credential_by_token(hash).ok()??;
+        if !equal(&stored, hash) || credential.state != CredentialState::Live {
+            return None;
+        }
+        if credential.expired_at(now) {
+            self.expired.set(Some(credential.credential_id));
+            return None;
+        }
+        if !self.store.credential_stands(&credential).ok()? {
+            return None;
+        }
+        let epoch = Positive::try_from(credential.epoch.get()).ok()?;
+        self.epoch.set(Some(credential.epoch.get()));
+        let mut principal = Principal::new(
+            PrincipalKind::Session,
+            credential.credential_id.to_string(),
+            None,
+        );
+        principal.swarm_id = Some(Str(credential.swarm));
+        principal.member_id = Some(Str(credential.member));
+        principal.session = Some(SessionRef {
+            session_id: Str(credential.session),
+            epoch,
+        });
+        Some(AuthResult {
+            principal,
+            scopes: vec![Str(credential.swarm)],
+        })
+    }
+}
+
+impl<S: PrincipalStore + CredentialStore> TokenVerifier for PrincipalVerifier<'_, S> {
     fn verify(&self, token: &[u8; 32]) -> Option<AuthResult> {
         let hash = token_hash(token);
         // Any store failure refuses: identity is uncertain.
-        let record = self.store.principal_by_token(&hash).ok()??;
+        let Some(record) = self.store.principal_by_token(&hash).ok()? else {
+            return self.verify_credential(&hash);
+        };
         let stored = record.token_hash?;
         if record.revoked || !equal(&stored, &hash) {
             return None;
         }
+        self.store.live_principal(&record.id).ok()??;
         let principal = wire_principal(&record)?;
         self.epoch.set(Some(record.epoch));
         Some(AuthResult {

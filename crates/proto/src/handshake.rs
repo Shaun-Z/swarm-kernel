@@ -9,7 +9,9 @@ use std::str::FromStr;
 use hmac::{Hmac, KeyInit, Mac};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
-use swarm_kernel_core::ids::{DriverId, KernelInstanceId, NodeId, ObserverId, OperatorId, SwarmId};
+use swarm_kernel_core::ids::{
+    CredentialId, DriverId, KernelInstanceId, MemberId, NodeId, ObserverId, OperatorId, SwarmId,
+};
 
 use crate::text::{Bytes32, Str};
 
@@ -252,6 +254,9 @@ pub enum PrincipalKind {
     Driver,
     /// 0.2 only (SPEC §13.2).
     Observer,
+    /// A session credential (SPEC §15.3), served from 0.3 until 0.4 is negotiated
+    /// (H1-7).
+    Session,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -264,12 +269,54 @@ pub struct Principal {
     /// and drivers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub operator: Option<String>,
+    /// A session principal's Swarm, member and session (`auth.result_session`);
+    /// absent for every other kind.
+    #[serde(
+        default,
+        deserialize_with = "crate::text::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub swarm_id: Option<Str<SwarmId>>,
+    #[serde(
+        default,
+        deserialize_with = "crate::text::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub member_id: Option<Str<MemberId>>,
+    #[serde(
+        default,
+        deserialize_with = "crate::text::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub session: Option<crate::wire::SessionRef>,
 }
 
 impl Principal {
-    /// Validates that `id` has the prefix matching `kind`.
+    /// An operator, driver or observer principal (no session fields).
+    pub fn new(kind: PrincipalKind, id: String, operator: Option<String>) -> Self {
+        Self {
+            kind,
+            id,
+            operator,
+            swarm_id: None,
+            member_id: None,
+            session: None,
+        }
+    }
+
+    /// Validates that `id` has the prefix matching `kind`, and that exactly a
+    /// session principal carries its Swarm, member and session.
     pub fn is_valid(&self) -> bool {
+        let session_fields = [
+            self.swarm_id.is_some(),
+            self.member_id.is_some(),
+            self.session.is_some(),
+        ];
         match (self.kind, &self.operator) {
+            (PrincipalKind::Session, None) => {
+                session_fields.iter().all(|f| *f) && CredentialId::parse(&self.id).is_ok()
+            }
+            _ if session_fields.iter().any(|f| *f) => false,
             (PrincipalKind::Operator, None) => OperatorId::parse(&self.id).is_ok(),
             (PrincipalKind::Driver, None) => DriverId::parse(&self.id).is_ok(),
             (PrincipalKind::Observer, Some(op)) => {
@@ -627,17 +674,17 @@ mod tests {
 
     #[test]
     fn principals_match_their_kind() {
-        let op = Principal {
-            kind: PrincipalKind::Operator,
-            id: OperatorId::from_u128(1).to_string(),
-            operator: None,
-        };
+        let op = Principal::new(
+            PrincipalKind::Operator,
+            OperatorId::from_u128(1).to_string(),
+            None,
+        );
         assert!(op.is_valid());
-        let wrong = Principal {
-            kind: PrincipalKind::Driver,
-            id: OperatorId::from_u128(1).to_string(),
-            operator: None,
-        };
+        let wrong = Principal::new(
+            PrincipalKind::Driver,
+            OperatorId::from_u128(1).to_string(),
+            None,
+        );
         assert!(!wrong.is_valid());
     }
 }

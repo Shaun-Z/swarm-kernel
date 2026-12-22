@@ -8,6 +8,7 @@
 //! `downgrade.rs`.
 
 use std::collections::{BTreeMap, BTreeSet};
+use swarm_kernel_core::binding::SessionOwner;
 
 use swarm_kernel_core::authority::{
     Authority, ModeChange, OwnCounter, Revisions, SettlementRecord, SwitchCommit, SwitchStep,
@@ -839,9 +840,9 @@ impl<S: Store> Service<S> {
         operator: &OperatorId,
         driver: &DriverId,
     ) -> Result<(), KernelError> {
-        let record = self.store.principal(&PrincipalRef::Driver(*driver))?;
+        let record = self.store.live_principal(&PrincipalRef::Driver(*driver))?;
         match record {
-            Some(r) if !r.revoked && r.operator.as_ref() == Some(operator) => Ok(()),
+            Some(r) if r.operator.as_ref() == Some(operator) => Ok(()),
             _ => Err(invalid("a driver is not a live driver of the operator")),
         }
     }
@@ -877,7 +878,10 @@ impl<S: Store> Service<S> {
         for s in self.current_sessions_of(swarm, &staying)?.values() {
             let current: DriverBinding =
                 serde_json::from_slice(&s.binding).map_err(|_| KernelError::CorruptStore)?;
-            if seen.iter().any(|(d, b)| *d == s.driver && **b == current) {
+            if seen
+                .iter()
+                .any(|(d, b)| s.owner.is_driver(*d) && **b == current)
+            {
                 return Err(refused(Reason::BindingInUse));
             }
         }
@@ -904,7 +908,7 @@ impl<S: Store> Service<S> {
             swarm: *swarm,
             member: member.clone(),
             epoch,
-            driver,
+            owner: SessionOwner::Driver(driver),
             binding: serde_json::to_vec(&b.binding).map_err(|_| KernelError::Internal)?,
             ended: None,
         })

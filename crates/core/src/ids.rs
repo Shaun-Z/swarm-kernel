@@ -93,6 +93,11 @@ random_id!(KernelInstanceId, "inst_");
 random_id!(OperatorId, "op_");
 random_id!(DriverId, "drv_");
 random_id!(
+    /// A session credential (SPEC §15.3), the `session` principal.
+    CredentialId,
+    "cred_"
+);
+random_id!(
     /// A shadow observer principal (SPEC §13.2), created under an operator.
     ObserverId,
     "obs_"

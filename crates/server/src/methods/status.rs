@@ -2,29 +2,34 @@
 //! `kernel` Swarm's authorization and state.
 
 use std::collections::{BTreeMap, BTreeSet};
+use swarm_kernel_core::binding::SessionOwner;
 
 use sha2::{Digest, Sha256};
-use swarm_kernel_core::authz::{Action, Decision, DenyReason, authorize};
+use swarm_kernel_core::authority::AuthorityRecord;
+use swarm_kernel_core::authz::{Action, Decision, DenyReason, authorize_with_ceiling};
 use swarm_kernel_core::delivery::DeliveryState;
 use swarm_kernel_core::error::KernelError;
 use swarm_kernel_core::ext_paseo::{GuideAction, authorize_guide};
 use swarm_kernel_core::ids::{BindingKind, DriverId, MemberId, PoolId, SwarmId};
 use swarm_kernel_core::lineage::{IntentState, LineageState};
-use swarm_kernel_core::policy::MemberOrigin as PolicyOrigin;
-use swarm_kernel_core::traits::DeliveryRecord;
+use swarm_kernel_core::policy::{Grant, MemberOrigin as PolicyOrigin};
+use swarm_kernel_core::traits::{DeliveryRecord, StoreError};
 use swarm_kernel_proto::authority::{
     AuthorityRecordWire, CapabilityCheckParams, CapabilityCheckResult, CheckedCapability,
     IntentCounts, MemberOrigin, MemberStatus, MemberStatusState, ProviderStatus, SwarmStatusParams,
     SwarmStatusResult,
 };
 use swarm_kernel_proto::availability::MemberAvailability;
-use swarm_kernel_proto::text::{Positive, Str, Uint53};
+use swarm_kernel_proto::credential::SessionCapabilityCheckParams;
+use swarm_kernel_proto::text::{Positive, ScopeEntry, Str, Uint53};
 use swarm_kernel_proto::wire::{DriverBinding, SessionRef};
 
 use super::Outcome;
 use super::authority::Attachment;
 use crate::caller::Caller;
 use crate::cursor;
+use crate::members::Members;
+use crate::rate::CheckKey;
 use crate::service::{Service, Store, audit, invalid, not_found, to_object};
 
 fn uint(v: u64) -> Result<Uint53, KernelError> {
@@ -36,11 +41,14 @@ fn bump<K: Ord>(map: &mut BTreeMap<K, u64>, key: K) {
     *n = n.saturating_add(1);
 }
 
+/// The audit name of [`DenyReason::NotLive`].
+const NOT_LIVE: &str = "not_live";
+
 /// The audit name of an internal deny reason (never on the wire, SPEC §6).
 fn deny_name(reason: &DenyReason) -> &'static str {
     match reason {
         DenyReason::UnknownPrincipal => "unknown_principal",
-        DenyReason::NotLive(_) => "not_live",
+        DenyReason::NotLive(_) => NOT_LIVE,
         DenyReason::InvalidChain => "invalid_chain",
         DenyReason::NotGranted => "not_granted",
         DenyReason::SelfTarget => "self_target",
@@ -79,6 +87,18 @@ impl Counts {
     }
 }
 
+/// One `capability.check` question, whoever asked it.
+struct Asked<'a> {
+    member: &'a MemberId,
+    actor: &'a SessionRef,
+    /// The caller and the actor session, for the audit row.
+    who: String,
+    capability: &'a CheckedCapability,
+    scope: Option<&'a ScopeEntry>,
+    purpose: &'a str,
+    ceiling: Option<&'a [Grant]>,
+}
+
 impl<S: Store> Service<S> {
     // ------------------------------------------------------------ capability.check
 
@@ -95,9 +115,74 @@ impl<S: Store> Service<S> {
         self.in_scope(caller, &swarm)?;
         let record = self.kernel_record(&swarm)?;
         self.check_attached(caller, &record)?;
-        let capability = &p.capability.0;
+        self.check_shape(&swarm, &p.capability.0, p.scope.as_ref())?;
+        self.take_check(CheckKey::Driver(caller.principal, swarm))?;
+        let members = self.members(&swarm)?.ok_or_else(not_found)?;
+        let member = self.attest_live(caller, &swarm, &p.actor, &members)?;
+        let actor = format!(
+            "{} actor {}/{}",
+            Self::who(caller),
+            p.actor.session_id.0,
+            p.actor.epoch.get()
+        );
+        self.answer_check(
+            &record,
+            &members,
+            Asked {
+                member: &member,
+                actor: &p.actor,
+                who: actor,
+                capability: &p.capability.0,
+                scope: p.scope.as_ref(),
+                purpose: p.purpose.0.as_str(),
+                ceiling: None,
+            },
+        )
+    }
+
+    /// `capability.check` from a session principal (SPEC §15.3): the actor is the
+    /// credential's session, no attachment is needed, and the ceiling applies. The
+    /// budget is the member's, whichever credential asks.
+    pub(crate) fn session_capability_check(
+        &mut self,
+        caller: &Caller,
+        p: SessionCapabilityCheckParams,
+    ) -> Outcome {
+        let own = self.own_credential(caller)?;
+        let record = self.kernel_record(&own.swarm)?;
+        self.check_shape(&own.swarm, &p.capability.0, p.scope.as_ref())?;
+        self.take_check(CheckKey::Member(own.swarm, own.member.clone()))?;
+        let members = self.members(&own.swarm)?.ok_or_else(not_found)?;
+        let who = format!(
+            "{} actor {}/{}",
+            Self::who(caller),
+            own.session.session_id.0,
+            own.session.epoch.get()
+        );
+        self.answer_check(
+            &record,
+            &members,
+            Asked {
+                member: &own.member,
+                actor: &own.session,
+                who,
+                capability: &p.capability.0,
+                scope: p.scope.as_ref(),
+                purpose: p.purpose.0.as_str(),
+                ceiling: own.ceiling.as_deref(),
+            },
+        )
+    }
+
+    /// The shape rules of a question that need the policy's format.
+    fn check_shape(
+        &mut self,
+        swarm: &SwarmId,
+        capability: &CheckedCapability,
+        scope: Option<&ScopeEntry>,
+    ) -> Result<(), KernelError> {
         // Rule (a), format 1: the guide-proposal capability takes no scope.
-        if *capability == CheckedCapability::SwarmPropose && p.scope.is_some() {
+        if *capability == CheckedCapability::SwarmPropose && scope.is_some() {
             return Err(invalid("swarm.propose takes no scope"));
         }
         // Each policy format knows its own names (SPEC §15.6): format 1 has no
@@ -107,22 +192,31 @@ impl<S: Store> Service<S> {
         // The format comes from the cached policy alone; the effective membership
         // (live lineage, grant lists) is loaded only after a token is taken, so a
         // refused check does no lineage work (verifier-critical #104 item 7).
-        let format = self.policy(&swarm)?.ok_or_else(not_found)?.format();
+        let format = self.policy(swarm)?.ok_or_else(not_found)?.format();
         if !capability.in_format(format) {
             return Err(invalid("the capability is not part of the policy's format"));
         }
+        Ok(())
+    }
+
+    /// One token of `key`'s budget, or `busy`.
+    fn take_check(&mut self, key: CheckKey) -> Result<(), KernelError> {
         let mono = self.mono();
-        if let Err(wait) = self.check_budget.take(
-            self.config.capability_check,
-            (caller.principal, swarm),
-            mono,
-        ) {
-            return Err(KernelError::Busy {
+        self.check_budget
+            .take(self.config.capability_check, key, mono)
+            .map_err(|wait| KernelError::Busy {
                 retry_after_ms: wait.max(1),
-            });
-        }
-        let members = self.members(&swarm)?.ok_or_else(not_found)?;
-        let member = self.attest_live(caller, &swarm, &p.actor, &members)?;
+            })
+    }
+
+    /// The evaluation, its audit row and the answer of one question.
+    fn answer_check(
+        &mut self,
+        record: &AuthorityRecord,
+        members: &Members,
+        q: Asked<'_>,
+    ) -> Outcome {
+        let swarm = record.swarm;
         let live = self.live(&swarm)?;
         // Rules (a)–(c), format 1: the guide rules keep the plugin's Orchestrator/
         // explicit-grant semantics (`canProposeModelGuide`, `canReadModelGuide`,
@@ -131,59 +225,78 @@ impl<S: Store> Service<S> {
         // `team.message` with a recipient scope is `message.send`'s own decision
         // (Lead ruling #1720): the same function, rule-4 topology exception
         // included. A scope that is not a member ID names no recipient.
-        let decision = match (capability, &p.scope) {
+        let decision = match (q.capability, q.scope) {
             (CheckedCapability::TeamMessage, Some(scope)) => {
                 match MemberId::parse(scope.as_str()) {
-                    Ok(to) => super::messages::send_decision(&members, &live, &member, &to),
+                    Ok(to) => {
+                        super::messages::send_decision(members, &live, q.member, &to, q.ceiling)
+                    }
                     Err(_) => Decision::Deny(DenyReason::UnknownTarget),
                 }
             }
             (CheckedCapability::SwarmPropose, _) => {
-                authorize_guide(&members.effective(), &live, &member, GuideAction::Propose)
+                authorize_guide(&members.effective(), &live, q.member, GuideAction::Propose)
             }
             (CheckedCapability::PaseoRead, None) => {
-                authorize_guide(&members.effective(), &live, &member, GuideAction::Read)
+                authorize_guide(&members.effective(), &live, q.member, GuideAction::Read)
             }
-            (capability, scope) => authorize(
+            (capability, scope) => authorize_with_ceiling(
                 &members.effective(),
                 &live,
-                &member,
+                q.member,
                 Action::Capability {
                     kind: capability.core_kind(),
-                    scope: scope.as_ref().map(|s| s.as_str()),
+                    scope: scope.map(ScopeEntry::as_str),
                 },
+                q.ceiling,
             ),
         };
         let now = self.now();
         let policy_revision = self.store.policy(&swarm)?.map_or(0, |r| r.revision);
-        let as_of = self.as_of(&record, policy_revision, now)?;
-        let scope = p
+        let as_of = self.as_of(record, policy_revision, now)?;
+        let scope = q
             .scope
-            .as_ref()
             .map_or_else(|| "-".to_owned(), |s| hex(&Sha256::digest(s.as_str())));
-        let (allowed, reason) = match &decision {
-            Decision::Allow => (true, "-"),
-            Decision::Deny(r) => (false, deny_name(r)),
-        };
         // Identifiers and the scope's SHA-256 only, never the scope itself.
-        let detail = format!(
-            "{} actor {}/{} member {} capability {} purpose {} scope_sha256 {} allowed {} reason {}",
-            Self::who(caller),
-            p.actor.session_id.0,
-            p.actor.epoch.get(),
-            member,
-            p.capability.0.as_str(),
-            p.purpose.0.as_str(),
-            scope,
-            allowed,
-            reason
-        );
+        let row = |allowed: bool, reason: &str| {
+            let detail = format!(
+                "{} member {} capability {} purpose {} scope_sha256 {} allowed {} reason {}",
+                q.who,
+                q.member,
+                q.capability.as_str(),
+                q.purpose,
+                scope,
+                allowed,
+                reason
+            );
+            audit("capability.checked", detail)
+        };
         let at = self.wall_now();
-        self.store
-            .authority_audit(&swarm, audit("capability.checked", detail), at)?;
+        let allowed = match &decision {
+            Decision::Allow => {
+                self.rely_on(&live, q.member);
+                match self.store.authority_audit(&swarm, row(true, "-"), at) {
+                    Ok(()) => true,
+                    // A session of the chain ended since the evaluation, for good: the
+                    // answer and its row say so (SPEC §14.11).
+                    Err(StoreError::NotLive) => {
+                        self.store.rely_on_sessions(Vec::new());
+                        self.store
+                            .authority_audit(&swarm, row(false, NOT_LIVE), at)?;
+                        false
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            Decision::Deny(r) => {
+                self.store
+                    .authority_audit(&swarm, row(false, deny_name(r)), at)?;
+                false
+            }
+        };
         let result = to_object(&CapabilityCheckResult {
             allowed,
-            actor_epoch: p.actor.epoch,
+            actor_epoch: q.actor.epoch,
             as_of,
         })?;
         Ok((result, Vec::new()))
@@ -479,13 +592,15 @@ impl<S: Store> Service<S> {
             let kind = serde_json::from_slice::<DriverBinding>(&s.binding)
                 .map_err(|_| KernelError::CorruptStore)?
                 .kind;
-            let owner_attached = attached
-                .get(&s.driver)
+            let owner_attached = s
+                .owner
+                .driver()
+                .and_then(|d| attached.get(&d))
                 .is_some_and(|a| a.kinds.contains(&kind));
             owners.insert(
                 id,
                 OwnerStatus {
-                    owner: s.driver,
+                    owner: s.owner,
                     owner_attached,
                 },
             );
@@ -529,17 +644,17 @@ impl<S: Store> Service<S> {
             .map(|m| &m.id)
             .chain(members.latest.keys())
             .collect();
-        let mut seen: Vec<(DriverId, DriverBinding, MemberId)> = Vec::new();
+        let mut seen: Vec<(SessionOwner, DriverBinding, MemberId)> = Vec::new();
         for (id, s) in self.current_sessions_of(swarm, ids)? {
             if !members.owns(&s) {
                 continue;
             }
             let b: DriverBinding =
                 serde_json::from_slice(&s.binding).map_err(|_| KernelError::CorruptStore)?;
-            if let Some((_, _, other)) = seen.iter().find(|(d, x, _)| *d == s.driver && *x == b) {
+            if let Some((_, _, other)) = seen.iter().find(|(d, x, _)| *d == s.owner && *x == b) {
                 return Ok(Some((other.clone(), id)));
             }
-            seen.push((s.driver, b, id));
+            seen.push((s.owner, b, id));
         }
         Ok(None)
     }
@@ -555,7 +670,7 @@ pub struct Ownership {
 /// A member's current session's owner (SPEC §15.4).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OwnerStatus {
-    pub owner: DriverId,
+    pub owner: SessionOwner,
     pub owner_attached: bool,
 }
 

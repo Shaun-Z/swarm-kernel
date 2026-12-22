@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use serde_json::{Map, Value, json};
 use swarm_kernel_core::availability::Hold;
-use swarm_kernel_core::binding::{DedupDomain, DeliveryDomain, LeaseSession};
+use swarm_kernel_core::binding::{DedupDomain, DeliveryDomain, LeaseSession, SessionOwner};
 use swarm_kernel_core::delivery::{DeliveryState, DeliveryStatus};
 use swarm_kernel_core::ids::{
     BindingKind, DeliveryId, DriverId, Epoch, Handle, MessageId, NodeId, ObserverId, OperatorId,
@@ -455,7 +455,8 @@ impl<S: FixtureStore> Harness<S> {
                 .ok_or("fixture operation params")?;
             let request_digest =
                 swarm_kernel_proto::canonical::request_digest_bytes(method.as_str(), &params).ok();
-            let typed = envelope::parse_params(method, params).map_err(|e| e.to_string())?;
+            let typed =
+                envelope::parse_params_as(by.role(), method, params).map_err(|e| e.to_string())?;
             let digest = operation_digest(&typed).ok_or("method takes no operation_id")?;
             store.seed_operation(OperationRecord {
                 key: OperationKey {
@@ -489,7 +490,7 @@ impl<S: FixtureStore> Harness<S> {
                 },
                 member: parse(member)?,
                 epoch: Epoch::new(uint(s, "epoch")?).map_err(|_| "epoch")?,
-                driver,
+                owner: SessionOwner::Driver(driver),
                 // A `(kind, handle)` is one current session's binding per owner (SPEC
                 // §15.4): by default each member gets its own handle.
                 binding: match s.get("binding") {
@@ -662,7 +663,7 @@ impl<S: FixtureStore> Harness<S> {
             let caller = h
                 .principals
                 .values()
-                .find(|c| c.driver_id() == Some(s.driver))
+                .find(|c| c.driver_id().is_some() && c.driver_id() == s.owner.driver())
                 .cloned()
                 .ok_or("fixture occupancy: no driver")?;
             let params = json!({"sessions": [{"session": {"session_id": id.to_string(),
@@ -712,7 +713,7 @@ impl<S: FixtureStore> Harness<S> {
         .ok_or(format!("{member} has no session"))?;
         self.principals
             .values()
-            .find(|c| c.driver_id() == Some(s.driver))
+            .find(|c| c.driver_id().is_some() && c.driver_id() == s.owner.driver())
             .cloned()
             .ok_or_else(|| format!("no principal bound {member}"))
     }

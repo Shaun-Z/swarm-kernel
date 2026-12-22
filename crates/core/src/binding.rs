@@ -48,6 +48,29 @@ impl Binding {
     }
 }
 
+/// The stored bytes of a pull-only session's binding: the canonical JSON of
+/// [`Binding::pull_only`] (`{"kind":"none","handle":<session_id>}`). The store
+/// checks the owner invariant on these bytes without a JSON parser; the server
+/// writes exactly this encoding (pinned by its test).
+pub fn pull_only_binding_bytes(session: &SessionId) -> Vec<u8> {
+    format!("{{\"kind\":\"none\",\"handle\":\"{session}\"}}").into_bytes()
+}
+
+/// The owner invariant on stored bytes (Lead #330 Q4): an operator owns exactly the
+/// pull-only sessions, whose binding is [`pull_only_binding_bytes`].
+pub fn owner_fits_bytes(owner: &SessionOwner, session: &SessionId, binding: &[u8]) -> bool {
+    match owner {
+        SessionOwner::Operator(_) => binding == pull_only_binding_bytes(session).as_slice(),
+        SessionOwner::Driver(_) => !binding_bytes_pull_only(binding),
+    }
+}
+
+/// Whether stored binding bytes name the kind `none`. Bindings are written as
+/// canonical JSON with `kind` first.
+pub fn binding_bytes_pull_only(bytes: &[u8]) -> bool {
+    bytes.starts_with(br#"{"kind":"none","#)
+}
+
 /// The `binding_kind` of a `create` or `reset` built from 0.3 input that names no
 /// kind: a 0.3 `member.spawn` or `member.approve`, a plan `create` entry without
 /// `binding_kind`, the extension's intents, and a 0.3 `driver.attach`. 0.3 has only
@@ -110,8 +133,11 @@ impl std::fmt::Display for SessionEndReason {
 }
 
 /// Who owns a session (SPEC §15.4 "Ownership"): the driver principal that bound it,
-/// or the operator that opened a pull-only session.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+/// or the operator that opened a pull-only session. An operator owns exactly the
+/// pull-only sessions (`binding_kind` `none`, Lead #330 Q4): [`Self::fits`] holds
+/// for every stored session. Driver ownership checks match only
+/// [`SessionOwner::Driver`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum SessionOwner {
     Driver(DriverId),
     Operator(OperatorId),
@@ -122,6 +148,41 @@ impl SessionOwner {
         match self {
             SessionOwner::Driver(d) => Some(*d),
             SessionOwner::Operator(_) => None,
+        }
+    }
+
+    /// Whether `driver` owns the session.
+    pub fn is_driver(&self, driver: DriverId) -> bool {
+        self.driver() == Some(driver)
+    }
+
+    pub fn principal(&self) -> crate::traits::PrincipalRef {
+        match self {
+            SessionOwner::Driver(d) => crate::traits::PrincipalRef::Driver(*d),
+            SessionOwner::Operator(o) => crate::traits::PrincipalRef::Operator(*o),
+        }
+    }
+
+    /// The invariant: an operator owner implies kind `none`, and kind `none`
+    /// implies an operator owner.
+    pub fn fits(&self, binding: &Binding) -> bool {
+        matches!(self, SessionOwner::Operator(_)) == binding.is_pull_only()
+    }
+
+    /// Parses a stored owner (`drv_…` or `op_…`).
+    pub fn parse(text: &str) -> Option<Self> {
+        if let Ok(d) = text.parse::<DriverId>() {
+            return Some(SessionOwner::Driver(d));
+        }
+        text.parse::<OperatorId>().ok().map(SessionOwner::Operator)
+    }
+}
+
+impl std::fmt::Display for SessionOwner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SessionOwner::Driver(id) => id.fmt(f),
+            SessionOwner::Operator(id) => id.fmt(f),
         }
     }
 }

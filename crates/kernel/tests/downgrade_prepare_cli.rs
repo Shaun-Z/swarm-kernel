@@ -101,7 +101,7 @@ mod tests {
                 "mode_revision": 3, "lineage_revision": 5, "placement_revision": 7,
                 "driver_epoch": 11,
                 "registration": {"project_ref": "p", "workspace_ref": "w",
-                    "team_title": "Core \u{1b}[31mteam"}}},
+                    "team_title": "Core \u{1b}[31mteam\u{9b}\u{202e}"}}},
             "principals": {
                 "operator": {"kind": "operator", "id": OP, "scopes": [SWARM]},
                 "next": {"kind": "operator", "id": NEXT, "scopes": []},
@@ -423,9 +423,9 @@ mod tests {
             assert!(!all.contains(secret), "{secret}: {all}");
         }
         // The title is free text: its escape sequence stays text.
-        assert!(!all.contains('\u{1b}'));
+        assert!(!all.contains(['\u{1b}', '\u{9b}', '\u{202e}']));
         assert!(
-            out.stderr.contains("Core \\u001b[31mteam"),
+            out.stderr.contains("Core \\u001b[31mteam\\u{9b}\\u{202e}"),
             "{}",
             out.stderr
         );
