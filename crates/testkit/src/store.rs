@@ -1840,7 +1840,7 @@ impl PrincipalStore for MemoryStore {
                 commit_lifecycle_in(t, w)?;
             }
             while let Some(swarm) = swarms.pop_first() {
-                settle_credentials(t, &swarm, at)?;
+                settle_revoked_credentials(t, &swarm, at);
             }
             if drivers.iter().any(|d| !open_sessions_in(t, d).is_empty()) {
                 return Err(StoreError::Conflict);
@@ -2657,45 +2657,77 @@ fn issuer_live(t: &Tables, issuer: &PrincipalRef) -> bool {
 
 /// The memory twin of the SQLite `credential::settle_in` (SPEC §15.3).
 fn settle_credentials(t: &mut Tables, swarm: &SwarmId, at: WallMs) -> Result<(), StoreError> {
-    let live: Vec<Credential> = t
-        .credentials
-        .values()
-        .filter(|(c, _)| c.swarm == *swarm && c.state == CredentialState::Live)
-        .map(|(c, _)| c.clone())
-        .collect();
-    if live.is_empty() {
-        return Ok(());
-    }
-    let configured: BTreeSet<String> = match t.policies.get(swarm) {
-        None => BTreeSet::new(),
-        Some(p) => serde_json::from_slice::<serde_json::Value>(&p.policy)
-            .map_err(|_| StoreError::Corrupt)?
-            .get("members")
-            .and_then(serde_json::Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(|m| m.get("member_id")?.as_str().map(str::to_owned))
-            .collect(),
+    let configured: Option<BTreeSet<String>> = match t.policies.get(swarm) {
+        _ if live_credentials(t, swarm).is_empty() => return Ok(()),
+        None => None,
+        Some(p) => Some(
+            serde_json::from_slice::<serde_json::Value>(&p.policy)
+                .map_err(|_| StoreError::Corrupt)?
+                .get("members")
+                .and_then(serde_json::Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|m| m.get("member_id")?.as_str().map(str::to_owned))
+                .collect(),
+        ),
     };
     let kernel = t
         .authority
         .get(swarm)
         .is_some_and(AuthorityRecord::is_kernel);
-    let mut counts: BTreeMap<&'static str, u64> = BTreeMap::new();
-    for c in live {
-        let member = configured.contains(c.member.as_str())
+    settle_by(t, swarm, at, |t, c| {
+        let member = configured
+            .as_ref()
+            .is_some_and(|m| m.contains(c.member.as_str()))
             || t.lineage.values().any(|m| {
                 m.swarm == *swarm && m.member_id == c.member && m.owns_epoch(c.epoch.get())
             });
-        let cause = if !kernel {
-            EndCause::AuthorityLeft
+        if !kernel {
+            Some(EndCause::AuthorityLeft)
         } else if !issuer_live(t, &c.issued_by) {
-            EndCause::IssuerRevoked
+            Some(EndCause::IssuerRevoked)
         } else if !member {
-            EndCause::MemberEnded
-        } else if !session_current_t(t, &c.swarm, &c.session, c.epoch) {
-            EndCause::SessionEnded
+            Some(EndCause::MemberEnded)
         } else {
+            session_ended(t, c)
+        }
+    });
+    Ok(())
+}
+
+/// The memory twin of the SQLite `credential::settle_revoked_in`: only what a
+/// revocation can end, without the policy, the authority or the lineage.
+fn settle_revoked_credentials(t: &mut Tables, swarm: &SwarmId, at: WallMs) {
+    settle_by(t, swarm, at, |t, c| {
+        if issuer_live(t, &c.issued_by) {
+            session_ended(t, c)
+        } else {
+            Some(EndCause::IssuerRevoked)
+        }
+    });
+}
+
+fn session_ended(t: &Tables, c: &Credential) -> Option<EndCause> {
+    (!session_current_t(t, &c.swarm, &c.session, c.epoch)).then_some(EndCause::SessionEnded)
+}
+
+fn live_credentials(t: &Tables, swarm: &SwarmId) -> Vec<Credential> {
+    t.credentials
+        .values()
+        .filter(|(c, _)| c.swarm == *swarm && c.state == CredentialState::Live)
+        .map(|(c, _)| c.clone())
+        .collect()
+}
+
+fn settle_by(
+    t: &mut Tables,
+    swarm: &SwarmId,
+    at: WallMs,
+    cause_of: impl Fn(&Tables, &Credential) -> Option<EndCause>,
+) {
+    let mut counts: BTreeMap<&'static str, u64> = BTreeMap::new();
+    for c in live_credentials(t, swarm) {
+        let Some(cause) = cause_of(t, &c) else {
             continue;
         };
         let (state, name) = if c.expired_at(at) {
@@ -2712,7 +2744,6 @@ fn settle_credentials(t: &mut Tables, swarm: &SwarmId, at: WallMs) -> Result<(),
     if let Some(event) = ended_event(&counts) {
         credential_audit(t, at, *swarm, event);
     }
-    Ok(())
 }
 
 fn credential_usable(t: &Tables, id: &CredentialId) -> bool {
