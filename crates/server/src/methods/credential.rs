@@ -4,7 +4,7 @@
 //! random source, hashed for the store, and never written to the operation store,
 //! the audit log, a note or an error.
 
-use swarm_kernel_core::authz::{Decision, ceiling_delegable};
+use swarm_kernel_core::authz::{Decision, ceiling_delegable, effective_grants};
 use swarm_kernel_core::credential::{
     Credential, CredentialState, DEAD_RETENTION_MS, NewCredential, Revoke, TTL_DEFAULT_MS,
 };
@@ -15,17 +15,17 @@ use swarm_kernel_core::traits::{MonoMs, PrincipalRef, SessionRecord, StoreError,
 use swarm_kernel_proto::b64;
 use swarm_kernel_proto::credential::{
     SessionCredentialIssueParams, SessionCredentialIssueResult, SessionCredentialRevokeParams,
-    SessionCredentialRevokeResult, Withheld,
+    SessionCredentialRevokeResult, SessionInfoResult, Withheld,
 };
 use swarm_kernel_proto::envelope::{Method, Params};
-use swarm_kernel_proto::text::{Str, Uint53};
-use swarm_kernel_proto::wire::{GrantWire, SessionRef, grant_to_core};
+use swarm_kernel_proto::text::{Positive, Str, Uint53};
+use swarm_kernel_proto::wire::{GrantWire, SessionRef, grant_from_core, grant_to_core};
 
 use super::Outcome;
 use super::page::{ENVELOPE, encoded_len};
 use crate::auth::token_hash;
 use crate::caller::Caller;
-use crate::members::Members;
+use crate::members::{Members, lineage_grants};
 use crate::service::{Service, Store, audit, invalid, not_found, to_object};
 
 fn refused(reason: Reason) -> KernelError {
@@ -318,6 +318,117 @@ impl<S: Store> Service<S> {
         } else {
             Err(not_found())
         }
+    }
+}
+
+/// What a session principal acts as: its own credential, read in this request.
+pub(super) struct OwnCredential {
+    pub credential_id: CredentialId,
+    pub swarm: SwarmId,
+    pub member: MemberId,
+    pub session: SessionRef,
+    /// `None` follows the member's grants (SPEC §15.7).
+    pub ceiling: Option<Vec<Grant>>,
+    ceiling_wire: Option<Vec<GrantWire>>,
+    expires_at: WallMs,
+}
+
+/// `session.info` `effective` entries at most (`credential.json`).
+const MAX_EFFECTIVE_ENTRIES: usize = 32;
+
+impl<S: Store> Service<S> {
+    /// The credential behind a session principal's request. [`Self::session_live`]
+    /// ran before it; whatever cannot be read consistently now is `unauthenticated`,
+    /// never a partial answer (SPEC §15.3).
+    pub(super) fn own_credential(&self, caller: &Caller) -> Result<OwnCredential, KernelError> {
+        let id = caller.credential_id().ok_or(KernelError::Forbidden)?;
+        self.read_own_credential(caller, &id)
+            .ok()
+            .flatten()
+            .ok_or(KernelError::Unauthenticated)
+    }
+
+    fn read_own_credential(
+        &self,
+        caller: &Caller,
+        id: &CredentialId,
+    ) -> Result<Option<OwnCredential>, KernelError> {
+        let Some(c) = self.store.credential(id)? else {
+            return Ok(None);
+        };
+        if c.state != CredentialState::Live || !caller.scopes.contains(&c.swarm) {
+            return Ok(None);
+        }
+        let ceiling = c.ceiling.as_deref().map(lineage_grants).transpose()?;
+        let ceiling_wire = c
+            .ceiling
+            .as_deref()
+            .map(serde_json::from_slice)
+            .transpose()
+            .map_err(|_| KernelError::CorruptStore)?;
+        Ok(Some(OwnCredential {
+            credential_id: c.credential_id,
+            swarm: c.swarm,
+            member: c.member,
+            session: SessionRef {
+                session_id: Str(c.session),
+                epoch: Positive::try_from(c.epoch.get()).map_err(|_| KernelError::CorruptStore)?,
+            },
+            ceiling,
+            ceiling_wire,
+            expires_at: c.expires_at,
+        }))
+    }
+
+    /// `session.info` (SPEC §15.3): who the credential acts as and what applies now.
+    pub(crate) fn session_info(&mut self, caller: &Caller) -> Outcome {
+        let own = self.own_credential(caller)?;
+        let record = self.kernel_record(&own.swarm)?;
+        let members = self.members(&own.swarm)?.ok_or_else(not_found)?;
+        let live = self.live(&own.swarm)?;
+        let grants = effective_grants(
+            &members.effective(),
+            &live,
+            &own.member,
+            own.ceiling.as_deref(),
+        );
+        let effective = match grants {
+            Ok(None) => None,
+            Ok(Some(grants)) => Some(
+                grants
+                    .iter()
+                    .map(grant_from_core)
+                    .collect::<Option<Vec<_>>>()
+                    .ok_or(KernelError::Internal)?,
+            ),
+            // A link of the chain is not live: every action is refused now.
+            Err(_) => Some(Vec::new()),
+        };
+        if effective
+            .as_ref()
+            .is_some_and(|e| e.len() > MAX_EFFECTIVE_ENTRIES)
+        {
+            // Never truncated silently.
+            self.notes.push(format!(
+                "session.info {}: more than {MAX_EFFECTIVE_ENTRIES} effective entries",
+                own.credential_id
+            ));
+            return Err(KernelError::Internal);
+        }
+        let now = self.now();
+        let policy_revision = self.store.policy(&own.swarm)?.map_or(0, |r| r.revision);
+        let result = to_object(&SessionInfoResult {
+            swarm_id: Str(own.swarm),
+            member_id: Str(own.member),
+            session: own.session,
+            credential_id: Str(own.credential_id),
+            expires_at_ms: Uint53::try_from(own.expires_at.0)
+                .map_err(|_| KernelError::CorruptStore)?,
+            ceiling: own.ceiling_wire,
+            effective,
+            as_of: self.as_of(&record, policy_revision, now)?,
+        })?;
+        Ok((result, Vec::new()))
     }
 }
 

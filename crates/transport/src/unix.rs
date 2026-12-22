@@ -992,7 +992,7 @@ async fn reader(
 /// receives `event` (SPEC §7.1, §9, §14.1). A connection below the event's
 /// `min_version` (0.3 for an event about a `kernel` Swarm, set by the service)
 /// never does. Otherwise `delivery.available` goes to the driver's connections,
-/// and `message.state` to the driver that attested the sender and to operators
+/// and `message.state` to the driver that attested the sender, if one did, and to operators
 /// that see the Swarm (`sees_swarm`); observers receive no events (SPEC §13.2).
 /// `lifecycle.available` names its one connection and is routed by the caller.
 fn receives(
@@ -1014,7 +1014,7 @@ fn receives(
         } => {
             version >= *min_version
                 && match caller.principal {
-                    PrincipalRef::Driver(d) => d == *driver,
+                    PrincipalRef::Driver(d) => Some(d) == *driver,
                     PrincipalRef::Operator(_) => sees_swarm(caller, swarm),
                     // Session principals get no delivery events before
                     // the pull-only inbox (H1-5); they read with message.get/list.
@@ -1125,7 +1125,7 @@ mod tests {
         fn state(min_version: Version) -> Event {
             Event::MessageState {
                 swarm: swarm(),
-                driver: driver(),
+                driver: Some(driver()),
                 params: serde_json::from_value(serde_json::json!({
                     "message_id": {"swarm_id": swarm().to_string(),
                         "origin_node": "node_0123456789ABCDEFGHJKMNPQRS", "origin_seq": 1},
@@ -1329,7 +1329,7 @@ mod tests {
                     },
                     Event::MessageState {
                         swarm: SWARM.parse().unwrap(),
-                        driver,
+                        driver: Some(driver),
                         params,
                         min_version: Version::V0_3,
                     },

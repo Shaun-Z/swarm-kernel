@@ -5,10 +5,14 @@
 
 use serde::{Deserialize, Serialize};
 use swarm_kernel_core::credential::{TTL_MAX_MS, TTL_MIN_MS};
-use swarm_kernel_core::ids::{CredentialId, OperationId, SwarmId};
+use swarm_kernel_core::ids::{
+    CredentialId, IdempotencyKey, MemberId, OperationId, SwarmId, ThreadId,
+};
 
-use crate::text::{Str, Uint53, present};
-use crate::wire::{GrantWire, Limits, SessionRef};
+use crate::authority::{CheckPurpose, CheckedCapability};
+use crate::lifecycle::AsOf;
+use crate::text::{Body, ScopeEntry, Str, Summary, ThreadTitle, Uint53, present};
+use crate::wire::{GrantWire, Limits, MessageIdWire, MessageSendParams, SessionRef, Tag};
 
 /// At most this many entries in a ceiling (`credential.json` `ceiling.maxItems`).
 pub const MAX_CEILING: usize = 32;
@@ -129,4 +133,102 @@ impl Limits for SessionCredentialRevokeParams {
 #[serde(deny_unknown_fields)]
 pub struct SessionCredentialRevokeResult {
     pub revoked: Vec<Str<CredentialId>>,
+}
+
+/// `message.send.params_session` (`message.json`): the sender and the Swarm are the
+/// credential's, so neither `from` nor `swarm_id` is accepted (SPEC §15.3).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionMessageSendParams {
+    pub to: Str<MemberId>,
+    pub thread_id: Str<ThreadId>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub thread_title: Option<ThreadTitle>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub reply_to: Option<MessageIdWire>,
+    pub summary: Summary,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub tag: Option<Tag>,
+    pub body: Body,
+    pub idempotency_key: Str<IdempotencyKey>,
+}
+
+impl SessionMessageSendParams {
+    /// The same request with the credential's Swarm and session filled in.
+    pub fn into_send(self, swarm: SwarmId, from: SessionRef) -> MessageSendParams {
+        MessageSendParams {
+            swarm_id: Str(swarm),
+            from,
+            to: self.to,
+            thread_id: self.thread_id,
+            thread_title: self.thread_title,
+            reply_to: self.reply_to,
+            summary: self.summary,
+            tag: self.tag,
+            body: self.body,
+            idempotency_key: self.idempotency_key,
+        }
+    }
+}
+
+/// `capability.check.params_session`: the actor and the Swarm are the credential's.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionCapabilityCheckParams {
+    pub capability: Str<CheckedCapability>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub scope: Option<ScopeEntry>,
+    pub purpose: Str<CheckPurpose>,
+}
+
+impl Limits for SessionCapabilityCheckParams {
+    /// The two 0.3 names that only format 1 has are not in this schema, and their
+    /// rules know no ceiling.
+    fn within_limits(&self) -> bool {
+        !matches!(
+            self.capability.0,
+            CheckedCapability::SwarmPropose | CheckedCapability::PaseoRead
+        )
+    }
+}
+
+/// `session.info.result`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionInfoResult {
+    pub swarm_id: Str<SwarmId>,
+    pub member_id: Str<MemberId>,
+    pub session: SessionRef,
+    pub credential_id: Str<CredentialId>,
+    pub expires_at_ms: Uint53,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub ceiling: Option<Vec<GrantWire>>,
+    /// The grants that apply now; absent = the default rules (SPEC §15.7).
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub effective: Option<Vec<GrantWire>>,
+    pub as_of: AsOf,
 }

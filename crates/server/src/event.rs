@@ -28,10 +28,12 @@ pub enum Event {
         connection: crate::caller::ConnectionId,
     },
     /// To operator connections scoped to `swarm`, and to `driver`, the driver that
-    /// attested the sender, negotiated at `min_version` or above.
+    /// attested the sender, negotiated at `min_version` or above. `None` for a
+    /// message sent with a session credential: no driver attested it, and it goes to
+    /// operators only, at every later state change too (SPEC §7.1).
     MessageState {
         swarm: SwarmId,
-        driver: DriverId,
+        driver: Option<DriverId>,
         params: MessageStateParams,
         min_version: Version,
     },

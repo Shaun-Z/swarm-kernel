@@ -1071,7 +1071,7 @@ fn events_scoping<S: FixtureStore>(v: &Vector) -> R {
         .events
         .iter()
         .filter_map(|e| match e {
-            Event::MessageState { driver, .. } => Some(*driver),
+            Event::MessageState { driver, .. } => *driver,
             Event::DeliveryAvailable { .. } | Event::LifecycleAvailable { .. } => None,
         })
         .collect();

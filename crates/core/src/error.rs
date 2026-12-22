@@ -402,7 +402,7 @@ mod tests {
     fn reasons_round_trip_and_map_to_their_code() {
         for r in Reason::ALL {
             assert_eq!(Reason::parse(r.as_str()), Some(r));
-            // `credential_limit` is the one reason under `busy` (SPEC §15.3 check 9).
+            // `credential_limit` is the one reason under `busy` (SPEC §15.11).
             let expected = match r {
                 Reason::CredentialLimit => r.code() == ErrorCode::Busy,
                 _ => matches!(

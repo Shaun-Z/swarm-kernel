@@ -455,7 +455,8 @@ impl<S: FixtureStore> Harness<S> {
                 .ok_or("fixture operation params")?;
             let request_digest =
                 swarm_kernel_proto::canonical::request_digest_bytes(method.as_str(), &params).ok();
-            let typed = envelope::parse_params(method, params).map_err(|e| e.to_string())?;
+            let typed =
+                envelope::parse_params_as(by.role(), method, params).map_err(|e| e.to_string())?;
             let digest = operation_digest(&typed).ok_or("method takes no operation_id")?;
             store.seed_operation(OperationRecord {
                 key: OperationKey {

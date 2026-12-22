@@ -159,6 +159,31 @@ impl Grant {
         }
     }
 
+    /// The same capability with `scope` (`None` = unscoped). A capability without
+    /// scopes ignores it, and a value that is no member ID is left out of
+    /// `team.message`.
+    pub fn scoped(&self, scope: Option<Vec<String>>) -> Grant {
+        match self {
+            Grant::TeamMessage { .. } => Grant::TeamMessage {
+                scope: scope.map_or(MessageScope::Any, |s| {
+                    MessageScope::Members(
+                        s.iter().filter_map(|m| MemberId::parse(m).ok()).collect(),
+                    )
+                }),
+            },
+            Grant::FilesRead { .. } => Grant::FilesRead { scope },
+            Grant::FilesWrite { .. } => Grant::FilesWrite { scope },
+            Grant::WebFetch { .. } => Grant::WebFetch { scope },
+            Grant::Extension { capability, .. } => Grant::Extension {
+                capability: capability.clone(),
+                scope,
+            },
+            Grant::SwarmSpawn | Grant::SwarmTerminate | Grant::Shell | Grant::WebSearch => {
+                self.clone()
+            }
+        }
+    }
+
     /// An unscoped grant of a core capability name; `None` for any other name.
     pub fn unscoped_core(kind: &str) -> Option<Grant> {
         Some(match kind {

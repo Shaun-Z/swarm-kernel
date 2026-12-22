@@ -619,6 +619,18 @@ fn unique<T: Ord>(items: &[T]) -> bool {
 /// the extension capabilities `paseo:read` and `paseo:swarm.propose` (SPEC §15.12),
 /// with `paseo.read`'s tool names as scope strings. Whether the grant belongs to a
 /// policy's format is [`GrantWire::in_format`].
+/// The wire form of a core grant, in the 0.4 names (`policy.json` `grant_v0_4`).
+/// `None` only for a value no committed policy can hold.
+pub fn grant_from_core(grant: &Grant) -> Option<GrantWire> {
+    let kind = grant.kind();
+    let wire = match grant.scope_values() {
+        Some(scope) => serde_json::json!({"capability": kind, "scope": scope}),
+        None if kind == "team.message" => serde_json::json!({"capability": kind, "scope": "*"}),
+        None => serde_json::json!({"capability": kind}),
+    };
+    serde_json::from_value(wire).ok()
+}
+
 pub fn grant_to_core(grant: &GrantWire) -> Result<Grant, PolicyWireError> {
     let strings = |scope: &Option<Vec<ScopeText>>| -> Result<Option<Vec<String>>, PolicyWireError> {
         match scope {

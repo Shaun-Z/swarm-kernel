@@ -309,7 +309,7 @@ Sent after (re)connecting. For each delivery whose `lease_epoch` is current and 
 **Events**
 
 - `delivery.available` goes to every authenticated driver whose swarms gained leasable work. At most one is sent per driver per 100 ms.
-- `message.state` goes to operator connections scoped to the swarm and to the driver that attested the sender. It is emitted after every committed state change, on a best-effort basis (§9).
+- `message.state` goes to operator connections scoped to the swarm and to the driver that attested the sender. A message sent with a session credential (§15.3) has no such driver: its events go to operators only, at every state change, never to the driver that owns the sender's session, the issuer or the recipient's driver. It is emitted after every committed state change, on a best-effort basis (§9).
 
 ## 8. Delivery state machine
 
@@ -356,7 +356,7 @@ Retention rules, when a retention period is configured:
 | Event | Recipient | Params |
 |-------|-----------|--------|
 | `delivery.available` | driver | Hint that `driver.lease` has work; carries no message data |
-| `message.state` | operator, the sender's driver | `{message_id, delivery_id, state, outcome_unknown}` (all required; schema `events.json`) |
+| `message.state` | operator, the driver that attested the sender (none for a message sent with a session credential, §7.1) | `{message_id, delivery_id, state, outcome_unknown}` (all required; schema `events.json`) |
 
 Events are hints, not a reliable channel. The kernel emits them only after the change is committed, never before, but an event can be lost: the connection may drop, or the kernel may fail between the commit and the send. 0.1 has no event replay. The ledger is the source of truth: a client that needs the current state reads it (`message.get`, `message.list`, `driver.lease`, `driver.reconcile`), and MUST do so after (re)connecting. A driver MUST also poll `driver.lease` periodically instead of relying on `delivery.available`.
 
@@ -1406,16 +1406,16 @@ The kernel checks every row at each request from a session principal, and at eac
 
 **Presentation.** A session principal connects like every other principal (§5): `hello` with `role: "session"`, then `auth {token}`. Result: `{principal: {kind: "session", id: <credential_id>, swarm_id, member_id, session}, scopes: [swarm_id]}`. A credential may hold at most 4 authenticated connections at a time; more are closed after `auth` with `busy`. Session principals together may hold at most the authenticated connection cap (§8, default 64) minus 16. The 16 are reserved for `operator`, `driver` and `observer` principals, so credentials can never lock the operator or a driver out. A session connection beyond either limit is closed after `auth` with `busy`.
 
-**What a session principal may call** (`credential.json` `x-methods`; everything else gets `forbidden`). **A session principal acts only in its own Swarm:** in every method below that takes `swarm_id`, a value other than the credential's Swarm gets `not_found`, as an out-of-scope Swarm does. This is checked before any budget, rate or evaluation, and the request consumes and records nothing.
+**What a session principal may call** (`credential.json` `x-methods`; everything else gets `forbidden`). **A session principal acts only in its own Swarm.** `message.send` and `capability.check` take no `swarm_id` from it: the Swarm is the credential's, and a `swarm_id` gets `invalid_params`. In `message.list` (`swarm_id`) and `message.get` (the Swarm of `message_id`), a Swarm other than the credential's gets `not_found`, as an out-of-scope Swarm does. Both are checked before any budget, rate or evaluation, and the request consumes and records nothing.
 
 | Method | Rule |
 |---|---|
-| `message.send` | `from` is not accepted (`invalid_params`): the sender is the credential's session. Checks as §7.1 and §14.3, with the member's effective grants narrowed by `ceiling`. The stored message records `sender_auth: "session"` and the `credential_id`. **`reply_to` (R3, #104 item 3)** uses exactly the visibility of the session's `message.get` (§15.9 "History is not pending delivery"): an inbound message whose delivery was never exposed or acknowledged is not visible, so naming it gets `not_found`, the same as an unknown or pruned ID (§7.1 rule 4) |
+| `message.send` | Neither `from` nor `swarm_id` is accepted (`invalid_params`): the sender is the credential's session, in the credential's Swarm. Checks as §7.1 and §14.3, with the member's effective grants narrowed by `ceiling`. The stored message records `sender_auth: "session"` and the `credential_id`. **`reply_to` (R3, #104 item 3)** uses exactly the visibility of the session's `message.get` (§15.9 "History is not pending delivery"): an inbound message whose delivery was never exposed or acknowledged is not visible, so naming it gets `not_found`, the same as an unknown or pruned ID (§7.1 rule 4) |
 | `message.get`, `message.list` | `viewer` is not accepted (`invalid_params`): the viewer is the credential's member (§7.1 read rules). The visible messages are exactly those the member sent or received |
 | `message.inbox` | §15.9 |
 | `message.ack` | §15.9 |
 | `session.info` | No params. Result: `{swarm_id, member_id, session, credential_id, expires_at_ms, ceiling?, effective: <the grants that apply now>, as_of}` |
-| `capability.check` | Params `swarm_id`, `capability`, `scope?`, `purpose` (required; opaque, 1–64 bytes, §15.6). `actor`, `from` or `viewer` gets `invalid_params`: the actor is the credential's session, and the ceiling applies. The §14.11 budget is kept per (member, Swarm), shared by every credential of the member, so revoking and issuing again never refreshes it. The audit record names the `credential_id` |
+| `capability.check` | Params `capability`, `scope?`, `purpose` (required; opaque, 1–64 bytes, §15.6). `swarm_id`, `actor`, `from` or `viewer` gets `invalid_params`: the actor is the credential's session, and the ceiling applies. The §14.11 budget is kept per (member, Swarm), shared by every credential of the member, so revoking and issuing again never refreshes it. The audit record names the `credential_id` |
 
 A session principal never binds, leases, reports, spawns, terminates, resolves or reads another member's messages.
 

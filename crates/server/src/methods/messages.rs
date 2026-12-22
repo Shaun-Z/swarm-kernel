@@ -1,11 +1,15 @@
 //! `message.send`, `message.get`, `message.list` (SPEC §7.1, ADR 034151 §7).
 
-use swarm_kernel_core::authz::{Action, Decision, DenyReason, authorize};
+use swarm_kernel_core::authz::{Action, Decision, DenyReason, authorize_with_ceiling};
 use swarm_kernel_core::availability::Deadline;
 use swarm_kernel_core::error::KernelError;
 use swarm_kernel_core::fingerprint::{SendFields, send_fingerprint};
 use swarm_kernel_core::ids::{DeliveryId, MemberId, SwarmId};
-use swarm_kernel_core::traits::{Admission, AdmitOutcome, StoredMessage, WallMs};
+use swarm_kernel_core::policy::Grant;
+use swarm_kernel_core::traits::{
+    Admission, AdmitOutcome, DeliveryRecord, PrincipalRef, StoredMessage, WallMs,
+};
+use swarm_kernel_proto::credential::SessionMessageSendParams;
 use swarm_kernel_proto::text::Str;
 use swarm_kernel_proto::wire::{
     AdmittedState, MessageGetParams, MessageGetResult, MessageIdWire, MessageListParams,
@@ -13,22 +17,33 @@ use swarm_kernel_proto::wire::{
 };
 
 use super::Outcome;
+use super::authority::SESSION_VIEWER;
 use super::availability::recipient_availability;
 
 /// Bytes reserved for `"as_of":{…}` in a 0.3 `message.list` page: six uint53
 /// fields with their names encode in under 260 bytes.
 pub(super) const AS_OF_RESERVE: usize = 320;
 use crate::caller::Caller;
-use crate::content::{StoredContent, record};
+use crate::content::{SenderAuth, StoredContent, record};
 use crate::cursor;
 use crate::members::Members;
 use crate::service::{Live, Service, Store, invalid, not_found, to_object};
 
 /// Who reads: an operator sees every message of its swarms; a member sees what it
-/// sent or received (ADR 034151 §7).
+/// sent or received (ADR 034151 §7). A session credential sees what its member sent,
+/// and what it received once that was exposed to it (SPEC §15.9 "History is not
+/// pending delivery").
 enum Viewer {
     Operator,
     Member(MemberId),
+    Session(MemberId),
+}
+
+/// Whether the delivery was ever handed towards its recipient: a driver leased it.
+/// The one rule for a session's `message.get`, `message.list` and `reply_to` (Lead
+/// #349); the inbox's own mark joins it here (H1-5).
+fn exposed(d: &DeliveryRecord) -> bool {
+    d.lease_epoch > 0
 }
 
 impl Viewer {
@@ -38,7 +53,21 @@ impl Viewer {
             Viewer::Member(member) => {
                 m.delivery.sender == *member || m.delivery.recipient == *member
             }
+            Viewer::Session(member) => {
+                m.delivery.sender == *member
+                    || (m.delivery.recipient == *member && exposed(&m.delivery))
+            }
         }
+    }
+}
+
+/// The shape rule of `viewer` per role (SPEC §7.1, §15.3), before any lookup.
+fn viewer_shape(caller: &Caller, viewer: Option<&SessionRef>) -> Result<(), KernelError> {
+    match (caller.principal, viewer) {
+        (PrincipalRef::Driver(_), None) => Err(invalid("drivers must send viewer")),
+        (PrincipalRef::Driver(_), Some(_)) | (_, None) => Ok(()),
+        (PrincipalRef::Session(_), Some(_)) => Err(invalid(SESSION_VIEWER)),
+        (_, Some(_)) => Err(invalid("operators must not send viewer")),
     }
 }
 
@@ -49,11 +78,13 @@ const MS_PER_MINUTE: u64 = 60_000;
 /// the policy allows the pair, including the rule-4 topology exception. The one
 /// code path for `message.send` and `capability.check` `team.message` with a
 /// recipient scope (Lead ruling #1720), so a check never disagrees with the send.
+/// `ceiling` is a session credential's (SPEC §15.7); a driver's call has none.
 pub(crate) fn send_decision(
     members: &Members,
     live: &Live,
     sender: &MemberId,
     to: &MemberId,
+    ceiling: Option<&[Grant]>,
 ) -> Decision {
     if !members.reachable(to) {
         return Decision::Deny(DenyReason::UnknownTarget);
@@ -61,11 +92,12 @@ pub(crate) fn send_decision(
     if to == sender {
         return Decision::Deny(DenyReason::SelfTarget);
     }
-    authorize(
+    authorize_with_ceiling(
         &members.effective(),
         live,
         sender,
         Action::MessageSend { to },
+        ceiling,
     )
 }
 
@@ -76,6 +108,49 @@ impl<S: Store> Service<S> {
         let driver = caller.driver_id().ok_or(KernelError::Forbidden)?;
         // 1. The `from` session is current; its member is the sender.
         let sender = self.attested_session(caller, &swarm, &p.from)?.member;
+        let viewer = Viewer::Member(sender.clone());
+        self.admit_message(
+            caller,
+            &p,
+            sender,
+            SenderAuth::Driver(driver),
+            None,
+            &viewer,
+        )
+    }
+
+    /// `message.send` from a session principal (SPEC §15.3): the sender and the Swarm
+    /// are the credential's, and its ceiling narrows the member's grants.
+    pub(crate) fn session_message_send(
+        &mut self,
+        caller: &Caller,
+        p: SessionMessageSendParams,
+    ) -> Outcome {
+        let own = self.own_credential(caller)?;
+        let p = p.into_send(own.swarm, own.session);
+        let viewer = Viewer::Session(own.member.clone());
+        self.admit_message(
+            caller,
+            &p,
+            own.member,
+            SenderAuth::Session(own.credential_id),
+            own.ceiling.as_deref(),
+            &viewer,
+        )
+    }
+
+    /// Steps 2–6 of `message.send` for an authenticated `sender`, whoever vouched for
+    /// it. `viewer` decides which messages `reply_to` may cite.
+    fn admit_message(
+        &mut self,
+        caller: &Caller,
+        p: &MessageSendParams,
+        sender: MemberId,
+        auth: SenderAuth,
+        ceiling: Option<&[Grant]>,
+        viewer: &Viewer,
+    ) -> Outcome {
+        let swarm = p.swarm_id.0;
         // 2. `to` is a member and not the sender.
         let members = self.members(&swarm)?.ok_or_else(not_found)?;
         let policy = members.policy.clone();
@@ -84,7 +159,7 @@ impl<S: Store> Service<S> {
         // unreachable recipient is `not_found`, the sender itself
         // `invalid_params`, any other denial `forbidden`.
         let live = self.live(&swarm)?;
-        match send_decision(&members, &live, &sender, &to) {
+        match send_decision(&members, &live, &sender, &to, ceiling) {
             Decision::Allow => {}
             Decision::Deny(DenyReason::UnknownTarget) => return Err(not_found()),
             Decision::Deny(DenyReason::SelfTarget) => {
@@ -100,7 +175,7 @@ impl<S: Store> Service<S> {
                 let cited = self
                     .store
                     .message(&id)?
-                    .filter(|m| id.swarm == swarm && Viewer::Member(sender.clone()).sees(m))
+                    .filter(|m| id.swarm == swarm && viewer.sees(m))
                     .ok_or_else(not_found)?;
                 Some(cited.delivery.message_id)
             }
@@ -124,18 +199,10 @@ impl<S: Store> Service<S> {
         // Every admitted message must fit, as the single item of a `driver.lease`
         // result, in `max_frame` (SPEC §7.1): measure it with the longest values the
         // kernel adds.
-        if !self.fits_in_a_lease(&p, &to, &sender)? {
+        if !self.fits_in_a_lease(p, &to, &sender)? {
             return Err(invalid("the message is too large to be delivered"));
         }
-        let content = StoredContent {
-            thread_id: p.thread_id.clone(),
-            thread_title: p.thread_title.clone(),
-            reply_to: p.reply_to,
-            summary: p.summary.clone(),
-            tag: p.tag,
-            body: p.body.clone(),
-            attested_by: Str(driver),
-        };
+        let content = StoredContent::new(p, auth);
         // A recipient that cannot work: the message waits, and its time stands still
         // (SPEC §14.15).
         let mut deadline = Deadline {
@@ -263,31 +330,31 @@ impl<S: Store> Service<S> {
     }
 
     /// The viewer of a read request (SPEC §7.1 read rules): operators must not send
-    /// `viewer`; drivers must, naming a current session they bound in `swarm`.
+    /// `viewer`; drivers must, naming a current session they bound in `swarm`; a
+    /// session must not: it reads as its credential's member (§15.3).
     fn viewer(
         &mut self,
         caller: &Caller,
         swarm: &SwarmId,
         viewer: Option<&SessionRef>,
     ) -> Result<Viewer, KernelError> {
-        match (caller.driver_id(), viewer) {
-            (None, None) => Ok(Viewer::Operator),
-            (None, Some(_)) => Err(invalid("operators must not send viewer")),
-            (Some(_), None) => Err(invalid("drivers must send viewer")),
-            (Some(_), Some(v)) => Ok(Viewer::Member(
+        viewer_shape(caller, viewer)?;
+        match (caller.principal, viewer) {
+            (PrincipalRef::Operator(_), _) => Ok(Viewer::Operator),
+            (PrincipalRef::Driver(_), Some(v)) => Ok(Viewer::Member(
                 self.attested_session(caller, swarm, v)?.member,
             )),
+            (PrincipalRef::Session(_), _) => {
+                Ok(Viewer::Session(self.own_credential(caller)?.member))
+            }
+            _ => Err(KernelError::Forbidden),
         }
     }
 
     pub(crate) fn message_get(&mut self, caller: &Caller, p: MessageGetParams) -> Outcome {
         let id = p.message_id.to_core().ok_or_else(not_found)?;
         // Shape errors first, so they do not depend on what exists.
-        match (caller.driver_id(), &p.viewer) {
-            (None, Some(_)) => return Err(invalid("operators must not send viewer")),
-            (Some(_), None) => return Err(invalid("drivers must send viewer")),
-            _ => {}
-        }
+        viewer_shape(caller, p.viewer.as_ref())?;
         self.in_scope(caller, &id.swarm)?;
         let viewer = self.viewer(caller, &id.swarm, p.viewer.as_ref())?;
         let stored = self
@@ -314,11 +381,7 @@ impl<S: Store> Service<S> {
         if !p.limit_valid() {
             return Err(invalid("limit must be 1-200"));
         }
-        match (caller.driver_id(), &p.viewer) {
-            (None, Some(_)) => return Err(invalid("operators must not send viewer")),
-            (Some(_), None) => return Err(invalid("drivers must send viewer")),
-            _ => {}
-        }
+        viewer_shape(caller, p.viewer.as_ref())?;
         let swarm = p.swarm_id.0;
         let tag = cursor::tag(&caller.principal, &p)?;
         let after = p

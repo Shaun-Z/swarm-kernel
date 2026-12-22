@@ -41,7 +41,7 @@ use swarm_kernel_proto::wire::{OccupancyState, PolicyWire, SessionRef};
 
 use crate::caller::Caller;
 use crate::config::Config;
-use crate::content::{StoredContent, state_params};
+use crate::content::{SenderAuth, StoredContent, state_params};
 use crate::event::{Event, Reply};
 use crate::methods::page::{ENVELOPE, encoded_len};
 
@@ -234,9 +234,8 @@ pub struct Service<S: Store> {
     /// How the request being handled was authorized (SPEC §12.4), recorded with its
     /// operation.
     pub(crate) auth: Option<swarm_kernel_core::operator::Auth>,
-    /// `capability.check` budgets per (principal, Swarm) (SPEC §14.11).
-    pub(crate) check_budget:
-        crate::rate::Budget<(swarm_kernel_core::traits::PrincipalRef, SwarmId)>,
+    /// `capability.check` budgets (SPEC §14.11, §15.3).
+    pub(crate) check_budget: crate::rate::Budget<crate::rate::CheckKey>,
     /// `unavailable` reports per (Swarm, member) (SPEC §14.15).
     pub(crate) report_budget: crate::rate::Budget<(SwarmId, MemberId)>,
     /// The first timer pass checked the stored waits against the clock (SPEC §14.15).
@@ -540,6 +539,7 @@ impl<S: Store> Service<S> {
             Params::PolicyGet(p) => self.policy_get(caller, p),
             Params::SessionBind(p) => self.session_bind(caller, p),
             Params::MessageSend(p) => self.message_send(caller, *p),
+            Params::SessionMessageSend(p) => self.session_message_send(caller, *p),
             Params::MessageGet(p) => self.message_get(caller, p),
             Params::MessageList(p) => self.message_list(caller, p),
             Params::DriverLease(p) => self.driver_lease(caller, p),
@@ -585,6 +585,8 @@ impl<S: Store> Service<S> {
             Params::SwarmModeManifest(p) => self.swarm_mode_manifest(caller, p),
             Params::SwarmHandbackConsume(p) => self.swarm_handback_consume(caller, p),
             Params::CapabilityCheck(p) => self.capability_check(caller, p),
+            Params::SessionCapabilityCheck(p) => self.session_capability_check(caller, p),
+            Params::SessionInfo(_) => self.session_info(caller),
             Params::SwarmStatus(p) => self.swarm_status(caller, p),
         }
     }
@@ -950,7 +952,7 @@ impl<S: Store> Service<S> {
     }
 
     /// `message.state` for a delivery whose stored record is now `delivery`, sent to
-    /// the swarm's operators and the driver that attested the sender.
+    /// the swarm's operators and the driver that attested the sender, if one did.
     pub(crate) fn state_event(&self, delivery: &DeliveryRecord) -> Result<Event, KernelError> {
         let message = self
             .store
@@ -959,7 +961,10 @@ impl<S: Store> Service<S> {
         let content = StoredContent::decode(&message.content)?;
         Ok(Event::MessageState {
             swarm: delivery.message_id.swarm,
-            driver: content.attested_by.0,
+            driver: match content.sender_auth()? {
+                SenderAuth::Driver(d) => Some(d),
+                SenderAuth::Session(_) => None,
+            },
             params: state_params(delivery.message_id, delivery)?,
             min_version: self.event_floor(&delivery.message_id.swarm),
         })

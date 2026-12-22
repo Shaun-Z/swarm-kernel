@@ -83,10 +83,11 @@ pub enum Method {
     SessionEnd,
     SessionCredentialIssue,
     SessionCredentialRevoke,
+    SessionInfo,
 }
 
 impl Method {
-    pub const ALL: [Method; 54] = [
+    pub const ALL: [Method; 55] = [
         Method::Hello,
         Method::Auth,
         Method::PolicyCommit,
@@ -141,6 +142,7 @@ impl Method {
         Method::SessionEnd,
         Method::SessionCredentialIssue,
         Method::SessionCredentialRevoke,
+        Method::SessionInfo,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -189,6 +191,7 @@ impl Method {
             Method::SessionEnd => "session.end",
             Method::SessionCredentialIssue => "session.credential.issue",
             Method::SessionCredentialRevoke => "session.credential.revoke",
+            Method::SessionInfo => "session.info",
             Method::PlacementChange => "placement.change",
             Method::SwarmModeBegin => "swarm.mode.begin",
             Method::SwarmModeSettle => "swarm.mode.settle",
@@ -248,7 +251,8 @@ impl Method {
             | Method::SwarmCreate
             // SPEC §15.3, served in 0.3 sessions until H1-7 (Lead #330 Q1).
             | Method::SessionCredentialIssue
-            | Method::SessionCredentialRevoke => Version::V0_3,
+            | Method::SessionCredentialRevoke
+            | Method::SessionInfo => Version::V0_3,
             _ => Version::V0_1,
         }
     }
@@ -273,14 +277,22 @@ impl Method {
             | Method::SwarmRegister
             | Method::SwarmCreate
             | Method::DeliveryResolve => role == ClientRole::Operator,
+            // A session's own calls: `message.json`, `credential.json` `x-methods`
+            // (SPEC §15.3). Everything else is `forbidden` for it.
+            Method::MessageSend | Method::CapabilityCheck => {
+                matches!(role, ClientRole::Driver | ClientRole::Session)
+            }
+            Method::SessionInfo => role == ClientRole::Session,
             Method::SessionBind
-            | Method::MessageSend
             | Method::DriverLease
             | Method::DriverReport
             | Method::DriverReconcile
             | Method::DriverOccupancy => role == ClientRole::Driver,
             Method::MessageGet | Method::MessageList => {
-                matches!(role, ClientRole::Operator | ClientRole::Driver)
+                matches!(
+                    role,
+                    ClientRole::Operator | ClientRole::Driver | ClientRole::Session
+                )
             }
             Method::ShadowWindowOpen
             | Method::ShadowWindowClose
@@ -323,7 +335,6 @@ impl Method {
             | Method::SwarmHandbackConsume
             | Method::SwarmModeManifest => role == ClientRole::Operator,
             // SPEC §14.11, `authority.json` `x-methods`.
-            Method::CapabilityCheck => role == ClientRole::Driver,
             Method::SwarmStatus => matches!(role, ClientRole::Operator | ClientRole::Driver),
             Method::MemberTerminate
             | Method::LineageGet
@@ -752,6 +763,11 @@ pub enum Params {
     SessionEnd(authority::SessionEndParams),
     SessionCredentialIssue(Box<credential::SessionCredentialIssueParams>),
     SessionCredentialRevoke(credential::SessionCredentialRevokeParams),
+    SessionInfo(wire::Empty),
+    /// `message.send` from a session principal (SPEC §15.3).
+    SessionMessageSend(Box<credential::SessionMessageSendParams>),
+    /// `capability.check` from a session principal (SPEC §15.3).
+    SessionCapabilityCheck(credential::SessionCapabilityCheckParams),
     PlacementChange(Box<lifecycle::PlacementChangeParams>),
     SwarmModeBegin(Box<authority::SwarmModeBeginParams>),
     SwarmModeSettle(authority::SwarmModeSettleParams),
@@ -828,6 +844,10 @@ impl Params {
             | Params::OperationLookup(_)
             | Params::DriverIntentReport(_)
             | Params::IntentResolve(_)
+            // Name no Swarm: it is the credential's (SPEC §15.3).
+            | Params::SessionInfo(_)
+            | Params::SessionMessageSend(_)
+            | Params::SessionCapabilityCheck(_)
             // Name their Swarm through the transition.
             | Params::SwarmModeSettle(_)
             | Params::SwarmModeCommit(_)
@@ -847,6 +867,25 @@ impl Params {
             _ => Version::V0_1,
         }
     }
+}
+
+/// [`parse_params`] for a caller of `role`: `message.send` and `capability.check` have
+/// their own params from a session principal, without `swarm_id`, `from` or `actor`,
+/// which all come from the credential (SPEC §15.3).
+pub fn parse_params_as(
+    role: ClientRole,
+    method: Method,
+    params: Object,
+) -> Result<Params, KernelError> {
+    Ok(match (role, method) {
+        (ClientRole::Session, Method::MessageSend) => {
+            Params::SessionMessageSend(Box::new(typed(params)?))
+        }
+        (ClientRole::Session, Method::CapabilityCheck) => {
+            Params::SessionCapabilityCheck(typed_checked(params)?)
+        }
+        _ => return parse_params(method, params),
+    })
 }
 
 /// Parses the `params` of a post-authentication request: `invalid_params` when they
@@ -901,6 +940,7 @@ pub fn parse_params(method: Method, params: Object) -> Result<Params, KernelErro
             Params::SessionCredentialIssue(Box::new(typed_checked(params)?))
         }
         Method::SessionCredentialRevoke => Params::SessionCredentialRevoke(typed_checked(params)?),
+        Method::SessionInfo => Params::SessionInfo(typed(params)?),
         Method::PlacementChange => Params::PlacementChange(Box::new(typed_checked(params)?)),
         Method::SwarmModeBegin => Params::SwarmModeBegin(Box::new(typed_checked(params)?)),
         Method::SwarmModeSettle => Params::SwarmModeSettle(typed_checked(params)?),
@@ -1234,7 +1274,19 @@ mod tests {
                 && Method::MessageList.allowed(ClientRole::Driver)
         );
         for m in Method::ALL {
-            assert!(!m.allowed(ClientRole::Session), "{m:?}");
+            // Exactly the methods of a session principal served so far (SPEC §15.3).
+            assert_eq!(
+                m.allowed(ClientRole::Session),
+                matches!(
+                    m,
+                    Method::MessageSend
+                        | Method::MessageGet
+                        | Method::MessageList
+                        | Method::CapabilityCheck
+                        | Method::SessionInfo
+                ),
+                "{m:?}"
+            );
             // An observer may call only the two shadow submissions (SPEC §13.2).
             assert_eq!(
                 m.allowed(ClientRole::Observer),

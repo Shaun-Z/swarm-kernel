@@ -3,15 +3,32 @@
 
 use serde::{Deserialize, Serialize};
 use swarm_kernel_core::error::KernelError;
-use swarm_kernel_core::ids::{DriverId, ThreadId};
+use swarm_kernel_core::ids::{CredentialId, DriverId, ThreadId};
 use swarm_kernel_core::traits::StoredMessage;
 use swarm_kernel_proto::text::{Body, Str, Summary, ThreadTitle, Uint53};
 use swarm_kernel_proto::wire::{
-    DeliveryView, MessageIdWire, MessageRecord, MessageStateParams, StateWire, Tag,
+    DeliveryView, MessageIdWire, MessageRecord, MessageSendParams, MessageStateParams, StateWire,
+    Tag,
 };
 
-/// Message fields kept verbatim, plus the driver that attested the sender (it receives
-/// `message.state` events, SPEC §7.1).
+/// Who vouched for a message's sender (SPEC §15.3): the driver that attested the
+/// `from` session, or the sender's own session credential.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SenderAuth {
+    Driver(DriverId),
+    Session(CredentialId),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum AuthKind {
+    Driver,
+    Session,
+}
+
+/// Message fields kept verbatim, plus who vouched for the sender. A driver receives
+/// the `message.state` events of the senders it attested (SPEC §7.1); a message sent
+/// with a session credential has no such driver.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StoredContent {
@@ -24,17 +41,54 @@ pub struct StoredContent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tag: Option<Tag>,
     pub body: Body,
-    pub attested_by: Str<DriverId>,
+    /// Absent on messages stored before session credentials existed: `driver`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sender_auth: Option<AuthKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    attested_by: Option<Str<DriverId>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    credential_id: Option<Str<CredentialId>>,
 }
 
 impl StoredContent {
+    /// The content of `p` as admitted, vouched for by `auth`.
+    pub fn new(p: &MessageSendParams, auth: SenderAuth) -> Self {
+        let (kind, attested_by, credential_id) = match auth {
+            SenderAuth::Driver(d) => (AuthKind::Driver, Some(Str(d)), None),
+            SenderAuth::Session(c) => (AuthKind::Session, None, Some(Str(c))),
+        };
+        Self {
+            thread_id: p.thread_id.clone(),
+            thread_title: p.thread_title.clone(),
+            reply_to: p.reply_to,
+            summary: p.summary.clone(),
+            tag: p.tag,
+            body: p.body.clone(),
+            sender_auth: Some(kind),
+            attested_by,
+            credential_id,
+        }
+    }
+
+    /// Who vouched for the sender. Content that names both, neither, or the one its
+    /// `sender_auth` does not say is an integrity failure.
+    pub fn sender_auth(&self) -> Result<SenderAuth, KernelError> {
+        match (self.sender_auth, &self.attested_by, &self.credential_id) {
+            (None | Some(AuthKind::Driver), Some(d), None) => Ok(SenderAuth::Driver(d.0)),
+            (Some(AuthKind::Session), None, Some(c)) => Ok(SenderAuth::Session(c.0)),
+            _ => Err(KernelError::CorruptStore),
+        }
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>, KernelError> {
         serde_json::to_vec(self).map_err(|_| KernelError::Internal)
     }
 
     /// Stored content that does not parse is an integrity failure.
     pub fn decode(bytes: &[u8]) -> Result<Self, KernelError> {
-        serde_json::from_slice(bytes).map_err(|_| KernelError::CorruptStore)
+        let content: Self = serde_json::from_slice(bytes).map_err(|_| KernelError::CorruptStore)?;
+        content.sender_auth()?;
+        Ok(content)
     }
 }
 
@@ -82,4 +136,46 @@ pub fn state_params(
         state: StateWire::from(delivery.status.state),
         outcome_unknown: delivery.status.outcome_unknown,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const DRIVER: &str = "drv_0123456789ABCDEFGHJKMNPQRS";
+    const CREDENTIAL: &str = "cred_0123456789ABCDEFGHJKMNPQRS";
+
+    fn decode(extra: serde_json::Value) -> Result<SenderAuth, KernelError> {
+        let mut v = serde_json::json!({"thread_id": "t", "summary": "s", "body": "b"});
+        for (k, x) in extra.as_object().unwrap() {
+            v.as_object_mut().unwrap().insert(k.clone(), x.clone());
+        }
+        StoredContent::decode(v.to_string().as_bytes())?.sender_auth()
+    }
+
+    #[test]
+    fn stored_content_names_exactly_the_authority_that_vouched() {
+        let driver = Ok(SenderAuth::Driver(DRIVER.parse().unwrap()));
+        // Stored before session credentials existed.
+        assert_eq!(decode(serde_json::json!({"attested_by": DRIVER})), driver);
+        assert_eq!(
+            decode(serde_json::json!({"sender_auth": "driver", "attested_by": DRIVER})),
+            driver
+        );
+        assert_eq!(
+            decode(serde_json::json!({"sender_auth": "session", "credential_id": CREDENTIAL})),
+            Ok(SenderAuth::Session(CREDENTIAL.parse().unwrap()))
+        );
+        for bad in [
+            serde_json::json!({}),
+            serde_json::json!({"credential_id": CREDENTIAL}),
+            serde_json::json!({"attested_by": DRIVER, "credential_id": CREDENTIAL}),
+            serde_json::json!({"sender_auth": "driver", "credential_id": CREDENTIAL}),
+            serde_json::json!({"sender_auth": "session", "attested_by": DRIVER}),
+            serde_json::json!({"sender_auth": "session"}),
+            serde_json::json!({"sender_auth": "operator", "attested_by": DRIVER}),
+        ] {
+            assert_eq!(decode(bad.clone()), Err(KernelError::CorruptStore), "{bad}");
+        }
+    }
 }
