@@ -2,7 +2,7 @@
   "id": "intent-report",
   "spec_section": "14.7",
   "applies_to": "kernel",
-  "description": "SPEC §14.7 — driver.intent_report check order and terminal rule, dependency cancellation, and the lease lapse after the attached connection closes; idempotent and non-idempotent archives settle differently. [ATK-016, ATK-034]",
+  "description": "SPEC §14.7, §15.8 — driver.intent_report check order and terminal rule, dependency cancellation, and the lease lapse after the attached connection closes; idempotent and non-idempotent archives settle differently. [ATK-016, ATK-034] A pinned intent from outside its effect domain (including the pinned principal without an attachment) answers the unknown-ID not_found (§15.8).",
   "input": {
     "fixture": {
       "policy": {
@@ -310,8 +310,7 @@
     "step_expectations": [
       {
         "name": "not_attached",
-        "error_code": "conflict",
-        "error_reason": "not_attached"
+        "error_code": "not_found"
       },
       {
         "name": "refused",
