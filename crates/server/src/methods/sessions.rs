@@ -150,6 +150,10 @@ impl<S: Store> Service<S> {
         match &held {
             Ok(_) => self.store.release_writes(true)?,
             // The error is the one to report; the rollback only undoes the hold.
+            // Its own error is ignored: a failed ROLLBACK leaves nothing committed
+            // (no COMMIT is ever issued for this hold), and SQLite rolls back an
+            // open transaction when the connection closes. The only caller is
+            // `principal revoke`, a process that exits right after.
             Err(_) => {
                 let _ = self.store.release_writes(false);
             }
@@ -168,7 +172,7 @@ impl<S: Store> Service<S> {
             }
         }
         self.attachments.by_swarm.retain(|_, m| !m.is_empty());
-        let mut events = self.stranded_events(&stranded)?;
+        let mut events = self.stranded_events(&stranded);
         for swarm in swarms {
             match self.revoke_leases(&swarm) {
                 Ok(e) => events.extend(e),

@@ -632,7 +632,7 @@ impl<S: Store> Service<S> {
             self.intent_leases.remove(&id);
         }
         self.committed()?;
-        let events = self.committed_events(&delivery_writes)?;
+        let events = self.committed_events(&delivery_writes);
         Ok((result, events))
     }
 

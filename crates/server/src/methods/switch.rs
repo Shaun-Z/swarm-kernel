@@ -819,7 +819,7 @@ impl<S: Store> Service<S> {
         // The epoch advanced: no attachment survives the switch.
         self.attachments.revoke_all(&swarm);
         self.committed()?;
-        let events = self.committed_events(&deliveries)?;
+        let events = self.committed_events(&deliveries);
         Ok((result, events))
     }
 

@@ -285,7 +285,7 @@ impl<S: Store> Service<S> {
             write.policy = Some(record);
             write.operation = Some(op);
             self.commit_lifecycle_write(write)?;
-            let events = self.committed_events(&kernel.deliveries)?;
+            let events = self.committed_events(&kernel.deliveries);
             return Ok((result, events));
         }
         self.store.commit_policy(record, op)?;

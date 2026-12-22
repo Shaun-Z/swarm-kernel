@@ -920,7 +920,7 @@ impl<S: Store> Service<S> {
         write.operation = Some(self.operation(key, digest, &result)?);
         let deliveries = write.deliveries.clone();
         self.commit_lifecycle_write(write)?;
-        let events = self.committed_events(&deliveries)?;
+        let events = self.committed_events(&deliveries);
         Ok((result, events))
     }
 
@@ -1914,6 +1914,6 @@ impl<S: Store> Service<S> {
         }
         let deliveries = write.deliveries.clone();
         self.commit_intents(write)?;
-        self.committed_events(&deliveries)
+        Ok(self.committed_events(&deliveries))
     }
 }

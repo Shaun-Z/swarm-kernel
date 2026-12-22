@@ -485,12 +485,7 @@ impl<S: Store> Service<S> {
             reply.result = Err(KernelError::Unauthenticated);
         }
         let stranded = std::mem::take(&mut self.stranded);
-        match self.stranded_events(&stranded) {
-            Ok(events) => reply.events.extend(events),
-            Err(_) => self
-                .notes
-                .push("message.state of stranded deliveries not sent".to_owned()),
-        }
+        reply.events.extend(self.stranded_events(&stranded));
         reply.events.extend(self.flush_available());
         self.fit_frame(method, operation, &mut reply);
         reply.notes = std::mem::take(&mut self.notes);
@@ -912,25 +907,41 @@ impl<S: Store> Service<S> {
 
     /// Events for writes that just committed: `message.state` for each, and a pending
     /// `delivery.available` when a delivery became `queued`.
-    pub(crate) fn committed_events(
-        &mut self,
-        writes: &[TransitionWrite],
-    ) -> Result<Vec<Event>, KernelError> {
+    pub(crate) fn committed_events(&mut self, writes: &[TransitionWrite]) -> Vec<Event> {
         let mut events = Vec::with_capacity(writes.len());
         for w in writes {
-            let record = self
-                .store
-                .delivery(&w.delivery_id)?
-                .ok_or(KernelError::CorruptStore)?;
-            if record.status.state != DeliveryState::Dispatching {
-                self.leases.remove(&w.delivery_id);
+            match self.committed_event(w) {
+                Ok(event) => events.push(event),
+                Err(e) => self.not_sent(&w.delivery_id, &e),
             }
-            if record.status.state == DeliveryState::Queued {
-                self.mark_available(&record)?;
-            }
-            events.push(self.state_event(&record)?);
         }
-        Ok(events)
+        events
+    }
+
+    /// The event of one committed write, and the timers that follow it.
+    fn committed_event(&mut self, w: &TransitionWrite) -> Result<Event, KernelError> {
+        let record = self
+            .store
+            .delivery(&w.delivery_id)?
+            .ok_or(KernelError::CorruptStore)?;
+        if record.status.state != DeliveryState::Dispatching {
+            self.leases.remove(&w.delivery_id);
+        }
+        if record.status.state == DeliveryState::Queued {
+            self.mark_available(&record)?;
+        }
+        self.state_event(&record)
+    }
+
+    /// A write committed but its `message.state` could not be built (EVENTS-AUDIT):
+    /// the request keeps its result, because the change is in the ledger and readers
+    /// see it on their next `message.get`, `message.list` or `swarm.status`; the
+    /// operator's log says which event was not sent.
+    pub(crate) fn not_sent(&mut self, delivery: &DeliveryId, e: &KernelError) {
+        self.notes.push(format!(
+            "message.state of {delivery} not sent ({}); the ledger has the change",
+            e.code()
+        ));
     }
 
     // ------------------------------------------------------------ delivery.available
@@ -1064,7 +1075,7 @@ impl<S: Store> Service<S> {
                         .is_ok();
                     if ok {
                         lapsed.insert(id);
-                        events.extend(self.committed_events(std::slice::from_ref(&w))?);
+                        events.extend(self.committed_events(std::slice::from_ref(&w)));
                     }
                     ok
                 }
@@ -1106,7 +1117,7 @@ impl<S: Store> Service<S> {
                     .commit_transitions(std::slice::from_ref(&w), Vec::new(), None)
                     .is_ok()
                 {
-                    events.extend(self.committed_events(std::slice::from_ref(&w))?);
+                    events.extend(self.committed_events(std::slice::from_ref(&w)));
                 }
             }
         }
@@ -1123,7 +1134,7 @@ impl<S: Store> Service<S> {
             .evict_full(crate::rate::CheckRate::AVAILABILITY, mono);
         self.shadow_tick(now, mono);
         let stranded = std::mem::take(&mut self.stranded);
-        events.extend(self.stranded_events(&stranded)?);
+        events.extend(self.stranded_events(&stranded));
         events.extend(self.flush_available());
         Ok(events)
     }

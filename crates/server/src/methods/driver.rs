@@ -298,7 +298,7 @@ impl<S: Store> Service<S> {
             }
         }
         self.committed()?;
-        let events = self.committed_events(&all)?;
+        let events = self.committed_events(&all);
         let leases: Vec<Lease> = leases.into_iter().map(|(l, ..)| l).collect();
         Ok((to_object(&DriverLeaseResult { leases })?, events))
     }
@@ -733,11 +733,19 @@ impl<S: Store> Service<S> {
                     return Ok((state(d.status)?, Vec::new()));
                 };
                 self.commit_transitions(std::slice::from_ref(&w), Vec::new(), None)?;
-                if w.next.state == DeliveryState::HandedOff {
-                    self.hold_after_handoff(caller, &d)?;
+                // The report committed: what follows only reads, and a failed read
+                // keeps the reply (EVENTS-AUDIT).
+                if w.next.state == DeliveryState::HandedOff
+                    && let Err(e) = self.hold_after_handoff(caller, &d)
+                {
+                    self.notes.push(format!(
+                        "occupancy after the handoff of {} not held ({})",
+                        d.delivery_id,
+                        e.code()
+                    ));
                 }
                 self.committed()?;
-                let events = self.committed_events(std::slice::from_ref(&w))?;
+                let events = self.committed_events(std::slice::from_ref(&w));
                 Ok((state(w.next)?, events))
             }
             Err(ErrorCode::Conflict) => {
@@ -959,15 +967,14 @@ impl<S: Store> Service<S> {
         {
             // The delivery writes above committed and stand: their events and
             // timers follow them even though the call fails (Lead #307).
-            if let Ok(events) = self.committed_events(&writes) {
-                self.landed.extend(events);
-            }
+            let events = self.committed_events(&writes);
+            self.landed.extend(events);
             return Err(e);
         }
         // Occupancy and timers follow the committed state, never a failed call.
         self.apply_occupancy(occupancy.updates);
         self.committed()?;
-        let events = self.committed_events(&writes)?;
+        let events = self.committed_events(&writes);
         let resolved = writes
             .iter()
             .map(|w| ResolvedDelivery {
@@ -1093,7 +1100,7 @@ impl<S: Store> Service<S> {
         let op = self.operation(key, digest, &result)?;
         self.commit_transitions(std::slice::from_ref(&w), Vec::new(), Some(op))?;
         self.committed()?;
-        let events = self.committed_events(std::slice::from_ref(&w))?;
+        let events = self.committed_events(std::slice::from_ref(&w));
         Ok((result, events))
     }
 }

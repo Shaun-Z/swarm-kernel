@@ -188,12 +188,21 @@ impl<S: Store> Service<S> {
         self.committed()?;
         let mut events = Vec::new();
         if !duplicate {
-            let record = self
+            // The admission committed: a failed read from here on costs the event,
+            // never the reply (EVENTS-AUDIT).
+            let admitted = self
                 .store
-                .delivery(&delivery_id)?
-                .ok_or(KernelError::CorruptStore)?;
-            self.mark_available(&record)?;
-            events.push(self.state_event(&record)?);
+                .delivery(&delivery_id)
+                .map_err(KernelError::from)
+                .and_then(|r| r.ok_or(KernelError::CorruptStore))
+                .and_then(|record| {
+                    self.mark_available(&record)?;
+                    self.state_event(&record)
+                });
+            match admitted {
+                Ok(event) => events.push(event),
+                Err(e) => self.not_sent(&delivery_id, &e),
+            }
         }
         let result = to_object(&MessageSendResult {
             message_id: MessageIdWire::from_core(message_id).ok_or(KernelError::Internal)?,

@@ -191,16 +191,22 @@ impl<S: Store> Service<S> {
 
     /// `message.state` events for the deliveries a committed change stranded or
     /// expired first.
-    pub(crate) fn stranded_events(
-        &mut self,
-        ids: &[DeliveryId],
-    ) -> Result<Vec<Event>, KernelError> {
+    /// A delivery whose event cannot be built costs only its own event
+    /// ([`Service::not_sent`]).
+    pub(crate) fn stranded_events(&mut self, ids: &[DeliveryId]) -> Vec<Event> {
         let mut events = Vec::with_capacity(ids.len());
         for id in ids {
-            if let Some(d) = self.store.delivery(id)? {
-                events.push(self.state_event(&d)?);
+            let event = self
+                .store
+                .delivery(id)
+                .map_err(KernelError::from)
+                .and_then(|d| d.map(|d| self.state_event(&d)).transpose());
+            match event {
+                Ok(Some(event)) => events.push(event),
+                Ok(None) => {}
+                Err(e) => self.not_sent(id, &e),
             }
         }
-        Ok(events)
+        events
     }
 }

@@ -30,6 +30,7 @@ mod tests {
 
     use serde_json::{Value, json};
     use swarm_kernel_core::KernelError;
+    use swarm_kernel_core::availability::AvailabilityStore;
     use swarm_kernel_core::delivery::DeliveryState;
     use swarm_kernel_core::ids::{DeliveryId, DriverId, NodeId, SwarmId};
     use swarm_kernel_core::lineage::{IntentState, LifecycleStore};
@@ -913,5 +914,63 @@ mod tests {
         let r = run_change(&dir(&h), Change::Revoke(DRV_B), mpsc::channel().0);
         assert_eq!(r, Ok(()));
         nothing_left(&mut h, DRV_B);
+    }
+
+    /// Lead #318: the correction of waits that a request makes runs under the
+    /// request's fence. The wall clock went back an hour while the kernel was
+    /// stopped, so alice's stored wait end is too far away. `driver_a` is revoked
+    /// on another connection while the correction made for its `swarm.status`
+    /// waits: the correction is refused with the request (`unauthenticated`) and
+    /// writes nothing; the next tick, which writes for nobody, makes it. Control:
+    /// without the revocation the request's correction lands.
+    #[test]
+    fn the_wait_correction_of_a_revoked_caller_writes_nothing() {
+        const MINUTE: u64 = 60_000;
+        let back = NOW - 60 * MINUTE;
+        let corrected = back + 10 * MINUTE;
+        let stretched = NOW + 10 * MINUTE;
+        let fresh = || {
+            let mut f = fixture();
+            f["availability"] = json!({"alice": {"state": "unavailable",
+                "retry_after_ms": 10 * MINUTE, "reported_at_ms": NOW,
+                "wait_end_ms": stretched}});
+            let h = authority_harness::<SqliteStore>(&f).expect("harness");
+            // Stopped, the clock goes back, started again: the first request or
+            // timer pass checks the stored waits.
+            h.clock.set_wall(WallMs(back));
+            h.restart().expect("restart")
+        };
+        let wait_end = |h: &H| {
+            h.service
+                .store()
+                .availability(&swarm(), &"alice".parse().expect("member"))
+                .unwrap()
+                .expect("alice's record")
+                .wait_end
+        };
+        let status = json!({"swarm_id": SWARM});
+
+        let mut control = fresh();
+        assert_eq!(wait_end(&control), Some(WallMs(stretched)));
+        let r = call(&mut control, "driver_a", "swarm.status", &status);
+        assert!(r.ok().is_some(), "{r:?}");
+        assert_eq!(wait_end(&control), Some(WallMs(corrected)));
+
+        let mut h = fresh();
+        let done = change_while_blocked(&h, &[points::AVAILABILITY], Change::Revoke(DRV_A));
+        let r = call(&mut h, "driver_a", "swarm.status", &status);
+        assert_eq!(joined(&done), Ok(()));
+        assert_eq!(r.code(), Some("unauthenticated"), "{r:?}");
+        assert_eq!(
+            wait_end(&h),
+            Some(WallMs(stretched)),
+            "the correction landed"
+        );
+        h.tick().expect("tick");
+        assert_eq!(
+            wait_end(&h),
+            Some(WallMs(corrected)),
+            "the tick corrects it"
+        );
     }
 }

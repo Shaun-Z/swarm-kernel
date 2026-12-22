@@ -567,7 +567,7 @@ impl<S: Store> Service<S> {
             return Ok(Vec::new());
         }
         self.commit_transitions(&writes, Vec::new(), None)?;
-        self.committed_events(&writes)
+        Ok(self.committed_events(&writes))
     }
 
     /// A transport connection closed: its attachments end and their leases lapse at
