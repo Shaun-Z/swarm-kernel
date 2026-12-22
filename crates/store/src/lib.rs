@@ -13,6 +13,27 @@
 //!
 //! Calls are blocking; the threading model belongs to the transport (P1-8).
 
+/// SQL: `s` is its member's latest session.
+macro_rules! session_latest {
+    () => {
+        "s.epoch = (SELECT MAX(t.epoch) FROM sessions AS t
+            WHERE t.swarm_id = s.swarm_id AND t.member = s.member)"
+    };
+}
+/// SQL: `s` is a current session (SPEC §15.4): neither ended nor replaced, and its
+/// member's latest. The one definition, for requests and for whatever ends a credential
+/// (Lead #423). A request also refuses a row that [`session_record`] cannot read.
+macro_rules! session_current {
+    () => {
+        concat!(
+            "s.ended_at IS NULL AND s.replaced_at IS NULL AND ",
+            session_latest!()
+        )
+    };
+}
+const SESSION_LATEST: &str = session_latest!();
+const SESSION_CURRENT: &str = session_current!();
+
 mod authority;
 mod availability;
 mod codec;
@@ -34,7 +55,8 @@ use swarm_kernel_core::binding::{
 };
 use swarm_kernel_core::delivery::{DeliveryState, DeliveryStatus, lease_open_after};
 use swarm_kernel_core::ids::{
-    DeliveryId, MemberId, MessageId, NodeId, ProjectId, Seq, SessionId, SwarmId, TeamId,
+    BindingKind, DeliveryId, Handle, MemberId, MessageId, NodeId, ProjectId, Seq, SessionId,
+    SwarmId, TeamId,
 };
 use swarm_kernel_core::lineage::lifecycle_unsettled;
 use swarm_kernel_core::operator::{Auth, GrantId};
@@ -724,16 +746,19 @@ fn check_principal(
             Err(StoreError::Revoked)
         };
     }
-    let row: Option<(bool, i64)> = tx
+    let row: Option<i64> = tx
         .query_row(
-            "SELECT revoked, epoch FROM principals WHERE principal_id = ?1",
+            "SELECT epoch FROM principals WHERE principal_id = ?1",
             [principal(&fence.principal)],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| r.get(0),
         )
         .optional()
         .map_err(|e| sql_err(&e))?;
     let stored = match row {
-        Some((revoked, epoch)) => Some((revoked, uint(epoch)?)),
+        Some(epoch) => {
+            let live = principal_live_in(tx, &fence.principal)? == Some(true);
+            Some((!live, uint(epoch)?))
+        }
         None => None,
     };
     if fence.admits(stored) {
@@ -1393,8 +1418,41 @@ fn swarm_record(row: (String, String, String, String)) -> Result<SwarmRecord, St
     })
 }
 
-const SESSION_COLUMNS: &str =
-    "session_id, swarm_id, member, epoch, driver, binding, ended_at, end_reason";
+/// The columns [`session_record`] reads, from `sessions AS s`. The ninth says that the row
+/// contradicts itself: its member's latest session, not ended, yet marked as replaced.
+/// The last four are the parts of the binding, NULL when it is no JSON.
+const SESSION_COLUMNS: &str = concat!(
+    "s.session_id, s.swarm_id, s.member, s.epoch, s.driver, s.binding, s.ended_at, s.end_reason,
+     s.ended_at IS NULL AND s.replaced_at IS NOT NULL AND ",
+    session_latest!(),
+    ",
+     CASE WHEN json_valid(CAST(s.binding AS TEXT))
+        THEN json_extract(CAST(s.binding AS TEXT), '$.kind') END,
+     CASE WHEN json_valid(CAST(s.binding AS TEXT))
+        THEN json_extract(CAST(s.binding AS TEXT), '$.handle') END,
+     CASE WHEN json_valid(CAST(s.binding AS TEXT))
+        THEN json_extract(CAST(s.binding AS TEXT), '$.agent_id') END,
+     CASE WHEN json_valid(CAST(s.binding AS TEXT))
+        THEN (SELECT COUNT(*) FROM json_each(CAST(s.binding AS TEXT))) END"
+);
+
+/// Whether the parts of a stored binding are one of its two shapes: `{kind, handle}`, or
+/// `{kind: "paseo", agent_id}` as 0.3 wrote it.
+fn binding_reads(r: &rusqlite::Row<'_>) -> rusqlite::Result<bool> {
+    let kind: Option<String> = r.get(9)?;
+    let handle: Option<String> = r.get(10)?;
+    let agent: Option<String> = r.get(11)?;
+    let fields: Option<i64> = r.get(12)?;
+    let Some(kind) = kind.and_then(|k| BindingKind::parse(&k).ok()) else {
+        return Ok(false);
+    };
+    let handle = match (handle, agent) {
+        (Some(h), None) => h,
+        (None, Some(a)) if kind == BindingKind::paseo() => a,
+        _ => return Ok(false),
+    };
+    Ok(fields == Some(2) && Handle::parse(&handle).is_ok())
+}
 
 fn session_record(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<SessionRecord, StoreError>> {
     let (id, swarm, member, epoch, driver, binding): (
@@ -1413,7 +1471,11 @@ fn session_record(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<SessionRecor
         r.get(5)?,
     );
     let (ended_at, end_reason): (Option<i64>, Option<String>) = (r.get(6)?, r.get(7)?);
+    let sound = !r.get::<_, bool>(8)? && binding_reads(r)?;
     Ok((|| {
+        if !sound {
+            return Err(corrupt());
+        }
         // Both or neither (SPEC §15.4): anything else no kernel wrote.
         let ended = match (ended_at, end_reason) {
             (None, None) => None,
@@ -1447,8 +1509,8 @@ fn current_session_of(
 ) -> Result<Option<SessionRecord>, StoreError> {
     c.query_row(
         &format!(
-            "SELECT {SESSION_COLUMNS} FROM sessions WHERE swarm_id = ?1 AND member = ?2
-             ORDER BY epoch DESC LIMIT 1"
+            "SELECT {SESSION_COLUMNS} FROM sessions AS s WHERE s.swarm_id = ?1 AND s.member = ?2
+             ORDER BY s.epoch DESC LIMIT 1"
         ),
         params![swarm.to_string(), member.as_str()],
         session_record,
@@ -1471,9 +1533,7 @@ fn open_sessions_in(
     let mut stmt = c
         .prepare(&format!(
             "SELECT {SESSION_COLUMNS} FROM sessions AS s
-             WHERE s.driver = ?1 AND s.ended_at IS NULL AND s.replaced_at IS NULL
-               AND s.epoch = (SELECT MAX(epoch) FROM sessions AS t
-                              WHERE t.swarm_id = s.swarm_id AND t.member = s.member)
+             WHERE s.driver = ?1 AND {SESSION_CURRENT}
              ORDER BY s.swarm_id, s.member"
         ))
         .map_err(|e| sql_err(&e))?;
@@ -1487,8 +1547,10 @@ fn open_sessions_in(
 
 /// Ends the open sessions of a revoked `owner` that its planned endings left, because
 /// their rows are damaged: whatever else cannot be read, the stored owner is `owner`
-/// (SPEC §15.4 "Damaged records", Lead #399). A row that can be read and is its
-/// member's latest was made after the endings were planned: `Conflict`.
+/// (SPEC §15.4 "Damaged records", Lead #399). That is every row of `owner` that is its
+/// member's latest or was never replaced, and has no readable end (Lead #423). A row that
+/// can be read and is its member's latest was made after the endings were planned:
+/// `Conflict`.
 fn end_damaged_sessions(
     tx: &Connection,
     owner: &SessionOwner,
@@ -1497,18 +1559,22 @@ fn end_damaged_sessions(
 ) -> Result<(), StoreError> {
     let mut stmt = tx
         .prepare(&format!(
-            "SELECT {SESSION_COLUMNS}, rowid,
-                    epoch = (SELECT MAX(epoch) FROM sessions AS t
-                             WHERE t.swarm_id = s.swarm_id AND t.member = s.member)
+            "SELECT {SESSION_COLUMNS}, s.rowid, {SESSION_LATEST}
              FROM sessions AS s
-             WHERE driver = ?1 AND ended_at IS NULL AND replaced_at IS NULL"
+             WHERE s.driver = ?1 AND (s.replaced_at IS NULL OR {SESSION_LATEST})"
         ))
         .map_err(|e| sql_err(&e))?;
     let mut rows = stmt.query([owner.to_string()]).map_err(|e| sql_err(&e))?;
     let mut damaged = Vec::new();
     while let Some(r) = rows.next().map_err(|e| sql_err(&e))? {
+        let ended = matches!(r.get::<_, Option<i64>>(6), Ok(Some(at)) if at >= 0)
+            && matches!(r.get::<_, Option<String>>(7), Ok(Some(reason))
+                if SessionEndReason::parse(&reason).is_some());
+        if ended {
+            continue;
+        }
         let readable = match session_record(r).map_err(|e| sql_err(&e)).flatten() {
-            Ok(_) => r.get::<_, bool>(9).map_err(|e| sql_err(&e))?,
+            Ok(_) => r.get::<_, bool>(14).map_err(|e| sql_err(&e))?,
             Err(StoreError::Corrupt) => false,
             Err(e) => return Err(e),
         };
@@ -1528,7 +1594,7 @@ fn end_damaged_sessions(
             shown(epoch.map(|e| e.to_string())),
             SessionEndReason::Revoked,
         );
-        let row: i64 = r.get(8).map_err(|e| sql_err(&e))?;
+        let row: i64 = r.get(13).map_err(|e| sql_err(&e))?;
         damaged.push((row, swarm, detail));
     }
     drop(rows);
@@ -1835,7 +1901,7 @@ impl ControlStore for SqliteStore {
     fn session(&self, id: &SessionId) -> Result<Option<SessionRecord>, StoreError> {
         let row = self.read(|c| {
             c.query_row(
-                &format!("SELECT {SESSION_COLUMNS} FROM sessions WHERE session_id = ?1"),
+                &format!("SELECT {SESSION_COLUMNS} FROM sessions AS s WHERE s.session_id = ?1"),
                 [id.to_string()],
                 session_record,
             )
@@ -2094,17 +2160,9 @@ pub(crate) fn end_session_in(
 /// and an attach check it again inside their own write transaction, before any
 /// write. A principal without a row is an in-process caller, which the credential
 /// check lets through as well.
-/// Refuses a write for a principal that is stored and revoked.
+/// Refuses a write for a principal that is stored and not live.
 pub(crate) fn fence_principal(tx: &Connection, who: &PrincipalRef) -> Result<(), StoreError> {
-    let revoked: Option<bool> = tx
-        .query_row(
-            "SELECT revoked FROM principals WHERE principal_id = ?1",
-            [principal(who)],
-            |r| r.get(0),
-        )
-        .optional()
-        .map_err(|e| sql_err(&e))?;
-    if revoked == Some(true) {
+    if principal_live_in(tx, who)? == Some(false) {
         return Err(StoreError::Revoked);
     }
     Ok(())
@@ -2114,18 +2172,7 @@ pub(crate) fn fence_driver(
     tx: &Connection,
     driver: &swarm_kernel_core::ids::DriverId,
 ) -> Result<(), StoreError> {
-    let revoked: Option<bool> = tx
-        .query_row(
-            "SELECT revoked FROM principals WHERE principal_id = ?1",
-            [principal(&PrincipalRef::Driver(*driver))],
-            |r| r.get(0),
-        )
-        .optional()
-        .map_err(|e| sql_err(&e))?;
-    if revoked == Some(true) {
-        return Err(StoreError::Revoked);
-    }
-    Ok(())
+    fence_principal(tx, &PrincipalRef::Driver(*driver))
 }
 
 /// The Project already registered for `locator`.
@@ -2338,6 +2385,52 @@ fn principal_from(c: &Connection, row: PrincipalRow) -> Result<PrincipalRecord, 
     })
 }
 
+/// Whether the stored principal `who` may act now (SPEC §12.2): not revoked and, for a
+/// driver or an observer, under an operator that is stored and not revoked. `None`: no
+/// record. The one rule for authentication, every request, every write, every event and
+/// every credential the principal issued. A record whose operator is gone is refused
+/// while that lasts; nothing marks it as ended, so a repair brings it back (Lead #423).
+pub(crate) fn principal_live_in(
+    c: &Connection,
+    who: &PrincipalRef,
+) -> Result<Option<bool>, StoreError> {
+    c.query_row(
+        "SELECT p.revoked = 0 AND p.kind = ?2 AND CASE ?2
+             WHEN 'operator' THEN p.operator IS NULL
+             ELSE EXISTS (SELECT 1 FROM principals AS o
+                WHERE o.principal_id = p.operator AND o.kind = 'operator'
+                  AND o.operator IS NULL AND o.revoked = 0) END
+         FROM principals AS p WHERE p.principal_id = ?1",
+        params![principal(who), who.kind()],
+        |r| r.get(0),
+    )
+    .optional()
+    .map_err(|e| sql_err(&e))
+}
+
+/// The record of `who`, if [`principal_live_in`] lets it act.
+pub(crate) fn live_principal_in(
+    c: &Connection,
+    who: &PrincipalRef,
+) -> Result<Option<PrincipalRecord>, StoreError> {
+    match principal_in(c, who)? {
+        Some(p) if principal_live_in(c, who)? == Some(true) => Ok(Some(p)),
+        _ => Ok(None),
+    }
+}
+
+fn principal_in(c: &Connection, id: &PrincipalRef) -> Result<Option<PrincipalRecord>, StoreError> {
+    c.query_row(
+        &format!("SELECT {PRINCIPAL_COLUMNS} FROM principals WHERE principal_id = ?1"),
+        [principal(id)],
+        principal_row,
+    )
+    .optional()
+    .map_err(|e| sql_err(&e))?
+    .map(|row| principal_from(c, row))
+    .transpose()
+}
+
 fn principal_audit(
     tx: &Connection,
     kind: &'static str,
@@ -2440,17 +2533,11 @@ impl PrincipalStore for SqliteStore {
     }
 
     fn principal(&self, id: &PrincipalRef) -> Result<Option<PrincipalRecord>, StoreError> {
-        self.read(|c| {
-            c.query_row(
-                &format!("SELECT {PRINCIPAL_COLUMNS} FROM principals WHERE principal_id = ?1"),
-                [principal(id)],
-                principal_row,
-            )
-            .optional()
-            .map_err(|e| sql_err(&e))?
-            .map(|row| principal_from(c, row))
-            .transpose()
-        })
+        self.read(|c| principal_in(c, id))
+    }
+
+    fn live_principal(&self, id: &PrincipalRef) -> Result<Option<PrincipalRecord>, StoreError> {
+        self.read(|c| live_principal_in(c, id))
     }
 
     fn principal_by_token(

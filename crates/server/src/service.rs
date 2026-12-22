@@ -702,7 +702,8 @@ impl<S: Store> Service<S> {
     }
 
     /// Whether the credential `caller` authenticated with is still the principal's
-    /// current one: neither rotated nor revoked since (SPEC §12.2).
+    /// current one: neither rotated nor revoked since, and its operator may act (SPEC
+    /// §12.2).
     pub fn credential_current(&self, caller: &Caller) -> Result<bool, KernelError> {
         // A session credential has no principal row: every row of the SPEC §15.3
         // revocation table is read instead.
@@ -712,8 +713,8 @@ impl<S: Store> Service<S> {
         let Some(epoch) = caller.credential_epoch else {
             return Ok(true);
         };
-        let principal = self.store.principal(&caller.principal)?;
-        Ok(principal.is_some_and(|p| !p.revoked && p.epoch == epoch))
+        let principal = self.store.live_principal(&caller.principal)?;
+        Ok(principal.is_some_and(|p| p.epoch == epoch))
     }
 
     /// Whether `caller` may see events of `swarm` (event routing, SPEC §7.1).

@@ -568,7 +568,7 @@ mod tests {
             assert!(audits(&h, "session.opened").is_empty());
         }
 
-        /// SPEC §15.3 check 9: a Swarm with all its 1,024 live credentials gets no session
+        /// SPEC §15.3 check 10: a Swarm with all its 1,024 live credentials gets no session
         /// with another one, but one without, and one whose predecessor frees a place.
         pub fn the_credential_limit_opens_nothing<S: FixtureStore>() {
             let mut h = harness::<S>(json!([]));

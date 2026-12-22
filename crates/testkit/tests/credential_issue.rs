@@ -459,7 +459,7 @@ mod tests {
         });
     }
 
-    /// SPEC §15.3 check 10: a result that would not fit `max_frame` is refused
+    /// SPEC §15.3 check 9: a result that would not fit `max_frame` is refused
     /// before anything is committed.
     #[test]
     fn a_result_too_large_for_the_frame_commits_nothing() {

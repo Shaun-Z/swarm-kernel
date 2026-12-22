@@ -180,16 +180,21 @@ pub trait CredentialStore {
         &self,
         token_hash: &[u8; 32],
     ) -> Result<Option<(Credential, [u8; 32])>, StoreError>;
-    /// Whether the session is the member's current session and has not ended.
+    /// Whether the session is the member's current session and has not ended. A row
+    /// that cannot be read or contradicts itself is not current.
     fn session_current(
         &self,
         swarm: &SwarmId,
         session: &SessionId,
         epoch: Epoch,
     ) -> Result<bool, StoreError>;
+    /// Whether what `credential` rests on holds now: its session is its member's current
+    /// one, and its issuer may act ([`crate::traits::PrincipalStore::live_principal`]).
+    /// The write fence of a session principal asks the same.
+    fn credential_stands(&self, credential: &Credential) -> Result<bool, StoreError>;
     /// Creates a credential in one transaction with its audit event and, for an
     /// operator call, the operation. Re-checks that the session is current and the
-    /// issuer has a record and is not revoked, and counts the limits at `now`.
+    /// issuer may act, and counts the limits at `now`.
     fn issue_credential(&mut self, new: NewCredential, now: WallMs) -> Result<(), StoreError>;
     /// Moves the named live credentials of `swarm` to revoked, with one audit event
     /// each (`audit` builds it); returns the ones it moved. One whose expiry passed

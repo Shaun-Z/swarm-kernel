@@ -840,9 +840,9 @@ impl<S: Store> Service<S> {
         operator: &OperatorId,
         driver: &DriverId,
     ) -> Result<(), KernelError> {
-        let record = self.store.principal(&PrincipalRef::Driver(*driver))?;
+        let record = self.store.live_principal(&PrincipalRef::Driver(*driver))?;
         match record {
-            Some(r) if !r.revoked && r.operator.as_ref() == Some(operator) => Ok(()),
+            Some(r) if r.operator.as_ref() == Some(operator) => Ok(()),
             _ => Err(invalid("a driver is not a live driver of the operator")),
         }
     }
