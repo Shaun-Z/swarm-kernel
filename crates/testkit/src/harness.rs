@@ -20,7 +20,7 @@ use swarm_kernel_core::traits::{
     PrincipalStore, SessionRecord, SwarmRecord, WallMs,
 };
 use swarm_kernel_proto::envelope::{self, Envelope, ErrorWire, Method};
-use swarm_kernel_proto::handshake::AuthResult;
+use swarm_kernel_proto::handshake::{AuthResult, Version};
 use swarm_kernel_proto::preauth::TokenVerifier;
 use swarm_kernel_proto::wire::{DriverBinding, PolicyWire};
 use swarm_kernel_server::conn::{Connection, Step};
@@ -732,9 +732,28 @@ impl<S: FixtureStore> Harness<S> {
         self.send(caller, payload.as_bytes())
     }
 
+    /// [`Self::call`] on a connection that negotiated `version`.
+    pub fn call_at(
+        &mut self,
+        caller: &Caller,
+        version: Version,
+        method: &str,
+        params: &Value,
+    ) -> Response {
+        let id = self.next_id;
+        self.next_id = self.next_id.saturating_add(1);
+        let payload = json!({"id": id, "method": method, "params": params}).to_string();
+        let caller = caller.clone().at(version);
+        let conn = Connection::authenticated_at(caller.clone(), version);
+        self.send_on(&caller, conn, payload.as_bytes())
+    }
+
     /// Sends a raw payload as `caller` on a fresh authenticated connection.
     pub fn send(&mut self, caller: &Caller, payload: &[u8]) -> Response {
-        let mut conn = Connection::authenticated(caller.clone());
+        self.send_on(caller, Connection::authenticated(caller.clone()), payload)
+    }
+
+    fn send_on(&mut self, caller: &Caller, mut conn: Connection, payload: &[u8]) -> Response {
         match conn.on_payload(payload, &SeededRandom::new(1), &NoTokens) {
             Step::Execute { id, method, params } => {
                 let reply = self.service.handle(caller, method, params);
