@@ -877,6 +877,10 @@ pub trait PrincipalStore {
         &self,
         token_hash: &[u8; 32],
     ) -> Result<Option<PrincipalRecord>, StoreError>;
+    ///
+    /// It also answers who holds a Swarm, so a grant that cannot be read makes the list
+    /// `Corrupt`: it may be the one that is asked for. Every other read of a principal
+    /// leaves such a grant out, and the principal keeps its other Swarms (SPEC §15.11).
     fn principals(&self) -> Result<Vec<PrincipalRecord>, StoreError>;
     /// Creates a principal at epoch 1. A driver needs a live `operator` and starts with
     /// that operator's current scopes; [`StoreError::Conflict`] if the ID exists or the

@@ -680,6 +680,21 @@ impl SqliteStore {
         f(&self.conn)
     }
 
+    /// The principal that `find` finds; an unreadable grant of it is noted as damage
+    /// that names no Swarm.
+    fn principal_found(
+        &self,
+        find: impl FnOnce(&Connection) -> Result<Option<FoundPrincipal>, StoreError>,
+    ) -> Result<Option<PrincipalRecord>, StoreError> {
+        let Some(found) = self.read(find)? else {
+            return Ok(None);
+        };
+        if found.unreadable_grant {
+            self.damaged(None, "grant");
+        }
+        Ok(Some(found.record))
+    }
+
     /// Runs `f` in one `BEGIN IMMEDIATE` transaction. `point` fires before it begins
     /// and `commit` right before `COMMIT`; any error rolls everything back. While
     /// writes are held, `f` runs in a savepoint of the held transaction instead.
@@ -2489,17 +2504,34 @@ fn principal_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<PrincipalRow> {
     Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
 }
 
-fn principal_from(c: &Connection, row: PrincipalRow) -> Result<PrincipalRecord, StoreError> {
+/// A principal and whether one of its grants could not be read. Such a grant names no
+/// Swarm and is left out of the record (SPEC §15.11). That is right where the principal
+/// acts: it keeps its other Swarms. Who asks which principal holds a Swarm must refuse
+/// instead ([`PrincipalStore::principals`]), because the unreadable grant may be the one.
+struct FoundPrincipal {
+    record: PrincipalRecord,
+    unreadable_grant: bool,
+}
+
+fn principal_from(c: &Connection, row: PrincipalRow) -> Result<FoundPrincipal, StoreError> {
     let (id, operator, epoch, hash, revoked) = row;
     let mut stmt = c
         .prepare("SELECT swarm_id FROM grants WHERE principal = ?1")
         .map_err(|e| sql_err(&e))?;
-    let scopes = stmt
-        .query_map([&id], |r| r.get::<_, String>(0))
-        .map_err(|e| sql_err(&e))?
-        .map(|r| parse(&r.map_err(|e| sql_err(&e))?))
-        .collect::<Result<_, _>>()?;
-    Ok(PrincipalRecord {
+    let rows = stmt
+        .query_map([&id], |r| Ok(r.get::<_, String>(0).ok()))
+        .map_err(|e| sql_err(&e))?;
+    let mut scopes = BTreeSet::new();
+    let mut unreadable_grant = false;
+    for row in rows {
+        match row.map_err(|e| sql_err(&e))?.map(|s| s.parse()) {
+            Some(Ok(swarm)) => {
+                scopes.insert(swarm);
+            }
+            _ => unreadable_grant = true,
+        }
+    }
+    let record = PrincipalRecord {
         id: parse_principal(&id)?,
         operator: operator.map(|o| parse(&o)).transpose()?,
         scopes,
@@ -2508,6 +2540,10 @@ fn principal_from(c: &Connection, row: PrincipalRow) -> Result<PrincipalRecord, 
             .map(|h| <[u8; 32]>::try_from(h.as_slice()).map_err(|_| corrupt()))
             .transpose()?,
         revoked,
+    };
+    Ok(FoundPrincipal {
+        record,
+        unreadable_grant,
     })
 }
 
@@ -2538,14 +2574,14 @@ pub(crate) fn principal_live_in(
 pub(crate) fn live_principal_in(
     c: &Connection,
     who: &PrincipalRef,
-) -> Result<Option<PrincipalRecord>, StoreError> {
+) -> Result<Option<FoundPrincipal>, StoreError> {
     match principal_in(c, who)? {
         Some(p) if principal_live_in(c, who)? == Some(true) => Ok(Some(p)),
         _ => Ok(None),
     }
 }
 
-fn principal_in(c: &Connection, id: &PrincipalRef) -> Result<Option<PrincipalRecord>, StoreError> {
+fn principal_in(c: &Connection, id: &PrincipalRef) -> Result<Option<FoundPrincipal>, StoreError> {
     c.query_row(
         &format!("SELECT {PRINCIPAL_COLUMNS} FROM principals WHERE principal_id = ?1"),
         [principal(id)],
@@ -2659,18 +2695,18 @@ impl PrincipalStore for SqliteStore {
     }
 
     fn principal(&self, id: &PrincipalRef) -> Result<Option<PrincipalRecord>, StoreError> {
-        self.read(|c| principal_in(c, id))
+        self.principal_found(|c| principal_in(c, id))
     }
 
     fn live_principal(&self, id: &PrincipalRef) -> Result<Option<PrincipalRecord>, StoreError> {
-        self.read(|c| live_principal_in(c, id))
+        self.principal_found(|c| live_principal_in(c, id))
     }
 
     fn principal_by_token(
         &self,
         token_hash: &[u8; 32],
     ) -> Result<Option<PrincipalRecord>, StoreError> {
-        self.read(|c| {
+        self.principal_found(|c| {
             c.query_row(
                 &format!(
                     "SELECT {PRINCIPAL_COLUMNS} FROM principals
@@ -2698,7 +2734,13 @@ impl PrincipalStore for SqliteStore {
                 .map_err(|e| sql_err(&e))?
                 .collect::<Result<_, _>>()
                 .map_err(|e| sql_err(&e))?;
-            rows.into_iter().map(|r| principal_from(c, r)).collect()
+            rows.into_iter()
+                .map(|r| match principal_from(c, r)? {
+                    // The list answers who holds a Swarm (SPEC §12.5, §12.6).
+                    p if p.unreadable_grant => Err(corrupt()),
+                    p => Ok(p.record),
+                })
+                .collect()
         })
     }
 

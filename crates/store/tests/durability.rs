@@ -1055,7 +1055,12 @@ mod tests {
         .unwrap();
         drop(c);
         let store = h.service.store_mut();
-        assert!(store.principal(&op).is_err(), "the row is unreadable");
+        // The operator keeps its other Swarms (Lead #461); the list of all principals,
+        // which says who holds a Swarm, stays unreadable.
+        let swarm = SWARM.parse().unwrap();
+        let kept = store.principal(&op).unwrap().unwrap().scopes;
+        assert_eq!(kept.into_iter().collect::<Vec<_>>(), [swarm]);
+        assert!(store.principals().is_err(), "the row is unreadable");
         let done = store
             .revoke_principal(&op, WallMs(NOW), &[])
             .unwrap()

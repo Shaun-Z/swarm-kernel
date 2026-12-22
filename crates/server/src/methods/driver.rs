@@ -373,13 +373,11 @@ impl<S: Store> Service<S> {
         delivery: &DeliveryRecord,
         session: &SessionRecord,
     ) -> Result<(Lease, LeaseEpoch, DeliveryStatus), KernelError> {
-        let epoch = LeaseEpoch::new(
-            delivery
-                .lease_epoch
-                .checked_add(1)
-                .ok_or(KernelError::Internal)?,
-        )
-        .map_err(|_| KernelError::Internal)?;
+        // A stored epoch without a next one was never issued.
+        let epoch = LeaseEpoch::new(delivery.lease_epoch.saturating_add(1));
+        let epoch = self.decoded(&session.swarm, "delivery", epoch)?;
+        let wire_epoch =
+            self.decoded(&session.swarm, "delivery", Positive::try_from(epoch.get()))?;
         let next = transition(delivery.status, DeliveryEvent::Lease, traits(caller))
             .map_err(|_| KernelError::Internal)?
             .next;
@@ -397,7 +395,7 @@ impl<S: Store> Service<S> {
         )?;
         let lease = Lease {
             delivery_id: Str(delivery.delivery_id),
-            lease_epoch: Positive::try_from(epoch.get()).map_err(|_| KernelError::Internal)?,
+            lease_epoch: wire_epoch,
             lease_ttl_ms: Uint53::try_from(self.config.lease_ttl_ms)
                 .map_err(|_| KernelError::Internal)?,
             message,
@@ -595,7 +593,11 @@ impl<S: Store> Service<S> {
                 Err(_) => return Ok(Some(swarm)),
             };
             if !may_lease_delivery(d.status, &d.domain, &target) {
-                let w = self.strand_write(&d, self.wall_now(), "lease")?;
+                let w = match self.strand_write(&d, self.wall_now(), "lease") {
+                    Ok(w) => w,
+                    Err(KernelError::CorruptStore) => return Ok(Some(swarm)),
+                    Err(e) => return Err(e),
+                };
                 if let Some(v) = views.get_mut(vi) {
                     if let Some(slot) = v.pending.get_mut(di) {
                         slot.status = w.next;

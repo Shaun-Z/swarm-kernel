@@ -1169,6 +1169,135 @@ mod tests {
     }
 
     /// `swarm.list` leaves out no Swarm without saying so.
+    /// B2 of the verifier (#459): a number that no lease can follow, and a row that
+    /// contradicts itself, mark their Swarm. The other one gets its leases in the same
+    /// call, not an `internal`.
+    #[test]
+    fn a_lease_passes_over_deliveries_that_contradict_themselves() {
+        for set in [
+            // The last number the protocol has, so there is no next lease.
+            "lease_epoch = 9007199254740991, exposed = 1",
+            "lease_epoch = 9007199254740992, exposed = 1",
+            "lease_epoch = 9223372036854775807, exposed = 1",
+            "stranded = 1",
+            "admission_order = 9007199254740992",
+            "expires_at = 9007199254740992",
+        ] {
+            let mut h = harness();
+            let sql = format!("UPDATE deliveries SET {set} WHERE seq = 3 AND swarm = '{BAD}'");
+            assert_eq!(raw(&h).execute(&sql, []).unwrap(), 1, "{set}");
+            let leased = lease(&mut h, 64);
+            assert!(leased.contains(&id("dlv", GOOD, 3)), "{set}: {leased:?}");
+            assert!(
+                leased.iter().all(|d| !d.contains("_0A")),
+                "{set}: {leased:?}"
+            );
+            assert!(!h.service.is_served(&BAD.parse().unwrap()), "{set}");
+            assert!(h.service.is_served(&GOOD.parse().unwrap()), "{set}");
+        }
+        // The epoch before the last one still leads to a lease.
+        let mut h = harness();
+        let sql = format!(
+            "UPDATE deliveries SET lease_epoch = 9007199254740990, exposed = 1
+             WHERE seq = 3 AND swarm = '{BAD}'"
+        );
+        raw(&h).execute(&sql, []).unwrap();
+        assert!(lease(&mut h, 64).contains(&id("dlv", BAD, 3)));
+    }
+
+    /// What the kernel logs for a call that succeeds.
+    fn logged(h: &mut H, who: &str, method: &str, p: &Value) -> Vec<String> {
+        use swarm_kernel_server::conn::{Connection, Step};
+        use swarm_kernel_testkit::{fakes::SeededRandom, harness::NoTokens};
+        let v = "0.4".parse().unwrap();
+        let c = h.caller(who).unwrap();
+        let mut c = c
+            .on(ConnectionId(if who == "driver" { 1 } else { 2 }))
+            .at(v);
+        c.credential_epoch = Some(1);
+        let mut conn = Connection::authenticated_at(c.clone(), v);
+        let payload = json!({"id": 1, "method": method, "params": p}).to_string();
+        let step = conn.on_payload(payload.as_bytes(), &SeededRandom::new(1), &NoTokens);
+        let Step::Execute { method, params, .. } = step else {
+            panic!("not executed");
+        };
+        let reply = h.service.handle(&c, method, params);
+        assert!(reply.result.is_ok(), "{:?}", reply.result);
+        reply.notes
+    }
+
+    /// B3 of the verifier (#459): a principal with one unreadable grant still logs in and
+    /// acts in its other Swarms, and the log says it once. Who holds a Swarm is another
+    /// question (Lead #461): the list of all principals stays unreadable, and nobody
+    /// adopts the Swarm whose operator may only be hidden by the damage.
+    #[test]
+    fn an_unreadable_grant_costs_its_principal_only_that_swarm() {
+        use swarm_kernel_core::traits::{PrincipalStore, StoreError};
+        use swarm_kernel_proto::handshake::PrincipalKind;
+        use swarm_kernel_proto::preauth::TokenVerifier;
+        use swarm_kernel_server::auth::{PrincipalVerifier, create_principal, token_hash};
+        use swarm_kernel_testkit::backend::FixtureStore;
+        use swarm_kernel_testkit::fakes::SeededRandom;
+        for (who, principal) in [("operator", OP), ("driver", DRV)] {
+            let mut h = harness();
+            let random = SeededRandom::new(5);
+            let store = h.service.store_mut();
+            let new = create_principal(store, &random, None, PrincipalKind::Operator, WallMs(NOW));
+            let PrincipalRef::Operator(other) = new.unwrap().principal else {
+                panic!("not an operator")
+            };
+            let db = raw(&h);
+            // The fixture stores the grants of operators only.
+            db.execute_batch(&format!(
+                "INSERT INTO grants (principal, swarm_id) VALUES ('{DRV}', '{BAD}'), ('{DRV}', '{GOOD}')"
+            ))
+            .unwrap();
+            let hash = token_hash(&[7; 32]);
+            db.execute(
+                "UPDATE principals SET token_hash = ?1 WHERE principal_id = ?2",
+                rusqlite::params![&hash[..], principal],
+            )
+            .unwrap();
+            let sql = format!(
+                "UPDATE grants SET swarm_id = 'x' WHERE swarm_id = '{BAD}'
+                 AND principal = '{principal}'"
+            );
+            assert_eq!(db.execute(&sql, []).unwrap(), 1);
+
+            let found = PrincipalVerifier::new(h.service.store()).verify(&[7; 32]);
+            let scopes: Vec<String> = found
+                .expect("logs in")
+                .scopes
+                .iter()
+                .map(|s| s.0.to_string())
+                .collect();
+            assert_eq!(scopes, [GOOD], "{who}");
+            let mut notes = Vec::new();
+            for _ in 0..3 {
+                let p = json!({"swarm_id": GOOD});
+                notes.extend(logged(&mut h, "operator", "swarm.status", &p));
+                notes.extend(logged(&mut h, "driver", "driver.lease", &json!({"max": 1})));
+                h.tick().unwrap();
+                notes.extend(h.service.take_notes());
+            }
+            let said = notes.iter().filter(|n| n.contains("grant")).count();
+            assert_eq!(said, 1, "{who} {notes:?}");
+            for swarm in [BAD, GOOD] {
+                assert!(h.service.is_served(&swarm.parse().unwrap()), "{who}");
+            }
+
+            assert_eq!(h.service.store().principals(), Err(StoreError::Corrupt));
+            let before = h.service.store().snapshot_text();
+            let adopted = h.service.adopt_check(other, &BAD.parse().unwrap());
+            assert_eq!(
+                adopted.map(drop).unwrap_err(),
+                swarm_kernel_core::error::KernelError::CorruptStore,
+                "{who}"
+            );
+            assert_eq!(h.service.store().snapshot_text(), before, "{who}");
+        }
+    }
+
     #[test]
     fn a_list_never_hides_a_damaged_swarm() {
         for sql in [
