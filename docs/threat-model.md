@@ -1906,10 +1906,16 @@ Interfaces reserved now (under `R1`–`R4`) so `v1` does not become multi-device
   reason `owner_changed` (§15.11); deadline does not settle `uncertain`;
   inbox still lists it for ack. It leaves `uncertain` by recipient ack,
   domain-principal evidence, or gated `delivery.resolve`; cross-domain
-  `requeue` needs `accept_duplicate: true`, records acceptance and sets the
-  domain to that of the next lease (post-requeue timing open in CHALLENGE C1,
-  plan §14.15). **Residual:** a compromised owner driver still controls its
-  own namespace (`ATK-029`–`ATK-031`); R1 same-UID.
+  `requeue` needs `accept_duplicate: true`. R2 `a9b8f0e` (CHALLENGE C1): in
+  that resolve transaction the domain becomes the recipient current-session
+  domain (owner+binding) so the next lease can happen; with no current session
+  or pull-only it has no domain until the next lease sets it (pull-only ends
+  by ack/deadline); the old lease closes and old-domain evidence is ignored
+  thereafter; `outcome_unknown` and `duplicate_accepted` remain, no refusal
+  (even idempotent from the new domain) clears the flag, only a terminal state
+  ends it, deadline gives `uncertain` never `expired`; leaving the new domain
+  again gives `uncertain`/`owner_changed`. **Residual:** a compromised owner
+  driver still controls its own namespace (`ATK-029`–`ATK-031`); R1 same-UID.
 - **Conformance Vector Testable**: **Yes** — plan §14.1–§14.2: same-kind
   second-driver lapse, gated reassignment without/with duplicate acceptance,
   proven no-effect reroute, cleanup after reassignment/revocation, handoff
@@ -1976,8 +1982,10 @@ Interfaces reserved now (under `R1`–`R4`) so `v1` does not become multi-device
   `queued` deliveries are checked at every lease and inbox listing with
   §7.1's same deadline+authorization check; failure settles by §8
   authorization loss in that transaction (`expired`, or `uncertain` with
-  `outcome_unknown`) and is not returned; inbox writes the exposed marks and
-  settlements with audit. `message.ack` checks authorization for every
+  `outcome_unknown`) and is not returned; inbox is explicitly not a pure read
+  (R2 `a9b8f0e`): it writes only exposed marks and settlements in its own
+  transaction with audit; a repeated identical call may return fewer items,
+  never an uncommitted state. `message.ack` checks authorization for every
   queued/dispatching/handed_off/uncertain ID first (failure `closed`;
   queued/dispatching settle per §8; handed_off/uncertain keep state), then
   queued deadline, then closed/already_consumed/consumed. History `get`/`list`
@@ -2017,9 +2025,12 @@ Interfaces reserved now (under `R1`–`R4`) so `v1` does not become multi-device
   switch": `origin: registered` is a precondition checked before replay
   lookup, before any passphrase and before any effect for `paseo.swarm.mode.*`,
   `paseo.swarm.handback.*` and offline `swarm downgrade` (§12.5); wire answer
-  `conflict` / `not_extension_swarm`; CLI `swarm downgrade` answers
-  `not_extension_swarm`, exit 1, nothing written (CHALLENGE C2 asks whether
-  `swarm downgrade prepare` is included before writing its request file).
+  `conflict` / `not_extension_swarm`; CLI answers `not_extension_swarm`, exit
+  1, nothing written. R2 `a9b8f0e` (CHALLENGE C2): `swarm downgrade prepare`
+  refuses before writing a request file; `swarm downgrade` refuses right after
+  reading the request file, before replay lookup, passphrase and any write;
+  `swarm receipt show`/`consume` answer as unknown receipt (no hand-back record
+  exists for a created Swarm); `swarm show` and `swarm adopt` stay available.
   Adoption moves ownership only and never enables a native switch; created
   recovery goes through core plans (`create`/`reset`) or `session.open`.
   **Residual:** R1 same-UID home owner can still run CLI with passphrase;
