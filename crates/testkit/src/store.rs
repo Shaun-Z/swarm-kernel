@@ -220,6 +220,7 @@ pub struct MemoryStore {
     rows_counter: std::sync::atomic::AtomicU64,
     /// The principal every write re-checks (Lead #275 D1), as `SqliteStore` does.
     fence: Option<swarm_kernel_core::traits::WriteFence>,
+    relied: Vec<swarm_kernel_core::traits::ReliedSession>,
     fence_tripped: bool,
 }
 
@@ -245,6 +246,7 @@ impl MemoryStore {
             t: Tables::default(),
             rows_counter: std::sync::atomic::AtomicU64::new(0),
             fence: None,
+            relied: Vec::new(),
             fence_tripped: false,
         }
     }
@@ -307,6 +309,13 @@ impl MemoryStore {
                 self.fence_tripped = true;
                 return Err(StoreError::Revoked);
             }
+        }
+        if !self
+            .relied
+            .iter()
+            .all(|s| session_current_t(&self.t, &s.swarm, &s.session_id, s.epoch))
+        {
+            return Err(StoreError::NotLive);
         }
         let mut next = self.t.clone();
         let out = f(&mut next)?;
@@ -1665,6 +1674,11 @@ fn bind_in(t: &mut Tables, session: SessionRecord, at: WallMs) -> Result<(), Sto
 impl PrincipalStore for MemoryStore {
     fn set_write_fence(&mut self, fence: Option<swarm_kernel_core::traits::WriteFence>) {
         self.fence = fence;
+        self.relied.clear();
+    }
+
+    fn rely_on_sessions(&mut self, sessions: Vec<swarm_kernel_core::traits::ReliedSession>) {
+        self.relied = sessions;
     }
 
     fn take_fence_tripped(&mut self) -> bool {

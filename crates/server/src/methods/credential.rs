@@ -181,6 +181,18 @@ impl<S: Store> Service<S> {
                 }
                 return Err(KernelError::Conflict("the session epoch is not current"));
             }
+            // The ceiling rested on a session that has ended: the member's own one, as
+            // check 6 answers, or an ancestor's, as check 8 does.
+            Err(StoreError::NotLive) => {
+                let own = self
+                    .store
+                    .session_current(&swarm, &session.session_id, session.epoch)?;
+                return Err(if own {
+                    refused(Reason::CeilingExceeds)
+                } else {
+                    KernelError::Conflict("the session epoch is not current")
+                });
+            }
             Err(e) => return Err(e.into()),
         }
         self.committed()?;
@@ -241,7 +253,10 @@ impl<S: Store> Service<S> {
             .map_err(|_| invalid("a ceiling entry is not a valid grant"))?;
         let live = self.live(swarm)?;
         match ceiling_delegable(&members.effective(), &live, member, &grants) {
-            Decision::Allow => Ok(()),
+            Decision::Allow => {
+                self.rely_on(&live, member);
+                Ok(())
+            }
             Decision::Deny(_) => Err(refused(Reason::CeilingExceeds)),
         }
     }

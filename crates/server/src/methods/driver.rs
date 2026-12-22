@@ -169,18 +169,22 @@ impl SwarmView {
     /// recipient and a generated sender's ancestor chain is active; the sender itself
     /// need not have a current session (SPEC §7.1, e2f9a6e).
     fn allowed(&self, d: &DeliveryRecord) -> bool {
-        let mut chain = Live(self.live.0.clone());
-        chain.0.insert(d.sender.clone());
+        let chain = self.live.assuming(&d.sender);
         if !self.members.reachable(&d.recipient) {
             return false;
         }
-        authorize(
+        let allowed = authorize(
             &self.members.effective(),
             &chain,
             &d.sender,
             Action::MessageSend { to: &d.recipient },
         )
-        .is_allowed()
+        .is_allowed();
+        // Only what an allowed sender's ancestors rest on: a denial needs no session.
+        if allowed {
+            self.live.also(&chain);
+        }
+        allowed
     }
 }
 
@@ -195,6 +199,9 @@ struct OccupancyPlan {
     /// The members whose current session is reported `idle`.
     idle: BTreeSet<(SwarmId, MemberId)>,
 }
+
+/// Selections of one `driver.lease` before it answers `busy`.
+const LEASE_TRIES: usize = 3;
 
 /// A delivery chosen for a lease, before the transaction.
 struct Grant {
@@ -221,6 +228,20 @@ impl<S: Store> Service<S> {
     // ------------------------------------------------------------ driver.lease
 
     pub(crate) fn driver_lease(&mut self, caller: &Caller, p: DriverLeaseParams) -> Outcome {
+        // When an ancestor's session ended between the selection and the write, nothing
+        // was written: select again, now without that ancestor (SPEC §7.1 lease-time
+        // check). Each try needs another session to end, so one is nearly always enough.
+        for _ in 0..LEASE_TRIES {
+            match self.lease_once(caller, &p) {
+                Err(KernelError::Refused(Reason::NotLive)) => {}
+                out => return out,
+            }
+        }
+        Err(self.busy())
+    }
+
+    fn lease_once(&mut self, caller: &Caller, p: &DriverLeaseParams) -> Outcome {
+        self.store.rely_on_sessions(Vec::new());
         caller.driver_id().ok_or(KernelError::Forbidden)?;
         let max = usize::from(p.max.unwrap_or(DriverLeaseParams::DEFAULT_MAX));
         if !(1..=usize::from(DriverLeaseParams::MAX)).contains(&max) {
@@ -512,6 +533,8 @@ impl<S: Store> Service<S> {
             }
             grants.push(Grant { record: d, session });
         }
+        let relied = views.iter().flat_map(|v| v.live.relied()).collect();
+        self.store.rely_on_sessions(relied);
         Ok(())
     }
 

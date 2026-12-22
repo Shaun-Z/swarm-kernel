@@ -378,6 +378,7 @@ impl From<crate::traits::StoreError> for KernelError {
             StoreError::Corrupt => KernelError::CorruptStore,
             StoreError::Conflict => KernelError::Conflict("the stored state changed"),
             StoreError::Revoked => KernelError::Unauthenticated,
+            StoreError::NotLive => KernelError::Refused(Reason::NotLive),
             StoreError::CreatedSwarm => KernelError::Refused(Reason::NotExtensionSwarm),
             StoreError::Exhausted | StoreError::Injected(_) | StoreError::Unavailable => {
                 KernelError::Internal

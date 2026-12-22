@@ -70,6 +70,10 @@ pub enum StoreError {
     /// The acting principal is unknown, or was revoked after its credential was checked.
     #[error("the principal is unknown or revoked")]
     Revoked,
+    /// A session an authorization relied on is no longer current
+    /// ([`PrincipalStore::rely_on_sessions`]). Nothing was written.
+    #[error("a session the authorization relied on has ended")]
+    NotLive,
     #[error("a sequence space is exhausted")]
     Exhausted,
     /// A switch step on a created Swarm, which never switches (SPEC §15.12).
@@ -725,6 +729,14 @@ pub struct WriteFence {
     pub credential_epoch: Option<u64>,
 }
 
+/// A session that was current when an authorization decision relied on it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReliedSession {
+    pub swarm: SwarmId,
+    pub session_id: SessionId,
+    pub epoch: Epoch,
+}
+
 impl WriteFence {
     /// Whether the principal is live given its stored `(revoked, epoch)`, if any.
     ///
@@ -762,7 +774,15 @@ pub trait PrincipalStore {
     /// Sets or clears the [`WriteFence`] that every following write checks inside its
     /// own transaction (Lead #275 D1). The service sets it for the duration of one
     /// request; writes made for nobody (the tick, recovery) run without one.
+    /// Also forgets the sessions of [`Self::rely_on_sessions`].
     fn set_write_fence(&mut self, fence: Option<WriteFence>);
+    /// Names the sessions the authorization of the current request relied on (its
+    /// live chain, SPEC §15.6), replacing any named before (Lead #364). `principal
+    /// revoke` can end them in another process after the decision, so every write
+    /// until the fence is set again or cleared requires each to be current, inside
+    /// its own transaction and after the [`WriteFence`], and otherwise refuses with
+    /// [`StoreError::NotLive`] before writing anything.
+    fn rely_on_sessions(&mut self, sessions: Vec<ReliedSession>);
     /// Whether a write was refused by the fence since the last call; resets it.
     fn take_fence_tripped(&mut self) -> bool;
     fn principal(&self, id: &PrincipalRef) -> Result<Option<PrincipalRecord>, StoreError>;

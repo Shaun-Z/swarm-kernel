@@ -479,6 +479,7 @@ impl<S: Store> Service<S> {
             &parent,
             Action::MemberSpawn { grants: &grants },
         ))?;
+        self.rely_on(&live, &parent);
         let grants_json = grants_json(&p.grants)?;
         let launch = LaunchDigests {
             launch: digest_bytes(&p.launch_digest)?,
@@ -688,6 +689,7 @@ impl<S: Store> Service<S> {
             &proposal.parent,
             Action::MemberSpawn { grants: &grants },
         ))?;
+        self.rely_on(&live, &proposal.parent);
         let mut write = LifecycleWrite::new(swarm, now, record.lineage_revision);
         // 4. The member ID is still free; otherwise the proposal is superseded.
         let member_id = proposal.member_id.clone();
@@ -869,6 +871,7 @@ impl<S: Store> Service<S> {
                         actor,
                         Action::MemberTerminate { target: &target },
                     ))?;
+                    self.rely_on(&live, actor);
                 }
                 let mut out: Vec<(MemberId, TerminationReason)> = members
                     .effective()

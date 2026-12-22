@@ -291,6 +291,8 @@ pub struct SqliteStore {
     held: bool,
     /// The principal every write re-checks in its transaction (Lead #275 D1).
     fence: Option<swarm_kernel_core::traits::WriteFence>,
+    /// The sessions the current request's authorization relied on.
+    relied: Vec<swarm_kernel_core::traits::ReliedSession>,
     /// A write was refused by [`Self::fence`].
     fence_tripped: bool,
 }
@@ -443,6 +445,7 @@ impl SqliteStore {
             rows_counter: std::sync::atomic::AtomicU64::new(0),
             held: false,
             fence: None,
+            relied: Vec::new(),
             fence_tripped: false,
         };
         store.configure()?;
@@ -479,6 +482,7 @@ impl SqliteStore {
             rows_counter: std::sync::atomic::AtomicU64::new(0),
             held: false,
             fence: None,
+            relied: Vec::new(),
             fence_tripped: false,
         };
         store
@@ -650,11 +654,12 @@ impl SqliteStore {
         self.faults.check(point)?;
         let faults = self.faults.clone();
         let fence = self.fence;
+        let relied = self.relied.clone();
         if self.held {
             // Inside the held transaction: a savepoint, so a failed write leaves the
             // rest of it as it was; the held transaction commits it.
             let sp = self.conn.savepoint().map_err(|e| sql_err(&e))?;
-            if let Err(e) = check_fence(&sp, fence.as_ref()) {
+            if let Err(e) = check_fence(&sp, fence.as_ref(), &relied) {
                 self.fence_tripped |= e == StoreError::Revoked;
                 return Err(e);
             }
@@ -669,7 +674,7 @@ impl SqliteStore {
             .map_err(|e| sql_err(&e))?;
         // The fence is read under the write lock, so a revocation or rotation that
         // committed while this write waited for the lock is seen here.
-        if let Err(e) = check_fence(&tx, fence.as_ref()) {
+        if let Err(e) = check_fence(&tx, fence.as_ref(), &relied) {
             self.fence_tripped |= e == StoreError::Revoked;
             return Err(e);
         }
@@ -681,8 +686,23 @@ impl SqliteStore {
 }
 
 /// [`swarm_kernel_core::traits::WriteFence`] inside a write transaction: the
-/// principal's stored row, read again under the write lock.
+/// principal's stored row, read again under the write lock, then the sessions the
+/// request's authorization relied on.
 fn check_fence(
+    tx: &Connection,
+    fence: Option<&swarm_kernel_core::traits::WriteFence>,
+    relied: &[swarm_kernel_core::traits::ReliedSession],
+) -> Result<(), StoreError> {
+    check_principal(tx, fence)?;
+    for s in relied {
+        if !credential::session_current_in(tx, &s.swarm, &s.session_id, s.epoch)? {
+            return Err(StoreError::NotLive);
+        }
+    }
+    Ok(())
+}
+
+fn check_principal(
     tx: &Connection,
     fence: Option<&swarm_kernel_core::traits::WriteFence>,
 ) -> Result<(), StoreError> {
@@ -2190,6 +2210,11 @@ fn orphaned_by(tx: &Connection, id: &PrincipalRef) -> Result<Revocation, StoreEr
 impl PrincipalStore for SqliteStore {
     fn set_write_fence(&mut self, fence: Option<swarm_kernel_core::traits::WriteFence>) {
         self.fence = fence;
+        self.relied.clear();
+    }
+
+    fn rely_on_sessions(&mut self, sessions: Vec<swarm_kernel_core::traits::ReliedSession>) {
+        self.relied = sessions;
     }
 
     fn take_fence_tripped(&mut self) -> bool {

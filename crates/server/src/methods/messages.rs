@@ -7,7 +7,7 @@ use swarm_kernel_core::fingerprint::{SendFields, send_fingerprint};
 use swarm_kernel_core::ids::{DeliveryId, MemberId, SwarmId};
 use swarm_kernel_core::policy::Grant;
 use swarm_kernel_core::traits::{
-    Admission, AdmitOutcome, DeliveryRecord, PrincipalRef, StoredMessage, WallMs,
+    Admission, AdmitOutcome, DeliveryRecord, PrincipalRef, StoreError, StoredMessage, WallMs,
 };
 use swarm_kernel_proto::credential::SessionMessageSendParams;
 use swarm_kernel_proto::text::Str;
@@ -167,6 +167,7 @@ impl<S: Store> Service<S> {
             }
             Decision::Deny(_) => return Err(KernelError::Forbidden),
         }
+        self.rely_on(&live, &sender);
         // 4. `reply_to` exists and is visible to the sender; any failure is not_found.
         let reply_to = match p.reply_to {
             None => None,
@@ -232,26 +233,31 @@ impl<S: Store> Service<S> {
             limits: self.config.queue,
             remember_since: WallMs(now.0.saturating_sub(self.config.idempotency_window_ms)),
         };
-        let (message_id, delivery_id, duplicate) = match self.store.admit(admission)? {
-            AdmitOutcome::Admitted {
-                message_id,
-                delivery_id,
-            } => (message_id, delivery_id, false),
-            AdmitOutcome::Duplicate {
-                message_id,
-                delivery_id,
-            } => (message_id, delivery_id, true),
-            AdmitOutcome::FingerprintConflict => {
-                return Err(KernelError::Conflict(
-                    "idempotency_key was used for a different message",
-                ));
-            }
-            AdmitOutcome::QueueFull => {
-                return Err(KernelError::Busy {
-                    retry_after_ms: self.config.busy_retry_after_ms,
-                });
-            }
-        };
+        let (message_id, delivery_id, duplicate) =
+            match self.store.admit(admission).map_err(|e| match e {
+                // An ancestor's session ended since the decision above: its answer now.
+                StoreError::NotLive => KernelError::Forbidden,
+                e => e.into(),
+            })? {
+                AdmitOutcome::Admitted {
+                    message_id,
+                    delivery_id,
+                } => (message_id, delivery_id, false),
+                AdmitOutcome::Duplicate {
+                    message_id,
+                    delivery_id,
+                } => (message_id, delivery_id, true),
+                AdmitOutcome::FingerprintConflict => {
+                    return Err(KernelError::Conflict(
+                        "idempotency_key was used for a different message",
+                    ));
+                }
+                AdmitOutcome::QueueFull => {
+                    return Err(KernelError::Busy {
+                        retry_after_ms: self.config.busy_retry_after_ms,
+                    });
+                }
+            };
         self.committed()?;
         let mut events = Vec::new();
         if !duplicate {

@@ -7,6 +7,7 @@
 //! policy cache, event pacing) is rebuilt or safely reset on restart; the lease service
 //! order for fairness is persisted by the store.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -33,7 +34,7 @@ use swarm_kernel_core::shadow::ShadowStore;
 use swarm_kernel_core::traits::{
     AuditEvent, AuthorityStore, Clock, ControlStore, DeliveryRecord, FaultInjector, LedgerStore,
     MessageStore, MonoMs, OperationKey, OperationRecord, OutboxStore, PrincipalStore, RandomSource,
-    SessionRecord, TransitionWrite, WallMs, WriteFence,
+    ReliedSession, SessionRecord, TransitionWrite, WallMs, WriteFence,
 };
 use swarm_kernel_proto::envelope::{Method, Params};
 use swarm_kernel_proto::handshake::Version;
@@ -301,11 +302,47 @@ pub(crate) fn to_object<T: Serialize>(value: &T) -> Result<Map<String, Value>, K
 }
 
 /// Sessions with a current epoch, for [`swarm_kernel_core::authz::authorize`].
-pub(crate) struct Live(pub BTreeSet<MemberId>);
+/// It remembers which sessions a decision relied on, so that the write that follows
+/// can require them again ([`Service::rely_on`]).
+#[derive(Default)]
+pub(crate) struct Live {
+    sessions: BTreeMap<MemberId, ReliedSession>,
+    /// A member taken as live without a session (the sender at lease time, §7.1).
+    assumed: Option<MemberId>,
+    relied: RefCell<BTreeMap<MemberId, ReliedSession>>,
+}
+
+impl Live {
+    /// The same sessions, with `member` taken as live and nothing relied on yet.
+    pub(crate) fn assuming(&self, member: &MemberId) -> Self {
+        Self {
+            sessions: self.sessions.clone(),
+            assumed: Some(member.clone()),
+            relied: RefCell::default(),
+        }
+    }
+
+    /// Counts what `other` relied on as relied on here as well.
+    pub(crate) fn also(&self, other: &Self) {
+        let theirs = other.relied.borrow().clone();
+        self.relied.borrow_mut().extend(theirs);
+    }
+
+    pub(crate) fn relied(&self) -> Vec<ReliedSession> {
+        self.relied.borrow().values().copied().collect()
+    }
+}
 
 impl Liveness for Live {
     fn is_live(&self, member: &MemberId) -> bool {
-        self.0.contains(member)
+        if self.assumed.as_ref() == Some(member) {
+            return true;
+        }
+        let Some(session) = self.sessions.get(member) else {
+            return false;
+        };
+        self.relied.borrow_mut().insert(member.clone(), *session);
+        true
     }
 }
 
@@ -790,7 +827,7 @@ impl<S: Store> Service<S> {
             // Unreachable: every caller resolves a committed policy first. Kept
             // deliberately empty (deny by default) if that ever changes.
             debug_assert!(false, "live() reached without a committed policy");
-            return Ok(Live(BTreeSet::new()));
+            return Ok(Live::default());
         };
         let ids: Vec<MemberId> = members
             .policy
@@ -798,15 +835,31 @@ impl<S: Store> Service<S> {
             .map(|m| m.id.clone())
             .chain(members.latest.keys().cloned())
             .collect();
-        let mut live = BTreeSet::new();
+        let mut sessions = BTreeMap::new();
         for id in ids {
             if let Some(s) = self.store.current_session(swarm, &id)?
                 && members.owns(&s)
             {
-                live.insert(id);
+                let relied = ReliedSession {
+                    swarm: *swarm,
+                    session_id: s.session_id,
+                    epoch: s.epoch,
+                };
+                sessions.insert(id, relied);
             }
         }
-        Ok(Live(live))
+        Ok(Live {
+            sessions,
+            ..Live::default()
+        })
+    }
+
+    /// The writes that follow in this request require every session the decisions on
+    /// `live` relied on, and the one of `actor`, to be current still (Lead #364). When
+    /// one is not, the store writes nothing and answers [`StoreError::NotLive`].
+    pub(crate) fn rely_on(&mut self, live: &Live, actor: &MemberId) {
+        live.is_live(actor);
+        self.store.rely_on_sessions(live.relied());
     }
 
     /// The current sessions of `ids` (one indexed point read each), by member.
