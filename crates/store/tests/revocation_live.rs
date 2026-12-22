@@ -374,6 +374,45 @@ mod tests {
         );
     }
 
+    /// Every column of the Swarm's intents and deliveries.
+    fn work(db: &Connection) -> Vec<Vec<rusqlite::types::Value>> {
+        let mut out = Vec::new();
+        for (table, key) in [("intents", "swarm_id"), ("deliveries", "swarm")] {
+            let sql = format!("SELECT * FROM {table} WHERE {key} = '{SWARM}' ORDER BY rowid");
+            let mut stmt = db.prepare(&sql).unwrap();
+            let n = stmt.column_count();
+            let rows = stmt.query_map([], |r| (0..n).map(|i| r.get(i)).collect());
+            out.extend(rows.unwrap().map(Result::unwrap));
+        }
+        out
+    }
+
+    /// The ending of the Swarm can be planned but not written to its end: no number is
+    /// left for the `cleanup` of the leased reset. What was written of it is undone, so
+    /// the Swarm's work is as it was; the sessions end all the same.
+    #[test]
+    fn an_ending_that_fails_half_way_leaves_the_work_as_it_was() {
+        let mut h = harness();
+        send(&mut h, SWARM, LEAD, "alice", "k1");
+        lease(&mut h, "driver_a").unwrap();
+        send(&mut h, SWARM, LEAD, "alice", "k2");
+        let there = json!({"swarm_id": SWARM});
+        call(&mut h, "driver_a", "driver.intents", &there).unwrap();
+        let db = raw(&h);
+        let last = "UPDATE intents SET seq = 9223372036854775807";
+        assert_eq!(db.execute(last, []).unwrap(), 1);
+        let before = work(&db);
+        assert_eq!(before.len(), 3);
+        let (done, _) = other_process(&h, Arc::new(NoFaults))
+            .revoke_principal(&driver_a())
+            .unwrap();
+        assert_eq!(done.unsettled, [SWARM.parse().unwrap()]);
+        assert_eq!(work(&db), before);
+        let ended = "SELECT COUNT(*) FROM sessions WHERE end_reason = 'revoked'";
+        let n: i64 = db.query_row(ended, [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 2, "alice's in both Swarms");
+    }
+
     /// Everything a revocation writes.
     fn written(db: &Connection) -> Vec<i64> {
         [
