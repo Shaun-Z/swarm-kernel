@@ -49,6 +49,7 @@ mod tests {
         a_stranded_delivery_is_settled_by_the_recipient => stranded;
         the_leased_session_counts_as_running => cap;
         a_session_that_was_replaced_is_not_held => replaced;
+        an_acknowledgement_after_the_run_holds_nothing => finished;
         the_driver_hears_that_the_next_message_can_go => wakes;
         a_held_delivery_is_released => held;
         an_operator_cannot_resolve_it => resolve;
@@ -326,6 +327,7 @@ mod tests {
             f[rows][2]["message_id"]["swarm_id"] = json!(OTHER);
         }
         f["authority"][OTHER] = f["authority"][SWARM].clone();
+        f["principals"]["operator"]["scopes"] = json!([SWARM, OTHER]);
         let mut h = harness::<S>(&f);
         let who = bob(&mut h);
         let mut elsewhere = seq(3);
@@ -497,9 +499,7 @@ mod tests {
             assert_eq!(lease(&mut h), [""; 0]);
             assert_eq!(report(&mut h, 1, &outcome).code(), code);
             assert_eq!(lease(&mut h), [""; 0]);
-            let idle = json!({"sessions": [{"state": "idle",
-                "session": {"session_id": sess("bob"), "epoch": 1}}]});
-            ok(&call(&mut h, "driver", "driver.occupancy", &idle));
+            idle(&mut h);
             assert_eq!(lease(&mut h), [dlv(2)]);
         }
     }
@@ -536,6 +536,29 @@ mod tests {
         let who = bob(&mut h);
         assert_eq!(ack(&mut h, &who, &[1]), ["consumed"]);
         assert_eq!(lease(&mut h), [dlv(2)]);
+    }
+
+    /// The run after a handoff is over when the driver says so, and an acknowledgement
+    /// that comes later starts none.
+    fn finished<S: FixtureStore>() {
+        let mut f = fixture();
+        f["policy"]["concurrency"]["per_provider"]["codex"] = json!(1);
+        add(&mut f, 1, "bob", "queued", &json!({}));
+        add(&mut f, 2, "carol", "queued", &json!({}));
+        let mut h = harness::<S>(&f);
+        let who = bob(&mut h);
+        assert_eq!(lease(&mut h), [dlv(1)]);
+        ok(&report(&mut h, 1, &json!({"kind": "handed_off"})));
+        idle(&mut h);
+        assert_eq!(ack(&mut h, &who, &[1]), ["consumed"]);
+        assert_eq!(lease(&mut h), [dlv(2)]);
+    }
+
+    /// The driver reports that bob's session is idle.
+    fn idle<S: FixtureStore>(h: &mut Harness<S>) {
+        let p = json!({"sessions": [{"state": "idle",
+            "session": {"session_id": sess("bob"), "epoch": 1}}]});
+        ok(&call(h, "driver", "driver.occupancy", &p));
     }
 
     /// The driver was told about the second message when it could not lease it yet.
