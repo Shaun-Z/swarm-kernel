@@ -24,7 +24,9 @@ pub(crate) fn run<S: FixtureStore>(v: &Vector) -> Option<R> {
         "policy-v04-ceiling-intersection" | "policy-v04-contact-members-topology" => {
             authorize_cases
         }
-        "policy-v04-omitted-delegates-implied" => delegation_cases,
+        // `split-scope` (R3, #104 note): delegation from the union of same-name
+        // grants at one link, in the same case shape.
+        "policy-v04-omitted-delegates-implied" | "policy-v04-split-scope" => delegation_cases,
         "policy-v04-pool-allowlist-omitted" => step_cases::<S>,
         "policy-v04-pool-allowlist-omitted-core" => spawn_pool_cases,
         _ => return None,
