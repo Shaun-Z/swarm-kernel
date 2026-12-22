@@ -3,6 +3,7 @@
 //! implied stages whose absence becomes `missing`.
 
 use serde::{Deserialize, Serialize};
+use swarm_kernel_core::ids::MAX_SAFE_INTEGER;
 use swarm_kernel_proto::shadow::{NativeOutcome, Operation, StageName};
 
 use Operation as O;
@@ -96,6 +97,15 @@ pub struct Attempt {
     pub operation: Operation,
     pub recorded: Vec<Recorded>,
     pub pending: Vec<Pending>,
+}
+
+impl Pending {
+    /// When the stage becomes `missing`. An observer may name any deadline of the
+    /// protocol (Lead #471): after the last one no moment is left, so the largest number
+    /// stands for never, and the store can keep it.
+    fn due(&self, late_ms: u64) -> u64 {
+        self.deadline.saturating_add(late_ms).min(MAX_SAFE_INTEGER)
+    }
 }
 
 /// Capture order (SPEC §13.5): by ordinal within a run, by `observed_at` across runs.
@@ -220,7 +230,7 @@ impl Attempt {
         self.pending
             .iter()
             .filter(|p| !p.counted)
-            .map(|p| p.deadline.saturating_add(late_ms))
+            .map(|p| p.due(late_ms))
             .min()
     }
 
@@ -228,7 +238,7 @@ impl Attempt {
     pub fn take_missing(&mut self, now: u64, late_ms: u64) -> Vec<StageName> {
         let mut out = Vec::new();
         for p in &mut self.pending {
-            if !p.counted && p.deadline.saturating_add(late_ms) <= now {
+            if !p.counted && p.due(late_ms) <= now {
                 p.counted = true;
                 out.push(p.stage);
             }

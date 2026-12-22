@@ -1210,7 +1210,6 @@ mod tests {
         assert_eq!(leases["leases"].as_array().unwrap().len(), 1, "{leases}");
     }
 
-    /// `swarm.list` leaves out no Swarm without saying so.
     /// B2 of the verifier (#459): a number that no lease can follow, and a row that
     /// contradicts itself, mark their Swarm. The other one gets its leases in the same
     /// call, not an `internal`.
@@ -1340,6 +1339,7 @@ mod tests {
         }
     }
 
+    /// `swarm.list` leaves out no Swarm without saying so.
     #[test]
     fn a_list_never_hides_a_damaged_swarm() {
         for sql in [
