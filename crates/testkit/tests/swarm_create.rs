@@ -345,7 +345,7 @@ mod tests {
 
     use swarm_kernel_core::traits::{AuditEvent, PrincipalRef};
     use swarm_kernel_proto::handshake::Version;
-    use swarm_kernel_server::caller::ConnectionId;
+    use swarm_kernel_server::caller::{Caller, ConnectionId};
     use swarm_kernel_testkit::backend::FixtureStore;
     use swarm_kernel_testkit::harness::{Harness, Response};
     use swarm_kernel_testkit::vectors::authority_harness;
@@ -565,5 +565,98 @@ mod tests {
         }
         check::<MemoryStore>();
         check::<SqliteStore>();
+    }
+
+    /// Lead #215 item 8, #286: a Swarm made by `swarm.create` carries a whole
+    /// exchange without Paseo. Its plan creates alice (`paseo`) and bob
+    /// (`acme.chat`, a kind no part of the kernel knows); two fake drivers, one per
+    /// kind, attach, each leases only the `create` of its own kind and binds it; then
+    /// alice sends to bob, and only bob's driver leases the delivery, with bob's
+    /// binding, and settles it.
+    #[test]
+    fn a_created_swarm_routes_between_two_drivers_of_different_kinds() {
+        fn check<S: FixtureStore>(store: &str) {
+            const DRV_B: &str = "drv_1123456789ABCDEFGHJKMNPQRS";
+            let mut f = fixture();
+            f["principals"]["driver_b"] = json!({"kind": "driver", "id": DRV_B,
+                "scopes": [], "operator": OP, "capabilities": ["ack", "lifecycle"]});
+            let p = params(
+                "op-c",
+                "team-a",
+                json!([
+                    create_entry("alice", "paseo"),
+                    create_entry("bob", "acme.chat")
+                ]),
+            );
+            grant(&mut f, "operator", &p);
+            let mut h = harness::<S>(&f);
+            let created = call(&mut h, "operator", &p);
+            let swarm = created.ok().unwrap()["swarm_id"].clone();
+            let a = h.caller("driver_a").unwrap().on(ConnectionId(1));
+            let b = h.caller("driver_b").unwrap().on(ConnectionId(2));
+            let ask = |h: &mut Harness<S>, c: &Caller, method: &str, p: Value| {
+                let r = h.call_at(c, Version::V0_3, method, &p);
+                r.ok()
+                    .cloned()
+                    .unwrap_or_else(|| panic!("{store}: {method}: {r:?}"))
+            };
+            let mut sessions = Vec::new();
+            for (c, kind, member) in [(&a, "paseo", "alice"), (&b, "acme.chat", "bob")] {
+                ask(
+                    &mut h,
+                    c,
+                    "driver.attach",
+                    json!({"swarm_id": swarm, "worker_generation": 1,
+                        "binding_kinds": [kind], "operation_id": format!("op-a-{kind}")}),
+                );
+                let intents = ask(&mut h, c, "driver.intents", json!({"swarm_id": swarm}));
+                let intents = intents["intents"].as_array().cloned().unwrap_or_default();
+                assert_eq!(intents.len(), 1, "{store}: {kind}: {intents:?}");
+                assert_eq!(intents[0]["member_id"], json!(member), "{store}");
+                let bound = ask(
+                    &mut h,
+                    c,
+                    "session.bind",
+                    json!({"swarm_id": swarm, "member_id": member,
+                        "binding": {"kind": kind, "handle": format!("{kind}-{member}")},
+                        "operation_id": format!("op-b-{member}"),
+                        "intent_id": intents[0]["intent_id"]}),
+                );
+                sessions.push(bound["session"].clone());
+            }
+            let alice = sessions[0].clone();
+            let sent = ask(
+                &mut h,
+                &a,
+                "message.send",
+                json!({"swarm_id": swarm,
+                    "from": {"session_id": alice["session_id"], "epoch": alice["epoch"]},
+                    "to": "bob", "thread_id": "t", "summary": "s", "body": "hello bob",
+                    "idempotency_key": "k1"}),
+            );
+            let delivery = sent["delivery_id"].clone();
+            let none = ask(&mut h, &a, "driver.lease", json!({"max": 8}));
+            assert_eq!(none["leases"], json!([]), "{store}");
+            let leased = ask(&mut h, &b, "driver.lease", json!({"max": 8}));
+            let lease = &leased["leases"][0];
+            assert_eq!(lease["delivery_id"], delivery, "{store}");
+            assert_eq!(lease["recipient"]["member_id"], json!("bob"), "{store}");
+            assert_eq!(
+                lease["recipient"]["binding"],
+                json!({"kind": "acme.chat", "handle": "acme.chat-bob"}),
+                "{store}"
+            );
+            assert_eq!(lease["message"]["body"], json!("hello bob"), "{store}");
+            let settled = ask(
+                &mut h,
+                &b,
+                "driver.report",
+                json!({"delivery_id": delivery, "lease_epoch": lease["lease_epoch"],
+                    "outcome": {"kind": "handed_off"}}),
+            );
+            assert_eq!(settled["state"], json!("handed_off"), "{store}");
+        }
+        check::<MemoryStore>("memory");
+        check::<SqliteStore>("sqlite");
     }
 }

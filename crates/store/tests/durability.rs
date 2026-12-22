@@ -2502,45 +2502,101 @@ mod tests {
     #[test]
     fn a_v15_database_migrates_to_v16_with_registered_origins() {
         use swarm_kernel_core::authority::{Authority, SwarmOrigin};
-        use swarm_kernel_core::traits::AuthorityStore;
+        use swarm_kernel_core::traits::{AuthorityStore, StoreError};
+        const NATIVE: &str = "swarm_1123456789ABCDEFGHJKMNPQRS";
         let dir = temp_store_dir().unwrap();
         let _guard = DirGuard(dir.clone());
         let path = swarm_kernel_store::create_v15_database(&dir).unwrap();
         {
+            // A switched `kernel` Swarm and a `native` one, as schema 15 stored them.
             let c = Connection::open(&path).unwrap();
             c.execute_batch(&format!(
                 "INSERT INTO swarms VALUES ('{SWARM}', 'prj_0123456789ABCDEFGHJKMNPQRS', 'loc', 'team');
+                 INSERT INTO swarms VALUES ('{NATIVE}', 'prj_1123456789ABCDEFGHJKMNPQRS', 'loc-2', 'team');
                  INSERT INTO swarm_authority (swarm_id, authority, native_mode, mode_revision,
                      driver_epoch, worker_generation, placement_revision, registration_revision,
                      registered_at, lineage_revision)
-                 VALUES ('{SWARM}', 'kernel', 'off', 1, 1, 1, 0, 0, 5, 0);"
+                 VALUES ('{SWARM}', 'kernel', 'off', 1, 1, 1, 0, 0, 5, 0);
+                 INSERT INTO swarm_authority (swarm_id, authority, native_mode, mode_revision,
+                     driver_epoch, worker_generation, placement_revision, registration_revision,
+                     registered_at, lineage_revision)
+                 VALUES ('{NATIVE}', 'native', 'off', 0, 0, 0, 0, 0, 5, 0);"
             ))
             .unwrap();
         }
         let store = SqliteStore::open(&dir, Arc::new(NoFaults)).unwrap();
-        let swarm: swarm_kernel_core::ids::SwarmId = SWARM.parse().unwrap();
-        let record = store.authority(&swarm).unwrap().unwrap();
-        assert_eq!(record.origin, SwarmOrigin::Registered);
-        assert_eq!(record.authority, Authority::Kernel);
-        drop(store);
+        let switched: swarm_kernel_core::ids::SwarmId = SWARM.parse().unwrap();
+        let native: swarm_kernel_core::ids::SwarmId = NATIVE.parse().unwrap();
+        for (id, authority) in [(switched, Authority::Kernel), (native, Authority::Native)] {
+            let record = store.authority(&id).unwrap().unwrap();
+            assert_eq!(record.origin, SwarmOrigin::Registered, "{id}");
+            assert_eq!(record.authority, authority, "{id}");
+        }
         let c = Connection::open(&path).unwrap();
         let version: u32 = c
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
         assert_eq!(version, SCHEMA_VERSION);
-        let row: (String, Option<String>, Option<String>) = c
-            .query_row(
-                "SELECT origin, created_title, created_placement FROM swarm_authority",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        let mut stmt = c
+            .prepare(
+                "SELECT origin, created_title, created_placement FROM swarm_authority \
+                 ORDER BY swarm_id",
             )
             .unwrap();
-        assert_eq!(row, ("registered".to_owned(), None, None));
+        let rows: Vec<(String, Option<String>, Option<String>)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        drop(stmt);
+        assert_eq!(rows, vec![("registered".to_owned(), None, None); 2]);
+        check_invariants(&path, None);
+        // Lead #270, #272 corruption probes: an unknown origin is refused by the
+        // column's CHECK; a registered Swarm with `created_*` values, and a switched
+        // Swarm marked `created`, are corrupt when read.
         assert!(
             c.execute("UPDATE swarm_authority SET origin = 'adopted'", [])
                 .is_err()
         );
-        check_invariants(&path, None);
+        drop(store);
+        let fresh = || SqliteStore::open(&dir, Arc::new(NoFaults)).unwrap();
+        for (sql, id) in [
+            (
+                format!(
+                    "UPDATE swarm_authority SET created_title = 't' WHERE swarm_id = '{NATIVE}'"
+                ),
+                native,
+            ),
+            (
+                format!(
+                    "UPDATE swarm_authority SET created_placement = 'p' WHERE swarm_id = '{SWARM}'"
+                ),
+                switched,
+            ),
+            (
+                format!("UPDATE swarm_authority SET origin = 'created' WHERE swarm_id = '{SWARM}'"),
+                switched,
+            ),
+            (
+                format!(
+                    "UPDATE swarm_authority SET origin = 'created' WHERE swarm_id = '{NATIVE}'"
+                ),
+                native,
+            ),
+        ] {
+            c.execute_batch(&sql).unwrap();
+            assert_eq!(
+                fresh().authority(&id).err(),
+                Some(StoreError::Corrupt),
+                "{sql}"
+            );
+            c.execute_batch(
+                "UPDATE swarm_authority SET origin = 'registered', created_title = NULL, \
+                 created_placement = NULL",
+            )
+            .unwrap();
+        }
+        assert!(fresh().authority(&switched).unwrap().is_some());
     }
 
     #[test]

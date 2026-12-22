@@ -349,6 +349,11 @@ pub fn parse_request(bytes: &[u8]) -> Result<Request, String> {
             // The method must accept exactly these params, as the kernel will.
             envelope::parse_params(method, params.clone())
                 .map_err(|e| format!("request file: params: {e}"))?;
+            // A definition whose authority cannot be shown cannot be approved
+            // (SPEC §15.5 "Gate").
+            if method == Method::SwarmCreate {
+                create_summary(&params)?;
+            }
         }
         (GrantKind::Read, Some(GateKind::Read)) => {
             if params.len() != 1 || !params.get("swarm_id").is_some_and(Value::is_string) {
@@ -391,6 +396,20 @@ pub fn summary(r: &Request) -> String {
             READ_METHODS.join(", ")
         ));
     }
+    if r.method == Method::SwarmCreate {
+        let op = r.params.get("operation_id").map(Value::to_string);
+        lines.push(format!(
+            "  operation_id:   {}",
+            op.unwrap_or_else(|| "-".to_owned())
+        ));
+        match create_summary(&r.params) {
+            Ok(more) => lines.extend(more),
+            Err(e) => lines.push(format!("  (no summary: {})", json!(e))),
+        }
+        lines.push(format!("  request digest: sha256:{}", hex(&r.digest)));
+        lines.push(String::new());
+        return lines.join("\n");
+    }
     for (k, v) in &r.params {
         let shown = match v {
             Value::Object(_) | Value::Array(_) => {
@@ -404,6 +423,160 @@ pub fn summary(r: &Request) -> String {
     lines.push(format!("  request digest: sha256:{}", hex(&r.digest)));
     lines.push(String::new());
     lines.join("\n")
+}
+
+/// The authority a `swarm.create` definition grants, computed from the exact params
+/// the request digest covers, with every omitted default written out (SPEC §15.5
+/// "Gate", R3 #104 item 5): the natural key, title and placement; every member with
+/// its Role, pool and effective grants (each with its scope or "unscoped", or the
+/// default rules with the capabilities they imply); `contact_members` and the
+/// Orchestrator (display only); pool caps and `expiry_minutes`; `spawn_policy` with
+/// every field; and every plan entry with its member and `binding_kind`. Values are
+/// JSON-encoded, so no control character reaches the terminal. A definition the
+/// kernel would refuse (an invalid policy, a format-1 policy, generated members, a
+/// plan entry other than a `create` with a kind) has no summary.
+pub fn create_summary(params: &Map<String, Value>) -> Result<Vec<String>, String> {
+    use swarm_kernel_core::lineage::SpawnPolicy;
+    use swarm_kernel_core::policy::{IMPLIED_BY_OMITTED, PolicyFormat};
+    use swarm_kernel_proto::lifecycle::PlanAction;
+    use swarm_kernel_proto::wire::SwarmCreateParams;
+    let p: SwarmCreateParams = serde_json::from_value(Value::Object(params.clone()))
+        .map_err(|e| format!("request file: params: {e}"))?;
+    let policy = p
+        .policy
+        .to_core()
+        .map_err(|e| format!("request file: the policy is invalid: {e:?}"))?;
+    if policy.format() != PolicyFormat::V2 {
+        return Err("request file: swarm.create takes only a format 2 policy".into());
+    }
+    if policy.has_generated_members() {
+        return Err("request file: the policy names generated members".into());
+    }
+    // JSON-encoded, so no control character reaches the terminal.
+    macro_rules! j {
+        ($v:expr) => {
+            serde_json::to_string($v).unwrap_or_else(|_| "\"?\"".to_owned())
+        };
+    }
+    let list = |items: Vec<String>| {
+        if items.is_empty() {
+            "(none)".to_owned()
+        } else {
+            items.join(", ")
+        }
+    };
+    let reg = &p.registration;
+    let mut lines = vec![
+        "  The new Swarm is kernel from its start and never switches (SPEC §15.5).".to_owned(),
+        format!(
+            "  natural key:    locator {} team_id {}",
+            j!(&reg.locator),
+            j!(&reg.team_id)
+        ),
+        format!(
+            "  title:          {}",
+            reg.title.as_ref().map_or("(none)".to_owned(), |t| j!(t))
+        ),
+        format!(
+            "  placement:      {}",
+            reg.placement
+                .as_ref()
+                .map_or("(none)".to_owned(), |t| j!(t))
+        ),
+        "  members:".to_owned(),
+    ];
+    for m in policy.members() {
+        let grants = match policy.role(&m.role).map(|r| r.grants.as_ref()) {
+            // A missing Role never passes validation; fail closed all the same.
+            None => "none".to_owned(),
+            Some(None) => format!(
+                "default rules: {} (unscoped)",
+                IMPLIED_BY_OMITTED.join(", ")
+            ),
+            Some(Some(g)) if g.is_empty() => "none".to_owned(),
+            Some(Some(g)) => g
+                .iter()
+                .map(|g| match g.scope_values() {
+                    None => format!("{} unscoped", j!(&g.kind())),
+                    Some(scope) => format!("{} scope {}", j!(&g.kind()), j!(&scope)),
+                })
+                .collect::<Vec<_>>()
+                .join("; "),
+        };
+        lines.push(format!(
+            "    {} role {} pool {} grants: {grants}",
+            j!(&m.id.as_str()),
+            j!(&m.role.as_str()),
+            m.pool
+                .as_ref()
+                .map_or("(none: uncapped)".to_owned(), |p| j!(&p.as_str()))
+        ));
+    }
+    lines.push(format!(
+        "  contact_members: {}",
+        list(
+            policy
+                .contact_members()
+                .iter()
+                .map(|m| j!(&m.as_str()))
+                .collect()
+        )
+    ));
+    lines.push(format!(
+        "  orchestrator:   {} (display only)",
+        policy
+            .orchestrator()
+            .map_or("(none)".to_owned(), |m| j!(&m.as_str()))
+    ));
+    let c = policy.concurrency();
+    lines.push(format!(
+        "  pool caps:      {} (any other pool is uncapped)",
+        list(
+            c.pools
+                .iter()
+                .map(|(p, cap)| format!("{} {cap}", j!(&p.as_str())))
+                .collect()
+        )
+    ));
+    lines.push(format!("  expiry_minutes: {}", c.expiry_minutes));
+    let (sp, given) = match policy.spawn_policy() {
+        Some(sp) => (sp.clone(), "given"),
+        None => (SpawnPolicy::default(), "absent: defaults"),
+    };
+    lines.push(format!(
+        "  spawn_policy ({given}): auto_approve {} max_generated_members {} max_depth {} allowed_pools [{}] rate {} out_of_policy {}",
+        sp.auto_approve,
+        sp.max_generated_members,
+        sp.max_depth,
+        sp.allowed_pools
+            .iter()
+            .map(|p| j!(&p.as_str()))
+            .collect::<Vec<_>>()
+            .join(", "),
+        sp.rate.map_or("(none)".to_owned(), |r| format!(
+            "{} per {} minutes",
+            r.max_spawns, r.window_minutes
+        )),
+        sp.out_of_policy.as_str()
+    ));
+    let plan = p.plan.unwrap_or_default();
+    lines.push(format!("  plan:           {} entries", plan.len()));
+    for e in &plan {
+        let kind = match (&e.action, &e.binding_kind) {
+            (PlanAction::Create, Some(k)) => k,
+            _ => {
+                return Err(
+                    "request file: every plan entry must be a create with a binding_kind".into(),
+                );
+            }
+        };
+        lines.push(format!(
+            "    create {} binding_kind {}",
+            j!(&e.member_id),
+            j!(kind)
+        ));
+    }
+    Ok(lines)
 }
 
 /// The running kernel a grant is bound to.

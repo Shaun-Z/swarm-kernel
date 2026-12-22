@@ -409,3 +409,128 @@ mod tests {
         }
     }
 }
+
+/// Lead #286 item 2, SPEC §15.5 "Gate": the summary of a fixed `swarm.create`
+/// request shows the authority the definition grants with every omitted default
+/// written out. A definition the kernel would refuse cannot be approved.
+#[cfg(test)]
+mod create_summary {
+    use serde_json::{Value, json};
+    use swarm_kernel::operator;
+
+    const OP: &str = "op_0123456789ABCDEFGHJKMNPQRS";
+
+    fn digest(byte: &str) -> String {
+        format!("sha256:{}", byte.repeat(32))
+    }
+
+    fn file(params: Value) -> Vec<u8> {
+        json!({"format": 1, "operator": OP, "kind": "operation", "method": "swarm.create",
+            "params": params})
+        .to_string()
+        .into_bytes()
+    }
+
+    fn params() -> Value {
+        json!({
+            "operation_id": "op-create",
+            "registration": {"locator": "loc-1", "team_id": "team-a", "title": "A team",
+                "placement": "proj-1"},
+            "policy": {
+                "format": 2,
+                "orchestrator_member_id": "lead",
+                "contact_members": ["lead"],
+                "roles": [
+                    {"role_id": "plain"},
+                    {"role_id": "worker", "grants": [
+                        {"capability": "team.message", "scope": ["lead", "bob"]},
+                        {"capability": "files.read"},
+                        {"capability": "acme:tools", "scope": ["grep"]}]},
+                    {"role_id": "mute", "grants": []}
+                ],
+                "members": [
+                    {"member_id": "lead", "role_id": "plain"},
+                    {"member_id": "alice", "role_id": "worker", "pool": "fast"},
+                    {"member_id": "bob", "role_id": "mute"}
+                ],
+                "concurrency": {"pools": {"fast": 2}, "expiry_minutes": 30}
+            },
+            "plan": [
+                {"action": "create", "member_id": "alice", "launch_digest": digest("bb"),
+                    "prompt_digest": digest("cc"), "binding_kind": "acme.chat",
+                    "replay_key": "rk-alice"}
+            ]
+        })
+    }
+
+    #[test]
+    fn a_fixed_definition_shows_every_default() {
+        let r = operator::parse_request(&file(params())).unwrap();
+        let want = [
+            "Approve this kernel request?",
+            "  operator:       op_0123456789ABCDEFGHJKMNPQRS",
+            "  kind:           operation",
+            "  method:         swarm.create",
+            "  operation_id:   \"op-create\"",
+            "  The new Swarm is kernel from its start and never switches (SPEC §15.5).",
+            "  natural key:    locator \"loc-1\" team_id \"team-a\"",
+            "  title:          \"A team\"",
+            "  placement:      \"proj-1\"",
+            "  members:",
+            "    \"alice\" role \"worker\" pool \"fast\" grants: \"team.message\" scope [\"bob\",\"lead\"]; \"files.read\" unscoped; \"acme:tools\" scope [\"grep\"]",
+            "    \"bob\" role \"mute\" pool (none: uncapped) grants: none",
+            "    \"lead\" role \"plain\" pool (none: uncapped) grants: default rules: team.message, shell, web.search, web.fetch, files.read, files.write (unscoped)",
+            "  contact_members: \"lead\"",
+            "  orchestrator:   \"lead\" (display only)",
+            "  pool caps:      \"fast\" 2 (any other pool is uncapped)",
+            "  expiry_minutes: 30",
+            "  spawn_policy (absent: defaults): auto_approve false max_generated_members 6 max_depth 2 allowed_pools [] rate (none) out_of_policy refuse",
+            "  plan:           1 entries",
+            "    create \"alice\" binding_kind \"acme.chat\"",
+            "  request digest: sha256:943d6d8368cf334c95ba1b6e11a6d81c9c3475476ed11b85510044fa0da012ae",
+            "",
+        ]
+        .join("\n");
+        assert_eq!(operator::summary(&r), want);
+
+        // A given spawn_policy is shown with every field.
+        let mut given = params();
+        given["policy"]["spawn_policy"] = json!({"auto_approve": true,
+            "max_generated_members": 3, "max_depth": 1, "allowed_pools": ["fast"],
+            "rate": {"window_minutes": 10, "max_spawns": 2}, "out_of_policy": "propose"});
+        let shown = operator::summary(&operator::parse_request(&file(given)).unwrap());
+        assert!(
+            shown.contains(
+                "  spawn_policy (given): auto_approve true max_generated_members 3 max_depth 1 \
+                 allowed_pools [\"fast\"] rate 2 per 10 minutes out_of_policy propose"
+            ),
+            "{shown}"
+        );
+    }
+
+    /// A definition the kernel would refuse has no summary and cannot be approved.
+    #[test]
+    fn a_definition_without_a_summary_cannot_be_approved() {
+        let mut format1 = params();
+        format1["policy"]["format"] = json!(1);
+        let mut reset = params();
+        reset["plan"][0]["action"] = json!("reset");
+        let mut kindless = params();
+        if let Some(e) = kindless["plan"][0].as_object_mut() {
+            e.remove("binding_kind");
+        }
+        let mut generated = params();
+        generated["policy"]["members"][2]["parent_member_id"] = json!("lead");
+        let mut unknown_role = params();
+        unknown_role["policy"]["members"][2]["role_id"] = json!("nobody");
+        for (name, p) in [
+            ("format 1", format1),
+            ("reset", reset),
+            ("kindless", kindless),
+            ("generated", generated),
+            ("unknown role", unknown_role),
+        ] {
+            assert!(operator::parse_request(&file(p)).is_err(), "{name}");
+        }
+    }
+}
