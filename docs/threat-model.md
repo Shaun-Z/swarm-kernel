@@ -173,7 +173,7 @@
   3. Policy held by the kernel as a snapshot committed **only** by the human-initiated Apply path, never re-read from checkout YAML by agent operations.
   - `prev_hash` and `origin_sig` remain **reserved for multi-device**.
   - See **R5** below for the credential issue/revoke audit-growth residual.
-- **`R5` (Issuer-privilege audit-growth residual, v0.4 R3, #104 item 6)**: Credential issue and revoke each write one bounded-size audit event; the append-only audit log follows the retention setting (unbounded by default) and the kernel does not rate-limit issue/revoke. Only an operator or a driver principal can issue, and such a principal can already grow the ledger by other means (bind/end sessions, send messages); a driver looping issue/revoke is a misbehaving trusted principal and the operator revokes it (§12.2, §15.3). Per-Swarm caps bound live/dead credential rows (4 live per session, 1,024 live and 8,192 dead records per Swarm) but not audit rows. Accepted residual next to R1; tested/asserted in SPEC §15.3 and plan §14.16 item 6.
+- **`R5` (Issuer-privilege audit-growth residual, v0.4 R3, #104 item 6)**: Credential issue and revoke each write one bounded-size audit event; audit rows are **append-only and unbounded, whatever the message retention setting** (§8 retains all audit events even when ledger retention is configured) and the kernel does not rate-limit issue/revoke. Only an operator or a driver principal can issue, and such a principal can already grow the ledger by other means (bind/end sessions, send messages); a driver looping issue/revoke is a misbehaving trusted principal and the operator revokes it (§12.2, §15.3). Per-Swarm caps bound live/dead credential rows (4 live per session, 1,024 live and 8,192 dead records per Swarm) but not audit rows. Accepted residual next to R1; tested/asserted in SPEC §15.3 and plan §14.16 item 6.
 - **`R6` (No secrets on command lines; H2-DEP Lead #108)**: A token placed in a harness's command line (for example `claude --mcp-config '<json>'` or `codex -c …`) is readable by **every local user** through `/proc/<pid>/cmdline`, which is wider than R1's same-UID boundary. The token must never be a literal on argv or in per-launch config strings: the H2 convention passes only a path in `SWARM_KERNEL_CREDENTIAL_FILE` (path is not secret) and the server reads the token from that owner-only file; the env fallback `SWARM_KERNEL_CREDENTIAL` is allowed only where the harness expands it from its own environment, never as a literal on argv. The token never appears in MCP traffic, tool results, logs or errors. Accepted design constraint (H2 SPEC CLI section; `docs/h2-mcp-dependency.md` §5).
 - **`R7` (Credential-file handling and same-UID/file-race residual; H2-DEP Lead #108)**: The issuer creates `SWARM_KERNEL_CREDENTIAL_FILE` as an owner-only 0600 file in a 0700 directory; the `swarm-kernel mcp` server opens without following a final symlink, checks owner and mode, reads the token into a zeroized buffer, presents it only in kernel `auth`, and deletes the file after reading, so the token is on disk only from issue until server start. A same-UID process can still read/replace/unlink the file before deletion or read process memory (R1), and can race the path within its own UID's directory; owner/mode/symlink checks block other UIDs and symlink-following, not same-UID races. The file path is not secret. If the process crashes before deletion a 0600 token file may remain until cleanup/revocation; the server starts no children, and cannot scrub `SWARM_KERNEL_CREDENTIAL` from its own env without `unsafe`, so the fallback env should be avoided where possible and never used by child-spawning servers. Accepted residual documented in H2 SPEC CLI section; tests assert symlink/owner/mode refusal, deletion after read, zeroized buffer, no token in MCP stdout/stderr.
 - **`R2` (Per-origin message ordering; single authority scoped to control state)**: Messages are ordered by a per-origin-node monotonic `seq` plus causal references; there is **no global message sequencer**. A single authority with fencing epochs applies **only to policy, membership, and spawn budgets**.
@@ -1910,13 +1910,17 @@ Interfaces reserved now (under `R1`–`R4`) so `v1` does not become multi-device
   refusal); the domain check applies at every exit from `dispatching`. When
   the recipient's current domain differs the delivery cannot be pushed;
   recipient session principals still see it in `message.inbox` and it settles
-  only by recipient ack, evidence from its recorded domain (definition
-  includes evidence after the old lease closed by lapse, reconciling
-  §7.1/§15.4/§15.9), expiry by deadline with a terminal state (e.g. `expired`
-  with `outcome_unknown` recorded; never stays `uncertain` forever, **pin to
-  R3 SPEC**), or gated `delivery.resolve` abandon. Cross-domain
+  only by recipient ack, evidence/late report from the principal of its
+  recorded domain **for an open lease only** (open while dispatching or after
+  direct dispatching→uncertain lapse; a lease closed by requeue or idempotent
+  lapse never revives evidence, even after stranding), expiry by deadline as
+  `expired` with `outcome_unknown` kept (the single exception; first observing
+  request applies expiry first — verify R3/R4 SPEC text — never stays
+  `uncertain` forever), or gated `delivery.resolve` abandon. Cross-domain
   `accept_duplicate` requeue is dropped; the pull plane is the recovery path;
-  same opaque handle under same principal/kind preserves the domain.
+  same opaque handle under same principal/kind preserves domain only with
+  native dedup continuity (driver must present a fresh handle or not retry
+  in-domain when a handle is recycled or dedup state lost; R4 driver-conformance).
   **Residual:** a compromised owner driver still controls its own namespace
   (`ATK-029`–`ATK-031`); R1 same-UID.
 - **Conformance Vector Testable**: **Yes** — plan §14.1–§14.2 (R3): pinned
@@ -1991,9 +1995,17 @@ Interfaces reserved now (under `R1`–`R4`) so `v1` does not become multi-device
   **receive right** every session credential has; `ceiling: []` is
   **receive-only** (may run inbox/ack; no send, no capabilities/grant-gated
   action); a read-only consumer is an observer or operator view, not a
-  session. Inbox bookkeeping (`exposed` mark, authorization-loss/deadline
-  settlements) is exactly what a lease writes, in its own transaction with
-  audit, and never widens authority. `message.send` by a session with
+  session. Receive mutations are deliberately different from driver writes
+  (`consumed` reserved to recipient credential; inbox may expose without a
+  push lease or sender FIFO head; ack may settle past deadline ahead of timer):
+  push and pull use the same authorization/deadline predicates for queued
+  deliveries and share common bookkeeping (exposed mark, auth-loss/deadline
+  settlements, audit), in the inbox's own transaction, never widening
+  authority; only the selected recipient's rows change and one delivery's
+  expiry/auth-loss never affects a sender's other deliveries; inbox vs policy/
+  credential revocation ordered both ways (exposure committed while authorized
+  creates history; later revocation does not erase history, but revoked
+  credential cannot read after commit). `message.send` by a session with
   `reply_to` uses the same visibility check as session `get`/`list` including
   exposure: an unexposed inbound reference is indistinguishable from unknown
   (`not_found`). A delivery is **exposed** at its first lease or first inbox
