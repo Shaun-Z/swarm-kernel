@@ -135,6 +135,28 @@
 
 ---
 
+## REPORT — 2026-12-22 (H1-VPLAN-R2: verifier-critical #70 attack entries)
+
+- **Related Task**: `H1-VPLAN-R2` (Lead TASK after verifier-critical REPORT
+  #70 failed the v0.4 design; `TASK H1-SPEC-R2` rulings accepted by the
+  Lead).
+- **Owner**: `verifier`.
+- **Deliverable**: new `ATK-052`–`ATK-061` plus R2 cross-references in
+  `ATK-045`–`ATK-051`, and the matching cases in
+  `docs/verification/v0.4-plan.md` §14. Docs-only, uncommitted until R2
+  commits.
+- **Scope**: outcome-unknown intent/delivery dedup domains across driver/owner
+  changes; `session.open` racing lifecycle intents; pull-plane authorization
+  and deadline; created-Swarm boundary for offline CLI/adoption; pre-creation
+  grant and proposal identity (kind/pool); credential replay/approval/expiry
+  edges; pull-only cleanup/termination/stale resets/historical reconcile;
+  bounds and response sizes; extension echo/schema contract; cross-driver
+  opaque-handle aliasing.
+- **Verification Status**: **Plan/Draft** for the R2 SPEC revision (docs-only;
+  exact error names marked "pin to R2 SPEC" in the plan until R2 lands).
+
+---
+
 # Swarm Communication Kernel: Threat Model & Attack Catalogue
 
 - **Task**: `P0-2` / `P0-2b`
@@ -375,6 +397,16 @@ Interfaces reserved now (under `R1`–`R4`) so `v1` does not become multi-device
 | [`ATK-049`](#atk-049-forged-consumed) | Forged `consumed` | `A1, A4` | N/A (v0.4 design) | High | `v1 kernel` (v0.4 session-principal-only `consumed`) + OS isolation (`R1`) | Yes |
 | [`ATK-050`](#atk-050-member-reaching-extension-capabilities-it-was-not-granted) | Member reaching extension capabilities it was not granted | `A1, A2, A4` | N/A (v0.4 design) | High | `v1 kernel` (v0.4 namespaced extension grants, optional Orchestrator) + Driver semantics | Yes |
 | [`ATK-051`](#atk-051-v03-client-downgrade) | v0.3 client downgrade | `A1, A3, A4` / stale client | N/A (v0.4 design) | High | `v1 kernel` (v0.4-only handshake, no v0.3 fallback) + Plugin | Yes |
+| [`ATK-052`](#atk-052-outcome-unknown-intent-or-delivery-retried-reconciled-or-cleaned-in-another-drivers-namespace) | Outcome-unknown intent or delivery retried, reconciled or cleaned in another driver's namespace | `A1, A4` / faults | N/A (R2 design) | Critical | `v1 kernel` (v0.4 pinned intent + delivery dedup domain) | Yes |
+| [`ATK-053`](#atk-053-sessionopen-racing-an-open-createreset-lifecycle-intent) | `session.open` racing an open `create`/`reset` lifecycle intent | `A1, A4` / operator error | N/A (R2 design) | High | `v1 kernel` (v0.4 CAS + member_busy/supersession) | Yes |
+| [`ATK-054`](#atk-054-pull-plane-authorization-and-deadline-divergence) | Pull-plane authorization and deadline divergence (revoked or overdue bodies exposed via inbox/ack) | `A1, A4` / policy change | N/A (R2 design) | High | `v1 kernel` (v0.4 shared pre-delivery check) | Yes |
+| [`ATK-055`](#atk-055-offline-cli-or-adoption-escaping-the-created-swarm-originregistered-boundary) | Offline CLI or adoption escaping the created-Swarm (`origin=registered`) boundary | `A1, A3, A4` | N/A (R2 design) | Critical | `v1 kernel` (v0.4 origin precondition wire+CLI) + OS isolation (`R1`) | Yes |
+| [`ATK-056`](#atk-056-pre-creation-grant-scope-confusion-and-proposal-identity-ambiguity-binding_kindpool) | Pre-creation grant scope confusion and proposal identity ambiguity (`binding_kind`/`pool`) | `A1, A3, A4` | N/A (R2 design) | Critical | `v1 kernel` (v0.4 pre-creation grant + proposal identity) + OS isolation (`R1`) | Yes |
+| [`ATK-057`](#atk-057-credential-replaygating-order-approval-disclosure-and-clock-rollback-resurrection) | Credential replay/gating order, approval disclosure and clock-rollback resurrection | `A1, A3, A4` | N/A (R2 design) | High | `v1 kernel` (v0.4 explicit order, summary, persisted expiry) + OS isolation (`R1`) | Yes |
+| [`ATK-058`](#atk-058-pull-only-cleanuptermination-stale-reset-and-historical-reconcile-evidence) | Pull-only cleanup/termination, stale reset and historical reconcile evidence | `A1, A4` / faults | N/A (R2 design) | High | `v1 kernel` (v0.4 no-archive end, stale reset cancellation, evidence matrix) | Yes |
+| [`ATK-059`](#atk-059-connection-cap-starvation-capability-budget-reset-and-response-size-pressure) | Connection-cap starvation, capability-budget reset and response-size pressure | `A1, A2, A3` | N/A (R2 design) | High | `v1 kernel` (v0.4 caps, budget persistence, encoded-size bounds) | Yes |
+| [`ATK-060`](#atk-060-extension-echo-and-schema-contract-gaps) | Extension echo and schema contract gaps | `A1, A4` | N/A (R2 design) | High | `v1 kernel` (v0.4 echo/origin contract + registry checks) + Plugin | Yes |
+| [`ATK-061`](#atk-061-cross-driver-opaque-handle-aliasing-in-a-shared-native-namespace) | Cross-driver opaque-handle aliasing in a shared native namespace | `A4` / driver author | N/A (R2 design) | Medium (accepted driver residual) | Driver responsibility (`R1`/driver contract) | Partial |
 
 ---
 
@@ -1391,8 +1423,11 @@ Interfaces reserved now (under `R1`–`R4`) so `v1` does not become multi-device
   closes idle connections of dead credentials; at most 4 credentials per
   session, 1,024 per Swarm and 4 authenticated connections per credential; the
   `hello.role` must be `session`; logs/errors/views never contain the token or
-  hash. **Residual:** a same-UID attacker can also read the kernel home/store
-  directly (`ATK-002`, `ATK-008`), so process isolation cannot be promised;
+  hash. R2 adds: expiry observed is persisted irreversibly so a clock rollback
+  cannot resurrect it (`ATK-057`), and connection/budget pressure is bounded
+  (`ATK-059`). **Residual:** a same-UID attacker can also read the kernel
+  home/store directly (`ATK-002`, `ATK-008`), so process isolation cannot be
+  promised;
   closing it requires separate OS UIDs, container/VM sandboxing, or future
   device-bound/non-exportable credentials.
 - **Conformance Vector Testable**: **Yes** — the credential contract is
@@ -1470,7 +1505,12 @@ Interfaces reserved now (under `R1`–`R4`) so `v1` does not become multi-device
   unnamespaced grants; tests cover both operator-issued (with its
   `operation_id` grant and `credential_withheld` replay rule) and
   driver-issued credentials, including the credential part of `session.open`
-  (same ceiling check and gated approval in the same transaction).
+  (same ceiling check and gated approval in the same transaction). R2 item 8
+  (plan §14.8): the ceiling must match the target itself independently of a
+  generated member's topology exception (scoped `team.message` ceiling
+  excluding parent/`contact_members` denies send and `capability.check`;
+  `ceiling: []` denies send, allows inbox/ack; `capability.check` and send
+  agree; capability-only check promises presence only).
 
 #### `ATK-047`: Driver binding or leasing sessions of a kind it did not declare
 
@@ -1523,7 +1563,9 @@ Interfaces reserved now (under `R1`–`R4`) so `v1` does not become multi-device
   owning driver principal; another driver sees the session as `not_found`.
   §15.8 leases `create`/`reset` only to an attachment that declared the
   intent's `binding_kind` and requires the completing bind to use that kind
-  (`conflict` / `intent_stale`). **Residual:** the kernel cannot verify the
+  (`conflict` / `intent_stale`). R2 adds outcome-unknown pinning/dedup domains
+  (`ATK-052`), same-handle-across-principals isolation being a driver
+  responsibility (`ATK-061`). **Residual:** the kernel cannot verify the
   native handle actually belongs to the member (driver trust, `ATK-029`–
   `ATK-031`); each driver's docs must state its ownership evidence.
 - **Conformance Vector Testable**: **Yes** — §15.14 `driver/`:
@@ -1602,8 +1644,12 @@ Interfaces reserved now (under `R1`–`R4`) so `v1` does not become multi-device
   differs from the expected session's kind (including pull-only) gets
   `conflict` / `kind_change_gated`. Pull-only sessions (`session.open`, kind
   `none`) are owned by the operator, gated, never leased and cannot be moved
-  onto a driver by a token-only call. **Residual:** driver trust for its own
-  sessions remains (`ATK-029`–`ATK-031`); OS same-UID isolation is `R1`.
+  onto a driver by a token-only call. R2 adds pinned outcome-unknown intent/
+  delivery domains (`ATK-052`), `session.open` CAS/member_busy (`ATK-053`),
+  pull-only removal/termination no-archive and stale reset cancellation plus
+  the historical reconcile matrix (`ATK-058`). **Residual:** driver trust for
+  its own sessions remains (`ATK-029`–`ATK-031`); OS same-UID isolation is
+  `R1`.
 - **Conformance Vector Testable**: **Yes** — §15.14 `driver/` and `intent/`:
   `two-drivers-one-swarm`, `lease-to-non-owner`, `attach-supersedes-same-
   principal-only`, `stale-worker-per-driver`, `detach-keeps-sessions`,
@@ -1662,9 +1708,14 @@ Interfaces reserved now (under `R1`–`R4`) so `v1` does not become multi-device
   for a consumed delivery is ignored (closed lease); `delivery.resolve` gets
   `conflict`. `driver.report` outcomes accept only `handed_off`,
   `refused{retryable}` and `uncertain`; the driver `consumed` capability stays
-  unaccepted; `handed_off` keeps its distinct meaning. **Residual:** a same-UID
-  process that steals the session credential can consume as that session until
-  expiry/revocation (`ATK-045`).
+  unaccepted; `handed_off` keeps its distinct meaning. R2 P10 corrects the
+  claim: `consumed` proves only that a valid recipient credential
+  acknowledged the ID — a driver or gated operator that issued that bearer
+  credential holds the same power and could ack without any model reading;
+  `failed` or an operator abandon closes both planes (absent from inbox, ack
+  `closed`) while historical `get`/`list` still expose the body
+  (`ATK-054`). **Residual:** a same-UID process that steals the session
+  credential can consume as that session until expiry/revocation (`ATK-045`).
 - **Conformance Vector Testable**: **Yes** — §15.14 `message/`:
   `ack-from-queued`, `ack-from-dispatching`, `ack-from-handed-off`,
   `ack-from-uncertain`, `ack-expired-closed`, `ack-other-member-not-found`,
@@ -1730,7 +1781,11 @@ Interfaces reserved now (under `R1`–`R4`) so `v1` does not become multi-device
   own grant semantics and must explain them; a driver's own reports remain
   driver claims (`ATK-030`); `contact_members` names distinct current
   configured policy members (unknown/duplicate/>16 → `invalid_params`) and
-  `swarm.terminate` reaches generated members only (§15.6).
+  `swarm.terminate` reaches generated members only (§15.6). R2 item 8:
+  an omitted child `pool` never sidesteps `allowed_pools`; generated topology
+  exception is tested under a scoped `team.message` ceiling and `ceiling: []`
+  with send/check agreement; `capability.check` promises presence only for
+  capability-only queries (§14.8).
 - **Conformance Vector Testable**: **Yes** — §15.14 `policy/`:
   `format-1-refused`, `orchestrator-optional`, `orchestrator-no-powers`,
   `swarm-terminate-grant`, `contact-members-topology`,
@@ -1783,7 +1838,11 @@ Interfaces reserved now (under `R1`–`R4`) so `v1` does not become multi-device
   mandatory orchestrator, core `paseo.read`/guide purposes, driver `consumed`
   capability/outcome, core `publish`/`workspace`/`rebind` intents,
   `{project_ref, workspace_ref}` core placement, `swarm.register` core method);
-  old vectors are retired, not kept as an alternative mode; the plugin ships
+  old vectors are retired, not kept as an alternative mode; R2 adds that
+  grants migrated from a 0.3 ledger never authorize a 0.4 operation, the
+  populated-ledger refusal happens before WAL/schema/discovery writes, an
+  older binary refuses a 0.4 ledger, and the extension echo/schema contract is
+  complete (ATK-060); the plugin ships
   v0.4 in the same phase and its kernel-mode switch fails closed on version
   errors without falling back to native. §15.13: a 0.3 ledger migrates only
   when it holds no Swarm; any Swarm (native included) gives
@@ -1803,6 +1862,415 @@ Interfaces reserved now (under `R1`–`R4`) so `v1` does not become multi-device
   `vectors/ext-paseo/` (updated from v0.3), Rust handshake/ledger tests, plugin
   vitest switch-point tests, and `node scripts/kernel.ts test` / `npm test`
   after the plugin migrates.
+
+#### `ATK-052`: Outcome-unknown intent or delivery retried, reconciled or cleaned in another driver's namespace
+
+- **Risk**: Critical (duplicate native effect, wrong cleanup or a false
+  "delivered/no effect" conclusion across driver namespaces).
+- **Attacker Model(s)**: `A1`, `A4`, faults (lost attachment after an effect
+  may have happened; operator retry; second driver of the same kind).
+- **Affected Asset(s)**: Lifecycle intents, deliveries, native effects,
+  idempotency/cleanup records, ledger.
+- **Description**: An intent (create/reset/archive) or a handed-off delivery
+  whose outcome is unknown (lapsed lease, `uncertain`, `outcome_unknown`) is
+  offered or requeued to another driver, possibly the same kind but with a
+  separate native namespace/target (owner change, reset). The new driver cannot
+  tell whether the earlier effect happened; its refusal or `idempotent_deliver`
+  capability cannot clear the old namespace's uncertainty; cleanup aimed only
+  at the last lessee misses an object the first driver created.
+- **Preconditions**: routing after lapse ignores the acting principal/kind;
+  delivery `outcome_unknown` is cleared by a new-domain driver; cross-driver
+  reconciliation is allowed; cleanup is leased to the last lessee.
+- **Impact**: Duplicate create/reset/archive/prompt, lost or hidden messages,
+  orphaned native objects, false audit certainty.
+- **Proposed Mitigation / Residual**: R2 SPEC `f32b30f`: every intent lease
+  records its **effect domain** `(leasing driver principal, binding_kind)`; an
+  intent that may have run (`dispatching`, `uncertain`, `pending` with
+  `outcome_unknown`) is pinned to the domain of its last lease; only an
+  attachment of that principal declaring that kind may lease/report/reconcile
+  it; its `cleanup` is pinned to the same domain; it waits while detached and
+  on revocation waits for `intent.resolve`/expiry. Moving it needs a gated
+  `intent.resolve action: retry` + `accept_duplicate: true` (audited), which
+  unpins it while `outcome_unknown` stays set; `retry` without
+  `accept_duplicate` keeps the pin; 0.4 accepts `pending`+`outcome_unknown`.
+  Pin ends exactly when `outcome_unknown` clears (only retryable refusal from
+  an `idempotent_lifecycle` lease) or intent ends; no new evidence kind
+  (R2 choice), `not_attempted` covers only the current lease; §14.7
+  cross-driver settlement is overridden. Every delivery lease records its
+  **dedup domain** `(principal, recipient binding (kind, handle))`; a
+  `queued`+`outcome_unknown` delivery is leased only while the current session
+  is in its domain; only a refusal from that domain by an
+  `idempotent_deliver` driver clears `outcome_unknown`. When the current
+  session leaves the domain, every queued delivery with `outcome_unknown` for
+  that domain becomes `uncertain` in the same transaction with settlement
+  reason `owner_changed` (§15.11); deadline does not settle `uncertain`;
+  inbox still lists it for ack. It leaves `uncertain` by recipient ack,
+  domain-principal evidence, or gated `delivery.resolve`; cross-domain
+  `requeue` needs `accept_duplicate: true`, records acceptance and sets the
+  domain to that of the next lease (post-requeue timing open in CHALLENGE C1,
+  plan §14.15). **Residual:** a compromised owner driver still controls its
+  own namespace (`ATK-029`–`ATK-031`); R1 same-UID.
+- **Conformance Vector Testable**: **Yes** — plan §14.1–§14.2: same-kind
+  second-driver lapse, gated reassignment without/with duplicate acceptance,
+  proven no-effect reroute, cleanup after reassignment/revocation, handoff
+  unknown across owner/target change with new-owner refusal not clearing flag,
+  old-domain evidence, ack settles uncertain.
+- **Closing Evidence**: vectors + Rust tests in plan §14.1–§14.2 and §14.9
+  historical matrix; audit of reassignment/duplicate acceptance.
+
+#### `ATK-053`: `session.open` racing an open `create`/`reset` lifecycle intent
+
+- **Risk**: High (two sessions/intents racing, stranded create that can later
+  replace a pull-only session, bypass of gated kind move).
+- **Attacker Model(s)**: `A1`, `A4` / operator error or concurrent clients.
+- **Affected Asset(s)**: Session lifecycle, pull-only session ownership,
+  lifecycle intents, cleanup/archive correctness.
+- **Description**: `session.open` binds a pull-only session while a `create`
+  or `reset` for the same member is pending, leased or uncertain; the create
+  later completes and replaces the pull-only session, or the pull-only open
+  proceeds without CAS against the current session ref/absence. Stale
+  `expected_session` or a superseded intent can race a new session.
+- **Preconditions**: `session.open` lacks an atomic CAS on exact current ref/
+  absence; pending/leased intents are not checked; create completion does not
+  recheck expected absence; contradictions about replacement.
+- **Impact**: Duplicate/stranded sessions, unexpected replacement, orphan
+  native effects, skipped gated approval, inconsistent lineage/admission state.
+- **Proposed Mitigation / Residual**: R2 SPEC §15.4/§15.8: `expected_session`
+  is required (`session_ref` or `null` for absence) and CAS-compared exactly in
+  the transaction; mismatch gets `conflict` / `revision_mismatch`. A `create`
+  or `reset` that may have run (`dispatching`, `uncertain`, `pending` with
+  `outcome_unknown`) gets `conflict` / `member_busy`; every other open
+  create/reset (`pending`, never leased since proven no effect) becomes
+  `cancelled` / `superseded` in the open's transaction with no cleanup. The
+  bind completing a `create` rechecks absence; a current session gives
+  `conflict` / `intent_stale` and the intent ends by the §14.7 rule `failed` /
+  `superseded` with a pinned cleanup when it may have run. A pull-only session
+  ends only by `session.end` from its operator, another `session.open`, the
+  bind of a gated plan reset naming a driver kind, or member end (never a
+  plain `create`); replacing it issues no archive. Admission deadline/lineage
+  revision updated atomically. **Residual:** R1 same-UID; driver trust.
+- **Conformance Vector Testable**: **Yes** — plan §14.3: pending superseded,
+  leased/uncertain `member_busy`, stale expected_session, create completion
+  recheck, admitted/generated member deadline/revision, no-archive replacement,
+  contradiction removal.
+- **Closing Evidence**: vectors + Rust tests in plan §14.3, plus §3.3/§7.
+
+#### `ATK-054`: Pull-plane authorization and deadline divergence
+
+- **Risk**: High (body exposure after authorization loss or past deadline;
+  push/pull decisions disagree).
+- **Attacker Model(s)**: `A1`, `A4` / policy narrowing or clock/timer race.
+- **Affected Asset(s)**: Message confidentiality/visibility, delivery
+  decisions, inbox/ack semantics, expiry.
+- **Description**: `message.inbox` returns queued content by state alone and
+  `message.ack` settles deadlines without rechecking grants/deadline; after a
+  policy narrowing or before the timer settles an overdue message, the pull
+  plane still exposes the body, unlike `driver.lease`'s pre-delivery check.
+  Historical `get`/`list` access is conflated with pending delivery.
+- **Preconditions**: pull path lacks the shared pre-delivery grant/deadline
+  check; inbox/ack rely on timer state; revocation only cancels push.
+- **Impact**: Grant bypass / unauthorized read of queued bodies; overdue
+  delivery exposed; policy narrowing inconsistently enforced between planes.
+- **Proposed Mitigation / Residual**: R2 SPEC §15.9: a delivery is **exposed**
+  at its first lease or first inbox listing, recorded in that transaction;
+  `queued` deliveries are checked at every lease and inbox listing with
+  §7.1's same deadline+authorization check; failure settles by §8
+  authorization loss in that transaction (`expired`, or `uncertain` with
+  `outcome_unknown`) and is not returned; inbox writes the exposed marks and
+  settlements with audit. `message.ack` checks authorization for every
+  queued/dispatching/handed_off/uncertain ID first (failure `closed`;
+  queued/dispatching settle per §8; handed_off/uncertain keep state), then
+  queued deadline, then closed/already_consumed/consumed. History `get`/`list`
+  never checks or changes state; for a session principal an addressed message
+  enters history only after exposed or acknowledged (before: `not_found`/omit),
+  stays once exposed whatever later state, and sent messages are always
+  history; operator/`viewer` reads unchanged. Inbox pages are encoded-size
+  bounded at `max_frame` as `message.list`; `message.send` admits only if the
+  message fits as a single lease item and a single inbox item; after lowered
+  `max_frame` an over-size item is skipped but can be acked by ID; ack result
+  ≤64 fixed entries. **Residual:** bodies already exposed or handed off
+  remain historical; same-UID store read is R1.
+- **Conformance Vector Testable**: **Yes** — plan §14.4:
+  grant-removed-before-first-pull (lease + inbox omit, ack closed/refused,
+  historical get/list shows), revocation after exposure, overdue-before-timer,
+  `outcome_unknown` preserve, push/pull agreement, capability.check agreement.
+- **Closing Evidence**: vectors + Rust tests in plan §14.4 and §8.
+
+#### `ATK-055`: Offline CLI or adoption escaping the created-Swarm (`origin=registered`) boundary
+
+- **Risk**: Critical (created Swarm moved to native authority / forged
+  hand-back outside the extension's registered-origin boundary).
+- **Attacker Model(s)**: `A1`, `A3` (offline CLI), `A4`, operator error.
+- **Affected Asset(s)**: Swarm authority/origin, hand-back records, created
+  Swarm recovery, audit.
+- **Description**: §15.12 refuses extension methods on created Swarms, but
+  offline §12.5/§12.6 commands (`swarm downgrade prepare/downgrade`,
+  `receipt consume`, `adopt`) lacked an `origin=registered` precondition; a
+  created Swarm could be downgraded to native or adopted in a way that enables
+  native switching, or replay could bypass the origin check.
+- **Preconditions**: origin check missing or after replay/effects in CLI;
+  adoption enables native extension surface; created recovery uses native
+  hand-back.
+- **Impact**: Created Swarm loses kernel authority without extension
+  eligibility; authority/hand-back audit corrupted; operator misled.
+- **Proposed Mitigation / Residual**: R2 SPEC §15.12 "Created Swarms never
+  switch": `origin: registered` is a precondition checked before replay
+  lookup, before any passphrase and before any effect for `paseo.swarm.mode.*`,
+  `paseo.swarm.handback.*` and offline `swarm downgrade` (§12.5); wire answer
+  `conflict` / `not_extension_swarm`; CLI `swarm downgrade` answers
+  `not_extension_swarm`, exit 1, nothing written (CHALLENGE C2 asks whether
+  `swarm downgrade prepare` is included before writing its request file).
+  Adoption moves ownership only and never enables a native switch; created
+  recovery goes through core plans (`create`/`reset`) or `session.open`.
+  **Residual:** R1 same-UID home owner can still run CLI with passphrase;
+  recovered ownership remains gated.
+- **Conformance Vector Testable**: **Yes** — plan §14.5: wire methods
+  `not_extension_swarm`; CLI prepare/downgrade/consume/adopt/show on created
+  Swarm refused before replay/writes; adopt succeeds only as ownership;
+  created recovery via core plan; replay blocked; no file changes.
+- **Closing Evidence**: vectors + CLI tests in plan §14.5, §7.2, §9.
+
+#### `ATK-056`: Pre-creation grant scope confusion and proposal identity ambiguity (`binding_kind`/`pool`)
+
+- **Risk**: Critical (authorization bypass or wrong launch approved).
+- **Attacker Model(s)**: `A1`, `A3` (operator CLI/home), `A4`, operator error.
+- **Affected Asset(s)**: Operator grant binding, created Swarm definition,
+  spawn proposals/approvals, launch kind/pool.
+- **Description**: `swarm.create` has no `swarm_id`, but §12.4 stores grants
+  against a Swarm; an implementation could fabricate a scope or mis-bind the
+  pre-creation grant. Separately, spawn proposals added `binding_kind` (and
+  pool) but §14.6 proposal identity/digest/launch fields/approval did not pin
+  them; proposals differing only in kind/pool could collide or an approval
+  could carry a stale kind/pool into the create intent.
+- **Preconditions**: grant keyed to fabricated/absent Swarm scope; proposal
+  equality/digest omits kind or pool presence/value; approval does not carry
+  them or accepts caller-supplied values.
+- **Impact**: An approval for one definition/launch is used for another
+  (different kind/pool), or a pre-creation grant authorizes the wrong operation
+  / Swarm.
+- **Proposed Mitigation / Residual**: R2 SPEC §15.5 "Gate": a pre-creation
+  `operation` grant has no `swarm_id`, bound to operator principal, `node_id`,
+  `kernel_instance_id`, method `swarm.create`, `operation_id` and exact
+  `request_digest`; it authorizes only that request; a grant without
+  `swarm_id` matches no other method and every other method's grant must name
+  its Swarm; `operator approve` writes it from a request file with no
+  `swarm_id`; its summary shows natural key, title, every member with Role and
+  pool, and plan entries; order shape, replay, gate, then steps. R2 §15.8
+  "Proposals pin kind and pool": proposal gains `binding_kind` and `pool?`;
+  identity equality includes both (pool presence and value); `proposal_digest`
+  includes both with absent pool left out; both are immutable launch fields;
+  `member.approve` admits with proposal pool and issues create intent with
+  proposal `binding_kind`/digests/`replay_key`; approval differing in kind or
+  pool gets `conflict` / `digest_differs`; stale/closed proposals refused.
+  **Residual:** R1 same-UID operator rotation/passphrase trust; human reviews
+  summary.
+- **Conformance Vector Testable**: **Yes** — plan §14.6: grant binding/request
+  file/consume/replay/denials; proposals differing only in kind or pool
+  presence/value; digest/proposal view; approval into intent; stale refusal.
+- **Closing Evidence**: vectors + CLI/operator tests in plan §14.6, §4, §7.
+
+#### `ATK-057`: Credential replay/gating order, approval disclosure and clock-rollback resurrection
+
+- **Risk**: High (approval of a different target/ceiling, wrong denial order,
+  expired credential usable after clock rollback).
+- **Attacker Model(s)**: `A1`, `A3`, `A4`, clock changes/faults.
+- **Affected Asset(s)**: Session credentials, operator grants/approval,
+  session capability checks, expiry state.
+- **Description**: Session `capability.check` could use a caller-supplied
+  Swarm/budget; replay vs gate/shape/scope order is ambiguous and could consume
+  a grant or leak resources differently; impersonation approval summary could
+  omit target/replacement/ceiling mode/TTL; an expired credential observed as
+  expired could be resurrected by a later backward clock step/restart.
+- **Preconditions**: caller-supplied Swarm accepted; inconsistent precedence
+  between §15.3 and §12.4; summary omits fields; expiry only compared against
+  wall clock, not persisted once observed.
+- **Impact**: Cross-Swarm probing/audit/budget pollution; grants consumed on
+  malformed/unauthorized calls; human approves something broader than shown;
+  expired credential works again after clock rollback.
+- **Proposed Mitigation / Residual**: R2 SPEC §15.3: a session principal acts
+  only in its own Swarm; a different `swarm_id` in any session method gets
+  `not_found` before any budget/rate/evaluation and consumes/records nothing.
+  One gated order for `session.credential.issue`, `session.open`,
+  `swarm.create` and 0.3 gated methods: request-only checks (role, shape,
+  scope) → replay lookup (committed `operation_id` returns stored result, no
+  grant, no later checks) → gate (consume-first; consumed stays whatever
+  follows) → Swarm-state checks; malformed/failed-before-gate calls consume no
+  grant. Checks 1–10 include shape, scope, replay, gate, authority/attachment,
+  session, member, ceiling, limits, result-size fit before commit. Impersonation
+  approval summary names Swarm (`swarm_id`+title), member, target session or
+  "new pull-only session" + current replaced/owner/none, ceiling mode (follows
+  member / read-ack only / full entries) and TTL with absolute expiry; request
+  file lacking values cannot be approved. Expiry is persisted the first time
+  observed (request or expiry timer); after that clock steps/restart never
+  resurrect it; before observation a backward clock can extend (R1).
+  Session connections cap global−16 reserved for operator/driver/observer;
+  capability budget per (member, Swarm) shared across credentials; max 8,192
+  dead credential records/Swarm. **Residual:** R1 same-UID touches
+  store/clock; passphrase approval is human judgement on complete summary.
+- **Conformance Vector Testable**: **Yes** — plan §14.7: own-Swarm check and
+  cross-Swarm refusal; replay/gate/shape/scope/budget precedence matrix;
+  approval summary assertions; fake-clock expiry observed + rollback +
+  restart; revocation permanence.
+- **Closing Evidence**: vectors + CLI/operator tests in plan §14.7, §1.
+
+#### `ATK-058`: Pull-only cleanup/termination, stale reset and historical reconcile evidence
+
+- **Risk**: High (orphaned session with no archive executor; stale reset later
+  acting; old evidence corrupting a new session).
+- **Attacker Model(s)**: `A1`, `A4`, faults/operator error.
+- **Affected Asset(s)**: Pull-only sessions, lifecycle intents, archive/
+  cleanup records, reconcile evidence.
+- **Description**: Removal/termination of a pull-only member inherits a
+  mandatory archive for a current session but kind `none` has no attachment to
+  execute it; a stale reset waits for resolution/expiry after the session end
+  even though `intent.resolve` only handles uncertain; historical lease owners
+  / evidence are not precisely scoped after session end/owner move, so old
+  evidence could affect a new session.
+- **Preconditions**: generic removal/termination archive path applies to
+  pull-only; reset not cancelled on session end; historical reconcile not
+  scoped to recorded owner/session/domain/kind.
+- **Impact**: Orphaned/intractable sessions, impossible cleanup, stale intents
+  consuming caps, old evidence corrupting a new session's deliveries/intents.
+- **Proposed Mitigation / Residual**: R2 SPEC §15.4: removal from policy,
+  termination (any reason) or `never_bound` while current session is pull-only
+  ends that session and its credentials in the same transaction with no
+  archive/native intent; deliveries follow §8 authorization loss. "Stale
+  resets end with it": every session-ending event (`session.end`,
+  `driver.detach end_sessions`, archive `done`, driver revocation,
+  removal/termination) ends every open `reset` whose `expected_session` is
+  that session in the same transaction by the §14.7 one rule — may-have-run
+  becomes `failed`/`superseded` with pinned cleanup; any other becomes
+  `cancelled`/`superseded`; nothing waits for `intent.resolve`/expiry.
+  "Who may give evidence": delivery evidence only from principal holding its
+  last lease; intent evidence only from its pinned principal; holds whoever
+  owns the member now and after session end/owner move; other entries ignored;
+  settles only the named item and never changes/binds/ends a session or acts
+  on a later session. Archive/cleanup stay with original principal until
+  gated resolve/expiry. **Residual:** R1 same-UID; driver trust for its
+  namespace.
+- **Conformance Vector Testable**: **Yes** — plan §14.9: removal/termination/
+  parent_removed/never_bound pull-only ends no archive; session end cancels
+  pending reset, leased/uncertain rules; historical evidence matrix rows;
+  entries ignored for new session; cleanup after revocation.
+- **Closing Evidence**: vectors + Rust tests in plan §14.9, §3.3, §7.
+
+#### `ATK-059`: Connection-cap starvation, capability-budget reset and response-size pressure
+
+- **Risk**: High (operator/driver lockout, budget bypass by credential churn,
+  connection close/oversized response, lost once-only token).
+- **Attacker Model(s)**: `A1`, `A2`, `A3` (many session connections/messages/
+  credentials).
+- **Affected Asset(s)**: Connection caps, capability-check budget/audit,
+  message inbox/ack response bounds, credential issue response.
+- **Description**: The 4-per-credential cap layers over global authenticated
+  cap 64 without reserving operator/driver slots; reissuing a credential
+  refreshes per-credential capability budget and allows unbounded dead-row/
+  audit churn; inbox pagination by count can exceed `max_frame` or fail the
+  first item; ack replies with 64 IDs and the first issue response (with large
+  ceiling) could exceed a frame, stranding the token.
+- **Preconditions**: global cap admits session connections freely; budget
+  keyed by credential id only and no churn bound; pages by item count only;
+  issue result frame not checked before commit.
+- **Impact**: Operator/driver starved or disconnected; repeated credential
+  issue defeats capability budget; oversized result closes connection or loses
+  one-time token.
+- **Proposed Mitigation / Residual**: R2 SPEC §15.3/§15.9/§15.11: session
+  principals together ≤ authenticated connection cap (default 64) − 16
+  reserved for operator/driver/observer; excess closed after auth with
+  `busy`; 4 per credential; capability budget per (member, Swarm) shared by
+  every credential so revoke/reissue never refreshes it; max 8,192 dead
+  credential records per Swarm (audit keeps); inbox pages encoded-size bounded
+  at `max_frame` as `message.list` with at-least-one/next_cursor and skip rule
+  after lowered max_frame (ack-by-ID still works); `message.send` admission
+  requires fit as single lease item AND single inbox item; ack result ≤64
+  fixed entries; check 10 encodes the complete issue result incl token before
+  commit and returns `invalid_params` with nothing committed if too large.
+  Tests in plan §14.11. **Residual:** same-UID can still open sockets directly
+  (R1); disk growth within configured caps remains.
+- **Conformance Vector Testable**: **Yes** — plan §14.11: cap saturation +
+  reservation, multi-credential concurrency, reissue budget persistence,
+  churn bounds, inbox pagination/first-item/low `max_frame`, 64-ID ack frame,
+  minimum-frame issue response fit.
+- **Closing Evidence**: vectors + Rust tests in plan §14.11, §1, §8, §9.
+
+#### `ATK-060`: Extension echo and schema contract gaps
+
+- **Risk**: High (extension fields/methods accepted or leaked without echo;
+  schema/client divergence across roles/versions).
+- **Attacker Model(s)**: `A1`, `A4` (stale or non-echo client; schema drift).
+- **Affected Asset(s)**: `ext.paseo` boundary, core inputs/results carrying
+  extension data, schema registry, protocol sync.
+- **Description**: §15.12's "no other core result carries extension fields"
+  conflicted with registered kernel Swarms needing extension plans/intents via
+  core methods; echo/origin filtering for every extension-bearing core input/
+  result was not specified; ext-paseo import schema description required a
+  declared attachment contrary to §15.12; staged schema lacked `error_v0_4`,
+  updated get/list records and exact `session.open.result` replay shape;
+  0.4 lease/attach/status/provenance/extension unions were incomplete.
+- **Preconditions**: non-echo connection sends/receives extension fields;
+  schema registry incomplete or untested in round-trip.
+- **Impact**: Extension data leaking into non-echo sessions or extension
+  behaviour accepted without echo; clients and kernel disagree on wire shapes
+  at protocol sync.
+- **Proposed Mitigation / Residual**: R2 SPEC §15.12 "Extension data in core
+  methods": extension data in `policy.commit` plans
+  (`publication`/`workspace`), intent kinds `publish`/`workspace`/`rebind` in
+  `driver.intents`/`driver.intent_report`/`driver.reconcile`/`intent.list`,
+  placement pair `{project_ref, workspace_ref}`, and `swarm.list` refs are
+  allowed only when Swarm `origin` is `registered` AND the connection has
+  `ext.paseo` echo; otherwise input gets `invalid_params` and results are
+  filtered (`driver.intents` never leases extension intents; `intent.list`
+  omits them/extension fields; `swarm.list` omits refs); a created Swarm never
+  holds extension data. "The schema contract before the protocol sync"
+  (H1-6/H1-7): role/version-specific shapes for core results carrying
+  extension data, `error_v0_4`, 0.4 message record with
+  `sender_auth`/`credential_id`, `session.open.result` exact fresh shape
+  (complete credential tuple with token) vs replay shape (no token,
+  `credential_withheld: true`, optional credential_id/expires/ceiling), whole-
+  registry load/ref/round-trip check; ext-paseo commit-binding description
+  already fixed in R2 (no attachment needed). Tests in plan §14.12.
+  **Residual:** schema tooling cannot prove runtime semantics; kernel still
+  implements extension and must keep it separate (separation test).
+- **Conformance Vector Testable**: **Yes** — plan §14.12: echo/non-echo input/
+  result filtering enumeration; registry round-trip/meta-check/ref validation;
+  import description and session.open/error/get-list shapes; separation guard.
+- **Closing Evidence**: registry script/test + vectors in plan §14.12, §7, §9.
+
+#### `ATK-061`: Cross-driver opaque-handle aliasing in a shared native namespace
+
+- **Risk**: Medium (accepted driver-contract residual; kernel cannot prove
+  physical object ownership from opaque handles).
+- **Attacker Model(s)**: `A4` / driver author or misconfigured shared backend.
+- **Affected Asset(s)**: Binding handles/namespaces, archive/cleanup targeting,
+  cross-driver isolation.
+- **Description**: `binding_in_use` proves uniqueness only within one
+  `(Swarm, owner)` namespace. Two drivers may declare the same kind and use
+  the same handle (or aliases of one native backend); the kernel cannot detect
+  that they address the same physical object, so one driver's archive/cleanup
+  could affect the other's native session if drivers share a backend without
+  isolation.
+- **Preconditions**: drivers access a shared native backend or accept handles
+  from each other without validation; kernel treats kind/handle opaque.
+- **Impact**: Cross-driver native effect (archive/cleanup/handoff) on another
+  driver's object; false isolation assumption.
+- **Proposed Mitigation / Residual**: R2 SPEC §15.4 "The driver isolates its
+  namespace": `binding_in_use` proves uniqueness only inside one `(Swarm,
+  owner)` namespace; the kernel cannot prove an opaque handle names a native
+  object only this driver controls. When two driver principals can reach the
+  same native backend, each must isolate objects or validate ownership before
+  acting, including aliases; a driver that cannot must not declare that kind
+  in a Swarm where another principal declares it; archiving/resetting/cleaning
+  another principal's session object is a violation. Kernel keeps
+  per-`(Swarm, owner)` namespaces and ownership checks; tests assert same
+  handle across two principals is accepted as separate namespaces and never
+  routes/leases/attests across owners, without implying native isolation.
+  **Residual:** physical ownership remains unverifiable by the kernel
+  (`ATK-029`–`ATK-031`, `ATK-047`); R1 same-UID.
+- **Conformance Vector Testable**: **Partly** — protocol tests for same
+  handle across principals and no cross-owner routing; native isolation is a
+  driver audit/documentation check, not a kernel vector.
+- **Closing Evidence**: vectors in plan §2/§3 + driver evidence documents
+  (each driver states handle ownership/isolation); threat-model residual.
 
 ## 4. Closure Matrix: Kernel (`v1`) vs. Reserved vs. Paseo/Harness vs. OS Isolation
 
