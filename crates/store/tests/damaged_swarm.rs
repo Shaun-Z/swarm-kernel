@@ -3211,6 +3211,7 @@ mod tests {
                     "message.ack",
                     json!({"message_ids": [message(2), message(4)]}),
                 ),
+                ("session", "message.inbox", json!({})),
                 ("operator", "message.get", json!({"message_id": message(1)})),
                 (
                     "operator",
