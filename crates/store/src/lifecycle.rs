@@ -14,7 +14,8 @@ use swarm_kernel_core::ids::{
 use swarm_kernel_core::lineage::{
     ApprovedLaunch, Intent, IntentFilter, IntentKind, IntentLease, IntentOrigin, IntentState,
     IntentUpsert, LaunchDigests, LifecycleStore, LifecycleWrite, LineageMember, LineageState,
-    Proposal, ProposalState, SessionPin, SettlementReason, SpawnReason, TerminationReason,
+    PROPOSAL_LIFETIME_MS, Proposal, ProposalState, SessionPin, SettlementReason, SpawnReason,
+    TerminationReason,
 };
 use swarm_kernel_core::operator::GrantId;
 use swarm_kernel_core::traits::{StoreError, WallMs};
@@ -209,6 +210,10 @@ fn proposal_from(r: &Row<'_>) -> rusqlite::Result<Result<Proposal, StoreError>> 
         if reasons.is_empty() {
             return Err(corrupt());
         }
+        let (created_at, expires_at) = (uint(rest.4)?, uint(rest.5)?);
+        if !(1..=PROPOSAL_LIFETIME_MS).contains(&expires_at.saturating_sub(created_at)) {
+            return Err(corrupt());
+        }
         Ok(Proposal {
             proposal_id: parse::<ProposalId>(&raw.0)?,
             swarm: parse::<SwarmId>(&raw.1)?,
@@ -226,8 +231,8 @@ fn proposal_from(r: &Row<'_>) -> rusqlite::Result<Result<Proposal, StoreError>> 
             reasons,
             proposal_digest: bytes32(rest.2)?,
             state: ProposalState::parse(&rest.3).ok_or_else(corrupt)?,
-            created_at: WallMs(uint(rest.4)?),
-            expires_at: WallMs(uint(rest.5)?),
+            created_at: WallMs(created_at),
+            expires_at: WallMs(expires_at),
             decided_at: opt_wall(rest.6)?,
             decided_by: rest.7.as_deref().map(parse::<OperatorId>).transpose()?,
             decision_auth: rest
@@ -823,6 +828,23 @@ impl LifecycleStore for SqliteStore {
         })?;
         self.count_rows(rows.len());
         Ok(rows)
+    }
+
+    fn proposals_at_start(&self) -> Result<Vec<Proposal>, StoreError> {
+        self.read(|c| {
+            // `NOT INDEXED`: an index that lost a row must not hide it.
+            let sql = format!(
+                "SELECT {PROPOSAL_COLUMNS} FROM proposals NOT INDEXED WHERE state = 'pending'"
+            );
+            let mut stmt = c.prepare(&sql).map_err(|e| sql_err(&e))?;
+            let rows = stmt
+                .query_map([], |r| {
+                    let row = proposal_from(r).unwrap_or_else(|e| Err(sql_err(&e)));
+                    Ok((r.get(1).ok(), row))
+                })
+                .map_err(|e| sql_err(&e))?;
+            self.readable("proposal", rows, usize::MAX)
+        })
     }
 
     fn proposals_page(

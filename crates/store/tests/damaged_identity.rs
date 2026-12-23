@@ -559,7 +559,8 @@ mod tests {
                 store.set_write_fence(None);
                 assert_eq!(out, Err(StoreError::Revoked), "{sql}: {principal}");
             }
-            if !unreadable {
+            // Revoked and still with a token: a list that says who holds a Swarm is refused.
+            if !unreadable && !sql.contains("revoked = 1") {
                 assert_eq!(h.service.store().principals().unwrap().len(), 4, "{sql}");
             }
 

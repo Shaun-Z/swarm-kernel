@@ -213,6 +213,12 @@ impl AvailabilityRecord {
 /// How long a held message may wait at least: 24 hours from its admission.
 pub const HOLD_MS: u64 = 86_400_000;
 
+/// The longest `expiry_minutes` of a policy: 7 days.
+pub const EXPIRY_MAX_MINUTES: u32 = 10_080;
+
+/// No deadline and no hard end is later than this after the admission.
+pub const EXPIRY_MAX_MS: u64 = 604_800_000;
+
 /// What holding a message has fixed. A message that was never held has none.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Hold {

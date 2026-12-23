@@ -14,11 +14,13 @@ mod tests {
     use swarm_kernel_core::credential::{
         Credential, CredentialState, CredentialStore, NewCredential,
     };
-    use swarm_kernel_core::ids::Epoch;
+    use swarm_kernel_core::ids::{Epoch, SwarmId};
+    use swarm_kernel_core::lineage::LifecycleStore as _;
     use swarm_kernel_core::operator::{Grant, GrantId, GrantKind};
     use swarm_kernel_core::traits::{AuditEvent, PrincipalRef, WallMs};
     use swarm_kernel_proto::authority::manifest_digest;
     use swarm_kernel_proto::canonical::request_digest_bytes;
+    use swarm_kernel_proto::lifecycle::proposal_digest;
     use swarm_kernel_proto::wire::PolicyWire;
     use swarm_kernel_server::caller::{Caller, ConnectionId};
     use swarm_kernel_server::event::Event;
@@ -185,10 +187,21 @@ mod tests {
             "proposals",
             "credentials",
             "lanes",
+            "seqs",
             "shadow_windows",
             "shadow_attempts",
         ] {
             copy(&db, table);
+        }
+        // The digest of a proposal names its Swarm.
+        let good: SwarmId = GOOD.parse().unwrap();
+        for p in h.service.store().pending_proposals(&good).unwrap() {
+            let digest = proposal_digest(good, &p).unwrap();
+            let sql = "UPDATE proposals SET proposal_digest = ?1 WHERE proposal_id = ?2";
+            let changed = db
+                .execute(sql, (digest, p.proposal_id.to_string()))
+                .unwrap();
+            assert_eq!(changed, 1);
         }
         // The counters stand where these numbers would have come from.
         db.execute_batch(
@@ -233,7 +246,7 @@ mod tests {
             })
             .collect();
         let sql = format!(
-            "INSERT INTO {table} SELECT {} FROM {table}",
+            "INSERT OR REPLACE INTO {table} SELECT {} FROM {table}",
             values.join(", ")
         );
         assert!(db.execute(&sql, []).unwrap() > 0, "{table}");
@@ -1355,11 +1368,6 @@ mod tests {
                 panic!("not an operator")
             };
             let db = raw(&h);
-            // The fixture stores the grants of operators only.
-            db.execute_batch(&format!(
-                "INSERT INTO grants (principal, swarm_id) VALUES ('{DRV}', '{BAD}'), ('{DRV}', '{GOOD}')"
-            ))
-            .unwrap();
             let hash = token_hash(&[7; 32]);
             db.execute(
                 "UPDATE principals SET token_hash = ?1 WHERE principal_id = ?2",
@@ -1580,8 +1588,6 @@ mod tests {
         let met = AtomicUsize::new(0);
         let one = |sql: Option<&str>| {
             let mut h = begin();
-            // A client of `GOOD` sends a message, so its counter is needed too.
-            copy(&raw(&h), "seqs");
             driver_principal(&h);
             if let Some(sql) = sql
                 && !raw(&h).execute(sql, []).is_ok_and(|n| n == 1)
@@ -2038,7 +2044,6 @@ mod tests {
         ] {
             let mut h = harness();
             // Room for new messages after the copied ones.
-            copy(&raw(&h), "seqs");
             raw(&h)
                 .execute("UPDATE counters SET value = 1000", [])
                 .unwrap();
@@ -3000,7 +3005,8 @@ mod tests {
         let db = raw(&h);
         let bad = "UPDATE availability SET epoch = -1 WHERE swarm_id = ?1";
         assert_eq!(db.execute(bad, [BAD]).unwrap(), 1);
-        db.execute("DELETE FROM grants", []).unwrap();
+        db.execute_batch("DELETE FROM grants; DELETE FROM driver_attachments")
+            .unwrap();
         let stretched = i64::try_from(NOW + 60_000).unwrap();
         assert!(wait_ends(&h).iter().all(|(_, end)| *end == stretched));
         h.clock.set_wall(WallMs(NOW - HOUR));
@@ -3687,11 +3693,11 @@ mod tests {
                 ("observer", OBS2, Some(OP2), GOOD),
             ] {
                 db.execute(
-                "INSERT OR IGNORE INTO principals (principal_id, kind, operator, epoch, revoked)
+                    "INSERT OR IGNORE INTO principals (principal_id, kind, operator, epoch, revoked)
                  VALUES (?1, ?2, ?3, 1, 0)",
-                (id, kind, operator),
-            )
-            .unwrap();
+                    (id, kind, operator),
+                )
+                .unwrap();
                 let sql = "INSERT INTO grants (principal, swarm_id) VALUES (?1, ?2)";
                 db.execute(sql, [id, swarm]).unwrap();
             }
@@ -5833,6 +5839,8 @@ mod tests {
         use swarm_kernel_store::{OpenError, points};
         use swarm_kernel_testkit::fakes::{Failpoints, SeededRandom};
 
+        const DAY: u64 = 86_400_000;
+
         /// A Swarm ID in the right form that the ledger does not have.
         const PHANTOM: &str = "swarm_3123456789ABCDEFGHJKMNPQRS";
 
@@ -5875,9 +5883,7 @@ mod tests {
         }
 
         fn world() -> H {
-            let h = harness();
-            copy(&raw(&h), "seqs");
-            h
+            harness()
         }
 
         /// A row whose Swarm is gone is found by no query. It refuses the start, whether
@@ -5950,6 +5956,72 @@ mod tests {
             }
         }
 
+        /// Two windows with one ID, which only a broken index lets happen, leave open whose
+        /// the rows below them are.
+        #[test]
+        fn two_parents_with_one_id_refuse_the_start() {
+            let h = harness();
+            change(
+                &h,
+                &format!(
+                    "DELETE FROM shadow_attempts WHERE window_id = '{}'",
+                    id("win", GOOD, 1)
+                ),
+            );
+            assert!(notes(&h).is_ok());
+            let table: String = raw(&h)
+                .query_row(
+                    "SELECT sql FROM sqlite_schema WHERE name = 'shadow_windows'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(table.contains("window_id TEXT PRIMARY KEY"), "{table}");
+            let schema = |sql: &str| {
+                let db = raw(&h);
+                let version: i64 = db
+                    .query_row("PRAGMA schema_version", [], |r| r.get(0))
+                    .unwrap();
+                db.execute_batch(&format!(
+                    "PRAGMA writable_schema = ON; {sql}; PRAGMA schema_version = {}",
+                    version.wrapping_add(1)
+                ))
+                .unwrap();
+            };
+            let index = "name = 'sqlite_autoindex_shadow_windows_1'";
+            let page: i64 = raw(&h)
+                .query_row(
+                    &format!("SELECT rootpage FROM sqlite_schema WHERE {index}"),
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            // Without its key the table takes the second row.
+            schema(&format!(
+                "UPDATE sqlite_schema SET sql = replace(sql, 'window_id TEXT PRIMARY KEY',
+                     'window_id TEXT') WHERE name = 'shadow_windows';
+                 DELETE FROM sqlite_schema WHERE {index}"
+            ));
+            change(
+                &h,
+                &format!(
+                    "UPDATE shadow_windows SET window_id = '{}' WHERE swarm_id = '{GOOD}'",
+                    id("win", BAD, 1)
+                ),
+            );
+            schema(&format!(
+                "UPDATE sqlite_schema SET sql = replace(sql, 'window_id TEXT',
+                     'window_id TEXT PRIMARY KEY') WHERE name = 'shadow_windows';
+                 INSERT INTO sqlite_schema VALUES ('index', 'sqlite_autoindex_shadow_windows_1',
+                     'shadow_windows', {page}, NULL)"
+            ));
+            let quick: String = raw(&h)
+                .query_row("PRAGMA quick_check", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(quick, "ok");
+            refused(h, "two windows with one ID");
+        }
+
         /// The fence against an earlier worker stays: before this rule the row was passed
         /// over, and an old worker took the Swarm back.
         #[test]
@@ -5964,25 +6036,39 @@ mod tests {
             refused(h, "attachment");
         }
 
-        /// A grant without a Swarm grants nothing: one line, and nobody else is concerned.
+        /// A grant without a Swarm grants nothing and gives one line. Nobody else is
+        /// concerned, unless the ledger says elsewhere that the principal has the Swarm: the
+        /// operator of a driver that has it, and a driver that attached to it.
         #[test]
         fn a_grant_without_a_registered_swarm_is_one_line() {
             for value in ["x", PHANTOM] {
-                let h = harness();
-                change(
-                    &h,
-                    &format!(
-                        "UPDATE grants SET swarm_id = '{value}'
-                         WHERE principal = '{OP}' AND swarm_id = '{BAD}'"
-                    ),
-                );
-                let line = format!(
-                    "{OP}: a stored grant row is damaged; what rests on it is refused until it is \
-                     repaired"
-                );
-                assert_eq!(notes(&h).unwrap(), [line], "{value}");
-                let h = h.restart().unwrap();
-                assert!(served(&h, BAD) && served(&h, GOOD), "{value}");
+                for (who, kind) in [
+                    (WATCHER, None),
+                    (OP, Some("grant")),
+                    (DRV, Some("attachment")),
+                ] {
+                    let h = harness();
+                    change(
+                        &h,
+                        &format!(
+                            "UPDATE grants SET swarm_id = '{value}'
+                             WHERE principal = '{who}' AND swarm_id = '{BAD}'"
+                        ),
+                    );
+                    let line = format!(
+                        "{who}: a stored grant row is damaged; what rests on it is refused until \
+                         it is repaired"
+                    );
+                    assert_eq!(notes(&h).unwrap(), [line], "{value}");
+                    let mut h = h.restart().unwrap();
+                    assert_eq!(served(&h, BAD), kind.is_none(), "{who} {value}");
+                    assert!(served(&h, GOOD), "{who} {value}");
+                    let lines = h.service.take_notes();
+                    assert_eq!(lines.len(), usize::from(kind.is_some()), "{lines:?}");
+                    for (line, kind) in lines.iter().zip(kind) {
+                        assert!(line.contains(&format!("a stored {kind} row")), "{line}");
+                    }
+                }
             }
         }
 
@@ -6131,6 +6217,31 @@ mod tests {
             }
         }
 
+        /// Runs `sql` without the index: while it is not in the schema, a write does not
+        /// reach it.
+        fn past_index(h: &H, index: &str, sql: &str) {
+            let schema = |change: &str| {
+                let db = raw(h);
+                db.execute_batch("PRAGMA writable_schema = ON").unwrap();
+                assert_eq!(db.execute(change, []).unwrap(), 1, "{change}");
+                let version: i64 = db
+                    .query_row("PRAGMA schema_version", [], |r| r.get(0))
+                    .unwrap();
+                db.execute_batch(&format!(
+                    "PRAGMA schema_version = {}",
+                    version.wrapping_add(1)
+                ))
+                .unwrap();
+            };
+            let row = "SELECT format('INSERT INTO sqlite_schema VALUES (%Q, %Q, %Q, %d, %Q)',
+                           type, name, tbl_name, rootpage, sql)
+                       FROM sqlite_schema WHERE name = ?1";
+            let back: String = raw(h).query_row(row, [index], |r| r.get(0)).unwrap();
+            schema(&format!("DELETE FROM sqlite_schema WHERE name = '{index}'"));
+            change(h, sql);
+            schema(&back);
+        }
+
         /// The check at start reads the tables. An index that lost a row hides nothing.
         #[test]
         fn a_stale_index_hides_no_unknown_word() {
@@ -6145,24 +6256,7 @@ mod tests {
                 ),
             ] {
                 let h = harness();
-                // While the index is not in the schema, a write does not reach it.
-                let schema = |change: &str| {
-                    let db = raw(&h);
-                    db.execute_batch("PRAGMA writable_schema = ON").unwrap();
-                    assert_eq!(db.execute(change, []).unwrap(), 1, "{change}");
-                    let version: i64 = db
-                        .query_row("PRAGMA schema_version", [], |r| r.get(0))
-                        .unwrap();
-                    db.execute_batch(&format!("PRAGMA schema_version = {}", version + 1))
-                        .unwrap();
-                };
-                let row = "SELECT format('INSERT INTO sqlite_schema VALUES (%Q, %Q, %Q, %d, %Q)',
-                               type, name, tbl_name, rootpage, sql)
-                           FROM sqlite_schema WHERE name = ?1";
-                let back: String = raw(&h).query_row(row, [index], |r| r.get(0)).unwrap();
-                schema(&format!("DELETE FROM sqlite_schema WHERE name = '{index}'"));
-                change(&h, &sql);
-                schema(&back);
+                past_index(&h, index, &sql);
                 let found: String = raw(&h)
                     .query_row("PRAGMA integrity_check", [], |r| r.get(0))
                     .unwrap();
@@ -6220,6 +6314,367 @@ mod tests {
                     "idempotency_key": "k"});
                 let (raw, ..) = answer(&mut h, &c, "message.send", &p);
                 assert!(raw.contains("corrupt_store"), "{point}: {raw}");
+            }
+        }
+
+        /// The approval of the proposal that waits in `BAD`, with the digest that the
+        /// operator reviewed.
+        fn reviewed(h: &H) -> Value {
+            let p = h.service.store().pending_proposals(&BAD.parse().unwrap());
+            let digest = p.unwrap()[0].proposal_digest;
+            let digest: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+            json!({"swarm_id": BAD, "proposal_id": id("prop", BAD, 1),
+                "proposal_digest": format!("sha256:{digest}"), "operation_id": "approve"})
+        }
+
+        /// An approval admits exactly what the digest was made of. A changed proposal marks
+        /// its Swarm at the start, and in a running kernel when it is approved.
+        #[test]
+        fn a_changed_proposal_admits_nobody() {
+            // The parent may spawn.
+            let mut f = fixture();
+            f["policy"]["roles"][0]["grants"] = json!([
+                {"capability": "team.message", "scope": "*"}, {"capability": "swarm.spawn"}]);
+            let all = "'[{\"capability\":\"team.message\",\"scope\":\"*\"},\
+                        {\"capability\":\"swarm.spawn\"}]'";
+            for set in [
+                "",
+                &format!("grants = CAST({all} AS BLOB)"),
+                "grants = x'7b'",
+                "provider = 'claude'",
+                "member_id = 'other'",
+                "parent_member_id = 'bob'",
+                "depth = depth + 1",
+                "launch_digest = zeroblob(32)",
+                "reasons = 'disabled,disabled'",
+                "proposal_digest = zeroblob(32)",
+            ] {
+                let first = id("prop", BAD, 1);
+                let sql = format!("UPDATE proposals SET {set} WHERE proposal_id = '{first}'");
+                let mut h = harness_of(&f);
+                let p = reviewed(&h);
+                approve(&mut h, "member.approve", &p, 1);
+                if !set.is_empty() {
+                    change(&h, &sql);
+                }
+                let r = call(&mut h, "operator", "member.approve", &p);
+                let sound = set.is_empty();
+                let raw_answer = String::from_utf8_lossy(&r.raw);
+                assert_eq!(
+                    r.code(),
+                    (!sound).then_some("corrupt_store"),
+                    "{set} {raw_answer}"
+                );
+                assert_eq!(served(&h, BAD), sound, "{set}");
+                assert!(served(&h, GOOD), "{set}");
+                let sql_members = "SELECT count(*) FROM lineage WHERE swarm_id = ?1
+                                   AND member_id NOT IN ('gone', 'kid')";
+                let new: i64 = raw(&h).query_row(sql_members, [BAD], |r| r.get(0)).unwrap();
+                assert_eq!(new, i64::from(sound), "{set}");
+                if !sound {
+                    let h = harness_of(&f);
+                    change(&h, &sql);
+                    marked(h, "proposal");
+                }
+                // A closed one gives nothing.
+                let h = harness_of(&f);
+                change(
+                    &h,
+                    "UPDATE proposals SET state = 'rejected', provider = 'claude'",
+                );
+                let h = h.restart().unwrap();
+                assert!(served(&h, BAD) && served(&h, GOOD));
+            }
+        }
+
+        /// The check of the proposals at the start fails: the log says so, and the approval
+        /// still finds the damage.
+        #[test]
+        fn a_failed_check_of_proposals_admits_nobody() {
+            let h = harness();
+            let p = reviewed(&h);
+            change(
+                &h,
+                &format!("UPDATE proposals SET provider = 'claude' WHERE swarm_id = '{BAD}'"),
+            );
+            let dir = h.service.store().dir().unwrap().to_owned();
+            let faults = Arc::new(Failpoints::new());
+            let store = SqliteStore::open_to_serve(&dir, faults.clone()).unwrap();
+            let config = *h.service.config();
+            let mut h = h;
+            let random = Arc::new(SeededRandom::new(9));
+            h.service =
+                Service::to_serve(store, h.clock.clone(), random, faults.clone(), config).unwrap();
+            faults.arm(points::READ, 1);
+            h.service.start();
+            let lines = h.service.take_notes();
+            assert!(
+                lines[0].starts_with("the check of the stored proposals failed"),
+                "{lines:?}"
+            );
+            assert!(served(&h, BAD));
+            approve(&mut h, "member.approve", &p, 1);
+            let r = call(&mut h, "operator", "member.approve", &p);
+            assert_eq!(r.code(), Some("corrupt_store"));
+            assert!(!served(&h, BAD) && served(&h, GOOD));
+        }
+
+        /// A proposal waits 24 hours and no longer.
+        #[test]
+        fn a_proposal_never_outlives_its_day() {
+            for (end, sound) in [
+                (NOW + DAY, true),
+                (NOW + DAY + 1, false),
+                (NOW, false),
+                (NOW + (1 << 42), false),
+            ] {
+                let sql = format!(
+                    "UPDATE proposals SET expires_at = {end} WHERE proposal_id = '{}'",
+                    id("prop", BAD, 1)
+                );
+                let mut h = harness();
+                change(&h, &sql);
+                let list = json!({"swarm_id": BAD});
+                let r = call(&mut h, "operator", "member.proposals", &list);
+                assert_eq!(r.code(), (!sound).then_some("corrupt_store"), "{end}");
+                let h = harness();
+                change(&h, &sql);
+                if sound {
+                    assert!(served(&h.restart().unwrap(), BAD));
+                } else {
+                    marked(h, "proposal");
+                }
+            }
+        }
+
+        /// No message waits longer than 7 days after its admission, held or not. One that
+        /// is settled waits for nothing.
+        #[test]
+        fn a_delivery_never_outlives_the_longest_policy() {
+            let last = NOW + 7 * DAY;
+            for (set, sound) in [
+                (format!("expires_at = {last}"), true),
+                (format!("expires_at = {}", last + 1), false),
+                (format!("expires_at = {}", NOW + (1 << 42)), false),
+                (format!("expires_at = {last}, hard_end = {last}"), true),
+                (format!("hard_end = {}", last + 1), false),
+            ] {
+                // Every open one; the fifth is settled, and 40 days old.
+                for n in 1..=5 {
+                    let sql =
+                        format!("UPDATE deliveries SET {set} WHERE swarm = '{BAD}' AND seq = {n}");
+                    let h = harness();
+                    change(&h, &sql);
+                    if sound || n == 5 {
+                        assert!(served(&h.restart().unwrap(), BAD), "{sql}");
+                    } else {
+                        marked(h, "delivery");
+                    }
+                }
+            }
+        }
+
+        /// The message counter of a Swarm stands at or above every number that it gave,
+        /// wherever the number is kept.
+        #[test]
+        fn a_message_number_is_given_once() {
+            let gone = format!(
+                "DELETE FROM messages WHERE swarm = '{BAD}' AND seq = 5;
+                 DELETE FROM deliveries WHERE swarm = '{BAD}' AND seq = 5;"
+            );
+            let kept = format!(
+                "INSERT INTO idempotency (swarm, sender, key, fingerprint, node, seq, delivery_id,
+                     admitted_at)
+                 SELECT swarm, 'lead', 'k', zeroblob(32), node, 5, 'd', 1 FROM seqs
+                 WHERE swarm = '{BAD}';"
+            );
+            let low = |n: u32| format!("UPDATE seqs SET last = {n} WHERE swarm = '{BAD}'");
+            for (sql, sound) in [
+                (low(5), true),
+                (low(4), false),
+                (format!("{gone} {}", low(4)), true),
+                (format!("{gone} {}", low(3)), false),
+                (format!("{gone} {kept} {}", low(5)), true),
+                (format!("{gone} {kept} {}", low(4)), false),
+                (format!("DELETE FROM seqs WHERE swarm = '{BAD}'"), false),
+                (
+                    format!(
+                        "UPDATE seqs SET node = 'node_7123456789ABCDEFGHJKMNPQRS'
+                         WHERE swarm = '{BAD}'"
+                    ),
+                    false,
+                ),
+            ] {
+                let h = harness();
+                raw(&h).execute_batch(&sql).unwrap();
+                if sound {
+                    assert!(served(&h.restart().unwrap(), BAD), "{sql}");
+                } else {
+                    marked(h, "message counter");
+                }
+            }
+        }
+
+        const OP2: &str = "op_3123456789ABCDEFGHJKMNPQRS";
+        const DRV2: &str = "drv_3123456789ABCDEFGHJKMNPQRS";
+
+        /// A second operator with a driver, and no Swarm.
+        fn two_operators() -> H {
+            let mut h = harness();
+            let store = h.service.store_mut();
+            let (op, driver) = (OP2.parse().unwrap(), DRV2.parse().unwrap());
+            store
+                .create_principal(PrincipalRef::Operator(op), None, [7; 32], WallMs(NOW))
+                .unwrap();
+            store
+                .create_principal(PrincipalRef::Driver(driver), Some(op), [8; 32], WallMs(NOW))
+                .unwrap();
+            h
+        }
+
+        /// The driver of an attachment is a live one that has the Swarm: a revocation deletes
+        /// the attachments and the grants. Under another ID the fence against earlier
+        /// workers would be lost.
+        #[test]
+        fn an_attachment_belongs_to_a_driver_of_its_swarm() {
+            let revoked = "UPDATE principals SET revoked = 1, token_hash = NULL";
+            for sql in [
+                "UPDATE driver_attachments SET driver = 'drv_7123456789ABCDEFGHJKMNPQRS'",
+                &format!("UPDATE driver_attachments SET driver = '{DRV2}'"),
+                &format!("UPDATE driver_attachments SET driver = '{OP}'"),
+                "UPDATE driver_attachments SET driver = 'x'",
+                &format!("DELETE FROM grants WHERE principal = '{DRV}' AND swarm_id = '{BAD}' --"),
+            ] {
+                let h = two_operators();
+                change(&h, &format!("{sql} WHERE swarm_id = '{BAD}'"));
+                let mut h = marked(h, "attachment");
+                let mut p = attach(3);
+                p["swarm_id"] = json!(BAD);
+                assert_eq!(
+                    call(&mut h, "driver", "driver.attach", &p).code(),
+                    Some("corrupt_store"),
+                    "{sql}"
+                );
+            }
+            // The mark of a revocation without the rest of it.
+            let h = harness();
+            change(&h, &format!("{revoked} WHERE principal_id = '{DRV}'"));
+            let h = h.restart().unwrap();
+            assert!(!served(&h, BAD) && !served(&h, GOOD));
+            // All of it.
+            let mut h = harness();
+            h.service
+                .revoke_principal(&PrincipalRef::Driver(DRV.parse().unwrap()))
+                .unwrap();
+            let h = h.restart().unwrap();
+            assert!(served(&h, BAD) && served(&h, GOOD));
+        }
+
+        /// A driver has only Swarms of its operator, and at most one live operator has a
+        /// Swarm: a grant that moved to somebody else gives nothing.
+        #[test]
+        fn a_moved_grant_marks_its_swarm() {
+            let sound = two_operators().restart().unwrap();
+            assert!(served(&sound, BAD) && served(&sound, GOOD));
+            let grant = |who: &str| format!("INSERT INTO grants VALUES ('{who}', '{BAD}')");
+            for sql in [
+                format!(
+                    "UPDATE grants SET principal = '{OP2}'
+                     WHERE principal = '{OP}' AND swarm_id = '{BAD}'"
+                ),
+                grant(OP2),
+                grant(DRV2),
+                format!("DELETE FROM grants WHERE principal = '{OP}' AND swarm_id = '{BAD}'"),
+            ] {
+                let h = two_operators();
+                change(&h, &sql);
+                marked(h, "grant");
+            }
+            // The driver itself moved: neither Swarm is one of its new operator.
+            let h = two_operators();
+            change(
+                &h,
+                &format!("UPDATE principals SET operator = '{OP2}' WHERE principal_id = '{DRV}'"),
+            );
+            let h = h.restart().unwrap();
+            assert!(!served(&h, BAD) && !served(&h, GOOD));
+            // A revoked operator does not count, and neither does what is under it.
+            let mut h = two_operators();
+            h.service
+                .revoke_principal(&PrincipalRef::Operator(OP2.parse().unwrap()))
+                .unwrap();
+            change(&h, &grant(OP2));
+            let h = h.restart().unwrap();
+            assert!(served(&h, BAD) && served(&h, GOOD));
+        }
+
+        /// Only a revocation takes the token away. A principal whose mark and token
+        /// contradict each other does nothing and gets no new token; revoking it again ends
+        /// it.
+        #[test]
+        fn a_half_revoked_principal_is_damaged() {
+            use swarm_kernel_proto::preauth::TokenVerifier;
+            use swarm_kernel_server::auth::{PrincipalVerifier, token_hash};
+            let token = token_hash(&[7; 32]);
+            for set in ["revoked = 1", "token_hash = NULL"] {
+                for (who, waits) in [(OP, 3), (DRV, 4)] {
+                    let h = harness();
+                    driver_principal(&h);
+                    let sql = "UPDATE principals SET token_hash = ?1 WHERE principal_id = ?2";
+                    assert_eq!(raw(&h).execute(sql, (&token[..], who)).unwrap(), 1);
+                    let verify = |h: &H| {
+                        PrincipalVerifier::new(h.service.store())
+                            .verify(&[7; 32])
+                            .is_some()
+                    };
+                    assert!(verify(&h));
+                    let info = |h: &mut H| {
+                        let cred = id("cred", GOOD, waits).parse().unwrap();
+                        let mut agent =
+                            Caller::session(cred, GOOD.parse().unwrap()).on(ConnectionId(9));
+                        agent.credential_epoch = Some(1);
+                        h.call_at(&agent, "0.4".parse().unwrap(), "session.info", &json!({}))
+                            .code()
+                    };
+                    let mut h = h;
+                    assert_eq!(info(&mut h), None);
+                    change(
+                        &h,
+                        &format!("UPDATE principals SET {set} WHERE principal_id = '{who}'"),
+                    );
+                    let line = format!(
+                        "{who}: a stored principal row is damaged; what rests on it is refused \
+                         until it is repaired"
+                    );
+                    assert_eq!(notes(&h).unwrap(), [line], "{set}");
+                    let mut h = h.restart().unwrap();
+                    assert!(served(&h, BAD) && served(&h, GOOD), "{set} {who}");
+                    assert!(!verify(&h), "{set} {who}");
+                    assert_eq!(info(&mut h), Some("unauthenticated"), "{set} {who}");
+                    let whose = if who == OP {
+                        PrincipalRef::Operator(OP.parse().unwrap())
+                    } else {
+                        PrincipalRef::Driver(DRV.parse().unwrap())
+                    };
+                    let store = h.service.store_mut();
+                    assert_eq!(
+                        store.rotate_principal(&whose, [5; 32], WallMs(NOW)),
+                        Err(StoreError::Corrupt),
+                        "{set} {who}"
+                    );
+                    h.service.revoke_principal(&whose).unwrap();
+                    let p = h.service.store().principal(&whose).unwrap().unwrap();
+                    assert!(p.revoked && p.token_hash.is_none() && p.scopes.is_empty());
+                    let left: i64 = raw(&h)
+                        .query_row(
+                            "SELECT count(*) FROM driver_attachments WHERE driver = ?1",
+                            [DRV],
+                            |r| r.get(0),
+                        )
+                        .unwrap();
+                    assert_eq!(left, 0, "{set} {who}");
+                    assert_eq!(notes(&h).unwrap(), Vec::<String>::new());
+                }
             }
         }
 

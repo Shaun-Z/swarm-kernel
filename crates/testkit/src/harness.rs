@@ -350,8 +350,8 @@ impl<S: FixtureStore> Harness<S> {
         // Every operator lives in the store, as an authenticated one always does:
         // `swarm.register` refuses one without a row (SPEC §12.2). Observers do too (a
         // window binds one, SPEC §13.3), created under their operator, and so does a
-        // driver that names its `operator` (a switch Driver, SPEC §14.9); other drivers
-        // stay caller-only. Each gets a placeholder token hash.
+        // driver that names its `operator` (a switch Driver, SPEC §14.9); the others
+        // follow below. Each gets a placeholder token hash.
         for c in principals.values() {
             if let PrincipalRef::Operator(op) = c.principal {
                 ensure_operator(&mut store, op, now)?;
@@ -413,13 +413,38 @@ impl<S: FixtureStore> Harness<S> {
         };
         adjust(&mut config);
         seed_operator_fixtures(&mut store, fixture, &principals, &config, now)?;
-        // An operator holds its fixture scopes in the store too, as after
-        // `swarm.register`: the offline CLI (SPEC §12.5) sees only stored scopes.
+        store_callers(&mut store, &principals)?;
+        // A stored principal holds its fixture scopes in the store too, as after
+        // `swarm.register`: the offline CLI (SPEC §12.5) sees only stored scopes. As in a
+        // real ledger (SPEC §12.2) one operator has each Swarm, the one with a driver or an
+        // observer there before others, and an operator has the Swarms of both.
+        let mut holders: BTreeMap<SwarmId, PrincipalRef> = BTreeMap::new();
+        let mut children = Vec::new();
+        for c in principals.values() {
+            let stored = PrincipalStore::principal(&store, &c.principal);
+            let stored = stored.map_err(|e| format!("fixture principal: {e}"))?;
+            if let Some(op) = stored.and_then(|p| p.operator) {
+                children.push((PrincipalRef::Operator(op), c));
+            }
+        }
+        for (op, c) in &children {
+            for s in &c.scopes {
+                holders.entry(*s).or_insert(*op);
+            }
+        }
         for c in principals.values() {
             if let PrincipalRef::Operator(_) = c.principal {
                 for s in &c.scopes {
-                    store.seed_scope(c.principal, *s)?;
+                    holders.entry(*s).or_insert(c.principal);
                 }
+            }
+        }
+        for (s, op) in &holders {
+            store.seed_scope(*op, *s)?;
+        }
+        for (op, c) in children {
+            for s in c.scopes.iter().filter(|s| holders.get(s) == Some(&op)) {
+                store.seed_scope(c.principal, *s)?;
             }
         }
 
@@ -888,6 +913,37 @@ fn decode_response(raw: Vec<u8>, events: Vec<Event>, closed: bool) -> Response {
         events,
         closed,
     }
+}
+
+/// Stores every fixture driver that names no operator: in a real ledger only a stored driver
+/// ever attaches, and a start compares the two (SPEC §15.11). It belongs to the fixture
+/// operator with its Swarms, otherwise to one of its own.
+fn store_callers<S: FixtureStore>(
+    store: &mut S,
+    principals: &BTreeMap<String, Caller>,
+) -> Result<(), String> {
+    const NOBODY: OperatorId = OperatorId::from_u128(0x5afe);
+    let operators = || {
+        principals.values().filter_map(|c| match c.principal {
+            PrincipalRef::Operator(op) => Some((op, &c.scopes)),
+            _ => None,
+        })
+    };
+    for driver in principals.values().filter(|c| c.driver_id().is_some()) {
+        let stored = PrincipalStore::principal(store, &driver.principal);
+        // A damaged row stays as the test left it.
+        if !matches!(stored, Ok(None)) {
+            continue;
+        }
+        let of = operators().find(|(_, scopes)| driver.scopes.is_subset(scopes));
+        let operator = of.map_or(NOBODY, |(op, _)| op);
+        ensure_operator(store, operator, 0)?;
+        let id = driver.principal;
+        let hash = sha_placeholder(&id);
+        PrincipalStore::create_principal(store, id, Some(operator), hash, WallMs(0))
+            .map_err(|e| format!("fixture driver: {e}"))?;
+    }
+    Ok(())
 }
 
 /// Writes the store row of a fixture operator unless it has one.

@@ -2422,6 +2422,13 @@ impl LifecycleStore for MemoryStore {
         Ok(self.counted(out))
     }
 
+    fn proposals_at_start(&self) -> Result<Vec<Proposal>, StoreError> {
+        let t = self.read()?;
+        let pending = t.proposals.values();
+        let pending = pending.filter(|p| p.state == ProposalState::Pending);
+        Ok(pending.cloned().collect())
+    }
+
     fn proposals_page(
         &self,
         swarm: &SwarmId,

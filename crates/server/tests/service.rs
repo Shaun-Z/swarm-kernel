@@ -378,6 +378,7 @@ macro_rules! service_tests {
         };
         let mut h = harness();
         let fixture_operator = h.caller("operator").unwrap().principal;
+        let fixture_driver = h.caller("driver").unwrap().principal;
         let rng = SeededRandom::new(77);
         let at = WallMs(NOW);
         let store = h.service.store_mut();
@@ -456,7 +457,7 @@ macro_rules! service_tests {
             .into_iter()
             .map(|p| p.id)
             .collect();
-        assert_eq!(ids, vec![fixture_operator, op.principal, early.principal, late.principal]);
+        assert_eq!(ids, vec![fixture_operator, fixture_driver, op.principal, early.principal, late.principal]);
     }
 
     /// Revoking an operator returns the Swarms it leaves without a live operator

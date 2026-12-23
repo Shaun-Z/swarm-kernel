@@ -513,6 +513,7 @@ impl<S: Store> Service<S> {
         // First what the check of the ledger found: whatever fails below, no damaged Swarm
         // is served.
         self.contain_damage();
+        self.check_proposals();
         let now = self.now();
         self.correct_waits(now);
     }

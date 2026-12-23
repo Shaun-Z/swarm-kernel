@@ -851,6 +851,9 @@ pub trait LifecycleStore {
         &self,
         swarm: &SwarmId,
     ) -> Result<Vec<Proposal>, crate::traits::StoreError>;
+    /// Every pending proposal of every Swarm, for the check of a start; a row that does not
+    /// decode is recorded as damage and passed over (SPEC §15.11). It reads no index.
+    fn proposals_at_start(&self) -> Result<Vec<Proposal>, crate::traits::StoreError>;
     /// At most `limit` proposals of the Swarm, newest first (`created_at`, then
     /// proposal ID text, both descending), strictly after `before` in that order
     /// when given, filtered by state when given (`member.proposals`).

@@ -10,10 +10,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use rusqlite::{Connection, OptionalExtension};
 use swarm_kernel_core::authority::{Authority, HandbackPart, NativeMode, TransitionPhase};
+use swarm_kernel_core::availability::EXPIRY_MAX_MS;
 use swarm_kernel_core::credential::TTL_MAX_MS;
 use swarm_kernel_core::delivery::DeliveryState;
 use swarm_kernel_core::ids::{NodeId, SwarmId};
-use swarm_kernel_core::lineage::{IntentState, LineageState, ProposalState};
+use swarm_kernel_core::lineage::{IntentState, LineageState, PROPOSAL_LIFETIME_MS, ProposalState};
 use swarm_kernel_core::traits::{PrincipalRef, policy_digest};
 
 use crate::codec::{MAX_NUMBER, sql_err};
@@ -270,7 +271,10 @@ impl SqliteStore {
             self.owners_and_words(table, &swarms, &mut notes)?;
         }
         self.policies_as_hashed(&swarms)?;
-        self.credentials_without_end(&swarms)?;
+        self.rows_without_end(&swarms)?;
+        self.deliveries_without_end(&swarms)?;
+        self.message_numbers(&swarms)?;
+        self.principals_and_scopes(&swarms, &mut notes)?;
         if self.last_audit_number()? > MAX_NUMBER {
             notes.push(
                 "a stored audit row has a damaged number; new audit rows are numbered after it"
@@ -463,16 +467,194 @@ impl SqliteStore {
         })
     }
 
-    /// Records the Swarms with a credential that lasts longer than the protocol allows.
-    /// No query for ended credentials would find it.
-    fn credentials_without_end(&self, swarms: &Swarms) -> Result<(), OpenError> {
+    /// Records the Swarms with a credential or a proposal that lasts longer than the
+    /// protocol allows. No query for ended rows would find it.
+    fn rows_without_end(&self, swarms: &Swarms) -> Result<(), OpenError> {
+        for (table, kind, from, longest) in [
+            ("credentials", "credential", "issued_at", TTL_MAX_MS),
+            ("proposals", "proposal", "created_at", PROPOSAL_LIFETIME_MS),
+        ] {
+            let sql = format!(
+                "SELECT DISTINCT swarm_id FROM {table} NOT INDEXED
+                 WHERE expires_at - {from} NOT BETWEEN 1 AND {longest}"
+            );
+            self.each(&sql, |row| {
+                let swarm = swarms.registered_at(row, 0).ok_or(OpenError::Corrupt)?;
+                self.damaged(Some(swarm), kind);
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Records the Swarms with an open delivery whose deadline, or the hard end it gets
+    /// when it is held, is later than any policy allows. Closed ones wait for nothing.
+    fn deliveries_without_end(&self, swarms: &Swarms) -> Result<(), OpenError> {
+        let closed: Vec<String> = DeliveryState::ALL
+            .iter()
+            .filter(|s| s.is_terminal())
+            .map(|s| format!("'{}'", s.as_str()))
+            .collect();
         let sql = format!(
-            "SELECT DISTINCT swarm_id FROM credentials NOT INDEXED
-             WHERE expires_at - issued_at > {TTL_MAX_MS}"
+            "SELECT swarm, node, seq, max(expires_at, coalesce(hard_end, expires_at))
+             FROM deliveries NOT INDEXED WHERE state NOT IN ({})",
+            closed.join(", ")
         );
+        let mut ends: BTreeMap<(String, String, i64), i64> = BTreeMap::new();
         self.each(&sql, |row| {
+            // A row that cannot be read is found by the other checks.
+            if let (Ok(swarm), Ok(node), Ok(seq), Ok(end)) =
+                (row.get(0), row.get(1), row.get(2), row.get(3))
+            {
+                ends.insert((swarm, node, seq), end);
+            }
+            Ok(())
+        })?;
+        if ends.is_empty() {
+            return Ok(());
+        }
+        let longest = i64::try_from(EXPIRY_MAX_MS).unwrap_or(i64::MAX);
+        let sql = "SELECT swarm, node, seq, admitted_at FROM messages NOT INDEXED";
+        self.each(sql, |row| {
+            let (Ok(swarm), Ok(node), Ok(seq), Ok(at)) =
+                (row.get(0), row.get(1), row.get(2), row.get::<_, i64>(3))
+            else {
+                return Ok(());
+            };
+            if ends
+                .get(&(swarm, node, seq))
+                .is_some_and(|end| end.saturating_sub(at) > longest)
+            {
+                let swarm = swarms.registered_at(row, 0).ok_or(OpenError::Corrupt)?;
+                self.damaged(Some(swarm), "delivery");
+            }
+            Ok(())
+        })
+    }
+
+    /// Records the Swarms whose message counter is lower than a number that it gave: the
+    /// number would be given again.
+    fn message_numbers(&self, swarms: &Swarms) -> Result<(), OpenError> {
+        let mut last: BTreeMap<(String, String), i64> = BTreeMap::new();
+        self.each("SELECT swarm, node, last FROM seqs NOT INDEXED", |row| {
+            if let (Ok(swarm), Ok(node), Ok(n)) = (row.get(0), row.get(1), row.get(2)) {
+                last.insert((swarm, node), n);
+            }
+            Ok(())
+        })?;
+        for table in ["deliveries", "idempotency", "messages"] {
+            // As for the counters of the kernel, see `check_keys`.
+            let sql = format!(
+                "SELECT swarm, node, max(seq) FROM {table} NOT INDEXED
+                 WHERE seq BETWEEN 0 AND {MAX_NUMBER} GROUP BY swarm, node"
+            );
+            self.each(&sql, |row| {
+                let (Ok(swarm), Ok(node), Ok(highest)) =
+                    (row.get(0), row.get(1), row.get::<_, i64>(2))
+                else {
+                    return Ok(());
+                };
+                if last.get(&(swarm, node)).is_none_or(|n| *n < highest) {
+                    let swarm = swarms.registered_at(row, 0).ok_or(OpenError::Corrupt)?;
+                    self.damaged(Some(swarm), "message counter");
+                }
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Compares what the ledger says twice about principals (SPEC §12.2): whether one is
+    /// revoked, who has a Swarm, and who attached to it.
+    fn principals_and_scopes(
+        &self,
+        swarms: &Swarms,
+        notes: &mut Vec<String>,
+    ) -> Result<(), OpenError> {
+        let mut known: BTreeMap<String, Known> = BTreeMap::new();
+        let sql = "SELECT principal_id, kind, operator, token_hash, revoked
+                   FROM principals NOT INDEXED";
+        self.each(sql, |row| {
+            // A row without a readable ID is nobody's: no token and no request finds it.
+            let Ok(id) = row.get::<_, String>(0) else {
+                return Ok(());
+            };
+            let read = (|| {
+                let hash: Option<Vec<u8>> = row.get(3)?;
+                let hash = hash.map(|h| h.len() == 32);
+                let kind: String = row.get(1)?;
+                Ok::<_, rusqlite::Error>((kind, row.get(2)?, hash, row.get::<_, i64>(4)?))
+            })();
+            let Ok(who) = parse_principal(&id) else {
+                return Ok(());
+            };
+            let state = match read {
+                Ok((kind, operator, hash, revoked)) if kind == who.kind() => {
+                    match (hash, revoked) {
+                        (Some(true), 0) => Known::Live(who, operator),
+                        (None, 1) => Known::Revoked,
+                        _ => Known::Damaged,
+                    }
+                }
+                _ => Known::Damaged,
+            };
+            if matches!(state, Known::Damaged) {
+                notes.push(principal_note(&who, table("principals")?));
+            }
+            known.insert(id, state);
+            Ok(())
+        })?;
+        let mut scopes: BTreeMap<String, BTreeSet<SwarmId>> = BTreeMap::new();
+        self.each(
+            "SELECT principal, swarm_id FROM grants NOT INDEXED",
+            |row| {
+                if let (Ok(who), Some(swarm)) = (row.get(0), swarms.registered_at(row, 1)) {
+                    scopes.entry(who).or_default().insert(swarm);
+                }
+                Ok(())
+            },
+        )?;
+        let none = BTreeSet::new();
+        let has = |who: &str| scopes.get(who).unwrap_or(&none);
+        let mut held = BTreeSet::new();
+        for (id, state) in &known {
+            let Known::Live(who, operator) = state else {
+                continue;
+            };
+            match operator {
+                // At most one live operator has a Swarm.
+                None => {
+                    for swarm in has(id) {
+                        if matches!(who, PrincipalRef::Operator(_)) && !held.insert(*swarm) {
+                            self.damaged(Some(*swarm), "grant");
+                        }
+                    }
+                }
+                // Its drivers and observers have only Swarms that it has. Under one that
+                // is gone they do not act at all.
+                Some(operator) => {
+                    let acts = matches!(
+                        known.get(operator),
+                        Some(Known::Live(PrincipalRef::Operator(_), None))
+                    );
+                    for swarm in has(id).difference(has(operator)).filter(|_| acts) {
+                        self.damaged(Some(*swarm), "grant");
+                    }
+                }
+            }
+        }
+        let sql = "SELECT swarm_id, driver FROM driver_attachments NOT INDEXED";
+        self.each(sql, |row| {
             let swarm = swarms.registered_at(row, 0).ok_or(OpenError::Corrupt)?;
-            self.damaged(Some(swarm), "credential");
+            // Revoking a driver deletes its attachments and its grants.
+            let sound = row.get::<_, String>(1).is_ok_and(|d| match known.get(&d) {
+                Some(Known::Live(PrincipalRef::Driver(_), _)) => has(&d).contains(&swarm),
+                Some(Known::Damaged) => true,
+                Some(Known::Live(..) | Known::Revoked) | None => false,
+            });
+            if !sound {
+                self.damaged(Some(swarm), "attachment");
+            }
             Ok(())
         })
     }
@@ -533,6 +715,15 @@ impl SqliteStore {
         }
         Ok(())
     }
+}
+
+/// A stored principal, as its row says without contradiction.
+enum Known {
+    /// With its operator, if it is none itself.
+    Live(PrincipalRef, Option<String>),
+    Revoked,
+    /// Found, and not to be trusted.
+    Damaged,
 }
 
 /// Every key of `counters`, with the column that holds the numbers it gave.
@@ -598,12 +789,10 @@ fn open_err(e: &rusqlite::Error) -> OpenError {
     OpenError::from(sql_err(e))
 }
 
-/// Column `at` if it can be read; a value of another type or form counts as none, and so
-/// does another spelling: queries compare the text.
-fn readable<T: std::str::FromStr + ToString>(row: &rusqlite::Row<'_>, at: usize) -> Option<T> {
-    let text: String = row.get(at).ok()?;
-    let value: T = text.parse().ok()?;
-    (value.to_string() == text).then_some(value)
+/// Column `at` if it can be read; a value of another type or form counts as none. An ID has
+/// only one spelling, so one that is read here is also found by its text.
+fn readable<T: std::str::FromStr>(row: &rusqlite::Row<'_>, at: usize) -> Option<T> {
+    row.get::<_, String>(at).ok()?.parse().ok()
 }
 
 fn table(name: &str) -> Result<&'static Table, OpenError> {
@@ -837,8 +1026,8 @@ mod tests {
             if empty {
                 // `principal create` before the first `serve`: no identity yet.
                 c.execute_batch(
-                    "INSERT INTO principals (principal_id, kind, epoch, revoked)
-                     VALUES ('op_2123456789ABCDEFGHJKMNPQRS', 'operator', 1, 0)",
+                    "INSERT INTO principals (principal_id, kind, epoch, token_hash, revoked)
+                     VALUES ('op_2123456789ABCDEFGHJKMNPQRS', 'operator', 1, zeroblob(32), 0)",
                 )
                 .unwrap();
             } else {
@@ -853,7 +1042,8 @@ mod tests {
                          expires_at, admission_order)
                        VALUES ('d1', '{SWARM}', '{NODE}', 1, 'a', 'b', 'queued', 0, 0, 0, 0, 9, 3);
                      INSERT INTO lanes VALUES ('{SWARM}', 'b', 'a', 2);
-                     INSERT INTO counters VALUES ('admission_order', 3), ('lease_order', 2);",
+                     INSERT INTO counters VALUES ('admission_order', 3), ('lease_order', 2);
+                     INSERT INTO seqs VALUES ('{SWARM}', '{NODE}', 1);",
                     policy_digest(policy.as_bytes())
                 ))
                 .unwrap();

@@ -2654,6 +2654,10 @@ fn principal_from(c: &Connection, row: PrincipalRow) -> Result<FoundPrincipal, S
             .transpose()?,
         revoked,
     };
+    // A revocation takes the token hash away, and nothing else does.
+    if record.revoked == record.token_hash.is_some() {
+        return Err(corrupt());
+    }
     Ok(FoundPrincipal {
         record,
         unreadable_grant,
@@ -2665,16 +2669,18 @@ fn principal_from(c: &Connection, row: PrincipalRow) -> Result<FoundPrincipal, S
 /// record. The one rule for authentication, every request, every write, every event and
 /// every credential the principal issued. A record whose operator is gone is refused
 /// while that lasts; nothing marks it as ended, so a repair brings it back (Lead #423).
+/// Only a revocation takes the token hash away, so a record without one is not live
+/// whatever its mark says (SPEC §15.11).
 pub(crate) fn principal_live_in(
     c: &Connection,
     who: &PrincipalRef,
 ) -> Result<Option<bool>, StoreError> {
     c.query_row(
-        "SELECT p.revoked = 0 AND p.kind = ?2 AND CASE ?2
+        "SELECT p.revoked = 0 AND p.token_hash IS NOT NULL AND p.kind = ?2 AND CASE ?2
              WHEN 'operator' THEN p.operator IS NULL
              ELSE EXISTS (SELECT 1 FROM principals AS o
                 WHERE o.principal_id = p.operator AND o.kind = 'operator'
-                  AND o.operator IS NULL AND o.revoked = 0) END
+                  AND o.operator IS NULL AND o.revoked = 0 AND o.token_hash IS NOT NULL) END
          FROM principals AS p WHERE p.principal_id = ?1",
         params![principal(who), who.kind()],
         |r| r.get(0),
@@ -2914,6 +2920,8 @@ impl PrincipalStore for SqliteStore {
         at: WallMs,
     ) -> Result<Option<u64>, StoreError> {
         self.write(points::PRINCIPAL, points::PRINCIPAL_COMMIT, |tx, _| {
+            // A new token would bring a revoked principal back whose mark is damaged.
+            principal_in(tx, id)?;
             let changed = tx
                 .execute(
                     "UPDATE principals SET epoch = epoch + 1, token_hash = ?2
@@ -2975,7 +2983,7 @@ impl PrincipalStore for SqliteStore {
                 let changed = tx
                     .execute(
                         "UPDATE principals SET epoch = epoch + 1, revoked = 1, token_hash = NULL
-                         WHERE principal_id = ?1 AND revoked <> 1",
+                         WHERE principal_id = ?1 AND (revoked <> 1 OR token_hash IS NOT NULL)",
                         [target],
                     )
                     // Only a damaged epoch breaks a constraint here: not a conflict
