@@ -1648,14 +1648,26 @@ New limits (constants unless named in §8 as configurable): credentials 4 per se
 
 **A damaged Swarm.** Damage of one Swarm's records stops that Swarm and no other. When the kernel reads a stored row that is unreadable or contradicts itself, it marks the Swarm the row belongs to and logs one line with the Swarm's ID and the kind of row, never its content. Only such a row sets the mark: not a missing row, not a failed or refused write, and nothing a request says.
 - **Until the kernel restarts**, every request that acts in a marked Swarm gets `corrupt_store`, after the checks of role and scope, so a caller without the Swarm still gets `not_found`. The kernel settles, leases and prunes nothing of the Swarm and sends no event about it. The mark is in memory only: after a restart the Swarm is served again until the damaged row is met again. Repair the ledger while the kernel is stopped.
-- **A kernel starts beside a broken value.** Before it serves, the kernel checks the whole ledger. A value that breaks a rule of its column, or an unknown word in a column by whose words the kernel selects rows, stops only what rests on it. The log gets one line for it, without the value:
+- **A kernel starts beside a broken value.** Before it serves, the kernel checks the whole ledger. These stop only what rests on them: a value that breaks a rule of its column, an unknown word in a column by whose words the kernel selects rows, a policy that does not match its `policy_digest` (§7.1), and a credential that lasts longer than §15.3 allows. The log gets one line for it, without the value:
   - A row of a Swarm marks the Swarm. A row that names its Swarm through another row marks that row's Swarm.
   - A principal does not log in, and the credentials it issued are refused.
   - An audit row marks nothing.
   - A stored operation answers `corrupt_store` to the request that repeats it, and is not carried out again.
   - An operator's passphrase verifies nothing, and an approval counts as not given.
 
-  The kernel does not start when the file is damaged in any other way, such as a broken page, when the value belongs to nobody it can name, or when a damaged row number of the audit table leaves no numbers for new rows. Commands on a stopped kernel's ledger refuse every ledger that fails this check. A running kernel does not search for damage: it meets a row only when it reads it.
+  No request and no failed read or write between the check and the first request undoes such a mark.
+
+  The kernel does not start when
+  - the check finds other damage of the file, such as a broken page;
+  - the value belongs to nobody it can name;
+  - a row of a Swarm, sound or not, names no Swarm that the ledger has, itself or through another row. No request would find that row, and what it says, for example which worker is too old, would be lost. Two kinds of row are exempt. A grant without such a Swarm grants nothing and gives one line. An approval counts only for the kernel instance it was given to, so none is in force at a start;
+  - the ledger has a Swarm but not the identity of its node, or a key among its own settings and counters that the kernel does not know. A kernel takes a new node identity only for a ledger without a Swarm;
+  - a counter stands below a number that it gave;
+  - a damaged row number of the audit table leaves no numbers for new rows.
+
+  What the check cannot find: a value that was changed into another allowed one, an ID that was changed into the ID of another Swarm of the ledger, and an index that differs from its table. The check itself reads the tables and no index. For a stopped kernel's ledger, SQLite's `PRAGMA integrity_check` compares the indexes with their tables; it takes about ten times as long.
+
+  Commands on a stopped kernel's ledger refuse every ledger in which SQLite's own check finds anything. A running kernel does not search for damage: it meets a row only when it reads it.
 - **To a caller without the Swarm a damaged row is one that does not exist**, also when the Swarm is marked already. A request that names the row by ID gets the answer for an unknown ID, sets no mark and logs nothing, whatever method it uses. A request that finds the Swarm by its natural key gets `not_found`, as for a sound one. A list passes the row over. So a request never marks, logs or changes anything for a Swarm that its caller has no access to, whether it names an ID or reads a list; only the kernel's own work, such as the timer pass, marks every damaged Swarm it meets.
 - **A login marks no Swarm.** Nobody is authenticated yet, and a damaged row cannot show whether its token is still valid. A login that meets a damaged row is refused. The log gets one line for the kind of row, which names no Swarm.
 - **A count over all Swarms passes over what it cannot read.** A damaged number, or a row of a marked Swarm, adds nothing to it, and the request neither marks nor logs that Swarm. For the store limit of §13.4, one window adds at most what a full window may hold.

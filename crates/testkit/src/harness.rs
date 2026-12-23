@@ -309,6 +309,8 @@ impl<S: FixtureStore> Harness<S> {
     ) -> Result<Self, String> {
         let swarm: SwarmId = parse(SWARM)?;
         let node: NodeId = parse(NODE)?;
+        // As every kernel does before it takes its first Swarm.
+        PrincipalStore::node_id(&mut store, node).map_err(|e| format!("node identity: {e}"))?;
         let clock_fx = fixture.get("clock").cloned().unwrap_or(json!({}));
         let now = clock_fx
             .get("now_utc_ms")

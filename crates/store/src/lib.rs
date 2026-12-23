@@ -340,6 +340,8 @@ pub struct SqliteStore {
     reader: Option<swarm_kernel_core::traits::Reader>,
     /// Log lines of the check of a serving start.
     start_notes: Vec<String>,
+    /// This open upgraded a ledger from before kernels stored their identity.
+    before_identities: bool,
 }
 
 impl std::fmt::Debug for SqliteStore {
@@ -514,8 +516,10 @@ impl SqliteStore {
             left_out: "[]".to_owned(),
             reader: None,
             start_notes: Vec::new(),
+            before_identities: false,
         };
         store.configure()?;
+        store.before_identities = store.schema_version()? == 1;
         store.migrate(migrate)?;
         Ok(store)
     }
@@ -554,6 +558,7 @@ impl SqliteStore {
             left_out: "[]".to_owned(),
             reader: None,
             start_notes: Vec::new(),
+            before_identities: false,
         };
         store
             .conn
@@ -3046,7 +3051,21 @@ impl PrincipalStore for SqliteStore {
     }
 
     fn node_id(&mut self, fresh: NodeId) -> Result<NodeId, StoreError> {
+        let before_identities = self.before_identities;
         self.write(points::PRINCIPAL, points::PRINCIPAL_COMMIT, |tx, _| {
+            // Only a kernel with an identity takes a Swarm. One that is gone was damaged,
+            // and a new one would give every later message another origin.
+            let lost: bool = tx
+                .query_row(
+                    "SELECT EXISTS (SELECT 1 FROM swarms)
+                       AND NOT EXISTS (SELECT 1 FROM meta WHERE key = 'node_id')",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(|e| sql_err(&e))?;
+            if lost && !before_identities {
+                return Err(corrupt());
+            }
             tx.execute(
                 "INSERT OR IGNORE INTO meta (key, value) VALUES ('node_id', ?1)",
                 [fresh.to_string()],

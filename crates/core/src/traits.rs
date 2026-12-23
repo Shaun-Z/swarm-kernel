@@ -554,6 +554,17 @@ pub struct PolicyRecord {
     pub committed_at: WallMs,
 }
 
+/// The `policy_digest` of a policy (SPEC §7.1), from its canonical JSON as stored.
+pub fn policy_digest(canonical: &[u8]) -> String {
+    use sha2::Digest as _;
+    use std::fmt::Write as _;
+    let mut text = "sha256:".to_owned();
+    for byte in sha2::Sha256::digest(canonical) {
+        let _ = write!(text, "{byte:02x}");
+    }
+    text
+}
+
 /// Whose a stored session is, whatever the rest of its row holds. `None` stands for a
 /// value that cannot be read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -190,6 +190,13 @@ mod tests {
         ] {
             copy(&db, table);
         }
+        // The counters stand where these numbers would have come from.
+        db.execute_batch(
+            "INSERT OR REPLACE INTO counters
+               SELECT 'admission_order', max(admission_order) FROM deliveries;
+             INSERT OR REPLACE INTO counters SELECT 'lease_order', max(position) FROM lanes;",
+        )
+        .unwrap();
         let mut h = h
             .restart_with(|c| c.retention_ms = Some(86_400_000))
             .unwrap();
@@ -3285,16 +3292,20 @@ mod tests {
                     .iter()
                     .any(|(t, c)| sql.starts_with(&format!("UPDATE {t} SET {c} = ")));
                 let broken = quick_check(&h) != ["ok"];
-                // The Swarm of the row itself cannot be read: see the test for those.
+                if broken != offline_refuses(&h) {
+                    return Err(format!("{sql}: offline"));
+                }
+                // The Swarm of the row itself cannot be read.
                 let nobody = ["swarm", "swarm_id", "window_id"]
                     .iter()
                     .any(|c| sql.contains(&format!(" SET {c} = ")));
-                let mark = (word || broken) && !nobody;
+                if nobody {
+                    let refused = matches!(notes(&h), Err(OpenError::Corrupt));
+                    return refused.then_some(()).ok_or(format!("{sql}: started"));
+                }
+                let mark = word || broken;
                 if mark {
                     marked.fetch_add(1, Ordering::Relaxed);
-                }
-                if broken != offline_refuses(&h) {
-                    return Err(format!("{sql}: offline"));
                 }
                 check(h, mark, &control).map_err(|e| format!("{sql}: {e}"))
             });
@@ -3354,6 +3365,10 @@ mod tests {
                 taken.fetch_add(1, Ordering::Relaxed);
                 assert!(quick_check(&h)[0].starts_with("NULL value in "), "{sql}");
                 assert!(offline_refuses(&h));
+                // The rows below a window without its ID name no Swarm any more.
+                if sql.contains("shadow_windows SET window_id") {
+                    return refused(&h).then_some(()).ok_or(format!("{sql}: started"));
+                }
                 check(h, true, &control).map_err(|e| format!("{sql}: {e}"))
             });
             assert!(failed.is_empty(), "{}: {failed:#?}", failed.len());
@@ -5779,6 +5794,462 @@ mod tests {
                     (state == "live", usize::from(marked)),
                     "{raw}"
                 );
+            }
+        }
+    }
+
+    /// What a start compares beyond the rules of the columns (SPEC §15.11,
+    /// DAMAGE-CONTAIN-2A-FIX): a value that breaks no `CHECK` and still changes whose a row
+    /// is, what somebody may do, or a number that the kernel gives.
+    mod start_rules {
+        use super::start::tables;
+        use super::*;
+        use std::sync::Arc;
+        use swarm_kernel_core::credential::TTL_MAX_MS;
+        use swarm_kernel_core::ids::NodeId;
+        use swarm_kernel_core::traits::{NoFaults, PrincipalStore, StoreError};
+        use swarm_kernel_server::Service;
+        use swarm_kernel_store::{OpenError, points};
+        use swarm_kernel_testkit::fakes::{Failpoints, SeededRandom};
+
+        /// A Swarm ID in the right form that the ledger does not have.
+        const PHANTOM: &str = "swarm_3123456789ABCDEFGHJKMNPQRS";
+
+        fn served(h: &H, swarm: &str) -> bool {
+            h.service.is_served(&swarm.parse().unwrap())
+        }
+
+        fn change(h: &H, sql: &str) {
+            assert!(raw(h).execute(sql, []).unwrap() > 0, "{sql}");
+        }
+
+        /// The log lines of the check at start.
+        fn notes(h: &H) -> Result<Vec<String>, OpenError> {
+            let dir = h.service.store().dir().unwrap();
+            SqliteStore::open_to_serve(dir, Arc::new(NoFaults)).map(|mut s| s.take_start_notes())
+        }
+
+        #[track_caller]
+        fn refused(h: H, what: &str) {
+            assert_eq!(notes(&h), Err(OpenError::Corrupt), "{what}");
+            assert!(h.restart().is_err(), "{what}");
+        }
+
+        /// The start marks `BAD`, and only it.
+        #[track_caller]
+        fn marked(h: H, kind: &str) -> H {
+            assert_eq!(notes(&h).unwrap(), Vec::<String>::new());
+            let mut h = h.restart().unwrap();
+            assert!(!served(&h, BAD) && served(&h, GOOD), "{kind}");
+            let lines = h.service.take_notes();
+            assert_eq!(lines.len(), 1, "{lines:?}");
+            let line = format!("swarm {BAD}: a stored {kind} row is damaged");
+            assert!(lines[0].starts_with(&line), "{lines:?}");
+            h
+        }
+
+        fn attach(worker: u64) -> Value {
+            json!({"swarm_id": GOOD, "worker_generation": worker, "binding_kinds": ["paseo"],
+                "operation_id": format!("w{worker}")})
+        }
+
+        fn world() -> H {
+            let h = harness();
+            copy(&raw(&h), "seqs");
+            h
+        }
+
+        /// A row whose Swarm is gone is found by no query. It refuses the start, whether
+        /// the row is sound otherwise or not, and whether its Swarm is unreadable, one that
+        /// the ledger does not have, or the right one in another spelling.
+        #[test]
+        fn a_row_without_a_registered_swarm_refuses_the_start() {
+            let mut cases = Vec::new();
+            for (table, key) in tables() {
+                let whose = match key {
+                    "window_id" => id("win", BAD, 1),
+                    _ => BAD.to_owned(),
+                };
+                let phantom = match key {
+                    "window_id" => id("win", PHANTOM, 7),
+                    _ => PHANTOM.to_owned(),
+                };
+                for value in ["x".to_owned(), whose.to_lowercase(), phantom] {
+                    cases.push(format!(
+                        "UPDATE {table} SET {key} = '{value}'
+                         WHERE rowid = (SELECT min(rowid) FROM {table} WHERE {key} = '{whose}')"
+                    ));
+                }
+            }
+            for (table, column, broken) in [
+                ("credentials", "swarm_id", "state = 'livx'"),
+                ("deliveries", "swarm", "state = 'x'"),
+                ("intents", "swarm_id", "state = 'x'"),
+                ("lineage", "swarm_id", "state = 'x'"),
+                ("sessions", "swarm_id", "end_reason = 'x'"),
+                ("shadow_windows", "swarm_id", "state = 'x'"),
+            ] {
+                cases.push(format!(
+                    "UPDATE {table} SET {broken}, {column} = '{PHANTOM}' WHERE {column} = '{BAD}'"
+                ));
+            }
+            assert!(cases.len() > 50, "{}", cases.len());
+            let failed = sweep(&cases, |sql| {
+                let h = world();
+                change(&h, sql);
+                let refused = notes(&h) == Err(OpenError::Corrupt) && h.restart().is_err();
+                refused.then_some(()).ok_or_else(|| sql.clone())
+            });
+            assert!(failed.is_empty(), "{failed:#?}");
+        }
+
+        /// The same through the tables of a switch and of a hand-back.
+        #[test]
+        fn a_row_below_a_lost_parent_refuses_the_start() {
+            for (table, key, parent, world) in [
+                (
+                    "switch_manifest",
+                    "transition_id",
+                    "swarm_transitions",
+                    to_native as fn() -> H,
+                ),
+                ("handback_items", "handback_id", "handbacks", handed_back),
+            ] {
+                let any = format!("(SELECT min({key}) FROM {parent})");
+                for sql in [
+                    format!("UPDATE {table} SET {key} = 'x' WHERE {key} = {any}"),
+                    format!("UPDATE {parent} SET swarm_id = 'x' WHERE {key} = {any}"),
+                    format!("UPDATE {parent} SET swarm_id = '{PHANTOM}' WHERE {key} = {any}"),
+                    format!("DELETE FROM {parent} WHERE {key} = {any}"),
+                ] {
+                    let h = world();
+                    change(&h, &sql);
+                    refused(h, &sql);
+                }
+            }
+        }
+
+        /// The fence against an earlier worker stays: before this rule the row was passed
+        /// over, and an old worker took the Swarm back.
+        #[test]
+        fn no_old_worker_takes_a_swarm_back() {
+            let mut h = harness();
+            ok(&call(&mut h, "driver", "driver.attach", &attach(9)));
+            let mut h = h.restart().unwrap();
+            let old = call(&mut h, "driver", "driver.attach", &attach(3));
+            let old = String::from_utf8_lossy(&old.raw).into_owned();
+            assert!(old.contains("stale_worker"), "{old}");
+            change(&h, "UPDATE driver_attachments SET swarm_id = 'x' || rowid");
+            refused(h, "attachment");
+        }
+
+        /// A grant without a Swarm grants nothing: one line, and nobody else is concerned.
+        #[test]
+        fn a_grant_without_a_registered_swarm_is_one_line() {
+            for value in ["x", PHANTOM] {
+                let h = harness();
+                change(
+                    &h,
+                    &format!(
+                        "UPDATE grants SET swarm_id = '{value}'
+                         WHERE principal = '{OP}' AND swarm_id = '{BAD}'"
+                    ),
+                );
+                let line = format!(
+                    "{OP}: a stored grant row is damaged; what rests on it is refused until it is \
+                     repaired"
+                );
+                assert_eq!(notes(&h).unwrap(), [line], "{value}");
+                let h = h.restart().unwrap();
+                assert!(served(&h, BAD) && served(&h, GOOD), "{value}");
+            }
+        }
+
+        /// An approval may name a Swarm that this kernel never had, because nobody looks it
+        /// up. It counts only for the kernel it was given to, so it stops no later start.
+        #[test]
+        fn an_approval_for_an_unknown_swarm_stops_no_start() {
+            for swarm in [PHANTOM, "x"] {
+                let h = harness();
+                change(
+                    &h,
+                    &format!(
+                        "INSERT INTO operator_grants (grant_id, principal_id, node_id, instance_id,
+                             kind, method, swarm_id, issued_at, expires_at)
+                         VALUES (zeroblob(32), '{OP}', 'n', 'i', 'operation', 'm', '{swarm}', 1, 2)"
+                    ),
+                );
+                assert_eq!(notes(&h).unwrap(), Vec::<String>::new());
+                let h = h.restart().unwrap();
+                assert!(served(&h, BAD) && served(&h, GOOD));
+                let sql = "SELECT count(*) FROM operator_grants";
+                let left: i64 = raw(&h).query_row(sql, [], |r| r.get(0)).unwrap();
+                assert_eq!(left, 0);
+            }
+        }
+
+        /// A policy that still reads as one but is not what its digest was made of.
+        #[test]
+        fn a_changed_policy_marks_its_swarm() {
+            let mut f = fixture();
+            f["policy"]["roles"][0]["grants"] =
+                json!([{"capability": "team.message", "scope": ["alice"]}]);
+            let control = harness_of(&f).restart().unwrap();
+            assert!(served(&control, BAD) && served(&control, GOOD));
+            for sql in [
+                "policy = CAST(replace(CAST(policy AS TEXT), '\"alice\"]', '\"carol\"]') AS BLOB)",
+                "policy_digest = 'sha256:' || lower(hex(zeroblob(32)))",
+            ] {
+                let h = harness_of(&f);
+                let (before, policy): (Vec<u8>, String) = raw(&h)
+                    .query_row(
+                        "SELECT policy, CAST(policy AS TEXT) FROM policies WHERE swarm_id = ?1",
+                        [BAD],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .unwrap();
+                assert!(policy.contains("\"alice\"]"), "{policy}");
+                change(
+                    &h,
+                    &format!("UPDATE policies SET {sql} WHERE swarm_id = '{BAD}'"),
+                );
+                let after: Vec<u8> = raw(&h)
+                    .query_row(
+                        "SELECT policy FROM policies WHERE swarm_id = ?1",
+                        [BAD],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert!(before != after || sql.starts_with("policy_digest"));
+                let wire: PolicyWire = serde_json::from_slice(&after).unwrap();
+                assert!(wire.to_core().is_ok());
+                let mut h = marked(h, "policy");
+                let c = caller_of(&h, "session", true);
+                for to in ["alice", "carol"] {
+                    let p = json!({"to": to, "thread_id": "t", "summary": "s", "body": "b",
+                        "idempotency_key": to});
+                    let (raw, ..) = answer(&mut h, &c, "message.send", &p);
+                    assert!(raw.contains("corrupt_store"), "{raw}");
+                }
+            }
+        }
+
+        /// A policy that the first schema version stored hashes to the digest it was stored
+        /// with. The ledger comes from a kernel of that time.
+        #[cfg(unix)]
+        #[test]
+        fn a_policy_of_the_first_schema_version_is_as_hashed() {
+            use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
+            use swarm_kernel_core::traits::{ControlStore as _, DamageStore as _};
+            use swarm_kernel_testkit::backend::DirGuard;
+
+            for (n, damaged) in [false, true].into_iter().enumerate() {
+                let name = format!("sk-v1-{}-{n}", std::process::id());
+                let dir = DirGuard(std::env::temp_dir().join(name));
+                std::fs::DirBuilder::new()
+                    .mode(0o700)
+                    .create(&dir.0)
+                    .unwrap();
+                let file = dir.0.join("ledger.sqlite3");
+                let mut create = std::fs::OpenOptions::new();
+                create.write(true).create_new(true).mode(0o600);
+                create.open(&file).unwrap();
+                let db = Connection::open(&file).unwrap();
+                db.execute_batch(include_str!("fixtures/ledger-v1.sql"))
+                    .unwrap();
+                if damaged {
+                    let sql = "UPDATE policies SET policy =
+                                   CAST(replace(CAST(policy AS TEXT), 'bob', 'bab') AS BLOB)";
+                    assert_eq!(db.execute(sql, []).unwrap(), 1);
+                }
+                drop(db);
+                let mut store = SqliteStore::open_to_serve(&dir.0, Arc::new(NoFaults)).unwrap();
+                assert_eq!(store.take_start_notes(), Vec::<String>::new());
+                assert_eq!(store.take_damage().len(), usize::from(damaged));
+                let policy = store.policy(&BAD.parse().unwrap()).unwrap().unwrap();
+                let wire: PolicyWire = serde_json::from_slice(&policy.policy).unwrap();
+                let same = wire.digest().unwrap().as_str() == policy.policy_digest;
+                assert_eq!(same, !damaged);
+            }
+        }
+
+        /// A credential never lasts longer than the protocol allows: the start marks its
+        /// Swarm, and a running kernel refuses the credential.
+        #[test]
+        fn a_credential_never_outlives_the_longest_lifetime() {
+            let max = NOW + TTL_MAX_MS;
+            let last = id("cred", BAD, 3);
+            for (end, sound) in [(max, true), (max + 1, false), (NOW + (1 << 42), false)] {
+                let sql = format!(
+                    "UPDATE credentials SET expires_at = {end} WHERE credential_id = '{last}'"
+                );
+                let info = |h: &mut H| {
+                    let c = caller_of(h, "session", true);
+                    answer(h, &c, "session.info", &json!({}))
+                        .0
+                        .contains("\"result\"")
+                };
+                let mut h = harness();
+                assert!(info(&mut h));
+                change(&h, &sql);
+                assert_eq!(info(&mut h), sound, "{end}");
+
+                let h = harness();
+                change(&h, &sql);
+                let mut h = if sound {
+                    let h = h.restart().unwrap();
+                    assert!(served(&h, BAD));
+                    h
+                } else {
+                    marked(h, "credential")
+                };
+                assert_eq!(info(&mut h), sound, "{end}");
+                h.clock.advance(400 * 86_400_000);
+                h.tick().unwrap();
+                assert!(!info(&mut h), "{end}");
+            }
+        }
+
+        /// The check at start reads the tables. An index that lost a row hides nothing.
+        #[test]
+        fn a_stale_index_hides_no_unknown_word() {
+            for (index, sql) in [
+                (
+                    "intents_by_state",
+                    format!("UPDATE intents SET state = 'pendxng' WHERE swarm_id = '{BAD}'"),
+                ),
+                (
+                    "deliveries_by_state",
+                    format!("UPDATE deliveries SET state = 'x' WHERE swarm = '{BAD}' AND seq = 3"),
+                ),
+            ] {
+                let h = harness();
+                // While the index is not in the schema, a write does not reach it.
+                let schema = |change: &str| {
+                    let db = raw(&h);
+                    db.execute_batch("PRAGMA writable_schema = ON").unwrap();
+                    assert_eq!(db.execute(change, []).unwrap(), 1, "{change}");
+                    let version: i64 = db
+                        .query_row("PRAGMA schema_version", [], |r| r.get(0))
+                        .unwrap();
+                    db.execute_batch(&format!("PRAGMA schema_version = {}", version + 1))
+                        .unwrap();
+                };
+                let row = "SELECT format('INSERT INTO sqlite_schema VALUES (%Q, %Q, %Q, %d, %Q)',
+                               type, name, tbl_name, rootpage, sql)
+                           FROM sqlite_schema WHERE name = ?1";
+                let back: String = raw(&h).query_row(row, [index], |r| r.get(0)).unwrap();
+                schema(&format!("DELETE FROM sqlite_schema WHERE name = '{index}'"));
+                change(&h, &sql);
+                schema(&back);
+                let found: String = raw(&h)
+                    .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+                    .unwrap();
+                assert!(found.contains(index), "{found}");
+                let quick: String = raw(&h)
+                    .query_row("PRAGMA quick_check", [], |r| r.get(0))
+                    .unwrap();
+                assert_eq!(quick, "ok");
+                marked(
+                    h,
+                    if index.starts_with("intents") {
+                        "intent"
+                    } else {
+                        "delivery"
+                    },
+                );
+            }
+        }
+
+        /// What the check found counts before the first request, also when the first read or
+        /// write after it fails.
+        #[test]
+        fn a_failed_read_at_start_serves_no_damaged_swarm() {
+            for point in [
+                points::READ,
+                points::AVAILABILITY,
+                points::AVAILABILITY_COMMIT,
+            ] {
+                let mut h = harness();
+                h.clock.set_wall(WallMs(NOW - HOUR));
+                let first = id("cred", BAD, 1);
+                change(
+                    &h,
+                    &format!("UPDATE credentials SET state = 'x' WHERE credential_id = '{first}'"),
+                );
+                let dir = h.service.store().dir().unwrap().to_owned();
+                let faults = Arc::new(Failpoints::new());
+                let store = SqliteStore::open_to_serve(&dir, faults.clone()).unwrap();
+                let config = *h.service.config();
+                let random = Arc::new(SeededRandom::new(9));
+                let mut service =
+                    Service::to_serve(store, h.clock.clone(), random, faults.clone(), config)
+                        .unwrap();
+                faults.arm(point, 1);
+                let before = faults.hits(point);
+                service.start();
+                assert!(faults.hits(point) > before, "{point}");
+                assert!(!service.is_served(&BAD.parse().unwrap()), "{point}");
+                assert!(service.is_served(&GOOD.parse().unwrap()), "{point}");
+                let lines = service.take_notes();
+                assert!(lines[0].contains("credential row is damaged"), "{lines:?}");
+                h.service = service;
+                let c = caller_of(&h, "session", true);
+                let p = json!({"to": "lead", "thread_id": "t", "summary": "s", "body": "b",
+                    "idempotency_key": "k"});
+                let (raw, ..) = answer(&mut h, &c, "message.send", &p);
+                assert!(raw.contains("corrupt_store"), "{point}: {raw}");
+            }
+        }
+
+        /// The keys of `meta` and `counters` are a closed list, and no counter stands below
+        /// a number that it gave.
+        #[test]
+        fn a_lost_key_or_counter_refuses_the_start() {
+            for sql in [
+                "UPDATE meta SET key = 'node_ie'",
+                "UPDATE meta SET value = 'x'",
+                "UPDATE meta SET value = lower(value)",
+                "DELETE FROM meta",
+                "INSERT INTO meta VALUES ('other', 'x')",
+                "INSERT INTO counters VALUES ('other', 1)",
+                "UPDATE counters SET name = 'admission_ordex' WHERE name = 'admission_order'",
+                "UPDATE counters SET name = 'lease_ordex' WHERE name = 'lease_order'",
+                "DELETE FROM counters WHERE name = 'admission_order'",
+                "DELETE FROM counters WHERE name = 'lease_order'",
+                "UPDATE counters SET value =
+                   (SELECT max(admission_order) - 1 FROM deliveries) WHERE name = 'admission_order'",
+                "UPDATE counters SET value =
+                   (SELECT max(position) - 1 FROM lanes) WHERE name = 'lease_order'",
+                "UPDATE counters SET value = -1 WHERE name = 'lease_order'",
+            ] {
+                let h = harness();
+                change(&h, sql);
+                refused(h, sql);
+            }
+            // Exactly the highest number is where a counter stands after it gave one.
+            let h = harness();
+            change(
+                &h,
+                "UPDATE counters SET value =
+                   (SELECT max(admission_order) FROM deliveries) WHERE name = 'admission_order'",
+            );
+            assert!(h.restart().is_ok());
+        }
+
+        /// An offline command that needs the identity makes no second one either.
+        #[test]
+        fn no_new_identity_beside_a_swarm() {
+            for sql in ["UPDATE meta SET key = 'node_ie'", "DELETE FROM meta"] {
+                let h = harness();
+                let dir = h.service.store().dir().unwrap().to_owned();
+                change(&h, sql);
+                let mut store = SqliteStore::open(&dir, Arc::new(NoFaults)).unwrap();
+                let fresh = NodeId::from_u128(77);
+                assert_eq!(store.node_id(fresh), Err(StoreError::Corrupt), "{sql}");
+                let count = "SELECT count(*) FROM meta WHERE key = 'node_id'";
+                let left: i64 = raw(&h).query_row(count, [], |r| r.get(0)).unwrap();
+                assert_eq!(left, 0, "{sql}");
             }
         }
     }
