@@ -1936,6 +1936,67 @@ mod tests {
         assert_eq!(hints(true), 0);
     }
 
+    /// The Swarms whose work waits for a paced `delivery.available` are remembered, so a
+    /// mark takes away its own Swarm's part of the hint and no other.
+    #[test]
+    fn a_waiting_hint_is_not_sent_for_a_marked_swarm() {
+        for (busy, damaged, native, want) in [
+            (&[BAD][..], false, false, Some("0.3")),
+            (&[BAD], true, false, None),
+            (&[BAD, GOOD], true, false, Some("0.3")),
+            // The marked Swarm was the only one that older connections could lease from.
+            (&[BAD, GOOD], false, true, Some("0.1")),
+            (&[BAD, GOOD], true, true, Some("0.3")),
+        ] {
+            let mut h = harness();
+            // Room for new messages after the copied ones.
+            copy(&raw(&h), "seqs");
+            raw(&h)
+                .execute("UPDATE counters SET value = 1000", [])
+                .unwrap();
+            if native {
+                let sql = format!(
+                    "UPDATE swarm_authority SET authority = 'native', native_mode = 'shadow', mode_revision = 0
+                     WHERE swarm_id = '{BAD}'"
+                );
+                assert_eq!(raw(&h).execute(&sql, []).unwrap(), 1);
+            }
+            h.clock.advance(5_000);
+            h.tick().unwrap();
+            let send = |h: &mut H, swarm: &str, key: String| {
+                let p = json!({"swarm_id": swarm, "to": "lead", "thread_id": "t",
+                    "from": {"session_id": session(swarm, "alice"), "epoch": 1},
+                    "summary": "s", "body": "b", "idempotency_key": key});
+                let version = if native && swarm == BAD { "0.1" } else { "0.4" };
+                let mut caller = h.caller("driver").unwrap().on(ConnectionId(1));
+                caller.credential_epoch = Some(1);
+                h.call_at(&caller, version.parse().unwrap(), "message.send", &p)
+            };
+            // The first message is announced at once, the others wait for the interval.
+            for (n, swarm) in [GOOD].iter().chain(busy).enumerate() {
+                ok(&send(&mut h, swarm, format!("k{n}")));
+            }
+            if damaged {
+                let sql = format!("UPDATE sessions SET epoch = -1 WHERE swarm_id = '{BAD}'");
+                assert!(raw(&h).execute(&sql, []).unwrap() > 0);
+                send(&mut h, BAD, "refused".to_owned());
+                assert!(!h.service.is_served(&BAD.parse().unwrap()));
+            }
+            h.clock.advance(5_000);
+            let hints: Vec<String> = h
+                .tick()
+                .unwrap()
+                .iter()
+                .filter_map(|e| match e {
+                    Event::DeliveryAvailable { min_version, .. } => Some(min_version.to_string()),
+                    _ => None,
+                })
+                .collect();
+            let want: Vec<String> = want.into_iter().map(str::to_owned).collect();
+            assert_eq!(hints, want, "{busy:?} damaged {damaged} native {native}");
+        }
+    }
+
     /// The transport names a window for an observer without a request (SPEC §13.7): the
     /// window of a Swarm it has no access to sets no mark either.
     #[test]

@@ -54,14 +54,14 @@ pub(crate) fn holder_traits(d: &DeliveryRecord) -> DriverTraits {
     }
 }
 
-/// `delivery.available` pacing for one driver: when one was last sent, and whether
-/// work is pending in a `native` Swarm (every connection) or only in `kernel`
-/// Swarms (0.3 connections only).
-#[derive(Clone, Copy, Debug, Default)]
+/// `delivery.available` pacing for one driver: when one was last sent, and the Swarms
+/// with pending work. A `native` Swarm's work reaches every connection, a `kernel`
+/// Swarm's 0.3 connections only. Bounded by the Swarms with sessions of the driver.
+#[derive(Clone, Debug, Default)]
 struct Available {
     last: Option<MonoMs>,
-    native: bool,
-    kernel: bool,
+    native: BTreeSet<SwarmId>,
+    kernel: BTreeSet<SwarmId>,
 }
 
 /// Every store trait the service needs.
@@ -1261,9 +1261,9 @@ impl<S: Store> Service<S> {
         let kernel_only = self.event_floor(swarm) > Version::V0_1;
         let entry = self.available.entry(driver).or_default();
         if kernel_only {
-            entry.kernel = true;
+            entry.kernel.insert(*swarm);
         } else {
-            entry.native = true;
+            entry.native.insert(*swarm);
         }
     }
 
@@ -1274,17 +1274,20 @@ impl<S: Store> Service<S> {
         let interval = self.config.available_interval_ms;
         let mut events = Vec::new();
         for (driver, a) in &mut self.available {
+            // Nothing is sent for the work of a damaged Swarm (SPEC §15.11).
+            a.native.retain(|s| !self.damaged.contains(s));
+            a.kernel.retain(|s| !self.damaged.contains(s));
             let due = a.last.is_none_or(|l| now.0 >= l.0.saturating_add(interval));
-            if (a.native || a.kernel) && due {
+            if !(a.native.is_empty() && a.kernel.is_empty()) && due {
                 // Native work reaches every connection (a 0.3 lease returns the
                 // kernel work too); kernel-only work reaches 0.3 connections only.
-                let min_version = if a.native {
-                    Version::V0_1
-                } else {
+                let min_version = if a.native.is_empty() {
                     Version::V0_3
+                } else {
+                    Version::V0_1
                 };
-                a.native = false;
-                a.kernel = false;
+                a.native.clear();
+                a.kernel.clear();
                 a.last = Some(now);
                 events.push(Event::DeliveryAvailable {
                     driver: *driver,
