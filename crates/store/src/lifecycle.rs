@@ -1124,8 +1124,14 @@ impl LifecycleStore for SqliteStore {
                 let before = int(before.0)?;
                 let mut removed = 0usize;
                 let statements = [
-                    concat!("DELETE FROM lineage WHERE rowid IN (SELECT rowid FROM lineage
-                       WHERE state = 'terminated' AND terminated_at < ?1 AND ", served!("swarm_id", "?3"), " LIMIT ?2)"),
+                    // A member stays as long as its spawn counts for the rate, whatever the
+                    // clock said when it ended (SPEC §15.11).
+                    concat!("DELETE FROM lineage WHERE rowid IN (SELECT rowid FROM lineage AS m
+                       WHERE state = 'terminated' AND terminated_at < ?1 AND ", served!("swarm_id", "?3"), "
+                         AND NOT EXISTS (SELECT 1 FROM spawn_history AS h
+                           WHERE h.swarm_id = m.swarm_id AND h.at = m.admitted_at
+                             AND h.member_id = m.member_id)
+                       LIMIT ?2)"),
                     concat!("DELETE FROM proposals WHERE proposal_id IN (SELECT proposal_id FROM proposals
                        WHERE state <> 'pending' AND decided_at < ?1 AND ", served!("swarm_id", "?3"), " LIMIT ?2)"),
                     // The newest `done` `create` or `reset` of a member says which launch

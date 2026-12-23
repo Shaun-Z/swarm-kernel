@@ -388,6 +388,8 @@ impl SqliteStore {
         self.switches_as_begun(&swarms)?;
         self.authority_as_switched(&swarms)?;
         self.members_as_approved()?;
+        self.members_as_answered()?;
+        self.spawns_as_admitted()?;
         self.launches_as_approved()?;
         self.launches_as_bound()?;
         self.credentials_of_sessions(&swarms)?;
@@ -640,7 +642,7 @@ impl SqliteStore {
         // A session's ninth column compares it with other rows, which happens below.
         let sessions = crate::SESSION_COLUMNS.replace(crate::SESSION_LATEST, "0");
         let deliveries = format!("{}, terminal_at", crate::DELIVERY_COLUMNS);
-        let tables: [(&str, &str, &str, usize, Reads); 9] = [
+        let tables: [(&str, &str, &str, usize, Reads); 10] = [
             (
                 "credentials AS t",
                 crate::credential::COLUMNS,
@@ -693,6 +695,13 @@ impl SqliteStore {
                 1,
                 |r| crate::authority::handback_from(r).is_ok(),
             ),
+            (
+                "swarm_authority AS t",
+                crate::authority::AUTHORITY_COLUMNS,
+                "authority",
+                17,
+                crate::authority::authority_reads,
+            ),
             ("deliveries AS t", &deliveries, "delivery", 1, |r| {
                 Row::delivery(r).is_ok()
             }),
@@ -736,7 +745,9 @@ impl SqliteStore {
 
     /// Records the Swarms with a settled delivery or a switch whose state and time
     /// contradict each other: an end without its time, or a time without its end. Every
-    /// kernel wrote the two together.
+    /// kernel wrote the two together. And those with an intent that waits to be leased for
+    /// the first time and is pinned to a driver already: a lease pins it, and what proves
+    /// that the lease had no effect ends the pin (SPEC §15.8). A `cleanup` is born pinned.
     fn states_with_times(&self, swarms: &Swarms) -> Result<(), OpenError> {
         let terminal = terminal_states();
         for (table, kind, owner, contradiction) in [
@@ -745,6 +756,14 @@ impl SqliteStore {
                 "delivery",
                 "swarm",
                 format!("(terminal_at IS NOT NULL) <> (state IN ({terminal}))"),
+            ),
+            (
+                "intents",
+                "intent",
+                "swarm_id",
+                "state = 'pending' AND outcome_unknown = 0 AND kind <> 'cleanup'
+                 AND (pin_driver IS NOT NULL OR pin_kind IS NOT NULL)"
+                    .to_owned(),
             ),
             // Kernels before schema 9 had no `closed_at`, no `mode_revision` and no
             // `begin_params`; since then every switch has all it needs of them.
@@ -1016,6 +1035,115 @@ impl SqliteStore {
         Ok(())
     }
 
+    /// Records the Swarms with a generated member that is not the one that the stored
+    /// answer of its spawn or approval names. No answer is ever deleted, and nothing
+    /// changes these values of a member. The intent in the answer says which Swarm it is
+    /// about, for as long as it is stored; after that the time of the admission does.
+    fn members_as_answered(&self) -> Result<(), OpenError> {
+        type Member = (String, i64);
+        /// Parent, pool, grants as JSON text, depth and the time of the admission.
+        type Facts = (String, String, Option<String>, i64, i64);
+        let mut swarm_of: BTreeMap<String, String> = BTreeMap::new();
+        let sql = "SELECT intent_id, swarm_id FROM intents NOT INDEXED WHERE kind = 'create'";
+        self.each(sql, |row| {
+            if let (Ok(intent), Ok(swarm)) = (row.get(0), row.get(1)) {
+                swarm_of.insert(intent, swarm);
+            }
+            Ok(())
+        })?;
+        // After the owner, both queries give the member and its facts in one order.
+        let read = |row: &rusqlite::Row<'_>| -> rusqlite::Result<(Member, Facts)> {
+            Ok((
+                (row.get(1)?, row.get(2)?),
+                (
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                    row.get(7)?,
+                ),
+            ))
+        };
+        let mut known: BTreeMap<(String, Member), Facts> = BTreeMap::new();
+        let mut unplaced: BTreeMap<(Member, i64), Vec<Facts>> = BTreeMap::new();
+        // `json_valid` before `json_extract`, which fails on what is no JSON. An answer that
+        // does not read, or of a spawn that was only proposed, says nothing about a member.
+        // Both texts have no spaces and sorted keys.
+        let sql = "SELECT json_extract(answer, '$.intent_id'),
+                          json_extract(answer, '$.member.member_id'),
+                          json_extract(answer, '$.member.generation'),
+                          json_extract(answer, '$.member.parent_member_id'),
+                          json_extract(answer, '$.member.provider'),
+                          json_extract(answer, '$.member.grants'),
+                          json_extract(answer, '$.member.depth'),
+                          json_extract(answer, '$.member.admitted_at_ms')
+                   FROM (SELECT CASE WHEN json_valid(CAST(result AS TEXT))
+                                    THEN CAST(result AS TEXT) END AS answer
+                         FROM operations NOT INDEXED
+                         WHERE method IN ('member.spawn', 'member.approve'))
+                   WHERE answer IS NOT NULL";
+        self.each(sql, |row| {
+            if let (Ok(intent), Ok((member, facts))) = (row.get::<_, String>(0), read(row)) {
+                match swarm_of.get(&intent) {
+                    Some(swarm) => {
+                        known.insert((swarm.clone(), member), facts);
+                    }
+                    None => unplaced.entry((member, facts.4)).or_default().push(facts),
+                }
+            }
+            Ok(())
+        })?;
+        // Grants that do not read are refused by whoever reads them.
+        let sql = "SELECT swarm_id, member_id, generation, parent_member_id, provider,
+                          CASE WHEN json_valid(CAST(grants AS TEXT))
+                              THEN json(CAST(grants AS TEXT)) END,
+                          depth, admitted_at FROM lineage NOT INDEXED";
+        self.each(sql, |row| {
+            let (Ok(swarm), Ok((member, facts))) = (row.get::<_, String>(0), read(row)) else {
+                return Ok(());
+            };
+            let key = (swarm, member);
+            let same = match known.get(&key) {
+                Some(right) => *right == facts,
+                None => unplaced
+                    .get(&(key.1.clone(), facts.4))
+                    .is_none_or(|all| all.contains(&facts)),
+            };
+            if !same {
+                let swarm = key.0.parse().map_err(|_| OpenError::Corrupt)?;
+                self.damaged(Some(swarm), "lineage or operation");
+            }
+            Ok(())
+        })
+    }
+
+    /// Records the Swarms with a spawn that counts for the rate and has no member that was
+    /// admitted at its time: the spawn wrote both, and retention removes the member last.
+    fn spawns_as_admitted(&self) -> Result<(), OpenError> {
+        type Spawn = (String, String, i64);
+        let of = |row: &rusqlite::Row<'_>| -> rusqlite::Result<Spawn> {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        };
+        let mut spawns: BTreeSet<Spawn> = BTreeSet::new();
+        let sql = "SELECT swarm_id, member_id, at FROM spawn_history NOT INDEXED";
+        self.each(sql, |row| {
+            spawns.extend(of(row).ok());
+            Ok(())
+        })?;
+        let sql = "SELECT swarm_id, member_id, admitted_at FROM lineage NOT INDEXED";
+        self.each(sql, |row| {
+            if let Ok(member) = of(row) {
+                spawns.remove(&member);
+            }
+            Ok(())
+        })?;
+        for (swarm, ..) in spawns {
+            let swarm = swarm.parse().map_err(|_| OpenError::Corrupt)?;
+            self.damaged(Some(swarm), "spawn history or lineage");
+        }
+        Ok(())
+    }
+
     /// Records the Swarms with a `create` intent that an approval issued with another
     /// launch than the one of its proposal. Only an approval gives an intent the origin
     /// `approve`, and it gives both rows one time.
@@ -1157,21 +1285,28 @@ impl SqliteStore {
                 }
             })?;
             let mut admitted: BTreeMap<Key, AdmittedOnce> = BTreeMap::new();
-            let sql = "SELECT delivery_id, swarm, sender, fingerprint FROM idempotency NOT INDEXED";
+            let sql = "SELECT delivery_id, swarm, sender, fingerprint, node, seq
+                       FROM idempotency NOT INDEXED";
             table_rows(c, sql, &mut |r| {
-                let read = || -> rusqlite::Result<(String, String, String, Vec<u8>)> {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                let read = || -> rusqlite::Result<(String, Key, String, Vec<u8>)> {
+                    let key = (r.get(1)?, r.get(4)?, r.get(5)?);
+                    Ok((r.get(0)?, key, r.get(2)?, r.get(3)?))
                 };
-                let Ok((id, from_swarm, from, fingerprint)) = read() else {
+                let Ok((id, admitted_as, from, fingerprint)) = read() else {
                     return broken(readable(r, 1));
                 };
                 let Some((key, sender, recipient)) = open.remove(&id) else {
                     return;
                 };
+                // One of the two is wrong, and nothing says which Swarm lost the message.
+                if admitted_as != key {
+                    broken(admitted_as.0.parse().ok());
+                    return broken(key.0.parse().ok());
+                }
                 if let Ok(swarm) = key.0.parse() {
                     let once = AdmittedOnce {
                         swarm,
-                        same_sender: from_swarm == key.0 && from == sender,
+                        same_sender: from == sender,
                         recipient,
                         content: Vec::new(),
                         fingerprint,
@@ -1205,7 +1340,12 @@ impl SqliteStore {
                     Err(e) => failed = Err(sql_err(&e)),
                 }
             })?;
-            failed
+            failed?;
+            // An admission and its delivery without the message.
+            for once in admitted.into_values() {
+                broken(Some(once.swarm));
+            }
+            Ok(())
         })
     }
 

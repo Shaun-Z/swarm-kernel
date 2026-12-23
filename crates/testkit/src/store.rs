@@ -2596,6 +2596,10 @@ impl LifecycleStore for MemoryStore {
                     !left_out.contains(&m.swarm)
                         && m.state == LineageState::Terminated
                         && m.terminated_at.is_some_and(|at| at < before)
+                        // Its spawn still counts for the rate.
+                        && !t.spawn_history.iter().any(|h| {
+                            (h.swarm, &h.member_id, h.at) == (m.swarm, &m.member_id, m.admitted_at)
+                        })
                 })
                 .map(|(k, _)| k.clone())
                 .take(max)

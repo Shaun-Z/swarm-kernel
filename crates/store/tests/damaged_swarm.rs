@@ -8144,7 +8144,9 @@ mod tests {
                 let mut h = handed_back();
                 change(&h, &sql);
                 all(ask(&mut h, true, BAD), "corrupt_store");
-                assert_eq!((served(&h, BAD), served(&h, GOOD)), (false, true));
+                // Items that are absent mark nothing: nobody knows which row is wrong.
+                let absent = change_of.starts_with("handback_id");
+                assert_eq!((served(&h, BAD), served(&h, GOOD)), (absent, true));
             }
             let mut h = handed_back().restart().unwrap();
             all(ask(&mut h, false, GOOD), "not_found");
@@ -8239,6 +8241,154 @@ mod tests {
             h.tick().unwrap();
             assert_eq!(stored(&h), 0);
             assert_eq!(restarted(h), (true, true));
+        }
+
+        /// A generated member is the one that the answer to its spawn or approval names,
+        /// also when neither its proposal nor its intent is stored any more.
+        #[test]
+        fn g3_a_member_is_the_one_that_was_answered() {
+            let forget = "DELETE FROM proposals WHERE state = 'approved';
+                          DELETE FROM intents WHERE swarm_id = $BAD";
+            let world = |later: bool| {
+                let h = launched();
+                if later {
+                    let sql = forget.replace("$BAD", &format!("'{BAD}'"));
+                    raw(&h).execute_batch(&sql).unwrap();
+                }
+                h
+            };
+            for later in [false, true] {
+                assert_eq!(restarted(world(later)), (true, true));
+                for member in ["asked", "auto"] {
+                    for set in [
+                        "parent_member_id = 'bob'",
+                        "provider = 'claude'",
+                        "depth = depth - 1",
+                        "grants = CAST('[{\"capability\":\"swarm.spawn\"}]' AS BLOB)",
+                        "admitted_at = admitted_at + 1",
+                    ] {
+                        // Without the intent only the time says which answer it was.
+                        if later && set.starts_with("admitted_at") {
+                            continue;
+                        }
+                        let h = world(later);
+                        let sql = format!("UPDATE lineage SET {set} WHERE member_id = '{member}'");
+                        change(&h, &sql);
+                        // The spawn that counts for the rate names the time too.
+                        assert_eq!(restarted(h), (false, true), "{later} {member} {set}");
+                    }
+                }
+            }
+        }
+
+        /// An intent that was leased once may have run: it never waits for a first lease.
+        #[test]
+        fn g4_a_leased_intent_does_not_wait_for_its_first_lease() {
+            let leased = || {
+                let mut h = harness();
+                let p = json!({"swarm_id": BAD, "max": 8});
+                ok(&call(&mut h, "driver", "driver.intents", &p));
+                h
+            };
+            let sql = "UPDATE intents SET state = 'pending'
+                       WHERE state = 'dispatching' AND swarm_id = $BAD";
+            assert_eq!(restarted(leased()), (true, true));
+            found(leased, sql, "intent");
+        }
+
+        /// A spawn counts for the rate at the time of its member's admission, and retention
+        /// keeps the member as long as it counts, also when the clock went back.
+        #[test]
+        fn g5_a_spawn_counts_when_its_member_was_admitted() {
+            const DAY: u64 = 86_400_000;
+            for set in ["at = at - 1", "member_id = 'nobody'"] {
+                let sql = format!("UPDATE spawn_history SET {set}");
+                found(launched, &sql, "spawn history or lineage");
+            }
+            let mut h = launched();
+            // It ended by a clock that was 40 days behind the one of its admission.
+            change(
+                &h,
+                &format!(
+                    "UPDATE lineage SET state = 'terminated', terminated_reason = 'terminated',
+                         terminated_at = {} WHERE member_id = 'auto'",
+                    NOW - 40 * DAY
+                ),
+            );
+            let members = |h: &H| -> i64 {
+                let sql = "SELECT count(*) FROM lineage WHERE member_id = 'auto'";
+                raw(h).query_row(sql, [], |r| r.get(0)).unwrap()
+            };
+            h.tick().unwrap();
+            assert_eq!(members(&h), 1);
+            h.clock.advance(2 * DAY);
+            h.tick().unwrap();
+            h.clock.advance(DAY);
+            h.tick().unwrap();
+            assert_eq!(members(&h), 0);
+            assert_eq!(restarted(h), (true, true));
+        }
+
+        /// A message, its delivery and its admission are of one Swarm. The Swarm that lost
+        /// one of the three is marked, and so is the one that has it now.
+        #[test]
+        fn g6_a_message_stays_in_the_swarm_it_was_admitted_to() {
+            let world = || {
+                let mut h = harness();
+                let p = json!({"swarm_id": BAD, "from": {"session_id": session(BAD, "lead"),
+                    "epoch": 1}, "to": "carol", "thread_id": "t", "summary": "s", "body": "b",
+                    "idempotency_key": "g6"});
+                ok(&call(&mut h, "driver", "message.send", &p));
+                h
+            };
+            let of = "(SELECT delivery_id FROM idempotency WHERE key = 'g6')";
+            let number = "(SELECT seq FROM idempotency WHERE key = 'g6')";
+            assert_eq!(restarted(world()), (true, true));
+            for (sql, good) in [
+                (
+                    format!("UPDATE deliveries SET swarm = '{GOOD}' WHERE delivery_id = {of}"),
+                    false,
+                ),
+                (
+                    format!("UPDATE idempotency SET swarm = '{GOOD}' WHERE key = 'g6'"),
+                    false,
+                ),
+                (
+                    format!(
+                        "UPDATE messages SET swarm = '{GOOD}' WHERE swarm = '{BAD}' AND seq = {number}"
+                    ),
+                    false,
+                ),
+                (
+                    format!("UPDATE idempotency SET seq = seq + 1 WHERE key = 'g6'"),
+                    true,
+                ),
+                (
+                    format!("UPDATE deliveries SET seq = seq + 1 WHERE delivery_id = {of}"),
+                    true,
+                ),
+                (
+                    format!("DELETE FROM messages WHERE swarm = '{BAD}' AND seq = {number}"),
+                    true,
+                ),
+            ] {
+                let h = world();
+                change(&h, &sql);
+                assert_eq!(restarted(h), (false, good), "{sql}");
+            }
+        }
+
+        /// An authority record that every read refuses marks its Swarm at the start.
+        #[test]
+        fn an_authority_record_that_contradicts_itself_marks_its_swarm() {
+            for set in [
+                "placement_project = 'p', placement_workspace = NULL",
+                "registration_title = 't', registration_project = NULL",
+                "created_title = 'title'",
+            ] {
+                let sql = format!("UPDATE swarm_authority SET {set} WHERE swarm_id = $BAD");
+                found(harness, &sql, "authority");
+            }
         }
 
         /// A changed attachment may have been of any Swarm that its driver has and is not
