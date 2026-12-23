@@ -43,6 +43,7 @@ mod lifecycle;
 mod operator;
 mod schema;
 mod shadow;
+mod start;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -70,7 +71,7 @@ use swarm_kernel_core::traits::{
     SwarmRecord, TransitionWrite, WallMs,
 };
 
-use codec::{Row, corrupt, int, parse, principal, sql_err, uint};
+use codec::{MAX_NUMBER, Row, corrupt, int, parse, principal, sql_err, uint};
 
 pub use schema::VERSION as SCHEMA_VERSION;
 
@@ -331,6 +332,8 @@ pub struct SqliteStore {
     left_out: String,
     /// Whose request the reads serve ([`DamageStore::read_as`]).
     reader: Option<swarm_kernel_core::traits::Reader>,
+    /// Log lines of the check of a serving start.
+    start_notes: Vec<String>,
 }
 
 impl std::fmt::Debug for SqliteStore {
@@ -469,6 +472,24 @@ impl SqliteStore {
         faults: Arc<dyn FaultInjector>,
         migrate: bool,
     ) -> Result<Self, OpenError> {
+        let store = Self::unchecked(dir, faults, migrate)?;
+        store.integrity()?;
+        Ok(store)
+    }
+
+    /// As [`Self::open`], for a kernel that will serve: a broken value stops only what
+    /// rests on it (SPEC §15.11). See `start.rs`.
+    pub fn open_to_serve(dir: &Path, faults: Arc<dyn FaultInjector>) -> Result<Self, OpenError> {
+        let mut store = Self::unchecked(dir, faults, true)?;
+        store.check_to_serve()?;
+        Ok(store)
+    }
+
+    fn unchecked(
+        dir: &Path,
+        faults: Arc<dyn FaultInjector>,
+        migrate: bool,
+    ) -> Result<Self, OpenError> {
         check_directory(dir)?;
         let path = dir.join(DB_FILE);
         check_files(&path)?;
@@ -486,10 +507,10 @@ impl SqliteStore {
             damage: Default::default(),
             left_out: "[]".to_owned(),
             reader: None,
+            start_notes: Vec::new(),
         };
         store.configure()?;
         store.migrate(migrate)?;
-        store.integrity()?;
         Ok(store)
     }
 
@@ -526,6 +547,7 @@ impl SqliteStore {
             damage: Default::default(),
             left_out: "[]".to_owned(),
             reader: None,
+            start_notes: Vec::new(),
         };
         store
             .conn
@@ -2575,12 +2597,21 @@ fn parse_principal(text: &str) -> Result<PrincipalRef, StoreError> {
     }
 }
 
-const PRINCIPAL_COLUMNS: &str = "principal_id, operator, epoch, token_hash, revoked";
+const PRINCIPAL_COLUMNS: &str = "principal_id, operator, epoch, token_hash, revoked, kind";
 
-type PrincipalRow = (String, Option<String>, i64, Option<Vec<u8>>, bool);
+type PrincipalRow = (
+    String,
+    Option<String>,
+    i64,
+    Option<Vec<u8>>,
+    bool,
+    Option<String>,
+);
 
 fn principal_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<PrincipalRow> {
-    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+    // The kind only matters to a list of all: `principal_live_in` compares it in SQL.
+    let kind = r.get(5).ok();
+    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, kind))
 }
 
 /// A principal and whether one of its grants could not be read. Such a grant names no
@@ -2590,10 +2621,13 @@ fn principal_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<PrincipalRow> {
 struct FoundPrincipal {
     record: PrincipalRecord,
     unreadable_grant: bool,
+    /// The stored kind is not the one of the ID, or does not fit the operator.
+    /// [`principal_live_in`] refuses such a principal; a list of all refuses to answer.
+    other_kind: bool,
 }
 
 fn principal_from(c: &Connection, row: PrincipalRow) -> Result<FoundPrincipal, StoreError> {
-    let (id, operator, epoch, hash, revoked) = row;
+    let (id, operator, epoch, hash, revoked, kind) = row;
     let mut stmt = c
         .prepare("SELECT swarm_id FROM grants WHERE principal = ?1")
         .map_err(|e| sql_err(&e))?;
@@ -2620,9 +2654,13 @@ fn principal_from(c: &Connection, row: PrincipalRow) -> Result<FoundPrincipal, S
             .transpose()?,
         revoked,
     };
+    let own = record.id.kind();
+    let other_kind =
+        kind.as_deref() != Some(own) || (own == "operator") != record.operator.is_none();
     Ok(FoundPrincipal {
         record,
         unreadable_grant,
+        other_kind,
     })
 }
 
@@ -2636,13 +2674,14 @@ pub(crate) fn principal_live_in(
     who: &PrincipalRef,
 ) -> Result<Option<bool>, StoreError> {
     c.query_row(
-        "SELECT p.revoked = 0 AND p.kind = ?2 AND CASE ?2
+        "SELECT coalesce(p.revoked = 0 AND p.kind = ?2 AND p.epoch BETWEEN 0 AND ?3, 0)
+           AND CASE ?2
              WHEN 'operator' THEN p.operator IS NULL
              ELSE EXISTS (SELECT 1 FROM principals AS o
                 WHERE o.principal_id = p.operator AND o.kind = 'operator'
                   AND o.operator IS NULL AND o.revoked = 0) END
          FROM principals AS p WHERE p.principal_id = ?1",
-        params![principal(who), who.kind()],
+        params![principal(who), who.kind(), int(MAX_NUMBER)?],
         |r| r.get(0),
     )
     .optional()
@@ -2654,8 +2693,9 @@ pub(crate) fn live_principal_in(
     c: &Connection,
     who: &PrincipalRef,
 ) -> Result<Option<FoundPrincipal>, StoreError> {
-    match principal_in(c, who)? {
-        Some(p) if principal_live_in(c, who)? == Some(true) => Ok(Some(p)),
+    // A broken row fails here, so it is refused and not read.
+    match principal_live_in(c, who)? {
+        Some(true) => principal_in(c, who),
         _ => Ok(None),
     }
 }
@@ -2816,7 +2856,7 @@ impl PrincipalStore for SqliteStore {
             rows.into_iter()
                 .map(|r| match principal_from(c, r)? {
                     // The list answers who holds a Swarm (SPEC §12.5, §12.6).
-                    p if p.unreadable_grant => Err(corrupt()),
+                    p if p.unreadable_grant || p.other_kind => Err(corrupt()),
                     p => Ok(p.record),
                 })
                 .collect()

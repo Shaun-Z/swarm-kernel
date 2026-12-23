@@ -692,7 +692,10 @@ fn serve(home: &Path) -> Result<(), String> {
     let mut created = Created::new(home);
     let rng = os::OsRandom;
     let mut store =
-        SqliteStore::open(home, Arc::new(NoFaults)).map_err(|e| format!("store: {e}"))?;
+        SqliteStore::open_to_serve(home, Arc::new(NoFaults)).map_err(|e| format!("store: {e}"))?;
+    for note in store.take_start_notes() {
+        log.warn(&format!("start: {note}"));
+    }
     let fresh = NodeId::generate(&rng).map_err(|_| "the randomness source failed")?;
     let node = store
         .node_id(fresh)
@@ -710,6 +713,16 @@ fn serve(home: &Path) -> Result<(), String> {
     let mut secret = [0u8; 32];
     rng.fill(&mut secret)
         .map_err(|_| "the randomness source failed")?;
+
+    // Before anything announces this kernel: a ledger it cannot serve stops it here.
+    let service = Service::to_serve(
+        store,
+        Arc::new(os::SystemClock::new()),
+        Arc::new(os::OsRandom),
+        Arc::new(NoFaults),
+        settings.config,
+    )
+    .map_err(|e| format!("service: {}", e.code().as_str()))?;
 
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_io()
@@ -734,14 +747,6 @@ fn serve(home: &Path) -> Result<(), String> {
             "serving: instance {instance}, node {node}, socket {}",
             socket.display()
         ));
-        let service = Service::new(
-            store,
-            Arc::new(os::SystemClock::new()),
-            Arc::new(os::OsRandom),
-            Arc::new(NoFaults),
-            settings.config,
-        )
-        .map_err(|e| format!("service: {}", e.code().as_str()))?;
         let hello = KernelHello {
             versions: swarm_kernel_proto::SUPPORTED_VERSIONS.to_vec(),
             instance,

@@ -45,7 +45,7 @@ pub fn uint(v: i64) -> Result<u64, StoreError> {
 /// The largest number the protocol can carry (SPEC §4). Nothing the kernel stores comes
 /// near it, so a larger stored one is damage. It never gets as far as an answer, where
 /// it could only fail as the kernel's own error.
-const MAX_NUMBER: u64 = (1 << 53) - 1;
+pub const MAX_NUMBER: u64 = (1 << 53) - 1;
 
 /// A `u64` for SQLite. One above [`MAX_NUMBER`] is refused: the kernel would take its own
 /// row for damage ([`uint`]).

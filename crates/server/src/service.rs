@@ -265,6 +265,8 @@ pub struct Service<S: Store> {
     pub(crate) report_budget: crate::rate::Budget<(SwarmId, MemberId)>,
     /// The stored waits were checked against the clock since the start (SPEC §14.15).
     pub(crate) waits_checked: bool,
+    /// A failed correction of waits has its log line.
+    pub(crate) waits_noted: bool,
     /// Deliveries a committed lifecycle write stranded (SPEC §15.9): their
     /// `message.state` events go out with the reply or the timer pass.
     pub(crate) stranded: Vec<DeliveryId>,
@@ -380,22 +382,46 @@ impl<S: Store> Service<S> {
         let mut service = Self::without_leases(store, clock, random, faults, config);
         let mut pending = BTreeMap::new();
         for swarm in service.store.swarms()? {
-            for d in service
-                .store
-                .deliveries_in(&swarm.swarm_id, &[DeliveryState::Dispatching])?
-            {
-                pending.insert(d.delivery_id, d.lease_epoch);
-            }
+            pending.extend(service.leased_before(&swarm.swarm_id)?);
         }
-        let end = MonoMs(
-            service
-                .clock
-                .monotonic()
-                .0
-                .saturating_add(config.restart_grace_ms),
-        );
-        service.grace = Some((end, pending));
+        service.grant_grace(pending);
         Ok(service)
+    }
+
+    /// As [`Self::new`], for a kernel that will serve: a Swarm whose leases cannot be
+    /// read is marked, and the others get their grace period (SPEC §15.11).
+    pub fn to_serve(
+        store: S,
+        clock: Arc<dyn Clock>,
+        random: Arc<dyn RandomSource>,
+        faults: Arc<dyn FaultInjector>,
+        config: Config,
+    ) -> Result<Self, KernelError> {
+        let mut service = Self::without_leases(store, clock, random, faults, config);
+        let mut pending = BTreeMap::new();
+        for swarm in service.store.swarms()? {
+            let leased = service.leased_before(&swarm.swarm_id);
+            pending.extend(service.contained(leased)?.unwrap_or_default());
+        }
+        service.grant_grace(pending);
+        Ok(service)
+    }
+
+    /// The deliveries of `swarm` that an earlier kernel leased, with their lease epochs.
+    fn leased_before(&self, swarm: &SwarmId) -> Result<BTreeMap<DeliveryId, u64>, KernelError> {
+        let leased = self
+            .store
+            .deliveries_in(swarm, &[DeliveryState::Dispatching])?;
+        Ok(leased
+            .into_iter()
+            .map(|d| (d.delivery_id, d.lease_epoch))
+            .collect())
+    }
+
+    fn grant_grace(&mut self, pending: BTreeMap<DeliveryId, u64>) {
+        let now = self.clock.monotonic().0;
+        let end = MonoMs(now.saturating_add(self.config.restart_grace_ms));
+        self.grace = Some((end, pending));
     }
 
     /// A service for one offline act that neither leases nor settles a lease, such as
@@ -436,6 +462,7 @@ impl<S: Store> Service<S> {
             check_budget: Default::default(),
             report_budget: Default::default(),
             waits_checked: false,
+            waits_noted: false,
             stranded: Vec::new(),
             landed: Vec::new(),
             damaged: Default::default(),

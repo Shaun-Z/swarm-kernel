@@ -405,7 +405,7 @@ impl FixtureStore for SqliteStore {
     fn reopen(self, faults: Arc<Failpoints>) -> Result<Self, String> {
         let dir = self.dir().ok_or("store directory")?.to_path_buf();
         drop(self);
-        SqliteStore::open(&dir, faults as Arc<dyn FaultInjector>).map_err(err)
+        SqliteStore::open_to_serve(&dir, faults as Arc<dyn FaultInjector>).map_err(err)
     }
     fn seed_swarm(&mut self, s: SwarmRecord) -> Result<(), String> {
         SqliteStore::seed_swarm(self, &s).map_err(err)
