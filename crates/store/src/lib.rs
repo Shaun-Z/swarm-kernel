@@ -2604,21 +2604,12 @@ fn parse_principal(text: &str) -> Result<PrincipalRef, StoreError> {
     }
 }
 
-const PRINCIPAL_COLUMNS: &str = "principal_id, operator, epoch, token_hash, revoked, kind";
+const PRINCIPAL_COLUMNS: &str = "principal_id, operator, epoch, token_hash, revoked";
 
-type PrincipalRow = (
-    String,
-    Option<String>,
-    i64,
-    Option<Vec<u8>>,
-    bool,
-    Option<String>,
-);
+type PrincipalRow = (String, Option<String>, i64, Option<Vec<u8>>, bool);
 
 fn principal_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<PrincipalRow> {
-    // The kind only matters to a list of all: `principal_live_in` compares it in SQL.
-    let kind = r.get(5).ok();
-    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, kind))
+    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
 }
 
 /// A principal and whether one of its grants could not be read. Such a grant names no
@@ -2628,13 +2619,10 @@ fn principal_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<PrincipalRow> {
 struct FoundPrincipal {
     record: PrincipalRecord,
     unreadable_grant: bool,
-    /// The stored kind is not the one of the ID, or does not fit the operator.
-    /// [`principal_live_in`] refuses such a principal; a list of all refuses to answer.
-    other_kind: bool,
 }
 
 fn principal_from(c: &Connection, row: PrincipalRow) -> Result<FoundPrincipal, StoreError> {
-    let (id, operator, epoch, hash, revoked, kind) = row;
+    let (id, operator, epoch, hash, revoked) = row;
     let mut stmt = c
         .prepare("SELECT swarm_id FROM grants WHERE principal = ?1")
         .map_err(|e| sql_err(&e))?;
@@ -2661,13 +2649,9 @@ fn principal_from(c: &Connection, row: PrincipalRow) -> Result<FoundPrincipal, S
             .transpose()?,
         revoked,
     };
-    let own = record.id.kind();
-    let other_kind =
-        kind.as_deref() != Some(own) || (own == "operator") != record.operator.is_none();
     Ok(FoundPrincipal {
         record,
         unreadable_grant,
-        other_kind,
     })
 }
 
@@ -2862,7 +2846,7 @@ impl PrincipalStore for SqliteStore {
             rows.into_iter()
                 .map(|r| match principal_from(c, r)? {
                     // The list answers who holds a Swarm (SPEC §12.5, §12.6).
-                    p if p.unreadable_grant || p.other_kind => Err(corrupt()),
+                    p if p.unreadable_grant => Err(corrupt()),
                     p => Ok(p.record),
                 })
                 .collect()

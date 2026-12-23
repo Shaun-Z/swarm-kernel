@@ -3581,7 +3581,10 @@ mod tests {
                 }
                 let list = json!({"swarm_id": GOOD});
                 ok(&call(&mut h, "operator", "message.list", &list));
-                assert!(h.service.store().principals().is_err(), "{sql}");
+                // A list of all refuses a row that it cannot read.
+                let unreadable = sql.contains("epoch") || sql.contains("revoked");
+                let list = h.service.store().principals();
+                assert_eq!(list.is_err(), unreadable, "{sql}");
                 let lease = call(&mut h, "driver", "driver.lease", &json!({"max": 1}));
                 // Which of the two depends on whether the row can be read at all.
                 let refused = [Some("unauthenticated"), Some("corrupt_store")];
