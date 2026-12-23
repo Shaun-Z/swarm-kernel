@@ -272,7 +272,7 @@ struct Settled {
     terminated: Vec<TerminatedWire>,
     intents: Vec<IntentId>,
     /// Members whose native session may still run, because no `archive` could be issued
-    /// for a session whose row cannot be read.
+    /// for a session whose row cannot be read or is not found.
     unarchived: Vec<MemberId>,
 }
 
@@ -994,7 +994,7 @@ impl<S: Store> Service<S> {
                 format!("members {}", names(&settled.unarchived)),
             ));
             self.notes.push(format!(
-                "swarm {swarm}: {} terminated with a damaged session row; no archive intent \
+                "swarm {swarm}: {} terminated with a damaged or missing session row; no archive intent \
                  could be issued, so a native session may still run",
                 names(&settled.unarchived)
             ));
@@ -1062,6 +1062,27 @@ impl<S: Store> Service<S> {
             write.deliveries.push(w);
         }
         Ok(counts)
+    }
+
+    /// Whether `m`, which ends now, had a session that no row names any more, ended or not.
+    /// An `active` generation was bound, by the write that made it `active`, and no session
+    /// is ever deleted. So the Swarm is marked, and the row stays as it is: nothing says
+    /// which one it was (Lead #727).
+    fn lost_session(&self, swarm: &SwarmId, m: &LineageMember) -> Result<bool, KernelError> {
+        let Some(bound) = m
+            .activated_epoch
+            .filter(|_| m.state == LineageState::Active)
+        else {
+            return Ok(false);
+        };
+        match self.store.latest_session(swarm, &m.member_id) {
+            Ok(Some(s)) if s.epoch.get() >= bound => return Ok(false),
+            Ok(_) | Err(swarm_kernel_core::traits::StoreError::Corrupt(_)) => {}
+            Err(e) => return Err(e.into()),
+        }
+        // Only the mark: this request goes on.
+        let _ = self.damaged(swarm, "session");
+        Ok(true)
     }
 
     /// Terminates `targets` (deepest first) inside `write` (SPEC §14.6 rule 4,
@@ -1182,7 +1203,8 @@ impl<S: Store> Service<S> {
                     !matches!(s.owner, Some(SessionOwner::Operator(_)))
                         && !pin.is_some_and(|p| archiving(write, &intents, p))
                 });
-                if native {
+                let none = write.damaged_ends.len() == before && !sessions.iter().any(|s| own(&s));
+                if native || none && self.lost_session(&swarm, m)? {
                     settled.unarchived.push(id.clone());
                 }
             }

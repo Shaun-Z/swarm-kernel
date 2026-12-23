@@ -328,6 +328,39 @@ mod tests {
     }
 
     /// Nobody has to end a native session where there is none, or where it can be archived.
+    /// The row of its session no longer says whose it is, or is not there. The member ends,
+    /// the row stays, and the operator learns that a native session may still run.
+    #[test]
+    fn a_member_whose_session_is_not_found_is_unarchived() {
+        for sql in [
+            "UPDATE sessions SET member = '' WHERE member = 'kid'",
+            "UPDATE sessions SET member = 'other' WHERE member = 'kid'",
+            "UPDATE sessions SET swarm_id = 'x' WHERE member = 'kid'",
+            "UPDATE sessions SET epoch = -1 WHERE member = 'kid'",
+            "DELETE FROM sessions WHERE member = 'kid'",
+        ] {
+            for p in [stop_all(), remove_kid()] {
+                let case = format!("{sql} {}", p["scope"]);
+                let mut h = harness();
+                let db = raw(&h);
+                db.execute_batch("PRAGMA foreign_keys = OFF").unwrap();
+                assert_eq!(db.execute(sql, []).unwrap(), 1, "{case}");
+                drop(db);
+                let open = "SELECT count(*) || '' FROM sessions
+                            WHERE ended_at IS NULL AND member IN ('', 'other')";
+                let left = one(&h, open);
+                let r = ok(&call(&mut h, "operator", "member.terminate", &p));
+                assert_eq!(r["unarchived_members"], json!(["kid"]), "{case}: {r:?}");
+                assert_eq!(audited(&h, "member.unarchived"), ["members kid"], "{case}");
+                assert_eq!(one(&h, open), left, "{case}: the row stays");
+                assert!(!h.service.is_served(&SWARM.parse().unwrap()), "{case}");
+                // The same answer again.
+                let again = ok(&call(&mut h, "operator", "member.terminate", &p));
+                assert_eq!(again, r, "{case}");
+            }
+        }
+    }
+
     #[test]
     fn only_a_native_session_is_unarchived() {
         // Sound rows.
@@ -335,12 +368,27 @@ mod tests {
         let r = ok(&call(&mut h, "operator", "member.terminate", &stop_all()));
         assert!(!r.contains_key("unarchived_members"));
         assert!(audited(&h, "member.unarchived").is_empty());
-        // No session at all.
+        // A session that ended before, and a member that never had one.
         let mut h = harness();
-        let sql = "DELETE FROM sessions WHERE member = 'kid'";
-        assert_eq!(raw(&h).execute(sql, []).unwrap(), 1);
-        let r = ok(&call(&mut h, "operator", "member.terminate", &stop_all()));
+        let p = json!({"swarm_id": SWARM, "session": {"session_id": KID, "epoch": 1},
+            "reason": "exited", "operation_id": "end"});
+        ok(&call(&mut h, "driver_a", "session.end", &p));
+        let r = ok(&call(&mut h, "operator", "member.terminate", &remove_kid()));
+        assert_eq!(listed(&r, "terminated").len(), 1);
         assert!(!r.contains_key("unarchived_members"));
+        let mut h = harness();
+        raw(&h)
+            .execute_batch(
+                "DELETE FROM credentials WHERE member = 'kid';
+                 DELETE FROM sessions WHERE member = 'kid';
+                 UPDATE lineage SET state = 'admitted', activated_at = NULL,
+                     activated_epoch = NULL WHERE member_id = 'kid'",
+            )
+            .unwrap();
+        let r = ok(&call(&mut h, "operator", "member.terminate", &stop_all()));
+        assert_eq!(listed(&r, "terminated").len(), 2);
+        assert!(!r.contains_key("unarchived_members"));
+        assert!(h.service.is_served(&SWARM.parse().unwrap()));
         // A pull-only session: its owner is an operator. The binding stays that of a driver,
         // which is the damage.
         let mut h = harness();
