@@ -383,6 +383,71 @@ mod tests {
         }
     }
 
+    /// Stop All ends the members beside a policy that is not the one of its digest. It leaves
+    /// the policy as it is, says so, and turns `auto_approve` off when it is repeated after
+    /// the repair.
+    #[test]
+    fn stop_all_leaves_a_damaged_policy_alone() {
+        let policy = |h: &H| {
+            let sql = "SELECT revision || policy_digest || CAST(policy AS TEXT) FROM policies";
+            one(h, sql).unwrap()
+        };
+        for marked in [false, true] {
+            let mut h = harness();
+            let sound = policy(&h);
+            let set = |from: &str, to: &str| {
+                format!(
+                    "UPDATE policies SET policy =
+                         CAST(replace(CAST(policy AS TEXT), '{from}', '{to}') AS BLOB)"
+                )
+            };
+            assert_eq!(raw(&h).execute(&set(":6", ":9"), []).unwrap(), 1);
+            let damaged = policy(&h);
+            assert_ne!(damaged, sound);
+            if marked {
+                h = h.restart().unwrap();
+                assert!(!h.service.is_served(&h.swarm));
+            }
+            let r = ok(&call(&mut h, "operator", "member.terminate", &stop_all()));
+            assert_eq!(listed(&r, "terminated"), ["kid", "pal"]);
+            assert_eq!(r["policy_revision"], json!(1));
+            assert_eq!(credentials(&h), ["revoked", "revoked", "revoked", "live"]);
+            assert_eq!(policy(&h), damaged);
+            assert!(end_of(&h, KID).is_some() && end_of(&h, PAL).is_some());
+            assert_eq!(audited(&h, "policy.kept").len(), 1);
+            let read = json!({"swarm_id": SWARM});
+            let status = call(&mut h, "operator", "swarm.status", &read);
+            assert_eq!(status.code(), Some("corrupt_store"));
+            let mut h = repaired(h, &set(":9", ":6"));
+            assert_eq!(policy(&h), sound);
+            let mut again = stop_all();
+            again["operation_id"] = json!("again");
+            let r = ok(&call(&mut h, "operator", "member.terminate", &again));
+            assert_eq!(r["policy_revision"], json!(2));
+            assert!(policy(&h).contains("\"auto_approve\":false"));
+        }
+    }
+
+    /// The driver keeps the sessions that it owns in another Swarm.
+    #[test]
+    fn a_driver_detaches_from_one_swarm_only() {
+        const FAR: &str = "sess_3123456789ABCDEFGHJKMNPQRS";
+        let mut h = harness();
+        raw(&h)
+            .execute_batch(&format!(
+                "INSERT INTO sessions (session_id, swarm_id, member, epoch, driver, binding)
+                 SELECT '{FAR}', 'swarm_1123456789ABCDEFGHJKMNPQRS', member, epoch, driver,
+                     CAST('{{\"kind\":\"paseo\",\"agent_id\":\"far\"}}' AS BLOB)
+                 FROM sessions WHERE session_id = '{KID}'"
+            ))
+            .unwrap();
+        let p = json!({"swarm_id": SWARM, "end_sessions": true, "operation_id": "d"});
+        let r = ok(&call(&mut h, "driver_a", "driver.detach", &p));
+        assert_eq!(listed(&r, "ended_sessions"), ["kid", "lead"]);
+        assert_eq!(end_of(&h, FAR), None);
+        assert_eq!(end_of(&h, KID).as_deref(), Some("detached"));
+    }
+
     /// The policy and the lineage do not decide whether a session ends: one whose member
     /// they no longer name, or name as ended, is ended all the same.
     #[test]
@@ -497,6 +562,12 @@ mod tests {
                 assert_eq!(r["revoked"], json!(ids), "{set}");
                 assert_eq!(audited(&h, "credential.revoked").len(), 2, "{set}");
                 assert_eq!(credentials(&h), ["revoked", "revoked", "live", "live"]);
+                // The Swarm is marked, also when no other request meets the row. A ceiling is
+                // read only when it is used.
+                let read = json!({"swarm_id": SWARM});
+                let status = call(&mut h, "operator", "swarm.status", &read);
+                let met = (column != "ceiling").then_some("corrupt_store");
+                assert_eq!(status.code(), met, "{set}");
                 // The revocation replaced what was damaged in these.
                 let repair = if ["state", "state_at", "end_cause"].contains(&column) {
                     sql("ceiling = CAST('null' AS BLOB)")

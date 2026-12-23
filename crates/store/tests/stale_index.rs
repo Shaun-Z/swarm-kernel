@@ -346,6 +346,24 @@ mod tests {
         );
     }
 
+    /// The scope of a parent, which is no pure removal of an operator.
+    #[test]
+    fn terminate_a_child() {
+        ends_the_same(
+            |h| {
+                let p = json!({"swarm_id": SWARM, "scope": "one", "target_member_id": "kid",
+                    "actor": {"session_id": LEAD, "epoch": 1}, "operation_id": "stop"});
+                call(h, "driver_a", "member.terminate", &p).map(drop)
+            },
+            &[
+                ("sessions", 1),
+                ("credentials", 2),
+                ("lineage", 1),
+                ("deliveries", 1),
+            ],
+        );
+    }
+
     #[test]
     fn session_end() {
         ends_the_same(

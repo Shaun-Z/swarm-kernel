@@ -135,6 +135,16 @@ pub(crate) fn lineage_from(row: LineageRow) -> Result<LineageMember, StoreError>
     if (state == LineageState::Terminated) != terminated_reason.is_some() {
         return Err(corrupt());
     }
+    let activated = (row.10.is_some(), row.11.is_some());
+    // The activation writes its time and its epoch with the state.
+    let sound = match state {
+        LineageState::Admitted => activated == (false, false),
+        LineageState::Active => activated == (true, true),
+        LineageState::Terminated => true,
+    };
+    if !sound {
+        return Err(corrupt());
+    }
     Ok(LineageMember {
         swarm: parse::<SwarmId>(&swarm)?,
         member_id: parse::<MemberId>(&member)?,

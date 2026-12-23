@@ -259,7 +259,7 @@ mod tests {
     /// has an epoch that does not cover the credential.
     #[test]
     fn a_member_that_the_write_ends_keeps_no_credential() {
-        for epoch in ["1", "2", "5", "NULL"] {
+        for epoch in ["1", "2", "5"] {
             let of = format!("lineage SET activated_epoch = {epoch} WHERE member_id = 'kid'");
             // The kernel ends the session as well.
             for scope in ["remove", "stop_all"] {

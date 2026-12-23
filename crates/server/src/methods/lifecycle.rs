@@ -29,7 +29,7 @@ use swarm_kernel_core::lineage::{
     SpawnReason, TerminateScope, TerminationReason, exempt_gate_closed,
 };
 use swarm_kernel_core::policy::{Grant, Policy, PolicyFormat};
-use swarm_kernel_core::traits::{PolicyRecord, SessionRecord, SessionsOf, WallMs};
+use swarm_kernel_core::traits::{PolicyRecord, SessionRecord, SessionsOf, WallMs, policy_digest};
 use swarm_kernel_proto::authority::PlacementWire;
 use swarm_kernel_proto::canonical;
 use swarm_kernel_proto::envelope::Method;
@@ -256,6 +256,14 @@ fn terminate_result_at(version: Version, mut result: Map<String, Value>) -> Map<
 fn names(members: &[MemberId]) -> String {
     let ids: Vec<&str> = members.iter().map(MemberId::as_str).collect();
     ids.join(",")
+}
+
+/// What `stop_all` does with the stored policy.
+enum StopAllPolicy {
+    Unchanged,
+    Replaced(PolicyRecord),
+    /// It is not the one of its digest, so it stays as it is (SPEC §15.11).
+    Damaged,
 }
 
 /// What a termination settled, for the result and the audit trail.
@@ -952,12 +960,26 @@ impl<S: Store> Service<S> {
             false,
         )?;
         let mut policy_revision = self.store.policy(&swarm)?.map_or(0, |r| r.revision);
-        if scope == TerminateScope::StopAll
-            && let Some(policy) = self.stop_all_policy(&swarm, now)?
-        {
-            policy_revision = policy.revision;
-            write.policy = Some(policy);
-            write.keep_policy_committer = true;
+        if scope == TerminateScope::StopAll {
+            match self.stop_all_policy(&swarm, now)? {
+                StopAllPolicy::Unchanged => {}
+                StopAllPolicy::Replaced(policy) => {
+                    policy_revision = policy.revision;
+                    write.policy = Some(policy);
+                    write.keep_policy_committer = true;
+                }
+                StopAllPolicy::Damaged => {
+                    write.audit.push(audit(
+                        "policy.kept",
+                        format!("revision {policy_revision}, it does not match its digest"),
+                    ));
+                    self.notes.push(format!(
+                        "swarm {swarm}: every generated member ended, but the policy does not \
+                         match its digest and was left as it is; repeat the call with a new \
+                         operation_id after the repair, which turns auto_approve off"
+                    ));
+                }
+            }
         }
         let result = to_object(&MemberTerminateResult {
             terminated: settled.terminated,
@@ -1203,35 +1225,37 @@ impl<S: Store> Service<S> {
 
     /// `stop_all`: the current policy with `spawn_policy.auto_approve: false` as the
     /// next revision, when it is `true` (SPEC §14.6); `out_of_policy` stays. The plugin's
-    /// definition digest is carried over unchanged.
-    fn stop_all_policy(
-        &self,
-        swarm: &SwarmId,
-        now: WallMs,
-    ) -> Result<Option<PolicyRecord>, KernelError> {
+    /// definition digest is carried over unchanged. A policy that is not the one of its
+    /// digest gets no new revision.
+    fn stop_all_policy(&self, swarm: &SwarmId, now: WallMs) -> Result<StopAllPolicy, KernelError> {
         let Some(current) = self.store.policy(swarm)? else {
-            return Ok(None);
+            return Ok(StopAllPolicy::Unchanged);
         };
+        // A new revision of it would get a digest of its own, and the damage would hold.
+        if policy_digest(&current.policy) != current.policy_digest {
+            let _ = self.damaged(swarm, "policy");
+            return Ok(StopAllPolicy::Damaged);
+        }
         let mut wire: PolicyWire =
             self.decoded(swarm, "policy", serde_json::from_slice(&current.policy))?;
         let Some(spawn) = wire.spawn_policy.as_mut() else {
-            return Ok(None);
+            return Ok(StopAllPolicy::Unchanged);
         };
         if !spawn.auto_approve {
-            return Ok(None);
+            return Ok(StopAllPolicy::Unchanged);
         }
         spawn.auto_approve = false;
-        let policy_digest = wire.digest().map_err(internal)?;
+        let digest = wire.digest().map_err(internal)?;
         let canonical = serde_json::to_vec(&serde_json::to_value(&wire).map_err(internal)?)
             .map_err(internal)?;
-        Ok(Some(PolicyRecord {
+        Ok(StopAllPolicy::Replaced(PolicyRecord {
             swarm: *swarm,
             revision: current
                 .revision
                 .checked_add(1)
                 .ok_or(KernelError::Internal)?,
             digest: current.digest,
-            policy_digest: policy_digest.as_str().to_owned(),
+            policy_digest: digest.as_str().to_owned(),
             policy: canonical,
             committed_at: now,
         }))
