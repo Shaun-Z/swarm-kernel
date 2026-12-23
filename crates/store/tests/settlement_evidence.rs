@@ -15,14 +15,19 @@ mod tests {
     use swarm_kernel_core::lineage::{
         LifecycleStore as _, LifecycleWrite, LineageMember, LineageState, SessionEnd,
     };
+    use swarm_kernel_core::operator::{Grant, GrantId, GrantKind};
     use swarm_kernel_core::traits::{
-        AuditEvent, AuthorityStore as _, ControlStore as _, DamageStore as _, Lookups,
-        MessageStore as _, OutboxStore as _, PrincipalRef, StoreError, WallMs,
+        AuditEvent, AuthorityStore as _, ControlStore as _, DamageStore as _, ExposeWrite,
+        MessageStore as _, OperationKey, OperationRecord, OutboxStore as _, PrincipalRef,
+        PrincipalStore as _, StoreError, WallMs, Whose, WriteFence,
     };
+    use swarm_kernel_proto::canonical::request_digest_bytes;
     use swarm_kernel_server::auth::token_hash;
     use swarm_kernel_server::caller::ConnectionId;
+    use swarm_kernel_server::conn::{Connection as Session, Step};
     use swarm_kernel_store::SqliteStore;
-    use swarm_kernel_testkit::harness::{Harness, Response, SWARM};
+    use swarm_kernel_testkit::fakes::SeededRandom;
+    use swarm_kernel_testkit::harness::{Harness, NoTokens, Response, SWARM};
     use swarm_kernel_testkit::vectors::authority_harness;
 
     type H = Harness<SqliteStore>;
@@ -177,6 +182,21 @@ mod tests {
             "UPDATE lineage SET activated_epoch = 9007199254740993",
             false,
         ),
+        // The credential would be older than its own member.
+        ("lineage", "UPDATE lineage SET activated_epoch = 5", false),
+        // Its key is another one, so it is missing where it was.
+        ("lineage", "UPDATE lineage SET swarm_id = 'x'", true),
+        ("lineage", "DELETE FROM lineage", true),
+        (
+            "credentials",
+            "UPDATE credentials SET epoch = 0 WHERE member = 'kid'",
+            false,
+        ),
+        (
+            "credentials",
+            "UPDATE credentials SET epoch = -1 WHERE member = 'alice'",
+            false,
+        ),
         (
             "sessions",
             "UPDATE sessions SET epoch = 7 WHERE member = 'alice'",
@@ -256,11 +276,9 @@ mod tests {
             });
             let repair = damage(&h, table, sql);
             let store = h.service.store_mut();
-            store.look_up(Lookups::PastDamage);
             store
                 .commit_lifecycle(w)
                 .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
-            store.look_up(Lookups::Indexed);
             assert_eq!(store.take_damage().is_empty(), *gone, "{sql}");
             assert_eq!(live(&h), [false, true], "{sql}");
             raw(&h).execute_batch(&repair).unwrap();
@@ -301,6 +319,228 @@ mod tests {
         let r = call(&mut h, "driver", "driver.intents", &p);
         assert_eq!(r.code(), Some("corrupt_store"));
         assert_eq!(live(&h), [true, true]);
+    }
+
+    /// The approved `policy.commit` of a Swarm whose authority is `kernel`, of the stored
+    /// policy without `leaves`.
+    fn commit(h: &mut H, leaves: &str) -> Response {
+        let stored = h.service.store().policy(&swarm()).unwrap().unwrap();
+        let mut policy: Value = serde_json::from_slice(&stored.policy).unwrap();
+        let members = policy["members"].as_array_mut().unwrap();
+        members.retain(|m| m["member_id"] != leaves);
+        let plan = match leaves {
+            "alice" => json!([{"action": "archive", "member_id": "alice", "replay_key": "r",
+                "expected_session": {"session_id": ALICE, "epoch": 1}}]),
+            _ => json!([]),
+        };
+        let p = json!({"swarm_id": SWARM, "expected_revision": 1, "policy": policy, "plan": plan,
+            "digest": format!("sha256:{}", "dd".repeat(32)), "operation_id": "p"});
+        let grant = Grant {
+            grant_id: GrantId::from_bytes([9; 32]),
+            principal: OP.parse().unwrap(),
+            node: h.node,
+            instance: h.service.config().kernel_instance.unwrap(),
+            kind: GrantKind::Operation,
+            method: "policy.commit".into(),
+            swarm: Some(swarm()),
+            operation_id: Some("p".parse().unwrap()),
+            request_digest: request_digest_bytes("policy.commit", p.as_object().unwrap()).ok(),
+            issued_at: WallMs(NOW),
+            expires_at: WallMs(NOW + 60_000),
+            consumed_at: None,
+        };
+        h.service.store_mut().seed_grant(&grant).unwrap();
+        call(h, "operator", "policy.commit", &p)
+    }
+
+    /// An earlier generation that never worked says nothing about the end of a later one.
+    #[test]
+    fn a_generation_that_never_worked_proves_no_end() {
+        let mut h = harness("kernel", "off");
+        let mut w = write(&h);
+        w.raise_lineage().unwrap();
+        w.lineage.push(LineageMember {
+            generation: 2,
+            ..kid()
+        });
+        h.service.store_mut().commit_lifecycle(w).unwrap();
+        raw(&h)
+            .execute_batch(
+                "UPDATE lineage SET state = 'terminated', terminated_reason = 'terminated',
+                     terminated_at = 1, activated_at = NULL, activated_epoch = NULL
+                   WHERE generation = 1",
+            )
+            .unwrap();
+        damage(&h, "lineage", "DELETE FROM lineage WHERE generation = 2");
+        let w = write(&h);
+        let e = h.service.store_mut().commit_lifecycle(w).unwrap_err();
+        assert!(e.is_missing(), "{e:?}");
+        assert_eq!(live(&h), [true, true]);
+    }
+
+    /// Whoever leaves the policy loses the credential, and nobody else does.
+    #[test]
+    fn a_policy_commit_ends_the_credentials_of_whom_it_removes() {
+        for (leaves, left) in [("nobody", [true, true]), ("alice", [false, true])] {
+            let mut h = harness("kernel", "off");
+            let r = commit(&mut h, leaves);
+            assert!(r.ok().is_some(), "{r:?}");
+            assert_eq!(live(&h), left, "{leaves}");
+        }
+    }
+
+    /// A policy gives power, so its commit does not go on beside damage: it is refused as a
+    /// whole, ends nothing and marks the Swarm, unless a row is only missing.
+    #[test]
+    fn an_approved_policy_is_not_committed_beside_damage() {
+        for (table, sql, gone) in DAMAGE {
+            for leaves in ["nobody", "alice"] {
+                // The request reads these two itself and does not come that far. A plan that
+                // archives alice names her session, and is refused when that is another one.
+                let own = leaves == "alice" && *table == "sessions" && sql.contains("'alice'");
+                if matches!(*table, "policies" | "swarm_authority") || own {
+                    continue;
+                }
+                let mut h = harness("kernel", "off");
+                damage(&h, table, sql);
+                let r = commit(&mut h, leaves);
+                assert_eq!(r.code(), Some("corrupt_store"), "{leaves} {sql}: {r:?}");
+                assert_eq!(live(&h), [true, true], "{leaves} {sql}");
+                let revision = "SELECT revision FROM policies";
+                let revision: i64 = raw(&h).query_row(revision, [], |r| r.get(0)).unwrap();
+                assert_eq!(revision, 1, "{leaves} {sql}");
+                assert_eq!(h.service.is_served(&swarm()), *gone, "{leaves} {sql}");
+            }
+        }
+    }
+
+    /// The same for the write of a Swarm that this kernel does not decide for.
+    #[test]
+    fn a_policy_is_not_committed_beside_damage() {
+        let mut h = harness("kernel", "off");
+        let mut policy = h.service.store().policy(&swarm()).unwrap().unwrap();
+        policy.revision += 1;
+        let operation = OperationRecord {
+            key: OperationKey {
+                principal: PrincipalRef::Operator(OP.parse().unwrap()),
+                method: "policy.commit",
+                operation_id: "p".parse().unwrap(),
+            },
+            params_digest: [0; 32],
+            request_digest: None,
+            result: b"{\"a\":1}".to_vec(),
+            at: WallMs(NOW),
+            auth: None,
+        };
+        let sql = "UPDATE sessions SET epoch = 7 WHERE member = 'alice'";
+        let repair = damage(&h, "sessions", sql);
+        let store = h.service.store_mut();
+        let e = store.commit_policy(policy.clone(), operation.clone());
+        assert!(matches!(e, Err(StoreError::Corrupt(_))), "{e:?}");
+        assert_eq!(store.take_damage().len(), 1);
+        assert_eq!(live(&h), [true, true]);
+        raw(&h).execute_batch(&repair).unwrap();
+        let store = h.service.store_mut();
+        assert_ne!(
+            store.policy(&swarm()).unwrap().unwrap().revision,
+            policy.revision
+        );
+        store.commit_policy(policy, operation).unwrap();
+    }
+
+    /// A login that succeeds passed the damage over; one that fails was refused for it.
+    #[test]
+    fn a_login_says_whether_damage_refused_it() {
+        let h = harness("kernel", "off");
+        damage(&h, "principals", "UPDATE principals SET epoch = -1");
+        let store = h.service.store();
+        for (out, whose) in [(Some(()), Whose::Nobody), (None, Whose::Login)] {
+            store.at_login(|| {
+                let _ = store.principals();
+                out
+            });
+            let met = store.take_damage();
+            assert!(
+                !met.is_empty() && met.iter().all(|d| d.whose == whose),
+                "{met:?}"
+            );
+        }
+    }
+
+    /// The row of the caller itself is damaged: the write is refused before it touches a
+    /// Swarm, so the Swarm it is about is not held to account.
+    #[test]
+    fn a_damaged_writer_marks_no_swarm() {
+        let mut h = harness("kernel", "off");
+        let w = write(&h);
+        h.service.store_mut().set_write_fence(Some(WriteFence {
+            principal: PrincipalRef::Driver(DRV.parse().unwrap()),
+            credential_epoch: Some(1),
+        }));
+        damage(&h, "principals", "UPDATE principals SET epoch = -1");
+        let store = h.service.store_mut();
+        let e = store.commit_lifecycle(w).unwrap_err();
+        assert!(matches!(e, StoreError::Corrupt(_)), "{e:?}");
+        let whose: Vec<Whose> = store.take_damage().into_iter().map(|d| d.whose).collect();
+        assert_eq!(whose, [Whose::Nobody]);
+    }
+
+    /// A write that names only deliveries says whose the damaged one is.
+    #[test]
+    fn a_damaged_delivery_marks_its_swarm() {
+        let mut h = harness("kernel", "off");
+        attach(&mut h);
+        let p = json!({"swarm_id": SWARM, "from": {"session_id": LEAD, "epoch": 1},
+            "to": "alice", "thread_id": "t", "summary": "s", "body": "b",
+            "idempotency_key": "k"});
+        assert!(call(&mut h, "driver", "message.send", &p).ok().is_some());
+        let sent = h.service.store().messages_after(&swarm(), None).unwrap();
+        let exposed = [ExposeWrite {
+            delivery_id: sent[0].delivery.delivery_id,
+            expected: sent[0].delivery.status,
+            audit: AuditEvent {
+                kind: "delivery.exposed",
+                detail: String::new(),
+            },
+            at: WallMs(NOW),
+        }];
+        damage(&h, "deliveries", "UPDATE deliveries SET state = 'x'");
+        let store = h.service.store_mut();
+        let e = store.expose(&exposed, &[]).unwrap_err();
+        assert!(matches!(e, StoreError::Corrupt(_)), "{e:?}");
+        let whose: Vec<Whose> = store.take_damage().into_iter().map(|d| d.whose).collect();
+        assert_eq!(whose, [Whose::Swarm(swarm())]);
+    }
+
+    /// The stored answer of an operation names no Swarm: one log line says that it is
+    /// damaged, and the Swarm stays served.
+    #[test]
+    fn a_damaged_answer_is_logged_once() {
+        let mut h = harness("kernel", "off");
+        attach(&mut h);
+        let p = json!({"swarm_id": SWARM, "reason": "lost", "operation_id": "end",
+            "session": {"session_id": ALICE, "epoch": 1}});
+        let r = call(&mut h, "driver", "session.end", &p);
+        assert!(r.ok().is_some(), "{r:?}");
+        let sql = "UPDATE operations SET result = x'7b' WHERE operation_id = 'end'";
+        damage(&h, "operations", sql);
+        let who = h.caller("driver").unwrap().on(ConnectionId(1));
+        let who = who.at("0.3".parse().unwrap());
+        for lines in [1, 0] {
+            let mut conn = Session::authenticated_at(who.clone(), who.version);
+            let raw = json!({"id": 1, "method": "session.end", "params": p}).to_string();
+            let step = conn.on_payload(raw.as_bytes(), &SeededRandom::new(1), &NoTokens);
+            let Step::Execute { method, params, .. } = step else {
+                unreachable!("{step:?}")
+            };
+            let reply = h.service.handle(&who, method, params);
+            assert_eq!(reply.notes.len(), lines, "{:?}", reply.notes);
+            let named = |n: &String| n.contains("a stored operation row is damaged and names no");
+            assert!(reply.notes.iter().all(named), "{:?}", reply.notes);
+            let r = call(&mut h, "driver", "session.end", &p);
+            assert_eq!(r.code(), Some("corrupt_store"));
+        }
+        assert!(h.service.is_served(&swarm()));
     }
 
     #[test]

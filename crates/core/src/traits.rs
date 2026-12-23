@@ -531,8 +531,8 @@ pub struct DrainAtStart {
     pub transition: crate::ids::TransitionId,
     /// `item_ref` and kind of every stored item, as text: the row may be damaged.
     pub items: Vec<(String, String)>,
-    /// The stored answers to requests that began a switch, with whether the switch names
-    /// that request as its own.
+    /// The stored answers to `swarm.mode.begin` that name this switch or that the switch
+    /// names as its own, with whether it does.
     pub answers: Vec<(bool, Vec<u8>)>,
 }
 

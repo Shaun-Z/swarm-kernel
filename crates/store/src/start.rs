@@ -388,6 +388,11 @@ impl SqliteStore {
         self.switches_as_begun(&swarms)?;
         self.authority_as_switched(&swarms)?;
         self.members_as_approved()?;
+        self.members_as_answered()?;
+        self.spawns_as_admitted()?;
+        self.launches_as_approved()?;
+        self.creates_as_approved()?;
+        self.launches_as_bound()?;
         self.credentials_of_sessions(&swarms)?;
         self.message_numbers(&swarms)?;
         self.principals_and_scopes(&swarms, &mut notes)?;
@@ -429,11 +434,19 @@ impl SqliteStore {
     /// changed rule would let broken values pass, and a changed index or trigger would
     /// hide rows or let them be changed.
     fn check_schema(&self) -> Result<(), OpenError> {
-        let made = Connection::open_in_memory().map_err(|e| open_err(&e))?;
-        for sql in crate::schema::MIGRATIONS {
-            made.execute_batch(sql).map_err(|e| open_err(&e))?;
-        }
-        if schema_text(&self.conn)? == schema_text(&made)? {
+        // What the migrations make is the same for every ledger of this process.
+        static MADE: std::sync::OnceLock<SchemaText> = std::sync::OnceLock::new();
+        let right = if let Some(right) = MADE.get() {
+            right
+        } else {
+            let made = Connection::open_in_memory().map_err(|e| open_err(&e))?;
+            for sql in crate::schema::MIGRATIONS {
+                made.execute_batch(sql).map_err(|e| open_err(&e))?;
+            }
+            let text = schema_text(&made)?;
+            MADE.get_or_init(|| text)
+        };
+        if schema_text(&self.conn)? == *right {
             Ok(())
         } else {
             Err(OpenError::OtherSchema)
@@ -653,7 +666,7 @@ impl SqliteStore {
         // A session's ninth column compares it with other rows, which happens below.
         let sessions = crate::SESSION_COLUMNS.replace(crate::SESSION_LATEST, "0");
         let deliveries = format!("{}, terminal_at", crate::DELIVERY_COLUMNS);
-        let tables: [(&str, &str, &str, usize, Reads); 9] = [
+        let tables: [(&str, &str, &str, usize, Reads); 10] = [
             (
                 "credentials AS t",
                 crate::credential::COLUMNS,
@@ -706,6 +719,13 @@ impl SqliteStore {
                 1,
                 |r| crate::authority::handback_from(r).is_ok(),
             ),
+            (
+                "swarm_authority AS t",
+                crate::authority::AUTHORITY_COLUMNS,
+                "authority",
+                17,
+                crate::authority::authority_reads,
+            ),
             ("deliveries AS t", &deliveries, "delivery", 1, |r| {
                 Row::delivery(r).is_ok()
             }),
@@ -725,6 +745,18 @@ impl SqliteStore {
                 Ok(())
             })?;
         }
+        let sql = concat!(
+            "SELECT swarm_id, ",
+            crate::binding_parts!("binding"),
+            " FROM intents NOT INDEXED WHERE binding IS NOT NULL"
+        );
+        self.each(sql, |row| {
+            if !matches!(crate::binding_reads(row, 1), Ok(true)) {
+                let swarm = swarms.registered_at(row, 0).ok_or(OpenError::Corrupt)?;
+                self.damaged(Some(swarm), "intent");
+            }
+            Ok(())
+        })?;
         // The latest session of a member is not one that another replaced.
         let mut latest: BTreeMap<(String, String), i64> = BTreeMap::new();
         let sql = "SELECT swarm_id, member, max(epoch) FROM sessions NOT INDEXED GROUP BY 1, 2";
@@ -749,7 +781,10 @@ impl SqliteStore {
 
     /// Records the Swarms with a settled delivery or a switch whose state and time
     /// contradict each other: an end without its time, or a time without its end. Every
-    /// kernel wrote the two together.
+    /// kernel wrote the two together. And those with an intent that waits to be leased for
+    /// the first time and is pinned to a driver already: a lease pins it, and what proves
+    /// that the lease had no effect ends the pin (SPEC §15.8). A `cleanup` is born pinned.
+    /// And those with a row of a comparison that has no number from 1 on.
     fn states_with_times(&self, swarms: &Swarms) -> Result<(), OpenError> {
         let terminal = terminal_states();
         for (table, kind, owner, contradiction) in [
@@ -759,8 +794,17 @@ impl SqliteStore {
                 "swarm",
                 format!("(terminal_at IS NOT NULL) <> (state IN ({terminal}))"),
             ),
+            (
+                "intents",
+                "intent",
+                "swarm_id",
+                "state = 'pending' AND outcome_unknown = 0 AND kind <> 'cleanup'
+                 AND (pin_driver IS NOT NULL OR pin_kind IS NOT NULL)"
+                    .to_owned(),
+            ),
             // Kernels before schema 9 had no `closed_at`, no `mode_revision` and no
-            // `begin_params`; since then every switch has all it needs of them.
+            // `begin_params`; since then every switch has all it needs of them. The digest
+            // came with the switch to `native`.
             (
                 "swarm_transitions",
                 "transition",
@@ -768,8 +812,17 @@ impl SqliteStore {
                 "(committed_at IS NOT NULL) <> (phase = 'committed')
                  OR CASE WHEN phase IN ('fencing_in', 'draining_out') THEN closed_at IS NOT NULL
                     ELSE closed_at IS NULL AND mode_revision IS NOT NULL END
-                 OR (mode_revision IS NULL AND begin_params IS NOT NULL)"
+                 OR (mode_revision IS NULL AND begin_params IS NOT NULL)
+                 OR (phase = 'draining_out' AND begin_policy_digest IS NULL)"
                     .to_owned(),
+            ),
+            // The pages of a comparison count its rows from 1 and pass over any other.
+            (
+                "shadow_observations",
+                "shadow observation",
+                "(SELECT swarm_id FROM shadow_windows NOT INDEXED
+                    WHERE shadow_windows.window_id = shadow_observations.window_id)",
+                "seq < 1".to_owned(),
             ),
         ] {
             let sql =
@@ -928,12 +981,14 @@ impl SqliteStore {
         })
     }
 
-    /// Every open drain, its manifest and the answers to all requests that began a switch,
-    /// for the comparison of the digest. A value that does not read is given as an empty
+    /// Every open drain, its manifest and the answers that are its own or name it, for the
+    /// comparison of the digest. A value that does not read is given as an empty
     /// one, which matches nothing.
     pub(crate) fn open_drains(&self) -> Result<Vec<DrainAtStart>, StoreError> {
         self.read(Of::All("transition"), |c| {
-            let mut drains: Vec<(String, String, DrainAtStart)> = Vec::new();
+            let mut drains: BTreeMap<TransitionId, DrainAtStart> = BTreeMap::new();
+            // The request that a switch names as its own.
+            let mut begun: BTreeMap<(String, String), Vec<TransitionId>> = BTreeMap::new();
             let sql = "SELECT swarm_id, transition_id, principal, operation_id
                        FROM swarm_transitions NOT INDEXED
                        WHERE phase = 'draining_out' AND begin_params IS NOT NULL";
@@ -951,31 +1006,39 @@ impl SqliteStore {
                     items: Vec::new(),
                     answers: Vec::new(),
                 };
-                drains.push((principal, operation, drain));
+                begun
+                    .entry((principal, operation))
+                    .or_default()
+                    .push(transition);
+                drains.insert(transition, drain);
             })?;
             if drains.is_empty() {
                 return Ok(Vec::new());
             }
             let sql = "SELECT transition_id, item_ref, kind FROM switch_manifest NOT INDEXED";
             table_rows(c, sql, &mut |r| {
-                let of = readable::<TransitionId>(r, 0);
-                if let Some((.., d)) = drains.iter_mut().find(|(.., d)| Some(d.transition) == of) {
+                if let Some(d) = readable(r, 0).and_then(|of| drains.get_mut(&of)) {
                     let text = |at| r.get(at).unwrap_or_default();
                     d.items.push((text(1), text(2)));
                 }
             })?;
-            let sql = "SELECT principal, operation_id, result FROM operations NOT INDEXED
-                       WHERE method = 'swarm.mode.begin'";
+            let sql = "SELECT principal, operation_id, result,
+                           CASE WHEN json_valid(CAST(result AS TEXT))
+                               THEN json_extract(CAST(result AS TEXT), '$.transition_id') END
+                       FROM operations NOT INDEXED WHERE method = 'swarm.mode.begin'";
             table_rows(c, sql, &mut |r| {
-                let (by, id): (String, String) =
-                    (r.get(0).unwrap_or_default(), r.get(1).unwrap_or_default());
+                let request = (r.get(0).unwrap_or_default(), r.get(1).unwrap_or_default());
                 let result: Vec<u8> = r.get(2).unwrap_or_default();
-                for (principal, operation, d) in &mut drains {
-                    let its_own = *principal == by && *operation == id;
-                    d.answers.push((its_own, result.clone()));
+                let own = begun.get(&request).map_or(&[][..], Vec::as_slice);
+                let named = readable(r, 3).filter(|t| !own.contains(t));
+                let own = own.iter().map(|t| (*t, true));
+                for (transition, its_own) in own.chain(named.map(|t| (t, false))) {
+                    if let Some(d) = drains.get_mut(&transition) {
+                        d.answers.push((its_own, result.clone()));
+                    }
                 }
             })?;
-            Ok(drains.into_iter().map(|(.., d)| d).collect())
+            Ok(drains.into_values().collect())
         })
     }
 
@@ -1017,6 +1080,231 @@ impl SqliteStore {
             }
         }
         Ok(())
+    }
+
+    /// Records the Swarms with a generated member that is not the one that the stored
+    /// answer of its spawn or approval names. No answer is ever deleted, and nothing
+    /// changes these values of a member. The intent in the answer says which Swarm it is
+    /// about, for as long as it is stored; after that the time of the admission does.
+    fn members_as_answered(&self) -> Result<(), OpenError> {
+        type Member = (String, i64);
+        /// Parent, pool, grants as JSON text, depth and the time of the admission.
+        type Facts = (String, String, Option<String>, i64, i64);
+        let mut swarm_of: BTreeMap<String, String> = BTreeMap::new();
+        let sql = "SELECT intent_id, swarm_id FROM intents NOT INDEXED WHERE kind = 'create'";
+        self.each(sql, |row| {
+            if let (Ok(intent), Ok(swarm)) = (row.get(0), row.get(1)) {
+                swarm_of.insert(intent, swarm);
+            }
+            Ok(())
+        })?;
+        // After the owner, both queries give the member and its facts in one order.
+        let read = |row: &rusqlite::Row<'_>| -> rusqlite::Result<(Member, Facts)> {
+            Ok((
+                (row.get(1)?, row.get(2)?),
+                (
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                    row.get(7)?,
+                ),
+            ))
+        };
+        let mut known: BTreeMap<(String, Member), Facts> = BTreeMap::new();
+        let mut unplaced: BTreeMap<(Member, i64), Vec<Facts>> = BTreeMap::new();
+        // `json_valid` before `json_extract`, which fails on what is no JSON. An answer that
+        // does not read, or of a spawn that was only proposed, says nothing about a member.
+        // Both texts have no spaces and sorted keys.
+        let columns = [
+            "intent_id",
+            "member.member_id",
+            "member.generation",
+            "member.parent_member_id",
+            "member.provider",
+            "member.grants",
+            "member.depth",
+            "member.admitted_at_ms",
+        ]
+        .map(|of| {
+            format!(
+                "CASE WHEN json_valid(CAST(result AS TEXT))
+                     THEN json_extract(CAST(result AS TEXT), '$.{of}') END"
+            )
+        })
+        .join(", ");
+        let sql = format!(
+            "SELECT {columns} FROM operations NOT INDEXED
+             WHERE method IN ('member.spawn', 'member.approve')"
+        );
+        self.each(&sql, |row| {
+            if let (Ok(intent), Ok((member, facts))) = (row.get::<_, String>(0), read(row)) {
+                match swarm_of.get(&intent) {
+                    Some(swarm) => {
+                        known.insert((swarm.clone(), member), facts);
+                    }
+                    None => unplaced.entry((member, facts.4)).or_default().push(facts),
+                }
+            }
+            Ok(())
+        })?;
+        // Grants that do not read are refused by whoever reads them.
+        let sql = "SELECT swarm_id, member_id, generation, parent_member_id, provider,
+                          CASE WHEN json_valid(CAST(grants AS TEXT))
+                              THEN json(CAST(grants AS TEXT)) END,
+                          depth, admitted_at FROM lineage NOT INDEXED";
+        self.each(sql, |row| {
+            let (Ok(swarm), Ok((member, facts))) = (row.get::<_, String>(0), read(row)) else {
+                return Ok(());
+            };
+            let key = (swarm, member);
+            let same = match known.get(&key) {
+                Some(right) => *right == facts,
+                None => unplaced
+                    .get(&(key.1.clone(), facts.4))
+                    .is_none_or(|all| all.contains(&facts)),
+            };
+            if !same {
+                let swarm = key.0.parse().map_err(|_| OpenError::Corrupt)?;
+                self.damaged(Some(swarm), "lineage or operation");
+            }
+            Ok(())
+        })
+    }
+
+    /// Records the Swarms with a spawn that counts for the rate and has no member that was
+    /// admitted at its time: the spawn wrote both, and retention removes the member last.
+    fn spawns_as_admitted(&self) -> Result<(), OpenError> {
+        type Spawn = (String, String, i64);
+        let of = |row: &rusqlite::Row<'_>| -> rusqlite::Result<Spawn> {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        };
+        let mut spawns: BTreeSet<Spawn> = BTreeSet::new();
+        let sql = "SELECT swarm_id, member_id, at FROM spawn_history NOT INDEXED";
+        self.each(sql, |row| {
+            spawns.extend(of(row).ok());
+            Ok(())
+        })?;
+        let sql = "SELECT swarm_id, member_id, admitted_at FROM lineage NOT INDEXED";
+        self.each(sql, |row| {
+            if let Ok(member) = of(row) {
+                spawns.remove(&member);
+            }
+            Ok(())
+        })?;
+        for (swarm, ..) in spawns {
+            let swarm = swarm.parse().map_err(|_| OpenError::Corrupt)?;
+            self.damaged(Some(swarm), "spawn history or lineage");
+        }
+        Ok(())
+    }
+
+    /// Records the Swarms with a `create` intent that an approval issued with another
+    /// launch than the one of its proposal. Only an approval gives an intent the origin
+    /// `approve`, and it gives both rows one time.
+    fn launches_as_approved(&self) -> Result<(), OpenError> {
+        type Issued = (String, String, i64);
+        type Launch = (Vec<u8>, Vec<u8>);
+        let of = |row: &rusqlite::Row<'_>| -> rusqlite::Result<(Issued, Launch)> {
+            Ok((
+                (row.get(0)?, row.get(1)?, row.get(2)?),
+                (row.get(3)?, row.get(4)?),
+            ))
+        };
+        // What does not read here was marked by `rows_as_read`.
+        let mut approved: BTreeMap<Issued, BTreeSet<Launch>> = BTreeMap::new();
+        let sql = "SELECT swarm_id, member_id, decided_at, launch_digest, prompt_digest
+                   FROM proposals NOT INDEXED WHERE state = 'approved'";
+        self.each(sql, |row| {
+            if let Ok((issued, launch)) = of(row) {
+                approved.entry(issued).or_default().insert(launch);
+            }
+            Ok(())
+        })?;
+        let sql = "SELECT swarm_id, member_id, issued_at, launch_digest, prompt_digest
+                   FROM intents NOT INDEXED WHERE kind = 'create' AND origin = 'approve'";
+        self.each(sql, |row| {
+            if let Ok((issued, launch)) = of(row)
+                && approved.get(&issued).is_some_and(|a| !a.contains(&launch))
+            {
+                let swarm = issued.0.parse().map_err(|_| OpenError::Corrupt)?;
+                self.damaged(Some(swarm), "intent or proposal");
+            }
+            Ok(())
+        })
+    }
+
+    /// Records the Swarms with a `create` intent for another member than the one that was
+    /// approved. The approval copies the `replay_key` that the caller gave the proposal
+    /// into the intent, at the time of the decision.
+    fn creates_as_approved(&self) -> Result<(), OpenError> {
+        type Approval = (String, String, i64);
+        let of = |row: &rusqlite::Row<'_>| -> rusqlite::Result<(Approval, String)> {
+            Ok(((row.get(0)?, row.get(1)?, row.get(2)?), row.get(3)?))
+        };
+        // What does not read here was marked by `rows_as_read`.
+        let mut approved: BTreeMap<Approval, BTreeSet<String>> = BTreeMap::new();
+        let sql = "SELECT swarm_id, replay_key, decided_at, member_id
+                   FROM proposals NOT INDEXED WHERE state = 'approved'";
+        self.each(sql, |row| {
+            if let Ok((approval, member)) = of(row) {
+                approved.entry(approval).or_default().insert(member);
+            }
+            Ok(())
+        })?;
+        let sql = "SELECT swarm_id, replay_key, issued_at, member_id
+                   FROM intents NOT INDEXED WHERE kind = 'create' AND origin = 'approve'";
+        self.each(sql, |row| {
+            if let Ok((approval, member)) = of(row)
+                && approved
+                    .get(&approval)
+                    .is_some_and(|a| !a.contains(&member))
+            {
+                let swarm = approval.0.parse().map_err(|_| OpenError::Corrupt)?;
+                self.damaged(Some(swarm), "intent or proposal");
+            }
+            Ok(())
+        })
+    }
+
+    /// Records the Swarms with a stored launch, the one that `member.reset` uses, that is
+    /// not the launch of the `create` or `reset` it was written from. That is the `done` one
+    /// with the highest number: a bind ends the other open ones of its member, and
+    /// retention removes no newer one before an older one.
+    fn launches_as_bound(&self) -> Result<(), OpenError> {
+        type Of = (String, String, i64);
+        type Launch = (Vec<u8>, Vec<u8>);
+        // What does not read here was marked by `rows_as_read`.
+        let mut last: BTreeMap<Of, (i64, Launch)> = BTreeMap::new();
+        let sql = "SELECT swarm_id, member_id, coalesce(generation, 0), launch_digest,
+                          prompt_digest, seq
+                   FROM intents NOT INDEXED
+                   WHERE state = 'done' AND kind IN ('create', 'reset')";
+        let of = |row: &rusqlite::Row<'_>| -> rusqlite::Result<(Of, Launch)> {
+            Ok((
+                (row.get(0)?, row.get(1)?, row.get(2)?),
+                (row.get(3)?, row.get(4)?),
+            ))
+        };
+        self.each(sql, |row| {
+            if let (Ok((of, launch)), Ok(seq)) = (of(row), row.get::<_, i64>(5))
+                && last.get(&of).is_none_or(|(newest, _)| *newest < seq)
+            {
+                last.insert(of, (seq, launch));
+            }
+            Ok(())
+        })?;
+        let sql = "SELECT swarm_id, member_id, generation, launch_digest, prompt_digest
+                   FROM member_launch NOT INDEXED";
+        self.each(sql, |row| {
+            if let Ok((of, launch)) = of(row)
+                && last.get(&of).is_some_and(|(_, right)| *right != launch)
+            {
+                let swarm = of.0.parse().map_err(|_| OpenError::Corrupt)?;
+                self.damaged(Some(swarm), "launch or intent");
+            }
+            Ok(())
+        })
     }
 
     /// Records the Swarms with a credential for another member than its session's, or
@@ -1085,21 +1373,28 @@ impl SqliteStore {
                 }
             })?;
             let mut admitted: BTreeMap<Key, AdmittedOnce> = BTreeMap::new();
-            let sql = "SELECT delivery_id, swarm, sender, fingerprint FROM idempotency NOT INDEXED";
+            let sql = "SELECT delivery_id, swarm, sender, fingerprint, node, seq
+                       FROM idempotency NOT INDEXED";
             table_rows(c, sql, &mut |r| {
-                let read = || -> rusqlite::Result<(String, String, String, Vec<u8>)> {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                let read = || -> rusqlite::Result<(String, Key, String, Vec<u8>)> {
+                    let key = (r.get(1)?, r.get(4)?, r.get(5)?);
+                    Ok((r.get(0)?, key, r.get(2)?, r.get(3)?))
                 };
-                let Ok((id, from_swarm, from, fingerprint)) = read() else {
+                let Ok((id, admitted_as, from, fingerprint)) = read() else {
                     return broken(readable(r, 1));
                 };
                 let Some((key, sender, recipient)) = open.remove(&id) else {
                     return;
                 };
+                // One of the two is wrong, and nothing says which Swarm lost the message.
+                if admitted_as != key {
+                    broken(admitted_as.0.parse().ok());
+                    return broken(key.0.parse().ok());
+                }
                 if let Ok(swarm) = key.0.parse() {
                     let once = AdmittedOnce {
                         swarm,
-                        same_sender: from_swarm == key.0 && from == sender,
+                        same_sender: from == sender,
                         recipient,
                         content: Vec::new(),
                         fingerprint,
@@ -1133,7 +1428,12 @@ impl SqliteStore {
                     Err(e) => failed = Err(sql_err(&e)),
                 }
             })?;
-            failed
+            failed?;
+            // An admission and its delivery without the message.
+            for once in admitted.into_values() {
+                broken(Some(once.swarm));
+            }
+            Ok(())
         })
     }
 
@@ -1455,11 +1755,11 @@ fn row_note(kind: &str) -> String {
     format!("a stored {kind} row is damaged; it marks no swarm and is passed over")
 }
 
+/// Type, name, table and text of every object in a schema.
+type SchemaText = BTreeSet<(String, String, String, Option<String>)>;
+
 /// Everything the schema of `c` says, without the pages.
-#[allow(clippy::type_complexity)]
-fn schema_text(
-    c: &Connection,
-) -> Result<BTreeSet<(String, String, String, Option<String>)>, OpenError> {
+fn schema_text(c: &Connection) -> Result<SchemaText, OpenError> {
     let mut stmt = c
         .prepare("SELECT type, name, tbl_name, sql FROM sqlite_schema")
         .map_err(|e| open_err(&e))?;
@@ -1885,6 +2185,8 @@ mod tests {
                      randomblob(32), 'live', NULL, NULL);"
             );
         }
+        fill +=
+            &format!("INSERT INTO spawn_history VALUES ('{S}', 'gen1', 1), ('{S}', 'gone', 1);");
         let dir = ledger_at("up-lists", 18, &fill);
         let mut s = serve(&dir).unwrap();
         assert_eq!(s.take_start_notes(), Vec::<String>::new());
@@ -1897,6 +2199,22 @@ mod tests {
             let member = format!("gen{n}").parse().unwrap();
             let m = s.latest_lineage(&S.parse().unwrap(), &member).unwrap();
             assert_eq!(m.unwrap().grants_json, list);
+        }
+        // An earlier kernel removed `gone`, and not the record of its spawn.
+        let history: String = s
+            .conn
+            .query_row(
+                "SELECT group_concat(member_id) FROM spawn_history",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(history, "gen1");
+        for sql in [
+            "UPDATE credentials SET ceiling = NULL",
+            "UPDATE lineage SET grants = NULL",
+        ] {
+            assert!(s.conn.execute(sql, []).is_err(), "{sql}");
         }
         drop(s);
         std::fs::remove_dir_all(dir).unwrap();

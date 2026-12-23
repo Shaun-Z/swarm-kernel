@@ -1563,10 +1563,11 @@ mod tests {
                 .unwrap();
             let served = runtime.block_on(async {
                 let listener = UnixListener::bind(&path).unwrap();
-                let forever = std::future::pending();
+                // Without the start it would serve, stop at once and report no error.
+                let stopped = std::future::ready(());
                 let log = Arc::new(crate::NoLog);
                 let limits = Limits::default();
-                serve(listener, service, kit.engine.hello, limits, 0, forever, log).await
+                serve(listener, service, kit.engine.hello, limits, 0, stopped, log).await
             });
             let _ = std::fs::remove_file(&path);
             assert!(served.is_err());

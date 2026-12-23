@@ -189,6 +189,37 @@ type AuthorityRow = (
     (String, Option<String>, Option<String>),
 );
 
+/// What [`authority_row`] reads; the Swarm is the last one.
+pub(crate) const AUTHORITY_COLUMNS: &str = "authority, native_mode, mode_revision, driver_epoch, \
+    worker_generation, placement_revision, placement_project, placement_workspace, \
+    registration_project, registration_workspace, registration_title, registration_revision, \
+    registered_at, lineage_revision, origin, created_title, created_placement, swarm_id";
+
+fn authority_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<AuthorityRow> {
+    Ok((
+        r.get(0)?,
+        r.get(1)?,
+        r.get(2)?,
+        r.get(3)?,
+        r.get(4)?,
+        r.get(5)?,
+        [r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?],
+        r.get(11)?,
+        r.get(12)?,
+        r.get(13)?,
+        (r.get(14)?, r.get(15)?, r.get(16)?),
+    ))
+}
+
+/// Whether a stored row reads, without the open switch of its Swarm.
+pub(crate) fn authority_reads(r: &rusqlite::Row<'_>) -> bool {
+    let swarm = r.get::<_, String>(17).ok().and_then(|s| s.parse().ok());
+    match (swarm, authority_row(r)) {
+        (Some(swarm), Ok(row)) => authority_from(&swarm, row, None).is_ok(),
+        _ => false,
+    }
+}
+
 /// The record of `swarm`; `None` if the Swarm is not registered, corrupt if it is
 /// registered without a valid record.
 pub(crate) fn read(c: &Connection, swarm: &SwarmId) -> Result<Option<AuthorityRecord>, StoreError> {
@@ -205,31 +236,21 @@ pub(crate) fn read(c: &Connection, swarm: &SwarmId) -> Result<Option<AuthorityRe
     }
     let row: Option<AuthorityRow> = c
         .query_row(
-            "SELECT authority, native_mode, mode_revision, driver_epoch, worker_generation,
-                placement_revision, placement_project, placement_workspace,
-                registration_project, registration_workspace, registration_title,
-                registration_revision, registered_at, lineage_revision, origin,
-                created_title, created_placement
-             FROM swarm_authority WHERE swarm_id = ?1",
+            &format!("SELECT {AUTHORITY_COLUMNS} FROM swarm_authority WHERE swarm_id = ?1"),
             [swarm.to_string()],
-            |r| {
-                Ok((
-                    r.get(0)?,
-                    r.get(1)?,
-                    r.get(2)?,
-                    r.get(3)?,
-                    r.get(4)?,
-                    r.get(5)?,
-                    [r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?],
-                    r.get(11)?,
-                    r.get(12)?,
-                    r.get(13)?,
-                    (r.get(14)?, r.get(15)?, r.get(16)?),
-                ))
-            },
+            authority_row,
         )
         .optional()
         .map_err(|e| sql_err(&e))?;
+    let row = row.ok_or_else(missing)?;
+    authority_from(swarm, row, open_transition(c, swarm)?).map(Some)
+}
+
+fn authority_from(
+    swarm: &SwarmId,
+    row: AuthorityRow,
+    transition: Option<TransitionRecord>,
+) -> Result<AuthorityRecord, StoreError> {
     let (
         authority,
         mode,
@@ -242,7 +263,7 @@ pub(crate) fn read(c: &Connection, swarm: &SwarmId) -> Result<Option<AuthorityRe
         at,
         lin,
         (origin, title, created_placement),
-    ) = row.ok_or_else(missing)?;
+    ) = row;
     let origin = match origin.as_str() {
         "registered" if title.is_none() && created_placement.is_none() => SwarmOrigin::Registered,
         "created" => SwarmOrigin::Created(CreatedRegistration {
@@ -275,14 +296,14 @@ pub(crate) fn read(c: &Connection, swarm: &SwarmId) -> Result<Option<AuthorityRe
         worker_generation: ranged(generation)?,
         placement_revision: ranged(placement_revision)?,
         placement,
-        transition: open_transition(c, swarm)?,
+        transition,
         registration,
         registration_revision: ranged(reg_rev)?,
         registered_at: WallMs(ranged(at)?),
         lineage_revision: ranged(lin)?,
     };
     if record.is_consistent() {
-        Ok(Some(record))
+        Ok(record)
     } else {
         Err(corrupt())
     }
@@ -1320,7 +1341,7 @@ fn switch_in(
         SwitchStep::Offline(o) => offline_in(tx, faults, w, o)?,
         SwitchStep::Adopt(a) => adopt_in(tx, faults, w, a)?,
     }
-    crate::credential::settle_in(tx, &w.swarm, w.at, false)?;
+    crate::credential::settle_in(tx, &w.swarm, w.at, &BTreeSet::new(), false)?;
     faults.check(points::SWITCH_AFTER_ROWS)?;
     for event in &w.audit {
         let ctx = AuditCtx {

@@ -29,8 +29,8 @@ use swarm_kernel_core::ids::{
 };
 use swarm_kernel_core::ids::{DriverId, HandbackId, IntentId, ProposalId};
 use swarm_kernel_core::lineage::{
-    ApprovedLaunch, Intent, IntentFilter, LifecycleStore, LifecycleWrite, LineageMember,
-    LineageState, Proposal, ProposalState, SpawnHistoryRow,
+    ApprovedLaunch, Intent, IntentFilter, IntentKind, IntentState, LifecycleStore, LifecycleWrite,
+    LineageMember, LineageState, Proposal, ProposalState, SpawnHistoryRow,
 };
 use swarm_kernel_core::operator::{
     Attempts, Grant, GrantId, GrantKind, OperatorStore, PassphraseRecord,
@@ -2589,21 +2589,6 @@ impl LifecycleStore for MemoryStore {
         let left_out = self.left_out.clone();
         self.write(points::LIFECYCLE_PRUNE, |t| {
             let mut removed = 0usize;
-            let lineage: Vec<_> = t
-                .lineage
-                .iter()
-                .filter(|(_, m)| {
-                    !left_out.contains(&m.swarm)
-                        && m.state == LineageState::Terminated
-                        && m.terminated_at.is_some_and(|at| at < before)
-                })
-                .map(|(k, _)| k.clone())
-                .take(max)
-                .collect();
-            for k in lineage {
-                t.lineage.remove(&k);
-                removed = removed.saturating_add(1);
-            }
             let proposals: Vec<_> = t
                 .proposals
                 .iter()
@@ -2619,19 +2604,66 @@ impl LifecycleStore for MemoryStore {
                 t.proposals.remove(&k);
                 removed = removed.saturating_add(1);
             }
-            let intents: Vec<_> = t
+            let due = |i: &Intent| i.settled_at.is_some_and(|at| at < before);
+            let bound = |i: &Intent| {
+                i.state == IntentState::Done
+                    && matches!(i.kind, IntentKind::Create | IntentKind::Reset)
+            };
+            // The newest bound launch of a member stays as long as an older one does.
+            let older_stays = |i: &Intent| {
+                bound(i)
+                    && t.intents.values().any(|o| {
+                        bound(o)
+                            && !due(o)
+                            && o.seq < i.seq
+                            && (o.swarm, &o.member, o.generation)
+                                == (i.swarm, &i.member, i.generation)
+                    })
+            };
+            let mut intents: Vec<_> = t
                 .intents
                 .iter()
                 .filter(|(_, i)| {
                     !left_out.contains(&i.swarm)
                         && i.state.is_terminal()
-                        && i.settled_at.is_some_and(|at| at < before)
+                        && due(i)
+                        && !older_stays(i)
                 })
-                .map(|(k, _)| *k)
+                .map(|(k, i)| (i.seq, *k))
+                .collect();
+            intents.sort_unstable();
+            let intents: Vec<_> = intents
+                .into_iter()
+                .map(|(_, k)| k)
                 .take(max.saturating_sub(removed))
                 .collect();
             for k in intents {
                 t.intents.remove(&k);
+                removed = removed.saturating_add(1);
+            }
+            let lineage: Vec<_> = t
+                .lineage
+                .iter()
+                .filter(|(_, m)| {
+                    !left_out.contains(&m.swarm)
+                        && m.state == LineageState::Terminated
+                        && m.terminated_at.is_some_and(|at| at < before)
+                        // Its spawn still counts for the rate.
+                        && !t.spawn_history.iter().any(|h| {
+                            (h.swarm, &h.member_id, h.at) == (m.swarm, &m.member_id, m.admitted_at)
+                        })
+                        // Its `create` would speak for a later member with its name.
+                        && !t.intents.values().any(|i| {
+                            i.kind == IntentKind::Create
+                                && (i.swarm, i.member.as_ref(), i.generation)
+                                    == (m.swarm, Some(&m.member_id), Some(m.generation))
+                        })
+                })
+                .map(|(k, _)| k.clone())
+                .take(max.saturating_sub(removed))
+                .collect();
+            for k in lineage {
+                t.lineage.remove(&k);
                 removed = removed.saturating_add(1);
             }
             let mut left = max.saturating_sub(removed);

@@ -13,6 +13,7 @@ use swarm_kernel_core::credential::{
     PER_SESSION, PER_SWARM, Revoke, TTL_MAX_MS, ended_event,
 };
 use swarm_kernel_core::ids::{CredentialId, Epoch, SessionId, SwarmId};
+use swarm_kernel_core::lineage::{LineageMember, LineageState};
 use swarm_kernel_core::traits::{AuditEvent, PrincipalRef, SessionRecord, StoreError, WallMs};
 
 use crate::codec::{corrupt, int, list_from, list_text, missing, parse, principal, sql_err, uint};
@@ -154,11 +155,13 @@ fn stands_in(c: &Connection, cred: &Credential) -> Result<bool, StoreError> {
 /// because a row cannot be read or is not there: that fails the write ([`proven`],
 /// SPEC §15.11). A write that does nothing but take power away (`past_damage`) goes on:
 /// such a credential stays live and refused, and the answer says that damage was met.
+/// `before` are the [`configured`] members before this write, if it commits a policy.
 /// `principal revoke` uses [`settle_revoked_in`] instead.
 pub(crate) fn settle_in(
     tx: &Connection,
     swarm: &SwarmId,
     at: WallMs,
+    before: &BTreeSet<String>,
     past_damage: bool,
 ) -> Result<bool, StoreError> {
     // The first cause in the order of `EndCause` wins.
@@ -192,6 +195,7 @@ pub(crate) fn settle_in(
                 WHERE c.swarm_id = ?1 AND c.state = 'live')
              WHERE cause IS NOT NULL"
         ),
+        before,
         past_damage,
     )
 }
@@ -308,6 +312,7 @@ fn settle_by(
     swarm: &SwarmId,
     at: WallMs,
     query: &str,
+    before: &BTreeSet<String>,
     past_damage: bool,
 ) -> Result<bool, StoreError> {
     let swarm_key = swarm.to_string();
@@ -333,7 +338,14 @@ fn settle_by(
     let mut policy_read = false;
     let mut out = Vec::with_capacity(ended.len());
     for (row, expires_at, cause) in ended {
-        match proven(tx, swarm, (row, &cause), past_damage, &mut policy_read) {
+        match proven(
+            tx,
+            swarm,
+            (row, &cause),
+            before,
+            past_damage,
+            &mut policy_read,
+        ) {
             Ok(true) => out.push((row, expires_at, cause)),
             Ok(false) => {}
             Err(e @ StoreError::Corrupt(_)) if past_damage => {
@@ -373,6 +385,7 @@ fn proven(
     tx: &Connection,
     swarm: &SwarmId,
     (row, cause): (i64, &str),
+    before: &BTreeSet<String>,
     past_damage: bool,
     policy_read: &mut bool,
 ) -> Result<bool, StoreError> {
@@ -404,20 +417,63 @@ fn proven(
                 policy_reads(tx, swarm)?;
                 *policy_read = true;
             }
-            crate::lifecycle::lineage_reads(tx, swarm, &member)?;
             match own_session(tx, &session) {
-                Ok(s) if s.member.as_str() == member => {}
+                Ok(s) if s.member.as_str() == member && s.epoch.get() == uint(epoch)? => {}
                 Ok(_) => return Err(corrupt()),
                 // The member is over, whatever its session says: nobody may use the
                 // credential after a repair.
                 Err(StoreError::Corrupt(_)) if past_damage => {}
                 Err(e) => return Err(e),
             }
+            if !before.contains(&member) {
+                generation_over(tx, swarm, &member, uint(epoch)?)?;
+            }
         }
         EndCause::SessionEnded => session_over(tx, swarm, &member, &session, epoch)?,
         EndCause::Revoked => return Err(corrupt()),
     }
     Ok(true)
+}
+
+/// The members of the stored policy of `swarm`: whoever is missing after a commit was
+/// taken out by it.
+pub(crate) fn configured(c: &Connection, swarm: &SwarmId) -> Result<BTreeSet<String>, StoreError> {
+    match policy_reads(c, swarm) {
+        Ok(()) => {}
+        Err(e) if e.is_missing() => return Ok(BTreeSet::new()),
+        Err(e) => return Err(e),
+    }
+    c.prepare(
+        "SELECT json_extract(m.value, '$.member_id')
+         FROM policies AS p, json_each(CAST(p.policy AS TEXT), '$.members') AS m
+         WHERE p.swarm_id = ?1",
+    )
+    .and_then(|mut s| s.query_map([swarm.to_string()], |r| r.get(0))?.collect())
+    .map_err(|e| sql_err(&e))
+}
+
+/// Whether a stored generation of `member` proves that the one which had a session at
+/// `epoch` is over. It stays stored beside its live credentials, so an absent one is a
+/// missing row. An active one that began later contradicts the credential: the write
+/// that ended the generation before it ended its credentials.
+fn generation_over(
+    c: &Connection,
+    swarm: &SwarmId,
+    member: &str,
+    epoch: u64,
+) -> Result<(), StoreError> {
+    let all = crate::lifecycle::generations(c, swarm, member)?;
+    if all.iter().any(|m| m.state == LineageState::Active) {
+        return Err(corrupt());
+    }
+    let over = |m: &LineageMember| {
+        m.state == LineageState::Terminated && m.activated_epoch.is_some_and(|e| e <= epoch)
+    };
+    if all.iter().any(over) {
+        Ok(())
+    } else {
+        Err(missing())
+    }
 }
 
 fn policy_reads(c: &Connection, swarm: &SwarmId) -> Result<(), StoreError> {

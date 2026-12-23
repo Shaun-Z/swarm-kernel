@@ -34,8 +34,8 @@ use swarm_kernel_proto::wire::PolicyWire;
 
 use super::control::policy_view;
 use super::downgrade::{
-    KERNEL_VERSION, OPEN_DELIVERY, Settled, before_after, canon, complete, count_of, refused,
-    stored_header, stored_place, uint,
+    KERNEL_VERSION, OPEN_DELIVERY, Place, Settled, before_after, canon, complete, count_of,
+    refused, stored_header, stored_place, uint,
 };
 use crate::damage::{Unreadable, unreadable};
 use crate::service::{Service, Store, audit, not_found};
@@ -548,19 +548,14 @@ impl<S: Store> Service<S> {
         })
     }
 
-    /// The metadata of record `id`, whose stored header names `found` and `swarm`.
-    fn meta_of(
-        &self,
-        id: &HandbackId,
-        found: HandbackId,
-        swarm: &SwarmId,
-    ) -> Result<HandbackMeta, KernelError> {
-        if found != *id {
-            return Err(self.damaged(swarm, "handback item"));
+    /// The metadata of record `id`, whose stored header names `place`.
+    fn meta_of(&self, id: &HandbackId, place: &Place) -> Result<HandbackMeta, KernelError> {
+        let meta = self.store.handback(&place.swarm, id)?;
+        let meta = meta.ok_or_else(|| self.missing("handback"))?;
+        if Place::of(&meta) != *place {
+            return Err(self.damaged(&place.swarm, "handback"));
         }
-        self.store
-            .handback(swarm, id)?
-            .ok_or_else(|| self.missing("handback"))
+        Ok(meta)
     }
 
     /// The stored header of record `id` and its metadata, whatever its Swarm.
@@ -570,7 +565,7 @@ impl<S: Store> Service<S> {
     ) -> Result<(HandbackHeaderWire, HandbackMeta), KernelError> {
         let header = self.header_bytes(id)?.ok_or_else(not_found)?;
         let header = complete(self.header_decoded(None, stored_header(&header))?)?;
-        let meta = self.meta_of(id, header.handback_id.0, &header.swarm_id.0)?;
+        let meta = self.meta_of(id, &Place::named_by(&header))?;
         Ok((header, meta))
     }
 
@@ -584,11 +579,11 @@ impl<S: Store> Service<S> {
         let Some(header) = self.header_bytes(id)? else {
             return Ok(None);
         };
-        let (found, named, revisions) = self.header_decoded(Some(swarm), stored_place(&header))?;
-        if named != *swarm {
+        let (place, revisions) = self.header_decoded(Some(swarm), stored_place(&header))?;
+        if place.swarm != *swarm {
             return Err(self.damaged(swarm, "handback item"));
         }
-        let meta = self.meta_of(id, found, swarm)?;
+        let meta = self.meta_of(id, &place)?;
         Ok(Some((revisions, meta)))
     }
 
