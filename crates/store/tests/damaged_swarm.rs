@@ -5836,7 +5836,7 @@ mod tests {
         use std::sync::Arc;
         use swarm_kernel_core::credential::TTL_MAX_MS;
         use swarm_kernel_core::ids::NodeId;
-        use swarm_kernel_core::traits::{NoFaults, PrincipalStore, StoreError};
+        use swarm_kernel_core::traits::{DamageStore as _, NoFaults, PrincipalStore, StoreError};
         use swarm_kernel_server::Service;
         use swarm_kernel_store::{OpenError, points};
         use swarm_kernel_testkit::fakes::{Failpoints, SeededRandom};
@@ -6149,7 +6149,7 @@ mod tests {
         #[test]
         fn a_policy_of_the_first_schema_version_is_as_hashed() {
             use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
-            use swarm_kernel_core::traits::{ControlStore as _, DamageStore as _};
+            use swarm_kernel_core::traits::ControlStore as _;
             use swarm_kernel_testkit::backend::DirGuard;
 
             for (n, damaged) in [false, true].into_iter().enumerate() {
@@ -6505,16 +6505,28 @@ mod tests {
                     }
                 }
             }
+            // A sound hard end excuses no later deadline.
+            let h = harness();
+            change(
+                &h,
+                &format!(
+                    "UPDATE deliveries SET expires_at = {}, hard_end = {last}
+                     WHERE swarm = '{BAD}' AND seq = 3",
+                    last + 1
+                ),
+            );
+            let dir = h.service.store().dir().unwrap();
+            let store = SqliteStore::open_to_serve(dir, Arc::new(NoFaults)).unwrap();
+            assert_eq!(store.take_damage().len(), 1);
         }
 
         /// The message counter of a Swarm stands at or above every number that it gave,
         /// wherever the number is kept.
         #[test]
         fn a_message_number_is_given_once() {
-            let gone = format!(
-                "DELETE FROM messages WHERE swarm = '{BAD}' AND seq = 5;
-                 DELETE FROM deliveries WHERE swarm = '{BAD}' AND seq = 5;"
-            );
+            let no_message = format!("DELETE FROM messages WHERE swarm = '{BAD}' AND seq = 5;");
+            let no_delivery = format!("DELETE FROM deliveries WHERE swarm = '{BAD}' AND seq = 5;");
+            let gone = format!("{no_message} {no_delivery}");
             let kept = format!(
                 "INSERT INTO idempotency (swarm, sender, key, fingerprint, node, seq, delivery_id,
                      admitted_at)
@@ -6527,6 +6539,9 @@ mod tests {
                 (low(4), false),
                 (format!("{gone} {}", low(4)), true),
                 (format!("{gone} {}", low(3)), false),
+                // Each of the two rows alone still tells the number.
+                (format!("{no_delivery} {}", low(4)), false),
+                (format!("{no_message} {}", low(4)), false),
                 (format!("{gone} {kept} {}", low(5)), true),
                 (format!("{gone} {kept} {}", low(4)), false),
                 (format!("DELETE FROM seqs WHERE swarm = '{BAD}'"), false),
@@ -6644,13 +6659,22 @@ mod tests {
             let h = h.restart().unwrap();
             assert!(!served(&h, BAD) && !served(&h, GOOD));
             // A revoked operator does not count, and neither does what is under it.
-            let mut h = two_operators();
-            h.service
-                .revoke_principal(&PrincipalRef::Operator(OP2.parse().unwrap()))
-                .unwrap();
-            change(&h, &grant(OP2));
-            let h = h.restart().unwrap();
-            assert!(served(&h, BAD) && served(&h, GOOD));
+            for who in [OP2, DRV2] {
+                let mut h = two_operators();
+                h.service
+                    .revoke_principal(&PrincipalRef::Operator(OP2.parse().unwrap()))
+                    .unwrap();
+                change(&h, &grant(who));
+                change(
+                    &h,
+                    &format!(
+                        "UPDATE principals SET revoked = 0, token_hash = randomblob(32)
+                         WHERE principal_id = '{DRV2}'"
+                    ),
+                );
+                let h = h.restart().unwrap();
+                assert!(served(&h, BAD) && served(&h, GOOD), "{who}");
+            }
         }
 
         /// Only a revocation takes the token away. A principal whose mark and token
@@ -6658,6 +6682,7 @@ mod tests {
         /// it.
         #[test]
         fn a_half_revoked_principal_is_damaged() {
+            use swarm_kernel_core::traits::WriteFence;
             use swarm_kernel_proto::preauth::TokenVerifier;
             use swarm_kernel_server::auth::{PrincipalVerifier, token_hash};
             let token = token_hash(&[7; 32]);
@@ -6702,6 +6727,21 @@ mod tests {
                         PrincipalRef::Driver(DRV.parse().unwrap())
                     };
                     let store = h.service.store_mut();
+                    // No write of its connections, nor of a driver under a damaged operator.
+                    for principal in [whose, PrincipalRef::Driver(DRV.parse().unwrap())] {
+                        store.set_write_fence(Some(WriteFence {
+                            principal,
+                            credential_epoch: Some(1),
+                        }));
+                        let audit = AuditEvent {
+                            kind: "test",
+                            detail: String::new(),
+                        };
+                        let cred = id("cred", GOOD, 3).parse().unwrap();
+                        let out = store.expire_credential(&cred, WallMs(NOW), audit);
+                        store.set_write_fence(None);
+                        assert_eq!(out, Err(StoreError::Revoked), "{set} {who} {principal}");
+                    }
                     assert_eq!(
                         store.rotate_principal(&whose, [5; 32], WallMs(NOW)),
                         Err(StoreError::Corrupt),
