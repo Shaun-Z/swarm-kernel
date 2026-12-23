@@ -2832,6 +2832,116 @@ mod tests {
         assert!(!h.service.is_served(&BAD.parse().unwrap()));
     }
 
+    /// A Swarm found by its natural key whose ID cannot be read: `corrupt_store`, no
+    /// mark, because the row says not whose it is, and one log line for the kind
+    /// (verifier-critical #528).
+    #[test]
+    fn an_unreadable_id_found_by_its_key_is_logged_once() {
+        let mut h = harness();
+        let db = raw(&h);
+        let sql = "SELECT locator, team_id FROM swarms WHERE swarm_id = ?1";
+        let (locator, team): (String, String) = db
+            .query_row(sql, [BAD], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap();
+        let sql = "UPDATE swarms SET swarm_id = 'x' WHERE swarm_id = ?1";
+        assert_eq!(db.execute(sql, [BAD]).unwrap(), 1);
+        let p = json!({"locator": locator, "team_id": team, "operation_id": "op"});
+        for access in [false, true] {
+            let c = caller_of(&h, "operator", access);
+            let (raw, notes, _) = answer(&mut h, &c, "swarm.register", &p);
+            assert!(raw.contains("corrupt_store"), "{raw}");
+            let line = "a stored swarm row is damaged and names no swarm; it is passed over";
+            let want: &[&str] = if access { &[] } else { &[line] };
+            assert_eq!(notes, want, "{access}");
+            assert!(h.service.is_served(&BAD.parse().unwrap()));
+            assert!(h.service.is_served(&GOOD.parse().unwrap()));
+        }
+    }
+
+    /// The end of carol's wait in each Swarm.
+    fn wait_ends(h: &H) -> Vec<(String, i64)> {
+        let db = raw(h);
+        let sql = "SELECT swarm_id, wait_end FROM availability ORDER BY swarm_id";
+        let mut stmt = db.prepare(sql).unwrap();
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        rows.map(Result::unwrap).collect()
+    }
+
+    const HOUR: u64 = 3_600_000;
+
+    /// The correction of waits after a clock step is the kernel's own work at start
+    /// (Lead #529): it is done before the first request, corrects the sound Swarm and
+    /// marks the damaged one. The first request, of an operator with neither Swarm,
+    /// writes and logs nothing about them.
+    #[test]
+    fn a_start_corrects_the_waits_before_the_first_request() {
+        let h = harness();
+        let db = raw(&h);
+        let bad = "UPDATE availability SET epoch = -1 WHERE swarm_id = ?1";
+        assert_eq!(db.execute(bad, [BAD]).unwrap(), 1);
+        db.execute("DELETE FROM grants", []).unwrap();
+        let stretched = i64::try_from(NOW + 60_000).unwrap();
+        assert!(wait_ends(&h).iter().all(|(_, end)| *end == stretched));
+        h.clock.set_wall(WallMs(NOW - HOUR));
+
+        let mut h = h.restart().unwrap();
+        let corrected = vec![
+            (BAD.to_owned(), stretched),
+            (GOOD.to_owned(), stretched - 3_600_000),
+        ];
+        assert_eq!(wait_ends(&h), corrected);
+        assert!(!h.service.is_served(&BAD.parse().unwrap()));
+        assert!(h.service.is_served(&GOOD.parse().unwrap()));
+        let notes = h.service.take_notes();
+        let start = format!("swarm {BAD}: a stored availability row is damaged");
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(notes.iter().all(|n| n.starts_with(&start)), "{notes:?}");
+
+        let mut c = caller_of(&h, "operator", false);
+        c.scopes.clear();
+        let before: i64 = db
+            .query_row("PRAGMA data_version", [], |r| r.get(0))
+            .unwrap();
+        for swarm in [BAD, GOOD] {
+            let p = json!({"swarm_id": swarm});
+            let (raw, notes, events) = answer(&mut h, &c, "swarm.status", &p);
+            assert!(raw.contains("not_found"), "{raw}");
+            assert_eq!((notes, events), (Vec::new(), 0));
+        }
+        let after: i64 = db
+            .query_row("PRAGMA data_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(after, before, "a request of a stranger wrote something");
+    }
+
+    /// A correction that could not be written at start is made by the timer pass and by
+    /// no request, not even one of a caller with the Swarm. The start goes on.
+    #[test]
+    fn the_timer_repeats_a_failed_correction_of_waits() {
+        use swarm_kernel_store::points;
+        for point in [points::AVAILABILITY, points::AVAILABILITY_COMMIT] {
+            let h = harness();
+            h.clock.set_wall(WallMs(NOW - HOUR));
+            // Both Swarms have one wait to correct.
+            h.faults.arm(point, 2);
+            let mut h = h.restart().unwrap();
+            let stretched = i64::try_from(NOW + 60_000).unwrap();
+            assert!(wait_ends(&h).iter().all(|(_, end)| *end == stretched));
+            for swarm in [BAD, GOOD] {
+                let p = json!({"swarm_id": swarm});
+                ok(&call(&mut h, "operator", "swarm.status", &p));
+                ok(&call(&mut h, "driver", "swarm.status", &p));
+            }
+            assert!(wait_ends(&h).iter().all(|(_, end)| *end == stretched));
+            h.tick().unwrap();
+            let corrected = stretched - 3_600_000;
+            assert!(
+                wait_ends(&h).iter().all(|(_, end)| *end == corrected),
+                "{point}"
+            );
+        }
+    }
+
     /// The other half of the rule: for a caller with access every one of these requests
     /// still meets damage of the Swarm, is refused, and marks it.
     #[test]

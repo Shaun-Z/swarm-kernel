@@ -263,7 +263,7 @@ pub struct Service<S: Store> {
     pub(crate) check_budget: crate::rate::Budget<crate::rate::CheckKey>,
     /// `unavailable` reports per (Swarm, member) (SPEC §14.15).
     pub(crate) report_budget: crate::rate::Budget<(SwarmId, MemberId)>,
-    /// The first timer pass checked the stored waits against the clock (SPEC §14.15).
+    /// The stored waits were checked against the clock since the start (SPEC §14.15).
     pub(crate) waits_checked: bool,
     /// Deliveries a committed lifecycle write stranded (SPEC §15.9): their
     /// `message.state` events go out with the reply or the timer pass.
@@ -551,14 +551,12 @@ impl<S: Store> Service<S> {
             Err(e) => return self.refused(e),
         }
         // Observe the clock once, so every write of this request carries its time.
-        let now = self.now();
+        self.now();
         let operation = operation_name(&params);
         // Every write of this request reads the principal again inside its own
         // transaction (Lead #275 D1): a revocation or rotation committed by another
         // process after the check above refuses it as at authentication, nothing of
-        // it is written, and the connection closes (SPEC §12.2). The correction of
-        // waits made on the request's behalf is written under the same fence (Lead
-        // #307); the tick makes it again for nobody.
+        // it is written, and the connection closes (SPEC §12.2).
         self.store.take_fence_tripped();
         self.store.set_write_fence(Some(WriteFence {
             principal: caller.principal,
@@ -566,7 +564,6 @@ impl<S: Store> Service<S> {
         }));
         let out = {
             let mut fenced = Fenced(self);
-            fenced.correct_waits(now);
             fenced.store.read_as(Some(Reader {
                 principal: caller.principal,
                 scopes: caller.scopes.clone(),
