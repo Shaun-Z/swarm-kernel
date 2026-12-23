@@ -17,7 +17,7 @@ use swarm_kernel_core::binding::{
 use swarm_kernel_core::delivery::{DeliveryState, LossReason};
 use swarm_kernel_core::error::{KernelError, Reason};
 use swarm_kernel_core::ids::{
-    Epoch, IntentId, MemberId, PoolId, ProposalId, ReplayKey, SessionId, SwarmId,
+    DeliveryId, Epoch, IntentId, MemberId, PoolId, ProposalId, ReplayKey, SessionId, SwarmId,
 };
 use swarm_kernel_core::lineage::{
     ADMISSION_DEADLINE_MS, ApprovedLaunch, DEFAULT_INTENT_BATCH, Intent, IntentKind, IntentLease,
@@ -939,6 +939,51 @@ impl<S: Store> Service<S> {
         Ok((result, events))
     }
 
+    /// Settles, inside `write`, the open deliveries to and from `ended` members (SPEC
+    /// §14.6 "Deliveries of a terminated member"): `queued` → `expired` (`uncertain`
+    /// with an unknown outcome), `dispatching` → `uncertain`. Returns how many of each
+    /// member were in either state.
+    fn settle_ended_deliveries(
+        &self,
+        write: &mut LifecycleWrite,
+        ended: &BTreeSet<&MemberId>,
+    ) -> Result<BTreeMap<MemberId, (u64, u64)>, KernelError> {
+        let mut counts: BTreeMap<MemberId, (u64, u64)> = BTreeMap::new();
+        if ended.is_empty() {
+            return Ok(counts);
+        }
+        // One delivery can join two ended members that are settled one after the other.
+        let settled: BTreeSet<DeliveryId> =
+            write.deliveries.iter().map(|w| w.delivery_id).collect();
+        let open = [DeliveryState::Queued, DeliveryState::Dispatching];
+        for d in self.store.deliveries_in(&write.swarm, &open)? {
+            if settled.contains(&d.delivery_id)
+                || !(ended.contains(&d.sender) || ended.contains(&d.recipient))
+            {
+                continue;
+            }
+            let note = audit(
+                "delivery.member_terminated",
+                format!("{} reason member_terminated", d.delivery_id),
+            );
+            let Some(w) = self.plan_loss(&d, LossReason::MemberTerminated, note)? else {
+                continue;
+            };
+            for member in [&d.sender, &d.recipient] {
+                if ended.contains(member) {
+                    let c = counts.entry(member.clone()).or_default();
+                    if d.status.state == DeliveryState::Queued {
+                        c.0 = c.0.saturating_add(1);
+                    } else {
+                        c.1 = c.1.saturating_add(1);
+                    }
+                }
+            }
+            write.deliveries.push(w);
+        }
+        Ok(counts)
+    }
+
     /// Terminates `targets` (deepest first) inside `write` (SPEC §14.6 rule 4,
     /// §14.7 revocation): lineage records, deliveries in both directions, open
     /// intents, archive intents for current sessions and the proposals of
@@ -962,33 +1007,7 @@ impl<S: Store> Service<S> {
         let swarm = write.swarm;
         write.raise_lineage()?;
         let set: BTreeSet<&MemberId> = targets.iter().map(|(id, _)| id).collect();
-        // Deliveries: queued → expired (uncertain with an unknown outcome),
-        // dispatching → uncertain.
-        let mut counts: BTreeMap<MemberId, (u64, u64)> = BTreeMap::new();
-        let open = [DeliveryState::Queued, DeliveryState::Dispatching];
-        for d in self.store.deliveries_in(&swarm, &open)? {
-            if !set.contains(&d.sender) && !set.contains(&d.recipient) {
-                continue;
-            }
-            let note = audit(
-                "delivery.member_terminated",
-                format!("{} reason member_terminated", d.delivery_id),
-            );
-            let Some(w) = self.plan_loss(&d, LossReason::MemberTerminated, note)? else {
-                continue;
-            };
-            for member in [&d.sender, &d.recipient] {
-                if set.contains(member) {
-                    let c = counts.entry(member.clone()).or_default();
-                    if d.status.state == DeliveryState::Queued {
-                        c.0 = c.0.saturating_add(1);
-                    } else {
-                        c.1 = c.1.saturating_add(1);
-                    }
-                }
-            }
-            write.deliveries.push(w);
-        }
+        let counts = self.settle_ended_deliveries(write, &set)?;
         // The targets' current sessions only, one point read each (P3-10b3).
         let sessions: Vec<SessionRecord> = self
             .current_sessions_of(&swarm, targets.iter().map(|(id, _)| id))?
@@ -1170,7 +1189,8 @@ impl<S: Store> Service<S> {
     /// The lineage rules of `policy.commit` on a `kernel` Swarm (SPEC §14.5, design
     /// §4.4): no generated members in the policy, and the non-terminated lineage
     /// descendants of removed configured members are terminated (`parent_removed`)
-    /// in the commit's transaction. Returns the write to commit with the policy, or
+    /// in the commit's transaction. The open deliveries of a removed member are settled
+    /// there too, as after a termination. Returns the write to commit with the policy, or
     /// `None` on other Swarms.
     pub(crate) fn kernel_policy_commit(
         &mut self,
@@ -1235,6 +1255,11 @@ impl<S: Store> Service<S> {
                 now,
                 false,
             )?;
+            // A later member with the ID of a removed one gets nothing that was sent to
+            // it or by it (SPEC §15.4 "Removal and termination").
+            let removed = members.policy.members().map(|m| &m.id);
+            let removed = removed.filter(|id| next.member(id).is_none()).collect();
+            self.settle_ended_deliveries(&mut write, &removed)?;
         }
         self.close_refused_proposals(&mut write, next)?;
         self.apply_plan(&mut write, members.as_ref(), next, p.into())?;
