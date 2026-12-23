@@ -736,6 +736,29 @@ pub fn lifecycle_unsettled(sessions: usize) -> crate::traits::AuditEvent {
 }
 
 impl LifecycleWrite {
+    /// Whether this write gives nobody anything: it ends sessions or members, or changes
+    /// nothing. Damage of others does not stop it (SPEC §15.11).
+    pub fn only_removes_power(&self) -> bool {
+        self.create.is_none()
+            && self.session.is_none()
+            && self.credential.is_none()
+            && self.launch.is_none()
+            && self.placement.is_none()
+            && self.spawn_history.is_empty()
+            && self
+                .lineage
+                .iter()
+                .all(|m| m.state == LineageState::Terminated)
+            && self
+                .proposals
+                .iter()
+                .all(|p| !matches!(p.state, ProposalState::Pending | ProposalState::Approved))
+            && self.intents.iter().all(|i| {
+                !i.intent.is_open()
+                    || matches!(i.intent.kind, IntentKind::Archive | IntentKind::Cleanup)
+            })
+    }
+
     pub fn new(swarm: SwarmId, at: WallMs, lineage_revision: u64) -> Self {
         Self {
             swarm,

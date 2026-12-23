@@ -1095,7 +1095,8 @@ impl LifecycleStore for SqliteStore {
     }
 
     fn commit_lifecycle(&mut self, write: LifecycleWrite) -> Result<(), StoreError> {
-        self.write(
+        let past_damage = write.only_removes_power();
+        let met_damage = self.write(
             points::LIFECYCLE,
             points::LIFECYCLE_COMMIT,
             Of::Swarm(
@@ -1104,9 +1105,13 @@ impl LifecycleStore for SqliteStore {
             ),
             |tx, faults| {
                 commit_in(tx, faults, &write)?;
-                crate::credential::settle_in(tx, &write.swarm, write.at)
+                crate::credential::settle_in(tx, &write.swarm, write.at, past_damage)
             },
-        )
+        )?;
+        if met_damage {
+            self.damaged(Some(write.swarm), "member, session, policy or credential");
+        }
+        Ok(())
     }
 
     fn prune_lifecycle(

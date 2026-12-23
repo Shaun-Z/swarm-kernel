@@ -151,8 +151,15 @@ fn stands_in(c: &Connection, cred: &Credential) -> Result<bool, StoreError> {
 /// the resulting state instead of being told what ended, so no caller can name too
 /// little; what still holds is left alone. A credential ends for good, so none ends
 /// because a row cannot be read or is not there: that fails the write ([`proven`],
-/// SPEC §15.11). `principal revoke` uses [`settle_revoked_in`] instead.
-pub(crate) fn settle_in(tx: &Connection, swarm: &SwarmId, at: WallMs) -> Result<(), StoreError> {
+/// SPEC §15.11). A write that does nothing but take power away (`past_damage`) goes on:
+/// such a credential stays live and refused, and the answer says that damage was met.
+/// `principal revoke` uses [`settle_revoked_in`] instead.
+pub(crate) fn settle_in(
+    tx: &Connection,
+    swarm: &SwarmId,
+    at: WallMs,
+    past_damage: bool,
+) -> Result<bool, StoreError> {
     // The first cause in the order of `EndCause` wins.
     settle_by(
         tx,
@@ -181,6 +188,7 @@ pub(crate) fn settle_in(tx: &Connection, swarm: &SwarmId, at: WallMs) -> Result<
                 WHERE c.swarm_id = ?1 AND c.state = 'live')
              WHERE cause IS NOT NULL"
         ),
+        past_damage,
     )
 }
 
@@ -274,17 +282,25 @@ const ISSUER_REVOKED: &str = concat!("WHEN NOT ", issuer_stored!(), " THEN 'issu
 const SESSION_ENDED: &str = concat!("WHEN NOT ", own_session_current!(), " THEN 'session_ended'");
 
 /// Marks the live credentials of `swarm` that `query` (row, `expires_at`, cause) selects.
-fn settle_by(tx: &Connection, swarm: &SwarmId, at: WallMs, query: &str) -> Result<(), StoreError> {
+/// The answer is whether it met a damaged row and went on (`past_damage`).
+fn settle_by(
+    tx: &Connection,
+    swarm: &SwarmId,
+    at: WallMs,
+    query: &str,
+    past_damage: bool,
+) -> Result<bool, StoreError> {
     let swarm_key = swarm.to_string();
     let any: bool = tx
         .query_row(
-            "SELECT EXISTS (SELECT 1 FROM credentials WHERE swarm_id = ?1 AND state = 'live')",
+            "SELECT EXISTS (SELECT 1 FROM credentials
+             WHERE swarm_id = ?1 AND state = 'live')",
             [&swarm_key],
             |r| r.get(0),
         )
         .map_err(|e| sql_err(&e))?;
     if !any {
-        return Ok(());
+        return Ok(false);
     }
     let mut stmt = tx.prepare(query).map_err(|e| sql_err(&e))?;
     let ended = stmt
@@ -293,59 +309,95 @@ fn settle_by(tx: &Connection, swarm: &SwarmId, at: WallMs, query: &str) -> Resul
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| sql_err(&e))?;
     drop(stmt);
-    let proven = proven(tx, swarm, ended)?;
-    mark_ended(tx, Some(swarm), at, proven)
-}
-
-/// The credentials of `ended` whose end the rows prove. The query compares stored
-/// values, and a damaged one compares like an end: a policy without members, a lineage
-/// state nobody knows, an epoch that is no longer the session's. Such a row of the Swarm
-/// fails the write. A principal belongs to no Swarm: a credential whose issuer cannot be
-/// read stays as it is, and every request refuses it. An issuer without a record counts
-/// as gone (SPEC §15.3).
-fn proven(tx: &Connection, swarm: &SwarmId, ended: Vec<Ended>) -> Result<Vec<Ended>, StoreError> {
+    let mut met_damage = false;
     let mut policy_read = false;
     let mut out = Vec::with_capacity(ended.len());
     for (row, expires_at, cause) in ended {
-        let (member, session, epoch, issuer): (String, String, i64, String) = tx
-            .query_row(
-                "SELECT member, session_id, epoch, issued_by FROM credentials WHERE rowid = ?1",
-                [row],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-            )
-            .map_err(|e| sql_err(&e))?;
-        match EndCause::parse(&cause).ok_or_else(corrupt)? {
-            EndCause::AuthorityLeft => {
-                let record = crate::authority::read(tx, swarm)?.ok_or_else(missing)?;
-                if record.is_kernel() {
-                    return Err(corrupt());
+        match proven(tx, swarm, (row, &cause), past_damage, &mut policy_read) {
+            Ok(true) => out.push((row, expires_at, cause)),
+            Ok(false) => {}
+            Err(e @ StoreError::Corrupt(_)) if past_damage => {
+                // A missing row is no damage.
+                met_damage |= !e.is_missing();
+                if session_ended_at(tx, row, at)? {
+                    out.push((row, expires_at, EndCause::SessionEnded.as_str().to_owned()));
                 }
             }
-            EndCause::IssuerRevoked => {
-                let issuer = parse_principal(&issuer)?;
-                match principal_in(tx, &issuer) {
-                    Ok(None) => {}
-                    Ok(Some(p)) if p.record.revoked => {}
-                    Ok(Some(_)) | Err(StoreError::Corrupt(_)) => continue,
-                    Err(e) => return Err(e),
-                }
-            }
-            EndCause::MemberEnded => {
-                if !policy_read {
-                    policy_reads(tx, swarm)?;
-                    policy_read = true;
-                }
-                crate::lifecycle::lineage_reads(tx, swarm, &member)?;
-                if own_session(tx, &session)?.member.as_str() != member {
-                    return Err(corrupt());
-                }
-            }
-            EndCause::SessionEnded => session_over(tx, swarm, &member, &session, epoch)?,
-            EndCause::Revoked => return Err(corrupt()),
+            Err(e) => return Err(e),
         }
-        out.push((row, expires_at, cause));
     }
-    Ok(out)
+    mark_ended(tx, Some(swarm), at, out)?;
+    Ok(met_damage)
+}
+
+/// Whether this write, at `at`, ended the session of the credential in `row`. That proves
+/// the end of the credential, whatever else cannot be read.
+fn session_ended_at(tx: &Connection, row: i64, at: WallMs) -> Result<bool, StoreError> {
+    tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM sessions AS s
+             WHERE s.ended_at = ?2
+               AND s.session_id = (SELECT session_id FROM credentials WHERE rowid = ?1))",
+        params![row, int(at.0)?],
+        |r| r.get(0),
+    )
+    .map_err(|e| sql_err(&e))
+}
+
+/// Whether the rows prove that the credential in `row` ended by `cause`. The query compares
+/// stored values, and a damaged one compares like an end: a policy without members, a
+/// lineage state nobody knows, an epoch that is no longer the session's. Such a row of the
+/// Swarm is an error. A principal belongs to no Swarm: a credential whose issuer cannot be
+/// read stays as it is, and every request refuses it. An issuer without a record counts
+/// as gone (SPEC §15.3).
+fn proven(
+    tx: &Connection,
+    swarm: &SwarmId,
+    (row, cause): (i64, &str),
+    past_damage: bool,
+    policy_read: &mut bool,
+) -> Result<bool, StoreError> {
+    let (member, session, epoch, issuer): (String, String, i64, String) = tx
+        .query_row(
+            "SELECT member, session_id, epoch, issued_by FROM credentials WHERE rowid = ?1",
+            [row],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .map_err(|e| sql_err(&e))?;
+    match EndCause::parse(cause).ok_or_else(corrupt)? {
+        EndCause::AuthorityLeft => {
+            let record = crate::authority::read(tx, swarm)?.ok_or_else(missing)?;
+            if record.is_kernel() {
+                return Err(corrupt());
+            }
+        }
+        EndCause::IssuerRevoked => {
+            let issuer = parse_principal(&issuer)?;
+            match principal_in(tx, &issuer) {
+                Ok(None) => {}
+                Ok(Some(p)) if p.record.revoked => {}
+                Ok(Some(_)) | Err(StoreError::Corrupt(_)) => return Ok(false),
+                Err(e) => return Err(e),
+            }
+        }
+        EndCause::MemberEnded => {
+            if !*policy_read {
+                policy_reads(tx, swarm)?;
+                *policy_read = true;
+            }
+            crate::lifecycle::lineage_reads(tx, swarm, &member)?;
+            match own_session(tx, &session) {
+                Ok(s) if s.member.as_str() == member => {}
+                Ok(_) => return Err(corrupt()),
+                // The member is over, whatever its session says: nobody may use the
+                // credential after a repair.
+                Err(StoreError::Corrupt(_)) if past_damage => {}
+                Err(e) => return Err(e),
+            }
+        }
+        EndCause::SessionEnded => session_over(tx, swarm, &member, &session, epoch)?,
+        EndCause::Revoked => return Err(corrupt()),
+    }
+    Ok(true)
 }
 
 fn policy_reads(c: &Connection, swarm: &SwarmId) -> Result<(), StoreError> {

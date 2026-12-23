@@ -391,6 +391,7 @@ impl SqliteStore {
         self.members_as_answered()?;
         self.spawns_as_admitted()?;
         self.launches_as_approved()?;
+        self.creates_as_approved()?;
         self.launches_as_bound()?;
         self.credentials_of_sessions(&swarms)?;
         self.message_numbers(&swarms)?;
@@ -1181,6 +1182,39 @@ impl SqliteStore {
                 && approved.get(&issued).is_some_and(|a| !a.contains(&launch))
             {
                 let swarm = issued.0.parse().map_err(|_| OpenError::Corrupt)?;
+                self.damaged(Some(swarm), "intent or proposal");
+            }
+            Ok(())
+        })
+    }
+
+    /// Records the Swarms with a `create` intent for another member than the one that was
+    /// approved. The approval copies the `replay_key` that the caller gave the proposal
+    /// into the intent, at the time of the decision.
+    fn creates_as_approved(&self) -> Result<(), OpenError> {
+        type Approval = (String, String, i64);
+        let of = |row: &rusqlite::Row<'_>| -> rusqlite::Result<(Approval, String)> {
+            Ok(((row.get(0)?, row.get(1)?, row.get(2)?), row.get(3)?))
+        };
+        // What does not read here was marked by `rows_as_read`.
+        let mut approved: BTreeMap<Approval, BTreeSet<String>> = BTreeMap::new();
+        let sql = "SELECT swarm_id, replay_key, decided_at, member_id
+                   FROM proposals NOT INDEXED WHERE state = 'approved'";
+        self.each(sql, |row| {
+            if let Ok((approval, member)) = of(row) {
+                approved.entry(approval).or_default().insert(member);
+            }
+            Ok(())
+        })?;
+        let sql = "SELECT swarm_id, replay_key, issued_at, member_id
+                   FROM intents NOT INDEXED WHERE kind = 'create' AND origin = 'approve'";
+        self.each(sql, |row| {
+            if let Ok((approval, member)) = of(row)
+                && approved
+                    .get(&approval)
+                    .is_some_and(|a| !a.contains(&member))
+            {
+                let swarm = approval.0.parse().map_err(|_| OpenError::Corrupt)?;
                 self.damaged(Some(swarm), "intent or proposal");
             }
             Ok(())

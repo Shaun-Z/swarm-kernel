@@ -8040,7 +8040,7 @@ mod tests {
             f["policy"]["roles"][0]["grants"] = json!([
                 {"capability": "team.message", "scope": "*"}, {"capability": "swarm.spawn"}]);
             f["policy"]["spawn_policy"] = json!({"auto_approve": true, "max_generated_members": 8,
-                "max_depth": 2, "allowed_providers": ["codex"],
+                "max_depth": 2, "allowed_providers": ["codex"], "out_of_policy": "propose",
                 "rate": {"window_minutes": 10, "max_spawns": 9}});
             let mut h = harness_of(&f);
             let p = reviewed(&h);
@@ -8175,6 +8175,56 @@ mod tests {
             // Nothing says what was approved once retention removed the proposal.
             let h = launched();
             change(&h, "DELETE FROM proposals WHERE state = 'approved'");
+            assert_eq!(restarted(h), (true, true));
+        }
+
+        /// Two members were approved and wait for their bind. The `create` of one names the
+        /// other: the second would run with the launch approved for the first (C8).
+        #[test]
+        fn c8_an_approved_member_is_the_one_that_is_created() {
+            let world = || {
+                let mut h = launched();
+                for (n, member) in [(1, "second"), (2, "third")] {
+                    let p = json!({"swarm_id": BAD,
+                        "parent": {"session_id": session(BAD, "lead"), "epoch": 1},
+                        "member_id": member, "grants": [], "request_digest": digest("aa"),
+                        "launch_digest": digest(&format!("b{n}")), "prompt_digest": digest("cc"),
+                        "replay_key": format!("rk-{member}"), "provider": "claude",
+                        "operation_id": format!("ask-{member}")});
+                    ok(&call(&mut h, "driver", "member.spawn", &p));
+                    let pending = h.service.store().pending_proposals(&BAD.parse().unwrap());
+                    let asked = pending.unwrap().remove(0);
+                    assert_eq!(asked.member_id.as_str(), member);
+                    let hex: String = asked
+                        .proposal_digest
+                        .iter()
+                        .map(|b| format!("{b:02x}"))
+                        .collect();
+                    let p = json!({"swarm_id": BAD, "proposal_id": asked.proposal_id.to_string(),
+                        "proposal_digest": format!("sha256:{hex}"),
+                        "operation_id": format!("approve-{member}")});
+                    approve(&mut h, "member.approve", &p, n + 1);
+                    ok(&call(&mut h, "operator", "member.approve", &p));
+                }
+                h
+            };
+            assert_eq!(restarted(world()), (true, true));
+            for (table, more) in [
+                ("intents", "AND kind = 'create'"),
+                ("proposals", "AND state = 'approved'"),
+            ] {
+                let sql = format!(
+                    "UPDATE {table} SET member_id = 'third' WHERE member_id = 'second' {more}"
+                );
+                found(world, &sql, "intent or proposal");
+            }
+            // Nothing says who was approved once retention removed the proposals.
+            let h = world();
+            change(&h, "DELETE FROM proposals WHERE state = 'approved'");
+            change(
+                &h,
+                "UPDATE intents SET member_id = 'third' WHERE member_id = 'second'",
+            );
             assert_eq!(restarted(h), (true, true));
         }
 
