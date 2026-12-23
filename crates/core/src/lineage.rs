@@ -736,10 +736,13 @@ pub fn lifecycle_unsettled(sessions: usize) -> crate::traits::AuditEvent {
 }
 
 impl LifecycleWrite {
-    /// Whether this write gives nobody anything: it ends sessions or members, or changes
-    /// nothing. Damage of others does not stop it (SPEC §15.11).
+    /// Whether this write ends sessions or members, or belongs to a request that found
+    /// nothing left to end, and gives nobody anything. Damage of others does not stop it
+    /// (SPEC §15.11).
     pub fn only_removes_power(&self) -> bool {
-        self.create.is_none()
+        let ends =
+            self.operation.is_some() || !self.ended_sessions.is_empty() || !self.lineage.is_empty();
+        ends && self.create.is_none()
             && self.session.is_none()
             && self.credential.is_none()
             && self.launch.is_none()
