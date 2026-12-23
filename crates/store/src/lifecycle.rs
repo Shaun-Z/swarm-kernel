@@ -1136,12 +1136,16 @@ impl LifecycleStore for SqliteStore {
                 "member, intent, session, delivery, policy or credential",
             ),
             |tx, faults| {
-                let removed = match &write.policy {
+                let mut over = match &write.policy {
                     Some(_) => crate::credential::configured(tx, &write.swarm)?,
                     None => BTreeSet::new(),
                 };
+                // The write itself ends these, whatever epoch their generation has.
+                let ended = write.lineage.iter();
+                let ended = ended.filter(|m| m.state == LineageState::Terminated);
+                over.extend(ended.map(|m| m.member_id.to_string()));
                 commit_in(tx, faults, &write)?;
-                crate::credential::settle_in(tx, &write.swarm, write.at, &removed, past_damage)
+                crate::credential::settle_in(tx, &write.swarm, write.at, &over, past_damage)
             },
         )?;
         if met_damage {

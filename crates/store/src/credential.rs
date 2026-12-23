@@ -155,7 +155,8 @@ fn stands_in(c: &Connection, cred: &Credential) -> Result<bool, StoreError> {
 /// because a row cannot be read or is not there: that fails the write ([`proven`],
 /// SPEC §15.11). A write that does nothing but take power away (`past_damage`) goes on:
 /// such a credential stays live and refused, and the answer says that damage was met.
-/// `before` are the [`configured`] members before this write, if it commits a policy.
+/// `before` are the members that this write can have ended itself: those whose generation it
+/// terminates, and the [`configured`] ones before it, if it commits a policy.
 /// `principal revoke` uses [`settle_revoked_in`] instead.
 pub(crate) fn settle_in(
     tx: &Connection,

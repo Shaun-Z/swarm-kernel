@@ -1120,8 +1120,9 @@ impl<S: Store> Service<S> {
             // End the generation's current session in this write (Lead #224 B2): its
             // bound deliveries strand here, and no later member with this ID inherits
             // it. Its binding stays readable, so the archive below still goes to the
-            // owner. Then archive it, unless an archive of it is already open.
-            if let Some(session) = sessions.iter().find(|s| s.member == *id && members.owns(s)) {
+            // owner. Then archive it, unless an archive of it is already open. An epoch that
+            // the generation does not cover is damage: the session ends all the same.
+            if let Some(session) = sessions.iter().find(|s| s.member == *id) {
                 self.end_session(write, session, SessionEndReason::Terminated, None, &mut seq)?;
                 let pin = pin(session);
                 // Nothing native exists behind a pull-only session (§15.4).
