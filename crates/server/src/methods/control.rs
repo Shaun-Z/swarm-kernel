@@ -52,10 +52,11 @@ impl<S: Store> Service<S> {
         }
         let locator = p.locator.as_str();
         let team = p.team_id.0.clone();
-        if let Some(existing) = self.store.swarm_by_key(locator, &team)? {
+        if let Some(existing) = self.store.swarm_id_by_key(locator, &team)? {
             // An existing swarm outside the caller's scopes is not revealed, and a
             // created one is never answered as registered.
-            self.registrable(caller, &existing.swarm_id)?;
+            self.registrable(caller, &existing)?;
+            let existing = self.store.swarm(&existing)?.ok_or_else(not_found)?;
             let result = to_object(&SwarmRegisterResult {
                 project_id: Str(existing.project_id),
                 swarm_id: Str(existing.swarm_id),
@@ -123,11 +124,9 @@ impl<S: Store> Service<S> {
         // the caller's scopes is not revealed.
         let locator = p.registration.locator.as_str();
         let team = p.registration.team_id.0.clone();
-        if let Some(existing) = self.store.swarm_by_key(locator, &team)? {
-            self.in_scope(caller, &existing.swarm_id)?;
-            return Err(KernelError::SwarmExists {
-                swarm: existing.swarm_id,
-            });
+        if let Some(existing) = self.store.swarm_id_by_key(locator, &team)? {
+            self.in_scope(caller, &existing)?;
+            return Err(KernelError::SwarmExists { swarm: existing });
         }
         // 2. The policy, as `policy.commit` validates it on a `kernel` Swarm.
         let next = p

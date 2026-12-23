@@ -34,7 +34,8 @@ use swarm_kernel_core::shadow::ShadowStore;
 use swarm_kernel_core::traits::{
     AuditEvent, AuthorityStore, Clock, ControlStore, DamageStore, DeliveryRecord, FaultInjector,
     LedgerStore, MessageStore, MonoMs, OperationKey, OperationRecord, OutboxStore, PrincipalStore,
-    RandomSource, ReliedSession, SessionRecord, StoreError, TransitionWrite, WallMs, WriteFence,
+    RandomSource, Reader, ReliedSession, SessionRecord, StoreError, TransitionWrite, WallMs,
+    WriteFence,
 };
 use swarm_kernel_proto::envelope::{Method, Params};
 use swarm_kernel_proto::handshake::Version;
@@ -53,14 +54,14 @@ pub(crate) fn holder_traits(d: &DeliveryRecord) -> DriverTraits {
     }
 }
 
-/// `delivery.available` pacing for one driver: when one was last sent, and whether
-/// work is pending in a `native` Swarm (every connection) or only in `kernel`
-/// Swarms (0.3 connections only).
-#[derive(Clone, Copy, Debug, Default)]
+/// `delivery.available` pacing for one driver: when one was last sent, and the Swarms
+/// with pending work. A `native` Swarm's work reaches every connection, a `kernel`
+/// Swarm's 0.3 connections only. Bounded by the Swarms with sessions of the driver.
+#[derive(Clone, Debug, Default)]
 struct Available {
     last: Option<MonoMs>,
-    native: bool,
-    kernel: bool,
+    native: BTreeSet<SwarmId>,
+    kernel: BTreeSet<SwarmId>,
 }
 
 /// Every store trait the service needs.
@@ -271,7 +272,7 @@ pub struct Service<S: Store> {
     pub(crate) damaged: crate::damage::Damaged,
 }
 
-/// Holds the service while a request's [`WriteFence`] is set, and clears the fence
+/// Holds the service while a request's [`WriteFence`] and [`Reader`] are set, and clears them
 /// when dropped, also when the request unwinds, so neither the tick nor any later
 /// write runs under a stale fence (Lead #307).
 struct Fenced<'a, S: Store>(&'a mut Service<S>);
@@ -292,6 +293,7 @@ impl<S: Store> std::ops::DerefMut for Fenced<'_, S> {
 impl<S: Store> Drop for Fenced<'_, S> {
     fn drop(&mut self) {
         self.0.store.set_write_fence(None);
+        self.0.store.read_as(None);
     }
 }
 
@@ -561,6 +563,10 @@ impl<S: Store> Service<S> {
         let out = {
             let mut fenced = Fenced(self);
             fenced.correct_waits(now);
+            fenced.store.read_as(Some(Reader {
+                principal: caller.principal,
+                scopes: caller.scopes.clone(),
+            }));
             fenced.gated(caller, method, params)
         };
         let mut reply = match out {
@@ -1257,9 +1263,9 @@ impl<S: Store> Service<S> {
         let kernel_only = self.event_floor(swarm) > Version::V0_1;
         let entry = self.available.entry(driver).or_default();
         if kernel_only {
-            entry.kernel = true;
+            entry.kernel.insert(*swarm);
         } else {
-            entry.native = true;
+            entry.native.insert(*swarm);
         }
     }
 
@@ -1270,17 +1276,20 @@ impl<S: Store> Service<S> {
         let interval = self.config.available_interval_ms;
         let mut events = Vec::new();
         for (driver, a) in &mut self.available {
+            // Nothing is sent for the work of a damaged Swarm (SPEC §15.11).
+            a.native.retain(|s| !self.damaged.contains(s));
+            a.kernel.retain(|s| !self.damaged.contains(s));
             let due = a.last.is_none_or(|l| now.0 >= l.0.saturating_add(interval));
-            if (a.native || a.kernel) && due {
+            if !(a.native.is_empty() && a.kernel.is_empty()) && due {
                 // Native work reaches every connection (a 0.3 lease returns the
                 // kernel work too); kernel-only work reaches 0.3 connections only.
-                let min_version = if a.native {
-                    Version::V0_1
-                } else {
+                let min_version = if a.native.is_empty() {
                     Version::V0_3
+                } else {
+                    Version::V0_1
                 };
-                a.native = false;
-                a.kernel = false;
+                a.native.clear();
+                a.kernel.clear();
                 a.last = Some(now);
                 events.push(Event::DeliveryAvailable {
                     driver: *driver,

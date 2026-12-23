@@ -492,6 +492,8 @@ impl swarm_kernel_core::traits::DamageStore for MemoryStore {
     fn leave_out(&mut self, swarms: &BTreeSet<SwarmId>) {
         self.left_out.clone_from(swarms);
     }
+
+    fn read_as(&mut self, _: Option<swarm_kernel_core::traits::Reader>) {}
 }
 
 impl LedgerStore for MemoryStore {
@@ -1406,17 +1408,13 @@ impl ControlStore for MemoryStore {
         Ok(self.read()?.swarms.values().cloned().collect())
     }
 
-    fn swarm_by_key(
-        &self,
-        locator: &str,
-        team: &TeamId,
-    ) -> Result<Option<SwarmRecord>, StoreError> {
+    fn swarm_id_by_key(&self, locator: &str, team: &TeamId) -> Result<Option<SwarmId>, StoreError> {
         Ok(self
             .read()?
             .swarms
             .values()
             .find(|s| s.locator == locator && s.team_id == *team)
-            .cloned())
+            .map(|s| s.swarm_id))
     }
 
     fn project_by_locator(&self, locator: &str) -> Result<Option<ProjectId>, StoreError> {

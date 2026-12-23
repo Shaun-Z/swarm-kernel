@@ -226,6 +226,19 @@ pub trait DamageStore {
     /// The lists over all Swarms and the retention passes leave out `swarms` from now
     /// on. The expiry of credentials keeps them: it only removes power.
     fn leave_out(&mut self, swarms: &BTreeSet<SwarmId>);
+
+    /// Whose request the reads serve until the next call; `None` for the kernel's own
+    /// work. To a reader without the Swarm of a damaged row, that row is a missing one:
+    /// the read finds nothing and records no damage (SPEC §15.11). Sound rows are read
+    /// as always, so a forgotten reader refuses and never gives access.
+    fn read_as(&mut self, reader: Option<Reader>);
+}
+
+/// The Swarms a request may touch: `scopes`, and the stored grants of `principal`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Reader {
+    pub principal: PrincipalRef,
+    pub scopes: BTreeSet<SwarmId>,
 }
 
 /// The append-only ledger of admitted messages (ADR 034151 §5).
@@ -574,9 +587,20 @@ pub trait ControlStore {
 
     fn swarm(&self, id: &SwarmId) -> Result<Option<SwarmRecord>, StoreError>;
     fn swarms(&self) -> Result<Vec<SwarmRecord>, StoreError>;
-    /// The swarm with natural key (`locator`, `team_id`) on this node.
-    fn swarm_by_key(&self, locator: &str, team: &TeamId)
-    -> Result<Option<SwarmRecord>, StoreError>;
+    /// The swarm with natural key (`locator`, `team_id`) on this node. Only its ID, so
+    /// that the caller's scope is checked before the rest of the record is read.
+    fn swarm_id_by_key(&self, locator: &str, team: &TeamId) -> Result<Option<SwarmId>, StoreError>;
+    /// The record of [`Self::swarm_id_by_key`].
+    fn swarm_by_key(
+        &self,
+        locator: &str,
+        team: &TeamId,
+    ) -> Result<Option<SwarmRecord>, StoreError> {
+        match self.swarm_id_by_key(locator, team)? {
+            Some(id) => self.swarm(&id),
+            None => Ok(None),
+        }
+    }
     /// The Project already registered for `locator` on this node.
     fn project_by_locator(&self, locator: &str) -> Result<Option<ProjectId>, StoreError>;
     /// Creates the swarm and grants it to `scope_to` (the registering principal) and,

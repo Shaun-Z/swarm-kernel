@@ -541,10 +541,13 @@ impl<S: Store> Service<S> {
         caller: &Caller,
         p: &swarm_kernel_proto::wire::SwarmRegisterParams,
     ) -> Result<(), KernelError> {
-        let Some(existing) = self.store.swarm_by_key(p.locator.as_str(), &p.team_id.0)? else {
+        let Some(existing) = self
+            .store
+            .swarm_id_by_key(p.locator.as_str(), &p.team_id.0)?
+        else {
             return Ok(());
         };
-        match self.registrable(caller, &existing.swarm_id) {
+        match self.registrable(caller, &existing) {
             Err(KernelError::NotFound) => Ok(()),
             other => other,
         }
