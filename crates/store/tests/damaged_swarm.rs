@@ -8335,6 +8335,8 @@ mod tests {
                 "UPDATE meta SET key = 'x' WHERE key = 'node_id'",
                 "DELETE FROM meta",
                 "INSERT INTO meta (key, value) VALUES ('x', 'y')",
+                // The unknown key is read before the known one.
+                "INSERT INTO meta (rowid, key, value) VALUES (0, 'x', 'y')",
                 "UPDATE counters SET name = 'admission_ordex' WHERE name = 'admission_order'",
                 "UPDATE counters SET name = 'lease_ordex' WHERE name = 'lease_order'",
                 "DELETE FROM counters WHERE name = 'admission_order'",
