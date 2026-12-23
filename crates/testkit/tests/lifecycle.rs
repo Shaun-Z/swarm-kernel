@@ -5,12 +5,15 @@
 #[cfg(test)]
 mod tests {
     use serde_json::{Value, json};
-    use swarm_kernel_core::lineage::{LaunchDigests, Proposal, ProposalState, SpawnReason};
+    use swarm_kernel_core::lineage::{
+        IntentUpsert, LaunchDigests, LifecycleWrite, Proposal, ProposalState, SpawnReason,
+    };
     use swarm_kernel_core::traits::WallMs;
     use swarm_kernel_proto::text::Digest;
     use swarm_kernel_store::SqliteStore;
+    use swarm_kernel_testkit::backend::FixtureStore;
     use swarm_kernel_testkit::store::MemoryStore;
-    use swarm_kernel_testkit::vectors::{Vector, Verdict, run_with};
+    use swarm_kernel_testkit::vectors::{Vector, Verdict, authority_harness, run_with};
 
     const SWARM: &str = "swarm_0123456789ABCDEFGHJKMNPQRS";
     const NODE: &str = "node_0123456789ABCDEFGHJKMNPQRS";
@@ -871,6 +874,57 @@ mod tests {
                 "authority": {SWARM: {"lineage_revision": 0}}
             }),
         );
+    }
+
+    /// Retention never removes the newest launch of a member before an older one, also
+    /// when the clock went back between the two: the rest would name an old launch as the
+    /// last one (SPEC §15.11).
+    #[test]
+    fn retention_removes_the_older_bound_launch_first() {
+        fn check<S: FixtureStore>() {
+            let second = "int_1123456789ABCDEFGHJKMNPQRS";
+            let intent = |id: &str, key: &str| {
+                json!({"intent_id": id, "kind": "reset", "member_id": "alice", "origin": "apply",
+                    "replay_key": key, "state": "done", "launch_digest": d("bb"),
+                    "prompt_digest": d("cc"), "expected_session": {"session_id": ALICE, "epoch": 1}})
+            };
+            let mut f = fixture();
+            f["intents"] = json!([intent(INTENT, "rk-1"), intent(second, "rk-2")]);
+            // When each was settled, what the pass removes, how many at most, and what stays.
+            for (first, last, before, max, stays) in [
+                (0, 0, 1, 9, vec![]),
+                (0, 0, 1, 1, vec![second]),
+                (0, 5, 1, 9, vec![second]),
+                (5, 0, 1, 9, vec![INTENT, second]),
+                (5, 0, 6, 9, vec![]),
+            ] {
+                let mut h = authority_harness::<S>(&f).unwrap();
+                let swarm = SWARM.parse().unwrap();
+                let store = h.service.store_mut();
+                let revision = store.authority(&swarm).unwrap().unwrap().lineage_revision;
+                let mut w = LifecycleWrite::new(swarm, WallMs(NOW), revision);
+                for (id, at) in [(INTENT, first), (second, last)] {
+                    let stored = store.intent(&id.parse().unwrap()).unwrap().unwrap();
+                    let mut i = stored.clone();
+                    i.settled_at = Some(WallMs(NOW + at));
+                    w.intents.push(IntentUpsert {
+                        intent: i,
+                        expected: Some((stored.state, stored.lease_epoch)),
+                    });
+                }
+                store.commit_lifecycle(w).unwrap();
+                store
+                    .prune_lifecycle(WallMs(NOW + before), WallMs(0), max)
+                    .unwrap();
+                let left: Vec<&str> = [INTENT, second]
+                    .into_iter()
+                    .filter(|id| store.intent(&id.parse().unwrap()).unwrap().is_some())
+                    .collect();
+                assert_eq!(left, stays, "{first} {last} {before} {max}");
+            }
+        }
+        check::<MemoryStore>();
+        check::<SqliteStore>();
     }
 
     /// The approval boundary of the depth cap: a child at depth 16 is admitted, one

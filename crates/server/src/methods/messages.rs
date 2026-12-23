@@ -1,5 +1,7 @@
 //! `message.send`, `message.get`, `message.list` (SPEC §7.1, ADR 034151 §7).
 
+use std::collections::BTreeSet;
+
 use swarm_kernel_core::authz::{Action, Decision, DenyReason, authorize_with_ceiling};
 use swarm_kernel_core::availability::Deadline;
 use swarm_kernel_core::error::KernelError;
@@ -7,7 +9,7 @@ use swarm_kernel_core::fingerprint::{SendFields, send_fingerprint};
 use swarm_kernel_core::ids::{DeliveryId, MemberId, SwarmId};
 use swarm_kernel_core::policy::Grant;
 use swarm_kernel_core::traits::{
-    Admission, AdmitOutcome, PrincipalRef, StoreError, StoredMessage, WallMs,
+    Admission, AdmitOutcome, AdmittedOnce, PrincipalRef, StoreError, StoredMessage, WallMs,
 };
 use swarm_kernel_proto::credential::SessionMessageSendParams;
 use swarm_kernel_proto::text::Str;
@@ -32,6 +34,31 @@ use crate::content::{SenderAuth, StoredContent, record};
 use crate::cursor;
 use crate::members::Members;
 use crate::service::{Live, Service, Store, invalid, not_found, to_object};
+
+/// Whether an unsettled message says what its fingerprint was made of.
+fn as_admitted(a: &AdmittedOnce) -> bool {
+    let (Ok(to), Ok(c)) = (
+        a.recipient.parse::<MemberId>(),
+        StoredContent::decode(&a.content),
+    ) else {
+        return false;
+    };
+    let reply_to = c.reply_to.map(MessageIdWire::to_core);
+    // A reply that no longer names a message.
+    if reply_to == Some(None) {
+        return false;
+    }
+    let now = send_fingerprint(&SendFields {
+        to: &to,
+        thread_id: &c.thread_id.0,
+        thread_title: c.thread_title.as_ref().map(|t| t.as_str()),
+        reply_to: reply_to.flatten().as_ref(),
+        summary: c.summary.as_str(),
+        tag: c.tag.map(|t| t.as_str()),
+        body: c.body.as_str(),
+    });
+    a.same_sender && a.fingerprint == now.0
+}
 
 /// Who reads: an operator sees every message of its swarms; a member sees what it
 /// sent or received (ADR 034151 §7). A session credential sees what its member sent,
@@ -99,6 +126,25 @@ pub(crate) fn send_decision(
 }
 
 impl<S: Store> Service<S> {
+    /// Marks the Swarms with an unsettled message that is not the one its sender
+    /// admitted (SPEC §15.11): its sender, its recipient or its content was changed.
+    /// Nothing compares a message again before it is leased or shown, so a check that
+    /// fails is an error of the start.
+    pub(crate) fn check_messages(&mut self) -> Result<(), KernelError> {
+        let mut changed = BTreeSet::new();
+        let read = self.store.admissions_at_start(&mut |a| {
+            if !as_admitted(&a) {
+                changed.insert(a.swarm);
+            }
+        });
+        for swarm in &changed {
+            // Recorded here and marked below.
+            let _ = self.decoded(swarm, "message, delivery or idempotency", Err::<(), ()>(()));
+        }
+        self.contain_damage();
+        read.map_err(KernelError::from)
+    }
+
     pub(crate) fn message_send(&mut self, caller: &Caller, p: MessageSendParams) -> Outcome {
         let swarm = p.swarm_id.0;
         self.in_scope(caller, &swarm)?;

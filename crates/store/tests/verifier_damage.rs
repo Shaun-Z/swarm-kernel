@@ -390,6 +390,10 @@ mod tests {
 
     fn unrelated(r: &mut Restored, sql: &str) -> Vec<String> {
         let mut bad = Vec::new();
+        // What works after a start without the revocation: a start alone marks the Swarm of
+        // a broken value (SPEC §15.11).
+        let control = r.restart_as(false).then(|| r.w().ask("after"));
+        assert!(r.damage(sql));
         let (live, before) = (r.live(), r.w().ask("before"));
         let own = format!(
             "SELECT CAST(rowid AS TEXT) FROM sound.principals WHERE principal_id = '{IDLE}'"
@@ -402,15 +406,24 @@ mod tests {
             return bad;
         }
         let left = r.live();
-        if !r.restart_as(false) {
-            return bad;
-        }
-        let after = r.w().ask("after");
         for (i, (member, was)) in before.iter().enumerate() {
             let id = r.w().agents[i].1.credential_id().unwrap().to_string();
             if was.iter().any(Result::is_ok) && live.contains(&id) && !left.contains(&id) {
                 bad.push(format!("{member}'s credential worked and was ended"));
             }
+        }
+        let started = r.restart_as(false);
+        if started != control.is_some() {
+            bad.push(format!(
+                "a start after it: {started}, without it: {}",
+                !started
+            ));
+        }
+        let (true, Some(control)) = (started, control) else {
+            return bad;
+        };
+        let after = r.w().ask("after");
+        for (i, (member, was)) in control.iter().enumerate() {
             if was
                 .iter()
                 .zip(&after[i].1)
@@ -422,8 +435,8 @@ mod tests {
         bad
     }
 
-    /// Whatever a revocation marks as ended was refused before it, and what worked before
-    /// works after it: one damaged value anywhere in the ledger.
+    /// Whatever a revocation marks as ended was refused before it, and what works after a
+    /// start without it works after a start with it: one damaged value anywhere in the ledger.
     #[test]
     fn an_unrelated_revocation_ends_nothing_that_worked() {
         let ran = sweep(None, unrelated);

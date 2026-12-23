@@ -561,9 +561,8 @@ impl<S: Store> Engine<S> {
         }
     }
 
-    /// The kernel's own work before the first request.
-    fn start(&mut self) {
-        self.service.start();
+    /// Logs what the start of the service met.
+    fn note_start(&mut self) {
         for note in self.service.take_notes() {
             self.log.warn(&format!("start: {note}"));
         }
@@ -648,7 +647,7 @@ fn run_engine<S: Store>(mut engine: Engine<S>, rx: mpsc::Receiver<ToService>) ->
     let mut last_tick = Instant::now();
     let mut deadline: Option<Instant> = None;
     let global = engine.global.clone();
-    engine.start();
+    engine.note_start();
     loop {
         let wait = engine
             .limits
@@ -760,16 +759,18 @@ fn shadow_full(
 
 /// Serves `listener` until `shutdown` completes, then drains (SPEC §12.1 order: the
 /// caller removes `discovery.json` before triggering `shutdown`). Accepts only peers
-/// whose user ID is `owner_uid`.
+/// whose user ID is `owner_uid`. A caller that announces the kernel before this calls
+/// [`Service::start`] first; it runs here when it did not.
 pub async fn serve<S: Store + Send + 'static>(
     listener: UnixListener,
-    service: Service<S>,
+    mut service: Service<S>,
     hello: KernelHello,
     limits: Limits,
     owner_uid: u32,
     shutdown: impl std::future::Future<Output = ()>,
     log: Arc<dyn Log>,
 ) -> Result<Report<S>, KernelError> {
+    service.start()?;
     let global = Arc::new(Global {
         queued: AtomicUsize::new(0),
         shadow_queued: AtomicUsize::new(0),
@@ -1356,7 +1357,7 @@ mod tests {
         use swarm_kernel_core::ids::{KernelInstanceId, NodeId};
         use swarm_kernel_core::traits::WallMs;
         use swarm_kernel_server::auth::{revoke_principal, rotate_principal};
-        use swarm_kernel_testkit::fakes::SeededRandom;
+        use swarm_kernel_testkit::fakes::{Failpoints, ManualClock, SeededRandom};
         use swarm_kernel_testkit::harness::{Harness, SWARM};
         use swarm_kernel_testkit::store::MemoryStore;
 
@@ -1585,6 +1586,38 @@ mod tests {
             assert!(!lines.iter().any(|l| l.contains("secret")), "{lines:?}");
         }
 
+        /// A service whose start fails takes no connection (SPEC §15.11).
+        #[test]
+        fn a_service_that_cannot_start_serves_nobody() {
+            let faults = Arc::new(Failpoints::new());
+            let store = MemoryStore::new(faults.clone());
+            let kit = Kit::new();
+            let service = Service::new(
+                store,
+                Arc::new(ManualClock::new(swarm_kernel_core::traits::WallMs(1))),
+                Arc::new(SeededRandom::new(1)),
+                faults.clone(),
+                *kit.engine.service.config(),
+            )
+            .unwrap();
+            faults.arm("store.read", 1);
+            let path = std::env::temp_dir().join(format!("skt-start-{}", std::process::id()));
+            let _ = std::fs::remove_file(&path);
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let served = runtime.block_on(async {
+                let listener = UnixListener::bind(&path).unwrap();
+                let forever = std::future::pending();
+                let log = Arc::new(crate::NoLog);
+                let limits = Limits::default();
+                serve(listener, service, kit.engine.hello, limits, 0, forever, log).await
+            });
+            let _ = std::fs::remove_file(&path);
+            assert!(served.is_err());
+        }
+
         /// The service thread corrects a wait that the clock stretched before it takes
         /// the first message: here it ends at once, with no request and no timer pass.
         #[test]
@@ -1622,6 +1655,7 @@ mod tests {
                 .unwrap();
             let (tx, rx) = mpsc::channel();
             drop(tx);
+            kit.engine.service.start().unwrap();
             let report = run_engine(kit.engine, rx);
             let store = report.service.store();
             let stored = store

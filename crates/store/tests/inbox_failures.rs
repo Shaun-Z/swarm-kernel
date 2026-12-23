@@ -268,7 +268,7 @@ mod tests {
         meddle(
             &h,
             1,
-            "UPDATE deliveries SET state = 'failed', lease_open = 0 WHERE seq = 2",
+            "UPDATE deliveries SET state = 'failed', terminal_at = 1, lease_open = 0 WHERE seq = 2",
         );
         assert_eq!(inbox(&mut h, &who), [1]);
         assert_eq!(state(&h, 2).0, DeliveryState::Failed);
@@ -290,7 +290,7 @@ mod tests {
             let who = bob(&mut h);
             (h, who)
         };
-        let next = "UPDATE deliveries SET state = 'failed'
+        let next = "UPDATE deliveries SET state = 'failed', terminal_at = 1
             WHERE seq = (SELECT min(seq) FROM deliveries WHERE state = 'queued')";
         let (mut h, who) = six();
         meddle(&h, 3, next);
@@ -339,7 +339,7 @@ mod tests {
         f["config"] = json!({"max_frame": 16_384});
         let mut h = harness(&f);
         let who = bob(&mut h);
-        let next = "UPDATE deliveries SET state = 'failed' WHERE seq = 2";
+        let next = "UPDATE deliveries SET state = 'failed', terminal_at = 1 WHERE seq = 2";
         meddle(&h, 1, next);
         let p = serde_json::from_value(json!({})).unwrap();
         let who = who.at("0.4".parse().unwrap());

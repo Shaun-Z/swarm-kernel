@@ -29,8 +29,8 @@ use swarm_kernel_core::ids::{
 };
 use swarm_kernel_core::ids::{DriverId, HandbackId, IntentId, ProposalId};
 use swarm_kernel_core::lineage::{
-    ApprovedLaunch, Intent, IntentFilter, LifecycleStore, LifecycleWrite, LineageMember,
-    LineageState, Proposal, ProposalState, SpawnHistoryRow,
+    ApprovedLaunch, Intent, IntentFilter, IntentKind, IntentState, LifecycleStore, LifecycleWrite,
+    LineageMember, LineageState, Proposal, ProposalState, SpawnHistoryRow,
 };
 use swarm_kernel_core::operator::{
     Attempts, Grant, GrantId, GrantKind, OperatorStore, PassphraseRecord,
@@ -668,6 +668,14 @@ impl LedgerStore for MemoryStore {
 }
 
 impl MessageStore for MemoryStore {
+    /// Nothing in memory is damaged from outside, but the read can fail.
+    fn admissions_at_start(
+        &self,
+        _each: &mut dyn FnMut(swarm_kernel_core::traits::AdmittedOnce),
+    ) -> Result<(), StoreError> {
+        Ok(self.faults.check(swarm_kernel_store::points::READ)?)
+    }
+
     fn admitted_at(&self, id: &MessageId) -> Result<Option<WallMs>, StoreError> {
         Ok(self.read()?.messages.get(id).map(|(_, at, _)| *at))
     }
@@ -1063,7 +1071,18 @@ impl AuthorityStore for MemoryStore {
             .map(|h| h.meta.clone()))
     }
 
-    /// In ID order: no caller may rely on the order of the list.
+    /// Nothing in memory is damaged from outside.
+    fn drains_at_start(&self) -> Result<Vec<swarm_kernel_core::traits::DrainAtStart>, StoreError> {
+        Ok(Vec::new())
+    }
+
+    /// Nothing in memory is damaged from outside.
+    fn handbacks_at_start(
+        &self,
+    ) -> Result<Vec<swarm_kernel_core::authority::HandbackMeta>, StoreError> {
+        Ok(Vec::new())
+    }
+
     fn handbacks_of(&self, swarm: &SwarmId) -> Result<Vec<HandbackId>, StoreError> {
         Ok(self
             .read()?
@@ -2422,6 +2441,13 @@ impl LifecycleStore for MemoryStore {
         Ok(self.counted(out))
     }
 
+    fn proposals_at_start(&self) -> Result<Vec<Proposal>, StoreError> {
+        let t = self.read()?;
+        let pending = t.proposals.values();
+        let pending = pending.filter(|p| p.state == ProposalState::Pending);
+        Ok(pending.cloned().collect())
+    }
+
     fn proposals_page(
         &self,
         swarm: &SwarmId,
@@ -2587,15 +2613,37 @@ impl LifecycleStore for MemoryStore {
                 t.proposals.remove(&k);
                 removed = removed.saturating_add(1);
             }
-            let intents: Vec<_> = t
+            let due = |i: &Intent| i.settled_at.is_some_and(|at| at < before);
+            let bound = |i: &Intent| {
+                i.state == IntentState::Done
+                    && matches!(i.kind, IntentKind::Create | IntentKind::Reset)
+            };
+            // The newest bound launch of a member stays as long as an older one does.
+            let older_stays = |i: &Intent| {
+                bound(i)
+                    && t.intents.values().any(|o| {
+                        bound(o)
+                            && !due(o)
+                            && o.seq < i.seq
+                            && (o.swarm, &o.member, o.generation)
+                                == (i.swarm, &i.member, i.generation)
+                    })
+            };
+            let mut intents: Vec<_> = t
                 .intents
                 .iter()
                 .filter(|(_, i)| {
                     !left_out.contains(&i.swarm)
                         && i.state.is_terminal()
-                        && i.settled_at.is_some_and(|at| at < before)
+                        && due(i)
+                        && !older_stays(i)
                 })
-                .map(|(k, _)| *k)
+                .map(|(k, i)| (i.seq, *k))
+                .collect();
+            intents.sort_unstable();
+            let intents: Vec<_> = intents
+                .into_iter()
+                .map(|(_, k)| k)
                 .take(max.saturating_sub(removed))
                 .collect();
             for k in intents {

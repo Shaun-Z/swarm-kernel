@@ -266,7 +266,7 @@ mod tests {
         meddle(
             &h,
             1,
-            "UPDATE deliveries SET state = 'failed', lease_open = 0 WHERE seq = 2",
+            "UPDATE deliveries SET state = 'failed', terminal_at = 1, lease_open = 0 WHERE seq = 2",
         );
         let answers = ack(&mut h, &who, &[1, 2, 3]);
         assert_eq!(answers, ["consumed", "closed", "closed"]);

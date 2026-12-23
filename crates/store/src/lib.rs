@@ -43,6 +43,7 @@ mod lifecycle;
 mod operator;
 mod schema;
 mod shadow;
+mod start;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -63,11 +64,11 @@ use swarm_kernel_core::ids::{
 use swarm_kernel_core::lineage::lifecycle_unsettled;
 use swarm_kernel_core::operator::{Auth, GrantId};
 use swarm_kernel_core::traits::{
-    Admission, AdmitOutcome, AuditEvent, ControlStore, DeliveryRecord, ExposeWrite, FaultInjector,
-    LEFT_PRINCIPALS_LISTED, LedgerStore, MessageStore, ORPHANED_SWARMS_LISTED, OperationKey,
-    OperationRecord, OutboxStore, PolicyRecord, PrincipalRecord, PrincipalRef, PrincipalStore,
-    PruneReport, Revocation, SessionEnded, SessionKey, SessionRecord, StoreError, StoredMessage,
-    SwarmRecord, TransitionWrite, WallMs,
+    Admission, AdmitOutcome, AdmittedOnce, AuditEvent, ControlStore, DeliveryRecord, ExposeWrite,
+    FaultInjector, LEFT_PRINCIPALS_LISTED, LedgerStore, MessageStore, ORPHANED_SWARMS_LISTED,
+    OperationKey, OperationRecord, OutboxStore, PolicyRecord, PrincipalRecord, PrincipalRef,
+    PrincipalStore, PruneReport, Revocation, SessionEnded, SessionKey, SessionRecord, StoreError,
+    StoredMessage, SwarmRecord, TransitionWrite, WallMs,
 };
 
 use codec::{Row, corrupt, int, parse, principal, sql_err, uint};
@@ -277,6 +278,9 @@ pub enum OpenError {
     Corrupt,
     /// SQLite or the file system refused; no details are exposed.
     Unavailable,
+    /// The `audit` table has a row number after which no more can follow, so no write
+    /// would succeed ([`SqliteStore::open_to_serve`]).
+    AuditNumbers,
 }
 
 impl std::fmt::Display for OpenError {
@@ -292,6 +296,9 @@ impl std::fmt::Display for OpenError {
             ),
             OpenError::Corrupt => f.write_str("the database failed an integrity check"),
             OpenError::Unavailable => f.write_str("the database could not be opened"),
+            OpenError::AuditNumbers => f.write_str(
+                "a row number of the audit table is damaged: after it nothing more can be written",
+            ),
         }
     }
 }
@@ -331,6 +338,13 @@ pub struct SqliteStore {
     left_out: String,
     /// Whose request the reads serve ([`DamageStore::read_as`]).
     reader: Option<swarm_kernel_core::traits::Reader>,
+    /// Log lines of the check of a serving start.
+    start_notes: Vec<String>,
+    /// The Swarms whose authority a test wrote, see [`Self::seed_switches`].
+    #[cfg(feature = "test-fixtures")]
+    seeded: BTreeSet<SwarmId>,
+    /// This open upgraded a ledger from before kernels stored their identity.
+    before_identities: bool,
 }
 
 impl std::fmt::Debug for SqliteStore {
@@ -469,6 +483,24 @@ impl SqliteStore {
         faults: Arc<dyn FaultInjector>,
         migrate: bool,
     ) -> Result<Self, OpenError> {
+        let store = Self::unchecked(dir, faults, migrate)?;
+        store.integrity()?;
+        Ok(store)
+    }
+
+    /// As [`Self::open`], for a kernel that will serve: a broken value stops only what
+    /// rests on it (SPEC §15.11). See `start.rs`.
+    pub fn open_to_serve(dir: &Path, faults: Arc<dyn FaultInjector>) -> Result<Self, OpenError> {
+        let mut store = Self::unchecked(dir, faults, true)?;
+        store.check_to_serve()?;
+        Ok(store)
+    }
+
+    fn unchecked(
+        dir: &Path,
+        faults: Arc<dyn FaultInjector>,
+        migrate: bool,
+    ) -> Result<Self, OpenError> {
         check_directory(dir)?;
         let path = dir.join(DB_FILE);
         check_files(&path)?;
@@ -486,10 +518,14 @@ impl SqliteStore {
             damage: Default::default(),
             left_out: "[]".to_owned(),
             reader: None,
+            start_notes: Vec::new(),
+            #[cfg(feature = "test-fixtures")]
+            seeded: BTreeSet::new(),
+            before_identities: false,
         };
         store.configure()?;
+        store.before_identities = store.schema_version()? == 1;
         store.migrate(migrate)?;
-        store.integrity()?;
         Ok(store)
     }
 
@@ -526,6 +562,10 @@ impl SqliteStore {
             damage: Default::default(),
             left_out: "[]".to_owned(),
             reader: None,
+            start_notes: Vec::new(),
+            #[cfg(feature = "test-fixtures")]
+            seeded: BTreeSet::new(),
+            before_identities: false,
         };
         store
             .conn
@@ -914,7 +954,7 @@ fn query_deliveries(
     sql_tail: &str,
     args: &[&dyn rusqlite::ToSql],
 ) -> Result<Vec<DeliveryRecord>, StoreError> {
-    let sql = format!("SELECT {DELIVERY_COLUMNS} FROM deliveries {sql_tail}");
+    let sql = format!("SELECT {DELIVERY_COLUMNS}, terminal_at FROM deliveries {sql_tail}");
     let mut stmt = c.prepare(&sql).map_err(|e| sql_err(&e))?;
     let rows = stmt
         .query_map(args, |r| Ok(Row::delivery(r)))
@@ -1333,6 +1373,10 @@ fn within_limits(tx: &Connection, a: &Admission) -> Result<bool, StoreError> {
 }
 
 impl MessageStore for SqliteStore {
+    fn admissions_at_start(&self, each: &mut dyn FnMut(AdmittedOnce)) -> Result<(), StoreError> {
+        self.open_admissions(each)
+    }
+
     fn admitted_at(&self, id: &MessageId) -> Result<Option<WallMs>, StoreError> {
         self.read_for(&id.swarm, "message", |c| {
             c.query_row(
@@ -1431,7 +1475,7 @@ impl OutboxStore for SqliteStore {
         self.read(|c| {
             let mut stmt = c
                 .prepare(&format!(
-                    "SELECT {DELIVERY_COLUMNS} FROM deliveries
+                    "SELECT {DELIVERY_COLUMNS}, terminal_at FROM deliveries
                      WHERE (state IN ('queued', 'dispatching')
                             OR (state = 'uncertain' AND stranded = 1))
                        AND expires_at <= ?1 AND {}
@@ -2621,6 +2665,10 @@ fn principal_from(c: &Connection, row: PrincipalRow) -> Result<FoundPrincipal, S
             .transpose()?,
         revoked,
     };
+    // A revocation takes the token hash away, and nothing else does.
+    if record.revoked == record.token_hash.is_some() {
+        return Err(corrupt());
+    }
     Ok(FoundPrincipal {
         record,
         unreadable_grant,
@@ -2632,16 +2680,18 @@ fn principal_from(c: &Connection, row: PrincipalRow) -> Result<FoundPrincipal, S
 /// record. The one rule for authentication, every request, every write, every event and
 /// every credential the principal issued. A record whose operator is gone is refused
 /// while that lasts; nothing marks it as ended, so a repair brings it back (Lead #423).
+/// Only a revocation takes the token hash away, so a record without one is not live
+/// whatever its mark says (SPEC §15.11).
 pub(crate) fn principal_live_in(
     c: &Connection,
     who: &PrincipalRef,
 ) -> Result<Option<bool>, StoreError> {
     c.query_row(
-        "SELECT p.revoked = 0 AND p.kind = ?2 AND CASE ?2
+        "SELECT p.revoked = 0 AND p.token_hash IS NOT NULL AND p.kind = ?2 AND CASE ?2
              WHEN 'operator' THEN p.operator IS NULL
              ELSE EXISTS (SELECT 1 FROM principals AS o
                 WHERE o.principal_id = p.operator AND o.kind = 'operator'
-                  AND o.operator IS NULL AND o.revoked = 0) END
+                  AND o.operator IS NULL AND o.revoked = 0 AND o.token_hash IS NOT NULL) END
          FROM principals AS p WHERE p.principal_id = ?1",
         params![principal(who), who.kind()],
         |r| r.get(0),
@@ -2881,6 +2931,8 @@ impl PrincipalStore for SqliteStore {
         at: WallMs,
     ) -> Result<Option<u64>, StoreError> {
         self.write(points::PRINCIPAL, points::PRINCIPAL_COMMIT, |tx, _| {
+            // A new token would bring a revoked principal back whose mark is damaged.
+            principal_in(tx, id)?;
             let changed = tx
                 .execute(
                     "UPDATE principals SET epoch = epoch + 1, token_hash = ?2
@@ -2942,7 +2994,7 @@ impl PrincipalStore for SqliteStore {
                 let changed = tx
                     .execute(
                         "UPDATE principals SET epoch = epoch + 1, revoked = 1, token_hash = NULL
-                         WHERE principal_id = ?1 AND revoked <> 1",
+                         WHERE principal_id = ?1 AND (revoked <> 1 OR token_hash IS NOT NULL)",
                         [target],
                     )
                     // Only a damaged epoch breaks a constraint here: not a conflict
@@ -3018,7 +3070,21 @@ impl PrincipalStore for SqliteStore {
     }
 
     fn node_id(&mut self, fresh: NodeId) -> Result<NodeId, StoreError> {
+        let before_identities = self.before_identities;
         self.write(points::PRINCIPAL, points::PRINCIPAL_COMMIT, |tx, _| {
+            // Only a kernel with an identity takes a Swarm. One that is gone was damaged,
+            // and a new one would give every later message another origin.
+            let lost: bool = tx
+                .query_row(
+                    "SELECT EXISTS (SELECT 1 FROM swarms)
+                       AND NOT EXISTS (SELECT 1 FROM meta WHERE key = 'node_id')",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(|e| sql_err(&e))?;
+            if lost && !before_identities {
+                return Err(corrupt());
+            }
             tx.execute(
                 "INSERT OR IGNORE INTO meta (key, value) VALUES ('node_id', ?1)",
                 [fresh.to_string()],
