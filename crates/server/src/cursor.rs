@@ -15,6 +15,7 @@ use swarm_kernel_core::ids::{MessageId, NodeId, Seq, SwarmId};
 use swarm_kernel_core::traits::PrincipalRef;
 use swarm_kernel_proto::authority::SwarmListParams;
 use swarm_kernel_proto::b64;
+use swarm_kernel_proto::inbox::MessageInboxParams;
 use swarm_kernel_proto::text::Cursor;
 use swarm_kernel_proto::wire::MessageListParams;
 
@@ -45,6 +46,17 @@ pub fn tag(principal: &PrincipalRef, params: &MessageListParams) -> Result<[u8; 
     let mut unbound = params.clone();
     unbound.cursor = None;
     bound_tag(b"swarm-kernel/list-cursor/2", principal, &unbound)
+}
+
+/// The tag binding a `message.inbox` cursor, of the same layout, to its credential and
+/// params.
+pub fn inbox_tag(
+    principal: &PrincipalRef,
+    params: &MessageInboxParams,
+) -> Result<[u8; 8], KernelError> {
+    let mut unbound = params.clone();
+    unbound.cursor = None;
+    bound_tag(b"swarm-kernel/inbox-cursor/1", principal, &unbound)
 }
 
 pub fn encode(tag: [u8; 8], last: &MessageId) -> Result<Cursor, KernelError> {

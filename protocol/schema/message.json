@@ -52,6 +52,10 @@
             },
             "expires_at_ms": {
               "$ref": "urn:swarm-kernel:0.1:common#/$defs/timestamp_ms"
+            },
+            "stranded": {
+              "description": "Present when the delivery is stranded (SPEC §15.9).",
+              "const": true
             }
           },
           "required": [

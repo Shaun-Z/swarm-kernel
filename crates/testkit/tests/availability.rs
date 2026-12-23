@@ -1286,6 +1286,8 @@ mod tests {
 
     /// `delivery.available` announces work that can be leased: not for a member that is
     /// out or whose probe is open, but when the wait, the probe or the record ends.
+    /// `inbox.available` is sent all the same: a member may read its inbox while pushes
+    /// to it are held back.
     #[test]
     fn delivery_available_is_sent_only_for_messages_that_can_be_leased() {
         let send = |name: &str, key: &str| {
@@ -1319,7 +1321,7 @@ mod tests {
             json!({"step_expectations": [
                 leased("flush", &[D1]),
                 {"name": "out", "events": []},
-                {"name": "sent_while_out", "events": ["message.state"]},
+                {"name": "sent_while_out", "events": ["message.state", "inbox.available"]},
                 {"name": "idle_while_out", "events": []},
                 // D1 still runs, so its pair has no eligible message; the hint is
                 // only a hint and says that the member may be served again.

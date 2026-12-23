@@ -1250,7 +1250,7 @@
               "$ref": "urn:swarm-kernel:0.1:common#/$defs/delivery_state"
             },
             "after": {
-              "$ref": "urn:swarm-kernel:0.1:common#/$defs/delivery_state"
+              "$ref": "urn:swarm-kernel:0.1:common#/$defs/delivery_state_v0_4"
             }
           },
           "required": [
@@ -2068,7 +2068,7 @@
         "state": {
           "anyOf": [
             {
-              "$ref": "urn:swarm-kernel:0.1:common#/$defs/delivery_state"
+              "$ref": "urn:swarm-kernel:0.1:common#/$defs/delivery_state_v0_4"
             },
             {
               "$ref": "urn:swarm-kernel:0.3:lifecycle#/$defs/intent_state"
@@ -2110,7 +2110,7 @@
                 "$ref": "urn:swarm-kernel:0.1:common#/$defs/delivery_state"
               },
               "state": {
-                "$ref": "urn:swarm-kernel:0.1:common#/$defs/delivery_state"
+                "$ref": "urn:swarm-kernel:0.1:common#/$defs/delivery_state_v0_4"
               }
             },
             "not": {

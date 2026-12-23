@@ -716,7 +716,7 @@ fn events_are_tagged_by_the_swarms_authority() {
     run(
         json!({"fixture": fixture(), "steps": [send_on("native", None)]}),
         json!({"step_expectations": [{"name": "native",
-            "event_versions": ["message.state 0.1", "delivery.available 0.1"]}]}),
+            "event_versions": ["message.state 0.1", "delivery.available 0.1", "inbox.available"]}]}),
     );
     run(
         json!({"fixture": with(fixture(), "authority", kernel(1)), "steps": [
@@ -724,7 +724,7 @@ fn events_are_tagged_by_the_swarms_authority() {
             send_on("kernel", Some("w"))
         ]}),
         json!({"step_expectations": [{"name": "kernel",
-            "event_versions": ["message.state 0.3", "delivery.available 0.3"]}]}),
+            "event_versions": ["message.state 0.3", "delivery.available 0.3", "inbox.available"]}]}),
     );
 }
 
@@ -732,7 +732,8 @@ fn events_are_tagged_by_the_swarms_authority() {
 /// covers work in a `native` Swarm reaches every version (tag 0.1), one that covers
 /// only `kernel` work reaches 0.3 connections only. Here `driver_a` serves the
 /// `kernel` Swarm and a `native` one (OTHER), where binding a session raises a
-/// native hint.
+/// native hint. `inbox.available` has its own pace, one per interval and member: the
+/// message of `k2` is announced with that of `k3`.
 #[test]
 fn delivery_available_tags_follow_the_pending_work() {
     let mut f = with(fixture(), "authority", kernel(1));
@@ -757,11 +758,14 @@ fn delivery_available_tags_follow_the_pending_work() {
                 "method": "message.send", "params": send_on("k4", None)["params"]}
         ]}),
         json!({"step_expectations": [
-            {"name": "k1", "event_versions": ["message.state 0.3", "delivery.available 0.3"]},
+            {"name": "k1", "event_versions":
+                ["message.state 0.3", "delivery.available 0.3", "inbox.available"]},
             {"name": "k2", "event_versions": ["message.state 0.3"]},
-            {"name": "k3", "event_versions": ["message.state 0.3", "delivery.available 0.3"]},
+            {"name": "k3", "event_versions":
+                ["message.state 0.3", "delivery.available 0.3", "inbox.available"]},
             {"name": "bind", "event_versions": []},
-            {"name": "k4", "event_versions": ["message.state 0.3", "delivery.available 0.1"]}
+            {"name": "k4", "event_versions":
+                ["message.state 0.3", "delivery.available 0.1", "inbox.available"]}
         ]}),
     );
 }

@@ -864,6 +864,7 @@ fn check_step(w: &Value, r: &Response, results: &BTreeMap<String, Map<String, Va
                     Event::DeliveryAvailable { .. } => "delivery.available",
                     Event::LifecycleAvailable { .. } => "lifecycle.available",
                     Event::MessageState { .. } => "message.state",
+                    Event::InboxAvailable { .. } => "inbox.available",
                 })
             })
             .collect();
@@ -881,6 +882,7 @@ fn check_step(w: &Value, r: &Response, results: &BTreeMap<String, Map<String, Va
                         format!("delivery.available {min_version}")
                     }
                     Event::LifecycleAvailable { .. } => "lifecycle.available".to_owned(),
+                    Event::InboxAvailable { .. } => "inbox.available".to_owned(),
                     Event::MessageState { min_version, .. } => {
                         format!("message.state {min_version}")
                     }

@@ -863,9 +863,14 @@ mod tests {
         let intent = branch("intent");
         for b in [&message, &intent] {
             assert_eq!(b["if"]["required"], json!(["kind"]));
-            let then = &b["then"]["properties"];
-            assert_eq!(then["state_at_begin"], then["state"]);
         }
+        let at_begin = &intent["then"]["properties"]["state_at_begin"];
+        assert_eq!(at_begin, &intent["then"]["properties"]["state"]);
+        // The recipient can acknowledge a message during the drain; a consumed one is not
+        // in a manifest that begins (SPEC §15.9).
+        let mut both = enum_of(&message["then"]["properties"]["state_at_begin"]);
+        both.push("consumed".to_owned());
+        assert_eq!(both, enum_of(&message["then"]["properties"]["state"]));
         let delivery_states = enum_of(&message["then"]["properties"]["state"]);
         let intent_states = enum_of(&intent["then"]["properties"]["state"]);
         // Cross-kind negatives.
@@ -880,15 +885,10 @@ mod tests {
         for s in IntentState::ALL {
             assert!(intent_states.contains(&s.as_str().to_owned()), "{s:?}");
         }
-        // `consumed` joins the schema with `message.ack`, the only thing that produces
-        // it (H1-5).
         for s in DeliveryState::ALL {
             let text = serde_json::to_value(StateWire::from(s)).unwrap();
-            assert_eq!(
-                delivery_states.contains(&text.as_str().unwrap().to_owned()),
-                s != DeliveryState::Consumed,
-                "{s:?}"
-            );
+            let text = text.as_str().unwrap().to_owned();
+            assert!(delivery_states.contains(&text), "{s:?}");
         }
     }
 }

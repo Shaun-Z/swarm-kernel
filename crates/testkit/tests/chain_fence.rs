@@ -445,6 +445,38 @@ mod tests {
         assert_eq!(ok(&unrelated)["results"][0]["result"], "consumed");
     }
 
+    /// The same for `message.inbox`: she is not shown what kid may no longer send.
+    #[test]
+    fn a_listing_rests_on_the_senders_ancestors() {
+        let c = Case {
+            point: points::APPLY,
+            prepare: |h| {
+                let d = driver(h);
+                ok(&h.call_at(&d, Version::V0_3, "message.send", &send(Some(KID))));
+                session(h, ALICE)
+            },
+            method: "message.inbox",
+            params: json!({}),
+        };
+        let (before, first) = run(&c, DRV_B, When::Before);
+        let (between, second) = run(&c, DRV_B, When::Between);
+        for r in [&first, &second] {
+            assert_eq!(ok(r)["items"], json!([]), "{r:?}");
+        }
+        for h in [&before, &between] {
+            let expired = h
+                .service
+                .store()
+                .deliveries_in(&h.swarm, &[DeliveryState::Expired])
+                .expect("read");
+            assert_eq!(expired.len(), 1);
+            assert!(!expired[0].exposed);
+        }
+        assert_eq!(stored(&before), stored(&between));
+        let (_, unrelated) = run(&c, DRV_C, When::Between);
+        assert_eq!(ok(&unrelated)["items"].as_array().map(Vec::len), Some(1));
+    }
+
     /// Lead #420: a lease that leaves a message out owes its driver one new hint. When
     /// a single read after the refused write fails, the driver still gets exactly one:
     /// with the answer, or from a tick.

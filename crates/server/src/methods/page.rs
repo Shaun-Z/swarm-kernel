@@ -32,6 +32,7 @@ pub(crate) fn encoded_len<T: Serialize>(value: &T) -> Result<usize, KernelError>
 /// The room left for items on one page.
 #[derive(Debug)]
 pub(super) struct PageBudget {
+    around: usize,
     used: usize,
     max_frame: usize,
     empty: bool,
@@ -41,11 +42,18 @@ impl PageBudget {
     /// `around` is the result without items, with a `next_cursor` as long as the one
     /// that may follow: everything around the items is counted first.
     pub fn new<T: Serialize>(around: &T, max_frame: usize) -> Result<Self, KernelError> {
+        let around = encoded_len(around)?.saturating_add(RESPONSE_OVERHEAD);
         Ok(Self {
-            used: encoded_len(around)?.saturating_add(RESPONSE_OVERHEAD),
+            around,
+            used: around,
             max_frame,
             empty: true,
         })
+    }
+
+    /// Whether an item of `len` encoded bytes fits on a page of its own.
+    pub fn fits_alone(&self, len: usize) -> bool {
+        self.around.saturating_add(len).saturating_add(1) <= self.max_frame
     }
 
     /// Whether an item of `len` encoded bytes goes on this page, counting it if so.
@@ -149,6 +157,43 @@ mod tests {
             println!("{name}: {longest} of {reserve} bytes");
             assert!(longest <= reserve, "{name}: {longest} of {reserve} bytes");
         }
+    }
+
+    /// `message.send` admits what fits a lease (SPEC §15.9). The fields that an inbox puts
+    /// around the same record are fewer.
+    #[test]
+    fn what_fits_a_lease_fits_an_inbox() {
+        use swarm_kernel_proto::inbox::MessageInboxResult;
+
+        let max = swarm_kernel_core::ids::MAX_SAFE_INTEGER;
+        let result: MessageInboxResult = serde_json::from_value(json!({
+            "items": [{"message": {
+                    "message_id": {"swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
+                        "origin_node": "node_0123456789ABCDEFGHJKMNPQRS", "origin_seq": 1},
+                    "from_member_id": "a", "to_member_id": "b", "thread_id": "t",
+                    "summary": "s", "body": "b", "admitted_at_ms": 1,
+                    "delivery": {"delivery_id": "dlv_0123456789ABCDEFGHJKMNPQRS",
+                        "state": "dispatching", "outcome_unknown": false,
+                        "expires_at_ms": 1},
+                    "sender_auth": "session",
+                    "credential_id": "cred_0123456789ABCDEFGHJKMNPQRS"},
+                "delivery_state": "dispatching", "expires_at_ms": max}],
+            "next_cursor": "A".repeat(43),
+            "as_of": {"mode_revision": max, "policy_revision": max, "lineage_revision": max,
+                "placement_revision": max, "driver_epoch": max, "read_at_ms": max}}))
+        .unwrap();
+        // Counted with the shortest record in it, which is more than the text around it.
+        let whole = encoded_len(&result).unwrap();
+        println!("{whole} bytes");
+        assert!(whole <= super::super::messages::LEASE_WRAPPER);
+
+        // The cursor and the envelope have their own reserve.
+        let mut empty = result;
+        empty.items.clear();
+        let longest = encoded_len(&empty).unwrap().saturating_add(ENVELOPE);
+        empty.next_cursor = None;
+        let counted = encoded_len(&empty).unwrap();
+        assert!(longest <= counted.saturating_add(RESPONSE_OVERHEAD));
     }
 
     /// A window record with every field at its longest.

@@ -35,6 +35,8 @@ impl Version {
     pub const V0_2: Version = Version { major: 0, minor: 2 };
     /// 0.2 plus operator grants, offline downgrade and kernel-primary (SPEC §14).
     pub const V0_3: Version = Version { major: 0, minor: 3 };
+    /// The harness-neutral protocol (SPEC §15). Not offered yet.
+    pub const V0_4: Version = Version { major: 0, minor: 4 };
 }
 
 fn parse_component(text: &str) -> Option<u16> {

@@ -1029,6 +1029,56 @@ mod tests {
         assert!(!h.service.is_served(&swarm));
     }
 
+    /// Content that a member or the operator reads (Lead #479).
+    #[test]
+    fn unreadable_content_marks_its_swarm_for_every_reader() {
+        let reads = |swarm: &str| {
+            let node = swarm_kernel_testkit::harness::NODE;
+            let message = json!({"swarm_id": swarm, "origin_node": node, "origin_seq": 4});
+            [
+                ("message.list", json!({"swarm_id": swarm})),
+                ("message.get", json!({"message_id": message})),
+            ]
+        };
+        for (n, (method, _)) in reads(BAD).iter().enumerate() {
+            let mut h = harness();
+            let sql = format!("UPDATE messages SET content = x'7b' WHERE swarm = '{BAD}'");
+            raw(&h).execute(&sql, []).unwrap();
+            let (_, p) = &reads(BAD)[n];
+            assert_eq!(
+                call(&mut h, "operator", method, p).code(),
+                Some("corrupt_store")
+            );
+            assert!(!h.service.is_served(&BAD.parse().unwrap()), "{method}");
+            for (method, p) in reads(GOOD) {
+                ok(&call(&mut h, "operator", method, &p));
+            }
+            // One line, without the content.
+            let mut h = h.restart().unwrap();
+            let mut notes = Vec::new();
+            for _ in 0..2 {
+                notes.extend(reply(&mut h, "operator", method, p).notes);
+            }
+            assert_eq!(notes.len(), 1, "{method} {notes:?}");
+            assert!(notes[0].contains("message") && !notes[0].contains('{'));
+        }
+    }
+
+    /// The same for a member's own inbox.
+    #[test]
+    fn unreadable_content_in_an_inbox_marks_its_swarm() {
+        let mut h = harness();
+        let sql = format!("UPDATE messages SET content = x'7b' WHERE swarm = '{BAD}'");
+        raw(&h).execute(&sql, []).unwrap();
+        let mut agent = Caller::session(id("cred", BAD, 3).parse().unwrap(), BAD.parse().unwrap())
+            .on(ConnectionId(9));
+        agent.credential_epoch = Some(1);
+        let r = h.call_at(&agent, "0.4".parse().unwrap(), "message.inbox", &json!({}));
+        assert_eq!(r.code(), Some("corrupt_store"));
+        assert!(!h.service.is_served(&BAD.parse().unwrap()));
+        assert!(h.service.is_served(&GOOD.parse().unwrap()));
+    }
+
     /// The mark is in memory: a restart serves the Swarm again, until the row is met.
     #[test]
     fn a_restart_serves_the_swarm_again_until_the_row_is_met() {
@@ -1253,6 +1303,13 @@ mod tests {
 
     /// What the kernel logs for a call that succeeds.
     fn logged(h: &mut H, who: &str, method: &str, p: &Value) -> Vec<String> {
+        let reply = reply(h, who, method, p);
+        assert!(reply.result.is_ok(), "{:?}", reply.result);
+        reply.notes
+    }
+
+    /// The reply with its log lines.
+    fn reply(h: &mut H, who: &str, method: &str, p: &Value) -> swarm_kernel_server::Reply {
         use swarm_kernel_server::conn::{Connection, Step};
         use swarm_kernel_testkit::{fakes::SeededRandom, harness::NoTokens};
         let v = "0.4".parse().unwrap();
@@ -1267,9 +1324,7 @@ mod tests {
         let Step::Execute { method, params, .. } = step else {
             panic!("not executed");
         };
-        let reply = h.service.handle(&c, method, params);
-        assert!(reply.result.is_ok(), "{:?}", reply.result);
-        reply.notes
+        h.service.handle(&c, method, params)
     }
 
     /// B3 of the verifier (#459): a principal with one unreadable grant still logs in and
@@ -1973,7 +2028,7 @@ mod tests {
                 h.call_at(&caller, version.parse().unwrap(), "message.send", &p)
             };
             // The first message is announced at once, the others wait for the interval.
-            for (n, swarm) in [GOOD].iter().chain(busy).enumerate() {
+            for (n, swarm) in [GOOD].iter().chain(busy).chain(busy).enumerate() {
                 ok(&send(&mut h, swarm, format!("k{n}")));
             }
             if damaged {
@@ -1983,15 +2038,22 @@ mod tests {
                 assert!(!h.service.is_served(&BAD.parse().unwrap()));
             }
             h.clock.advance(5_000);
-            let hints: Vec<String> = h
-                .tick()
-                .unwrap()
-                .iter()
-                .filter_map(|e| match e {
-                    Event::DeliveryAvailable { min_version, .. } => Some(min_version.to_string()),
-                    _ => None,
-                })
-                .collect();
+            let events = h.tick().unwrap();
+            // Every Swarm's own member has a hint for its inbox (SPEC §15.9).
+            let mut inboxes: Vec<String> = Vec::new();
+            let mut hints: Vec<String> = Vec::new();
+            for e in &events {
+                match e {
+                    Event::DeliveryAvailable { min_version, .. } => {
+                        hints.push(min_version.to_string());
+                    }
+                    Event::InboxAvailable { swarm, .. } => inboxes.push(swarm.to_string()),
+                    _ => {}
+                }
+            }
+            let served = |s: &&&str| !(damaged && **s == BAD);
+            let waiting: Vec<&str> = busy.iter().filter(served).copied().collect();
+            assert_eq!(inboxes, waiting, "{busy:?} damaged {damaged}");
             let want: Vec<String> = want.into_iter().map(str::to_owned).collect();
             assert_eq!(hints, want, "{busy:?} damaged {damaged} native {native}");
         }
@@ -2313,13 +2375,14 @@ mod tests {
     }
 
     /// Methods whose params name no stored row: nothing of another Swarm is asked for.
-    const NO_ROW: [&str; 9] = [
+    const NO_ROW: [&str; 10] = [
         "hello",
         "auth",
         "session.info",
         "swarm.list",
         "operation.lookup",
         "driver.lease",
+        "message.inbox",
         // Their Swarm is new, or found by its natural key: see
         // `a_natural_key_of_a_damaged_swarm_reveals_nothing`.
         "swarm.create",
@@ -3358,6 +3421,7 @@ mod tests {
                     "message.ack",
                     json!({"message_ids": [message(2), message(4)]}),
                 ),
+                ("session", "message.inbox", json!({})),
                 ("operator", "message.get", json!({"message_id": message(1)})),
                 (
                     "operator",

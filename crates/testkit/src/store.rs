@@ -37,10 +37,10 @@ use swarm_kernel_core::operator::{
 };
 use swarm_kernel_core::traits::{
     Admission, AdmitOutcome, AttachWrite, AuditEvent, AuthorityStore, ControlStore, DeliveryRecord,
-    FaultInjector, LedgerStore, MessageStore, NoFaults, ORPHANED_SWARMS_LISTED, OperationKey,
-    OperationRecord, OutboxStore, PolicyRecord, PrincipalRecord, PrincipalRef, PrincipalStore,
-    PruneReport, QueueLimits, Revocation, SessionKey, SessionRecord, StoreError, StoredMessage,
-    SwarmRecord, TransitionWrite, WallMs,
+    ExposeWrite, FaultInjector, LedgerStore, MessageStore, NoFaults, ORPHANED_SWARMS_LISTED,
+    OperationKey, OperationRecord, OutboxStore, PolicyRecord, PrincipalRecord, PrincipalRef,
+    PrincipalStore, PruneReport, QueueLimits, Revocation, SessionKey, SessionRecord, StoreError,
+    StoredMessage, SwarmRecord, TransitionWrite, WallMs,
 };
 
 mod shadow;
@@ -771,6 +771,85 @@ impl OutboxStore for MemoryStore {
             .filter(|((s, r, _), _)| s == swarm && r == recipient)
             .map(|((_, _, sender), order)| (sender.clone(), *order))
             .collect())
+    }
+
+    fn inbox(
+        &self,
+        swarm: &SwarmId,
+        member: &MemberId,
+        after: Option<&MessageId>,
+        max: usize,
+    ) -> Result<Vec<StoredMessage>, StoreError> {
+        let t = self.read()?;
+        let start = after.and_then(|a| {
+            let same_node = |d: &&DeliveryRecord| {
+                d.message_id.swarm == *swarm
+                    && d.message_id.origin_node == a.origin_node
+                    && d.message_id.origin_seq <= a.origin_seq
+            };
+            let last = t.deliveries.values().filter(same_node);
+            last.max_by_key(|d| d.message_id.origin_seq)
+                .map(|d| d.admission_order)
+        });
+        let listed = [
+            DeliveryState::Queued,
+            DeliveryState::Dispatching,
+            DeliveryState::HandedOff,
+            DeliveryState::Uncertain,
+        ];
+        let found: Vec<DeliveryRecord> = t
+            .admitted
+            .iter()
+            .filter_map(|id| t.deliveries.get(id))
+            .filter(|d| {
+                d.message_id.swarm == *swarm
+                    && d.recipient == *member
+                    && listed.contains(&d.status.state)
+                    && d.admission_order > start.unwrap_or(0)
+            })
+            .take(max)
+            .cloned()
+            .collect();
+        self.counted(found)
+            .into_iter()
+            .map(|delivery| {
+                let (_, admitted_at, content) = t
+                    .messages
+                    .get(&delivery.message_id)
+                    .ok_or(StoreError::Unavailable)?;
+                Ok(StoredMessage {
+                    delivery,
+                    admitted_at: *admitted_at,
+                    content: content.clone(),
+                })
+            })
+            .collect()
+    }
+
+    fn expose(
+        &mut self,
+        exposed: &[ExposeWrite],
+        settled: &[TransitionWrite],
+    ) -> Result<(), StoreError> {
+        self.write(points::APPLY, |t| {
+            for w in exposed {
+                let record = t
+                    .deliveries
+                    .get_mut(&w.delivery_id)
+                    .ok_or(StoreError::Conflict)?;
+                if record.status != w.expected {
+                    return Err(StoreError::Conflict);
+                }
+                record.exposed = true;
+                t.audit.push(AuditRow {
+                    at: w.at,
+                    swarm: Some(record.message_id.swarm),
+                    delivery: Some(w.delivery_id),
+                    event: w.audit.clone(),
+                });
+            }
+            apply_transitions(t, settled)
+        })
     }
 
     fn write_audit(

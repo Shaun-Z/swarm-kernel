@@ -154,7 +154,9 @@ impl<S: Store> Service<S> {
     /// Nothing is sent for a marked Swarm.
     pub(crate) fn keep_served(&self, events: &mut Vec<Event>) {
         events.retain(|e| match e {
-            Event::MessageState { swarm, .. } => !self.is_damaged(swarm),
+            Event::MessageState { swarm, .. } | Event::InboxAvailable { swarm, .. } => {
+                !self.is_damaged(swarm)
+            }
             Event::DeliveryAvailable { .. } | Event::LifecycleAvailable { .. } => true,
         });
     }

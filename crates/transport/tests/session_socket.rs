@@ -328,6 +328,9 @@ mod tests {
             ("message.ack", ack.clone(), "session", session.clone()),
             ("message.ack", ack.clone(), "member_id", json!("bob")),
             ("message.ack", ack, "swarm_id", json!(SWARM)),
+            ("message.inbox", json!({}), "session", session.clone()),
+            ("message.inbox", json!({}), "member_id", json!("bob")),
+            ("message.inbox", json!({}), "swarm_id", json!(SWARM)),
             ("session.info", json!({}), "session", session),
         ] {
             let mut p = base;
@@ -340,11 +343,13 @@ mod tests {
             );
         }
         assert_eq!(alice.ok("message.list", &list)["messages"], json!([]));
+        assert_eq!(alice.ok("message.inbox", &json!({}))["items"], json!([]));
         let own = [
             "message.send",
             "message.get",
             "message.list",
             "message.ack",
+            "message.inbox",
             "session.info",
             "capability.check",
         ];
