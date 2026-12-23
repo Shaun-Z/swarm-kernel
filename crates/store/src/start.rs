@@ -14,7 +14,7 @@ use swarm_kernel_core::delivery::DeliveryState;
 use swarm_kernel_core::ids::SwarmId;
 use swarm_kernel_core::lineage::{IntentState, LineageState, ProposalState};
 
-use crate::codec::sql_err;
+use crate::codec::{MAX_NUMBER, sql_err};
 use crate::{OpenError, SqliteStore, parse_principal};
 
 /// Whose the rows of a table are, and what rests on them.
@@ -162,6 +162,10 @@ const FACTS: [&str; 8] = [
     "placement_retired",
 ];
 
+/// From here on a kernel does not start: far from the last number SQLite has, and far more
+/// than any kernel writes from the largest number of the protocol on.
+const AUDIT_NUMBERS_END: u64 = 1 << 62;
+
 /// The broken values of one table, as `quick_check` counts them.
 #[derive(Default)]
 struct Broken {
@@ -200,6 +204,12 @@ impl SqliteStore {
         for word in WORDS {
             self.unknown_words(word)?;
         }
+        if self.last_audit_number()? > MAX_NUMBER {
+            notes.push(
+                "a stored audit row has a damaged number; new audit rows are numbered after it"
+                    .to_owned(),
+            );
+        }
         notes.sort_unstable();
         notes.dedup();
         self.start_notes = notes;
@@ -210,6 +220,22 @@ impl SqliteStore {
     /// each principal and each kind of row, never the content of a row.
     pub fn take_start_notes(&mut self) -> Vec<String> {
         std::mem::take(&mut self.start_notes)
+    }
+
+    /// The number after which SQLite numbers the next audit row. Every write of every
+    /// Swarm adds one, so nothing could be written once the numbers are used up.
+    fn last_audit_number(&self) -> Result<u64, OpenError> {
+        // A number that is no integer is as good as used up: SQLite's own table has no type.
+        let sql = "SELECT max(coalesce((SELECT max(id) FROM audit), 0),
+                coalesce((SELECT max(seq) FROM sqlite_sequence WHERE name = 'audit'), 0))";
+        let last = self
+            .conn
+            .query_row(sql, [], |r| Ok(r.get::<_, i64>(0).ok()))
+            .map_err(|e| open_err(&e))?;
+        match last.map(|n| u64::try_from(n).unwrap_or(0)) {
+            Some(n) if n < AUDIT_NUMBERS_END => Ok(n),
+            _ => Err(OpenError::AuditNumbers),
+        }
     }
 
     /// The broken `CHECK`s and `NOT NULL`s by table. Any other finding is an error.

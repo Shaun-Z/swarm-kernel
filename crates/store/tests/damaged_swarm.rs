@@ -3465,6 +3465,54 @@ mod tests {
             }
         }
 
+        /// Every write of every Swarm adds an audit row, numbered after the last one. A
+        /// damaged number is passed over while enough numbers follow it, and stops the
+        /// start when they do not (Lead #548).
+        #[test]
+        fn a_start_refuses_when_audit_rows_have_no_numbers_left() {
+            let row = |id: i64| {
+                format!("INSERT INTO audit (id, at, kind, detail) VALUES ({id}, 1, 'k', 'd')")
+            };
+            let seq =
+                |n: &str| format!("UPDATE sqlite_sequence SET seq = {n} WHERE name = 'audit'");
+            let (safe, end) = ((1_i64 << 53) - 1, 1_i64 << 62);
+            let line =
+                "a stored audit row has a damaged number; new audit rows are numbered after it";
+            let noted: &[&str] = &[line];
+            for (sql, want) in [
+                (row(safe), Some(&[][..])),
+                (row(safe + 1), Some(noted)),
+                (row(end - 1), Some(noted)),
+                (row(end), None),
+                (row(i64::MAX), None),
+                (seq(&safe.to_string()), Some(&[][..])),
+                (seq(&(safe + 1).to_string()), Some(noted)),
+                (seq(&(end - 1).to_string()), Some(noted)),
+                (seq(&end.to_string()), None),
+                (seq("'x'"), None),
+            ] {
+                let h = begin();
+                assert_eq!(raw(&h).execute(&sql, []).unwrap(), 1, "{sql}");
+                let Some(want) = want else {
+                    let refused = notes(&h).unwrap_err();
+                    assert_eq!(refused, OpenError::AuditNumbers, "{sql}");
+                    assert!(refused.to_string().contains("audit"));
+                    assert!(h.restart().is_err(), "{sql}");
+                    continue;
+                };
+                assert_eq!(notes(&h).unwrap(), want, "{sql}");
+                // Every Swarm goes on, and its writes succeed.
+                let mut h = h.restart().unwrap();
+                h.tick().unwrap();
+                for swarm in [BAD, GOOD] {
+                    assert!(h.service.is_served(&swarm.parse().unwrap()), "{sql}");
+                    let p = json!({"swarm_id": swarm, "worker_generation": 2,
+                        "binding_kinds": ["paseo"], "operation_id": format!("again-{swarm}")});
+                    ok(&call(&mut h, "driver", "driver.attach", &p));
+                }
+            }
+        }
+
         /// A broken value never hides damage of the file itself, not even behind more
         /// findings than SQLite reports by itself.
         #[test]

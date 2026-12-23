@@ -278,6 +278,9 @@ pub enum OpenError {
     Corrupt,
     /// SQLite or the file system refused; no details are exposed.
     Unavailable,
+    /// The `audit` table has a row number after which no more can follow, so no write
+    /// would succeed ([`SqliteStore::open_to_serve`]).
+    AuditNumbers,
 }
 
 impl std::fmt::Display for OpenError {
@@ -293,6 +296,9 @@ impl std::fmt::Display for OpenError {
             ),
             OpenError::Corrupt => f.write_str("the database failed an integrity check"),
             OpenError::Unavailable => f.write_str("the database could not be opened"),
+            OpenError::AuditNumbers => f.write_str(
+                "a row number of the audit table is damaged: after it nothing more can be written",
+            ),
         }
     }
 }
