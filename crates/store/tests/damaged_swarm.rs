@@ -1825,6 +1825,32 @@ mod tests {
         h
     }
 
+    /// An item that is missing in the middle of a list, or has another number, is never
+    /// passed over: the list is refused instead of answered without it.
+    #[test]
+    fn a_gap_in_a_hand_back_is_no_shorter_list() {
+        let ask = |h: &mut H| {
+            let id: String = raw(h)
+                .query_row("SELECT handback_id FROM handbacks", [], |r| r.get(0))
+                .unwrap();
+            let p = json!({"swarm_id": BAD, "handback_id": id, "part": "deliveries"});
+            call(h, "operator", "swarm.handback.get", &p)
+        };
+        let listed = ok(&ask(&mut handed_back()));
+        assert!(listed["deliveries"].as_array().unwrap().len() > 2);
+        for sql in [
+            "DELETE FROM handback_items",
+            "UPDATE handback_items SET seq = 1000",
+        ] {
+            for seq in [0, 1] {
+                let mut h = handed_back();
+                let sql = format!("{sql} WHERE part = 'deliveries' AND seq = {seq}");
+                assert_eq!(raw(&h).execute(&sql, []).unwrap(), 1);
+                assert_eq!(ask(&mut h).code(), Some("corrupt_store"), "{sql}");
+            }
+        }
+    }
+
     #[test]
     fn no_stored_value_of_a_hand_back_reaches_another_swarm() {
         let tables = [
