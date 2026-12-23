@@ -71,7 +71,7 @@ use swarm_kernel_core::traits::{
     SwarmRecord, TransitionWrite, WallMs,
 };
 
-use codec::{MAX_NUMBER, Row, corrupt, int, parse, principal, sql_err, uint};
+use codec::{Row, corrupt, int, parse, principal, sql_err, uint};
 
 pub use schema::VERSION as SCHEMA_VERSION;
 
@@ -2681,14 +2681,13 @@ pub(crate) fn principal_live_in(
     who: &PrincipalRef,
 ) -> Result<Option<bool>, StoreError> {
     c.query_row(
-        "SELECT coalesce(p.revoked = 0 AND p.kind = ?2 AND p.epoch BETWEEN 0 AND ?3, 0)
-           AND CASE ?2
+        "SELECT p.revoked = 0 AND p.kind = ?2 AND CASE ?2
              WHEN 'operator' THEN p.operator IS NULL
              ELSE EXISTS (SELECT 1 FROM principals AS o
                 WHERE o.principal_id = p.operator AND o.kind = 'operator'
                   AND o.operator IS NULL AND o.revoked = 0) END
          FROM principals AS p WHERE p.principal_id = ?1",
-        params![principal(who), who.kind(), int(MAX_NUMBER)?],
+        params![principal(who), who.kind()],
         |r| r.get(0),
     )
     .optional()
@@ -2700,9 +2699,8 @@ pub(crate) fn live_principal_in(
     c: &Connection,
     who: &PrincipalRef,
 ) -> Result<Option<FoundPrincipal>, StoreError> {
-    // A broken row fails here, so it is refused and not read.
-    match principal_live_in(c, who)? {
-        Some(true) => principal_in(c, who),
+    match principal_in(c, who)? {
+        Some(p) if principal_live_in(c, who)? == Some(true) => Ok(Some(p)),
         _ => Ok(None),
     }
 }

@@ -3517,7 +3517,7 @@ mod tests {
         /// findings than SQLite reports by itself.
         #[test]
         fn a_start_refuses_a_damaged_file_beside_broken_values() {
-            for structure in [false, true] {
+            for damage in ["none", "tree", "free list"] {
                 let h = begin();
                 let db = raw(&h);
                 db.execute_batch(&format!(
@@ -3527,7 +3527,7 @@ mod tests {
                     id("win", BAD, 1)
                 ))
                 .unwrap();
-                if structure {
+                if damage == "tree" {
                     // The root of an index now points at the page of a table.
                     db.execute_batch(
                         "PRAGMA writable_schema = ON;
@@ -3537,9 +3537,23 @@ mod tests {
                     )
                     .unwrap();
                 }
+                if damage == "free list" {
+                    // The file header counts one unused page more than there are. Every
+                    // table reads as before: only the check itself can say this.
+                    use std::os::unix::fs::FileExt;
+                    db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
+                        .unwrap();
+                    let path = h.service.store().dir().unwrap().join("ledger.sqlite3");
+                    let mut file = std::fs::OpenOptions::new();
+                    let file = file.read(true).write(true).open(path).unwrap();
+                    let mut count = [0; 4];
+                    file.read_exact_at(&mut count, 36).unwrap();
+                    let more = u32::from_be_bytes(count).checked_add(1).unwrap();
+                    file.write_all_at(&more.to_be_bytes(), 36).unwrap();
+                }
                 drop(db);
-                assert!(offline_refuses(&h));
-                assert_eq!(refused(&h), structure);
+                assert!(offline_refuses(&h), "{damage}");
+                assert_eq!(refused(&h), damage != "none", "{damage}");
             }
         }
 
@@ -3569,7 +3583,9 @@ mod tests {
                 ok(&call(&mut h, "operator", "message.list", &list));
                 assert!(h.service.store().principals().is_err(), "{sql}");
                 let lease = call(&mut h, "driver", "driver.lease", &json!({"max": 1}));
-                assert_eq!(lease.code(), Some("unauthenticated"), "{sql}");
+                // Which of the two depends on whether the row can be read at all.
+                let refused = [Some("unauthenticated"), Some("corrupt_store")];
+                assert!(refused.contains(&lease.code()), "{sql}: {:?}", lease.code());
             }
         }
 
