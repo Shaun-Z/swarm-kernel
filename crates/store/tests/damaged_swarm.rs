@@ -2769,6 +2769,32 @@ mod tests {
         assert!(!h.service.is_served(&BAD.parse().unwrap()));
     }
 
+    /// A Swarm found by its natural key whose ID cannot be read: `corrupt_store`, no
+    /// mark, because the row says not whose it is, and one log line for the kind
+    /// (verifier-critical #528).
+    #[test]
+    fn an_unreadable_id_found_by_its_key_is_logged_once() {
+        let mut h = harness();
+        let db = raw(&h);
+        let sql = "SELECT locator, team_id FROM swarms WHERE swarm_id = ?1";
+        let (locator, team): (String, String) = db
+            .query_row(sql, [BAD], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap();
+        let sql = "UPDATE swarms SET swarm_id = 'x' WHERE swarm_id = ?1";
+        assert_eq!(db.execute(sql, [BAD]).unwrap(), 1);
+        let p = json!({"locator": locator, "team_id": team, "operation_id": "op"});
+        for access in [false, true] {
+            let c = caller_of(&h, "operator", access);
+            let (raw, notes, _) = answer(&mut h, &c, "swarm.register", &p);
+            assert!(raw.contains("corrupt_store"), "{raw}");
+            let line = "a stored swarm row is damaged and names no swarm; it is passed over";
+            let want: &[&str] = if access { &[] } else { &[line] };
+            assert_eq!(notes, want, "{access}");
+            assert!(h.service.is_served(&BAD.parse().unwrap()));
+            assert!(h.service.is_served(&GOOD.parse().unwrap()));
+        }
+    }
+
     /// The other half of the rule: for a caller with access every one of these requests
     /// still meets damage of the Swarm, is refused, and marks it.
     #[test]

@@ -1854,15 +1854,20 @@ impl ControlStore for SqliteStore {
 
     fn swarm_id_by_key(&self, locator: &str, team: &TeamId) -> Result<Option<SwarmId>, StoreError> {
         self.read(|c| {
-            c.query_row(
-                "SELECT swarm_id FROM swarms WHERE locator = ?1 AND team_id = ?2",
-                params![locator, team.as_str()],
-                |r| r.get::<_, String>(0),
-            )
-            .optional()
-            .map_err(|e| sql_err(&e))?
-            .map(|id| parse(&id))
-            .transpose()
+            let id = c
+                .query_row(
+                    "SELECT swarm_id FROM swarms WHERE locator = ?1 AND team_id = ?2",
+                    params![locator, team.as_str()],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()
+                .map_err(|e| sql_err(&e))
+                .and_then(|id| id.map(|id| parse(&id)).transpose());
+            // The row says readably which key it has, but not which Swarm it is.
+            if matches!(id, Err(StoreError::Corrupt)) {
+                self.damaged(None, "swarm");
+            }
+            id
         })
     }
 
