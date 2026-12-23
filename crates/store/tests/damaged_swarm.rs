@@ -8360,7 +8360,7 @@ mod tests {
                     false,
                 ),
                 (
-                    format!("UPDATE idempotency SET seq = seq + 1 WHERE key = 'g6'"),
+                    "UPDATE idempotency SET seq = seq + 1 WHERE key = 'g6'".to_owned(),
                     true,
                 ),
                 (
