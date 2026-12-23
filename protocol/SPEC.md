@@ -1648,7 +1648,7 @@ New limits (constants unless named in §8 as configurable): credentials 4 per se
 
 **A damaged Swarm.** Damage of one Swarm's records stops that Swarm and no other. When the kernel reads a stored row that is unreadable or contradicts itself, it marks the Swarm the row belongs to and logs one line with the Swarm's ID and the kind of row, never its content. Only such a row sets the mark: not a missing row, not a failed or refused write, and nothing a request says.
 - **Until the kernel restarts**, every request that acts in a marked Swarm gets `corrupt_store`, after the checks of role and scope, so a caller without the Swarm still gets `not_found`. The kernel settles, leases and prunes nothing of the Swarm and sends no event about it. The mark is in memory only: after a restart the Swarm is served again until the damaged row is met again. Repair the ledger while the kernel is stopped.
-- **A kernel starts beside a broken value.** Before it serves, the kernel checks the whole ledger. A value that breaks a rule of its column, or an unknown word in a column of states, stops only what rests on it. The log gets one line for it, without the value:
+- **A kernel starts beside a broken value.** Before it serves, the kernel checks the whole ledger. A value that breaks a rule of its column, or an unknown word in a column by whose words the kernel selects rows, stops only what rests on it. The log gets one line for it, without the value:
   - A row of a Swarm marks the Swarm. A row that names its Swarm through another row marks that row's Swarm.
   - A principal does not log in, and the credentials it issued are refused.
   - An audit row marks nothing.

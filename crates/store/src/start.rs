@@ -9,7 +9,7 @@
 use std::collections::BTreeMap;
 
 use rusqlite::{Connection, OptionalExtension};
-use swarm_kernel_core::authority::{Authority, NativeMode, TransitionPhase};
+use swarm_kernel_core::authority::{Authority, HandbackPart, NativeMode, TransitionPhase};
 use swarm_kernel_core::delivery::DeliveryState;
 use swarm_kernel_core::ids::SwarmId;
 use swarm_kernel_core::lineage::{IntentState, LineageState, ProposalState};
@@ -135,10 +135,20 @@ const fn word(table: &'static str, column: &'static str, known: fn(&str) -> bool
 
 const WORDS: &[Word] = &[
     word("deliveries", "state", |w| DeliveryState::parse(w).is_some()),
+    word("handback_items", "part", |w| {
+        HandbackPart::ALL.iter().any(|p| p.as_str() == w)
+    }),
     word("intents", "state", |w| IntentState::parse(w).is_some()),
     word("lineage", "state", |w| LineageState::parse(w).is_some()),
     word("proposals", "state", |w| ProposalState::parse(w).is_some()),
+    word("shadow_observations", "classification", |w| {
+        CLASSIFICATIONS.contains(&w)
+    }),
     word("shadow_observations", "fact", |w| FACTS.contains(&w)),
+    word("shadow_observations", "operation", |w| {
+        OPERATIONS.contains(&w)
+    }),
+    word("shadow_observations", "stage", |w| STAGES.contains(&w)),
     word("swarm_authority", "authority", |w| {
         Authority::parse(w).is_some()
     }),
@@ -150,7 +160,38 @@ const WORDS: &[Word] = &[
     }),
 ];
 
-/// The fact kinds of SPEC §13.4, which this crate only stores.
+// The words of SPEC §13.4 and §13.5, which this crate only stores. A test compares them
+// with the protocol.
+const CLASSIFICATIONS: [&str; 5] = [
+    "match",
+    "expected_difference",
+    "mismatch",
+    "incomplete",
+    "recorded_only",
+];
+
+const OPERATIONS: [&str; 17] = [
+    "direct_send",
+    "capped_send",
+    "drain",
+    "expiry",
+    "agent_open",
+    "agent_turn",
+    "agent_archive",
+    "spawn",
+    "spawn_approval",
+    "terminate",
+    "model_guide",
+    "apply",
+    "reset",
+    "reconnect",
+    "restore",
+    "feed",
+    "status",
+];
+
+const STAGES: [&str; 6] = ["submit", "enqueue", "drain", "handoff", "expiry", "outcome"];
+
 const FACTS: [&str; 8] = [
     "session_bound",
     "session_epoch",
@@ -449,6 +490,26 @@ mod tests {
             c.execute_batch(sql).unwrap();
         }
         c
+    }
+
+    /// A word that is new in the protocol must not count as damage.
+    #[test]
+    fn the_words_are_those_of_the_protocol() {
+        use serde_json::Value;
+        let schema = include_str!("../../../protocol/schema/shadow.json");
+        let schema: Value = serde_json::from_str(schema).unwrap();
+        let filter = &schema["$defs"]["shadow.stages.params"]["properties"];
+        for (name, known) in [
+            ("operation", &OPERATIONS[..]),
+            ("stage", &STAGES),
+            ("classification", &CLASSIFICATIONS),
+        ] {
+            assert_eq!(filter[name]["enum"], serde_json::json!(known));
+        }
+        let facts = schema["$defs"]["fact_observation"]["oneOf"].as_array();
+        let facts = facts.unwrap().iter();
+        let facts: Vec<&Value> = facts.map(|f| &f["properties"]["fact"]["const"]).collect();
+        assert_eq!(facts, FACTS);
     }
 
     /// A new table has to say whose its rows are, and every query built here is valid.

@@ -1825,6 +1825,32 @@ mod tests {
         h
     }
 
+    /// An item that is missing in the middle of a list, or has another number, is never
+    /// passed over: the list is refused instead of answered without it.
+    #[test]
+    fn a_gap_in_a_hand_back_is_no_shorter_list() {
+        let ask = |h: &mut H| {
+            let id: String = raw(h)
+                .query_row("SELECT handback_id FROM handbacks", [], |r| r.get(0))
+                .unwrap();
+            let p = json!({"swarm_id": BAD, "handback_id": id, "part": "deliveries"});
+            call(h, "operator", "swarm.handback.get", &p)
+        };
+        let listed = ok(&ask(&mut handed_back()));
+        assert!(listed["deliveries"].as_array().unwrap().len() > 2);
+        for sql in [
+            "DELETE FROM handback_items",
+            "UPDATE handback_items SET seq = 1000",
+        ] {
+            for seq in [0, 1] {
+                let mut h = handed_back();
+                let sql = format!("{sql} WHERE part = 'deliveries' AND seq = {seq}");
+                assert_eq!(raw(&h).execute(&sql, []).unwrap(), 1);
+                assert_eq!(ask(&mut h).code(), Some("corrupt_store"), "{sql}");
+            }
+        }
+    }
+
     #[test]
     fn no_stored_value_of_a_hand_back_reaches_another_swarm() {
         let tables = [
@@ -3423,7 +3449,7 @@ mod tests {
         use swarm_kernel_testkit::fakes::Failpoints;
 
         /// The tables that hold rows of a Swarm in the fixture.
-        fn tables() -> Vec<(&'static str, &'static str)> {
+        pub(super) fn tables() -> Vec<(&'static str, &'static str)> {
             let mut tables = TABLES.to_vec();
             tables.extend([
                 ("policies", "swarm_id"),
@@ -3442,7 +3468,7 @@ mod tests {
         }
 
         /// What `quick_check` says about the ledger, as an offline command asks it.
-        fn quick_check(h: &H) -> Vec<String> {
+        pub(super) fn quick_check(h: &H) -> Vec<String> {
             let db = raw(h);
             db.execute_batch("PRAGMA ignore_check_constraints = OFF")
                 .unwrap();
@@ -3453,7 +3479,7 @@ mod tests {
 
         /// Runs `sql` where `table` takes a NULL in every column, as after damage of the
         /// file. The stored schema is the old one again afterwards. Whether a row changed.
-        fn execute_loose(h: &H, table: &str, sql: &str) -> bool {
+        pub(super) fn execute_loose(h: &H, table: &str, sql: &str) -> bool {
             let set = |from: &str, to: &str| {
                 raw(h)
                     .execute_batch(&format!(
@@ -3482,13 +3508,13 @@ mod tests {
             SqliteStore::open_to_serve(dir, faults).map(|mut s| s.take_start_notes())
         }
 
-        fn offline_refuses(h: &H) -> bool {
+        pub(super) fn offline_refuses(h: &H) -> bool {
             let dir = h.service.store().dir().unwrap();
             let faults = std::sync::Arc::new(Failpoints::new());
             matches!(SqliteStore::open(dir, faults), Err(OpenError::Corrupt))
         }
 
-        type Got = (
+        pub(super) type Got = (
             bool,
             Vec<String>,
             Vec<Vec<(String, String)>>,
@@ -3497,7 +3523,7 @@ mod tests {
         );
 
         /// What the healthy Swarm gets from a kernel that starts with the damage.
-        fn healthy(h: H) -> Result<(Got, H), String> {
+        pub(super) fn healthy(h: H) -> Result<(Got, H), String> {
             let mut h = h.restart()?;
             let p = json!({"swarm_id": GOOD, "worker_generation": 2,
                 "binding_kinds": ["paseo"], "operation_id": "attach-again"});
@@ -5383,6 +5409,245 @@ mod tests {
     /// H1-5-VC3 (SPEC §15.11, Lead #541, #542): what `strangers` and `contained` leave out.
     /// Two `native` Swarms with an open comparison window each, whose people send every
     /// `shadow.*` method, and the login itself.
+    /// Starts beside damage in the tables that the fixture leaves empty: a drain, an
+    /// upgrade, a hand-back, launches and comparison windows (tests of the verifier).
+    mod start_worlds {
+        use super::native_and_login::{native, people};
+        use super::start::{Got, execute_loose, healthy, offline_refuses, quick_check};
+        use super::*;
+
+        /// The words by which a query selects rows, where no `CHECK` knows them.
+        const WORDS: [(&str, &str); 12] = [
+            ("deliveries", "state"),
+            ("lineage", "state"),
+            ("intents", "state"),
+            ("proposals", "state"),
+            ("swarm_authority", "authority"),
+            ("swarm_authority", "native_mode"),
+            ("swarm_transitions", "phase"),
+            ("shadow_observations", "fact"),
+            ("shadow_observations", "operation"),
+            ("shadow_observations", "stage"),
+            ("shadow_observations", "classification"),
+            ("handback_items", "part"),
+        ];
+        const KEYS: [&str; 5] = [
+            "swarm",
+            "swarm_id",
+            "window_id",
+            "transition_id",
+            "handback_id",
+        ];
+        /// These rows mark no Swarm: `a_start_passes_over_rows_that_mark_no_swarm`.
+        const OTHER: [&str; 2] = ["audit", "grants"];
+
+        /// The start sweeps of the fixture have these.
+        fn swept(table: &str) -> bool {
+            table != "swarm_authority" && super::start::tables().iter().any(|(t, _)| *t == table)
+        }
+
+        /// The tables with a row of `BAD`, each with the column that says so.
+        fn tables(h: &H) -> Vec<(String, &'static str)> {
+            let db = raw(h);
+            let sql = "SELECT name FROM sqlite_schema WHERE type = 'table'
+                 AND name NOT LIKE 'sqlite%' ORDER BY name";
+            let mut names = db.prepare(sql).unwrap();
+            let names = names.query_map([], |r| r.get(0)).unwrap();
+            let mut out = Vec::new();
+            for name in names.map(Result::<String, _>::unwrap) {
+                let has = "SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2";
+                let has = |k: &&&str| db.prepare(has).unwrap().exists([name.as_str(), k]).unwrap();
+                let Some(key) = KEYS.iter().find(has) else {
+                    continue;
+                };
+                let of = match *key {
+                    "window_id" => "SELECT window_id FROM shadow_windows WHERE swarm_id = ?1",
+                    "transition_id" => {
+                        "SELECT transition_id FROM swarm_transitions WHERE swarm_id = ?1"
+                    }
+                    "handback_id" => "SELECT handback_id FROM handbacks WHERE swarm_id = ?1",
+                    _ => "SELECT ?1",
+                };
+                let sql = format!("SELECT 1 FROM {name} WHERE {key} IN ({of})");
+                if !OTHER.contains(&name.as_str())
+                    && !swept(&name)
+                    && db.prepare(&sql).unwrap().exists([BAD]).unwrap()
+                {
+                    out.push((name, *key));
+                }
+            }
+            out
+        }
+
+        /// The healthy Swarm after a start beside `sqls`; `mark` when the start has to find
+        /// the damage, `nobody` when it cannot know whose the row is.
+        fn one<T: PartialEq>(
+            h: H,
+            sqls: &[&(String, String)],
+            nobody: bool,
+            word: bool,
+            control: &T,
+            ask: fn(H) -> Result<T, String>,
+            marked: &AtomicUsize,
+        ) -> Result<(), String> {
+            for (table, sql) in sqls {
+                if !execute_loose(&h, table, sql) {
+                    return Ok(());
+                }
+            }
+            let findings = quick_check(&h);
+            let broken = findings != ["ok"];
+            if broken != offline_refuses(&h) {
+                return Err("offline".into());
+            }
+            let h = match h.restart() {
+                Ok(h) => h,
+                Err(_) if nobody && (broken || word) => return Ok(()),
+                Err(e) => return Err(format!("not started: {e} {findings:?}")),
+            };
+            let served = h.service.is_served(&BAD.parse().unwrap());
+            if broken || word {
+                if nobody {
+                    return Err(format!("started: {findings:?}"));
+                }
+                if served {
+                    return Err(format!("not marked: {findings:?}"));
+                }
+                marked.fetch_add(1, Ordering::Relaxed);
+            }
+            if &ask(h)? != control {
+                return Err("the healthy Swarm notices".into());
+            }
+            Ok(())
+        }
+
+        fn everything<T: PartialEq + Sync + Send>(
+            begin: fn() -> H,
+            ask: fn(H) -> Result<T, String>,
+        ) {
+            let control = ask(begin().restart().unwrap()).unwrap();
+            let h = begin();
+            let tables = tables(&h);
+            println!("{tables:?}");
+            let mut damages: Vec<(String, String)> = Vec::new();
+            for (table, key) in &tables {
+                let mut values = VALUES.to_vec();
+                values.push("-1");
+                let all = every_damage(&h, &[(table.as_str(), key)], &values);
+                damages.extend(all.into_iter().map(|sql| (table.clone(), sql)));
+                // A NULL that the schema forbids, which `every_damage` leaves out.
+                let sql = "SELECT name FROM pragma_table_info(?1) WHERE \"notnull\"";
+                let db = raw(&h);
+                let mut columns = db.prepare(sql).unwrap();
+                let columns = columns.query_map([table], |r| r.get(0)).unwrap();
+                for c in columns.map(Result::<String, _>::unwrap) {
+                    let row = damages
+                        .iter()
+                        .rfind(|(t, _)| t == table)
+                        .and_then(|(_, sql)| sql.split_once(" WHERE "))
+                        .map(|(_, row)| row.to_owned());
+                    if let Some(row) = row {
+                        damages.push((
+                            table.clone(),
+                            format!("UPDATE {table} SET {c} = NULL WHERE {row}"),
+                        ));
+                    }
+                }
+            }
+            let set = |sql: &str| {
+                let c = sql.split(" SET ").nth(1).unwrap();
+                c.split(" = ").next().unwrap().to_owned()
+            };
+            let kind = |(table, sql): &(String, String)| {
+                let c = set(sql);
+                (
+                    KEYS.contains(&c.as_str()) && tables.iter().any(|(t, k)| t == table && *k == c),
+                    WORDS.contains(&(table.as_str(), c.as_str())) && !sql.contains("= NULL WHERE"),
+                )
+            };
+            // The first and the last row of each table. A row number of all Swarms is open
+            // until DAMAGE-CONTAIN step 2b (N1, Lead #547).
+            let row = |d: &(String, String)| d.1.split_once(" WHERE ").unwrap().1.to_owned();
+            let mut ends: std::collections::BTreeMap<String, [String; 2]> =
+                std::collections::BTreeMap::new();
+            for d in &damages {
+                let e = ends.entry(d.0.clone()).or_insert_with(|| [row(d), row(d)]);
+                e[1] = row(d);
+            }
+            damages.retain(|d| {
+                ends[&d.0].contains(&row(d)) && !d.1.contains("shadow_observations SET seq")
+            });
+            // Alone, and with the damage some places further: often in the same row.
+            let mut cases: Vec<Vec<&(String, String)>> = damages.iter().map(|d| vec![d]).collect();
+            let far = damages.iter().zip(damages.iter().skip(7)).step_by(3);
+            cases.extend(
+                far.filter(|(a, b)| !kind(a).0 && !kind(b).0)
+                    .map(|(a, b)| vec![a, b]),
+            );
+            let marked = AtomicUsize::new(0);
+            let failed = sweep(&cases, |sqls| {
+                let nobody = sqls.iter().any(|d| kind(d).0);
+                let word = sqls.iter().any(|d| kind(d).1);
+                one(begin(), sqls, nobody, word, &control, ask, &marked).map_err(|e| {
+                    format!("{:?}: {e}", sqls.iter().map(|d| &d.1).collect::<Vec<_>>())
+                })
+            });
+            println!("{} cases, {marked:?} marked", cases.len());
+            assert!(failed.is_empty(), "{}: {failed:#?}", failed.len());
+            assert!(marked.into_inner() > 40);
+        }
+
+        fn kernel(h: H) -> Result<Got, String> {
+            Ok(healthy(h)?.0)
+        }
+
+        fn windows(mut h: H) -> Result<Vec<String>, String> {
+            Ok(people(&mut h).0)
+        }
+
+        /// A part that no query asks for: the list went on with the next item and gave the
+        /// last one twice.
+        #[test]
+        fn a_hand_back_with_an_unknown_part_is_not_listed() {
+            let h = handed_back();
+            let sql = "UPDATE handback_items SET part = 'x' WHERE part = 'deliveries' AND seq = 1";
+            assert_eq!(raw(&h).execute(sql, []).unwrap(), 1);
+            let mut h = h.restart().unwrap();
+            let sql = "SELECT json_extract(CAST(result AS TEXT), '$.handback_id')
+                 FROM operations WHERE operation_id = 'op-commit'";
+            let id: String = raw(&h).query_row(sql, [], |r| r.get(0)).unwrap();
+            let p = json!({"swarm_id": BAD, "handback_id": id, "part": "deliveries"});
+            let r = call(&mut h, "operator", "swarm.handback.get", &p);
+            assert_eq!(r.code(), Some("corrupt_store"));
+            assert!(!h.service.is_served(&BAD.parse().unwrap()));
+        }
+
+        #[test]
+        fn beside_a_drain() {
+            everything(to_native, kernel);
+        }
+
+        #[test]
+        fn beside_an_upgrade() {
+            everything(to_kernel, kernel);
+        }
+
+        #[test]
+        fn beside_a_hand_back() {
+            everything(handed_back, kernel);
+        }
+
+        #[test]
+        fn beside_launches() {
+            everything(launched, kernel);
+        }
+
+        #[test]
+        fn beside_comparison_windows() {
+            everything(|| native(None), windows);
+        }
+    }
+
     mod native_and_login {
         use super::*;
 
@@ -5423,7 +5688,7 @@ mod tests {
         }
 
         /// Both Swarms are `native`, and each has one open window that has recorded something.
-        fn native(limits: Option<(u64, u64)>) -> H {
+        pub(super) fn native(limits: Option<(u64, u64)>) -> H {
             let h = harness();
             raw(&h)
                 .execute_batch(
@@ -5520,7 +5785,7 @@ mod tests {
 
         /// The people of `GOOD` send every `shadow.*` method, before and after a timer pass:
         /// their answers, and what a request logged.
-        fn people(h: &mut H) -> (Vec<String>, Vec<String>) {
+        pub(super) fn people(h: &mut H) -> (Vec<String>, Vec<String>) {
             let window = id("win", GOOD, 1);
             let of = json!({"swarm_id": GOOD, "window_id": window});
             let (mut answers, mut lines) = (Vec::new(), Vec::new());

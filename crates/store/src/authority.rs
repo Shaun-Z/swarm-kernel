@@ -637,7 +637,7 @@ impl AuthorityStore for SqliteStore {
             |c| {
                 let mut stmt = c
                     .prepare(
-                        "SELECT canonical FROM handback_items
+                        "SELECT seq, canonical FROM handback_items
                      WHERE handback_id = ?1 AND part = ?2 AND seq >= ?3
                      ORDER BY seq LIMIT ?4",
                     )
@@ -645,10 +645,18 @@ impl AuthorityStore for SqliteStore {
                 let rows = stmt
                     .query_map(
                         params![id.to_string(), part.as_str(), int(from)?, limit],
-                        |r| r.get::<_, Vec<u8>>(0),
+                        |r| Ok((r.get::<_, i64>(0)?, r.get(1)?)),
                     )
                     .map_err(|e| sql_err(&e))?;
-                rows.map(|r| r.map_err(|e| sql_err(&e))).collect()
+                // The items of a part are numbered without a gap: one that is missing or
+                // has another number is never passed over.
+                (from..)
+                    .zip(rows)
+                    .map(|(expected, r)| match r.map_err(|e| sql_err(&e))? {
+                        (seq, item) if uint(seq)? == expected => Ok(item),
+                        _ => Err(corrupt()),
+                    })
+                    .collect()
             },
         )
     }
