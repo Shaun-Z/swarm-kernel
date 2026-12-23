@@ -534,6 +534,38 @@ mod tests {
         }
     }
 
+    /// Rows found with the `CHECK`s of the schema that are not as many as SQLite reported
+    /// refuse the start: some damage would have no owner.
+    #[cfg(unix)]
+    #[test]
+    fn a_wrong_number_of_broken_rows_refuses_the_start() {
+        use std::os::unix::fs::DirBuilderExt as _;
+
+        let dir = std::env::temp_dir().join(format!("sk-owners-{}", std::process::id()));
+        std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        let faults = std::sync::Arc::new(swarm_kernel_core::traits::NoFaults);
+        let s = SqliteStore::open(&dir, faults).unwrap();
+        s.conn
+            .execute_batch(
+                "PRAGMA ignore_check_constraints = ON;
+                 INSERT INTO principals (principal_id, kind, epoch, revoked)
+                 VALUES ('op_1A23456789ABCDEFGHJKMNPQRS', 'x', 0, 0),
+                        ('op_2123456789ABCDEFGHJKMNPQRS', 'y', 0, 0)",
+            )
+            .unwrap();
+        let principals = table("principals").unwrap();
+        let broken = "t.kind IN ('x', 'y')";
+        for (expected, found) in [(1, false), (2, true), (3, false)] {
+            let mut notes = Vec::new();
+            let owners = s.owners(principals, broken, expected, &mut notes);
+            assert_eq!(owners.is_ok(), found, "{expected}");
+            assert_eq!(notes.len(), if found { 2 } else { 0 }, "{expected}");
+            assert!(found || matches!(owners, Err(OpenError::Corrupt)));
+        }
+        drop(s);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// Every `CHECK` of the schema is found, and SQLite can evaluate it.
     #[test]
     fn every_check_is_found() {

@@ -1825,7 +1825,7 @@ mod tests {
         h
     }
 
-    /// An item that is missing in the middle of a list, or has another number, is never
+    /// An item that is missing anywhere in a list, or has another number, is never
     /// passed over: the list is refused instead of answered without it.
     #[test]
     fn a_gap_in_a_hand_back_is_no_shorter_list() {
@@ -1837,15 +1837,22 @@ mod tests {
             call(h, "operator", "swarm.handback.get", &p)
         };
         let listed = ok(&ask(&mut handed_back()));
-        assert!(listed["deliveries"].as_array().unwrap().len() > 2);
+        let last = listed["deliveries"].as_array().unwrap().len() - 1;
+        assert!(last > 2);
         for sql in [
             "DELETE FROM handback_items",
-            "UPDATE handback_items SET seq = 1000",
+            "UPDATE handback_items SET seq = seq + 1000",
         ] {
-            for seq in [0, 1] {
+            // The first, one in the middle, the last, and the last two.
+            for which in [
+                "seq = 0".to_owned(),
+                "seq = 1".to_owned(),
+                format!("seq = {last}"),
+                format!("seq >= {}", last - 1),
+            ] {
                 let mut h = handed_back();
-                let sql = format!("{sql} WHERE part = 'deliveries' AND seq = {seq}");
-                assert_eq!(raw(&h).execute(&sql, []).unwrap(), 1);
+                let sql = format!("{sql} WHERE part = 'deliveries' AND {which}");
+                assert!(raw(&h).execute(&sql, []).unwrap() > 0, "{sql}");
                 assert_eq!(ask(&mut h).code(), Some("corrupt_store"), "{sql}");
                 assert!(!h.service.is_served(&BAD.parse().unwrap()), "{sql}");
             }
@@ -3759,6 +3766,39 @@ mod tests {
                     assert!(h.service.is_served(&swarm.parse().unwrap()), "{sql}");
                 }
             }
+        }
+
+        /// Two broken values in one row, a `CHECK` and a `NOT NULL`, are one finding for
+        /// whom the row belongs to: one line for a principal, one mark with one line for a
+        /// Swarm.
+        #[test]
+        fn two_broken_values_in_one_row_are_one_finding() {
+            let h = begin();
+            let sql = format!(
+                "UPDATE principals SET kind = 'x', epoch = NULL WHERE principal_id = '{DRV}'"
+            );
+            assert!(execute_loose(&h, "principals", &sql));
+            assert_eq!(quick_check(&h).len(), 2);
+            let line = format!(
+                "{DRV}: a stored principal row is damaged; what rests on it is refused until it is \
+                 repaired"
+            );
+            assert_eq!(notes(&h).unwrap(), [line]);
+
+            let h = begin();
+            let sql = format!(
+                "UPDATE credentials SET issued_at = -1, issued_by = NULL WHERE rowid =
+                     (SELECT min(rowid) FROM credentials WHERE swarm_id = '{BAD}')"
+            );
+            assert!(execute_loose(&h, "credentials", &sql));
+            assert_eq!(quick_check(&h).len(), 2);
+            let mut h = h.restart().unwrap();
+            assert!(!h.service.is_served(&BAD.parse().unwrap()));
+            assert!(h.service.is_served(&GOOD.parse().unwrap()));
+            let notes = h.service.take_notes();
+            let line = format!("swarm {BAD}: a stored credential row is damaged");
+            assert_eq!(notes.len(), 1, "{notes:?}");
+            assert!(notes.iter().all(|n| n.starts_with(&line)), "{notes:?}");
         }
 
         /// An approval that names a readable Swarm marks it, as other rows do.
