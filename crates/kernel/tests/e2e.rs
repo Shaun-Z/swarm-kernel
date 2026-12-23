@@ -842,7 +842,21 @@ mod tests {
                 break;
             }
         }
-        std::thread::sleep(Duration::from_millis(500));
+        // A write fails once the kernel has closed the connection, however long that takes on
+        // a busy machine. Until then nothing is read.
+        let waiting = Instant::now();
+        for i in 64..u64::MAX {
+            let req = json!({"id": 1_000u64.saturating_add(i), "method": "message.list", "params": {"swarm_id": swarm}});
+            if op
+                .stream
+                .write_all(&frame(req.to_string().as_bytes()))
+                .is_err()
+            {
+                break;
+            }
+            assert!(waiting.elapsed() < Duration::from_secs(60), "still open");
+            std::thread::sleep(Duration::from_millis(10));
+        }
         let mut responses = 0;
         let end = loop {
             match op.read_frame() {

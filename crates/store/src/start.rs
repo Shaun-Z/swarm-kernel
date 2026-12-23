@@ -913,12 +913,14 @@ impl SqliteStore {
         })
     }
 
-    /// Every open drain, its manifest and the answers to all requests that began a switch,
-    /// for the comparison of the digest. A value that does not read is given as an empty
+    /// Every open drain, its manifest and the answers that are its own or name it, for the
+    /// comparison of the digest. A value that does not read is given as an empty
     /// one, which matches nothing.
     pub(crate) fn open_drains(&self) -> Result<Vec<DrainAtStart>, StoreError> {
         self.read(Of::All("transition"), |c| {
-            let mut drains: Vec<(String, String, DrainAtStart)> = Vec::new();
+            let mut drains: BTreeMap<TransitionId, DrainAtStart> = BTreeMap::new();
+            // The request that a switch names as its own.
+            let mut begun: BTreeMap<(String, String), Vec<TransitionId>> = BTreeMap::new();
             let sql = "SELECT swarm_id, transition_id, principal, operation_id
                        FROM swarm_transitions NOT INDEXED
                        WHERE phase = 'draining_out' AND begin_params IS NOT NULL";
@@ -936,31 +938,39 @@ impl SqliteStore {
                     items: Vec::new(),
                     answers: Vec::new(),
                 };
-                drains.push((principal, operation, drain));
+                begun
+                    .entry((principal, operation))
+                    .or_default()
+                    .push(transition);
+                drains.insert(transition, drain);
             })?;
             if drains.is_empty() {
                 return Ok(Vec::new());
             }
             let sql = "SELECT transition_id, item_ref, kind FROM switch_manifest NOT INDEXED";
             table_rows(c, sql, &mut |r| {
-                let of = readable::<TransitionId>(r, 0);
-                if let Some((.., d)) = drains.iter_mut().find(|(.., d)| Some(d.transition) == of) {
+                if let Some(d) = readable(r, 0).and_then(|of| drains.get_mut(&of)) {
                     let text = |at| r.get(at).unwrap_or_default();
                     d.items.push((text(1), text(2)));
                 }
             })?;
-            let sql = "SELECT principal, operation_id, result FROM operations NOT INDEXED
-                       WHERE method = 'swarm.mode.begin'";
+            let sql = "SELECT principal, operation_id, result,
+                           CASE WHEN json_valid(CAST(result AS TEXT))
+                               THEN json_extract(CAST(result AS TEXT), '$.transition_id') END
+                       FROM operations NOT INDEXED WHERE method = 'swarm.mode.begin'";
             table_rows(c, sql, &mut |r| {
-                let (by, id): (String, String) =
-                    (r.get(0).unwrap_or_default(), r.get(1).unwrap_or_default());
+                let request = (r.get(0).unwrap_or_default(), r.get(1).unwrap_or_default());
                 let result: Vec<u8> = r.get(2).unwrap_or_default();
-                for (principal, operation, d) in &mut drains {
-                    let its_own = *principal == by && *operation == id;
-                    d.answers.push((its_own, result.clone()));
+                let own = begun.get(&request).map_or(&[][..], Vec::as_slice);
+                let named = readable(r, 3).filter(|t| !own.contains(t));
+                let own = own.iter().map(|t| (*t, true));
+                for (transition, its_own) in own.chain(named.map(|t| (t, false))) {
+                    if let Some(d) = drains.get_mut(&transition) {
+                        d.answers.push((its_own, result.clone()));
+                    }
                 }
             })?;
-            Ok(drains.into_iter().map(|(.., d)| d).collect())
+            Ok(drains.into_values().collect())
         })
     }
 
