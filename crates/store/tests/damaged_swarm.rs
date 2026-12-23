@@ -8743,8 +8743,6 @@ mod tests {
         }
     }
 
-    /// What the damaged Swarm itself and its members may still do (SPEC §15.11): a broken
-    /// value never gives anybody a power that the sound ledger refuses.
     /// Names whose earlier holder has a session that the native host got back (SPEC §14.9),
     /// on sound ledgers. A later holder that never bound has no session, so its end touches
     /// none and archives none: the agent may be somebody else's by now.
@@ -8965,6 +8963,8 @@ mod tests {
         }
     }
 
+    /// What the damaged Swarm itself and its members may still do (SPEC §15.11): a broken
+    /// value never gives anybody a power that the sound ledger refuses.
     mod gains {
         use super::*;
         use std::collections::{BTreeMap, BTreeSet};

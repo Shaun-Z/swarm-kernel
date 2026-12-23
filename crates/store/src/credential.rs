@@ -445,8 +445,16 @@ fn proven(
                 Err(StoreError::Corrupt(_)) if past_damage => {}
                 Err(e) => return Err(e),
             }
+            // A configured member leaves no generation behind, so a later write finds the
+            // proof only in the session: a session that is over serves nobody.
             if !before.contains(&member) {
-                generation_over(tx, swarm, &member, uint(epoch)?)?;
+                match session_over(tx, swarm, &member, &session, epoch) {
+                    Ok(()) => {}
+                    Err(StoreError::Corrupt(_)) => {
+                        generation_over(tx, swarm, &member, uint(epoch)?)?;
+                    }
+                    Err(e) => return Err(e),
+                }
             }
         }
         EndCause::SessionEnded => session_over(tx, swarm, &member, &session, epoch)?,

@@ -285,16 +285,7 @@ mod tests {
                 "policy.commit" => Some(commit(&mut h, "alice")),
                 "remove" | "stop_all" => Some(terminate(&mut h, what)),
                 "replaced" => {
-                    raw(&h)
-                        .execute_batch(&format!(
-                            "INSERT INTO sessions (session_id, swarm_id, member, epoch, driver,
-                                 binding)
-                             SELECT '{NEXT}', swarm_id, member, 2, driver, binding
-                             FROM sessions WHERE session_id = '{ALICE}';
-                             UPDATE sessions SET replaced_at = {NOW}
-                             WHERE session_id = '{ALICE}'"
-                        ))
-                        .unwrap();
+                    replace_alice(&h);
                     None
                 }
                 _ => None,
@@ -315,6 +306,47 @@ mod tests {
             h.service.store_mut().commit_lifecycle(w).unwrap();
             assert_eq!(live(&h), left, "{what}");
         }
+    }
+
+    /// A credential that a write did not see, because its row was damaged, is found by the
+    /// next write after a repair. A configured member has no generation that shows its end,
+    /// but its session does, ended or replaced.
+    #[test]
+    fn a_credential_that_was_overlooked_ends_after_the_repair() {
+        for (what, replaced) in [("ended", false), ("replaced", true)] {
+            for column in ["state", "swarm_id"] {
+                let mut h = harness("kernel", "off");
+                let of = |h: &H, set: &str| {
+                    let sql = format!("UPDATE credentials SET {set} WHERE session_id = '{ALICE}'");
+                    assert_eq!(raw(h).execute(&sql, []).unwrap(), 1);
+                };
+                of(&h, &format!("{column} = 'x'"));
+                if replaced {
+                    replace_alice(&h);
+                }
+                assert!(commit(&mut h, "alice").ok().is_some(), "{what} {column}");
+                let sound = if column == "state" { "live" } else { SWARM };
+                of(&h, &format!("{column} = '{sound}'"));
+                let mut h = h.restart().unwrap();
+                assert!(h.service.is_served(&swarm()), "{what} {column}");
+                assert_eq!(live(&h), [true, true], "{what} {column}");
+                let w = write(&h);
+                h.service.store_mut().commit_lifecycle(w).unwrap();
+                assert_eq!(live(&h), [false, true], "{what} {column}");
+            }
+        }
+    }
+
+    /// `alice` gets a newer session.
+    fn replace_alice(h: &H) {
+        raw(h)
+            .execute_batch(&format!(
+                "INSERT INTO sessions (session_id, swarm_id, member, epoch, driver, binding)
+                 SELECT '{NEXT}', swarm_id, member, 2, driver, binding
+                 FROM sessions WHERE session_id = '{ALICE}';
+                 UPDATE sessions SET replaced_at = {NOW} WHERE session_id = '{ALICE}'"
+            ))
+            .unwrap();
     }
 
     /// `kid`, terminated.
@@ -436,9 +468,17 @@ mod tests {
         let mut policy: Value = serde_json::from_slice(&stored.policy).unwrap();
         let members = policy["members"].as_array_mut().unwrap();
         members.retain(|m| m["member_id"] != leaves);
+        let replaced: bool = raw(h)
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM sessions WHERE session_id = ?1)",
+                [NEXT],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let (session, epoch) = if replaced { (NEXT, 2) } else { (ALICE, 1) };
         let plan = match leaves {
             "alice" => json!([{"action": "archive", "member_id": "alice", "replay_key": "r",
-                "expected_session": {"session_id": ALICE, "epoch": 1}}]),
+                "expected_session": {"session_id": session, "epoch": epoch}}]),
             _ => json!([]),
         };
         let p = json!({"swarm_id": SWARM, "expected_revision": 1, "policy": policy, "plan": plan,
