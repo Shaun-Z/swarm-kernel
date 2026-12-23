@@ -3693,8 +3693,9 @@ mod tests {
                 ("observer", OBS2, Some(OP2), GOOD),
             ] {
                 db.execute(
-                    "INSERT OR IGNORE INTO principals (principal_id, kind, operator, epoch, revoked)
-                 VALUES (?1, ?2, ?3, 1, 0)",
+                    "INSERT OR IGNORE INTO principals (principal_id, kind, operator, epoch,
+                     token_hash, revoked)
+                 VALUES (?1, ?2, ?3, 1, randomblob(32), 0)",
                     (id, kind, operator),
                 )
                 .unwrap();
@@ -5471,9 +5472,10 @@ mod tests {
                 db.execute(sql, [&id("win", swarm, 1), &window]).unwrap();
             }
             // Nothing of `BAD` is theirs from here on.
-            raw(&h)
-                .execute("DELETE FROM grants WHERE swarm_id = ?1", [BAD])
-                .unwrap();
+            for table in ["grants", "driver_attachments"] {
+                let sql = format!("DELETE FROM {table} WHERE swarm_id = ?1");
+                raw(&h).execute(&sql, [BAD]).unwrap();
+            }
             h.restart().unwrap()
         }
 
@@ -6276,6 +6278,32 @@ mod tests {
             }
         }
 
+        /// The same for the pending proposals: the index of them names another row than the
+        /// one that waits.
+        #[test]
+        fn a_stale_index_hides_no_changed_proposal() {
+            let h = harness();
+            change(
+                &h,
+                &format!("UPDATE proposals SET state = 'rejected' WHERE swarm_id = '{BAD}'"),
+            );
+            past_index(
+                &h,
+                "proposals_pending",
+                &format!(
+                    "UPDATE proposals SET provider = iif(swarm_id = '{BAD}', 'claude', provider),
+                         state = iif(swarm_id = '{BAD}', 'pending', 'rejected')"
+                ),
+            );
+            let check = |pragma: &str| -> String {
+                let sql = format!("PRAGMA {pragma}");
+                raw(&h).query_row(&sql, [], |r| r.get(0)).unwrap()
+            };
+            assert!(check("integrity_check").contains("proposals_pending"));
+            assert_eq!(check("quick_check"), "ok");
+            marked(h, "proposal");
+        }
+
         /// What the check found counts before the first request, also when the first read or
         /// write after it fails.
         #[test]
@@ -6442,6 +6470,11 @@ mod tests {
                 if sound {
                     assert!(served(&h.restart().unwrap(), BAD));
                 } else {
+                    marked(h, "proposal");
+                    // A list reads a settled one too.
+                    let h = harness();
+                    change(&h, &sql);
+                    change(&h, "UPDATE proposals SET state = 'rejected'");
                     marked(h, "proposal");
                 }
             }
@@ -6858,7 +6891,11 @@ mod tests {
             }
             counted(&db);
             // `BAD` and `GOOD` have principals of their own.
-            db.execute_batch("DELETE FROM grants").unwrap();
+            db.execute_batch(&format!(
+                "DELETE FROM grants;
+                 UPDATE driver_attachments SET driver = '{DRV2}' WHERE swarm_id = '{GOOD}'"
+            ))
+            .unwrap();
             for (n, kind, who, operator, revoked, swarm) in [
                 (101, "operator", OP, None, 0, Some(BAD)),
                 (102, "driver", DRV, Some(OP), 0, Some(BAD)),
@@ -8205,7 +8242,10 @@ mod tests {
                     false,
                 ),
                 (
-                    delivery(&format!("hard_end = {week}, held_remaining = 1"), 4),
+                    delivery(
+                        &format!("expires_at = {week}, hard_end = {week}, held_remaining = 1"),
+                        4,
+                    ),
                     true,
                 ),
                 (
