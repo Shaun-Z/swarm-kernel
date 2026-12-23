@@ -62,10 +62,11 @@
 //!   `delivery.available` that came due is routed with its reply.
 //! - `{name, close: "<connection>"}`: the connection closes (its attachment ends).
 //! - `{name, tick: true, advance_ms?}`: the clock advances, then one service tick.
-//! - `{name, restart: true, max_frame?, wall_back_ms?}`: the service restarts on the
+//! - `{name, restart: true, max_frame?, wall_back_ms?, fail_point?}`: the service restarts on the
 //!   same store; all attachments and connections are gone. `max_frame` restarts with
 //!   that frame limit (configuration lowered after data was stored). `wall_back_ms`
-//!   sets the wall clock back by that much while the service is stopped.
+//!   sets the wall clock back by that much while the service is stopped. `fail_point`
+//!   fails one write that the kernel makes at that start.
 //! - `{name, seed_authority: {swarm_id: partial record}}`: authority records are
 //!   rewritten in the fixture `authority` form (test-only; reaches states the
 //!   protocol never leaves, e.g. an open window on a `kernel` Swarm).
@@ -1251,6 +1252,14 @@ fn silent_step<S: FixtureStore>(
             let now = swarm_kernel_core::traits::Clock::wall(&*h.clock);
             h.clock.set_wall(WallMs(now.0.saturating_sub(ms)));
         }
+        let point = match step.get("fail_point").and_then(Value::as_str) {
+            Some(n) => Some(S::write_point(n).ok_or(format!("{name}: unknown write point {n}"))?),
+            None => None,
+        };
+        let faults = h.faults.clone();
+        if let Some(p) = point {
+            faults.arm(p, 1);
+        }
         let h = match step.get("max_frame").and_then(Value::as_u64) {
             Some(m) => {
                 let m = usize::try_from(m).map_err(|_| format!("{name}: max_frame"))?;
@@ -1258,6 +1267,9 @@ fn silent_step<S: FixtureStore>(
             }
             None => h.restart()?,
         };
+        if let Some(p) = point {
+            faults.disarm(p);
+        }
         runner = Runner {
             h,
             default_version,
