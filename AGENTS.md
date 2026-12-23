@@ -50,7 +50,9 @@ All four must pass after the final edit of any kernel change. Cross checks of cr
 ## Host limits
 
 - Development runs on one shared x86_64 Linux machine (Ubuntu 22.04, glibc 2.35, 64 CPUs) that other people also use. `.cargo/config.toml` caps builds at 16 parallel jobs; leave the rest of the machine to its other users and do not raise the cap with `-j` or `CARGO_BUILD_JOBS`. CI may set its own value.
-- One target directory (`target/`) is shared by every member and Cargo serializes concurrent builds on its lock. Iterate with `cargo check` and focused tests (`cargo test -p <crate> <filter>`); announce long or release builds to the other members first.
+- `target/` of this checkout is shared, and Cargo serializes concurrent builds on its lock. Members who work in their own worktree or export set `CARGO_TARGET_DIR` and keep one full target directory each. Iterate with `cargo check` and focused tests (`cargo test -p <crate> <filter>`); announce release builds to the other members first.
+- The disk is nearly full and shared too. For builds outside this checkout set `CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=0`. Start no full gate with less than 30 GB free on `/`, and delete exports and build output you no longer need.
+- A full gate may run test binaries side by side, with at most 32 test threads in total (processes times `RUST_TEST_THREADS`). Run every test of `crates/store/tests/damaged_swarm.rs` in a process of its own: in one process its threads block each other for more than 20 minutes. Count the runs that ended against the runs that were started, so that a test that never ran is noticed.
 - Every gate (format, lint, tests, cross checks, the release binary that the plugin pins, and the plugin's tests against it) runs on this host. Report host, target, toolchain version and the Git tree hash with each result.
 - A test that fails only sometimes is a finding. Do not repeat it until it passes.
 - A fault that is caught only by a kernel that did not start, or by a timeout, does not count.
