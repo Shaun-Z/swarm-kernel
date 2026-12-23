@@ -38,6 +38,7 @@ mod tests {
     const LEAD: &str = "sess_0123456789ABCDEFGHJKMNPQRS";
     const ALICE: &str = "sess_1123456789ABCDEFGHJKMNPQRS";
     const KID: &str = "sess_2123456789ABCDEFGHJKMNPQRS";
+    const NEXT: &str = "sess_3123456789ABCDEFGHJKMNPQRS";
     const WATCHER: &str = "obs_0123456789ABCDEFGHJKMNPQRS";
     const NOW: u64 = 1_700_000_000_000;
 
@@ -255,6 +256,111 @@ mod tests {
         }
     }
 
+    /// A credential whose issuer cannot be read ends with its member and its session, by the
+    /// write that ends them or with the next one. Left alive, it would refuse every write
+    /// once the issuer reads again: nothing would prove its end by then.
+    #[test]
+    fn an_unreadable_issuer_keeps_no_credential_of_what_is_over() {
+        let terminate = |h: &mut H, scope: &str| {
+            let mut p = json!({"swarm_id": SWARM, "scope": scope, "operation_id": "t"});
+            if scope == "remove" {
+                p["target_member_id"] = json!("kid");
+            }
+            call(h, "operator", "member.terminate", &p)
+        };
+        for (what, left) in [
+            ("nothing", [true, true]),
+            ("policy.commit", [false, true]),
+            ("remove", [true, false]),
+            ("stop_all", [true, false]),
+            ("member alone", [true, false]),
+            ("replaced", [false, true]),
+        ] {
+            let mut h = harness("kernel", "off");
+            let issuer = |revoked: u8| {
+                format!("UPDATE principals SET revoked = {revoked} WHERE principal_id = '{DRV}'")
+            };
+            assert_eq!(raw(&h).execute(&issuer(7), []).unwrap(), 1);
+            let r = match what {
+                "policy.commit" => Some(commit(&mut h, "alice")),
+                "remove" | "stop_all" => Some(terminate(&mut h, what)),
+                "replaced" => {
+                    replace_alice(&h);
+                    None
+                }
+                _ => None,
+            };
+            assert!(r.is_none_or(|r| r.ok().is_some()), "{what}");
+            let mut w = write(&h);
+            if what == "member alone" {
+                w.raise_lineage().unwrap();
+                w.lineage.push(over(Some(1)));
+            }
+            h.service.store_mut().commit_lifecycle(w).unwrap();
+            assert_eq!(live(&h), left, "{what}");
+            assert_eq!(raw(&h).execute(&issuer(0), []).unwrap(), 1);
+            let mut h = h.restart().unwrap();
+            assert!(h.service.is_served(&swarm()), "{what}");
+            // No pure removal, so it would not go on beside a credential without a proof.
+            let w = write(&h);
+            h.service.store_mut().commit_lifecycle(w).unwrap();
+            assert_eq!(live(&h), left, "{what}");
+        }
+    }
+
+    /// A credential that a write did not see, because its row was damaged, is found by the
+    /// next write after a repair. A configured member has no generation that shows its end,
+    /// but its session does, ended or replaced.
+    #[test]
+    fn a_credential_that_was_overlooked_ends_after_the_repair() {
+        for (what, replaced) in [("ended", false), ("replaced", true)] {
+            for column in ["state", "swarm_id"] {
+                let mut h = harness("kernel", "off");
+                let of = |h: &H, set: &str| {
+                    let sql = format!("UPDATE credentials SET {set} WHERE session_id = '{ALICE}'");
+                    assert_eq!(raw(h).execute(&sql, []).unwrap(), 1);
+                };
+                of(&h, &format!("{column} = 'x'"));
+                if replaced {
+                    replace_alice(&h);
+                }
+                assert!(commit(&mut h, "alice").ok().is_some(), "{what} {column}");
+                let sound = if column == "state" { "live" } else { SWARM };
+                of(&h, &format!("{column} = '{sound}'"));
+                let mut h = h.restart().unwrap();
+                assert!(h.service.is_served(&swarm()), "{what} {column}");
+                assert_eq!(live(&h), [true, true], "{what} {column}");
+                let w = write(&h);
+                h.service.store_mut().commit_lifecycle(w).unwrap();
+                assert_eq!(live(&h), [false, true], "{what} {column}");
+            }
+        }
+    }
+
+    /// `alice` gets a newer session.
+    fn replace_alice(h: &H) {
+        raw(h)
+            .execute_batch(&format!(
+                "INSERT INTO sessions (session_id, swarm_id, member, epoch, driver, binding)
+                 SELECT '{NEXT}', swarm_id, member, 2, driver, binding
+                 FROM sessions WHERE session_id = '{ALICE}';
+                 UPDATE sessions SET replaced_at = {NOW} WHERE session_id = '{ALICE}'"
+            ))
+            .unwrap();
+    }
+
+    /// `kid`, terminated.
+    fn over(activated_epoch: Option<u64>) -> LineageMember {
+        LineageMember {
+            activated_epoch,
+            state: LineageState::Terminated,
+            terminated_at: Some(WallMs(NOW + 1)),
+            terminated_reason: Some(TerminationReason::Removed),
+            terminated_by: Some("test".into()),
+            ..kid()
+        }
+    }
+
     /// A write that terminates a member is the proof that it is over, also when its generation
     /// has an epoch that does not cover the credential.
     #[test]
@@ -281,13 +387,7 @@ mod tests {
             assert_eq!(raw(&h).execute(&format!("UPDATE {of}"), []).unwrap(), 1);
             let mut w = write(&h);
             w.raise_lineage().unwrap();
-            let mut over = kid();
-            over.activated_epoch = epoch.parse().ok();
-            over.state = LineageState::Terminated;
-            over.terminated_at = Some(WallMs(NOW + 1));
-            over.terminated_reason = Some(TerminationReason::Removed);
-            over.terminated_by = Some("test".into());
-            w.lineage.push(over);
+            w.lineage.push(over(epoch.parse().ok()));
             let store = h.service.store_mut();
             store.commit_lifecycle(w).unwrap();
             assert_eq!(live(&h), [true, false], "{epoch}");
@@ -368,9 +468,17 @@ mod tests {
         let mut policy: Value = serde_json::from_slice(&stored.policy).unwrap();
         let members = policy["members"].as_array_mut().unwrap();
         members.retain(|m| m["member_id"] != leaves);
+        let replaced: bool = raw(h)
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM sessions WHERE session_id = ?1)",
+                [NEXT],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let (session, epoch) = if replaced { (NEXT, 2) } else { (ALICE, 1) };
         let plan = match leaves {
             "alice" => json!([{"action": "archive", "member_id": "alice", "replay_key": "r",
-                "expected_session": {"session_id": ALICE, "epoch": 1}}]),
+                "expected_session": {"session_id": session, "epoch": epoch}}]),
             _ => json!([]),
         };
         let p = json!({"swarm_id": SWARM, "expected_revision": 1, "policy": policy, "plan": plan,

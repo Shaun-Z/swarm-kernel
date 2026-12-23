@@ -348,7 +348,14 @@ fn settle_by(
             &mut policy_read,
         ) {
             Ok(true) => out.push((row, expires_at, cause)),
-            Ok(false) => {}
+            // Its issuer cannot be read, but it may be over for another reason. Left alive,
+            // it would lack the proof of that once the issuer reads again.
+            Ok(false) => match over_without_issuer(tx, swarm, row, at, before) {
+                Ok(Some(cause)) => out.push((row, expires_at, cause.as_str().to_owned())),
+                // Nothing proves an end, so it stays as it is.
+                Ok(None) | Err(StoreError::Corrupt(_)) => {}
+                Err(e) => return Err(e),
+            },
             Err(e @ StoreError::Corrupt(_)) if past_damage => {
                 // A missing row is no damage.
                 met_damage |= !e.is_missing();
@@ -374,6 +381,38 @@ fn session_ended_at(tx: &Connection, row: i64, at: WallMs) -> Result<bool, Store
         |r| r.get(0),
     )
     .map_err(|e| sql_err(&e))
+}
+
+/// What else than its issuer ended the credential in `row`: this write ended its member or
+/// its session, or the session is over.
+fn over_without_issuer(
+    tx: &Connection,
+    swarm: &SwarmId,
+    row: i64,
+    at: WallMs,
+    before: &BTreeSet<String>,
+) -> Result<Option<EndCause>, StoreError> {
+    if session_ended_at(tx, row, at)? {
+        return Ok(Some(EndCause::SessionEnded));
+    }
+    let (member, session, epoch): (String, String, i64) = tx
+        .query_row(
+            "SELECT member, session_id, epoch FROM credentials WHERE rowid = ?1",
+            [row],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .map_err(|e| sql_err(&e))?;
+    match session_over(tx, swarm, &member, &session, epoch) {
+        Ok(()) => return Ok(Some(EndCause::SessionEnded)),
+        Err(StoreError::Corrupt(_)) => {}
+        Err(e) => return Err(e),
+    }
+    let gone = before.contains(&member)
+        && !configured(tx, swarm)?.contains(&member)
+        && !crate::lifecycle::generations(tx, swarm, &member)?
+            .iter()
+            .any(|m| m.state == LineageState::Active);
+    Ok(gone.then_some(EndCause::MemberEnded))
 }
 
 /// Whether the rows prove that the credential in `row` ended by `cause`. The query compares
@@ -426,8 +465,16 @@ fn proven(
                 Err(StoreError::Corrupt(_)) if past_damage => {}
                 Err(e) => return Err(e),
             }
+            // A configured member leaves no generation behind, so a later write finds the
+            // proof only in the session: a session that is over serves nobody.
             if !before.contains(&member) {
-                generation_over(tx, swarm, &member, uint(epoch)?)?;
+                match session_over(tx, swarm, &member, &session, epoch) {
+                    Ok(()) => {}
+                    Err(StoreError::Corrupt(_)) => {
+                        generation_over(tx, swarm, &member, uint(epoch)?)?;
+                    }
+                    Err(e) => return Err(e),
+                }
             }
         }
         EndCause::SessionEnded => session_over(tx, swarm, &member, &session, epoch)?,
