@@ -3002,8 +3002,8 @@ mod tests {
             raw(&h).execute(sql, []).unwrap();
             let requests = requests(&h);
             let first = damages.iter().position(|d| d == sql).unwrap();
-            for n in 0..requests.len() {
-                let (who, method, p) = &requests[(first + n) % requests.len()];
+            let turn = requests.iter().cycle().skip(first % requests.len());
+            for (n, (who, method, p)) in turn.take(requests.len()).enumerate() {
                 approve(&mut h, method, p, n);
                 let c = caller_of(&h, who, true);
                 let (raw, notes, _) = answer(&mut h, &c, method, p);
