@@ -434,30 +434,23 @@ impl CredentialStore for SqliteStore {
         &self,
         token_hash: &[u8; 32],
     ) -> Result<Option<(Credential, [u8; 32])>, StoreError> {
-        self.read_by_id(
-            "credential",
-            "SELECT swarm_id FROM credentials WHERE token_hash = ?1",
-            &&token_hash[..],
-            |c| {
-                let row = c
-                    .query_row(
-                        &format!(
-                            "SELECT {COLUMNS}, token_hash FROM credentials WHERE token_hash = ?1"
-                        ),
-                        [&token_hash[..]],
-                        |r| {
-                            Ok(decode(r).and_then(|cred| {
-                                let hash: Vec<u8> = r.get(12).map_err(|e| sql_err(&e))?;
-                                let hash: [u8; 32] = hash.try_into().map_err(|_| corrupt())?;
-                                Ok((cred, hash))
-                            }))
-                        },
-                    )
-                    .optional()
-                    .map_err(|e| sql_err(&e))?;
-                row.transpose()
-            },
-        )
+        self.read_at_login("credential", |c| {
+            let row = c
+                .query_row(
+                    &format!("SELECT {COLUMNS}, token_hash FROM credentials WHERE token_hash = ?1"),
+                    [&token_hash[..]],
+                    |r| {
+                        Ok(decode(r).and_then(|cred| {
+                            let hash: Vec<u8> = r.get(12).map_err(|e| sql_err(&e))?;
+                            let hash: [u8; 32] = hash.try_into().map_err(|_| corrupt())?;
+                            Ok((cred, hash))
+                        }))
+                    },
+                )
+                .optional()
+                .map_err(|e| sql_err(&e))?;
+            row.transpose()
+        })
     }
 
     fn session_current(

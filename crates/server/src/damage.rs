@@ -13,9 +13,10 @@ use std::collections::BTreeSet;
 use swarm_kernel_core::error::KernelError;
 use swarm_kernel_core::ids::SwarmId;
 use swarm_kernel_core::lineage::TerminateScope;
-use swarm_kernel_core::traits::Damage;
+use swarm_kernel_core::traits::{Damage, Whose};
 use swarm_kernel_proto::envelope::Params;
 
+use crate::caller::Caller;
 use crate::event::Event;
 use crate::service::{Service, Store};
 
@@ -24,8 +25,8 @@ use crate::service::{Service, Store};
 pub(crate) struct Damaged {
     /// The marked Swarms.
     swarms: BTreeSet<SwarmId>,
-    /// The kinds of damaged rows that name no Swarm, each logged once.
-    unnamed: BTreeSet<&'static str>,
+    /// The damage that marks no Swarm, each kind logged once.
+    unnamed: BTreeSet<Damage>,
     /// Rows whose content the service could not decode, since the last
     /// [`Service::contain_damage`]. The store keeps its own list.
     met: RefCell<BTreeSet<Damage>>,
@@ -64,7 +65,7 @@ impl<S: Store> Service<S> {
     ) -> Result<T, KernelError> {
         row.map_err(|_| {
             self.damaged.met.borrow_mut().insert(Damage {
-                swarm: Some(*swarm),
+                whose: Whose::Swarm(*swarm),
                 kind,
             });
             KernelError::CorruptStore
@@ -78,9 +79,10 @@ impl<S: Store> Service<S> {
         let mut met = self.store.take_damage();
         met.append(&mut self.damaged.met.borrow_mut());
         let mut marked = false;
-        for &Damage { swarm, kind } in &met {
-            match swarm {
-                Some(swarm) => {
+        for &damage in &met {
+            let kind = damage.kind;
+            match damage.whose {
+                Whose::Swarm(swarm) => {
                     if self.damaged.swarms.insert(swarm) {
                         marked = true;
                         self.notes.push(format!(
@@ -89,10 +91,18 @@ impl<S: Store> Service<S> {
                         ));
                     }
                 }
-                None => {
-                    if self.damaged.unnamed.insert(kind) {
+                Whose::Nobody => {
+                    if self.damaged.unnamed.insert(damage) {
                         self.notes.push(format!(
                             "a stored {kind} row is damaged and names no swarm; it is passed over"
+                        ));
+                    }
+                }
+                Whose::Login => {
+                    if self.damaged.unnamed.insert(damage) {
+                        self.notes.push(format!(
+                            "a login met a damaged stored {kind} row and was refused; no swarm is \
+                             marked for it"
                         ));
                     }
                 }
@@ -102,6 +112,27 @@ impl<S: Store> Service<S> {
             self.store.leave_out(&self.damaged.swarms);
         }
         met
+    }
+
+    /// Whether a session `caller` whose token was just verified may log in. It reads more
+    /// than the token's own row, and what it meets damaged marks no Swarm, because the
+    /// caller is not authenticated yet.
+    pub fn login_current(&mut self, caller: &Caller) -> bool {
+        let earlier = (
+            self.store.take_damage(),
+            std::mem::take(&mut *self.damaged.met.borrow_mut()),
+        );
+        let current = matches!(self.credential_current(caller), Ok(true));
+        let mut met = self.store.take_damage();
+        met.append(&mut self.damaged.met.borrow_mut());
+        let mut keep = earlier.1;
+        keep.extend(earlier.0);
+        keep.extend(met.into_iter().map(|d| Damage {
+            whose: Whose::Login,
+            ..d
+        }));
+        *self.damaged.met.borrow_mut() = keep;
+        current
     }
 
     /// `None` when stored records of one Swarm are damaged or missing, so that the

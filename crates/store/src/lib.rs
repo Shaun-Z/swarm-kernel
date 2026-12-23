@@ -690,13 +690,14 @@ impl SqliteStore {
         &self,
         find: impl FnOnce(&Connection) -> Result<Option<FoundPrincipal>, StoreError>,
     ) -> Result<Option<PrincipalRecord>, StoreError> {
-        let Some(found) = self.read(find)? else {
-            return Ok(None);
-        };
+        Ok(self.read(find)?.map(|found| self.principal_record(found)))
+    }
+
+    fn principal_record(&self, found: FoundPrincipal) -> PrincipalRecord {
         if found.unreadable_grant {
             self.damaged(None, "grant");
         }
-        Ok(Some(found.record))
+        found.record
     }
 
     /// Runs `f` in one `BEGIN IMMEDIATE` transaction. `point` fires before it begins
@@ -2714,7 +2715,7 @@ impl PrincipalStore for SqliteStore {
         &self,
         token_hash: &[u8; 32],
     ) -> Result<Option<PrincipalRecord>, StoreError> {
-        self.principal_found(|c| {
+        let found = self.read_at_login("principal", |c| {
             c.query_row(
                 &format!(
                     "SELECT {PRINCIPAL_COLUMNS} FROM principals
@@ -2727,7 +2728,8 @@ impl PrincipalStore for SqliteStore {
             .map_err(|e| sql_err(&e))?
             .map(|row| principal_from(c, row))
             .transpose()
-        })
+        })?;
+        Ok(found.map(|found| self.principal_record(found)))
     }
 
     fn principals(&self) -> Result<Vec<PrincipalRecord>, StoreError> {

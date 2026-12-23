@@ -9,7 +9,7 @@ use std::collections::BTreeSet;
 
 use rusqlite::{Connection, OptionalExtension};
 use swarm_kernel_core::ids::SwarmId;
-use swarm_kernel_core::traits::{Damage, DamageStore, Reader, StoreError};
+use swarm_kernel_core::traits::{Damage, DamageStore, Reader, StoreError, Whose};
 
 use crate::SqliteStore;
 use crate::codec::{principal, sql_err};
@@ -49,7 +49,24 @@ impl DamageStore for SqliteStore {
 
 impl SqliteStore {
     pub(crate) fn damaged(&self, swarm: Option<SwarmId>, kind: &'static str) {
-        self.damage.borrow_mut().insert(Damage { swarm, kind });
+        let whose = swarm.map_or(Whose::Nobody, Whose::Swarm);
+        self.damage.borrow_mut().insert(Damage { whose, kind });
+    }
+
+    /// The `kind` row that a login looked up by its token. Damage of it marks no Swarm:
+    /// the token may have ended long ago, and the row cannot say (SPEC §15.11).
+    pub(crate) fn read_at_login<T>(
+        &self,
+        kind: &'static str,
+        f: impl FnOnce(&Connection) -> Result<T, StoreError>,
+    ) -> Result<T, StoreError> {
+        let out = self.read(f);
+        // The hash of the token found the row, so this is never a missing one.
+        if matches!(out, Err(StoreError::Corrupt)) {
+            let whose = Whose::Login;
+            self.damage.borrow_mut().insert(Damage { whose, kind });
+        }
+        out
     }
 
     /// Whether a damaged row of `swarm` must look like a missing one to the reader. A row

@@ -10,7 +10,7 @@ use swarm_kernel_core::shadow::{
 };
 use swarm_kernel_core::traits::{AuditEvent, OperationRecord, PrincipalRef, StoreError, WallMs};
 
-use crate::codec::{corrupt, int, parse, sql_err, uint};
+use crate::codec::{MAX_NUMBER, corrupt, int, parse, sql_err, uint};
 use crate::damage::served;
 use crate::{AuditCtx, SqliteStore, points, push_audit, record_operation};
 
@@ -618,12 +618,21 @@ impl ShadowStore for SqliteStore {
         )
     }
 
-    fn shadow_total(&self) -> Result<u64, StoreError> {
+    fn shadow_total(&self, per_window: u64) -> Result<u64, StoreError> {
         self.read(|c| {
             let n: i64 = c
                 .query_row(
-                    "SELECT coalesce(sum(observations), 0) FROM shadow_windows",
-                    [],
+                    concat!(
+                        "SELECT coalesce(sum(min(observations, ?1)), 0) FROM shadow_windows
+                         WHERE typeof(observations) = 'integer'
+                           AND observations BETWEEN 0 AND ?2 AND ",
+                        served!("swarm_id", "?3")
+                    ),
+                    params![
+                        int(per_window.min(MAX_NUMBER))?,
+                        int(MAX_NUMBER)?,
+                        self.left_out
+                    ],
                     |r| r.get(0),
                 )
                 .map_err(|e| sql_err(&e))?;
