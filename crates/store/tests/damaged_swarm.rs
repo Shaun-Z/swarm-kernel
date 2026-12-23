@@ -1997,6 +1997,123 @@ mod tests {
         }
     }
 
+    /// The rows of the comparison windows of `swarm`.
+    fn shadow_rows(h: &H, swarm: &str) -> Vec<String> {
+        let db = raw(h);
+        let mut all = Vec::new();
+        for table in ["shadow_attempts", "shadow_aggregates", "shadow_gaps"] {
+            let sql = format!("SELECT * FROM {table} WHERE window_id = ?1 ORDER BY 1, 2, 3");
+            let mut stmt = db.prepare(&sql).unwrap();
+            let columns = stmt.column_count();
+            let mut rows = stmt.query([id("win", swarm, 1)]).unwrap();
+            while let Some(r) = rows.next().unwrap() {
+                let row: Vec<_> = (0..columns).map(|c| r.get_ref(c).unwrap()).collect();
+                all.push(format!("{table} {row:?}"));
+            }
+        }
+        all
+    }
+
+    /// The pass over the comparison attempts writes nothing for a Swarm whose damaged row
+    /// it meets, whichever row that is and wherever it stands in the list.
+    #[test]
+    fn a_comparison_pass_writes_nothing_for_a_swarm_it_marks() {
+        let window = |n| id("win", BAD, n);
+        let damage = |set: &str, of: &str| {
+            format!(
+                "UPDATE shadow_attempts SET {set} WHERE window_id = '{}' AND attempt_id = '{of}'",
+                window(1)
+            )
+        };
+        for damage in [
+            // Met when the state is decoded, before and after the sound rows.
+            damage("state = x'7b'", "a"),
+            damage("state = x'7b'", "z"),
+            // Met by the read of the list.
+            damage("next_deadline = -1", "a"),
+            damage("next_deadline = -1", "z"),
+            // Met by the read of the window.
+            format!(
+                "UPDATE shadow_windows SET state = 'x' WHERE window_id = '{}'",
+                window(1)
+            ),
+            String::new(),
+        ] {
+            let mut h = harness();
+            let db = raw(&h);
+            for swarm in [BAD, GOOD] {
+                for n in ["m", "z"] {
+                    let sql = format!(
+                        "INSERT INTO shadow_attempts SELECT window_id, '{n}', state, next_deadline
+                         FROM shadow_attempts WHERE attempt_id = 'a' AND window_id = '{}'",
+                        id("win", swarm, 1)
+                    );
+                    assert_eq!(db.execute(&sql, []).unwrap(), 1);
+                }
+            }
+            db.execute_batch(&damage).unwrap();
+            let before = [shadow_rows(&h, BAD), shadow_rows(&h, GOOD)];
+            h.clock.advance(LATER);
+            h.tick().unwrap();
+            let sound = damage.is_empty();
+            assert_eq!(
+                h.service.is_served(&BAD.parse().unwrap()),
+                sound,
+                "{damage}"
+            );
+            assert_eq!(shadow_rows(&h, BAD) == before[0], !sound, "{damage}");
+            assert_ne!(shadow_rows(&h, GOOD), before[1], "{damage}");
+        }
+    }
+
+    /// Drops that the transport counted and that wait for the next pass.
+    #[test]
+    fn waiting_drops_of_a_marked_swarm_are_not_written() {
+        for (mark, damage) in [
+            (false, None),
+            // Marked before the pass.
+            (true, Some("UPDATE intents SET kind = 'x' WHERE swarm_id")),
+            // Marked by the pass, when it reads the window.
+            (
+                false,
+                Some("UPDATE shadow_windows SET state = 'x' WHERE swarm_id"),
+            ),
+        ] {
+            let mut h = harness();
+            let db = raw(&h);
+            db.execute_batch(
+                "DELETE FROM shadow_attempts;
+                 UPDATE shadow_windows SET state = 'open', closed_at = NULL",
+            )
+            .unwrap();
+            for swarm in [BAD, GOOD] {
+                let window = id("win", swarm, 1).parse().unwrap();
+                let watcher = WATCHER.parse().unwrap();
+                h.service.note_queue_share_drops(watcher, window, 7);
+            }
+            if let Some(damage) = damage {
+                db.execute(&format!("{damage} = '{BAD}'"), []).unwrap();
+            }
+            if mark {
+                call(
+                    &mut h,
+                    "driver",
+                    "driver.intents",
+                    &json!({"swarm_id": BAD}),
+                );
+            }
+            assert_eq!(h.service.is_served(&BAD.parse().unwrap()), !mark);
+            h.clock.advance(5_000);
+            h.tick().unwrap();
+            assert_eq!(
+                shadow_rows(&h, BAD).is_empty(),
+                damage.is_some(),
+                "{damage:?}"
+            );
+            assert_eq!(shadow_rows(&h, GOOD).len(), 1, "{damage:?}");
+        }
+    }
+
     /// The transport names a window for an observer without a request (SPEC §13.7): the
     /// window of a Swarm it has no access to sets no mark either.
     #[test]
