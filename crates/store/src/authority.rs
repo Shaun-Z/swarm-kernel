@@ -591,7 +591,14 @@ impl AuthorityStore for SqliteStore {
         swarm: &SwarmId,
         id: &HandbackId,
     ) -> Result<Option<HandbackMeta>, StoreError> {
-        self.read_for(swarm, "handback", |c| handback_in(c, swarm, id))
+        // Found by its ID alone: a damaged one belongs to the Swarm its row names, not to
+        // the one the request names.
+        self.read_by_id(
+            "handback",
+            "SELECT swarm_id FROM handbacks WHERE handback_id = ?1",
+            &id.to_string(),
+            |c| handback_in(c, swarm, id),
+        )
     }
 
     fn handbacks_of(&self, swarm: &SwarmId) -> Result<Vec<HandbackId>, StoreError> {
