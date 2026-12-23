@@ -27,7 +27,7 @@ use swarm_kernel_server::{Event, Service, Store};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixListener;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
-use tokio::sync::{Notify, mpsc as amsc, oneshot};
+use tokio::sync::{mpsc as amsc, oneshot, watch};
 
 use crate::{Limits, Log};
 
@@ -62,7 +62,9 @@ struct Shared {
     preauth_pending: AtomicBool,
     out: amsc::UnboundedSender<Out>,
     out_bytes: AtomicUsize,
-    closed: Notify,
+    /// Set once, by whoever ends the connection: the reader then reads no further request,
+    /// and the writer gets [`Limits::close_deadline`] for what is still queued.
+    closing: watch::Sender<bool>,
     /// Set when authenticated as an observer: requests go to the shadow share of the
     /// queue (SPEC §13.7).
     observer: Mutex<Option<ObserverId>>,
@@ -126,9 +128,12 @@ enum ToService {
 /// response that cannot be framed or does not fit closes it.
 fn send(shared: &Shared, payload: &[u8], is_event: bool, budget: usize) -> bool {
     let limit = shared.max_frame.load(Ordering::Acquire);
+    if *shared.closing.borrow() {
+        return false;
+    }
     let Ok(bytes) = frame::encode_frame(payload, limit) else {
         if !is_event {
-            let _ = shared.out.send(Out::Close);
+            close(shared);
         }
         return false;
     };
@@ -136,7 +141,7 @@ fn send(shared: &Shared, payload: &[u8], is_event: bool, budget: usize) -> bool 
     let used = shared.out_bytes.load(Ordering::Acquire);
     if used.saturating_add(len) > budget {
         if !is_event {
-            let _ = shared.out.send(Out::Close);
+            close(shared);
         }
         return false;
     }
@@ -144,10 +149,17 @@ fn send(shared: &Shared, payload: &[u8], is_event: bool, budget: usize) -> bool 
     shared.out.send(Out::Frame(bytes)).is_ok()
 }
 
+/// Ends the connection: what is queued may still go out, and nothing is added to it.
 fn close(shared: &Shared) {
-    let _ = shared.out.send(Out::Close);
-    shared.closed.notify_waiters();
-    shared.closed.notify_one();
+    if !shared.closing.send_replace(true) {
+        let _ = shared.out.send(Out::Close);
+    }
+}
+
+/// Waits until somebody has called [`close`].
+async fn closing(shared: &Shared) {
+    // The sender is in `shared`, so this cannot fail while anybody waits here.
+    let _ = shared.closing.subscribe().wait_for(|c| *c).await;
 }
 
 /// The id of a request payload, if it is one.
@@ -815,14 +827,14 @@ pub async fn serve<S: Store + Send + 'static>(
                     preauth_pending: AtomicBool::new(false),
                     out: out_tx,
                     out_bytes: AtomicUsize::new(0),
-                    closed: Notify::new(),
+                    closing: watch::Sender::new(false),
                     observer: Mutex::new(None),
                 });
                 if tx.send(ToService::Open { conn, shared: shared.clone() }).is_err() {
                     break;
                 }
                 let (read, write) = stream.into_split();
-                tokio::spawn(writer(write, out_rx, shared.clone()));
+                tokio::spawn(writer(write, out_rx, conn, shared.clone(), limits, log.clone()));
                 tokio::spawn(reader(read, conn, shared, global.clone(), tx.clone(), limits, log.clone()));
             }
         }
@@ -837,26 +849,61 @@ pub async fn serve<S: Store + Send + 'static>(
     done_rx.await.map_err(|_| KernelError::Internal)
 }
 
+/// Why [`writer`] stopped before the end of a frame.
+enum Unwritten {
+    Failed,
+    /// The peer takes nothing: [`Limits::write_stall`] passed without one more byte.
+    Stalled,
+}
+
+async fn write_frame(
+    write: &mut OwnedWriteHalf,
+    mut bytes: &[u8],
+    stall: std::time::Duration,
+) -> Result<(), Unwritten> {
+    while !bytes.is_empty() {
+        match tokio::time::timeout(stall, write.write(bytes)).await {
+            Err(_) => return Err(Unwritten::Stalled),
+            Ok(Err(_) | Ok(0)) => return Err(Unwritten::Failed),
+            Ok(Ok(n)) => bytes = bytes.get(n..).unwrap_or_default(),
+        }
+    }
+    Ok(())
+}
+
+/// Writes the queued frames. A peer that does not read cannot hold this task: it ends
+/// when one write stalls for too long, and a short time after the connection was closed.
 async fn writer(
     mut write: OwnedWriteHalf,
     mut rx: amsc::UnboundedReceiver<Out>,
+    conn: u64,
     shared: Arc<Shared>,
+    limits: Limits,
+    log: Arc<dyn Log>,
 ) {
-    while let Some(out) = rx.recv().await {
-        match out {
-            Out::Frame(bytes) => {
-                let len = bytes.len();
-                if write.write_all(&bytes).await.is_err() {
-                    break;
-                }
-                shared.out_bytes.fetch_sub(len, Ordering::AcqRel);
+    let too_late = async {
+        closing(&shared).await;
+        tokio::time::sleep(limits.close_deadline).await;
+    };
+    tokio::pin!(too_late);
+    while let Some(Out::Frame(bytes)) = rx.recv().await {
+        let written = tokio::select! {
+            w = write_frame(&mut write, &bytes, limits.write_stall) => w,
+            () = &mut too_late => break,
+        };
+        match written {
+            Ok(()) => {
+                shared.out_bytes.fetch_sub(bytes.len(), Ordering::AcqRel);
             }
-            Out::Close => break,
+            Err(Unwritten::Stalled) => {
+                log.warn(&format!("conn {conn}: closed: the client does not read"));
+                break;
+            }
+            Err(Unwritten::Failed) => break,
         }
     }
     let _ = write.shutdown().await;
-    shared.closed.notify_waiters();
-    shared.closed.notify_one();
+    close(&shared);
 }
 
 /// Gives `decoder` the frame limit in force now and returns it. The service raises it
@@ -907,7 +954,7 @@ async fn reader(
                 log.info(&format!("conn {conn}: handshake deadline"));
                 break;
             }
-            () = shared.closed.notified() => break,
+            () = closing(&shared) => break,
             r = read.read(chunk) => match r {
                 Ok(0) | Err(_) => break,
                 Ok(n) => n,
@@ -926,7 +973,7 @@ async fn reader(
                 // An oversized or empty frame: close without a response (SPEC §3).
                 Err(_) => break 'conn,
             };
-            if global.shutting_down.load(Ordering::Acquire) {
+            if global.shutting_down.load(Ordering::Acquire) || *shared.closing.borrow() {
                 break 'conn;
             }
             // One decoder: the strict envelope decoder of proto. Anything that is not a
@@ -1032,7 +1079,7 @@ async fn reader(
         }
     }
     global.release_unauthenticated(&shared);
-    let _ = shared.out.send(Out::Close);
+    close(&shared);
     let _ = tx.send(ToService::Closed { conn });
     log.info(&format!("conn {conn}: closed"));
 }
@@ -1379,7 +1426,7 @@ mod tests {
                     preauth_pending: AtomicBool::new(false),
                     out,
                     out_bytes: AtomicUsize::new(0),
-                    closed: Notify::new(),
+                    closing: watch::Sender::new(false),
                     observer: Mutex::new(None),
                 });
                 let mut connection =
@@ -1690,7 +1737,7 @@ mod tests {
                     preauth_pending: AtomicBool::new(false),
                     out,
                     out_bytes: AtomicUsize::new(0),
-                    closed: Notify::new(),
+                    closing: watch::Sender::new(false),
                     observer: Mutex::new(None),
                 });
                 kit.received.insert(conn, received);

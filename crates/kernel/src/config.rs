@@ -23,7 +23,7 @@ pub struct Settings {
     pub max_frame: u32,
 }
 
-const MEMBERS: [&str; 21] = [
+const MEMBERS: [&str; 23] = [
     "format",
     "per_sender",
     "per_recipient",
@@ -40,6 +40,8 @@ const MEMBERS: [&str; 21] = [
     "in_flight_requests",
     "request_queue",
     "outbound_queue_bytes",
+    "write_stall_ms",
+    "close_deadline_ms",
     "drain_deadline_ms",
     "max_frame",
     "retention_batch",
@@ -186,6 +188,12 @@ fn parse(map: &Map<String, Value>, mut config: Config) -> Result<Settings, Strin
     }
     if let Some(v) = size("outbound_queue_bytes")? {
         limits.outbound_bytes = v;
+    }
+    if let Some(v) = ms("write_stall_ms")? {
+        limits.write_stall = v;
+    }
+    if let Some(v) = ms("close_deadline_ms")? {
+        limits.close_deadline = v;
     }
     if let Some(v) = ms("drain_deadline_ms")? {
         limits.drain_deadline = v;
