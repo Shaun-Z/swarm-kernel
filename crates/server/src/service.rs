@@ -267,6 +267,7 @@ pub struct Service<S: Store> {
     pub(crate) waits_checked: bool,
     /// A failed correction of waits has its log line.
     pub(crate) waits_noted: bool,
+    pub(crate) started: bool,
     /// Deliveries a committed lifecycle write stranded (SPEC §15.9): their
     /// `message.state` events go out with the reply or the timer pass.
     pub(crate) stranded: Vec<crate::methods::domain::Stranded>,
@@ -463,6 +464,7 @@ impl<S: Store> Service<S> {
             report_budget: Default::default(),
             waits_checked: false,
             waits_noted: false,
+            started: false,
             stranded: Vec::new(),
             landed: Vec::new(),
             damaged: Default::default(),

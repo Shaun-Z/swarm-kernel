@@ -206,6 +206,69 @@ const OPERATIONS: [&str; 17] = [
     "status",
 ];
 
+/// The methods of the protocol and the offline downgrade.
+const METHODS: [&str; 59] = [
+    "hello",
+    "auth",
+    "policy.commit",
+    "policy.get",
+    "swarm.register",
+    "swarm.create",
+    "session.bind",
+    "message.send",
+    "message.get",
+    "message.list",
+    "driver.lease",
+    "driver.report",
+    "driver.reconcile",
+    "driver.occupancy",
+    "driver.availability",
+    "delivery.resolve",
+    "shadow.window.open",
+    "shadow.window.close",
+    "shadow.window.discard",
+    "shadow.submit",
+    "shadow.gap",
+    "shadow.report",
+    "shadow.windows",
+    "shadow.stages",
+    "swarm.mode.get",
+    "swarm.list",
+    "operation.lookup",
+    "driver.attach",
+    "member.spawn",
+    "member.approve",
+    "member.reject",
+    "member.terminate",
+    "lineage.get",
+    "member.proposals",
+    "driver.intents",
+    "driver.intent_report",
+    "intent.resolve",
+    "intent.list",
+    "member.reset",
+    "member.release",
+    "driver.detach",
+    "session.end",
+    "session.open",
+    "session.credential.issue",
+    "session.credential.revoke",
+    "session.info",
+    "message.ack",
+    "message.inbox",
+    "placement.change",
+    "swarm.mode.begin",
+    "swarm.mode.settle",
+    "swarm.mode.commit",
+    "swarm.mode.abort",
+    "swarm.handback.get",
+    "swarm.handback.consume",
+    "capability.check",
+    "swarm.mode.manifest",
+    "swarm.status",
+    "swarm.downgrade",
+];
+
 const STAGES: [&str; 6] = ["submit", "enqueue", "drain", "handoff", "expiry", "outcome"];
 
 const FACTS: [&str; 8] = [
@@ -236,6 +299,7 @@ impl SqliteStore {
     /// [`Self::take_start_notes`].
     pub(crate) fn check_to_serve(&mut self) -> Result<(), OpenError> {
         let mut notes = Vec::new();
+        self.check_schema()?;
         let broken = self.broken_values()?;
         let swarms = self.swarms_at_start()?;
         self.check_keys(&swarms)?;
@@ -275,6 +339,7 @@ impl SqliteStore {
         self.deliveries_without_end(&swarms)?;
         self.message_numbers(&swarms)?;
         self.principals_and_scopes(&swarms, &mut notes)?;
+        self.operation_keys(&mut notes)?;
         if self.last_audit_number()? > MAX_NUMBER {
             notes.push(
                 "a stored audit row has a damaged number; new audit rows are numbered after it"
@@ -291,6 +356,36 @@ impl SqliteStore {
     /// each principal and each kind of row, never the content of a row.
     pub fn take_start_notes(&mut self) -> Vec<String> {
         std::mem::take(&mut self.start_notes)
+    }
+
+    /// The schema in the ledger is the one that the migrations make, word for word. A
+    /// changed rule would let broken values pass, and a changed index or trigger would
+    /// hide rows or let them be changed.
+    fn check_schema(&self) -> Result<(), OpenError> {
+        let made = Connection::open_in_memory().map_err(|e| open_err(&e))?;
+        for sql in crate::schema::MIGRATIONS {
+            made.execute_batch(sql).map_err(|e| open_err(&e))?;
+        }
+        if schema_text(&self.conn)? == schema_text(&made)? {
+            Ok(())
+        } else {
+            Err(OpenError::OtherSchema)
+        }
+    }
+
+    /// The key of a stored operation: who did it, and the method. Under a broken one no
+    /// repeat finds the operation, and nothing else would tell (SPEC §15.11).
+    fn operation_keys(&self, notes: &mut Vec<String>) -> Result<(), OpenError> {
+        let sql = "SELECT DISTINCT principal, method FROM operations NOT INDEXED";
+        self.each(sql, |row| {
+            let known = row
+                .get::<_, String>(1)
+                .is_ok_and(|m| METHODS.contains(&m.as_str()));
+            if !known || principal_at(row, 0).is_none() {
+                notes.push(row_note("operation"));
+            }
+            Ok(())
+        })
     }
 
     /// The number after which SQLite numbers the next audit row. Every write of every
@@ -371,10 +466,7 @@ impl SqliteStore {
             }
             match (table.other, principal_at(row, 1)) {
                 (Other::Principal(_), Some(p)) => notes.push(principal_note(&p, table)),
-                (Other::Row, _) => notes.push(format!(
-                    "a stored {} row is damaged; it marks no swarm and is passed over",
-                    table.kind
-                )),
+                (Other::Row, _) => notes.push(row_note(table.kind)),
                 (Other::Refuse | Other::Principal(_), _) => return Err(OpenError::Corrupt),
             }
         }
@@ -797,6 +889,24 @@ fn principal_note(p: &PrincipalRef, table: &Table) -> String {
     )
 }
 
+fn row_note(kind: &str) -> String {
+    format!("a stored {kind} row is damaged; it marks no swarm and is passed over")
+}
+
+/// Everything the schema of `c` says, without the pages.
+#[allow(clippy::type_complexity)]
+fn schema_text(
+    c: &Connection,
+) -> Result<BTreeSet<(String, String, String, Option<String>)>, OpenError> {
+    let mut stmt = c
+        .prepare("SELECT type, name, tbl_name, sql FROM sqlite_schema")
+        .map_err(|e| open_err(&e))?;
+    stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        .map_err(|e| open_err(&e))?
+        .collect::<Result<_, _>>()
+        .map_err(|e| open_err(&e))
+}
+
 fn open_err(e: &rusqlite::Error) -> OpenError {
     OpenError::from(sql_err(e))
 }
@@ -921,6 +1031,10 @@ mod tests {
         let facts = facts.unwrap().iter();
         let facts: Vec<&Value> = facts.map(|f| &f["properties"]["fact"]["const"]).collect();
         assert_eq!(facts, FACTS);
+        let methods = swarm_kernel_proto::envelope::Method::ALL.map(|m| m.as_str());
+        let offline = swarm_kernel_proto::handback::DOWNGRADE_METHOD;
+        let known: BTreeSet<&str> = methods.into_iter().chain([offline]).collect();
+        assert_eq!(BTreeSet::from(METHODS), known);
     }
 
     /// A new table has to say whose its rows are, and every query built here is valid.
@@ -1107,6 +1221,165 @@ mod tests {
             // Not only the start that upgrades.
             let mut s = SqliteStore::open_to_serve(&dir, faults()).unwrap();
             assert_eq!(s.node_id(NodeId::from_u128(8)).unwrap(), node);
+            drop(s);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    /// A home with a ledger of schema `version`, and what `fill` puts into it.
+    #[cfg(unix)]
+    fn ledger_at(name: &str, version: usize, fill: &str) -> std::path::PathBuf {
+        use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
+        let dir = std::env::temp_dir().join(format!("sk-{name}-{}", std::process::id()));
+        std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        let file = dir.join(crate::DB_FILE);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&file)
+            .unwrap();
+        let c = Connection::open(&file).unwrap();
+        for sql in crate::schema::MIGRATIONS.iter().take(version) {
+            c.execute_batch(sql).unwrap();
+        }
+        c.execute_batch(&format!("PRAGMA user_version = {version}; {fill}"))
+            .unwrap();
+        dir
+    }
+
+    #[cfg(unix)]
+    fn serve(dir: &std::path::Path) -> Result<SqliteStore, OpenError> {
+        let faults = std::sync::Arc::new(swarm_kernel_core::traits::NoFaults);
+        SqliteStore::open_to_serve(dir, faults)
+    }
+
+    /// A migration carries no broken value on, whether the check of the older schema finds
+    /// it or only the migration does. The refusal says why.
+    #[cfg(unix)]
+    #[test]
+    fn a_damaged_ledger_is_not_upgraded() {
+        let broken = "PRAGMA ignore_check_constraints = ON;
+                      INSERT INTO principals (principal_id, kind, epoch, revoked)
+                      VALUES ('op_2123456789ABCDEFGHJKMNPQRS', 'x', 1, 0)";
+        // The rules of this table are gone, so nothing says that its row breaks one.
+        let hidden = "DROP TABLE member_launch;
+                      CREATE TABLE member_launch (swarm_id, member_id, generation, launch_digest,
+                          prompt_digest);
+                      INSERT INTO member_launch VALUES ('s', 'm', 'x', x'00', x'00')";
+        for (name, version, fill) in [("up-broken", 18, broken), ("up-hidden", 14, hidden)] {
+            let dir = ledger_at(name, version, fill);
+            let e = serve(&dir).unwrap_err();
+            let version = u32::try_from(version).unwrap();
+            assert_eq!(e, OpenError::DamagedUpgrade(version));
+            assert!(e.to_string().contains("the ledger is damaged"), "{e}");
+            let c = Connection::open(dir.join(crate::DB_FILE)).unwrap();
+            let now: u32 = c
+                .query_row("PRAGMA user_version", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(now, version, "{name}");
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    /// What an older kernel left out is written out by the upgrade and reads as before.
+    #[cfg(unix)]
+    #[test]
+    fn an_upgrade_writes_out_that_there_is_no_list() {
+        use swarm_kernel_core::credential::CredentialStore as _;
+        use swarm_kernel_core::lineage::LifecycleStore as _;
+        const S: &str = "swarm_2123456789ABCDEFGHJKMNPQRS";
+        const N: &str = "node_2123456789ABCDEFGHJKMNPQRS";
+        const OP: &str = "op_2123456789ABCDEFGHJKMNPQRS";
+        let mut fill = format!(
+            "INSERT INTO swarms VALUES ('{S}', 'p', 'l', 't');
+             INSERT INTO meta VALUES ('node_id', '{N}');"
+        );
+        let list = "CAST('[]' AS BLOB)";
+        for (n, stored) in [(1, "NULL"), (2, list)] {
+            fill += &format!(
+                "INSERT INTO lineage VALUES ('{S}', 'gen{n}', 1, 'lead', 'p', {stored}, 1,
+                     'active', '{N}', 1, 1, 1, NULL, NULL, NULL);
+                 INSERT INTO credentials VALUES ('cred_{n}123456789ABCDEFGHJKMNPQRS', '{S}', 'm',
+                     'sess_2123456789ABCDEFGHJKMNPQRS', 1, {stored}, '{OP}', 1000, 2000,
+                     randomblob(32), 'live', NULL, NULL);"
+            );
+        }
+        let dir = ledger_at("up-lists", 18, &fill);
+        let mut s = serve(&dir).unwrap();
+        assert_eq!(s.take_start_notes(), Vec::<String>::new());
+        assert!(s.damage.borrow().is_empty());
+        for (n, list) in [(1, None), (2, Some(b"[]".to_vec()))] {
+            let id = format!("cred_{n}123456789ABCDEFGHJKMNPQRS")
+                .parse()
+                .unwrap();
+            assert_eq!(s.credential(&id).unwrap().unwrap().ceiling, list);
+            let member = format!("gen{n}").parse().unwrap();
+            let m = s.latest_lineage(&S.parse().unwrap(), &member).unwrap();
+            assert_eq!(m.unwrap().grants_json, list);
+        }
+        drop(s);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A start needs the schema that the migrations make. The offline commands compare
+    /// nothing.
+    #[cfg(unix)]
+    #[test]
+    fn another_schema_refuses_the_start() {
+        for (n, change) in [
+            "DROP INDEX lineage_live",
+            "DROP TRIGGER audit_no_delete",
+            "CREATE TRIGGER t AFTER DELETE ON grants BEGIN DELETE FROM swarms; END",
+            "CREATE TABLE t (x)",
+            "PRAGMA writable_schema = ON; UPDATE sqlite_schema
+                 SET sql = replace(sql, 'epoch >= 1', 'epoch >= 0') WHERE name = 'credentials'",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let version = crate::schema::MIGRATIONS.len();
+            let dir = ledger_at(&format!("schema-{n}"), version, change);
+            assert_eq!(serve(&dir).unwrap_err(), OpenError::OtherSchema, "{change}");
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    /// An operation under a broken key is found by no repeat, so the log says that there
+    /// is one. It marks nothing.
+    #[cfg(unix)]
+    #[test]
+    fn a_broken_key_of_an_operation_gets_one_line() {
+        let rows = |keys: &[(&str, &str)]| -> String {
+            let row = |(n, (who, method)): (usize, &(&str, &str))| {
+                format!(
+                    "INSERT INTO operations (principal, method, operation_id, params_digest,
+                         result, at) VALUES ('{who}', '{method}', 'o{n}', x'00', x'00', 1);"
+                )
+            };
+            keys.iter().enumerate().map(row).collect()
+        };
+        let op = "op_2123456789ABCDEFGHJKMNPQRS";
+        for (n, (keys, lines)) in [
+            (vec![(op, "policy.commit"), (op, "swarm.downgrade")], 0),
+            (vec![(op, "policy.commix")], 1),
+            (vec![("op_2", "policy.commit")], 1),
+            (vec![(op, "x"), ("", "policy.commit")], 1),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let version = crate::schema::MIGRATIONS.len();
+            let dir = ledger_at(&format!("operation-{n}"), version, &rows(&keys));
+            let mut s = serve(&dir).unwrap();
+            let notes = s.take_start_notes();
+            assert_eq!(notes.len(), lines, "{notes:?}");
+            assert!(
+                notes
+                    .iter()
+                    .all(|l| l.starts_with("a stored operation row is damaged"))
+            );
+            assert!(s.damage.borrow().is_empty());
             drop(s);
             std::fs::remove_dir_all(dir).unwrap();
         }

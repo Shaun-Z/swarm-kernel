@@ -1648,11 +1648,11 @@ New limits (constants unless named in §8 as configurable): credentials 4 per se
 
 **A damaged Swarm.** Damage of one Swarm's records stops that Swarm and no other. When the kernel reads a stored row that is unreadable or contradicts itself, it marks the Swarm the row belongs to and logs one line with the Swarm's ID and the kind of row, never its content. Only such a row sets the mark: not a missing row, not a failed or refused write, and nothing a request says.
 - **Until the kernel restarts**, every request that acts in a marked Swarm gets `corrupt_store`, after the checks of role and scope, so a caller without the Swarm still gets `not_found`. The kernel settles, leases and prunes nothing of the Swarm and sends no event about it. The mark is in memory only: after a restart the Swarm is served again until the damaged row is met again. Repair the ledger while the kernel is stopped.
-- **A kernel starts beside a broken value.** Before it serves, the kernel checks the whole ledger. These stop only what rests on them: a value that breaks a rule of its column, an unknown word in a column by whose words the kernel selects rows, and a value that contradicts another one in the ledger (the list after this one). The log gets one line for it, without the value:
+- **A kernel starts beside a broken value.** Before it serves, the kernel checks the whole ledger. These stop only what rests on them: a value that breaks a rule of its column, an unknown word in a column by whose words the kernel selects rows, and a value that contradicts another one in the ledger (the list after this one). The log gets one line for it, without the value, before the line that says that the kernel serves:
   - A row of a Swarm marks the Swarm. A row that names its Swarm through another row marks that row's Swarm.
   - A principal does not log in, and the credentials it issued are refused.
   - An audit row marks nothing.
-  - A stored operation answers `corrupt_store` to the request that repeats it, and is not carried out again.
+  - A stored operation answers `corrupt_store` to the request that repeats it, and is not carried out again. This needs the key: the principal, the method and the `operation_id`. Under a damaged key no request finds the operation, so a repeat is carried out as a new request. The log then has one line, when the principal has no valid form or the protocol has no such method.
   - An operator's passphrase verifies nothing, and an approval counts as not given.
 
   The check compares a value only with what the same ledger says elsewhere. These contradictions mark the Swarm, except for the last one:
@@ -1668,10 +1668,15 @@ New limits (constants unless named in §8 as configurable): credentials 4 per se
   The kernel does not start when
   - the check finds other damage of the file, such as a broken page;
   - the value belongs to nobody it can name;
+  - the tables, indexes and triggers of the ledger are not, word for word, the ones that the kernel's own migrations make;
   - a row of a Swarm, sound or not, names no Swarm that the ledger has, itself or through another row. No request would find that row, and what it says, for example which worker is too old, would be lost. Two kinds of row are exempt. A grant without such a Swarm grants nothing and gives one line. An approval counts only for the kernel instance it was given to, so none is in force at a start;
   - the ledger has a Swarm but not the identity of its node, or a key among its own settings and counters that the kernel does not know. A kernel takes a new node identity only for a ledger without a Swarm;
   - a counter stands below a number that it gave;
   - a damaged row number of the audit table leaves no numbers for new rows.
+
+  **An upgrade needs a ledger without damage.** A ledger of an older schema is upgraded only when SQLite's own check finds nothing in it and every migration accepts its values. Otherwise the start fails, and the message names damage as the cause. Upgrades that were already completed stay. Contradictions of the list above do not stop an upgrade: the check of the same start finds them afterwards.
+
+  A credential without a ceiling (§15.3) and a generated member that follows the default rules say so in their records. A missing value there is damage and never means "no limit".
 
   What the check cannot find: a value that was changed into another allowed one while nothing else in the ledger contradicts it, for example a grant that moved to another operator while its former operator has no driver or observer in that Swarm, an ID that was changed into the ID of another Swarm of the ledger, and an index that differs from its table. The check itself reads the tables and no index. For a stopped kernel's ledger, SQLite's `PRAGMA integrity_check` compares the indexes with their tables; it takes about ten times as long.
 

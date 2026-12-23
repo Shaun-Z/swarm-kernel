@@ -494,7 +494,7 @@ mod tests {
             pragmas["user_version"],
             format!("Integer({SCHEMA_VERSION})")
         );
-        assert_eq!(SCHEMA_VERSION, 18);
+        assert_eq!(SCHEMA_VERSION, 19);
         use swarm_kernel_core::traits::{ControlStore, OutboxStore, PrincipalRef, PrincipalStore};
         assert!(store.swarm(&SWARM.parse().unwrap()).unwrap().is_some());
         assert!(store.delivery(&D1.parse().unwrap()).unwrap().is_some());
@@ -2822,7 +2822,7 @@ mod tests {
             format!(
                 "INSERT INTO credentials (credential_id, swarm_id, member, session_id, epoch,
                      ceiling, issued_by, issued_at, expires_at, token_hash, state, state_at)
-                 VALUES ('{id}', '{SWARM}', 'alice', '{S1}', {epoch}, NULL, '{issued_by}',
+                 VALUES ('{id}', '{SWARM}', 'alice', '{S1}', {epoch}, x'6E756C6C', '{issued_by}',
                      1000, {expires}, {hash}, '{state}', {state_at})"
             )
         };

@@ -277,6 +277,10 @@ pub enum OpenError {
     NewerVersion(u32),
     /// The integrity check failed, or the file is not a database.
     Corrupt,
+    /// The schema is this old, and an upgrade needs a ledger without damage.
+    DamagedUpgrade(u32),
+    /// The tables, indexes or triggers are not the ones that the migrations make.
+    OtherSchema,
     /// SQLite or the file system refused; no details are exposed.
     Unavailable,
     /// The `audit` table has a row number after which no more can follow, so no write
@@ -296,6 +300,15 @@ impl std::fmt::Display for OpenError {
                 "database schema version {v} needs an upgrade; stop the kernel to upgrade"
             ),
             OpenError::Corrupt => f.write_str("the database failed an integrity check"),
+            OpenError::DamagedUpgrade(v) => write!(
+                f,
+                "the ledger is damaged: a stored value is broken, and a ledger with schema \
+                 version {v} is upgraded only without damage"
+            ),
+            OpenError::OtherSchema => f.write_str(
+                "the tables of the ledger are not the ones this kernel makes: the ledger is \
+                 damaged, or another build of the kernel made it",
+            ),
             OpenError::Unavailable => f.write_str("the database could not be opened"),
             OpenError::AuditNumbers => f.write_str(
                 "a row number of the audit table is damaged: after it nothing more can be written",
@@ -640,6 +653,19 @@ impl SqliteStore {
         if !allowed && version != 0 && version < schema::VERSION {
             return Err(OpenError::NeedsMigration(version));
         }
+        // No upgrade beside damage: a migration rewrites tables, and what it makes of a
+        // broken value nobody could tell from a sound one.
+        let damaged = |e| match e {
+            // A broken value that the check of the older schema allows.
+            StoreError::Corrupt(_) | StoreError::Conflict => OpenError::DamagedUpgrade(version),
+            e => OpenError::from(e),
+        };
+        if version != 0 && version < schema::VERSION {
+            self.integrity().map_err(|e| match e {
+                OpenError::Corrupt => OpenError::DamagedUpgrade(version),
+                e => e,
+            })?;
+        }
         let pending = schema::MIGRATIONS
             .iter()
             .enumerate()
@@ -653,8 +679,7 @@ impl SqliteStore {
                 .conn
                 .transaction_with_behavior(TransactionBehavior::Exclusive)
                 .map_err(|e| OpenError::from(sql_err(&e)))?;
-            tx.execute_batch(sql)
-                .map_err(|e| OpenError::from(sql_err(&e)))?;
+            tx.execute_batch(sql).map_err(|e| damaged(sql_err(&e)))?;
             tx.execute_batch(&format!("PRAGMA user_version={next}"))
                 .map_err(|e| OpenError::from(sql_err(&e)))?;
             tx.commit().map_err(|e| OpenError::from(sql_err(&e)))?;

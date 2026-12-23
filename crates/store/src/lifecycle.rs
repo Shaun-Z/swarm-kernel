@@ -20,7 +20,7 @@ use swarm_kernel_core::lineage::{
 use swarm_kernel_core::operator::GrantId;
 use swarm_kernel_core::traits::{StoreError, WallMs};
 
-use crate::codec::{corrupt, int, parse, sql_err, uint};
+use crate::codec::{corrupt, int, list_from, list_text, parse, sql_err, uint};
 use crate::damage::Of;
 use crate::damage::served;
 use crate::{
@@ -67,7 +67,7 @@ type LineageRow = (
     i64,
     String,
     String,
-    Option<Vec<u8>>,
+    Vec<u8>,
     i64,
     String,
     String,
@@ -123,7 +123,7 @@ fn lineage_from(row: LineageRow) -> Result<LineageMember, StoreError> {
         generation,
         parent: parse::<MemberId>(&parent)?,
         pool: parse::<PoolId>(&provider)?,
-        grants_json: grants,
+        grants_json: list_from(grants),
         depth: u32::try_from(uint(depth)?).map_err(|_| corrupt())?,
         state,
         origin_node: parse::<NodeId>(&node)?,
@@ -154,7 +154,7 @@ fn upsert_lineage(tx: &Connection, m: &LineageMember) -> Result<(), StoreError> 
             int(m.generation)?,
             m.parent.as_str(),
             m.pool.as_str(),
-            m.grants_json,
+            list_text(m.grants_json.as_deref()),
             i64::from(m.depth),
             m.state.as_str(),
             m.origin_node.to_string(),

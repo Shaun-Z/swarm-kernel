@@ -34,6 +34,17 @@ pub fn parse<T: std::str::FromStr>(text: &str) -> Result<T, StoreError> {
     text.parse().map_err(|_| StoreError::corrupt())
 }
 
+/// How a column that holds a list says that there is none. A missing value is damage.
+const NO_LIST: &[u8] = b"null";
+
+pub fn list_text(list: Option<&[u8]>) -> &[u8] {
+    list.unwrap_or(NO_LIST)
+}
+
+pub fn list_from(stored: Vec<u8>) -> Option<Vec<u8>> {
+    (stored != NO_LIST).then_some(stored)
+}
+
 /// A stored integer as `u64`; negative values are corruption.
 pub fn uint(v: i64) -> Result<u64, StoreError> {
     match u64::try_from(v) {

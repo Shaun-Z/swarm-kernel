@@ -15,7 +15,7 @@ use swarm_kernel_core::credential::{
 use swarm_kernel_core::ids::{CredentialId, Epoch, SessionId, SwarmId};
 use swarm_kernel_core::traits::{AuditEvent, PrincipalRef, SessionRecord, StoreError, WallMs};
 
-use crate::codec::{corrupt, int, parse, principal, sql_err, uint};
+use crate::codec::{corrupt, int, list_from, list_text, parse, principal, sql_err, uint};
 use crate::damage::Of;
 use crate::damage::served;
 use crate::{
@@ -69,7 +69,7 @@ fn decode(r: &rusqlite::Row<'_>) -> Result<Credential, StoreError> {
         member: parse(&text(2)?)?,
         session: parse(&text(3)?)?,
         epoch: Epoch::new(num(4)?).map_err(|_| corrupt())?,
-        ceiling: r.get::<_, Option<Vec<u8>>>(5).map_err(g)?,
+        ceiling: list_from(r.get(5).map_err(g)?),
         issued_by,
         issued_at,
         expires_at,
@@ -404,7 +404,7 @@ pub(crate) fn issue_in(
             c.member.as_str(),
             c.session.to_string(),
             int(c.epoch.get())?,
-            c.ceiling.as_deref(),
+            list_text(c.ceiling.as_deref()),
             principal(&c.issued_by),
             int(c.issued_at.0)?,
             int(c.expires_at.0)?,
