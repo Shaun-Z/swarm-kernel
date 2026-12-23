@@ -728,11 +728,7 @@ impl SqliteStore {
         sql: &str,
         args: &[&dyn rusqlite::ToSql],
     ) -> Result<Vec<Intent>, StoreError> {
-        let rows: Vec<Intent> = self.read_for(swarm, "intent", |c| {
-            let mut stmt = c.prepare(sql).map_err(|e| sql_err(&e))?;
-            let rows = stmt.query_map(args, intent_from).map_err(|e| sql_err(&e))?;
-            rows.map(|r| r.map_err(|e| sql_err(&e))?).collect()
-        })?;
+        let rows = self.list_of(swarm, "intent", sql, args, intent_from)?;
         self.count_rows(rows.len());
         Ok(rows)
     }
@@ -846,19 +842,18 @@ impl LifecycleStore for SqliteStore {
     }
 
     fn pending_proposals(&self, swarm: &SwarmId) -> Result<Vec<Proposal>, StoreError> {
-        let rows: Vec<Proposal> = self.read_for(swarm, "proposal", |c| {
-            let mut stmt = c
-                .prepare(&format!(
-                    "SELECT {PROPOSAL_COLUMNS} FROM proposals
-                     WHERE swarm_id = ?1 AND state = 'pending'
-                     ORDER BY created_at, proposal_id"
-                ))
-                .map_err(|e| sql_err(&e))?;
-            let rows = stmt
-                .query_map([swarm.to_string()], proposal_from)
-                .map_err(|e| sql_err(&e))?;
-            rows.map(|r| r.map_err(|e| sql_err(&e))?).collect()
-        })?;
+        let sql = format!(
+            "SELECT {PROPOSAL_COLUMNS} FROM proposals {}
+             WHERE swarm_id = ?1 AND state = 'pending' ORDER BY created_at, proposal_id",
+            self.by()
+        );
+        let rows = self.list_of(
+            swarm,
+            "proposal",
+            &sql,
+            &[&swarm.to_string()],
+            proposal_from,
+        )?;
         self.count_rows(rows.len());
         Ok(rows)
     }

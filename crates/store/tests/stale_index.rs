@@ -223,7 +223,7 @@ mod tests {
                 "PRAGMA writable_schema = ON;
                  UPDATE sqlite_schema SET rootpage = {to} WHERE name = '{index}';
                  PRAGMA schema_version = {}",
-                version + 1
+                version.wrapping_add(1)
             ))
             .unwrap();
         };
@@ -276,7 +276,7 @@ mod tests {
         };
         let ended: Vec<(&str, usize)> = LIVE
             .iter()
-            .map(|(t, ..)| (*t, of(&before, t) - of(&after, t)))
+            .map(|(t, ..)| (*t, of(&before, t).saturating_sub(of(&after, t))))
             .filter(|(_, n)| *n > 0)
             .collect();
         assert_eq!(ended, gone);

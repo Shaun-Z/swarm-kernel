@@ -33,9 +33,9 @@ use swarm_kernel_core::policy::Policy;
 use swarm_kernel_core::shadow::ShadowStore;
 use swarm_kernel_core::traits::{
     AuditEvent, AuthorityStore, Clock, ControlStore, DamageStore, DeliveryRecord, FaultInjector,
-    LedgerStore, MessageStore, MonoMs, OperationKey, OperationRecord, OutboxStore, PrincipalStore,
-    RandomSource, Reader, ReliedSession, SessionRecord, StoreError, TransitionWrite, WallMs,
-    WriteFence,
+    LedgerStore, Lookups, MessageStore, MonoMs, OperationKey, OperationRecord, OutboxStore,
+    PrincipalStore, RandomSource, Reader, ReliedSession, SessionRecord, StoreError,
+    TransitionWrite, WallMs, WriteFence,
 };
 use swarm_kernel_proto::envelope::{Method, Params};
 use swarm_kernel_proto::handshake::Version;
@@ -44,6 +44,7 @@ use swarm_kernel_proto::wire::{OccupancyState, PolicyWire, SessionRef};
 use crate::caller::Caller;
 use crate::config::Config;
 use crate::content::{SenderAuth, StoredContent, state_params};
+use crate::damage::only_removes_power;
 use crate::event::{Event, Reply};
 use crate::methods::page::{ENVELOPE, encoded_len};
 
@@ -283,18 +284,16 @@ pub struct Service<S: Store> {
 /// write runs under a stale fence (Lead #307).
 struct Fenced<'a, S: Store>(&'a mut Service<S>);
 
-/// The methods whose answer says that a session, a credential, a member or a lease has
-/// ended. They look for it in the tables ([`ControlStore::read_tables`]).
-const fn removes_power(method: Method) -> bool {
-    matches!(
-        method,
-        Method::SessionCredentialRevoke
-            | Method::SessionEnd
-            | Method::DriverDetach
-            | Method::MemberTerminate
-            | Method::PolicyCommit
-            | Method::SwarmModeCommit
-    )
+/// How a request finds what it ends: an answer that a session, a credential, a member or a
+/// lease has ended must be true (SPEC §15.11).
+fn lookups(params: &Params) -> Lookups {
+    match params {
+        _ if only_removes_power(params) => Lookups::PastDamage,
+        Params::MemberTerminate(_) | Params::PolicyCommit(_) | Params::SwarmModeCommit(_) => {
+            Lookups::Tables
+        }
+        _ => Lookups::Indexed,
+    }
 }
 
 impl<S: Store> std::ops::Deref for Fenced<'_, S> {
@@ -314,7 +313,7 @@ impl<S: Store> Drop for Fenced<'_, S> {
     fn drop(&mut self) {
         self.0.store.set_write_fence(None);
         self.0.store.read_as(None);
-        self.0.store.read_tables(false);
+        self.0.store.look_up(Lookups::Indexed);
     }
 }
 
@@ -612,7 +611,7 @@ impl<S: Store> Service<S> {
                 principal: caller.principal,
                 scopes: caller.scopes.clone(),
             }));
-            fenced.store.read_tables(removes_power(method));
+            fenced.store.look_up(lookups(&params));
             fenced.gated(caller, method, params)
         };
         let mut reply = match out {

@@ -9,7 +9,7 @@ use std::collections::BTreeSet;
 
 use rusqlite::{Connection, OptionalExtension};
 use swarm_kernel_core::ids::{DeliveryId, SwarmId};
-use swarm_kernel_core::traits::{Damage, DamageStore, Reader, StoreError, Whose};
+use swarm_kernel_core::traits::{Damage, DamageStore, Lookups, Reader, StoreError, Whose};
 
 use crate::SqliteStore;
 use crate::codec::{MAX_NUMBER, principal, sql_err};
@@ -228,6 +228,32 @@ impl SqliteStore {
         f: impl FnOnce(&Connection) -> Result<T, StoreError>,
     ) -> Result<T, StoreError> {
         self.read(Of::Row(kind, owner, id), f)
+    }
+
+    /// The rows of `swarm` that `sql` selects, whose second column is their Swarm. One that
+    /// cannot be read fails the list, or is passed over ([`Lookups::PastDamage`]).
+    pub(crate) fn list_of<T>(
+        &self,
+        swarm: &SwarmId,
+        kind: &'static str,
+        sql: &str,
+        args: &[&dyn rusqlite::ToSql],
+        row: impl Fn(&rusqlite::Row<'_>) -> rusqlite::Result<Result<T, StoreError>>,
+    ) -> Result<Vec<T>, StoreError> {
+        self.read_for(swarm, kind, |c| {
+            let mut stmt = c.prepare(sql).map_err(|e| sql_err(&e))?;
+            let rows = stmt
+                .query_map(args, |r| {
+                    let found = row(r).unwrap_or_else(|e| Err(sql_err(&e)));
+                    Ok((r.get(1).ok(), found))
+                })
+                .map_err(|e| sql_err(&e))?;
+            if self.lookups == Lookups::PastDamage {
+                self.readable(kind, rows, usize::MAX)
+            } else {
+                rows.map(|r| r.map_err(|e| sql_err(&e))?.1).collect()
+            }
+        })
     }
 
     /// The readable rows of a list over all Swarms, at most `max`. A damaged row is

@@ -12,7 +12,7 @@ use swarm_kernel_core::error::KernelError;
 use swarm_kernel_core::ids::{DriverId, IntentId, MemberId, SwarmId};
 use swarm_kernel_core::lineage::{DamagedEnd, Intent, IntentKind, LifecycleWrite, SessionEnd};
 use swarm_kernel_core::traits::{
-    PrincipalRef, Revocation, SessionRecord, SessionsOf, StoreError, WallMs,
+    Lookups, PrincipalRef, Revocation, SessionRecord, SessionsOf, StoreError, WallMs,
 };
 use swarm_kernel_proto::authority::{
     DriverDetachParams, DriverDetachResult, EndedSession, SessionEndParams, SessionEndResult,
@@ -188,9 +188,9 @@ impl<S: Store> Service<S> {
         id: &PrincipalRef,
     ) -> Result<(Revocation, Vec<Event>), KernelError> {
         self.store.hold_writes()?;
-        self.store.read_tables(true);
+        self.store.look_up(Lookups::Tables);
         let held = self.revoke_held(id);
-        self.store.read_tables(false);
+        self.store.look_up(Lookups::Indexed);
         match &held {
             Ok(_) => self.store.release_writes(true)?,
             // The error is the one to report; the rollback only undoes the hold.

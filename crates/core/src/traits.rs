@@ -661,6 +661,22 @@ pub struct SessionEnded {
     pub reason: crate::binding::SessionEndReason,
 }
 
+/// How a store finds sessions, credentials, lineage, intents, proposals and open deliveries
+/// (SPEC §15.11).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Lookups {
+    /// In whatever way is fast.
+    #[default]
+    Indexed,
+    /// In the tables, for a request that takes power away: an index that lost a row leaves
+    /// nothing alive.
+    Tables,
+    /// As [`Self::Tables`], for a request that does nothing else. The lists of intents,
+    /// proposals and deliveries pass over a row that cannot be read, and record it. Such a
+    /// row gives nobody power, and it waits for the repair.
+    PastDamage,
+}
+
 /// Swarms, policies, sessions, scopes and operation records. Every write is one
 /// all-or-nothing transaction that also writes its audit event and its operation
 /// record; a failed write leaves no trace. Reads see only committed writes.
@@ -713,11 +729,9 @@ pub trait ControlStore {
     ) -> Result<(), StoreError>;
 
     fn session(&self, id: &SessionId) -> Result<Option<SessionRecord>, StoreError>;
-    /// While `on`, the lookups of sessions, credentials, lineage, intents and open
-    /// deliveries read the tables and no index: for the requests that take power away, so
-    /// that an index that lost a row leaves nothing alive (SPEC §15.11). A store without
-    /// indexes that can differ from its rows has nothing to do.
-    fn read_tables(&mut self, _on: bool) {}
+    /// How the lookups work from now on ([`Lookups`]). A store without indexes that can
+    /// differ from its rows, and without unreadable rows, has nothing to do.
+    fn look_up(&mut self, _how: Lookups) {}
 
     /// Whose the session `id` is. Only for what takes power away: a damaged row must not
     /// keep its credentials alive (SPEC §15.3 "Revocation").

@@ -521,7 +521,10 @@ impl<S: Store> Service<S> {
             {
                 return Err(refused(Reason::NotNative));
             }
-            if record.is_kernel() && is_attached_only(caller, params) {
+            // Nobody can attach to a marked Swarm. A driver still ends its own sessions
+            // there: the owner in their rows is enough (SPEC §15.11).
+            let ends_in_damage = matches!(params, Params::SessionEnd(_)) && self.is_damaged(&swarm);
+            if record.is_kernel() && is_attached_only(caller, params) && !ends_in_damage {
                 self.check_attached(caller, &record)?;
             }
         }

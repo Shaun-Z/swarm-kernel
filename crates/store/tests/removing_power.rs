@@ -460,7 +460,7 @@ mod tests {
                 assert_eq!(credentials(&h), ["revoked", "revoked", "live", "live"]);
                 // The revocation replaced what was damaged in these.
                 let repair = if ["state", "state_at", "end_cause"].contains(&column) {
-                    sql("ceiling = NULL")
+                    sql("ceiling = CAST('null' AS BLOB)")
                 } else {
                     sql(&format!("{column} = {old}"))
                 };
@@ -509,5 +509,109 @@ mod tests {
                 ok(&call(&mut h, label, "swarm.mode.get", &read));
             }
         }
+    }
+
+    /// Two messages to generated members, one leased and one waiting, and a member whose
+    /// `create` intent is open: rows beside those that an end needs.
+    fn with_work(h: &mut H) {
+        for to in ["kid", "pal"] {
+            let send = json!({"swarm_id": SWARM, "from": {"session_id": LEAD, "epoch": 1},
+                "to": to, "thread_id": "t", "summary": "s", "body": "b",
+                "idempotency_key": to});
+            ok(&call(h, "driver_a", "message.send", &send));
+        }
+        let lease = ok(&call(h, "driver_a", "driver.lease", &json!({"max": 8})));
+        assert_eq!(lease["leases"].as_array().unwrap().len(), 1);
+    }
+
+    /// The damage was there before the kernel started, so the Swarm is marked and nobody is
+    /// attached. What only takes power away still works, as long as the rows that it needs
+    /// can be read: a delivery, an intent, a proposal or a credential of somebody is none of
+    /// them.
+    #[test]
+    fn a_swarm_marked_at_start_can_be_ended() {
+        let drive = |who: &'static str, session: &str| {
+            let p = json!({"swarm_id": SWARM, "session": {"session_id": session, "epoch": 1},
+                "reason": "exited", "operation_id": "end"});
+            (who, "session.end", p)
+        };
+        let kid = |member: &str| format!("recipient = '{member}'");
+        for (table, set, at) in [
+            ("deliveries", "state = 'garbage'", kid("kid")),
+            ("deliveries", "expires_at = -1", kid("kid")),
+            ("deliveries", "state = 'garbage'", kid("pal")),
+            ("deliveries", "sender = CAST(x'ff' AS TEXT)", kid("pal")),
+            ("intents", "state = 'garbage'", "1".to_owned()),
+            ("intents", "binding_kind = '!'", "1".to_owned()),
+            ("messages", "admitted_at = -1", "1".to_owned()),
+            (
+                "credentials",
+                "expires_at = -1",
+                format!("session_id = '{PAL}'"),
+            ),
+            ("sessions", "ended_at = -1", format!("session_id = '{PAL}'")),
+        ] {
+            for (who, method, p) in [
+                ("operator", "member.terminate", stop_all()),
+                ("operator", "member.terminate", remove_kid()),
+                drive("driver_a", KID),
+            ] {
+                let case = format!("{table} {set} {at}: {method} {}", p["scope"]);
+                let mut h = harness();
+                with_work(&mut h);
+                raw(&h)
+                    .execute_batch(&format!(
+                        "INSERT INTO intents (intent_id, swarm_id, seq, kind, member_id, generation,
+                             origin, replay_key, state, lease_epoch, outcome_unknown, issued_at,
+                             expires_at, exempt, binding_kind, depends_on)
+                         VALUES ('int_0123456789ABCDEFGHJKMNPQRS', '{SWARM}', 1, 'archive', 'pal',
+                             1, 'remove', 'k', 'pending', 0, 0, {NOW}, {}, 1, 'paseo', '')",
+                        NOW + 86_400_000
+                    ))
+                    .unwrap();
+                // Sound so far.
+                let read = json!({"swarm_id": SWARM});
+                let mut h = h.restart().unwrap();
+                ok(&call(&mut h, "operator", "swarm.status", &read));
+                let sql = format!("UPDATE {table} SET {set} WHERE {at}");
+                assert!(raw(&h).execute(&sql, []).unwrap() > 0, "{case}");
+                let mut h = h.restart().unwrap();
+                let r = call(&mut h, "operator", "swarm.status", &read);
+                assert_eq!(r.code(), Some("corrupt_store"), "{case}");
+                // Another driver than the owner still learns nothing.
+                if method == "session.end" {
+                    let r = call(&mut h, "driver_b", method, &p);
+                    assert_eq!(r.code(), Some("not_found"), "{case}");
+                }
+                let r = call(&mut h, who, method, &p);
+                assert_eq!(r.code(), None, "{case}: {r:?}");
+                assert!(end_of(&h, KID).is_some(), "{case}");
+                assert_eq!(credentials(&h)[..2], ["revoked", "revoked"], "{case}");
+                if p["scope"] == "stop_all" {
+                    assert!(end_of(&h, PAL).is_some(), "{case}");
+                    let live = "SELECT CAST(count(*) AS TEXT) FROM lineage
+                                WHERE state <> 'terminated'";
+                    assert_eq!(one(&h, live).as_deref(), Some("0"), "{case}");
+                }
+                // The Swarm stays marked.
+                let r = call(&mut h, "operator", "swarm.status", &read);
+                assert_eq!(r.code(), Some("corrupt_store"), "{case}");
+            }
+        }
+    }
+
+    /// A damaged lineage row says neither who is alive nor who is below whom, so no answer
+    /// says that a member has ended.
+    #[test]
+    fn an_unreadable_member_stops_the_end_of_all() {
+        let h = harness();
+        let sql = "UPDATE lineage SET depth = -1 WHERE member_id = 'pal'";
+        assert_eq!(raw(&h).execute(sql, []).unwrap(), 1);
+        let mut h = h.restart().unwrap();
+        for p in [stop_all(), remove_kid()] {
+            let r = call(&mut h, "operator", "member.terminate", &p);
+            assert_eq!(r.code(), Some("corrupt_store"));
+        }
+        assert_eq!(end_of(&h, KID), None);
     }
 }

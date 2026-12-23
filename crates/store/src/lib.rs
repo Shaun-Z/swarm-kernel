@@ -74,7 +74,7 @@ use swarm_kernel_core::lineage::lifecycle_unsettled;
 use swarm_kernel_core::operator::{Auth, GrantId};
 use swarm_kernel_core::traits::{
     Admission, AdmitOutcome, AuditEvent, ControlStore, Damage, DamagedSession, DeliveryRecord,
-    ExposeWrite, FaultInjector, LEFT_PRINCIPALS_LISTED, LedgerStore, MessageStore,
+    ExposeWrite, FaultInjector, LEFT_PRINCIPALS_LISTED, LedgerStore, Lookups, MessageStore,
     ORPHANED_SWARMS_LISTED, OperationKey, OperationRecord, OutboxStore, PolicyRecord,
     PrincipalRecord, PrincipalRef, PrincipalStore, PruneReport, Revocation, SessionEnded,
     SessionKey, SessionRecord, SessionsOf, StoreError, StoredMessage, SwarmRecord, TransitionWrite,
@@ -359,8 +359,7 @@ pub struct SqliteStore {
     /// The Swarms the lists over all Swarms and the retention passes leave out: a JSON
     /// array of their IDs, bound as a parameter.
     left_out: String,
-    /// The lookups read the tables and no index ([`ControlStore::read_tables`]).
-    tables_only: bool,
+    lookups: Lookups,
     /// Whose request the reads serve ([`DamageStore::read_as`]).
     reader: Option<swarm_kernel_core::traits::Reader>,
     /// Log lines of the check of a serving start.
@@ -496,9 +495,12 @@ fn create_owner_only(_path: &Path) -> Result<(), OpenError> {
 const NOT_INDEXED: &str = "NOT INDEXED";
 
 impl SqliteStore {
-    /// SQL after the name of a table that a lookup reads ([`ControlStore::read_tables`]).
+    /// SQL after the name of a table that a lookup reads ([`Lookups`]).
     fn by(&self) -> &'static str {
-        if self.tables_only { NOT_INDEXED } else { "" }
+        match self.lookups {
+            Lookups::Indexed => "",
+            Lookups::Tables | Lookups::PastDamage => NOT_INDEXED,
+        }
     }
 
     /// Opens or creates the database in `dir`, migrating it forward.
@@ -585,7 +587,7 @@ impl SqliteStore {
             fence_tripped: false,
             damage: Default::default(),
             left_out: "[]".to_owned(),
-            tables_only: false,
+            lookups: Lookups::Indexed,
             reader: None,
             start_notes: Vec::new(),
             before_identities: false,
@@ -628,7 +630,7 @@ impl SqliteStore {
             fence_tripped: false,
             damage: Default::default(),
             left_out: "[]".to_owned(),
-            tables_only: false,
+            lookups: Lookups::Indexed,
             reader: None,
             start_notes: Vec::new(),
             before_identities: false,
@@ -1577,17 +1579,16 @@ impl OutboxStore for SqliteStore {
         swarm: &SwarmId,
         states: &[DeliveryState],
     ) -> Result<Vec<DeliveryRecord>, StoreError> {
-        self.read_for(swarm, "delivery", |c| {
-            let all = query_deliveries(
-                c,
-                &format!("{} WHERE swarm = ?1 ORDER BY admission_order", self.by()),
-                &[&swarm.to_string()],
-            )?;
-            Ok(all
-                .into_iter()
-                .filter(|d| states.contains(&d.status.state))
-                .collect())
-        })
+        let sql = format!(
+            "SELECT {DELIVERY_COLUMNS} FROM deliveries {} WHERE swarm = ?1 ORDER BY admission_order",
+            self.by()
+        );
+        let row = |r: &rusqlite::Row<'_>| Ok(Row::delivery(r));
+        let all = self.list_of(swarm, "delivery", &sql, &[&swarm.to_string()], row)?;
+        Ok(all
+            .into_iter()
+            .filter(|d| states.contains(&d.status.state))
+            .collect())
     }
 
     fn deliveries_due(&self, now: WallMs) -> Result<Vec<DeliveryRecord>, StoreError> {
@@ -2370,8 +2371,8 @@ impl ControlStore for SqliteStore {
         Ok(rows)
     }
 
-    fn read_tables(&mut self, on: bool) {
-        self.tables_only = on;
+    fn look_up(&mut self, how: Lookups) {
+        self.lookups = how;
     }
 
     fn session_key(&self, id: &SessionId) -> Result<Option<SessionKey>, StoreError> {
