@@ -736,7 +736,7 @@ impl PolicyWire {
         }
         let c = &self.concurrency;
         let caps = c.caps(format).ok_or(PolicyWireError::FormatField)?;
-        if !(1..=10_080).contains(&c.expiry_minutes)
+        if !(1..=swarm_kernel_core::availability::EXPIRY_MAX_MINUTES).contains(&c.expiry_minutes)
             || caps.len() > 64
             || caps.values().any(|v| !(1..=1024).contains(v))
         {

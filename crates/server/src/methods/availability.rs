@@ -510,6 +510,10 @@ impl<S: Store> Service<S> {
     /// not part of [`Service::new`], because the offline commands open the ledger
     /// read-only. Damage it meets marks its Swarm; nothing here stops the start.
     pub fn start(&mut self) {
+        // First what the check of the ledger found: whatever fails below, no damaged Swarm
+        // is served.
+        self.contain_damage();
+        self.check_proposals();
         let now = self.now();
         self.correct_waits(now);
     }
