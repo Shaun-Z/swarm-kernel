@@ -392,9 +392,13 @@ mod tests {
             let sql = "SELECT revision || policy_digest || CAST(policy AS TEXT) FROM policies";
             one(h, sql).unwrap()
         };
-        for marked in [false, true] {
+        for (marked, tokens) in [(false, true), (false, false), (true, true)] {
             let mut h = harness();
             let sound = policy(&h);
+            if !tokens {
+                // No credential whose end would meet the policy as well.
+                raw(&h).execute("DELETE FROM credentials", []).unwrap();
+            }
             let set = |from: &str, to: &str| {
                 format!(
                     "UPDATE policies SET policy =
@@ -411,7 +415,9 @@ mod tests {
             let r = ok(&call(&mut h, "operator", "member.terminate", &stop_all()));
             assert_eq!(listed(&r, "terminated"), ["kid", "pal"]);
             assert_eq!(r["policy_revision"], json!(1));
-            assert_eq!(credentials(&h), ["revoked", "revoked", "revoked", "live"]);
+            if tokens {
+                assert_eq!(credentials(&h), ["revoked", "revoked", "revoked", "live"]);
+            }
             assert_eq!(policy(&h), damaged);
             assert!(end_of(&h, KID).is_some() && end_of(&h, PAL).is_some());
             assert_eq!(audited(&h, "policy.kept").len(), 1);
