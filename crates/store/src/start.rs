@@ -419,11 +419,19 @@ impl SqliteStore {
     /// changed rule would let broken values pass, and a changed index or trigger would
     /// hide rows or let them be changed.
     fn check_schema(&self) -> Result<(), OpenError> {
-        let made = Connection::open_in_memory().map_err(|e| open_err(&e))?;
-        for sql in crate::schema::MIGRATIONS {
-            made.execute_batch(sql).map_err(|e| open_err(&e))?;
-        }
-        if schema_text(&self.conn)? == schema_text(&made)? {
+        // What the migrations make is the same for every ledger of this process.
+        static MADE: std::sync::OnceLock<SchemaText> = std::sync::OnceLock::new();
+        let right = if let Some(right) = MADE.get() {
+            right
+        } else {
+            let made = Connection::open_in_memory().map_err(|e| open_err(&e))?;
+            for sql in crate::schema::MIGRATIONS {
+                made.execute_batch(sql).map_err(|e| open_err(&e))?;
+            }
+            let text = schema_text(&made)?;
+            MADE.get_or_init(|| text)
+        };
+        if schema_text(&self.conn)? == *right {
             Ok(())
         } else {
             Err(OpenError::OtherSchema)
@@ -1709,11 +1717,11 @@ fn row_note(kind: &str) -> String {
     format!("a stored {kind} row is damaged; it marks no swarm and is passed over")
 }
 
+/// Type, name, table and text of every object in a schema.
+type SchemaText = BTreeSet<(String, String, String, Option<String>)>;
+
 /// Everything the schema of `c` says, without the pages.
-#[allow(clippy::type_complexity)]
-fn schema_text(
-    c: &Connection,
-) -> Result<BTreeSet<(String, String, String, Option<String>)>, OpenError> {
+fn schema_text(c: &Connection) -> Result<SchemaText, OpenError> {
     let mut stmt = c
         .prepare("SELECT type, name, tbl_name, sql FROM sqlite_schema")
         .map_err(|e| open_err(&e))?;
