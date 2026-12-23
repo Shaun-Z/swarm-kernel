@@ -343,6 +343,16 @@ mod tests {
             .count()
     }
 
+    /// The `inbox.available` events for bob.
+    fn hints(events: &[Event]) -> usize {
+        events
+            .iter()
+            .filter(
+                |e| matches!(e, Event::InboxAvailable { member, .. } if member.as_str() == "bob"),
+            )
+            .count()
+    }
+
     fn next_interval(h: &H) {
         h.clock
             .advance(h.service.config().available_interval_ms.saturating_add(1));
@@ -464,8 +474,17 @@ mod tests {
                 let reached = h.faults.hits(points::READ) - before.load(Ordering::SeqCst);
                 h.faults.hook(points::READ, || {});
                 h.faults.disarm(points::READ);
-                let total = wakes(&r.events) + later_wakes(&mut h);
+                let (mut total, mut hinted) = (wakes(&r.events), hints(&r.events));
+                for _ in 0..3 {
+                    next_interval(&h);
+                    let events = h.tick().expect("tick");
+                    total += wakes(&events);
+                    hinted += hints(&events);
+                }
                 assert_eq!(total, 1, "{method} read {n}");
+                // bob's inbox has something new only when a delivery became `queued`.
+                let new = usize::from(method != "driver.availability");
+                assert_eq!(hinted, new, "{method} read {n}: inbox.available");
                 // Every read of the reply had its turn.
                 if reached <= n {
                     assert!(n > 1, "{method} reads after its commit");

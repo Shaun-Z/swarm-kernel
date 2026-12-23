@@ -234,6 +234,9 @@ pub struct Service<S: Store> {
     missed_wakes: BTreeSet<Wake>,
     /// `lifecycle.available` pacing per `kernel` Swarm (SPEC §14.7).
     pub(crate) lifecycle_available: BTreeMap<SwarmId, (Option<MonoMs>, bool)>,
+    /// `inbox.available` pacing per member (SPEC §15.9): last sent, and whether one is
+    /// pending. An entry is dropped when nothing is pending and its interval has passed.
+    inbox_available: BTreeMap<(SwarmId, MemberId), (Option<MonoMs>, bool)>,
     /// Intent lease timers: intent → (lease epoch, monotonic deadline) (SPEC §14.7,
     /// lease TTL as §8). Volatile: a restart drops attachments, and the revocation
     /// pass lapses every lease of an earlier attachment.
@@ -420,6 +423,7 @@ impl<S: Store> Service<S> {
             available: BTreeMap::new(),
             missed_wakes: BTreeSet::new(),
             lifecycle_available: BTreeMap::new(),
+            inbox_available: BTreeMap::new(),
             intent_leases: BTreeMap::new(),
             last_prune: None,
             last_credential_prune: None,
@@ -1109,6 +1113,7 @@ impl<S: Store> Service<S> {
                 SenderAuth::Session(_) => None,
             },
             params: state_params(delivery.message_id, delivery)?,
+            stranded: delivery.domain.stranded,
             min_version: self.event_floor(&delivery.message_id.swarm),
         })
     }
@@ -1148,7 +1153,7 @@ impl<S: Store> Service<S> {
             self.leases.remove(&w.delivery_id);
         }
         if record.status.state == DeliveryState::Queued {
-            self.wake_recipient(&record);
+            self.became_queued(&record.message_id.swarm, &record.recipient);
         }
         self.state_event(&record)
     }
@@ -1175,6 +1180,16 @@ impl<S: Store> Service<S> {
             Ok(Some(r)) if r.authority == Authority::Native => Version::V0_1,
             _ => Version::V0_3,
         }
+    }
+
+    /// `member` has a newly `queued` delivery: `inbox.available` becomes pending, whatever
+    /// holds back a push (SPEC §15.9, §14.15), and `delivery.available` for its driver.
+    pub(crate) fn became_queued(&mut self, swarm: &SwarmId, member: &MemberId) {
+        self.inbox_available
+            .entry((*swarm, member.clone()))
+            .or_default()
+            .1 = true;
+        self.wake_member(swarm, member);
     }
 
     /// Marks `delivery.available` for the driver of `delivery`'s recipient.
@@ -1212,7 +1227,8 @@ impl<S: Store> Service<S> {
         let woken = match &wake {
             Wake::Delivery(id) => match self.store.delivery(id) {
                 Ok(Some(d)) if d.status.state == DeliveryState::Queued => {
-                    self.mark_member(&d.message_id.swarm, &d.recipient)
+                    self.became_queued(&d.message_id.swarm, &d.recipient);
+                    Ok(())
                 }
                 Ok(_) => Ok(()),
                 Err(e) => Err(e.into()),
@@ -1297,6 +1313,20 @@ impl<S: Store> Service<S> {
                 });
             }
         }
+        // Of a damaged Swarm, `keep_served` drops them.
+        for ((swarm, member), (last, pending)) in &mut self.inbox_available {
+            if *pending && last.is_none_or(|l| now.0 >= l.0.saturating_add(interval)) {
+                *pending = false;
+                *last = Some(now);
+                events.push(Event::InboxAvailable {
+                    swarm: *swarm,
+                    member: member.clone(),
+                });
+            }
+        }
+        self.inbox_available.retain(|_, (last, pending)| {
+            *pending || last.is_some_and(|l| now.0 < l.0.saturating_add(interval))
+        });
         // `lifecycle.available` goes to the Swarm's attached connections only; with
         // no attachment the hint is dropped (an attach leases from the store).
         for (swarm, (last, pending)) in &mut self.lifecycle_available {

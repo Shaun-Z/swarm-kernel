@@ -1410,8 +1410,8 @@ mod tests {
     /// Agents of one Swarm talk through the kernel alone, each as itself (H1-4 item 9):
     /// no Paseo, no fixture. alice and bob work under a driver, carol polls without one.
     /// alice's credential sends, bob's driver delivers, and bob's credential reads. Who
-    /// sent it comes from the credential, whatever the content claims. That carol also
-    /// receives is H1-5.
+    /// sent it comes from the credential, whatever the content claims. carol also receives:
+    /// the hint, the listing and the acknowledgement (H1-5 item 8).
     #[test]
     fn agents_with_credentials_talk_without_a_harness() {
         let home = Home::new(None);
@@ -1551,6 +1551,55 @@ mod tests {
             (&message["from_member_id"], &message["to_member_id"]),
             (&json!("carol"), &json!("alice"))
         );
+
+        // carol receives without a driver. The hint names no message.
+        assert_eq!(carol.events, Vec::<Value>::new());
+        alice
+            .call("message.send", send("carol", "k3", "for you"))
+            .unwrap();
+        let hint = carol.read_frame().unwrap();
+        assert_eq!(
+            hint,
+            json!({"event": "inbox.available", "params": {"swarm_id": swarm}})
+        );
+        let inbox = carol.call("message.inbox", json!({})).unwrap();
+        let items = inbox["items"].as_array().unwrap();
+        assert_eq!(items.len(), 1, "{inbox:?}");
+        let (item, message) = (&items[0], &items[0]["message"]);
+        assert_eq!(item["delivery_state"], "queued");
+        assert_eq!(
+            (
+                &message["from_member_id"],
+                &message["body"],
+                &message["sender_auth"]
+            ),
+            (&json!("alice"), &json!("for you"), &json!("session"))
+        );
+        let ack = json!({"message_ids": [message["message_id"]]});
+        for result in ["consumed", "already_consumed"] {
+            let r = carol.call("message.ack", ack.clone()).unwrap();
+            assert_eq!(r["results"][0]["result"], result);
+        }
+        let inbox = carol.call("message.inbox", json!({})).unwrap();
+        assert_eq!(inbox["items"], json!([]));
+        // Nobody else can acknowledge it, no driver gets it, and the operator sees it.
+        let r = bob.call("message.ack", ack).unwrap();
+        assert_eq!(r["results"][0]["result"], "not_found");
+        let leased = drv.call("driver.lease", json!({"max": 4})).unwrap();
+        assert_eq!(leased["leases"], json!([]));
+        let get = json!({"message_id": message["message_id"]});
+        let seen = op.call("message.get", get).unwrap();
+        assert_eq!(seen["message"]["delivery"]["state"], "consumed");
+        // The hint for alice's message went to alice, the one for carol to nobody else.
+        let hinted = |c: &Client| {
+            let hint = |e: &&Value| e["event"] == "inbox.available";
+            c.events.iter().filter(hint).count()
+        };
+        let list = json!({"swarm_id": swarm});
+        alice.call("message.list", list.clone()).unwrap();
+        bob.call("message.list", list).unwrap();
+        assert_eq!((hinted(&alice), hinted(&bob)), (1, 1));
+        assert_eq!((hinted(&op), hinted(&drv)), (0, 0));
 
         kernel.signal("TERM");
         let (ok, stderr) = kernel.wait();

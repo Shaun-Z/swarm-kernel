@@ -2,11 +2,13 @@
 //! `schema/message.json`): `message.inbox` and `message.ack`.
 
 use serde::{Deserialize, Serialize};
-use swarm_kernel_core::ids::{CredentialId, MemberId, ThreadId};
+use swarm_kernel_core::ids::{CredentialId, DeliveryId, MemberId, SwarmId, ThreadId};
 
 use crate::lifecycle::AsOf;
 use crate::text::{Body, Cursor, Str, Summary, ThreadTitle, Uint53, present};
-use crate::wire::{DeliveryView, Limits, MessageIdWire, MessageRecord, Tag};
+use crate::wire::{
+    DeliveryView, Limits, MessageIdWire, MessageRecord, MessageStateParams, StateWire, Tag,
+};
 
 /// `message.inbox.params`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -52,7 +54,77 @@ pub enum SenderAuthWire {
     Session,
 }
 
-/// `message_record_v0_4`: [`MessageRecord`] and who vouched for the sender.
+/// `inbox.available.params`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InboxAvailableParams {
+    pub swarm_id: Str<SwarmId>,
+}
+
+/// The stranded mark (SPEC §15.9): `true`, or absent.
+fn marked<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
+    if bool::deserialize(d)? {
+        Ok(true)
+    } else {
+        Err(serde::de::Error::custom("true, or absent"))
+    }
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde passes a reference
+fn unmarked(stranded: &bool) -> bool {
+    !stranded
+}
+
+/// `message.state.params_v0_4`: [`MessageStateParams`] and the stranded mark.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MessageStateParamsV04 {
+    pub message_id: MessageIdWire,
+    pub delivery_id: Str<DeliveryId>,
+    pub state: StateWire,
+    pub outcome_unknown: bool,
+    #[serde(default, deserialize_with = "marked", skip_serializing_if = "unmarked")]
+    pub stranded: bool,
+}
+
+impl MessageStateParamsV04 {
+    pub fn new(p: &MessageStateParams, stranded: bool) -> Self {
+        Self {
+            message_id: p.message_id,
+            delivery_id: p.delivery_id,
+            state: p.state,
+            outcome_unknown: p.outcome_unknown,
+            stranded,
+        }
+    }
+}
+
+/// The `delivery` of [`MessageRecordV04`]: [`DeliveryView`] and the stranded mark.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeliveryViewV04 {
+    pub delivery_id: Str<DeliveryId>,
+    pub state: StateWire,
+    pub outcome_unknown: bool,
+    pub expires_at_ms: Uint53,
+    #[serde(default, deserialize_with = "marked", skip_serializing_if = "unmarked")]
+    pub stranded: bool,
+}
+
+impl DeliveryViewV04 {
+    pub fn new(d: &DeliveryView, stranded: bool) -> Self {
+        Self {
+            delivery_id: d.delivery_id,
+            state: d.state,
+            outcome_unknown: d.outcome_unknown,
+            expires_at_ms: d.expires_at_ms,
+            stranded,
+        }
+    }
+}
+
+/// `message_record_v0_4`: [`MessageRecord`], who vouched for the sender, and whether
+/// the delivery is stranded.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MessageRecordV04 {
@@ -81,7 +153,7 @@ pub struct MessageRecordV04 {
     pub tag: Option<Tag>,
     pub body: Body,
     pub admitted_at_ms: Uint53,
-    pub delivery: DeliveryView,
+    pub delivery: DeliveryViewV04,
     pub sender_auth: SenderAuthWire,
     /// The sender's credential, for a session.
     #[serde(
@@ -94,7 +166,7 @@ pub struct MessageRecordV04 {
 
 impl MessageRecordV04 {
     /// `credential` is the sender's; without one a driver attested the sender.
-    pub fn new(m: MessageRecord, credential: Option<CredentialId>) -> Self {
+    pub fn new(m: MessageRecord, credential: Option<CredentialId>, stranded: bool) -> Self {
         Self {
             message_id: m.message_id,
             from_member_id: m.from_member_id,
@@ -106,7 +178,7 @@ impl MessageRecordV04 {
             tag: m.tag,
             body: m.body,
             admitted_at_ms: m.admitted_at_ms,
-            delivery: m.delivery,
+            delivery: DeliveryViewV04::new(&m.delivery, stranded),
             sender_auth: if credential.is_some() {
                 SenderAuthWire::Session
             } else {

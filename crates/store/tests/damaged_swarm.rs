@@ -2028,7 +2028,7 @@ mod tests {
                 h.call_at(&caller, version.parse().unwrap(), "message.send", &p)
             };
             // The first message is announced at once, the others wait for the interval.
-            for (n, swarm) in [GOOD].iter().chain(busy).enumerate() {
+            for (n, swarm) in [GOOD].iter().chain(busy).chain(busy).enumerate() {
                 ok(&send(&mut h, swarm, format!("k{n}")));
             }
             if damaged {
@@ -2038,15 +2038,22 @@ mod tests {
                 assert!(!h.service.is_served(&BAD.parse().unwrap()));
             }
             h.clock.advance(5_000);
-            let hints: Vec<String> = h
-                .tick()
-                .unwrap()
-                .iter()
-                .filter_map(|e| match e {
-                    Event::DeliveryAvailable { min_version, .. } => Some(min_version.to_string()),
-                    _ => None,
-                })
-                .collect();
+            let events = h.tick().unwrap();
+            // Every Swarm's own member has a hint for its inbox (SPEC §15.9).
+            let mut inboxes: Vec<String> = Vec::new();
+            let mut hints: Vec<String> = Vec::new();
+            for e in &events {
+                match e {
+                    Event::DeliveryAvailable { min_version, .. } => {
+                        hints.push(min_version.to_string());
+                    }
+                    Event::InboxAvailable { swarm, .. } => inboxes.push(swarm.to_string()),
+                    _ => {}
+                }
+            }
+            let served = |s: &&&str| !(damaged && **s == BAD);
+            let waiting: Vec<&str> = busy.iter().filter(served).copied().collect();
+            assert_eq!(inboxes, waiting, "{busy:?} damaged {damaged}");
             let want: Vec<String> = want.into_iter().map(str::to_owned).collect();
             assert_eq!(hints, want, "{busy:?} damaged {damaged} native {native}");
         }

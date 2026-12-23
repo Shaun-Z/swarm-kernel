@@ -367,6 +367,8 @@ pub enum EventName {
     MessageState,
     /// 0.3: `driver.intents` has work (SPEC §14.7).
     LifecycleAvailable,
+    /// 0.4: `message.inbox` may have more (SPEC §15.9).
+    InboxAvailable,
 }
 
 impl EventName {
@@ -375,6 +377,7 @@ impl EventName {
             EventName::DeliveryAvailable => "delivery.available",
             EventName::MessageState => "message.state",
             EventName::LifecycleAvailable => "lifecycle.available",
+            EventName::InboxAvailable => "inbox.available",
         }
     }
 
@@ -383,6 +386,7 @@ impl EventName {
             EventName::DeliveryAvailable,
             EventName::MessageState,
             EventName::LifecycleAvailable,
+            EventName::InboxAvailable,
         ]
         .into_iter()
         .find(|e| e.as_str() == text)

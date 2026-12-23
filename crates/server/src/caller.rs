@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 
-use swarm_kernel_core::ids::{CredentialId, DriverId, ObserverId, OperatorId, SwarmId};
+use swarm_kernel_core::ids::{CredentialId, DriverId, MemberId, ObserverId, OperatorId, SwarmId};
 use swarm_kernel_core::traits::PrincipalRef;
 use swarm_kernel_proto::handshake::{AVAILABILITY, ClientRole, PrincipalKind, Version};
 use swarm_kernel_proto::preauth::Authenticated;
@@ -32,6 +32,9 @@ pub struct Caller {
     /// The transport connection the request arrived on. A Driver attachment belongs
     /// to one connection (SPEC §14.2); `None` (in-process callers) is never attached.
     pub connection: Option<ConnectionId>,
+    /// The member of a session credential, which never changes. `None` for every other
+    /// principal and when it is not known: such a caller gets no `inbox.available`.
+    pub member: Option<MemberId>,
 }
 
 /// Identifies one transport connection for the lifetime of the process; never reused.
@@ -50,6 +53,7 @@ impl Caller {
             credential_epoch: None,
             version: Version::V0_2,
             connection: None,
+            member: None,
         }
     }
 
@@ -68,6 +72,7 @@ impl Caller {
             credential_epoch: None,
             version: Version::V0_2,
             connection: None,
+            member: None,
         }
     }
 
@@ -82,6 +87,7 @@ impl Caller {
             credential_epoch: None,
             version: Version::V0_2,
             connection: None,
+            member: None,
         }
     }
 
@@ -97,6 +103,7 @@ impl Caller {
             credential_epoch: None,
             version: Version::V0_2,
             connection: None,
+            member: None,
         }
     }
 
@@ -130,7 +137,11 @@ impl Caller {
                 let only = auth.auth.scopes.len() == 1
                     && auth.auth.scopes.first().is_some_and(|s| s.0 == swarm);
                 let id = CredentialId::parse(&principal.id).ok()?;
-                only.then(|| Self::session(id, swarm))
+                let member = principal.member_id.as_ref()?.0.clone();
+                only.then(|| Self {
+                    member: Some(member),
+                    ..Self::session(id, swarm)
+                })
             }
             _ => None,
         }

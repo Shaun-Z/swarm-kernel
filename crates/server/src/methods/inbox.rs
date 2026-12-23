@@ -105,7 +105,7 @@ fn inbox_item(m: &StoredMessage) -> Result<InboxItem, KernelError> {
     };
     Ok(InboxItem {
         expires_at_ms: message.delivery.expires_at_ms,
-        message: MessageRecordV04::new(message, credential),
+        message: MessageRecordV04::new(message, credential, m.delivery.domain.stranded),
         delivery_state,
     })
 }

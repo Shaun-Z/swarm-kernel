@@ -260,7 +260,7 @@ impl<S: Store> Service<S> {
         if !duplicate {
             // The admission committed: a failed read from here on costs the event or
             // delays the wake-up, never the reply (EVENTS-AUDIT).
-            self.wake_member(&swarm, &to);
+            self.became_queued(&swarm, &to);
             let admitted = self
                 .store
                 .delivery(&delivery_id)

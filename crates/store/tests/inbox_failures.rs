@@ -11,6 +11,7 @@ mod tests {
     use serde_json::{Value, json};
     use swarm_kernel_core::delivery::{DeliveryState, DeliveryStatus};
     use swarm_kernel_core::traits::{DeliveryRecord, OutboxStore};
+    use swarm_kernel_proto::envelope::{Method, Params};
     use swarm_kernel_server::caller::{Caller, ConnectionId};
     use swarm_kernel_server::service::AFTER_COMMIT;
     use swarm_kernel_store::{SqliteStore, points};
@@ -325,5 +326,28 @@ mod tests {
         let hits = h.faults.hits(points::APPLY);
         assert_eq!(inbox(&mut h, &who), [1, 2]);
         assert_eq!(h.faults.hits(points::APPLY), hits);
+    }
+
+    /// What a listing passes over is logged once, however often it starts again.
+    #[test]
+    fn a_listing_that_starts_again_logs_once() {
+        let mut f = fixture();
+        for n in 1..=3 {
+            add(&mut f, n, "bob", "queued", &json!({}));
+        }
+        f["messages"][0]["body"] = json!("x".repeat(17_000));
+        f["config"] = json!({"max_frame": 16_384});
+        let mut h = harness(&f);
+        let who = bob(&mut h);
+        let next = "UPDATE deliveries SET state = 'failed' WHERE seq = 2";
+        meddle(&h, 1, next);
+        let p = serde_json::from_value(json!({})).unwrap();
+        let who = who.at("0.4".parse().unwrap());
+        let r = h
+            .service
+            .handle(&who, Method::MessageInbox, Params::MessageInbox(p));
+        assert_eq!(r.result.unwrap()["items"].as_array().unwrap().len(), 1);
+        assert_eq!(state(&h, 2).0, DeliveryState::Failed);
+        assert_eq!(r.notes.len(), 1, "{:?}", r.notes);
     }
 }

@@ -2,7 +2,7 @@
 
 use serde_json::{Map, Value};
 use swarm_kernel_core::error::KernelError;
-use swarm_kernel_core::ids::{DriverId, SwarmId};
+use swarm_kernel_core::ids::{DriverId, MemberId, SwarmId};
 use swarm_kernel_proto::handshake::Version;
 use swarm_kernel_proto::wire::MessageStateParams;
 
@@ -35,8 +35,13 @@ pub enum Event {
         swarm: SwarmId,
         driver: Option<DriverId>,
         params: MessageStateParams,
+        /// The delivery is stranded: on the wire from 0.4 only (SPEC §15.9).
+        stranded: bool,
         min_version: Version,
     },
+    /// To the live session connections of `member` in `swarm`: `message.inbox` may have
+    /// more (SPEC §15.9).
+    InboxAvailable { swarm: SwarmId, member: MemberId },
 }
 
 /// The outcome of one request: the `result` object or the error, plus events that

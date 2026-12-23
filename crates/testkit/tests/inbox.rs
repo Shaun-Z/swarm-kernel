@@ -57,6 +57,9 @@ mod tests {
         a_revocation_before_the_first_look_expires => revoked;
         a_listing_wakes_no_driver_and_leases_nothing => push;
         a_drain_keeps_its_manifest => drain;
+        a_hint_follows_every_queued_message => hinted;
+        a_hint_waits_for_no_driver => held;
+        a_stranded_delivery_says_so => marked;
     }
 
     fn seq(n: u64) -> Value {
@@ -736,6 +739,152 @@ mod tests {
         assert_eq!(lease(&mut h), [dlv(2)]);
         let r = inbox(&mut h, &who, &json!({}));
         assert_eq!(r["items"][0]["delivery_state"], "dispatching");
+    }
+
+    /// The members that `inbox.available` events of `events` are for.
+    fn hints(events: &[Event]) -> Vec<String> {
+        let mut all = Vec::new();
+        for e in events {
+            if let Event::InboxAvailable { swarm, member } = e {
+                assert_eq!(swarm.to_string(), SWARM);
+                all.push(member.to_string());
+            }
+        }
+        all
+    }
+
+    fn sending(key: &str) -> Value {
+        json!({"swarm_id": SWARM, "to": "bob",
+            "from": {"session_id": sess("alice"), "epoch": 1}, "thread_id": "t",
+            "summary": "s", "body": "b", "idempotency_key": key})
+    }
+
+    /// SPEC §15.9 "Events": at admission and at every return to `queued`, at most once in
+    /// 100 ms, and never for another change.
+    fn hinted<S: FixtureStore>() {
+        let mut h = harness::<S>(&fixture());
+        let who = bob(&mut h);
+        let send = |h: &mut Harness<S>, key: &str| {
+            let r = call(h, "driver", "message.send", &sending(key));
+            ok(&r);
+            hints(&r.events)
+        };
+        assert_eq!(send(&mut h, "a"), ["bob"]);
+        // A repeated request admits nothing.
+        h.clock.advance(100);
+        assert!(send(&mut h, "a").is_empty());
+        assert!(hints(&h.tick().unwrap()).is_empty());
+        // Two more inside one interval: one now, one when it has passed.
+        assert_eq!(send(&mut h, "b"), ["bob"]);
+        assert!(send(&mut h, "c").is_empty());
+        h.clock.advance(99);
+        assert!(hints(&h.tick().unwrap()).is_empty());
+        h.clock.advance(1);
+        assert_eq!(hints(&h.tick().unwrap()), ["bob"]);
+        h.clock.advance(1_000);
+        assert!(hints(&h.tick().unwrap()).is_empty());
+
+        // Neither a lease, a handoff, a listing nor an acknowledgement is a new message.
+        let mut others = Vec::new();
+        let r = call(&mut h, "driver", "driver.lease", &json!({"max": 1}));
+        let leased = ok(&r)["leases"][0].clone();
+        others.extend(hints(&r.events));
+        let report = |outcome: Value| {
+            json!({"delivery_id": leased["delivery_id"], "lease_epoch": leased["lease_epoch"],
+                "outcome": outcome})
+        };
+        let r = try_inbox(&mut h, &who, &json!({}));
+        let second = ok(&r)["items"][1]["message"]["message_id"].clone();
+        others.extend(hints(&r.events));
+        others.extend(hints(&try_ack(&mut h, &who, &[second]).events));
+        assert!(others.is_empty(), "{others:?}");
+        // A refused delivery that returns to `queued` is one again.
+        let p = report(json!({"kind": "refused", "reason": "provider_unavailable",
+            "retryable": true}));
+        let r = call(&mut h, "driver", "driver.report", &p);
+        assert_eq!(ok(&r)["state"], "queued");
+        assert_eq!(hints(&r.events), ["bob"]);
+    }
+
+    /// Lead #420 point 6: what holds back a push holds back no hint.
+    fn held<S: FixtureStore>() {
+        for state in ["available", "unavailable", "probing"] {
+            let mut f = fixture();
+            if state != "available" {
+                f["availability"] = json!({"bob": {"state": state}});
+            }
+            let mut h = harness::<S>(&f);
+            h.clock.advance(1_000);
+            h.tick().unwrap();
+            let r = call(&mut h, "driver", "message.send", &sending("a"));
+            ok(&r);
+            assert_eq!(hints(&r.events), ["bob"], "{state}");
+            let pushed = |e: &Event| matches!(e, Event::DeliveryAvailable { .. });
+            if state == "unavailable" {
+                assert!(!r.events.iter().any(pushed));
+            }
+        }
+    }
+
+    /// The hint of a delivery whose committed change could not be read back. Only the
+    /// SQLite store can fail a read.
+    #[test]
+    fn a_missed_hint_is_sent_once() {
+        use swarm_kernel_store::points;
+        let mut f = fixture();
+        add(&mut f, 1, "bob", "queued", &json!({}));
+        let mut h = harness::<SqliteStore>(&f);
+        let leased = ok(&call(&mut h, "driver", "driver.lease", &json!({"max": 1})));
+        let lease = &leased["leases"][0];
+        h.clock.advance(1_000);
+        h.tick().unwrap();
+        h.faults.arm_after(points::APPLY_COMMIT, points::READ);
+        let p = json!({"delivery_id": lease["delivery_id"],
+            "lease_epoch": lease["lease_epoch"], "outcome": {"kind": "refused",
+                "reason": "provider_unavailable", "retryable": true}});
+        let r = call(&mut h, "driver", "driver.report", &p);
+        assert!(hints(&r.events).is_empty());
+        assert!(hints(&h.tick().unwrap()).is_empty());
+        h.faults.disarm(points::READ);
+        assert_eq!(state(&h, 1).0, DeliveryState::Queued);
+        let mut all = Vec::new();
+        for _ in 0..3 {
+            h.clock.advance(1_000);
+            all.extend(hints(&h.tick().unwrap()));
+        }
+        assert_eq!(all, ["bob"]);
+    }
+
+    /// SPEC §15.9 "The stranded mark on the wire", listed and in its event.
+    fn marked<S: FixtureStore>() {
+        let mut f = fixture();
+        let mark = json!({"outcome_unknown": true, "stranded": true});
+        add(&mut f, 1, "bob", "uncertain", &mark);
+        add(
+            &mut f,
+            2,
+            "bob",
+            "uncertain",
+            &json!({"outcome_unknown": true}),
+        );
+        let mut h = harness::<S>(&f);
+        let who = bob(&mut h);
+        let r = inbox(&mut h, &who, &json!({}));
+        let delivery = |i: usize| r["items"][i]["message"]["delivery"].clone();
+        assert_eq!(delivery(0)["stranded"], true);
+        assert!(delivery(1).get("stranded").is_none(), "{r}");
+        // Also in the terminal state.
+        let events = try_ack(&mut h, &who, &[seq(1), seq(2)]).events;
+        let marks: Vec<(String, bool)> = events
+            .iter()
+            .filter_map(|e| match e {
+                Event::MessageState {
+                    params, stranded, ..
+                } => Some((params.delivery_id.to_string(), *stranded)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(marks, [(dlv(1), true), (dlv(2), false)]);
     }
 
     /// Lead #417 item 5: a listing during a drain changes nothing the switch froze.

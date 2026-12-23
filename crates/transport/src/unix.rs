@@ -13,10 +13,12 @@ use swarm_kernel_core::traits::PrincipalRef;
 use swarm_kernel_proto::envelope::{self, Envelope, EventName, Method, Params};
 use swarm_kernel_proto::frame::{self, FrameDecoder, MAX_FRAME, PRE_AUTH_MAX_FRAME, READ_CHUNK};
 use swarm_kernel_proto::handshake::Version;
+use swarm_kernel_proto::inbox::{InboxAvailableParams, MessageStateParamsV04};
 use swarm_kernel_proto::preauth::{KernelHello, PreAuth};
 use swarm_kernel_proto::shadow::{
     ResultReason, ShadowSubmitResult, SubmitItemResult, SubmitStatus,
 };
+use swarm_kernel_proto::text::Str;
 use swarm_kernel_proto::wire::Empty;
 use swarm_kernel_server::auth::PrincipalVerifier;
 use swarm_kernel_server::caller::{Caller, ConnectionId};
@@ -489,28 +491,60 @@ impl<S: Store> Engine<S> {
                         .into_iter()
                         .collect(),
                 ),
-                Event::MessageState { params, .. } => (
-                    envelope::encode_event(EventName::MessageState, params).unwrap_or_default(),
+                Event::MessageState {
+                    params, stranded, ..
+                } => {
+                    // The mark is a field of 0.4 (SPEC §15.9).
+                    let (marked, plain): (Vec<_>, Vec<_>) = self
+                        .audience(event)
+                        .into_iter()
+                        .partition(|c| *stranded && c.conn.version() >= Version::V0_4);
+                    if !marked.is_empty() {
+                        let params = MessageStateParamsV04::new(params, true);
+                        let payload = envelope::encode_event(EventName::MessageState, &params);
+                        self.send_event(event, &payload.unwrap_or_default(), &marked, budget);
+                    }
+                    if plain.is_empty() {
+                        continue;
+                    }
+                    (
+                        envelope::encode_event(EventName::MessageState, params).unwrap_or_default(),
+                        plain,
+                    )
+                }
+                Event::InboxAvailable { swarm, .. } => (
+                    envelope::encode_event(
+                        EventName::InboxAvailable,
+                        &InboxAvailableParams {
+                            swarm_id: Str(*swarm),
+                        },
+                    )
+                    .unwrap_or_default(),
                     self.audience(event),
                 ),
             };
-            let kind = match event {
-                Event::DeliveryAvailable { .. } => "delivery.available",
-                Event::LifecycleAvailable { .. } => "lifecycle.available",
-                Event::MessageState { .. } => "message.state",
-            };
-            if payload.is_empty() {
-                self.log
-                    .warn(&format!("event {kind} could not be encoded; dropped"));
-                continue;
-            }
-            for target in targets {
-                if !send(&target.shared, &payload, true, budget) {
-                    self.log.warn(&format!(
-                        "event {kind} ({} bytes) dropped for a connection",
-                        payload.len()
-                    ));
-                }
+            self.send_event(event, &payload, &targets, budget);
+        }
+    }
+
+    fn send_event(&self, event: &Event, payload: &[u8], targets: &[&ConnState], budget: usize) {
+        let kind = match event {
+            Event::DeliveryAvailable { .. } => "delivery.available",
+            Event::LifecycleAvailable { .. } => "lifecycle.available",
+            Event::MessageState { .. } => "message.state",
+            Event::InboxAvailable { .. } => "inbox.available",
+        };
+        if payload.is_empty() {
+            self.log
+                .warn(&format!("event {kind} could not be encoded; dropped"));
+            return;
+        }
+        for target in targets {
+            if !send(&target.shared, payload, true, budget) {
+                self.log.warn(&format!(
+                    "event {kind} ({} bytes) dropped for a connection",
+                    payload.len()
+                ));
             }
         }
     }
@@ -1022,12 +1056,17 @@ fn receives(
                 && match caller.principal {
                     PrincipalRef::Driver(d) => Some(d) == *driver,
                     PrincipalRef::Operator(_) => sees_swarm(caller, swarm),
-                    // Session principals get no delivery events before
-                    // the pull-only inbox (H1-5); they read with message.get/list.
+                    // A session reads states with message.get and message.list; its
+                    // own event is `inbox.available`.
                     PrincipalRef::Observer(_) | PrincipalRef::Session(_) => false,
                 }
         }
         Event::LifecycleAvailable { .. } => false,
+        Event::InboxAvailable { swarm, member } => {
+            matches!(caller.principal, PrincipalRef::Session(_))
+                && caller.scopes.contains(swarm)
+                && caller.member.as_ref() == Some(member)
+        }
     }
 }
 
@@ -1138,6 +1177,7 @@ mod tests {
                     "delivery_id": "dlv_0123456789ABCDEFGHJKMNPQRS",
                     "state": "queued", "outcome_unknown": false}))
                 .unwrap(),
+                stranded: false,
                 min_version,
             }
         }
@@ -1215,6 +1255,43 @@ mod tests {
         }
     }
 
+    /// SPEC §15.9: `inbox.available` goes to the member's own session connections.
+    #[test]
+    fn an_inbox_hint_reaches_only_its_member() {
+        use swarm_kernel_core::ids::{CredentialId, DriverId, OperatorId};
+        let swarm = SwarmId::from_u128(1);
+        let bob: swarm_kernel_core::ids::MemberId = "bob".parse().unwrap();
+        let event = Event::InboxAvailable {
+            swarm,
+            member: bob.clone(),
+        };
+        let session = |member: Option<&str>, swarm| Caller {
+            member: member.map(|m| m.parse().unwrap()),
+            ..Caller::session(CredentialId::from_u128(5), swarm)
+        };
+        let named = |c: Caller| Caller {
+            member: Some(bob.clone()),
+            ..c
+        };
+        for (caller, want) in [
+            (session(Some("bob"), swarm), true),
+            (session(Some("alice"), swarm), false),
+            (session(Some("bob"), SwarmId::from_u128(2)), false),
+            (session(None, swarm), false),
+            (
+                named(Caller::operator(OperatorId::from_u128(3), [swarm])),
+                false,
+            ),
+            (
+                named(Caller::driver(DriverId::from_u128(2), [swarm], false)),
+                false,
+            ),
+        ] {
+            let got = receives(Version::V0_4, &caller, &event, |_, _| true);
+            assert_eq!(got, want, "{caller:?}");
+        }
+    }
+
     // ------------------------------------------------ ended credentials (P3-30)
 
     mod ended_credentials {
@@ -1280,6 +1357,10 @@ mod tests {
 
             /// An authenticated connection `conn` of `who` at credential epoch `epoch`.
             fn connect(&mut self, conn: u64, who: u64, epoch: u64) {
+                self.connect_at(conn, who, epoch, Version::V0_3);
+            }
+
+            fn connect_at(&mut self, conn: u64, who: u64, epoch: u64, version: Version) {
                 let (out, received) = amsc::unbounded_channel();
                 let shared = Arc::new(Shared {
                     authenticated: AtomicBool::new(true),
@@ -1293,7 +1374,7 @@ mod tests {
                     observer: Mutex::new(None),
                 });
                 let mut connection =
-                    Connection::authenticated_at(self.principals[&who].clone(), Version::V0_3)
+                    Connection::authenticated_at(self.principals[&who].clone(), version)
                         .with_id(ConnectionId(conn));
                 connection.set_credential_epoch(epoch);
                 let state = ConnState {
@@ -1318,6 +1399,10 @@ mod tests {
 
             /// Routes one event of each kind, the lifecycle hint to connection `hinted`.
             fn route_all(&mut self, hinted: u64) {
+                self.route_marked(hinted, false);
+            }
+
+            fn route_marked(&mut self, hinted: u64, stranded: bool) {
                 let driver = self.principals[&DRIVER].driver_id().unwrap();
                 let params = serde_json::from_value(serde_json::json!({
                     "message_id": {"swarm_id": SWARM,
@@ -1337,6 +1422,7 @@ mod tests {
                         swarm: SWARM.parse().unwrap(),
                         driver: Some(driver),
                         params,
+                        stranded,
                         min_version: Version::V0_3,
                     },
                 ]);
@@ -1377,6 +1463,35 @@ mod tests {
             fn info(&self, _: &str) {}
             fn warn(&self, line: &str) {
                 self.0.lock().unwrap().push(line.to_owned());
+            }
+        }
+
+        /// SPEC §15.9: `stranded` is a field of 0.4. An older connection gets the event
+        /// without it, and nobody gets it as `false`.
+        #[test]
+        fn the_stranded_mark_reaches_no_older_connection() {
+            const NEW: u64 = 9;
+            for stranded in [false, true] {
+                let mut kit = Kit::new();
+                kit.connect_at(NEW, OPERATOR, 1, Version::V0_4);
+                kit.route_marked(DRIVER, stranded);
+                for (conn, want) in [(OPERATOR, false), (DRIVER, false), (NEW, stranded)] {
+                    let mut states = Vec::new();
+                    while let Ok(Out::Frame(bytes)) =
+                        kit.received.get_mut(&conn).unwrap().try_recv()
+                    {
+                        let v: serde_json::Value =
+                            serde_json::from_slice(bytes.get(4..).unwrap()).unwrap();
+                        if v["event"] == "message.state" {
+                            states.push(v["params"].clone());
+                        }
+                    }
+                    assert_eq!(states.len(), 1, "{conn}");
+                    let mark = states[0].get("stranded");
+                    let want = want.then_some(&serde_json::Value::Bool(true));
+                    assert_eq!(mark, want, "{conn} {stranded}");
+                    assert_eq!(states[0]["state"], "queued");
+                }
             }
         }
 
