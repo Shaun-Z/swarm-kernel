@@ -1685,9 +1685,13 @@ New limits (constants unless named in §8 as configurable): credentials 4 per se
   - a counter stands below a number that it gave;
   - a damaged row number of the audit table leaves no numbers for new rows.
 
-  What the check does not find: a value that was changed into another allowed one, where nothing in the ledger contradicts it or the check does not compare what does. The first are for example the member of a session that never had a credential, the content of a message whose delivery is terminal, and a grant that moved to another operator while its former operator has no driver or observer in that Swarm. The second are
+  What the check does not find: a value that was changed into another allowed one, where nothing in the ledger contradicts it or the check does not compare what does. Neither list below is complete. The first are, for example, the member of a session that never had a credential, and a grant that moved to another operator while its former operator has no driver or observer in that Swarm. The second are, for example,
   - what the stored answer of a completed operation repeats: the parent, the pool, the grants, the depth and the admission time of a member that no stored proposal admitted (the answers of `member.spawn` and `member.approve`), and the driver of a session that never had a credential (that of `session.bind`). Of these answers the check reads only the one of an open `swarm.mode.begin`;
   - the depth of a member that a proposal admitted;
+  - the content, the sender and the recipient of a message whose delivery is terminal, against its idempotency record, which normally is still stored;
+  - the member of the `create` intent that `member.approve` issued, against the approved proposal;
+  - the launch or prompt digest of an open `reset` intent, against the stored launch that `member.reset` copied it from;
+  - a stored launch that was moved to another member;
   - a `dispatching` intent that was changed to `pending`, although it still names the driver that it was leased to;
   - the time of a spawn that counts for the rate limit (§14.5), against the admission time of its member;
   - an `attach_epoch`, `driver_epoch` or worker generation that was lowered;
