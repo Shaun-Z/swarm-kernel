@@ -2392,13 +2392,14 @@ mod tests {
     }
 
     /// Methods whose params name no stored row: nothing of another Swarm is asked for.
-    const NO_ROW: [&str; 9] = [
+    const NO_ROW: [&str; 10] = [
         "hello",
         "auth",
         "session.info",
         "swarm.list",
         "operation.lookup",
         "driver.lease",
+        "message.inbox",
         // Their Swarm is new, or found by its natural key: see
         // `a_natural_key_of_a_damaged_swarm_reveals_nothing`.
         "swarm.create",
