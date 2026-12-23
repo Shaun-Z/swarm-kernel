@@ -265,6 +265,8 @@ pub struct Service<S: Store> {
     pub(crate) report_budget: crate::rate::Budget<(SwarmId, MemberId)>,
     /// The stored waits were checked against the clock since the start (SPEC §14.15).
     pub(crate) waits_checked: bool,
+    /// [`Service::start`] succeeded.
+    pub(crate) started: bool,
     /// A failed correction of waits has its log line.
     pub(crate) waits_noted: bool,
     /// Deliveries a committed lifecycle write stranded (SPEC §15.9): their
@@ -462,6 +464,7 @@ impl<S: Store> Service<S> {
             check_budget: Default::default(),
             report_budget: Default::default(),
             waits_checked: false,
+            started: false,
             waits_noted: false,
             stranded: Vec::new(),
             landed: Vec::new(),

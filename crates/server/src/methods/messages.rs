@@ -128,7 +128,9 @@ pub(crate) fn send_decision(
 impl<S: Store> Service<S> {
     /// Marks the Swarms with an unsettled message that is not the one its sender
     /// admitted (SPEC §15.11): its sender, its recipient or its content was changed.
-    pub(crate) fn check_messages(&mut self) {
+    /// Nothing compares a message again before it is leased or shown, so a check that
+    /// fails is an error of the start.
+    pub(crate) fn check_messages(&mut self) -> Result<(), KernelError> {
         let mut changed = BTreeSet::new();
         let read = self.store.admissions_at_start(&mut |a| {
             if !as_admitted(&a) {
@@ -139,13 +141,8 @@ impl<S: Store> Service<S> {
             // Recorded here and marked below.
             let _ = self.decoded(swarm, "message, delivery or idempotency", Err::<(), ()>(()));
         }
-        if let Err(e) = read {
-            self.notes.push(format!(
-                "the check of the stored messages failed ({})",
-                KernelError::from(e).code().as_str()
-            ));
-        }
         self.contain_damage();
+        read.map_err(KernelError::from)
     }
 
     pub(crate) fn message_send(&mut self, caller: &Caller, p: MessageSendParams) -> Outcome {

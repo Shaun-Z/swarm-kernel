@@ -668,12 +668,12 @@ impl LedgerStore for MemoryStore {
 }
 
 impl MessageStore for MemoryStore {
-    /// Nothing in memory is damaged from outside.
+    /// Nothing in memory is damaged from outside, but the read can fail.
     fn admissions_at_start(
         &self,
         _each: &mut dyn FnMut(swarm_kernel_core::traits::AdmittedOnce),
     ) -> Result<(), StoreError> {
-        Ok(())
+        Ok(self.faults.check(swarm_kernel_store::points::READ)?)
     }
 
     fn admitted_at(&self, id: &MessageId) -> Result<Option<WallMs>, StoreError> {
@@ -1071,7 +1071,6 @@ impl AuthorityStore for MemoryStore {
             .map(|h| h.meta.clone()))
     }
 
-    /// In ID order: no caller may rely on the order of the list.
     /// Nothing in memory is damaged from outside.
     fn drains_at_start(&self) -> Result<Vec<swarm_kernel_core::traits::DrainAtStart>, StoreError> {
         Ok(Vec::new())

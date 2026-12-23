@@ -1120,8 +1120,9 @@ impl<S: Store> Service<S> {
     }
 
     /// Marks the Swarms with a hand-back whose items are not the ones its digest was made
-    /// of (SPEC §15.11), so that nobody is shown them.
-    pub(crate) fn check_handbacks(&mut self) {
+    /// of (SPEC §15.11). `swarm.handback.get` shows them without another comparison, so a
+    /// check that fails is an error of the start.
+    pub(crate) fn check_handbacks(&mut self) -> Result<(), KernelError> {
         let checked = self
             .store
             .handbacks_at_start()
@@ -1134,19 +1135,13 @@ impl<S: Store> Service<S> {
                             // Recorded here and marked below.
                             let _ = self.decoded(&h.swarm, "handback", Err::<(), ()>(()));
                         }
-                        // `swarm.handback.consume` compares it again.
                         Err(e) => return Err(e),
                     }
                 }
                 Ok(())
             });
-        if let Err(e) = checked {
-            self.notes.push(format!(
-                "the check of the stored hand-backs failed ({})",
-                e.code().as_str()
-            ));
-        }
         self.contain_damage();
+        checked
     }
 
     /// Recomputes `handback_digest` from the stored items, part by part.
