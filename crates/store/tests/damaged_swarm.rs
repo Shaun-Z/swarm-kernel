@@ -7250,6 +7250,100 @@ mod tests {
             }
         }
 
+        /// A switch that moved to another Swarm: the one it was begun for would admit
+        /// messages again.
+        #[test]
+        fn f11_a_switch_stays_in_the_swarm_it_was_begun_for() {
+            for world in [to_native as fn() -> H, handed_back, to_kernel, upgraded] {
+                let h = world();
+                change(
+                    &h,
+                    &format!(
+                        "UPDATE swarm_transitions SET swarm_id = '{GOOD}'
+                         WHERE swarm_id = '{BAD}' AND operation_id = 'op-begin'"
+                    ),
+                );
+                // Either ID may be the changed one.
+                assert_eq!(restarted(h), (false, false));
+            }
+        }
+
+        /// The revisions and the operation of a switch are the ones of its request.
+        #[test]
+        fn f11_a_switch_has_the_revisions_it_was_begun_at() {
+            for world in [to_native as fn() -> H, handed_back] {
+                for set in [
+                    "operation_id = 'op-other'",
+                    "mode_revision = mode_revision + 1",
+                    "policy_revision = policy_revision + 1",
+                    "lineage_revision = lineage_revision + 1",
+                    "placement_revision = placement_revision + 1",
+                ] {
+                    let h = world();
+                    change(
+                        &h,
+                        &format!(
+                            "UPDATE swarm_transitions SET {set}
+                             WHERE swarm_id = '{BAD}' AND operation_id = 'op-begin'"
+                        ),
+                    );
+                    assert_eq!(restarted(h), (false, true), "{set}");
+                }
+            }
+        }
+
+        const MANIFEST: &str = "WHERE transition_id IN
+            (SELECT transition_id FROM swarm_transitions WHERE swarm_id = $BAD)";
+
+        /// The manifest of a drain is the one that its begin answered: the commit would not
+        /// wait for an item that is missing in it.
+        #[test]
+        fn f12_the_manifest_of_a_drain_is_the_one_that_was_frozen() {
+            let an_intent = "AND kind = 'intent' AND item_ref IN (SELECT min(item_ref)
+                FROM switch_manifest WHERE kind = 'intent')";
+            let commit = |h: &mut H| {
+                let p = json!({"operation_id": "op-commit", "transition_id": transition(h)});
+                call(h, "operator", "swarm.mode.commit", &p)
+            };
+            for sql in [
+                format!(
+                    "UPDATE switch_manifest SET item_ref = 'int_0A23456789ABCDEFGHJKMNPQRN'
+                     {MANIFEST} {an_intent}"
+                ),
+                format!("DELETE FROM switch_manifest {MANIFEST} {an_intent}"),
+                format!("UPDATE switch_manifest SET kind = 'message' {MANIFEST} {an_intent}"),
+            ] {
+                found(to_native, &sql, "manifest item");
+                // A running kernel compares it when it commits.
+                let mut h = to_native();
+                let waits = String::from_utf8(commit(&mut h).raw).unwrap();
+                assert!(waits.contains("drain_pending"), "{waits}");
+                change(&h, &sql.replace("$BAD", &format!("'{BAD}'")));
+                assert_eq!(commit(&mut h).code(), Some("corrupt_store"), "{sql}");
+                assert!(!served(&h, BAD) && served(&h, GOOD), "{sql}");
+            }
+        }
+
+        /// The answer is found by the request that the switch names and by the switch that
+        /// the answer names. Without an answer nothing follows.
+        #[test]
+        fn f12_the_answer_to_the_begin_is_the_one_of_its_switch() {
+            for set in [
+                "result = CAST(replace(CAST(result AS TEXT), '\"manifest_count\":',
+                     '\"manifest_count\":1') AS BLOB)",
+                "result = CAST(replace(CAST(result AS TEXT), 'trn_', 'trx_') AS BLOB)",
+                "operation_id = 'op-other'",
+            ] {
+                let sql = format!("UPDATE operations SET {set} WHERE operation_id = 'op-begin'");
+                let h = to_native();
+                change(&h, &sql);
+                assert_eq!(restarted(h), (false, true), "{set}");
+            }
+            let h = to_native();
+            change(&h, "DELETE FROM operations WHERE operation_id = 'op-begin'");
+            assert_eq!(restarted(h), (true, true));
+        }
+
         /// The items of a hand-back are the ones its digest was made of. The changed ones
         /// are shown to nobody.
         #[test]

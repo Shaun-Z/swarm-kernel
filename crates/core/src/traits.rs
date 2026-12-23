@@ -470,6 +470,18 @@ pub struct AdmittedOnce {
     pub fingerprint: Vec<u8>,
 }
 
+/// What the ledger says twice about the manifest of an open drain.
+#[derive(Clone, Debug)]
+pub struct DrainAtStart {
+    pub swarm: SwarmId,
+    pub transition: crate::ids::TransitionId,
+    /// `item_ref` and kind of every stored item, as text: the row may be damaged.
+    pub items: Vec<(String, String)>,
+    /// The stored answers to requests that began a switch, with whether the switch names
+    /// that request as its own.
+    pub answers: Vec<(bool, Vec<u8>)>,
+}
+
 /// Who performed an idempotent operation: the authenticated principal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum PrincipalRef {
@@ -821,6 +833,8 @@ pub trait AuthorityStore {
     /// The hand-back records of `swarm`. A store may return the newest first to keep
     /// the search short, but no caller relies on the order.
     fn handbacks_of(&self, swarm: &SwarmId) -> Result<Vec<crate::ids::HandbackId>, StoreError>;
+    /// Every readable open switch to `native`, for the check of a start (SPEC §15.11).
+    fn drains_at_start(&self) -> Result<Vec<DrainAtStart>, StoreError>;
     /// Every readable hand-back record, for the check of a start (SPEC §15.11).
     fn handbacks_at_start(&self) -> Result<Vec<crate::authority::HandbackMeta>, StoreError>;
     /// Up to `limit` canonical items of `part` of record `id` from position `from`,

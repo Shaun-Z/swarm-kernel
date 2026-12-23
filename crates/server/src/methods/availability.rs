@@ -515,6 +515,7 @@ impl<S: Store> Service<S> {
         self.contain_damage();
         self.check_proposals();
         self.check_messages();
+        self.check_manifests();
         self.check_handbacks();
         let now = self.now();
         self.correct_waits(now);
