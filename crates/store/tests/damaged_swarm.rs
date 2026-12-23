@@ -5002,9 +5002,18 @@ mod tests {
             drop(h);
             assert!(damages.len() > 20, "{}", damages.len());
             let marked = AtomicUsize::new(0);
+            let refused = AtomicUsize::new(0);
             let failed = sweep(&damages, |sql| {
                 let (h, _) = stopped(None);
                 raw(&h).execute(sql, []).unwrap();
+                // Nobody knows whose wait it is: that alone refuses the start.
+                if sql.contains(" SET swarm_id = ") {
+                    refused.fetch_add(1, Ordering::Relaxed);
+                    return match h.restart() {
+                        Ok(_) => Err(format!("{sql}: started")),
+                        Err(_) => Ok(()),
+                    };
+                }
                 let h = h.restart().map_err(|e| format!("{sql}: {e}"))?;
                 if !served(&h, BAD) {
                     marked.fetch_add(1, Ordering::Relaxed);
@@ -5017,7 +5026,7 @@ mod tests {
             assert!(failed.is_empty(), "{}: {failed:#?}", failed.len());
             let marked = marked.into_inner();
             println!("{marked} of {} marked at start", damages.len());
-            assert!(marked > 10, "{marked}");
+            assert!(marked > 10 && refused.into_inner() > 3, "{marked}");
         }
 
         /// What the offline commands do: they open the ledger and make a [`Service`]. That
@@ -5130,6 +5139,12 @@ mod tests {
             "transition_id",
             "handback_id",
         ];
+        /// The columns by which other rows find their Swarm.
+        const PARENTS: [(&str, &str); 3] = [
+            ("shadow_windows", "window_id"),
+            ("swarm_transitions", "transition_id"),
+            ("handbacks", "handback_id"),
+        ];
         /// These rows mark no Swarm: `a_start_passes_over_rows_that_mark_no_swarm`.
         const OTHER: [&str; 2] = ["audit", "grants"];
 
@@ -5171,8 +5186,8 @@ mod tests {
             out
         }
 
-        /// The healthy Swarm after a start beside `sqls`; `mark` when the start has to find
-        /// the damage, `nobody` when it cannot know whose the row is.
+        /// The healthy Swarm after a start beside `sqls`: the start has to find the damage and
+        /// to mark the Swarm. It refuses when `nobody` says whose a row is, and only then.
         fn one<T: PartialEq>(
             h: H,
             sqls: &[&(String, String)],
@@ -5180,7 +5195,7 @@ mod tests {
             word: bool,
             control: &T,
             ask: fn(H) -> Result<T, String>,
-            marked: &AtomicUsize,
+            [marked, refused]: &[AtomicUsize; 2],
         ) -> Result<(), String> {
             for (table, sql) in sqls {
                 if !execute_loose(&h, table, sql) {
@@ -5193,15 +5208,16 @@ mod tests {
                 return Err("offline".into());
             }
             let h = match h.restart() {
+                Ok(_) if nobody => return Err(format!("started: {findings:?}")),
                 Ok(h) => h,
-                Err(_) if nobody && (broken || word) => return Ok(()),
+                Err(_) if nobody => {
+                    refused.fetch_add(1, Ordering::Relaxed);
+                    return Ok(());
+                }
                 Err(e) => return Err(format!("not started: {e} {findings:?}")),
             };
             let served = h.service.is_served(&BAD.parse().unwrap());
             if broken || word {
-                if nobody {
-                    return Err(format!("started: {findings:?}"));
-                }
                 if served {
                     return Err(format!("not marked: {findings:?}"));
                 }
@@ -5253,7 +5269,11 @@ mod tests {
             let kind = |(table, sql): &(String, String)| {
                 let c = set(sql);
                 (
-                    KEYS.contains(&c.as_str()) && tables.iter().any(|(t, k)| t == table && *k == c),
+                    // Whose the row is, or whose the rows below it are. An approval may
+                    // name a Swarm that nobody registered; it ends with its kernel.
+                    table != "operator_grants"
+                        && (tables.iter().any(|(t, k)| t == table && *k == c)
+                            || PARENTS.contains(&(table.as_str(), c.as_str()))),
                     WORDS.contains(&(table.as_str(), c.as_str())) && !sql.contains("= NULL WHERE"),
                 )
             };
@@ -5276,17 +5296,18 @@ mod tests {
                 far.filter(|(a, b)| !kind(a).0 && !kind(b).0)
                     .map(|(a, b)| vec![a, b]),
             );
-            let marked = AtomicUsize::new(0);
+            let counts = [const { AtomicUsize::new(0) }; 2];
             let failed = sweep(&cases, |sqls| {
                 let nobody = sqls.iter().any(|d| kind(d).0);
                 let word = sqls.iter().any(|d| kind(d).1);
-                one(begin(), sqls, nobody, word, &control, ask, &marked).map_err(|e| {
+                one(begin(), sqls, nobody, word, &control, ask, &counts).map_err(|e| {
                     format!("{:?}: {e}", sqls.iter().map(|d| &d.1).collect::<Vec<_>>())
                 })
             });
-            println!("{} cases, {marked:?} marked", cases.len());
+            println!("{} cases; marked, refused: {counts:?}", cases.len());
             assert!(failed.is_empty(), "{}: {failed:#?}", failed.len());
-            assert!(marked.into_inner() > 40);
+            let [marked, refused] = counts.map(AtomicUsize::into_inner);
+            assert!(marked > 40 && refused > 10, "{marked} {refused}");
         }
 
         fn kernel(h: H) -> Result<Got, String> {
