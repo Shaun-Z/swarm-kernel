@@ -16,6 +16,7 @@ use swarm_kernel_core::ids::{CredentialId, Epoch, SessionId, SwarmId};
 use swarm_kernel_core::traits::{AuditEvent, PrincipalRef, SessionRecord, StoreError, WallMs};
 
 use crate::codec::{corrupt, int, parse, principal, sql_err, uint};
+use crate::damage::Of;
 use crate::damage::served;
 use crate::{
     AuditCtx, SESSION_COLUMNS, SESSION_CURRENT, SqliteStore, live_principal_in, parse_principal,
@@ -95,26 +96,24 @@ fn current_in(
     session: &SessionId,
     epoch: Epoch,
 ) -> Result<Option<SessionRecord>, StoreError> {
-    let row = c
-        .query_row(
-            &format!(
-                "SELECT {SESSION_COLUMNS} FROM sessions AS s
+    c.query_row(
+        &format!(
+            "SELECT {SESSION_COLUMNS} FROM sessions AS s
                  WHERE s.session_id = ?1 AND s.swarm_id = ?2 AND s.epoch = ?3
                    AND {SESSION_CURRENT}"
-            ),
-            params![session.to_string(), swarm.to_string(), int(epoch.get())?],
-            session_record,
-        )
-        .optional()
-        .map_err(|e| sql_err(&e))
-        .and_then(Option::transpose);
-    uncertain_is_none(row)
+        ),
+        params![session.to_string(), swarm.to_string(), int(epoch.get())?],
+        session_record,
+    )
+    .optional()
+    .map_err(|e| sql_err(&e))
+    .and_then(Option::transpose)
 }
 
 /// What cannot be read does not hold: a damaged record refuses instead of failing.
 fn uncertain_is_none<T>(row: Result<Option<T>, StoreError>) -> Result<Option<T>, StoreError> {
     match row {
-        Err(StoreError::Corrupt) => Ok(None),
+        Err(StoreError::Corrupt(_)) => Ok(None),
         row => row,
     }
 }
@@ -125,15 +124,22 @@ pub(crate) fn session_current_in(
     session: &SessionId,
     epoch: Epoch,
 ) -> Result<bool, StoreError> {
-    Ok(current_in(c, swarm, session, epoch)?.is_some())
+    Ok(uncertain_is_none(current_in(c, swarm, session, epoch))?.is_some())
+}
+
+/// Whether the session of `cred` is current and is its member's.
+fn session_holds_in(c: &Connection, cred: &Credential) -> Result<bool, StoreError> {
+    let session = current_in(c, &cred.swarm, &cred.session, cred.epoch)?;
+    Ok(session.is_some_and(|s| s.member == cred.member))
 }
 
 /// Whether what `cred` rests on holds now: its session is current and is its member's,
 /// and its issuer may act ([`principal_live_in`], SPEC §15.3).
 fn stands_in(c: &Connection, cred: &Credential) -> Result<bool, StoreError> {
-    let session = current_in(c, &cred.swarm, &cred.session, cred.epoch)?;
-    Ok(session.is_some_and(|s| s.member == cred.member)
-        && uncertain_is_none(live_principal_in(c, &cred.issued_by))?.is_some())
+    Ok(
+        uncertain_is_none(session_holds_in(c, cred).map(Some))? == Some(true)
+            && uncertain_is_none(live_principal_in(c, &cred.issued_by))?.is_some(),
+    )
 }
 
 /// Records the end of every live credential of `swarm` that the writes made so far in
@@ -420,14 +426,13 @@ pub(crate) fn issue_in(
     Ok(())
 }
 
+const CREDENTIAL_SWARM: &str = "SELECT swarm_id FROM credentials WHERE credential_id = ?1";
+
 impl CredentialStore for SqliteStore {
     fn credential(&self, id: &CredentialId) -> Result<Option<Credential>, StoreError> {
-        self.read_by_id(
-            "credential",
-            "SELECT swarm_id FROM credentials WHERE credential_id = ?1",
-            &id.to_string(),
-            |c| by_id(c, id),
-        )
+        self.read_by_id("credential", CREDENTIAL_SWARM, &id.to_string(), |c| {
+            by_id(c, id)
+        })
     }
 
     fn credential_by_token(
@@ -459,17 +464,33 @@ impl CredentialStore for SqliteStore {
         session: &SessionId,
         epoch: Epoch,
     ) -> Result<bool, StoreError> {
-        self.read(|c| session_current_in(c, swarm, session, epoch))
+        // Damage is recorded, then refuses as in a write.
+        let current = self.read_for(swarm, "session", |c| {
+            Ok(current_in(c, swarm, session, epoch)?.is_some())
+        });
+        Ok(uncertain_is_none(current.map(Some))? == Some(true))
     }
 
     fn credential_stands(&self, credential: &Credential) -> Result<bool, StoreError> {
-        self.read(|c| stands_in(c, credential))
+        // As `stands_in`, with the damage recorded: a session row is its Swarm's, an
+        // issuer's nobody's.
+        let session = self.read_for(&credential.swarm, "session", |c| {
+            session_holds_in(c, credential)
+        });
+        if uncertain_is_none(session.map(Some))? != Some(true) {
+            return Ok(false);
+        }
+        let issuer = self.read(Of::Nobody("principal"), |c| {
+            live_principal_in(c, &credential.issued_by)
+        });
+        Ok(uncertain_is_none(issuer)?.is_some())
     }
 
     fn issue_credential(&mut self, new: NewCredential, now: WallMs) -> Result<(), StoreError> {
         self.write(
             points::CREDENTIAL,
             points::CREDENTIAL_COMMIT,
+            Of::Swarm(&new.credential.swarm, "session, member or credential"),
             |tx, faults| {
                 issue_in(tx, &new, now).map_err(|e| match e {
                     StoreError::CredentialLimit => StoreError::Exhausted,
@@ -491,6 +512,7 @@ impl CredentialStore for SqliteStore {
         self.write(
             points::CREDENTIAL,
             points::CREDENTIAL_COMMIT,
+            Of::Swarm(swarm, "credential"),
             |tx, faults| {
                 let (filter, key) = match which {
                     Revoke::One(id) => ("credential_id", id.to_string()),
@@ -557,34 +579,39 @@ impl CredentialStore for SqliteStore {
         at: WallMs,
         audit: AuditEvent,
     ) -> Result<bool, StoreError> {
-        self.write(points::CREDENTIAL, points::CREDENTIAL_COMMIT, |tx, _| {
-            let Some(cred) = by_id(tx, id)? else {
-                return Ok(false);
-            };
-            if cred.state != CredentialState::Live || !cred.expired_at(at) {
-                return Ok(false);
-            }
-            tx.execute(
-                "UPDATE credentials SET state = 'expired', state_at = ?2
+        self.write(
+            points::CREDENTIAL,
+            points::CREDENTIAL_COMMIT,
+            Of::Row("credential", CREDENTIAL_SWARM, &id.to_string()),
+            |tx, _| {
+                let Some(cred) = by_id(tx, id)? else {
+                    return Ok(false);
+                };
+                if cred.state != CredentialState::Live || !cred.expired_at(at) {
+                    return Ok(false);
+                }
+                tx.execute(
+                    "UPDATE credentials SET state = 'expired', state_at = ?2
                  WHERE credential_id = ?1 AND state = 'live'",
-                params![id.to_string(), int(at.0)?],
-            )
-            .map_err(|e| sql_err(&e))?;
-            push_audit(
-                tx,
-                AuditCtx {
-                    at,
-                    swarm: Some(&cred.swarm),
-                    delivery: None,
-                },
-                &audit,
-            )?;
-            Ok(true)
-        })
+                    params![id.to_string(), int(at.0)?],
+                )
+                .map_err(|e| sql_err(&e))?;
+                push_audit(
+                    tx,
+                    AuditCtx {
+                        at,
+                        swarm: Some(&cred.swarm),
+                        delivery: None,
+                    },
+                    &audit,
+                )?;
+                Ok(true)
+            },
+        )
     }
 
     fn credentials_expiring(&self, now: WallMs, max: usize) -> Result<Vec<Credential>, StoreError> {
-        self.read(|c| {
+        self.read(Of::All("credential"), |c| {
             // Every Swarm, also one that is no longer served: an expiry only removes power.
             let mut stmt = c
                 .prepare(&format!(
@@ -603,36 +630,41 @@ impl CredentialStore for SqliteStore {
     fn prune_credentials(&mut self, before: WallMs, max: usize) -> Result<usize, StoreError> {
         let max = i64::try_from(max).unwrap_or(i64::MAX);
         let left_out = self.left_out.clone();
-        self.write(points::PRUNE, points::PRUNE_COMMIT, |tx, _| {
-            let old = tx
-                .execute(
-                    concat!(
-                        "DELETE FROM credentials WHERE credential_id IN (
+        self.write(
+            points::PRUNE,
+            points::PRUNE_COMMIT,
+            Of::All("credential"),
+            |tx, _| {
+                let old = tx
+                    .execute(
+                        concat!(
+                            "DELETE FROM credentials WHERE credential_id IN (
                             SELECT credential_id FROM credentials
                             WHERE state <> 'live' AND state_at < ?1 AND ",
-                        served!("swarm_id", "?3"),
-                        " ORDER BY state_at, credential_id LIMIT ?2)"
-                    ),
-                    params![int(before.0)?, max, left_out],
-                )
-                .map_err(|e| sql_err(&e))?;
-            let left = max.saturating_sub(i64::try_from(old).unwrap_or(i64::MAX));
-            let over = tx
-                .execute(
-                    concat!(
-                        "DELETE FROM credentials WHERE credential_id IN (
+                            served!("swarm_id", "?3"),
+                            " ORDER BY state_at, credential_id LIMIT ?2)"
+                        ),
+                        params![int(before.0)?, max, left_out],
+                    )
+                    .map_err(|e| sql_err(&e))?;
+                let left = max.saturating_sub(i64::try_from(old).unwrap_or(i64::MAX));
+                let over = tx
+                    .execute(
+                        concat!(
+                            "DELETE FROM credentials WHERE credential_id IN (
                             SELECT credential_id FROM (
                                 SELECT credential_id, state_at, ROW_NUMBER() OVER (
                                     PARTITION BY swarm_id
                                     ORDER BY state_at DESC, credential_id DESC) AS n
                                 FROM credentials WHERE state <> 'live' AND ",
-                        served!("swarm_id", "?3"),
-                        ") WHERE n > ?1 ORDER BY state_at, credential_id LIMIT ?2)"
-                    ),
-                    params![int(DEAD_PER_SWARM)?, left, left_out],
-                )
-                .map_err(|e| sql_err(&e))?;
-            Ok(old.saturating_add(over))
-        })
+                            served!("swarm_id", "?3"),
+                            ") WHERE n > ?1 ORDER BY state_at, credential_id LIMIT ?2)"
+                        ),
+                        params![int(DEAD_PER_SWARM)?, left, left_out],
+                    )
+                    .map_err(|e| sql_err(&e))?;
+                Ok(old.saturating_add(over))
+            },
+        )
     }
 }

@@ -2175,7 +2175,7 @@ mod tests {
             (D1, "exposed = 0, state = 'consumed', terminal_at = 5"),
         ] {
             set(id, damage).unwrap();
-            assert_eq!(read(id).err(), Some(StoreError::Corrupt), "{damage}");
+            assert_eq!(read(id).err(), Some(StoreError::corrupt()), "{damage}");
         }
         set(D1, "exposed = 1").unwrap();
         assert!(read(D1).unwrap().is_some());
@@ -2543,7 +2543,7 @@ mod tests {
             ),
         ] {
             set(damage);
-            assert_eq!(read_intent(), Err(StoreError::Corrupt), "{damage}");
+            assert_eq!(read_intent(), Err(StoreError::corrupt()), "{damage}");
             set(repair);
             assert_eq!(read_intent(), Ok(true), "{repair}");
         }
@@ -2551,7 +2551,7 @@ mod tests {
             set(&format!("UPDATE driver_attachments SET kinds = '{kinds}'"));
             assert_eq!(
                 read_attachment(),
-                Err(StoreError::Corrupt),
+                Err(StoreError::corrupt()),
                 "kinds {kinds:?}"
             );
         }
@@ -2750,7 +2750,7 @@ mod tests {
             c.execute_batch(&sql).unwrap();
             assert_eq!(
                 fresh().authority(&id).err(),
-                Some(StoreError::Corrupt),
+                Some(StoreError::corrupt()),
                 "{sql}"
             );
             c.execute_batch(
@@ -2864,7 +2864,7 @@ mod tests {
             "UPDATE credentials SET issued_by = '{C2}' WHERE credential_id = '{C1}'"
         ))
         .unwrap();
-        assert_eq!(fresh().credential(&c1).err(), Some(StoreError::Corrupt));
+        assert_eq!(fresh().credential(&c1).err(), Some(StoreError::corrupt()));
         c.execute_batch(&format!("UPDATE credentials SET issued_by = '{OP}'"))
             .unwrap();
 
@@ -2884,7 +2884,7 @@ mod tests {
             .unwrap();
             assert_eq!(
                 fresh().session(&s2).err(),
-                Some(StoreError::Corrupt),
+                Some(StoreError::corrupt()),
                 "{owner} {binding}"
             );
             c.execute_batch(&format!("DELETE FROM sessions WHERE session_id = '{S2}'"))
@@ -2988,7 +2988,7 @@ mod tests {
         let store = SqliteStore::open(&dir, Arc::new(NoFaults)).unwrap();
         assert_eq!(
             store.current_session(&swarm, &alice).err(),
-            Some(StoreError::Corrupt)
+            Some(StoreError::corrupt())
         );
     }
 
@@ -3098,7 +3098,7 @@ mod tests {
         let store = SqliteStore::open(&dir, Arc::new(NoFaults)).unwrap();
         assert_eq!(
             store.intent(&I2.parse().unwrap()).err(),
-            Some(StoreError::Corrupt)
+            Some(StoreError::corrupt())
         );
     }
 
@@ -3150,7 +3150,7 @@ mod tests {
             put(&bad);
             assert_eq!(
                 store.availability(&swarm, &member).err(),
-                Some(StoreError::Corrupt),
+                Some(StoreError::corrupt()),
                 "{bad}"
             );
             assert!(store.availabilities(&swarm).is_err(), "{bad}");
@@ -3247,7 +3247,7 @@ mod tests {
             set(state, epoch, open, holder);
             assert_eq!(
                 h.service.store().delivery(&id).err(),
-                Some(StoreError::Corrupt),
+                Some(StoreError::corrupt()),
                 "{state} {epoch} {open} {holder}"
             );
         }
@@ -3277,7 +3277,7 @@ mod tests {
             if reads {
                 assert!(read.unwrap().unwrap().domain.stranded, "{state}");
             } else {
-                assert_eq!(read.err(), Some(StoreError::Corrupt), "{state}");
+                assert_eq!(read.err(), Some(StoreError::corrupt()), "{state}");
             }
         }
     }
@@ -3322,7 +3322,7 @@ mod tests {
             let read = h.service.store().delivery(&id);
             assert_eq!(
                 read.err(),
-                Some(StoreError::Corrupt),
+                Some(StoreError::corrupt()),
                 "{expires} {remaining}"
             );
         }

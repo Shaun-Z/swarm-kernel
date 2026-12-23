@@ -588,7 +588,7 @@ impl<S: Store> Service<S> {
                         .is_ok()
                 }
                 Ok(_) => true,
-                Err(StoreError::Corrupt) => true,
+                Err(StoreError::Corrupt(_)) => true,
                 Err(_) => false,
             };
             self.contain_damage();

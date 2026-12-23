@@ -756,7 +756,7 @@ impl<S: Store> Service<S> {
         }
         match self.store.swarm(swarm) {
             // An unreadable record still says that the Swarm exists.
-            Ok(Some(_)) | Err(StoreError::Corrupt) => Ok(()),
+            Ok(Some(_)) | Err(StoreError::Corrupt(_)) => Ok(()),
             Ok(None) => Err(not_found()),
             Err(e) => Err(e.into()),
         }

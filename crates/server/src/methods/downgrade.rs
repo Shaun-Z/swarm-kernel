@@ -925,7 +925,7 @@ impl<S: Store> Service<S> {
             .handback_items(id, part, 0, 1)?
             .into_iter()
             .next()
-            .ok_or_else(|| self.missing("hand-back item"))
+            .ok_or_else(|| self.missing("handback item"))
     }
 
     /// `swarm.handback.get` (SPEC §14.10; operator, not gated): one part per page,
@@ -940,7 +940,7 @@ impl<S: Store> Service<S> {
         let id = p.handback_id.0;
         let meta = self.read_handback(caller, &swarm, &id)?;
         let handback_digest =
-            self.decoded(&swarm, "hand-back", Digest::try_from(meta.digest.clone()))?;
+            self.decoded(&swarm, "handback", Digest::try_from(meta.digest.clone()))?;
         let mut unbound = p.clone();
         unbound.cursor = None;
         let tag = cursor::params_tag(
@@ -963,7 +963,7 @@ impl<S: Store> Service<S> {
         let result = match p.part {
             HandbackPart::Header => {
                 let header = stored_header(&self.handback_single(&id, StorePart::Header)?);
-                let mut header = complete(self.decoded(&swarm, "hand-back item", header)?)?;
+                let mut header = complete(self.decoded(&swarm, "handback item", header)?)?;
                 header.handback_digest = Some(handback_digest.clone());
                 header.consumed = meta
                     .consumed
@@ -972,7 +972,7 @@ impl<S: Store> Service<S> {
                         let by = c.consumer_operation_id.parse();
                         Ok::<_, KernelError>(HandbackConsumedWire {
                             consumed_at_ms: uint(c.at.0)?,
-                            consumer_operation_id: Str(self.decoded(&swarm, "hand-back", by)?),
+                            consumer_operation_id: Str(self.decoded(&swarm, "handback", by)?),
                         })
                     })
                     .transpose()?;
@@ -984,7 +984,7 @@ impl<S: Store> Service<S> {
             HandbackPart::Policy => {
                 let policy = self.handback_single(&id, StorePart::Policy)?;
                 let policy: PolicyWire =
-                    self.decoded(&swarm, "hand-back item", serde_json::from_slice(&policy))?;
+                    self.decoded(&swarm, "handback item", serde_json::from_slice(&policy))?;
                 SwarmHandbackGetResult::Policy {
                     handback_digest,
                     policy: Box::new(policy),
@@ -1077,17 +1077,13 @@ impl<S: Store> Service<S> {
             let batch = self.store.handback_items(id, part, next, BATCH)?;
             if batch.is_empty() {
                 // The stored count promised more rows.
-                return Err(self.damaged(swarm, "hand-back"));
+                return Err(self.damaged(swarm, "handback"));
             }
             for bytes in batch {
                 if !budget.take(bytes.len()) {
                     break 'fill;
                 }
-                items.push(self.decoded(
-                    swarm,
-                    "hand-back item",
-                    serde_json::from_slice(&bytes),
-                )?);
+                items.push(self.decoded(swarm, "handback item", serde_json::from_slice(&bytes))?);
                 next = next.saturating_add(1);
             }
         }
@@ -1138,11 +1134,11 @@ impl<S: Store> Service<S> {
                 // The record is verified once, when it is consumed: the stored items
                 // must still hash to the digest the consumer names.
                 if self.stored_digest(h)?.as_str() != h.digest {
-                    return Err(self.damaged(&h.swarm, "hand-back"));
+                    return Err(self.damaged(&h.swarm, "handback"));
                 }
                 let header =
                     stored_header(&self.handback_single(&h.handback_id, StorePart::Header)?);
-                complete(self.decoded(&h.swarm, "hand-back item", header)?)?;
+                complete(self.decoded(&h.swarm, "handback item", header)?)?;
                 let consumption = HandbackConsumption {
                     at: self.now(),
                     consumer_operation_id: consumer.to_owned(),

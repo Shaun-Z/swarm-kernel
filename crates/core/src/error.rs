@@ -388,7 +388,7 @@ impl From<crate::traits::StoreError> for KernelError {
         use crate::traits::StoreError;
         match error {
             // The store has recorded it ([`StoreError::corrupt`]).
-            StoreError::Corrupt => KernelError::CorruptStore(Recorded(())),
+            StoreError::Corrupt(_) => KernelError::CorruptStore(Recorded(())),
             StoreError::Conflict => KernelError::Conflict("the stored state changed"),
             StoreError::Revoked => KernelError::Unauthenticated,
             StoreError::NotLive => KernelError::Refused(Reason::NotLive),

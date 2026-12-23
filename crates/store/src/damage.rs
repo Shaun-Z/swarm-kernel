@@ -8,11 +8,12 @@
 use std::collections::BTreeSet;
 
 use rusqlite::{Connection, OptionalExtension};
-use swarm_kernel_core::ids::SwarmId;
+use swarm_kernel_core::ids::{DeliveryId, SwarmId};
 use swarm_kernel_core::traits::{Damage, DamageStore, Reader, StoreError, Whose};
 
 use crate::SqliteStore;
-use crate::codec::{principal, sql_err};
+use crate::codec::{MAX_NUMBER, principal, sql_err};
+use crate::{DELIVERY_SWARM, delivery_by_id};
 
 /// `AND`-able condition: the Swarm in column `$column` is served. `$list` is the bound
 /// parameter with [`SqliteStore::left_out`].
@@ -49,28 +50,134 @@ impl DamageStore for SqliteStore {
     fn conceals(&self, swarm: &SwarmId) -> bool {
         self.hides(Some(*swarm)).unwrap_or(true)
     }
+
+    fn put_damage(&self, damage: BTreeSet<Damage>) {
+        self.damage.borrow_mut().extend(damage);
+    }
+}
+
+/// Whose the damage is that a read or a write of the store meets. [`SqliteStore::read`]
+/// and `write` ask for it, so nobody can read a row without having decided.
+pub(crate) enum Of<'a> {
+    /// Rows of one Swarm.
+    Swarm(&'a SwarmId, &'static str),
+    /// The row with this ID; the query selects the Swarm of `?1`. It runs only when the
+    /// row is damaged. Without a row there is nothing to record.
+    Row(&'static str, &'static str, &'a dyn rusqlite::ToSql),
+    /// These deliveries, of whichever Swarms: each one that is damaged by itself.
+    Deliveries(Vec<DeliveryId>),
+    /// A login looked the row up by its token.
+    Login(&'static str),
+    /// Rows that belong to no Swarm, or do not say readably to which.
+    Nobody(&'static str),
+    /// Rows of all Swarms, or that all Swarms need. Where one damaged row can be told
+    /// from the others, [`SqliteStore::readable`] has recorded it and gone on.
+    All(&'static str),
+}
+
+/// Whether the reader may learn of the damage.
+#[derive(PartialEq, Eq)]
+enum Seen {
+    Yes,
+    /// The damaged row must look like a missing one to it.
+    No,
 }
 
 impl SqliteStore {
+    /// Records damage that a read or write of `of` met.
+    fn record(&self, of: Of<'_>) -> Result<Seen, StoreError> {
+        let (whose, kind) = match of {
+            Of::Swarm(swarm, kind) => return self.met(Some(*swarm), kind),
+            Of::Row(kind, owner, id) => {
+                let row = self
+                    .conn
+                    .query_row(owner, [id], |r| Ok(r.get::<_, String>(0).ok()));
+                return match row.optional() {
+                    Ok(Some(swarm)) => self.met(swarm.and_then(|s| s.parse().ok()), kind),
+                    // A missing row is no damaged one.
+                    _ => Ok(Seen::Yes),
+                };
+            }
+            Of::Deliveries(ids) => {
+                let mut swarms = BTreeSet::new();
+                let mut found = false;
+                for id in ids {
+                    match delivery_by_id(&self.conn, &id) {
+                        Err(StoreError::Corrupt(_)) => {
+                            found = true;
+                            self.record(Of::Row("delivery", DELIVERY_SWARM, &id.to_string()))?;
+                        }
+                        Ok(Some(d)) => {
+                            swarms.insert(d.message_id.swarm);
+                        }
+                        _ => {}
+                    }
+                }
+                if found {
+                    return Ok(Seen::Yes);
+                }
+                // A row beside them, of their Swarm when they have only one.
+                let kind = "availability or session";
+                match (swarms.pop_first(), swarms.is_empty()) {
+                    (Some(swarm), true) => return self.met(Some(swarm), kind),
+                    _ => (Whose::Nobody, kind),
+                }
+            }
+            Of::Login(kind) => (Whose::Login, kind),
+            Of::Nobody(kind) => (Whose::Nobody, kind),
+            Of::All(kind) => (Whose::All, kind),
+        };
+        self.damage.borrow_mut().insert(Damage { whose, kind });
+        Ok(Seen::Yes)
+    }
+
+    /// The outcome `out` of a read of `of`: damage is recorded, and is nothing to a reader
+    /// without the row's Swarm.
+    pub(crate) fn recorded<T: Default>(
+        &self,
+        of: Of<'_>,
+        out: Result<T, StoreError>,
+    ) -> Result<T, StoreError> {
+        if matches!(out, Err(StoreError::Corrupt(_))) && self.record(of)? == Seen::No {
+            return Ok(T::default());
+        }
+        out
+    }
+
+    /// The outcome `out` of a write of `of`, as [`Self::recorded`]. A number that every
+    /// write takes ([`shared_damage`]) belongs to no Swarm, whoever needed it.
+    pub(crate) fn recorded_write<T>(
+        &self,
+        of: Of<'_>,
+        out: Result<T, StoreError>,
+    ) -> Result<T, StoreError> {
+        if matches!(out, Err(StoreError::Corrupt(_))) {
+            let of = if shared_damage(&self.conn) {
+                Of::All("counter")
+            } else {
+                of
+            };
+            if self.record(of)? == Seen::No {
+                return Err(StoreError::Conflict);
+            }
+        }
+        out
+    }
+
     pub(crate) fn damaged(&self, swarm: Option<SwarmId>, kind: &'static str) {
         let whose = swarm.map_or(Whose::Nobody, Whose::Swarm);
         self.damage.borrow_mut().insert(Damage { whose, kind });
     }
 
     /// The `kind` row that a login looked up by its token. Damage of it marks no Swarm:
-    /// the token may have ended long ago, and the row cannot say (SPEC §15.11).
-    pub(crate) fn read_at_login<T>(
+    /// the token may have ended long ago, and the row cannot say (SPEC §15.11). The hash
+    /// of the token found the row, so this is never a missing one.
+    pub(crate) fn read_at_login<T: Default>(
         &self,
         kind: &'static str,
         f: impl FnOnce(&Connection) -> Result<T, StoreError>,
     ) -> Result<T, StoreError> {
-        let out = self.read(f);
-        // The hash of the token found the row, so this is never a missing one.
-        if matches!(out, Err(StoreError::Corrupt)) {
-            let whose = Whose::Login;
-            self.damage.borrow_mut().insert(Damage { whose, kind });
-        }
-        out
+        self.read(Of::Login(kind), f)
     }
 
     /// Whether a damaged row of `swarm` must look like a missing one to the reader. A row
@@ -93,19 +200,13 @@ impl SqliteStore {
         Ok(!granted)
     }
 
-    /// The outcome `out` of a read that met a damaged `kind` row of `swarm`: nothing
-    /// for a reader without that Swarm, otherwise recorded damage.
-    fn met<T: Default>(
-        &self,
-        swarm: Option<SwarmId>,
-        kind: &'static str,
-        out: Result<T, StoreError>,
-    ) -> Result<T, StoreError> {
+    /// Damage of a `kind` row of `swarm`: recorded, unless the reader is without it.
+    fn met(&self, swarm: Option<SwarmId>, kind: &'static str) -> Result<Seen, StoreError> {
         if self.hides(swarm)? {
-            return Ok(T::default());
+            return Ok(Seen::No);
         }
         self.damaged(swarm, kind);
-        out
+        Ok(Seen::Yes)
     }
 
     /// A read of `kind` rows of `swarm`.
@@ -115,36 +216,18 @@ impl SqliteStore {
         kind: &'static str,
         f: impl FnOnce(&Connection) -> Result<T, StoreError>,
     ) -> Result<T, StoreError> {
-        self.read(|c| {
-            let out = f(c);
-            if matches!(out, Err(StoreError::Corrupt)) {
-                return self.met(Some(*swarm), kind, out);
-            }
-            out
-        })
+        self.read(Of::Swarm(swarm, kind), f)
     }
 
-    /// A read of the `kind` row with the ID `id`. `owner` selects the Swarm of `?1`; it
-    /// runs only when
-    /// the read is refused as damaged, and finds nothing when the row is missing.
+    /// A read of the `kind` row with the ID `id`, see [`Of::Row`].
     pub(crate) fn read_by_id<T: Default>(
         &self,
         kind: &'static str,
-        owner: &str,
+        owner: &'static str,
         id: &dyn rusqlite::ToSql,
         f: impl FnOnce(&Connection) -> Result<T, StoreError>,
     ) -> Result<T, StoreError> {
-        self.read(|c| {
-            let out = f(c);
-            if matches!(out, Err(StoreError::Corrupt)) {
-                // A missing row is no damaged one.
-                let row = c.query_row(owner, [id], |r| Ok(r.get::<_, String>(0).ok()));
-                if let Ok(Some(swarm)) = row.optional() {
-                    return self.met(swarm.and_then(|s| s.parse().ok()), kind, out);
-                }
-            }
-            out
-        })
+        self.read(Of::Row(kind, owner, id), f)
     }
 
     /// The readable rows of a list over all Swarms, at most `max`. A damaged row is
@@ -183,11 +266,22 @@ pub(crate) fn split<T>(
         let swarm: Option<SwarmId> = swarm.and_then(|s| s.parse().ok());
         match row {
             Ok(row) if swarm.is_some() => found.push(row),
-            Ok(_) | Err(StoreError::Corrupt) => {
+            Ok(_) | Err(StoreError::Corrupt(_)) => {
                 damaged.insert(swarm);
             }
             Err(e) => return Err(e),
         }
     }
     Ok(damaged)
+}
+
+/// Whether a number is damaged that the writes of every Swarm take.
+fn shared_damage(c: &Connection) -> bool {
+    c.query_row(
+        "SELECT EXISTS (SELECT 1 FROM counters
+            WHERE typeof(value) <> 'integer' OR value NOT BETWEEN 0 AND ?1)",
+        [MAX_NUMBER.cast_signed()],
+        |r| r.get(0),
+    )
+    .unwrap_or(true)
 }

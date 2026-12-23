@@ -225,7 +225,7 @@ impl<S: Store> View<'_, S> {
     /// What a read gave; `None` when it failed. A failed read counts as unknown, except
     /// that a damaged row also refuses the submission.
     fn known<T>(&self, read: Result<T, StoreError>) -> Option<T> {
-        if matches!(read, Err(StoreError::Corrupt)) {
+        if matches!(read, Err(StoreError::Corrupt(_))) {
             self.damaged.set(true);
         }
         read.ok()
@@ -1569,7 +1569,7 @@ impl<S: Store> Service<S> {
             let read = self.store.shadow_window(&window);
             self.contain_damage();
             // Nothing is written for a damaged Swarm (SPEC §15.11).
-            if matches!(read, Err(StoreError::Corrupt))
+            if matches!(read, Err(StoreError::Corrupt(_)))
                 || matches!(&read, Ok(Some(w)) if self.is_damaged(&w.swarm))
             {
                 continue;

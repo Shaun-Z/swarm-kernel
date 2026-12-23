@@ -179,6 +179,7 @@ mod tests {
 
     /// No other code than those of the table, whatever the read answers.
     #[test]
+    #[allow(clippy::disallowed_methods)]
     fn kernel_errors_have_a_code_of_the_table() {
         let code = |e: KernelError| {
             let line = kernel_refusal(&e).to_string();
@@ -187,7 +188,7 @@ mod tests {
         assert_eq!(code(KernelError::NotFound), "not_found");
         assert_eq!(code(KernelError::Conflict("x")), "conflict");
         assert_eq!(
-            code(swarm_kernel_core::traits::StoreError::Corrupt.into()),
+            code(swarm_kernel_core::traits::StoreError::corrupt().into()),
             "corrupt_store"
         );
         for e in [

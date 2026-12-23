@@ -744,16 +744,16 @@ impl<S: Store> Service<S> {
         for id in self.store.handbacks_of(swarm)? {
             let (revisions, meta) = self
                 .handback_place(swarm, &id)?
-                .ok_or_else(|| self.missing("hand-back"))?;
+                .ok_or_else(|| self.missing("handback"))?;
             if revisions.mode_revision.after.get() == record.mode_revision {
-                let digest = self.decoded(swarm, "hand-back", Digest::try_from(meta.digest))?;
+                let digest = self.decoded(swarm, "handback", Digest::try_from(meta.digest))?;
                 return Ok(Some(HandbackRefWire {
                     handback_id: Str(id),
                     handback_digest: digest,
                 }));
             }
         }
-        Err(self.missing("hand-back"))
+        Err(self.missing("handback"))
     }
 
     fn list_entry(

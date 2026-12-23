@@ -11,6 +11,7 @@ use swarm_kernel_core::shadow::{
 use swarm_kernel_core::traits::{AuditEvent, OperationRecord, PrincipalRef, StoreError, WallMs};
 
 use crate::codec::{MAX_NUMBER, corrupt, int, parse, sql_err, uint};
+use crate::damage::Of;
 use crate::damage::served;
 use crate::{AuditCtx, SqliteStore, points, push_audit, record_operation};
 
@@ -563,6 +564,7 @@ impl ShadowStore for SqliteStore {
         self.write(
             points::SHADOW_WINDOW,
             points::SHADOW_WINDOW_COMMIT,
+            Of::Swarm(&w.swarm, "shadow window"),
             |tx, _| {
                 let id = w.window_id.to_string();
                 tx.execute(
@@ -617,6 +619,7 @@ impl ShadowStore for SqliteStore {
         self.write(
             points::SHADOW_WINDOW,
             points::SHADOW_WINDOW_COMMIT,
+            Of::Row("shadow window", WINDOW_SWARM, &id.to_string()),
             |tx, _| {
                 if window_state(tx, id)? != Some(WindowState::Open) {
                     return Err(StoreError::Conflict);
@@ -644,6 +647,7 @@ impl ShadowStore for SqliteStore {
         self.write(
             points::SHADOW_WINDOW,
             points::SHADOW_WINDOW_COMMIT,
+            Of::Row("shadow window", WINDOW_SWARM, &id.to_string()),
             |tx, _| {
                 if window_state(tx, id)? != Some(WindowState::Closed) {
                     return Err(StoreError::Conflict);
@@ -666,7 +670,7 @@ impl ShadowStore for SqliteStore {
     }
 
     fn shadow_total(&self, per_window: u64) -> Result<u64, StoreError> {
-        self.read(|c| {
+        self.read(Of::All("shadow window"), |c| {
             let n: i64 = c
                 .query_row(
                     concat!(
@@ -1005,6 +1009,11 @@ impl ShadowStore for SqliteStore {
         self.write(
             points::SHADOW_RECORD,
             points::SHADOW_RECORD_COMMIT,
+            Of::Row(
+                "shadow window, attempt or gap",
+                WINDOW_SWARM,
+                &window.to_string(),
+            ),
             |tx, faults| {
                 match window_state(tx, window)? {
                     Some(WindowState::Open) => {}
@@ -1028,6 +1037,7 @@ impl ShadowStore for SqliteStore {
         self.write(
             points::SHADOW_RECORD,
             points::SHADOW_RECORD_COMMIT,
+            Of::Row("shadow window", WINDOW_SWARM, &window.to_string()),
             |tx, _| {
                 if window_state(tx, window)? != Some(WindowState::Open) {
                     return Err(StoreError::Conflict);
@@ -1198,7 +1208,10 @@ impl ShadowStore for SqliteStore {
     ) -> Result<Vec<StageRow>, StoreError> {
         let limit_sql = i64::try_from(limit).map_err(|_| StoreError::Exhausted)?;
         let after = after_seq.map(int).transpose()?.unwrap_or(0);
-        self.read(|c| {
+        // The windows are of one Swarm.
+        let first = windows.first().map(ToString::to_string).unwrap_or_default();
+        let of = Of::Row("shadow observation", WINDOW_SWARM, &first);
+        self.read(of, |c| {
             let mut out = Vec::new();
             let mut stmt = c
                 .prepare(
@@ -1258,7 +1271,7 @@ impl ShadowStore for SqliteStore {
     }
 
     fn due_attempts(&self, due: WallMs, limit: usize) -> Result<Vec<AttemptRow>, StoreError> {
-        self.read(|c| {
+        self.read(Of::All("shadow attempt"), |c| {
             let mut stmt = c
                 .prepare(concat!(
                     "SELECT a.window_id, a.attempt_id, a.state, a.next_deadline, w.swarm_id
@@ -1283,7 +1296,7 @@ impl ShadowStore for SqliteStore {
         self.write(
             points::SHADOW_PRUNE,
             points::SHADOW_PRUNE_COMMIT,
-            |tx, _| {
+            Of::All("shadow window"), |tx, _| {
                 let ids: Vec<String> = {
                     let mut stmt = tx
                         .prepare(

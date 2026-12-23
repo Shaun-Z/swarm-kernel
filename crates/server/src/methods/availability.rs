@@ -400,7 +400,7 @@ impl<S: Store> Service<S> {
             let r = match self.store.availability(swarm, member) {
                 Ok(Some(r)) => r,
                 // Damage of one Swarm fails no entry of another.
-                Ok(None) | Err(StoreError::Corrupt) => continue,
+                Ok(None) | Err(StoreError::Corrupt(_)) => continue,
                 Err(e) => return Err(e.into()),
             };
             let Some(probe) = r.probe else {
@@ -411,7 +411,7 @@ impl<S: Store> Service<S> {
                 // A retention pass may have removed a delivery handed off long ago.
                 None => match self.store.delivery(&probe) {
                     Ok(d) => d.is_some_and(|d| d.status.state == DeliveryState::Dispatching),
-                    Err(StoreError::Corrupt) => continue,
+                    Err(StoreError::Corrupt(_)) => continue,
                     Err(e) => return Err(e.into()),
                 },
             };

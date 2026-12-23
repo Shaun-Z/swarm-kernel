@@ -8,6 +8,7 @@ use swarm_kernel_core::ids::{DeliveryId, MemberId, SwarmId};
 use swarm_kernel_core::traits::{StoreError, WallMs};
 
 use crate::codec::{corrupt, int, parse, sql_err, uint};
+use crate::damage::Of;
 use crate::damage::served;
 use crate::{AuditCtx, SqliteStore, points, push_audit};
 
@@ -186,7 +187,7 @@ impl AvailabilityStore for SqliteStore {
 
     fn waiting(&self, due: Option<WallMs>) -> Result<Vec<AvailabilityRecord>, StoreError> {
         let due = due.map_or(Ok(i64::MAX), |t| int(t.0))?;
-        self.read(|c| {
+        self.read(Of::All("availability"), |c| {
             let mut stmt = c
                 .prepare(&format!(
                     "SELECT {COLUMNS} FROM availability
@@ -208,6 +209,7 @@ impl AvailabilityStore for SqliteStore {
         self.write(
             points::AVAILABILITY,
             points::AVAILABILITY_COMMIT,
+            Of::Swarm(&write.swarm, "availability"),
             |tx, faults| {
                 write_in(tx, std::slice::from_ref(&write))?;
                 faults.check(points::AVAILABILITY_AFTER_ROW)?;

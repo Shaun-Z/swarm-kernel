@@ -147,6 +147,13 @@ impl<S: Store> Service<S> {
                         ));
                     }
                 }
+                Whose::All => {
+                    if self.damaged.unnamed.insert(damage) {
+                        self.notes.push(format!(
+                            "the stored {kind} rows cannot be read; no swarm is marked for it"
+                        ));
+                    }
+                }
                 Whose::Login => {
                     if self.damaged.unnamed.insert(damage) {
                         self.notes.push(format!(

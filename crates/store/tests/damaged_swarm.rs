@@ -1387,7 +1387,7 @@ mod tests {
                 assert!(h.service.is_served(&swarm.parse().unwrap()), "{who}");
             }
 
-            assert_eq!(h.service.store().principals(), Err(StoreError::Corrupt));
+            assert_eq!(h.service.store().principals(), Err(StoreError::corrupt()));
             let before = h.service.store().snapshot_text();
             let adopted = h.service.adopt_check(other, &BAD.parse().unwrap());
             assert_eq!(
@@ -2943,7 +2943,51 @@ mod tests {
             1
         );
         assert!(!verify(&h));
-        assert_eq!(noted(&mut h), [line("principal")]);
+        // The request that takes it up is one of this principal, and meets the row too.
+        let own = "a stored principal row is damaged and names no swarm; it is passed over";
+        assert_eq!(noted(&mut h), [own.to_owned(), line("principal")]);
+
+        // What a live credential rests on: at a login one line and no mark. At a request
+        // of the session that logged in before, a session row marks its Swarm; an issuer
+        // belongs to none.
+        for (kind, sql) in [
+            (
+                "session",
+                format!("UPDATE sessions SET end_reason = 'x' WHERE swarm_id = '{BAD}'"),
+            ),
+            (
+                "principal",
+                format!("UPDATE principals SET epoch = -1 WHERE principal_id = '{OP}'"),
+            ),
+        ] {
+            let mut h = harness();
+            let set = "UPDATE credentials SET token_hash = ?1 WHERE credential_id = ?2";
+            let args = rusqlite::params![&hash[..], id("cred", BAD, 3)];
+            assert_eq!(raw(&h).execute(set, args).unwrap(), 1);
+            let mut agent =
+                Caller::session(id("cred", BAD, 3).parse().unwrap(), BAD.parse().unwrap());
+            agent = agent.at("0.4".parse().unwrap());
+            agent.credential_epoch = Some(1);
+            assert!(verify(&h));
+            raw(&h).execute(&sql, []).unwrap();
+            for _ in 0..2 {
+                assert!(!verify(&h), "{kind}");
+            }
+            assert!(h.service.is_served(&BAD.parse().unwrap()), "{kind}");
+            let (raw, notes, _) = answer(&mut h, &agent, "session.info", &json!({}));
+            assert!(!raw.contains("\"result\""), "{kind}: {raw}");
+            let own = if kind == "session" {
+                format!("swarm {BAD}: a stored session row is damaged")
+            } else {
+                own.to_owned()
+            };
+            assert_eq!(notes.len(), 2, "{notes:?}");
+            assert!(notes.contains(&line(kind)), "{notes:?}");
+            assert!(notes.iter().any(|n| n.starts_with(&own)), "{notes:?}");
+            let served = h.service.is_served(&BAD.parse().unwrap());
+            assert_eq!(served, kind == "principal", "{kind}");
+            assert!(h.service.is_served(&GOOD.parse().unwrap()), "{kind}");
+        }
     }
 
     /// The end of carol's wait in each Swarm.

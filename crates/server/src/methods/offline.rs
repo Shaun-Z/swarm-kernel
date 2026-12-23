@@ -540,8 +540,8 @@ impl<S: Store> Service<S> {
         header: Result<T, Unreadable>,
     ) -> Result<T, KernelError> {
         header.map_err(|_| match known {
-            Some(swarm) => self.damaged(swarm, "hand-back item"),
-            None => self.damaged_unnamed("hand-back item"),
+            Some(swarm) => self.damaged(swarm, "handback item"),
+            None => self.damaged_unnamed("handback item"),
         })
     }
 
@@ -553,11 +553,11 @@ impl<S: Store> Service<S> {
         swarm: &SwarmId,
     ) -> Result<HandbackMeta, KernelError> {
         if found != *id {
-            return Err(self.damaged(swarm, "hand-back item"));
+            return Err(self.damaged(swarm, "handback item"));
         }
         self.store
             .handback(swarm, id)?
-            .ok_or_else(|| self.missing("hand-back"))
+            .ok_or_else(|| self.missing("handback"))
     }
 
     /// The stored header of record `id` and its metadata, whatever its Swarm.
@@ -583,7 +583,7 @@ impl<S: Store> Service<S> {
         };
         let (found, named, revisions) = self.header_decoded(Some(swarm), stored_place(&header))?;
         if named != *swarm {
-            return Err(self.damaged(swarm, "hand-back item"));
+            return Err(self.damaged(swarm, "handback item"));
         }
         let meta = self.meta_of(id, found, swarm)?;
         Ok(Some((revisions, meta)))
@@ -597,10 +597,10 @@ impl<S: Store> Service<S> {
         part: StorePart,
         n: u64,
     ) -> Result<Vec<Vec<u8>>, KernelError> {
-        let n = self.decoded(swarm, "hand-back", usize::try_from(n))?;
+        let n = self.decoded(swarm, "handback", usize::try_from(n))?;
         let items = self.store.handback_items(id, part, 0, n)?;
         if items.len() != n {
-            return Err(self.damaged(swarm, "hand-back"));
+            return Err(self.damaged(swarm, "handback"));
         }
         Ok(items)
     }
@@ -643,7 +643,7 @@ impl<S: Store> Service<S> {
             deliveries.iter().map(Vec::as_slice),
         );
         if digest.as_str() != meta.digest {
-            return Err(self.damaged(swarm, "hand-back"));
+            return Err(self.damaged(swarm, "handback"));
         }
         fn parse<T: serde::de::DeserializeOwned>(b: &[u8]) -> Result<T, Unreadable> {
             serde_json::from_slice(b).map_err(unreadable)
@@ -660,13 +660,13 @@ impl<S: Store> Service<S> {
                 let by = c.consumer_operation_id.parse();
                 Ok::<_, KernelError>(HandbackConsumedWire {
                     consumed_at_ms: uint(c.at.0)?,
-                    consumer_operation_id: Str(self.decoded(swarm, "hand-back", by)?),
+                    consumer_operation_id: Str(self.decoded(swarm, "handback", by)?),
                 })
             })
             .transpose()?;
         // The header as `swarm.handback.get` serves it: with its digest and
         // consumption state, which the stored canonical form leaves out.
-        let item = "hand-back item";
+        let item = "handback item";
         let mut header = complete(self.decoded(swarm, item, stored_header(&header))?)?;
         header.handback_digest = Some(digest.clone());
         header.consumed = consumed.clone();
@@ -714,7 +714,7 @@ impl<S: Store> Service<S> {
                     .record
                     .operation_id
             }
-            _ => return Err(self.damaged(swarm, "hand-back item")),
+            _ => return Err(self.damaged(swarm, "handback item")),
         };
         if downgrade_op != *operation_id {
             return Err(refused(Reason::OperationConflict));

@@ -61,11 +61,23 @@ impl FaultInjector for NoFaults {
     }
 }
 
+/// Can only be made by [`StoreError::corrupt`]: `clippy.toml` refuses that outside the
+/// stores, which record whose the damage is (SPEC §15.11).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Unsound(());
+
+impl StoreError {
+    /// Only for a store that met a row it cannot use, and for tests.
+    pub const fn corrupt() -> Self {
+        StoreError::Corrupt(Unsound(()))
+    }
+}
+
 /// Storage failures. Details stay internal; the wire sees `corrupt_store` or `internal`.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum StoreError {
     #[error("stored data failed an integrity check")]
-    Corrupt,
+    Corrupt(Unsound),
     #[error("the expected state did not match the stored state")]
     Conflict,
     /// The acting principal is unknown, or was revoked after its credential was checked.
@@ -219,8 +231,10 @@ pub struct Damage {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Whose {
     Swarm(SwarmId),
-    /// The row's Swarm cannot be read either.
+    /// The row belongs to no Swarm, or its Swarm cannot be read either.
     Nobody,
+    /// Something every Swarm needs: a list that cannot be read on, or a shared number.
+    All,
     /// A login met the row. Nobody is authenticated yet, so no Swarm is held to account,
     /// whatever the row says (SPEC §15.11).
     Login,
@@ -246,6 +260,25 @@ pub trait DamageStore {
     /// Whether damage of `swarm` must look like a missing row to the current reader.
     /// Also when that cannot be read.
     fn conceals(&self, swarm: &SwarmId) -> bool;
+
+    /// Records what an earlier [`Self::take_damage`] took.
+    fn put_damage(&self, damage: BTreeSet<Damage>);
+
+    /// Runs `login`, which nobody is authenticated for yet: damage it meets in any row
+    /// marks no Swarm ([`Whose::Login`]).
+    fn at_login<T>(&self, login: impl FnOnce() -> T) -> T
+    where
+        Self: Sized,
+    {
+        let mut all = self.take_damage();
+        let out = login();
+        all.extend(self.take_damage().into_iter().map(|d| Damage {
+            whose: Whose::Login,
+            ..d
+        }));
+        self.put_damage(all);
+        out
+    }
 }
 
 /// The Swarms a request may touch: `scopes`, and the stored grants of `principal`.

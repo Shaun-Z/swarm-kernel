@@ -25,6 +25,7 @@ use swarm_kernel_core::traits::{
 };
 
 use crate::codec::{corrupt, int, parse, sql_err, uint};
+use crate::damage::Of;
 use crate::{
     AuditCtx, SqliteStore, bind_session_in, points, push_audit, record_operation, upsert_operation,
 };
@@ -419,6 +420,7 @@ fn attachments_in(
 
 /// The Swarm of a transition, and so of its manifest and settlements.
 const TRANSITION_SWARM: &str = "SELECT swarm_id FROM swarm_transitions WHERE transition_id = ?1";
+const HANDBACK_SWARM: &str = "SELECT swarm_id FROM handbacks WHERE handback_id = ?1";
 
 impl AuthorityStore for SqliteStore {
     fn authority(&self, swarm: &SwarmId) -> Result<Option<AuthorityRecord>, StoreError> {
@@ -449,9 +451,12 @@ impl AuthorityStore for SqliteStore {
     }
 
     fn attach(&mut self, write: AttachWrite) -> Result<(), StoreError> {
-        self.write(points::ATTACH, points::ATTACH_COMMIT, |tx, faults| {
-            attach_in(tx, faults, &write)
-        })
+        self.write(
+            points::ATTACH,
+            points::ATTACH_COMMIT,
+            Of::Swarm(&write.swarm, "authority or attachment"),
+            |tx, faults| attach_in(tx, faults, &write),
+        )
     }
 
     fn attachment(
@@ -478,6 +483,7 @@ impl AuthorityStore for SqliteStore {
         self.write(
             points::AUTHORITY_AUDIT,
             points::AUTHORITY_AUDIT_COMMIT,
+            Of::Swarm(swarm, "authority"),
             |tx, _| {
                 read(tx, swarm)?.ok_or(StoreError::Conflict)?;
                 let ctx = AuditCtx {
@@ -519,16 +525,19 @@ impl AuthorityStore for SqliteStore {
     }
 
     fn settlement_count(&self, id: &TransitionId) -> Result<u64, StoreError> {
-        self.read(|c| {
-            let n: i64 = c
-                .query_row(
-                    "SELECT count(*) FROM switch_settlements WHERE transition_id = ?1",
-                    [id.to_string()],
-                    |r| r.get(0),
-                )
-                .map_err(|e| sql_err(&e))?;
-            u64::try_from(n).map_err(|_| corrupt())
-        })
+        self.read(
+            Of::Row("settlement", TRANSITION_SWARM, &id.to_string()),
+            |c| {
+                let n: i64 = c
+                    .query_row(
+                        "SELECT count(*) FROM switch_settlements WHERE transition_id = ?1",
+                        [id.to_string()],
+                        |r| r.get(0),
+                    )
+                    .map_err(|e| sql_err(&e))?;
+                u64::try_from(n).map_err(|_| corrupt())
+            },
+        )
     }
 
     fn manifest_page(
@@ -546,13 +555,16 @@ impl AuthorityStore for SqliteStore {
     }
 
     fn switch(&mut self, write: SwitchWrite) -> Result<(), StoreError> {
-        self.write(points::SWITCH, points::SWITCH_COMMIT, |tx, faults| {
-            switch_in(tx, faults, &write)
-        })
+        self.write(
+            points::SWITCH,
+            points::SWITCH_COMMIT,
+            Of::Swarm(&write.swarm, "authority, transition or member"),
+            |tx, faults| switch_in(tx, faults, &write),
+        )
     }
 
     fn previous_operator(&self, swarm: &SwarmId) -> Result<Option<OperatorId>, StoreError> {
-        self.read(|c| {
+        self.read(Of::Nobody("audit"), |c| {
             let adopted: Option<String> = c
                 .query_row(
                     "SELECT detail FROM audit WHERE swarm = ?1 AND kind = ?2
@@ -593,12 +605,9 @@ impl AuthorityStore for SqliteStore {
     ) -> Result<Option<HandbackMeta>, StoreError> {
         // Found by its ID alone: a damaged one belongs to the Swarm its row names, not to
         // the one the request names.
-        self.read_by_id(
-            "handback",
-            "SELECT swarm_id FROM handbacks WHERE handback_id = ?1",
-            &id.to_string(),
-            |c| handback_in(c, swarm, id),
-        )
+        self.read_by_id("handback", HANDBACK_SWARM, &id.to_string(), |c| {
+            handback_in(c, swarm, id)
+        })
     }
 
     fn handbacks_of(&self, swarm: &SwarmId) -> Result<Vec<HandbackId>, StoreError> {
@@ -622,29 +631,33 @@ impl AuthorityStore for SqliteStore {
         from: u64,
         limit: usize,
     ) -> Result<Vec<Vec<u8>>, StoreError> {
-        let limit = i64::try_from(limit).map_err(|_| corrupt())?;
-        self.read(|c| {
-            let mut stmt = c
-                .prepare(
-                    "SELECT canonical FROM handback_items
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        self.read(
+            Of::Row("handback item", HANDBACK_SWARM, &id.to_string()),
+            |c| {
+                let mut stmt = c
+                    .prepare(
+                        "SELECT canonical FROM handback_items
                      WHERE handback_id = ?1 AND part = ?2 AND seq >= ?3
                      ORDER BY seq LIMIT ?4",
-                )
-                .map_err(|e| sql_err(&e))?;
-            let rows = stmt
-                .query_map(
-                    params![id.to_string(), part.as_str(), int(from)?, limit],
-                    |r| r.get::<_, Vec<u8>>(0),
-                )
-                .map_err(|e| sql_err(&e))?;
-            rows.map(|r| r.map_err(|e| sql_err(&e))).collect()
-        })
+                    )
+                    .map_err(|e| sql_err(&e))?;
+                let rows = stmt
+                    .query_map(
+                        params![id.to_string(), part.as_str(), int(from)?, limit],
+                        |r| r.get::<_, Vec<u8>>(0),
+                    )
+                    .map_err(|e| sql_err(&e))?;
+                rows.map(|r| r.map_err(|e| sql_err(&e))).collect()
+            },
+        )
     }
 
     fn consume_handback(&mut self, w: HandbackConsume) -> Result<(), StoreError> {
         self.write(
             points::HANDBACK_CONSUME,
             points::HANDBACK_CONSUME_COMMIT,
+            Of::Swarm(&w.swarm, "handback"),
             |tx, _| {
                 let changed = tx
                     .execute(

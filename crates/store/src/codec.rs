@@ -10,7 +10,7 @@ use swarm_kernel_core::ids::{BindingKind, DriverId, Handle, MessageId, Seq};
 use swarm_kernel_core::traits::{DeliveryRecord, DriverRef, PrincipalRef, StoreError, WallMs};
 
 pub fn corrupt() -> StoreError {
-    StoreError::Corrupt
+    StoreError::corrupt()
 }
 
 /// Maps a SQLite error. Corruption is explicit; constraint violations are a lost
@@ -18,27 +18,27 @@ pub fn corrupt() -> StoreError {
 pub fn sql_err(e: &rusqlite::Error) -> StoreError {
     match e {
         rusqlite::Error::SqliteFailure(f, _) => match f.code {
-            ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase => StoreError::Corrupt,
+            ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase => StoreError::corrupt(),
             ErrorCode::ConstraintViolation => StoreError::Conflict,
             _ => StoreError::Unavailable,
         },
         rusqlite::Error::FromSqlConversionFailure(..)
         | rusqlite::Error::IntegralValueOutOfRange(..)
         | rusqlite::Error::InvalidColumnType(..)
-        | rusqlite::Error::Utf8Error(..) => StoreError::Corrupt,
+        | rusqlite::Error::Utf8Error(..) => StoreError::corrupt(),
         _ => StoreError::Unavailable,
     }
 }
 
 pub fn parse<T: std::str::FromStr>(text: &str) -> Result<T, StoreError> {
-    text.parse().map_err(|_| StoreError::Corrupt)
+    text.parse().map_err(|_| StoreError::corrupt())
 }
 
 /// A stored integer as `u64`; negative values are corruption.
 pub fn uint(v: i64) -> Result<u64, StoreError> {
     match u64::try_from(v) {
         Ok(v) if v <= MAX_NUMBER => Ok(v),
-        _ => Err(StoreError::Corrupt),
+        _ => Err(StoreError::corrupt()),
     }
 }
 
@@ -75,9 +75,9 @@ impl Row {
         let strict = |i: usize| match r.get::<_, i64>(i).map_err(g)? {
             0 => Ok(false),
             1 => Ok(true),
-            _ => Err(StoreError::Corrupt),
+            _ => Err(StoreError::corrupt()),
         };
-        let state = DeliveryState::parse(&text(6)?).ok_or(StoreError::Corrupt)?;
+        let state = DeliveryState::parse(&text(6)?).ok_or(StoreError::corrupt())?;
         let holder: Option<String> = r.get(10).map_err(g)?;
         let holder = holder
             .map(|h| -> Result<DriverRef, StoreError> {
@@ -105,7 +105,7 @@ impl Row {
                 hard_end: WallMs(end),
                 remaining_ms,
             }),
-            (Some(_), None) => return Err(StoreError::Corrupt),
+            (Some(_), None) => return Err(StoreError::corrupt()),
         };
         let domain = match (
             r.get::<_, Option<String>>(18).map_err(g)?,
@@ -114,11 +114,11 @@ impl Row {
         ) {
             (Some(principal), Some(kind), Some(handle)) => Some(DedupDomain {
                 principal: parse::<DriverId>(&principal)?,
-                kind: BindingKind::parse(&kind).map_err(|_| StoreError::Corrupt)?,
-                handle: Handle::parse(&handle).map_err(|_| StoreError::Corrupt)?,
+                kind: BindingKind::parse(&kind).map_err(|_| StoreError::corrupt())?,
+                handle: Handle::parse(&handle).map_err(|_| StoreError::corrupt())?,
             }),
             (None, None, None) => None,
-            _ => return Err(StoreError::Corrupt),
+            _ => return Err(StoreError::corrupt()),
         };
         // The lease's recipient session (Lead #224 B1): both columns or neither, and
         // only with a domain.
@@ -131,7 +131,7 @@ impl Row {
                 epoch: uint(epoch)?,
             }),
             (None, None) => None,
-            _ => return Err(StoreError::Corrupt),
+            _ => return Err(StoreError::corrupt()),
         };
         let domain = DeliveryDomain {
             domain,
@@ -143,7 +143,7 @@ impl Row {
             message_id: MessageId {
                 swarm: parse(&text(1)?)?,
                 origin_node: parse(&text(2)?)?,
-                origin_seq: Seq::new(num(3)?).map_err(|_| StoreError::Corrupt)?,
+                origin_seq: Seq::new(num(3)?).map_err(|_| StoreError::corrupt())?,
             },
             sender: parse(&text(4)?)?,
             recipient: parse(&text(5)?)?,
@@ -178,7 +178,7 @@ impl Row {
         {
             Ok(record)
         } else {
-            Err(StoreError::Corrupt)
+            Err(StoreError::corrupt())
         }
     }
 }

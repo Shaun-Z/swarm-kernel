@@ -20,6 +20,7 @@ use swarm_kernel_core::operator::GrantId;
 use swarm_kernel_core::traits::{StoreError, WallMs};
 
 use crate::codec::{corrupt, int, parse, sql_err, uint};
+use crate::damage::Of;
 use crate::damage::served;
 use crate::{
     AuditCtx, SqliteStore, apply_transitions, bind_session_in, commit_policy_in, points,
@@ -707,7 +708,7 @@ impl SqliteStore {
 impl SqliteStore {
     /// Every lineage record of the Swarm, unbounded, uncounted: test assertions only.
     pub fn all_lineage(&self, swarm: &SwarmId) -> Result<Vec<LineageMember>, StoreError> {
-        self.read(|c| {
+        self.read(Of::Swarm(swarm, "lineage member"), |c| {
             let mut stmt = c
                 .prepare(&format!(
                     "SELECT {LINEAGE_COLUMNS} FROM lineage WHERE swarm_id = ?1
@@ -725,7 +726,7 @@ impl SqliteStore {
     /// Every intent of the Swarm in issue order, unbounded, uncounted: test
     /// assertions only.
     pub fn all_intents(&self, swarm: &SwarmId) -> Result<Vec<Intent>, StoreError> {
-        self.read(|c| {
+        self.read(Of::Swarm(swarm, "intent"), |c| {
             let mut stmt = c
                 .prepare(&format!(
                     "SELECT {INTENT_COLUMNS} FROM intents WHERE swarm_id = ?1 ORDER BY seq"
@@ -741,7 +742,7 @@ impl SqliteStore {
     /// Every proposal of the Swarm by `created_at`, then ID, unbounded, uncounted:
     /// test assertions only.
     pub fn all_proposals(&self, swarm: &SwarmId) -> Result<Vec<Proposal>, StoreError> {
-        self.read(|c| {
+        self.read(Of::Swarm(swarm, "proposal"), |c| {
             let mut stmt = c
                 .prepare(&format!(
                     "SELECT {PROPOSAL_COLUMNS} FROM proposals WHERE swarm_id = ?1
@@ -1039,10 +1040,15 @@ impl LifecycleStore for SqliteStore {
     }
 
     fn commit_lifecycle(&mut self, write: LifecycleWrite) -> Result<(), StoreError> {
-        self.write(points::LIFECYCLE, points::LIFECYCLE_COMMIT, |tx, faults| {
-            commit_in(tx, faults, &write)?;
-            crate::credential::settle_in(tx, &write.swarm, write.at)
-        })
+        self.write(
+            points::LIFECYCLE,
+            points::LIFECYCLE_COMMIT,
+            Of::Swarm(&write.swarm, "member, intent, session or delivery"),
+            |tx, faults| {
+                commit_in(tx, faults, &write)?;
+                crate::credential::settle_in(tx, &write.swarm, write.at)
+            },
+        )
     }
 
     fn prune_lifecycle(
@@ -1056,7 +1062,7 @@ impl LifecycleStore for SqliteStore {
         self.write(
             points::LIFECYCLE_PRUNE,
             points::LIFECYCLE_PRUNE_COMMIT,
-            |tx, _| {
+            Of::All("lineage member, proposal or intent"), |tx, _| {
                 let before = int(before.0)?;
                 let mut removed = 0usize;
                 let statements = [
