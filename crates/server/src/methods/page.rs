@@ -184,7 +184,6 @@ mod tests {
         .unwrap();
         // Counted with the shortest record in it, which is more than the text around it.
         let whole = encoded_len(&result).unwrap();
-        println!("{whole} bytes");
         assert!(whole <= super::super::messages::LEASE_WRAPPER);
 
         // The cursor and the envelope have their own reserve.
