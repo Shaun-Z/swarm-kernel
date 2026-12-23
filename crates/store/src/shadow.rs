@@ -179,7 +179,51 @@ fn add_gap(tx: &Connection, window: &str, gap: &GapRow) -> Result<(), StoreError
     .map(drop)
 }
 
+/// No ledger without damage reaches this row number: every new row gets the next one.
+const SOUND_SEQ_END: i64 = 1 << 52;
+
+/// The number of the next observation of `window`: larger than those of its Swarm, whose
+/// pages follow it, and one that can be read back. All Swarms share the numbers, so a
+/// damaged one of another Swarm must not decide it (SPEC §15.11). `last` is the one this
+/// batch gave before.
+fn next_seq(tx: &Connection, window: &str, last: Option<i64>) -> Result<i64, StoreError> {
+    let get = |sql: &str, params: &[&dyn rusqlite::ToSql]| -> Result<Option<i64>, StoreError> {
+        tx.query_row(sql, params, |r| r.get(0))
+            .map_err(|e| sql_err(&e))
+    };
+    let sound = "SELECT coalesce(max(seq), 0) + 1 FROM shadow_observations
+         WHERE seq >= 0 AND seq < ?1";
+    if let Some(next) = get(sound, &[&SOUND_SEQ_END])?
+        && next < SOUND_SEQ_END
+        && last.is_none_or(|l| l < next)
+    {
+        return Ok(next);
+    }
+    // A damaged number stands right below the end: the first free one after the Swarm's own.
+    let end = int(MAX_NUMBER)?;
+    let own = match last {
+        Some(last) => last,
+        None => get(
+            "SELECT coalesce(max(o.seq), 0) FROM shadow_observations AS o
+             WHERE o.seq BETWEEN 0 AND ?2 AND o.window_id IN (
+                SELECT w.window_id FROM shadow_windows AS w WHERE w.swarm_id =
+                    (SELECT swarm_id FROM shadow_windows WHERE window_id = ?1))",
+            &[&window, &end],
+        )?
+        .unwrap_or(0),
+    };
+    let free = "SELECT CASE
+            WHEN ?1 < ?2 AND NOT EXISTS (SELECT 1 FROM shadow_observations WHERE seq = ?1 + 1)
+                THEN ?1 + 1
+            ELSE (SELECT s.seq + 1 FROM shadow_observations AS s
+                WHERE s.seq > ?1 AND s.seq < ?2 AND NOT EXISTS (
+                    SELECT 1 FROM shadow_observations AS n WHERE n.seq = s.seq + 1)
+                ORDER BY s.seq LIMIT 1) END";
+    get(free, &[&own, &end])?.ok_or(StoreError::Exhausted)
+}
+
 fn write_batch(tx: &Connection, window: &str, batch: &ShadowBatch) -> Result<(), StoreError> {
+    let mut last = None;
     let mut stored: u64 = 0;
     let mut facts: u64 = 0;
     for o in &batch.observations {
@@ -217,6 +261,8 @@ fn write_batch(tx: &Connection, window: &str, batch: &ShadowBatch) -> Result<(),
             ObservationBody::Stage { codes, .. } => Some(format!(",{},", codes.join(","))),
             ObservationBody::Fact { .. } => None,
         };
+        let seq = next_seq(tx, window, last)?;
+        last = Some(seq);
         // Whether the run already holds this ordinal (checked before this row exists).
         let duplicate: bool = tx
             .query_row(
@@ -229,8 +275,8 @@ fn write_batch(tx: &Connection, window: &str, batch: &ShadowBatch) -> Result<(),
         tx.execute(
             "INSERT INTO shadow_observations (window_id, observation_id, digest, run_id, ordinal,
                observed_at, recorded_at, kind, fact, member, operation, stage, attempt_id,
-               classification, body, codes)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+               classification, body, codes, seq)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
             params![
                 window,
                 o.observation_id,
@@ -247,7 +293,8 @@ fn write_batch(tx: &Connection, window: &str, batch: &ShadowBatch) -> Result<(),
                 attempt,
                 classification,
                 body,
-                codes
+                codes,
+                seq
             ],
         )
         .map_err(|e| sql_err(&e))?;
