@@ -1,8 +1,8 @@
 {
-  "id": "availability-clock-correction-retries-before-the-first-timer-pass",
+  "id": "availability-clock-correction-is-retried-by-the-timer-only",
   "spec_section": "14.15",
   "applies_to": "kernel",
-  "description": "After clock rollback a failed correction leaves the stored wait unchanged. The next request retries before a timer pass. An unrelated wait retains its end.",
+  "description": "After clock rollback the correction at start fails and leaves the stored wait unchanged. No request retries it; the next timer pass does. An unrelated wait retains its end.",
   "input": {
     "fixture": {
       "clock": {
@@ -110,24 +110,28 @@
       {
         "name": "rollback",
         "restart": true,
-        "wall_back_ms": 120000
-      },
-      {
-        "name": "read-with-failed-correction",
-        "caller": "driver",
-        "method": "swarm.status",
-        "params": {
-          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS"
-        },
+        "wall_back_ms": 120000,
         "fail_point": "store.availability.commit"
       },
       {
-        "name": "read-retries-correction",
+        "name": "read-after-failed-correction",
         "caller": "driver",
         "method": "swarm.status",
         "params": {
           "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS"
         }
+      },
+      {
+        "name": "second-read-does-not-correct",
+        "caller": "driver",
+        "method": "swarm.status",
+        "params": {
+          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS"
+        }
+      },
+      {
+        "name": "timer-corrects",
+        "tick": true
       },
       {
         "name": "wait-not-over",
@@ -144,7 +148,7 @@
   "expected": {
     "step_expectations": [
       {
-        "name": "read-with-failed-correction",
+        "name": "read-after-failed-correction",
         "availability": {
           "alice": {
             "state": "unavailable",
@@ -158,7 +162,21 @@
         }
       },
       {
-        "name": "read-retries-correction",
+        "name": "second-read-does-not-correct",
+        "availability": {
+          "alice": {
+            "state": "unavailable",
+            "wait_end_ms": 1700000060000,
+            "report_id": "old-turn"
+          },
+          "swarm_1123456789ABCDEFGHJKMNPQRS/alice": {
+            "state": "unavailable",
+            "wait_end_ms": 1700000300000
+          }
+        }
+      },
+      {
+        "name": "timer-corrects",
         "availability": {
           "alice": {
             "state": "unavailable",
