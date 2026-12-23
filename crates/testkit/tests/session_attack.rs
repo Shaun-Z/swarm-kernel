@@ -14,7 +14,7 @@ mod tests {
     use swarm_kernel_core::ids::CredentialId;
     use swarm_kernel_core::traits::{
         AuditEvent, AuthorityStore, ControlStore, NoFaults, OperationKey, OperationRecord,
-        PolicyRecord, PrincipalRef, PrincipalStore, WallMs,
+        PolicyRecord, PrincipalRef, PrincipalStore, WallMs, policy_digest,
     };
     use swarm_kernel_proto::handshake::Version;
     use swarm_kernel_server::caller::{Caller, ConnectionId};
@@ -560,9 +560,11 @@ mod tests {
                     .as_array_mut()
                     .unwrap()
                     .retain(|m| m["member_id"] != json!("alice"));
+                let policy = serde_json::to_vec(&wire).unwrap();
                 let next = PolicyRecord {
                     revision: old.revision.saturating_add(1),
-                    policy: serde_json::to_vec(&wire).unwrap(),
+                    policy_digest: policy_digest(&policy),
+                    policy,
                     ..old
                 };
                 store.commit_policy(next, operation("policy")).unwrap();
