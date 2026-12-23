@@ -850,9 +850,16 @@ CREATE INDEX credentials_dead ON credentials (swarm_id, state_at) WHERE state <>
 /// H1-5 (SPEC §15.9): whether the recipient may have seen a delivery. Before this
 /// version only a lease exposed one. `deliveries_inbox` serves `message.inbox`: the
 /// member's deliveries in the four states it lists, in admission order.
+///
+/// A deadline that an observer named can have put `next_deadline` above the largest number
+/// of the protocol. Now such a value is damage, and nothing was wrong with these rows, so
+/// it becomes that number, which stands for never. No other stored time came from a
+/// request without a bound. Values that are damage stay as they are.
 const V18: &str = r"
 ALTER TABLE deliveries ADD COLUMN exposed INTEGER NOT NULL DEFAULT 0 CHECK (exposed IN (0, 1));
 UPDATE deliveries SET exposed = 1 WHERE lease_epoch > 0;
+UPDATE shadow_attempts SET next_deadline = 9007199254740991
+    WHERE typeof(next_deadline) = 'integer' AND next_deadline > 9007199254740991;
 CREATE INDEX deliveries_inbox ON deliveries (swarm, recipient, admission_order)
     WHERE state IN ('queued', 'dispatching', 'handed_off', 'uncertain');
 ";

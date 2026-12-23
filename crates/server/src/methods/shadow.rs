@@ -712,9 +712,9 @@ impl<S: Store> Service<S> {
             .map_err(corrupt)?;
         let current = self.store.policy(&window.swarm)?;
         let current_revision = current.as_ref().map_or(0, |c| c.revision);
-        let mut stored_total = self.store.shadow_total()?;
-        let mut stored_window = window.observations;
         let limits = self.config.shadow;
+        let mut stored_total = self.store.shadow_total(limits.per_window)?;
+        let mut stored_window = window.observations;
         let lower = window
             .observed_from
             .unwrap_or(window.opened_at)

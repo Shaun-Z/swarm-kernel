@@ -321,7 +321,7 @@ impl<S: Store> Engine<S> {
                 let session_dead = matches!(principal, Some(PrincipalRef::Session(_)))
                     && authenticated_caller.is_none_or(|mut k| {
                         k.credential_epoch = Some(epoch);
-                        !matches!(self.service.credential_current(&k), Ok(true))
+                        !self.service.login_current(&k)
                     });
                 let Some(state) = self.conns.get_mut(&conn) else {
                     return;

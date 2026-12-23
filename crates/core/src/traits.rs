@@ -210,10 +210,20 @@ pub struct AuditEvent {
 /// An unreadable or contradictory stored row that a read met.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Damage {
-    /// `None` when the row's Swarm cannot be read either.
-    pub swarm: Option<SwarmId>,
+    pub whose: Whose,
     /// The kind of row, for the operator's log.
     pub kind: &'static str,
+}
+
+/// Whose a damaged row is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Whose {
+    Swarm(SwarmId),
+    /// The row's Swarm cannot be read either.
+    Nobody,
+    /// A login met the row. Nobody is authenticated yet, so no Swarm is held to account,
+    /// whatever the row says (SPEC §15.11).
+    Login,
 }
 
 /// Damage to one Swarm's rows, so the service can stop serving that Swarm alone (SPEC

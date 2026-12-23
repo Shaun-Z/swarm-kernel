@@ -240,13 +240,14 @@ impl ShadowStore for MemoryStore {
         })
     }
 
-    fn shadow_total(&self) -> Result<u64, StoreError> {
+    fn shadow_total(&self, per_window: u64) -> Result<u64, StoreError> {
         Ok(self
             .read()?
             .shadow
             .windows
             .values()
-            .map(|w| w.observations)
+            .filter(|w| !self.left_out.contains(&w.swarm))
+            .map(|w| w.observations.min(per_window))
             .fold(0, u64::saturating_add))
     }
 

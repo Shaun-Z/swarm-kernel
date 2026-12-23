@@ -608,7 +608,7 @@ mod tests {
             store.policy_committer(&SWARM.parse().unwrap()).unwrap(),
             None
         );
-        assert_eq!(store.shadow_total().unwrap(), 0);
+        assert_eq!(store.shadow_total(u64::from(u32::MAX)).unwrap(), 0);
         let obs = PrincipalRef::Observer(OBS.parse().unwrap());
         store
             .create_principal(obs, Some(OP.parse().unwrap()), [7; 32], WallMs(NOW))
@@ -2040,6 +2040,44 @@ mod tests {
         );
         drop(c);
         check_invariants(&path, None);
+    }
+
+    /// V18 (H1-5-VC3 V3): a deadline above the largest number of the protocol, which an
+    /// older kernel could store, becomes that number. Damage and every other value stay.
+    #[test]
+    fn a_v17_database_migrates_to_v18_with_no_deadline_after_the_last() {
+        let dir = temp_store_dir().unwrap();
+        let _guard = DirGuard(dir.clone());
+        let path = swarm_kernel_store::create_v17_database(&dir).unwrap();
+        let max: i64 = (1 << 53) - 1;
+        let stored = [
+            (Some(max + 1), Some(max)),
+            (Some(max + 60_000), Some(max)),
+            (Some(i64::MAX), Some(max)),
+            (Some(max), Some(max)),
+            (Some(max - 1), Some(max - 1)),
+            (Some(0), Some(0)),
+            (Some(-1), Some(-1)),
+            (Some(i64::MIN), Some(i64::MIN)),
+            (None, None),
+        ];
+        {
+            let c = Connection::open(&path).unwrap();
+            c.execute_batch("PRAGMA foreign_keys = OFF").unwrap();
+            for (n, (old, _)) in (1..).zip(stored) {
+                let sql =
+                    "INSERT INTO shadow_attempts VALUES ('win', printf('%02d', ?1), x'00', ?2)";
+                c.execute(sql, rusqlite::params![n, old]).unwrap();
+            }
+        }
+        drop(SqliteStore::open(&dir, Arc::new(NoFaults)).unwrap());
+        let c = Connection::open(&path).unwrap();
+        let mut stmt = c
+            .prepare("SELECT next_deadline FROM shadow_attempts ORDER BY attempt_id")
+            .unwrap();
+        let rows = stmt.query_map([], |r| r.get(0)).unwrap();
+        let after: Vec<Option<i64>> = rows.collect::<Result<_, _>>().unwrap();
+        assert_eq!(after, stored.map(|(_, new)| new));
     }
 
     /// V18 (H1-5): what was leased is exposed, nothing else is, and every column a v17

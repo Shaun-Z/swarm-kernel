@@ -2858,6 +2858,94 @@ mod tests {
         }
     }
 
+    /// A login that meets a damaged row is refused and marks no Swarm, because the token may
+    /// have ended long ago. The log says it once for the kind (verifier-critical V2 of
+    /// H1-5-VC3). Without damage a live token logs in and the log stays empty.
+    #[test]
+    fn a_login_marks_no_swarm() {
+        use swarm_kernel_proto::preauth::TokenVerifier;
+        use swarm_kernel_server::auth::{PrincipalVerifier, token_hash};
+        let token = [7; 32];
+        let hash = token_hash(&token);
+        let verify = |h: &H| {
+            let verifier = PrincipalVerifier::new(h.service.store()).at(WallMs(NOW));
+            verifier.verify(&token).is_some()
+        };
+        let noted = |h: &mut H| {
+            let c = caller_of(h, "operator", true);
+            answer(h, &c, "message.list", &json!({"swarm_id": GOOD})).1
+        };
+        let line = |kind: &str| {
+            format!(
+                "a login met a damaged stored {kind} row and was refused; no swarm is marked \
+                 for it"
+            )
+        };
+        let ended = |state: &str, cause: &str| {
+            format!("state = '{state}', state_at = {NOW}, end_cause = {cause}")
+        };
+        for state in [
+            "state = 'live'".to_owned(),
+            ended("revoked", "'revoked'"),
+            ended("expired", "NULL"),
+        ] {
+            for damage in ["", ", epoch = -1", ", expires_at = -1", ", member = ''"] {
+                let mut h = harness();
+                let sql = format!(
+                    "UPDATE credentials SET token_hash = ?1, {state}{damage}
+                     WHERE credential_id = '{}'",
+                    id("cred", BAD, 3)
+                );
+                assert_eq!(raw(&h).execute(&sql, [&hash[..]]).unwrap(), 1);
+                let live = state == "state = 'live'" && damage.is_empty();
+                for _ in 0..2 {
+                    assert_eq!(verify(&h), live, "{sql}");
+                }
+                // Any request takes up what was met. It is not one that reads the row.
+                let notes = noted(&mut h);
+                let want: &[String] = if damage.is_empty() {
+                    &[]
+                } else {
+                    &[line("credential")]
+                };
+                assert_eq!(notes, want, "{sql}");
+                assert!(h.service.is_served(&BAD.parse().unwrap()), "{sql}");
+            }
+        }
+        // The rows a login reads after the token's own one.
+        for (kind, sql) in [
+            (
+                "policy",
+                "UPDATE policies SET revision = -1 WHERE swarm_id = ?1",
+            ),
+            (
+                "authority",
+                "UPDATE swarm_authority SET authority = 'x' WHERE swarm_id = ?1",
+            ),
+        ] {
+            let mut h = harness();
+            let mut agent =
+                Caller::session(id("cred", BAD, 3).parse().unwrap(), BAD.parse().unwrap());
+            agent.credential_epoch = Some(1);
+            assert!(h.service.login_current(&agent));
+            assert!(raw(&h).execute(sql, [BAD]).unwrap() > 0);
+            assert!(!h.service.login_current(&agent), "{kind}");
+            assert_eq!(noted(&mut h), [line(kind)]);
+            assert!(h.service.is_served(&BAD.parse().unwrap()), "{kind}");
+        }
+        // A principal's own row, by its token.
+        let mut h = harness();
+        let sql = "UPDATE principals SET token_hash = ?1, epoch = -1 WHERE principal_id = ?2";
+        assert_eq!(
+            raw(&h)
+                .execute(sql, rusqlite::params![&hash[..], OP])
+                .unwrap(),
+            1
+        );
+        assert!(!verify(&h));
+        assert_eq!(noted(&mut h), [line("principal")]);
+    }
+
     /// The end of carol's wait in each Swarm.
     fn wait_ends(h: &H) -> Vec<(String, i64)> {
         let db = raw(h);
