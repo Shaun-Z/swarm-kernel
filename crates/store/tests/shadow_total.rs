@@ -76,7 +76,14 @@ mod tests {
 
     #[test]
     fn a_wrong_count_of_another_swarm_stops_no_observer() {
-        for count in ["0", "-1", "9007199254740992", "9007199254740991", "'x'"] {
+        for count in [
+            "0",
+            "-1",
+            "9007199254740992",
+            "9007199254740991",
+            "1.5",
+            "'x'",
+        ] {
             let (mut h, window) = harness();
             other_window(&h, count);
             for n in 1..=2 {
@@ -115,6 +122,7 @@ mod tests {
             ("9007199254740991", 10),
             ("9007199254740992", 0),
             ("-1", 0),
+            ("1.5", 0),
             ("'x'", 0),
         ] {
             let (h, _) = harness();
