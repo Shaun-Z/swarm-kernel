@@ -1141,6 +1141,111 @@ mod tests {
         }
     }
 
+    /// An authenticated connection without a service, and what is queued for its client.
+    fn open() -> (Arc<Shared>, amsc::UnboundedReceiver<Out>) {
+        let (out, queued) = amsc::unbounded_channel();
+        let shared = Shared {
+            authenticated: AtomicBool::new(true),
+            counts_unauthenticated: AtomicBool::new(false),
+            max_frame: AtomicU32::new(MAX_FRAME),
+            in_flight: Mutex::new(BTreeSet::new()),
+            preauth_pending: AtomicBool::new(false),
+            out,
+            out_bytes: AtomicUsize::new(0),
+            closing: watch::Sender::new(false),
+            observer: Mutex::new(None),
+        };
+        (Arc::new(shared), queued)
+    }
+
+    fn block_on(test: impl Future<Output = ()>) {
+        let mut runtime = tokio::runtime::Builder::new_current_thread();
+        let test = async {
+            let limit = std::time::Duration::from_secs(20);
+            tokio::time::timeout(limit, test).await.expect("it hangs");
+        };
+        runtime.enable_all().build().unwrap().block_on(test);
+    }
+
+    /// No request goes to the service once the connection is closed, also when it has
+    /// arrived already (SPEC §8).
+    #[test]
+    fn a_closed_connection_hands_over_no_request() {
+        block_on(async {
+            for round in 0..40 {
+                let (shared, _queued) = open();
+                let (ours, mut client) = tokio::net::UnixStream::pair().unwrap();
+                let request = br#"{"id":1,"method":"swarm.list","params":{}}"#;
+                let bytes = frame::encode_frame(request, MAX_FRAME).unwrap();
+                client.write_all(&bytes).await.unwrap();
+                // The reader now finds the request and the close at the same time.
+                ours.readable().await.unwrap();
+                if round > 0 {
+                    close(&shared);
+                }
+                let (tx, rx) = mpsc::channel();
+                let (read, _write) = ours.into_split();
+                let global = Arc::new(global());
+                drop(client);
+                let limits = Limits::default();
+                reader(read, 1, shared, global, tx, limits, Arc::new(crate::NoLog)).await;
+                let handed = rx.iter().filter(|m| matches!(m, ToService::Frame { .. }));
+                assert_eq!(handed.count(), usize::from(round == 0), "round {round}");
+            }
+        });
+    }
+
+    /// Every byte the client takes starts the stall limit again (SPEC §8): one frame may
+    /// take much longer than the limit.
+    #[test]
+    fn a_frame_may_take_longer_than_the_stall_limit() {
+        block_on(async {
+            let stall = std::time::Duration::from_millis(500);
+            let bytes = vec![7u8; 4 * 1_024 * 1_024];
+            let (ours, mut client) = tokio::net::UnixStream::pair().unwrap();
+            let (_read, mut write) = ours.into_split();
+            let start = std::time::Instant::now();
+            let client = async {
+                let (mut taken, mut buf) = (0, vec![0u8; 128 * 1_024]);
+                while taken < bytes.len() {
+                    tokio::time::sleep(stall / 10).await;
+                    taken += client.read(&mut buf).await.unwrap();
+                }
+            };
+            let (written, ()) = tokio::join!(write_frame(&mut write, &bytes, stall), client);
+            assert!(written.is_ok());
+            let took = start.elapsed();
+            assert!(
+                took.as_millis() > 1_000,
+                "too fast to say anything: {took:?}"
+            );
+        });
+    }
+
+    /// What the client has taken no longer counts for the outbound queue.
+    #[test]
+    fn a_written_frame_frees_its_place_in_the_queue() {
+        block_on(async {
+            let (shared, queued) = open();
+            let (ours, mut client) = tokio::net::UnixStream::pair().unwrap();
+            let (_read, write) = ours.into_split();
+            let limits = Limits::default();
+            let log = Arc::new(crate::NoLog);
+            tokio::spawn(writer(write, queued, 1, shared.clone(), limits, log));
+            let mut buf = [0u8; 104];
+            for n in 0..10 {
+                assert!(send(&shared, &[b' '; 100], false, 150), "frame {n}");
+                client.read_exact(&mut buf).await.unwrap();
+                while shared.out_bytes.load(Ordering::Acquire) > 0 {
+                    tokio::task::yield_now().await;
+                }
+            }
+            // After the close nothing is added.
+            close(&shared);
+            assert!(!send(&shared, b" ", false, 150));
+        });
+    }
+
     fn push_shadow(g: &Global, tx: &mpsc::Sender<ToService>, conn: u64) {
         g.shadow_queued.fetch_add(1, Ordering::AcqRel);
         lock(&g.shadow_frames).push_back(ShadowFrame {
