@@ -6,7 +6,8 @@
 mod tests {
     use serde_json::{Value, json};
     use swarm_kernel_core::lineage::{
-        IntentUpsert, LaunchDigests, LifecycleWrite, Proposal, ProposalState, SpawnReason,
+        IntentUpsert, LaunchDigests, LifecycleWrite, LineageMember, LineageState, Proposal,
+        ProposalState, SpawnHistoryRow, SpawnReason, TerminationReason,
     };
     use swarm_kernel_core::traits::WallMs;
     use swarm_kernel_proto::text::Digest;
@@ -921,6 +922,55 @@ mod tests {
                     .filter(|id| store.intent(&id.parse().unwrap()).unwrap().is_some())
                     .collect();
                 assert_eq!(left, stays, "{first} {last} {before} {max}");
+            }
+        }
+        check::<MemoryStore>();
+        check::<SqliteStore>();
+    }
+
+    /// A member that ended stays as long as its admission counts for the rate: the two
+    /// records say the same time, and each is checked against the other (SPEC §15.11).
+    #[test]
+    fn retention_removes_an_admission_before_its_member() {
+        fn check<S: FixtureStore>() {
+            let mut h = authority_harness::<S>(&fixture()).unwrap();
+            let swarm = SWARM.parse().unwrap();
+            let store = h.service.store_mut();
+            let revision = store.authority(&swarm).unwrap().unwrap().lineage_revision;
+            let mut w = LifecycleWrite::new(swarm, WallMs(NOW), revision);
+            w.raise_lineage().unwrap();
+            w.lineage.push(LineageMember {
+                swarm,
+                member_id: "gone".parse().unwrap(),
+                generation: 1,
+                parent: "lead".parse().unwrap(),
+                pool: "codex".parse().unwrap(),
+                grants_json: Some(b"[]".to_vec()),
+                depth: 1,
+                state: LineageState::Terminated,
+                origin_node: NODE.parse().unwrap(),
+                admitted_at: WallMs(NOW),
+                activated_at: None,
+                activated_epoch: None,
+                terminated_at: Some(WallMs(NOW)),
+                terminated_reason: Some(TerminationReason::StopAll),
+                terminated_by: None,
+            });
+            w.spawn_history.push(SpawnHistoryRow {
+                swarm,
+                member_id: "gone".parse().unwrap(),
+                at: WallMs(NOW),
+            });
+            store.commit_lifecycle(w).unwrap();
+            for (history_before, stays) in [(NOW, true), (NOW + 1, false)] {
+                for _ in 0..2 {
+                    let (all, history) = (WallMs(NOW + 1), WallMs(history_before));
+                    store.prune_lifecycle(all, history, 9).unwrap();
+                }
+                let left = store
+                    .latest_lineage(&swarm, &"gone".parse().unwrap())
+                    .unwrap();
+                assert_eq!(left.is_some(), stays, "{history_before}");
             }
         }
         check::<MemoryStore>();

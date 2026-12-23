@@ -7277,6 +7277,17 @@ mod tests {
             }
         }
 
+        /// A `cleanup` waits for the driver of the session it follows from the beginning.
+        #[test]
+        fn a_waiting_cleanup_with_its_driver_is_sound() {
+            let pin = format!("pin_driver = '{DRV}', pin_kind = 'paseo' WHERE swarm_id = '{BAD}'");
+            for (kind, sound) in [("cleanup", true), ("archive", false)] {
+                let h = harness();
+                change(&h, &format!("UPDATE intents SET kind = '{kind}', {pin}"));
+                assert_eq!(restarted(h), (sound, true), "{kind}");
+            }
+        }
+
         /// Changes one value of `BAD` and expects the mark at the next start.
         #[track_caller]
         fn found(world: fn() -> H, sql: &str, kind: &str) {
