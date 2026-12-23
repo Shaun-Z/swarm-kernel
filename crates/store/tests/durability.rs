@@ -3016,7 +3016,7 @@ mod tests {
                 "INSERT INTO intents (intent_id, swarm_id, seq, kind, member_id, generation,
                      origin, launch_digest, prompt_digest, depends_on, replay_key, state,
                      lease_epoch, outcome_unknown, issued_at, expires_at, exempt, binding_kind)
-                 VALUES ('{id}', '{SWARM}', {seq}, 'create', 'alice', 0, 'apply',
+                 VALUES ('{id}', '{SWARM}', {seq}, 'create', 'alice', NULL, 'apply',
                      zeroblob(32), zeroblob(32), '', 'rk{seq}', 'pending', 0, 0, {NOW},
                      {expires_at}, 0, {kind});"
             )
