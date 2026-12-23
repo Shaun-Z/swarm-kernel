@@ -269,7 +269,7 @@ pub struct Service<S: Store> {
     pub(crate) waits_noted: bool,
     /// Deliveries a committed lifecycle write stranded (SPEC §15.9): their
     /// `message.state` events go out with the reply or the timer pass.
-    pub(crate) stranded: Vec<DeliveryId>,
+    pub(crate) stranded: Vec<crate::methods::domain::Stranded>,
     /// Events of writes that committed before a later step of the same request
     /// failed: they go out with the reply all the same (Lead #307).
     pub(crate) landed: Vec<Event>,
@@ -1178,6 +1178,11 @@ impl<S: Store> Service<S> {
         }
         if record.status.state == DeliveryState::Queued {
             self.became_queued(&record.message_id.swarm, &record.recipient);
+        } else if w.expected.state == DeliveryState::Queued
+            && w.next.state == DeliveryState::Uncertain
+        {
+            // An answer may have left it out until this change settled it.
+            self.hint_inbox(&record.message_id.swarm, &record.recipient);
         }
         self.state_event(&record)
     }
@@ -1209,11 +1214,17 @@ impl<S: Store> Service<S> {
     /// `member` has a newly `queued` delivery: `inbox.available` becomes pending, whatever
     /// holds back a push (SPEC §15.9, §14.15), and `delivery.available` for its driver.
     pub(crate) fn became_queued(&mut self, swarm: &SwarmId, member: &MemberId) {
+        self.hint_inbox(swarm, member);
+        self.wake_member(swarm, member);
+    }
+
+    /// Marks `inbox.available` for `member`: `message.inbox` lists something it did not
+    /// list before (SPEC §15.9 "Events").
+    pub(crate) fn hint_inbox(&mut self, swarm: &SwarmId, member: &MemberId) {
         self.inbox_available
             .entry((*swarm, member.clone()))
             .or_default()
             .1 = true;
-        self.wake_member(swarm, member);
     }
 
     /// Marks `delivery.available` for the driver of `delivery`'s recipient.
