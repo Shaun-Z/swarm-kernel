@@ -34,8 +34,8 @@ use swarm_kernel_proto::wire::PolicyWire;
 
 use super::control::policy_view;
 use super::downgrade::{
-    KERNEL_VERSION, OPEN_DELIVERY, Settled, before_after, canon, count_of, refused, stored_header,
-    stored_place, uint,
+    KERNEL_VERSION, OPEN_DELIVERY, Place, Settled, before_after, canon, count_of, refused,
+    stored_header, stored_place, uint,
 };
 use crate::service::{Service, Store, audit, not_found};
 
@@ -522,18 +522,11 @@ impl<S: Store> Service<S> {
             .ok_or_else(not_found)
     }
 
-    /// The metadata of record `id`, whose stored header names `found` and `swarm`.
-    fn meta_of(
-        &self,
-        id: &HandbackId,
-        found: HandbackId,
-        swarm: &SwarmId,
-    ) -> Result<HandbackMeta, KernelError> {
-        if found != *id {
-            return Err(KernelError::CorruptStore);
-        }
+    /// The metadata of record `id`, whose stored header names `place`.
+    fn meta_of(&self, id: &HandbackId, place: &Place) -> Result<HandbackMeta, KernelError> {
         self.store
-            .handback(swarm, id)?
+            .handback(&place.swarm, id)?
+            .filter(|meta| Place::of(meta) == *place)
             .ok_or(KernelError::CorruptStore)
     }
 
@@ -543,7 +536,7 @@ impl<S: Store> Service<S> {
         id: &HandbackId,
     ) -> Result<(HandbackHeaderWire, HandbackMeta), KernelError> {
         let header = stored_header(&self.header_bytes(id)?)?;
-        let meta = self.meta_of(id, header.handback_id.0, &header.swarm_id.0)?;
+        let meta = self.meta_of(id, &Place::named_by(&header))?;
         Ok((header, meta))
     }
 
@@ -553,8 +546,8 @@ impl<S: Store> Service<S> {
         &self,
         id: &HandbackId,
     ) -> Result<(HandbackRevisions, HandbackMeta), KernelError> {
-        let (found, swarm, revisions) = stored_place(&self.header_bytes(id)?)?;
-        let meta = self.meta_of(id, found, &swarm)?;
+        let (place, revisions) = stored_place(&self.header_bytes(id)?)?;
+        let meta = self.meta_of(id, &place)?;
         Ok((revisions, meta))
     }
 

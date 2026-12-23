@@ -7557,6 +7557,216 @@ mod tests {
             assert_eq!(restarted(h), (true, true));
         }
 
+        /// `asked` was approved and `auto` spawned; both have a session, and `alice` was
+        /// reset twice.
+        fn launched() -> H {
+            let mut f = fixture();
+            f["policy"]["roles"][0]["grants"] = json!([
+                {"capability": "team.message", "scope": "*"}, {"capability": "swarm.spawn"}]);
+            f["policy"]["spawn_policy"] = json!({"auto_approve": true, "max_generated_members": 8,
+                "max_depth": 2, "allowed_providers": ["codex"],
+                "rate": {"window_minutes": 10, "max_spawns": 9}});
+            let mut h = harness_of(&f);
+            let p = reviewed(&h);
+            approve(&mut h, "member.approve", &p, 1);
+            ok(&call(&mut h, "operator", "member.approve", &p));
+            let p = json!({"swarm_id": BAD,
+                "parent": {"session_id": session(BAD, "lead"), "epoch": 1}, "member_id": "auto",
+                "grants": [], "request_digest": digest("aa"), "launch_digest": digest("bb"),
+                "prompt_digest": digest("cc"), "replay_key": "rk-auto", "provider": "codex",
+                "operation_id": "spawn"});
+            ok(&call(&mut h, "driver", "member.spawn", &p));
+            assert_eq!(bind_all(&mut h, "first"), ["alice", "asked", "auto"]);
+            h.clock.advance(1_000);
+            let of_alice = "SELECT session_id FROM sessions WHERE member = 'alice' AND epoch = 2";
+            let current: String = raw(&h).query_row(of_alice, [], |r| r.get(0)).unwrap();
+            let p = json!({"swarm_id": BAD, "member_id": "alice", "replay_key": "again",
+                "expected_session": {"session_id": current, "epoch": 2},
+                "operation_id": "again"});
+            ok(&call(&mut h, "operator", "member.reset", &p));
+            assert_eq!(bind_all(&mut h, "second"), ["alice"]);
+            h
+        }
+
+        /// The driver binds every member that an intent asks for.
+        fn bind_all(h: &mut H, round: &str) -> Vec<String> {
+            let p = json!({"swarm_id": BAD, "max": 8});
+            let mut bound = Vec::new();
+            for i in ok(&call(h, "driver", "driver.intents", &p))["intents"]
+                .as_array()
+                .unwrap()
+            {
+                let kind = i["kind"].as_str().unwrap();
+                if !["create", "reset"].contains(&kind) {
+                    continue;
+                }
+                let member = i["member_id"].as_str().unwrap();
+                let handle = format!("{round}-{member}");
+                let p = json!({"swarm_id": BAD, "member_id": member,
+                    "binding": {"kind": "paseo", "handle": handle},
+                    "operation_id": handle, "intent_id": i["intent_id"]});
+                ok(&call(h, "driver", "session.bind", &p));
+                bound.push(member.to_owned());
+            }
+            bound.sort_unstable();
+            bound
+        }
+
+        /// A hand-back is of the Swarm, the switch and the ID that its header names. One
+        /// that names the other Swarm marks both, and its operator reads and consumes
+        /// nothing of it, whether the kernel started with it or meets it while it runs.
+        #[test]
+        fn g1_a_hand_back_is_of_the_swarm_that_it_names() {
+            let text = |h: &H, column: &str| -> String {
+                let sql = format!("SELECT {column} FROM handbacks");
+                raw(h).query_row(&sql, [], |r| r.get(0)).unwrap()
+            };
+            let ask = |h: &mut H, access: bool, swarm: &str| {
+                let (hb, digest) = (text(h, "handback_id"), text(h, "digest"));
+                let c = caller_of(h, "operator", access);
+                let mut p = json!({"swarm_id": swarm, "handback_id": hb, "part": "deliveries"});
+                let get = answer(h, &c, "swarm.handback.get", &p).0;
+                p = json!({"swarm_id": swarm, "handback_id": hb, "handback_digest": digest,
+                    "consumer_operation_id": "c"});
+                [get, answer(h, &c, "swarm.handback.consume", &p).0]
+            };
+            let all = |answers: [String; 2], code: &str| {
+                for a in answers {
+                    assert!(a.contains(code), "{a}");
+                }
+            };
+            let moved = format!("UPDATE handbacks SET swarm_id = '{GOOD}'");
+
+            let h = handed_back();
+            change(&h, &moved);
+            assert_eq!(restarted(h), (false, false));
+            // The operator of `GOOD` alone marks only the Swarm that it has.
+            for (access, bad) in [(false, true), (true, false)] {
+                let mut h = handed_back();
+                change(&h, &moved);
+                if !access {
+                    let sql = format!("DELETE FROM grants WHERE swarm_id = '{BAD}'");
+                    change(&h, &sql);
+                }
+                all(ask(&mut h, access, GOOD), "corrupt_store");
+                assert_eq!((served(&h, BAD), served(&h, GOOD)), (bad, false));
+                assert_eq!(text(&h, "ifnull(consumed_at, 'never')"), "never");
+            }
+
+            for change_of in [
+                "transition_id = NULL",
+                "transition_id = 'trn_1A23456789ABCDEFGHJKMNPQRS'",
+                "handback_id = 'hbk_1A23456789ABCDEFGHJKMNPQRS'",
+            ] {
+                let sql = format!("UPDATE handbacks SET {change_of}");
+                let h = handed_back();
+                change(&h, &sql);
+                if change_of.starts_with("handback_id") {
+                    // Its items name no hand-back any more, so nobody knows whose they are.
+                    assert!(h.restart().is_err());
+                } else {
+                    assert_eq!(restarted(h), (false, true), "{change_of}");
+                }
+                let mut h = handed_back();
+                change(&h, &sql);
+                all(ask(&mut h, true, BAD), "corrupt_store");
+                assert_eq!((served(&h, BAD), served(&h, GOOD)), (false, true));
+            }
+            let mut h = handed_back().restart().unwrap();
+            all(ask(&mut h, false, GOOD), "not_found");
+            all(ask(&mut h, true, BAD), "\"result\"");
+        }
+
+        /// The driver creates an approved member with the launch of its proposal.
+        #[test]
+        fn g2a_an_approved_member_is_created_with_the_approved_launch() {
+            for column in ["launch_digest", "prompt_digest"] {
+                for of in [
+                    "intents SET $ WHERE member_id = 'asked' AND kind = 'create'",
+                    "proposals SET $ WHERE member_id = 'asked' AND state = 'approved'",
+                ] {
+                    let set = format!("{column} = zeroblob(32)");
+                    let h = launched();
+                    change(&h, &format!("UPDATE {}", of.replace('$', &set)));
+                    let mut h = h.restart().unwrap();
+                    assert!(!served(&h, BAD) && served(&h, GOOD), "{of} {set}");
+                    let lines = h.service.take_notes().concat();
+                    assert!(lines.contains("intent or proposal"), "{lines}");
+                }
+            }
+            // Nothing says what was approved once retention removed the proposal.
+            let h = launched();
+            change(&h, "DELETE FROM proposals WHERE state = 'approved'");
+            assert_eq!(restarted(h), (true, true));
+        }
+
+        /// A reset uses the launch that the member was last bound with.
+        #[test]
+        fn g2b_a_reset_uses_the_launch_of_the_last_bind() {
+            assert_eq!(restarted(launched()), (true, true));
+            for column in ["launch_digest", "prompt_digest"] {
+                for member in ["asked", "auto", "alice"] {
+                    let h = launched();
+                    let sql = format!(
+                        "UPDATE member_launch SET {column} = zeroblob(32) WHERE member_id = '{member}'"
+                    );
+                    change(&h, &sql);
+                    marked(h, "launch or intent");
+                }
+            }
+            let h = launched();
+            change(
+                &h,
+                "DELETE FROM intents WHERE state = 'done' AND kind IN ('create', 'reset')",
+            );
+            change(&h, "UPDATE member_launch SET launch_digest = zeroblob(32)");
+            assert_eq!(restarted(h), (true, true));
+        }
+
+        /// The last bind is the one with the highest number, also when the clock went back
+        /// between the two, and retention does not remove it before the older one.
+        #[test]
+        fn g2b_the_last_bind_outlives_the_ones_before_it() {
+            const DAY: u64 = 86_400_000;
+            let older = "member_id = 'alice' AND state = 'done' AND seq =
+                (SELECT min(seq) FROM intents WHERE member_id = 'alice')";
+            let set_back = || {
+                let h = launched();
+                change(
+                    &h,
+                    &format!(
+                        "UPDATE intents SET launch_digest = zeroblob(32),
+                             settled_at = settled_at + {} WHERE {older}",
+                        5 * DAY
+                    ),
+                );
+                h
+            };
+            assert_eq!(restarted(set_back()), (true, true));
+            let h = set_back();
+            change(
+                &h,
+                "UPDATE member_launch SET launch_digest = zeroblob(32) WHERE member_id = 'alice'",
+            );
+            marked(h, "launch or intent");
+
+            let stored = |h: &H| -> i64 {
+                let sql = "SELECT count(*) FROM intents WHERE state = 'done'
+                             AND member_id = 'alice' AND kind = 'reset'";
+                raw(h).query_row(sql, [], |r| r.get(0)).unwrap()
+            };
+            let mut h = set_back();
+            h.clock.advance(31 * DAY);
+            h.tick().unwrap();
+            assert_eq!(stored(&h), 2);
+            let mut h = h.restart().unwrap();
+            assert!(served(&h, BAD) && served(&h, GOOD));
+            h.clock.advance(5 * DAY);
+            h.tick().unwrap();
+            assert_eq!(stored(&h), 0);
+            assert_eq!(restarted(h), (true, true));
+        }
+
         /// A changed attachment may have been of any Swarm that its driver has and is not
         /// attached to, but not of one that no driver ever attached to.
         #[test]

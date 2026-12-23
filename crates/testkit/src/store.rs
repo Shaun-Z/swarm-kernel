@@ -29,8 +29,8 @@ use swarm_kernel_core::ids::{
 };
 use swarm_kernel_core::ids::{DriverId, HandbackId, IntentId, ProposalId};
 use swarm_kernel_core::lineage::{
-    ApprovedLaunch, Intent, IntentFilter, LifecycleStore, LifecycleWrite, LineageMember,
-    LineageState, Proposal, ProposalState, SpawnHistoryRow,
+    ApprovedLaunch, Intent, IntentFilter, IntentKind, IntentState, LifecycleStore, LifecycleWrite,
+    LineageMember, LineageState, Proposal, ProposalState, SpawnHistoryRow,
 };
 use swarm_kernel_core::operator::{
     Attempts, Grant, GrantId, GrantKind, OperatorStore, PassphraseRecord,
@@ -2613,15 +2613,37 @@ impl LifecycleStore for MemoryStore {
                 t.proposals.remove(&k);
                 removed = removed.saturating_add(1);
             }
-            let intents: Vec<_> = t
+            let due = |i: &Intent| i.settled_at.is_some_and(|at| at < before);
+            let bound = |i: &Intent| {
+                i.state == IntentState::Done
+                    && matches!(i.kind, IntentKind::Create | IntentKind::Reset)
+            };
+            // The newest bound launch of a member stays as long as an older one does.
+            let older_stays = |i: &Intent| {
+                bound(i)
+                    && t.intents.values().any(|o| {
+                        bound(o)
+                            && !due(o)
+                            && o.seq < i.seq
+                            && (o.swarm, &o.member, o.generation)
+                                == (i.swarm, &i.member, i.generation)
+                    })
+            };
+            let mut intents: Vec<_> = t
                 .intents
                 .iter()
                 .filter(|(_, i)| {
                     !left_out.contains(&i.swarm)
                         && i.state.is_terminal()
-                        && i.settled_at.is_some_and(|at| at < before)
+                        && due(i)
+                        && !older_stays(i)
                 })
-                .map(|(k, _)| *k)
+                .map(|(k, i)| (i.seq, *k))
+                .collect();
+            intents.sort_unstable();
+            let intents: Vec<_> = intents
+                .into_iter()
+                .map(|(_, k)| k)
                 .take(max.saturating_sub(removed))
                 .collect();
             for k in intents {

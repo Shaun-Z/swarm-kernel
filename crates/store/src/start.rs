@@ -296,6 +296,8 @@ impl SqliteStore {
         self.switches_as_begun(&swarms)?;
         self.authority_as_switched(&swarms)?;
         self.members_as_approved()?;
+        self.launches_as_approved()?;
+        self.launches_as_bound()?;
         self.credentials_of_sessions(&swarms)?;
         self.message_numbers(&swarms)?;
         self.principals_and_scopes(&swarms, &mut notes)?;
@@ -886,6 +888,81 @@ impl SqliteStore {
             }
         }
         Ok(())
+    }
+
+    /// Records the Swarms with a `create` intent that an approval issued with another
+    /// launch than the one of its proposal. Only an approval gives an intent the origin
+    /// `approve`, and it gives both rows one time.
+    fn launches_as_approved(&self) -> Result<(), OpenError> {
+        type Issued = (String, String, i64);
+        type Launch = (Vec<u8>, Vec<u8>);
+        let of = |row: &rusqlite::Row<'_>| -> rusqlite::Result<(Issued, Launch)> {
+            Ok((
+                (row.get(0)?, row.get(1)?, row.get(2)?),
+                (row.get(3)?, row.get(4)?),
+            ))
+        };
+        // What does not read here was marked by `rows_as_read`.
+        let mut approved: BTreeMap<Issued, BTreeSet<Launch>> = BTreeMap::new();
+        let sql = "SELECT swarm_id, member_id, decided_at, launch_digest, prompt_digest
+                   FROM proposals NOT INDEXED WHERE state = 'approved'";
+        self.each(sql, |row| {
+            if let Ok((issued, launch)) = of(row) {
+                approved.entry(issued).or_default().insert(launch);
+            }
+            Ok(())
+        })?;
+        let sql = "SELECT swarm_id, member_id, issued_at, launch_digest, prompt_digest
+                   FROM intents NOT INDEXED WHERE kind = 'create' AND origin = 'approve'";
+        self.each(sql, |row| {
+            if let Ok((issued, launch)) = of(row)
+                && approved.get(&issued).is_some_and(|a| !a.contains(&launch))
+            {
+                let swarm = issued.0.parse().map_err(|_| OpenError::Corrupt)?;
+                self.damaged(Some(swarm), "intent or proposal");
+            }
+            Ok(())
+        })
+    }
+
+    /// Records the Swarms with a stored launch, the one that `member.reset` uses, that is
+    /// not the launch of the `create` or `reset` it was written from. That is the `done` one
+    /// with the highest number: a bind ends the other open ones of its member, and
+    /// retention removes no newer one before an older one.
+    fn launches_as_bound(&self) -> Result<(), OpenError> {
+        type Of = (String, String, i64);
+        type Launch = (Vec<u8>, Vec<u8>);
+        // What does not read here was marked by `rows_as_read`.
+        let mut last: BTreeMap<Of, (i64, Launch)> = BTreeMap::new();
+        let sql = "SELECT swarm_id, member_id, coalesce(generation, 0), launch_digest,
+                          prompt_digest, seq
+                   FROM intents NOT INDEXED
+                   WHERE state = 'done' AND kind IN ('create', 'reset')";
+        let of = |row: &rusqlite::Row<'_>| -> rusqlite::Result<(Of, Launch)> {
+            Ok((
+                (row.get(0)?, row.get(1)?, row.get(2)?),
+                (row.get(3)?, row.get(4)?),
+            ))
+        };
+        self.each(sql, |row| {
+            if let (Ok((of, launch)), Ok(seq)) = (of(row), row.get::<_, i64>(5))
+                && last.get(&of).is_none_or(|(newest, _)| *newest < seq)
+            {
+                last.insert(of, (seq, launch));
+            }
+            Ok(())
+        })?;
+        let sql = "SELECT swarm_id, member_id, generation, launch_digest, prompt_digest
+                   FROM member_launch NOT INDEXED";
+        self.each(sql, |row| {
+            if let Ok((of, launch)) = of(row)
+                && last.get(&of).is_some_and(|(_, right)| *right != launch)
+            {
+                let swarm = of.0.parse().map_err(|_| OpenError::Corrupt)?;
+                self.damaged(Some(swarm), "launch or intent");
+            }
+            Ok(())
+        })
     }
 
     /// Records the Swarms with a credential for another member than its session's, or

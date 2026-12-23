@@ -1096,8 +1096,18 @@ impl LifecycleStore for SqliteStore {
                        WHERE state = 'terminated' AND terminated_at < ?1 AND ", served!("swarm_id", "?3"), " LIMIT ?2)"),
                     concat!("DELETE FROM proposals WHERE proposal_id IN (SELECT proposal_id FROM proposals
                        WHERE state <> 'pending' AND decided_at < ?1 AND ", served!("swarm_id", "?3"), " LIMIT ?2)"),
-                    concat!("DELETE FROM intents WHERE intent_id IN (SELECT intent_id FROM intents
-                       WHERE state IN ('done', 'failed', 'cancelled') AND settled_at < ?1 AND ", served!("swarm_id", "?3"), " LIMIT ?2)"),
+                    // The newest `done` `create` or `reset` of a member says which launch
+                    // it was bound with (SPEC §15.11). It stays as long as an older one does,
+                    // whatever the clock said when each was settled.
+                    concat!("DELETE FROM intents WHERE intent_id IN (SELECT intent_id FROM intents AS i
+                       WHERE state IN ('done', 'failed', 'cancelled') AND settled_at < ?1 AND ", served!("swarm_id", "?3"), "
+                         AND NOT (state = 'done' AND kind IN ('create', 'reset') AND EXISTS (
+                           SELECT 1 FROM intents AS o
+                           WHERE o.swarm_id = i.swarm_id AND o.member_id = i.member_id
+                             AND o.seq < i.seq AND o.generation IS i.generation
+                             AND o.state = 'done' AND o.kind IN ('create', 'reset')
+                             AND o.settled_at >= ?1))
+                       ORDER BY i.rowid LIMIT ?2)"),
                 ];
                 for sql in statements {
                     let left = limit.saturating_sub(i64::try_from(removed).unwrap_or(i64::MAX));
