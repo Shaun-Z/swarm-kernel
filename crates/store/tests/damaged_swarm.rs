@@ -4523,4 +4523,465 @@ mod tests {
             }
         }
     }
+
+    /// H1-5-VC3 (SPEC §15.11, Lead #541, #542): what `strangers` and `contained` leave out.
+    /// Two `native` Swarms with an open comparison window each, whose people send every
+    /// `shadow.*` method, and the login itself.
+    mod native_and_login {
+        use super::*;
+
+        const SHADOW: [(&str, &str); 7] = [
+            ("shadow_windows", "swarm_id"),
+            ("shadow_observations", "window_id"),
+            ("shadow_attempts", "window_id"),
+            ("shadow_captures", "window_id"),
+            ("shadow_lineage", "window_id"),
+            ("shadow_gaps", "window_id"),
+            ("shadow_aggregates", "window_id"),
+        ];
+
+        fn stage(n: u64, attempt: &str, stage: &str, outcome: &str, data: &Value) -> Value {
+            json!({"observation_id": format!("o{n}"), "observed_at": NOW,
+                "capture": {"run_id": "r", "ordinal": n}, "kind": "stage",
+                "attempt_id": attempt, "operation": "capped_send", "stage": stage,
+                "policy_revision": 1, "native": {"outcome": outcome}, "data": data})
+        }
+
+        /// One new attempt, one that `begun` has begun, and one fact.
+        fn observations(n: u64) -> Value {
+            let queued = json!({"provider": "codex", "deadline_ms": NOW + 600_000,
+                "delivery_ref": "d"});
+            json!([stage(n, &format!("new{n}"), "submit", "allow", &json!({})),
+                stage(n.wrapping_add(1), &format!("open{n}"), "enqueue", "queued", &queued),
+                {"observation_id": format!("o{}", n.wrapping_add(2)), "observed_at": NOW,
+                    "capture": {"run_id": "r", "ordinal": n.wrapping_add(2)}, "kind": "fact",
+                    "fact": "session_bound", "data": {"member_id": "alice", "agent_ref": "ag",
+                        "provider": "codex", "generation": 1}}])
+        }
+
+        fn open(swarm: &str, operation: &str) -> Value {
+            json!({"swarm_id": swarm, "observer": WATCHER, "operation_id": operation,
+                "policy_revision": 1, "control_revision": 1, "mode_revision": 0,
+                "trust": {"host": "sandboxed", "operator_approved_baseline": true,
+                    "members_sandboxed": true}})
+        }
+
+        /// Both Swarms are `native`, and each has one open window that has recorded something.
+        fn native(limits: Option<(u64, u64)>) -> H {
+            let h = harness();
+            raw(&h)
+                .execute_batch(
+                    "UPDATE swarm_authority SET authority = 'native', native_mode = 'shadow',
+                         mode_revision = 0;
+                     DELETE FROM shadow_attempts; DELETE FROM shadow_windows;",
+                )
+                .unwrap();
+            let mut h = h
+                .restart_with(|c| {
+                    if let Some((window, kernel)) = limits {
+                        c.shadow.per_window = window;
+                        c.shadow.per_kernel = kernel;
+                    }
+                })
+                .unwrap();
+            for swarm in [BAD, GOOD] {
+                let r = call(
+                    &mut h,
+                    "operator",
+                    "shadow.window.open",
+                    &open(swarm, swarm),
+                );
+                let window = ok(&r)["window_id"].as_str().unwrap().to_owned();
+                if limits.is_none() {
+                    let items = json!([
+                        stage(1, "open4", "submit", "allow", &json!({})),
+                        stage(2, "open10", "submit", "allow", &json!({})),
+                        stage(3, "open20", "submit", "allow", &json!({}))
+                    ]);
+                    let r = submit(&mut h, &window, items);
+                    assert_eq!(statuses(&r), ["recorded"; 3], "{r}");
+                    let r = submit(&mut h, &window, observations(4));
+                    assert_eq!(statuses(&r), ["recorded"; 3], "{r}");
+                    // A generated member: its row in the lineage of the window.
+                    let mut spawn = stage(
+                        7,
+                        "spawn",
+                        "submit",
+                        "allow",
+                        &json!({
+                        "parent_member_id": "lead", "provider": "codex",
+                        "requested_grants": [{"capability": "team.message", "scope": "*"}],
+                        "proposal_ref": "p", "new_member_id": "m1"}),
+                    );
+                    spawn["operation"] = json!("spawn");
+                    let r = submit(&mut h, &window, json!([spawn]));
+                    assert_eq!(statuses(&r), ["recorded"], "{r}");
+                    let p = json!({"window_id": window, "gap_id": "g", "reason": "restart",
+                        "count": 1, "from": NOW, "to": NOW});
+                    ok(&call(&mut h, "observer", "shadow.gap", &p));
+                }
+                // The IDs that the sweeps know.
+                let db = raw(&h);
+                for (table, _) in SHADOW {
+                    let sql = format!("UPDATE {table} SET window_id = ?1 WHERE window_id = ?2");
+                    db.execute(&sql, [&id("win", swarm, 1), &window]).unwrap();
+                }
+                let sql = "UPDATE shadow_observations
+                     SET body = CAST(replace(CAST(body AS TEXT), ?2, ?1) AS BLOB)";
+                db.execute(sql, [&id("win", swarm, 1), &window]).unwrap();
+            }
+            // Nothing of `BAD` is theirs from here on.
+            raw(&h)
+                .execute("DELETE FROM grants WHERE swarm_id = ?1", [BAD])
+                .unwrap();
+            h.restart().unwrap()
+        }
+
+        fn submit(h: &mut H, window: &str, items: Value) -> String {
+            let p = json!({"window_id": window, "observations": items});
+            let mut c = caller_of(h, "observer", true);
+            c.credential_epoch = Some(1);
+            answer(h, &c, "shadow.submit", &p).0
+        }
+
+        /// The status of each item of `shadow.submit`, with its reason.
+        fn statuses(answer: &str) -> Vec<String> {
+            let v: Value = serde_json::from_str(answer).unwrap();
+            let Some(all) = v["result"]["results"].as_array() else {
+                return vec![v["error"]["code"].to_string()];
+            };
+            all.iter()
+                .map(|r| {
+                    let reason = r["reason"].as_str().map(|r| format!(" {r}"));
+                    format!(
+                        "{}{}",
+                        r["status"].as_str().unwrap(),
+                        reason.unwrap_or_default()
+                    )
+                })
+                .collect()
+        }
+
+        /// The people of `GOOD` send every `shadow.*` method, before and after a timer pass:
+        /// their answers, and what a request logged.
+        fn people(h: &mut H) -> (Vec<String>, Vec<String>) {
+            let window = id("win", GOOD, 1);
+            let of = json!({"swarm_id": GOOD, "window_id": window});
+            let (mut answers, mut lines) = (Vec::new(), Vec::new());
+            let mut ask = |h: &mut H, who: &str, method: &str, p: &Value| {
+                let mut c = caller_of(h, who, false);
+                c.credential_epoch = Some(1);
+                let (raw, notes, _) = answer(h, &c, method, p);
+                lines.extend(notes);
+                answers.push(format!("{method} {raw}"));
+                raw
+            };
+            let mut n = 10;
+            for pass in ["1", "2"] {
+                let items = json!({"window_id": window, "observations": observations(n)});
+                ask(h, "observer", "shadow.submit", &items);
+                n = 20;
+                let p = json!({"window_id": window, "gap_id": pass, "reason": "restart",
+                    "count": 1, "from": NOW, "to": NOW});
+                ask(h, "observer", "shadow.gap", &p);
+                for method in ["shadow.report", "shadow.stages"] {
+                    ask(h, "operator", method, &of);
+                }
+                for method in ["shadow.windows", "swarm.mode.get"] {
+                    ask(h, "operator", method, &json!({"swarm_id": GOOD}));
+                }
+                if pass == "1" {
+                    h.tick().unwrap();
+                    h.service.take_notes();
+                }
+            }
+            let p = json!({"window_id": window, "operation_id": "c", "reason": "r"});
+            ask(h, "operator", "shadow.window.close", &p);
+            let raw = ask(h, "operator", "shadow.window.open", &open(GOOD, "again"));
+            let v: Value = serde_json::from_str(&raw).unwrap();
+            let new = v["result"]["window_id"]
+                .as_str()
+                .unwrap_or("none")
+                .to_owned();
+            let items = json!({"window_id": new, "observations": observations(30)});
+            ask(h, "observer", "shadow.submit", &items);
+            let p = json!({"window_id": window, "operation_id": "d"});
+            ask(h, "operator", "shadow.window.discard", &p);
+            for a in &mut answers {
+                *a = a.replace(&new, "NEW");
+            }
+            (answers, lines)
+        }
+
+        /// Whatever one stored value of a `native` Swarm is, the people of the other one get
+        /// the same answers, and no request of theirs marks or names it.
+        fn native_part(n: usize) {
+            let mut control = native(None);
+            let (want, lines) = people(&mut control);
+            assert!(lines.is_empty(), "{lines:?}");
+            assert_eq!(people(&mut native(None)).0, want, "two sound runs differ");
+            for a in &want {
+                assert!(a.contains("\"result\""), "{a}");
+                let failed = a.starts_with("shadow.submit") && a.contains("reason");
+                assert!(!failed, "{a}");
+            }
+            let mut tables = SHADOW.to_vec();
+            tables.extend([
+                ("swarm_authority", "swarm_id"),
+                ("policies", "swarm_id"),
+                ("swarms", "swarm_id"),
+            ]);
+            let mut values = VALUES.to_vec();
+            // The numbers next to the limits of a count.
+            values.extend(["-1", "9007199254740992"]);
+            let mut damages = every_damage(&native(None), &tables, &values);
+            // The row number is shared by all Swarms: a new row of `GOOD` gets the next one,
+            // which it cannot read back. Open until DAMAGE-CONTAIN step 2b (N1, Lead #547).
+            damages.retain(|d| !d.contains("shadow_observations SET seq"));
+            assert!(damages.len() > 500, "{}", damages.len());
+            let mut i = 0_usize;
+            damages.retain(|_| {
+                i = i.wrapping_add(1);
+                i % 2 == n
+            });
+            let failed = sweep(&damages, |sql| {
+                let mut h = native(None);
+                raw(&h).execute(sql, []).unwrap();
+                let (got, lines) = people(&mut h);
+                if lines.iter().any(|l| l.contains(BAD))
+                    || !h.service.is_served(&GOOD.parse().unwrap())
+                {
+                    return Err(format!("{sql}: {lines:?}"));
+                }
+                match got.iter().zip(&want).find(|(g, w)| g != w) {
+                    Some((g, _)) => Err(format!(
+                        "{sql}: {}",
+                        g.chars().take(300).collect::<String>()
+                    )),
+                    None => Ok(()),
+                }
+            });
+            assert!(
+                failed.is_empty(),
+                "{} of {}: {failed:#?}",
+                failed.len(),
+                damages.len()
+            );
+        }
+
+        #[test]
+        fn no_stored_value_of_a_native_swarm_reaches_another_0() {
+            native_part(0);
+        }
+
+        #[test]
+        fn no_stored_value_of_a_native_swarm_reaches_another_1() {
+            native_part(1);
+        }
+
+        /// What a window of `BAD` takes from the limit of the kernel (Lead #541): a readable
+        /// count at most what one window may have, and nothing when it is no count or its
+        /// Swarm is marked. The limits: 3 for a window, 5 for the kernel.
+        #[test]
+        fn a_foreign_count_takes_at_most_one_window() {
+            // The count, and how many of 4 new observations `GOOD` may still record.
+            for (count, marked, left) in [
+                ("0", false, 3),
+                ("2", false, 3),
+                ("3", false, 2),
+                ("4", false, 2),
+                ("5000000", false, 2),
+                ("9007199254740991", false, 2),
+                ("9007199254740992", false, 3),
+                ("9223372036854775807", false, 3),
+                ("-1", false, 3),
+                ("-9223372036854775808", false, 3),
+                ("3", true, 3),
+                ("5000000", true, 3),
+            ] {
+                let case = format!("{count} {marked}");
+                let mut h = native(Some((3, 5)));
+                let sql =
+                    format!("UPDATE shadow_windows SET observations = {count} WHERE swarm_id = ?1");
+                assert_eq!(raw(&h).execute(&sql, [BAD]).unwrap(), 1);
+                if marked {
+                    // Met by a request of its own operator.
+                    let sql = "UPDATE swarm_authority SET authority = 'x' WHERE swarm_id = ?1";
+                    assert_eq!(raw(&h).execute(sql, [BAD]).unwrap(), 1);
+                    call(
+                        &mut h,
+                        "operator",
+                        "swarm.mode.get",
+                        &json!({"swarm_id": BAD}),
+                    );
+                    assert!(!h.service.is_served(&BAD.parse().unwrap()), "{case}");
+                }
+                let items =
+                    (1..=4).map(|n| stage(n, &format!("a{n}"), "submit", "allow", &json!({})));
+                let r = submit(&mut h, &id("win", GOOD, 1), items.collect());
+                let mut want = vec!["recorded".to_owned(); left];
+                want.resize(4, "dropped store_full".to_owned());
+                assert_eq!(statuses(&r), want, "{case}: {r}");
+                assert_eq!(
+                    h.service.is_served(&BAD.parse().unwrap()),
+                    !marked,
+                    "{case}"
+                );
+                assert!(h.service.take_notes().is_empty(), "{case}");
+            }
+        }
+
+        /// The token of `cred_…3` of `BAD`, whose row says `state`.
+        const TOKEN: [u8; 32] = [7; 32];
+
+        fn login(h: &mut H, token: &[u8; 32]) -> bool {
+            use swarm_kernel_proto::preauth::TokenVerifier;
+            use swarm_kernel_server::auth::PrincipalVerifier;
+            let now = h.service.observe_wall();
+            let verifier = PrincipalVerifier::new(h.service.store()).at(now);
+            let known = verifier.verify(token).is_some();
+            let (epoch, expired) = (verifier.epoch(), verifier.expired());
+            if let Some(id) = expired {
+                h.service.record_expiry(&id, now);
+            }
+            // The transport reads the state of the member before it answers.
+            known && {
+                let mut c = caller_of(h, "session", true);
+                c.credential_epoch = epoch;
+                h.service.login_current(&c)
+            }
+        }
+
+        fn with_token(state: &str) -> H {
+            let h = harness();
+            let (at, cause) = match state {
+                "revoked" => ("1000", "'revoked'"),
+                "expired" => ("1000", "NULL"),
+                _ => ("NULL", "NULL"),
+            };
+            // `late` is live, and its time is over.
+            let (stored, expires) = if state == "late" {
+                ("live", NOW)
+            } else {
+                (state, NOW + 90_000_000)
+            };
+            let issued = NOW - 1000;
+            let sql = format!(
+                "UPDATE credentials SET state = '{stored}', state_at = {at}, end_cause = {cause},
+                   issued_at = {issued},
+                   expires_at = {expires}, token_hash = ?1 WHERE credential_id = ?2"
+            );
+            let hash = swarm_kernel_server::auth::token_hash(&TOKEN);
+            let args = rusqlite::params![&hash[..], id("cred", BAD, 3)];
+            assert_eq!(raw(&h).execute(&sql, args).unwrap(), 1);
+            h
+        }
+
+        /// A login meets damage in any row that it reads, with a token that is live, ended or
+        /// known to nobody. It marks no Swarm and names none; the tokens of `GOOD` and what
+        /// the timer finds by itself stay as they are.
+        fn logins(states: &[&str]) {
+            let refused = AtomicUsize::new(0);
+            let named = Mutex::new(std::collections::BTreeSet::new());
+            for &state in states {
+                let stored = if state == "unknown" { "live" } else { state };
+                let token = if state == "unknown" { [8; 32] } else { TOKEN };
+                let mut h = with_token(stored);
+                assert_eq!(login(&mut h, &token), state == "live", "{state}");
+                h.service.tick().unwrap();
+                assert!(h.service.is_served(&BAD.parse().unwrap()), "{state}");
+                assert!(h.service.take_notes().is_empty(), "{state}");
+
+                let mut tables = vec![("credentials", "swarm_id")];
+                if state == "live" {
+                    tables.extend([
+                        ("sessions", "swarm_id"),
+                        ("lineage", "swarm_id"),
+                        ("policies", "swarm_id"),
+                        ("swarm_authority", "swarm_id"),
+                        ("swarms", "swarm_id"),
+                    ]);
+                }
+                let mut values = VALUES.to_vec();
+                values.extend(["-1", "''"]);
+                let mut damages = every_damage(&with_token(stored), &tables, &values);
+                // Another token is no damage.
+                damages.retain(|d| !d.contains("SET token_hash"));
+                let failed = sweep(&damages, |sql| {
+                    let mut h = with_token(stored);
+                    raw(&h).execute(sql, []).unwrap();
+                    // Takes up whatever was met so far, before the timer reads.
+                    let after = |h: &mut H| {
+                        let c = caller_of(h, "operator", false);
+                        let (raw, notes, _) =
+                            answer(h, &c, "swarm.status", &json!({"swarm_id": GOOD}));
+                        assert!(raw.contains("\"result\""), "{raw}");
+                        (h.service.is_served(&BAD.parse().unwrap()), notes)
+                    };
+                    let (control, lines) = after(&mut h);
+                    if !login(&mut h, &token) {
+                        refused.fetch_add(1, Ordering::Relaxed);
+                    }
+                    let (served, notes) = after(&mut h);
+                    if served != control || notes.iter().any(|n| n.contains(BAD)) {
+                        return Err(format!("{state} {sql}: served {served}, {notes:?}"));
+                    }
+                    if !lines.is_empty() || notes.len() > 1 {
+                        return Err(format!("{state} {sql}: {notes:?}"));
+                    }
+                    named.lock().unwrap().extend(notes);
+                    Ok(())
+                });
+                assert!(failed.is_empty(), "{state} {}: {failed:#?}", failed.len());
+            }
+            println!(
+                "{} refused; {:#?}",
+                refused.into_inner(),
+                named.into_inner().unwrap()
+            );
+        }
+
+        #[test]
+        fn a_login_with_a_live_token_marks_no_swarm() {
+            logins(&["live"]);
+        }
+
+        #[test]
+        fn a_login_with_any_other_token_marks_no_swarm() {
+            logins(&["revoked", "expired", "late", "unknown"]);
+        }
+
+        /// One log line for the kind of row, however often somebody logs in. The operator of
+        /// the Swarm who revokes a live one still meets the row, and that marks the Swarm.
+        #[test]
+        fn a_damaged_login_is_logged_once() {
+            for state in ["live", "revoked", "expired"] {
+                let mut h = with_token(state);
+                let sql = "UPDATE credentials SET epoch = -1 WHERE credential_id = ?1";
+                assert_eq!(raw(&h).execute(sql, [id("cred", BAD, 3)]).unwrap(), 1);
+                let mut lines = Vec::new();
+                for _ in 0..3 {
+                    assert!(!login(&mut h, &TOKEN), "{state}");
+                    h.tick().unwrap();
+                    lines.extend(h.service.take_notes());
+                }
+                assert_eq!(lines.len(), 1, "{state}: {lines:?}");
+                assert!(
+                    lines[0].contains("credential") && !lines[0].contains(BAD),
+                    "{lines:?}"
+                );
+                assert!(!lines[0].contains("names no swarm"), "{lines:?}");
+                assert!(h.service.is_served(&BAD.parse().unwrap()), "{state}");
+                let c = caller_of(&h, "operator", true);
+                let p = json!({"swarm_id": BAD, "credential_id": id("cred", BAD, 3)});
+                let (raw, notes, _) = answer(&mut h, &c, "session.credential.revoke", &p);
+                let marked = !h.service.is_served(&BAD.parse().unwrap());
+                assert_eq!(
+                    (marked, notes.len()),
+                    (state == "live", usize::from(marked)),
+                    "{raw}"
+                );
+            }
+        }
+    }
 }
