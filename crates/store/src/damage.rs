@@ -131,6 +131,20 @@ impl SqliteStore {
         Ok(Seen::Yes)
     }
 
+    /// Records the damage `e` that a read or write of `of` met. A missing row is no
+    /// damage: there is nothing to record, only a reader to keep it from.
+    fn record_of(&self, e: &StoreError, of: Of<'_>) -> Result<Seen, StoreError> {
+        match of {
+            Of::Swarm(swarm, _) if e.is_missing() => Ok(if self.hides(Some(*swarm))? {
+                Seen::No
+            } else {
+                Seen::Yes
+            }),
+            _ if e.is_missing() => Ok(Seen::Yes),
+            of => self.record(of),
+        }
+    }
+
     /// The outcome `out` of a read of `of`: damage is recorded, and is nothing to a reader
     /// without the row's Swarm.
     pub(crate) fn recorded<T: Default>(
@@ -138,7 +152,9 @@ impl SqliteStore {
         of: Of<'_>,
         out: Result<T, StoreError>,
     ) -> Result<T, StoreError> {
-        if matches!(out, Err(StoreError::Corrupt(_))) && self.record(of)? == Seen::No {
+        if let Err(e @ StoreError::Corrupt(_)) = &out
+            && self.record_of(e, of)? == Seen::No
+        {
             return Ok(T::default());
         }
         out
@@ -151,13 +167,13 @@ impl SqliteStore {
         of: Of<'_>,
         out: Result<T, StoreError>,
     ) -> Result<T, StoreError> {
-        if matches!(out, Err(StoreError::Corrupt(_))) {
+        if let Err(e @ StoreError::Corrupt(_)) = &out {
             let of = if shared_damage(&self.conn) {
                 Of::All("counter")
             } else {
                 of
             };
-            if self.record(of)? == Seen::No {
+            if self.record_of(e, of)? == Seen::No {
                 return Err(StoreError::Conflict);
             }
         }

@@ -72,7 +72,7 @@ use swarm_kernel_core::traits::{
     StoredMessage, SwarmRecord, TransitionWrite, WallMs, Whose,
 };
 
-use codec::{Row, corrupt, int, parse, principal, sql_err, uint};
+use codec::{Row, corrupt, int, missing, parse, principal, sql_err, uint};
 
 pub use schema::VERSION as SCHEMA_VERSION;
 
@@ -1459,7 +1459,7 @@ impl MessageStore for SqliteStore {
     }
 
     fn message(&self, id: &MessageId) -> Result<Option<StoredMessage>, StoreError> {
-        let found = self.read_for(&id.swarm, "message", |c| {
+        self.read_for(&id.swarm, "message", |c| {
             let d = query_deliveries(
                 c,
                 "WHERE swarm = ?1 AND node = ?2 AND seq = ?3",
@@ -1471,13 +1471,9 @@ impl MessageStore for SqliteStore {
             )?
             .into_iter()
             .next();
-            d.map(|d| stored_message(c, d)).transpose()
-        })?;
-        match found {
-            // A delivery without its message: an integrity failure, but no damaged row.
-            Some(None) if !self.hides(Some(id.swarm))? => Err(StoreError::corrupt()),
-            found => Ok(found.flatten()),
-        }
+            d.map(|d| stored_message(c, d)?.ok_or_else(missing))
+                .transpose()
+        })
     }
 
     fn messages_after(
@@ -1496,7 +1492,7 @@ impl MessageStore for SqliteStore {
                 &[&swarm.to_string(), &node, &seq],
             )?;
             ds.into_iter()
-                .map(|d| stored_message(c, d)?.ok_or(StoreError::Unavailable))
+                .map(|d| stored_message(c, d)?.ok_or_else(missing))
                 .collect()
         })
     }
@@ -1633,7 +1629,7 @@ impl OutboxStore for SqliteStore {
             self.count_rows(found.len());
             found
                 .into_iter()
-                .map(|d| stored_message(c, d)?.ok_or(StoreError::Unavailable))
+                .map(|d| stored_message(c, d)?.ok_or_else(missing))
                 .collect()
         })
     }
@@ -2791,7 +2787,10 @@ pub(crate) fn live_principal_in(
     }
 }
 
-fn principal_in(c: &Connection, id: &PrincipalRef) -> Result<Option<FoundPrincipal>, StoreError> {
+pub(crate) fn principal_in(
+    c: &Connection,
+    id: &PrincipalRef,
+) -> Result<Option<FoundPrincipal>, StoreError> {
     c.query_row(
         &format!("SELECT {PRINCIPAL_COLUMNS} FROM principals WHERE principal_id = ?1"),
         [principal(id)],

@@ -24,7 +24,7 @@ use swarm_kernel_core::traits::{
     AttachWrite, AuditEvent, AuthorityStore, FaultInjector, StoreError, WallMs,
 };
 
-use crate::codec::{corrupt, int, parse, sql_err, uint};
+use crate::codec::{corrupt, int, missing, parse, sql_err, uint};
 use crate::damage::Of;
 use crate::{
     AuditCtx, SqliteStore, bind_session_in, points, push_audit, record_operation, upsert_operation,
@@ -237,7 +237,7 @@ pub(crate) fn read(c: &Connection, swarm: &SwarmId) -> Result<Option<AuthorityRe
         at,
         lin,
         (origin, title, created_placement),
-    ) = row.ok_or_else(corrupt)?;
+    ) = row.ok_or_else(missing)?;
     let origin = match origin.as_str() {
         "registered" if title.is_none() && created_placement.is_none() => SwarmOrigin::Registered,
         "created" => SwarmOrigin::Created(CreatedRegistration {

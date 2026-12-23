@@ -13,6 +13,11 @@ pub fn corrupt() -> StoreError {
     StoreError::corrupt()
 }
 
+/// A row that another row needs is not there.
+pub fn missing() -> StoreError {
+    StoreError::missing()
+}
+
 /// Maps a SQLite error. Corruption is explicit; constraint violations are a lost
 /// compare-and-set; anything else is reported as unavailable.
 pub fn sql_err(e: &rusqlite::Error) -> StoreError {

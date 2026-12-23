@@ -61,15 +61,28 @@ impl FaultInjector for NoFaults {
     }
 }
 
-/// Can only be made by [`StoreError::corrupt`]: `clippy.toml` refuses that outside the
-/// stores, which record whose the damage is (SPEC §15.11).
+/// Can only be made by [`StoreError::corrupt`] and [`StoreError::missing`]: `clippy.toml`
+/// refuses those outside the stores, which record whose the damage is (SPEC §15.11).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Unsound(());
+pub struct Unsound {
+    missing: bool,
+}
 
 impl StoreError {
     /// Only for a store that met a row it cannot use, and for tests.
     pub const fn corrupt() -> Self {
-        StoreError::Corrupt(Unsound(()))
+        StoreError::Corrupt(Unsound { missing: false })
+    }
+
+    /// Only for a store that did not find a row that another row needs. The caller gets
+    /// the same answer as for damage, but nothing says which of the two rows is wrong, so
+    /// it is nobody's damage (SPEC §15.11).
+    pub const fn missing() -> Self {
+        StoreError::Corrupt(Unsound { missing: true })
+    }
+
+    pub const fn is_missing(&self) -> bool {
+        matches!(self, StoreError::Corrupt(Unsound { missing: true }))
     }
 }
 

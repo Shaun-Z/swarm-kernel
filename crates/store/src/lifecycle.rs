@@ -61,6 +61,24 @@ const LINEAGE_COLUMNS: &str = "swarm_id, member_id, generation, parent_member_id
     grants, depth, state, origin_node, admitted_at, activated_at, activated_epoch, \
     terminated_at, terminated_reason, terminated_by";
 
+/// Whether every lineage generation of `member` can be read.
+pub(crate) fn lineage_reads(
+    c: &Connection,
+    swarm: &SwarmId,
+    member: &str,
+) -> Result<(), StoreError> {
+    let sql =
+        format!("SELECT {LINEAGE_COLUMNS} FROM lineage WHERE swarm_id = ?1 AND member_id = ?2");
+    let mut stmt = c.prepare(&sql).map_err(|e| sql_err(&e))?;
+    let rows = stmt
+        .query_map(params![swarm.to_string(), member], lineage_row)
+        .map_err(|e| sql_err(&e))?;
+    for row in rows {
+        lineage_from(row.map_err(|e| sql_err(&e))?)?;
+    }
+    Ok(())
+}
+
 type LineageRow = (
     String,
     String,
@@ -1065,7 +1083,7 @@ impl LifecycleStore for SqliteStore {
         self.write(
             points::LIFECYCLE,
             points::LIFECYCLE_COMMIT,
-            Of::Swarm(&write.swarm, "member, intent, session or delivery"),
+            Of::Swarm(&write.swarm, "member, intent, session, delivery, policy or credential"),
             |tx, faults| {
                 commit_in(tx, faults, &write)?;
                 crate::credential::settle_in(tx, &write.swarm, write.at)

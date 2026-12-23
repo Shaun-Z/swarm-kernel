@@ -15,12 +15,12 @@ use swarm_kernel_core::credential::{
 use swarm_kernel_core::ids::{CredentialId, Epoch, SessionId, SwarmId};
 use swarm_kernel_core::traits::{AuditEvent, PrincipalRef, SessionRecord, StoreError, WallMs};
 
-use crate::codec::{corrupt, int, list_from, list_text, parse, principal, sql_err, uint};
+use crate::codec::{corrupt, int, list_from, list_text, missing, parse, principal, sql_err, uint};
 use crate::damage::Of;
 use crate::damage::served;
 use crate::{
     AuditCtx, SESSION_COLUMNS, SESSION_CURRENT, SqliteStore, live_principal_in, parse_principal,
-    points, principal_live_in, push_audit, record_operation, session_record,
+    points, principal_in, principal_live_in, push_audit, record_operation, session_record,
 };
 
 const COLUMNS: &str = "credential_id, swarm_id, member, session_id, epoch, ceiling, issued_by,
@@ -148,8 +148,9 @@ fn stands_in(c: &Connection, cred: &Credential) -> Result<bool, StoreError> {
 /// "Revocation"). Every transaction that can end a session, a member, an issuer or a
 /// Swarm's `kernel` authority calls this once, after its last such write. It reads
 /// the resulting state instead of being told what ended, so no caller can name too
-/// little; what still holds is left alone. `principal revoke` uses
-/// [`settle_revoked_in`] instead.
+/// little; what still holds is left alone. A credential ends for good, so none ends
+/// because a row cannot be read or is not there: that fails the write ([`proven`],
+/// SPEC §15.11). `principal revoke` uses [`settle_revoked_in`] instead.
 pub(crate) fn settle_in(tx: &Connection, swarm: &SwarmId, at: WallMs) -> Result<(), StoreError> {
     // The first cause in the order of `EndCause` wins.
     settle_by(
@@ -159,7 +160,8 @@ pub(crate) fn settle_in(tx: &Connection, swarm: &SwarmId, at: WallMs) -> Result<
         &format!(
             "WITH configured AS MATERIALIZED (
                 SELECT json_extract(m.value, '$.member_id') AS member
-                FROM policies AS p, json_each(CAST(p.policy AS TEXT), '$.members') AS m
+                FROM policies AS p, json_each(CASE WHEN json_valid(CAST(p.policy AS TEXT))
+                    THEN CAST(p.policy AS TEXT) ELSE '{{}}' END, '$.members') AS m
                 WHERE p.swarm_id = ?1)
              SELECT * FROM (
                 SELECT c.rowid AS id, c.expires_at, CASE
@@ -290,7 +292,111 @@ fn settle_by(tx: &Connection, swarm: &SwarmId, at: WallMs, query: &str) -> Resul
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| sql_err(&e))?;
     drop(stmt);
-    mark_ended(tx, Some(swarm), at, ended)
+    let proven = proven(tx, swarm, ended)?;
+    mark_ended(tx, Some(swarm), at, proven)
+}
+
+/// The credentials of `ended` whose end the rows prove. The query compares stored
+/// values, and a damaged one compares like an end: a policy without members, a lineage
+/// state nobody knows, an epoch that is no longer the session's. Such a row of the Swarm
+/// fails the write. A principal belongs to no Swarm: a credential whose issuer cannot be
+/// read stays as it is, and every request refuses it. An issuer without a record counts
+/// as gone (SPEC §15.3).
+fn proven(tx: &Connection, swarm: &SwarmId, ended: Vec<Ended>) -> Result<Vec<Ended>, StoreError> {
+    let mut policy_read = false;
+    let mut out = Vec::with_capacity(ended.len());
+    for (row, expires_at, cause) in ended {
+        let (member, session, epoch, issuer): (String, String, i64, String) = tx
+            .query_row(
+                "SELECT member, session_id, epoch, issued_by FROM credentials WHERE rowid = ?1",
+                [row],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .map_err(|e| sql_err(&e))?;
+        match EndCause::parse(&cause).ok_or_else(corrupt)? {
+            EndCause::AuthorityLeft => {
+                let record = crate::authority::read(tx, swarm)?.ok_or_else(missing)?;
+                if record.is_kernel() {
+                    return Err(corrupt());
+                }
+            }
+            EndCause::IssuerRevoked => {
+                let issuer = parse_principal(&issuer)?;
+                match principal_in(tx, &issuer) {
+                    Ok(None) => {}
+                    Ok(Some(p)) if p.record.revoked => {}
+                    Ok(Some(_)) | Err(StoreError::Corrupt(_)) => continue,
+                    Err(e) => return Err(e),
+                }
+            }
+            EndCause::MemberEnded => {
+                if !policy_read {
+                    policy_reads(tx, swarm)?;
+                    policy_read = true;
+                }
+                crate::lifecycle::lineage_reads(tx, swarm, &member)?;
+                if own_session(tx, &session)?.member.as_str() != member {
+                    return Err(corrupt());
+                }
+            }
+            EndCause::SessionEnded => session_over(tx, swarm, &member, &session, epoch)?,
+            EndCause::Revoked => return Err(corrupt()),
+        }
+        out.push((row, expires_at, cause));
+    }
+    Ok(out)
+}
+
+fn policy_reads(c: &Connection, swarm: &SwarmId) -> Result<(), StoreError> {
+    let sound = c
+        .query_row(
+            "SELECT policy_digest, policy FROM policies WHERE swarm_id = ?1",
+            [swarm.to_string()],
+            |r| Ok(crate::start::policy_as_hashed(r, 0, 1)),
+        )
+        .optional()
+        .map_err(|e| sql_err(&e))?;
+    if sound.ok_or_else(missing)? {
+        Ok(())
+    } else {
+        Err(corrupt())
+    }
+}
+
+/// The session a credential names. No kernel deletes one.
+fn own_session(c: &Connection, session: &str) -> Result<SessionRecord, StoreError> {
+    c.query_row(
+        &format!("SELECT {SESSION_COLUMNS} FROM sessions AS s WHERE s.session_id = ?1"),
+        [session],
+        session_record,
+    )
+    .optional()
+    .map_err(|e| sql_err(&e))?
+    .ok_or_else(missing)?
+}
+
+/// Whether the session of a credential reads as the one it was given for, and has ended
+/// or has a readable successor.
+fn session_over(
+    c: &Connection,
+    swarm: &SwarmId,
+    member: &str,
+    session: &str,
+    epoch: i64,
+) -> Result<(), StoreError> {
+    let own = own_session(c, session)?;
+    if own.swarm != *swarm || own.member.as_str() != member || own.epoch.get() != uint(epoch)? {
+        return Err(corrupt());
+    }
+    if own.ended.is_some() {
+        return Ok(());
+    }
+    let latest = crate::current_session_of(c, swarm, &own.member)?;
+    if latest.is_some_and(|l| l.epoch > own.epoch) {
+        Ok(())
+    } else {
+        Err(corrupt())
+    }
 }
 
 /// Ends the credentials `ended`, all of `swarm` (`None`: it cannot be read), with one

@@ -46,6 +46,18 @@ pub(super) const REPORT_CAPTURES: usize = 16;
 /// Gaps and codes listed per report (SPEC §13.6).
 pub(super) const REPORT_GAPS: usize = 256;
 pub(super) const REPORT_CODES: usize = 256;
+/// The counts of a report row.
+const REPORT_COUNTERS: [&str; 9] = [
+    "match",
+    "expected_difference",
+    "mismatch",
+    "incomplete",
+    "recorded_only",
+    "missing",
+    "late",
+    "expired",
+    "dropped",
+];
 /// Attempts examined per missing-stage pass.
 const MISSING_BATCH: usize = 256;
 /// Windows deleted per retention pass.
@@ -393,6 +405,19 @@ impl<S: Store> Facts for View<'_, S> {
                 .known(self.store.scope_changed_before(&self.window, before))
                 .unwrap_or(true)
     }
+}
+
+/// Whether the report has a place for this count. A drop is counted before anything
+/// looks at the stage, so it may name one that its operation does not have.
+fn is_reported(k: &AggregateKey) -> bool {
+    let dropped = k.counter == "dropped";
+    let op = Operation::ALL.iter().find(|o| o.as_str() == k.operation);
+    let stage = StageName::ALL.iter().find(|s| s.as_str() == k.stage);
+    let (Some(op), Some(stage)) = (op, stage) else {
+        return false;
+    };
+    let counted = REPORT_COUNTERS.contains(&k.counter.as_str());
+    counted && (dropped || flow::allowed(*op, *stage))
 }
 
 /// Counters of one submission, merged into one store batch.
@@ -1281,6 +1306,10 @@ impl<S: Store> Service<S> {
         };
         let wire = self.wire_window(&window, caller.version)?;
         let aggregates = self.store.shadow_aggregates(&window.window_id)?;
+        // A count that no row of the report shows would be lost without a word.
+        if !aggregates.iter().all(|(k, _)| is_reported(k)) {
+            return Err(self.damaged(&swarm, "shadow aggregate"));
+        }
         let mut rows = Vec::new();
         for op in Operation::ALL {
             for stage in flow::stages(op) {

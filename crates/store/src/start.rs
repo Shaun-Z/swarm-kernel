@@ -133,6 +133,15 @@ const TABLES: &[Table] = &[
     of_swarm("switch_settlements", "settlement", TRANSITION),
 ];
 
+/// Whether the policy in the column `policy` is the one that the digest in `digest` was
+/// made of.
+pub(crate) fn policy_as_hashed(row: &rusqlite::Row<'_>, digest: usize, policy: usize) -> bool {
+    match (row.get::<_, String>(digest), row.get::<_, Vec<u8>>(policy)) {
+        (Ok(digest), Ok(policy)) => digest == policy_digest(&policy),
+        _ => false,
+    }
+}
+
 /// A column whose words select rows without a `CHECK`: a query never sees a row whose
 /// word it does not know, so nobody would notice that row.
 struct Word {
@@ -157,6 +166,11 @@ const WORDS: &[Word] = &[
     word("intents", "state", |w| IntentState::parse(w).is_some()),
     word("lineage", "state", |w| LineageState::parse(w).is_some()),
     word("proposals", "state", |w| ProposalState::parse(w).is_some()),
+    word("shadow_aggregates", "counter", |w| COUNTS.contains(&w)),
+    word("shadow_aggregates", "operation", |w| {
+        OPERATIONS.contains(&w)
+    }),
+    word("shadow_aggregates", "stage", |w| STAGES.contains(&w)),
     word("shadow_observations", "classification", |w| {
         CLASSIFICATIONS.contains(&w)
     }),
@@ -184,6 +198,19 @@ const CLASSIFICATIONS: [&str; 5] = [
     "mismatch",
     "incomplete",
     "recorded_only",
+];
+
+/// The counts of a report row (SPEC §13.6).
+const COUNTS: [&str; 9] = [
+    "match",
+    "expected_difference",
+    "mismatch",
+    "incomplete",
+    "recorded_only",
+    "missing",
+    "late",
+    "expired",
+    "dropped",
 ];
 
 const OPERATIONS: [&str; 17] = [
@@ -548,11 +575,7 @@ impl SqliteStore {
         let sql = "SELECT swarm_id, policy_digest, policy FROM policies NOT INDEXED";
         self.each(sql, |row| {
             let swarm = swarms.registered_at(row, 0).ok_or(OpenError::Corrupt)?;
-            let sound = match (row.get::<_, String>(1), row.get::<_, Vec<u8>>(2)) {
-                (Ok(digest), Ok(policy)) => digest == policy_digest(&policy),
-                _ => false,
-            };
-            if !sound {
+            if !policy_as_hashed(row, 1, 2) {
                 self.damaged(Some(swarm), "policy");
             }
             Ok(())
@@ -1026,6 +1049,10 @@ mod tests {
             ("classification", &CLASSIFICATIONS),
         ] {
             assert_eq!(filter[name]["enum"], serde_json::json!(known));
+        }
+        let result = schema["$defs"]["shadow.report.result"].to_string();
+        for counter in COUNTS {
+            assert!(result.contains(&format!("\"{counter}\":")), "{counter}");
         }
         let facts = schema["$defs"]["fact_observation"]["oneOf"].as_array();
         let facts = facts.unwrap().iter();

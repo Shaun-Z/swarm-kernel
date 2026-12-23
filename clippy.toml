@@ -9,4 +9,5 @@ allow-indexing-slicing-in-tests = true
 disallowed-methods = [
     { path = "swarm_kernel_core::error::KernelError::corrupt_store", reason = "use Service::damaged, damaged_unnamed, missing or decoded", allow-invalid = true },
     { path = "swarm_kernel_core::traits::StoreError::corrupt", reason = "only a store meets damaged rows; here, use Service::damaged and its siblings", allow-invalid = true },
+    { path = "swarm_kernel_core::traits::StoreError::missing", reason = "only a store meets missing rows; here, use Service::missing", allow-invalid = true },
 ]
