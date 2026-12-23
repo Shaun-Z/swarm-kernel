@@ -2990,6 +2990,285 @@ mod tests {
         }
     }
 
+    type Requests = Vec<(&'static str, &'static str, Value)>;
+
+    /// The requests that answered `corrupt_store` without a mark and without a log line. For
+    /// each damage the requests run one after the other until one meets it,
+    /// each time from another start, so that every request is the first one for some.
+    fn silent(damages: &[String], begin: fn() -> H, requests: fn(&H) -> Requests) -> Vec<String> {
+        let met = AtomicUsize::new(0);
+        let failed = sweep(damages, |sql| {
+            let mut h = begin();
+            raw(&h).execute(sql, []).unwrap();
+            let requests = requests(&h);
+            let first = damages.iter().position(|d| d == sql).unwrap();
+            for n in 0..requests.len() {
+                let (who, method, p) = &requests[(first + n) % requests.len()];
+                approve(&mut h, method, p, n);
+                let c = caller_of(&h, who, true);
+                let (raw, notes, _) = answer(&mut h, &c, method, p);
+                let marked = !h.service.is_served(&BAD.parse().unwrap());
+                if !raw.contains("corrupt_store") && notes.is_empty() && !marked {
+                    continue;
+                }
+                met.fetch_add(1, Ordering::Relaxed);
+                assert!(h.service.is_served(&GOOD.parse().unwrap()), "{sql}");
+                if notes.is_empty() {
+                    return Err(format!("{sql}: {who} {method}: marked {marked}"));
+                }
+                return Ok(());
+            }
+            Ok(())
+        });
+        assert!(met.into_inner() > 5);
+        failed
+    }
+
+    /// The columns that another row finds this one by: changed, the row is a missing one,
+    /// which marks nothing (SPEC §15.11).
+    const KEYS: [&str; 6] = [
+        "messages SET swarm",
+        "messages SET node",
+        "messages SET seq",
+        "swarm_authority SET swarm_id",
+        "handback_items SET handback_id",
+        "handback_items SET part",
+    ];
+
+    /// Whoever answers `corrupt_store` says whose the damage is.
+    fn never_silent(
+        tables: &[(&str, &str)],
+        begin: fn() -> H,
+        requests: fn(&H) -> Requests,
+        part: impl Fn(usize) -> bool,
+    ) {
+        let mut damages = every_damage(&begin(), tables, &VALUES);
+        damages.retain(|d| !d.contains("SET token_hash"));
+        let mut n = 0_usize;
+        damages.retain(|_| {
+            n = n.saturating_add(1);
+            part(n)
+        });
+        let mut failed = silent(&damages, begin, requests);
+        failed.retain(|f| {
+            !KEYS
+                .iter()
+                .any(|k| f.starts_with(&format!("UPDATE {k} = ")))
+        });
+        assert!(failed.is_empty(), "{}: {failed:#?}", failed.len());
+    }
+
+    fn every_method(h: &H) -> Requests {
+        by_id(&Ids::of_bad(h), BAD)
+    }
+
+    fn no_damage_is_answered_in_silence(part: usize) {
+        let mut tables = TABLES.to_vec();
+        tables.extend([
+            ("policies", "swarm_id"),
+            ("swarms", "swarm_id"),
+            ("grants", "swarm_id"),
+            ("driver_attachments", "swarm_id"),
+        ]);
+        never_silent(&tables, harness, every_method, |n| n % 2 == part);
+    }
+
+    #[test]
+    fn no_damage_is_answered_in_silence_0() {
+        no_damage_is_answered_in_silence(0);
+    }
+
+    #[test]
+    fn no_damage_is_answered_in_silence_1() {
+        no_damage_is_answered_in_silence(1);
+    }
+
+    #[test]
+    fn no_damage_of_a_drain_is_answered_in_silence() {
+        let tables = [SWITCH[0], SWITCH[1], ("switch_manifest", "transition_id")];
+        never_silent(&tables, to_native, every_method, |_| true);
+    }
+
+    #[test]
+    fn no_damage_of_an_upgrade_is_answered_in_silence() {
+        let tables = [
+            SWITCH[0],
+            SWITCH[1],
+            ("switch_settlements", "transition_id"),
+        ];
+        never_silent(&tables, to_kernel, every_method, |_| true);
+    }
+
+    #[test]
+    fn no_damage_of_a_hand_back_is_answered_in_silence() {
+        let tables = [
+            SWITCH[0],
+            SWITCH[1],
+            ("handbacks", "swarm_id"),
+            ("handback_items", "handback_id"),
+        ];
+        never_silent(&tables, handed_back, every_method, |_| true);
+    }
+
+    /// `BAD` is `native`, and its open window has recorded a send, a spawn and two facts.
+    fn compared() -> H {
+        let h = harness();
+        raw(&h)
+            .execute_batch(
+                "UPDATE swarm_authority SET authority = 'native', native_mode = 'shadow',
+                     mode_revision = 0;
+                 DELETE FROM shadow_attempts; DELETE FROM shadow_windows;",
+            )
+            .unwrap();
+        let mut h = h.restart().unwrap();
+        let open = json!({"swarm_id": BAD, "observer": WATCHER, "operation_id": "open",
+            "policy_revision": 1, "control_revision": 1, "mode_revision": 0,
+            "trust": {"host": "sandboxed", "operator_approved_baseline": true,
+                "members_sandboxed": true}});
+        let r = call(&mut h, "operator", "shadow.window.open", &open);
+        let window = ok(&r)["window_id"].as_str().unwrap().to_owned();
+        let grants = json!([{"capability": "team.message", "scope": "*"}]);
+        let items = json!([
+            fact(1, "alice"),
+            fact(2, "lead"),
+            stage(3, "a", "capped_send", "submit", &json!({})),
+            stage(
+                4,
+                "b",
+                "spawn",
+                "submit",
+                &json!({"parent_member_id": "lead",
+                "provider": "codex", "requested_grants": grants, "proposal_ref": "p",
+                "new_member_id": "m1"})
+            ),
+        ]);
+        let p = json!({"window_id": window, "observations": items});
+        let r = ok(&call(&mut h, "observer", "shadow.submit", &p)).to_string();
+        assert_eq!(r.matches("recorded").count(), 4, "{r}");
+        let p = json!({"window_id": window, "gap_id": "g", "reason": "restart", "count": 1,
+            "from": NOW, "to": NOW});
+        ok(&call(&mut h, "observer", "shadow.gap", &p));
+        let db = raw(&h);
+        for (table, _) in COMPARED {
+            let sql = format!("UPDATE {table} SET window_id = ?1 WHERE window_id = ?2");
+            db.execute(&sql, [&id("win", BAD, 1), &window]).unwrap();
+        }
+        // A count for one code.
+        let sql = "INSERT INTO shadow_aggregates VALUES (?1, 'spawn', 'submit', 'code', 'c', 1)";
+        db.execute(sql, [id("win", BAD, 1)]).unwrap();
+        h.restart().unwrap()
+    }
+
+    const COMPARED: [(&str, &str); 7] = [
+        ("shadow_windows", "swarm_id"),
+        ("shadow_observations", "window_id"),
+        ("shadow_attempts", "window_id"),
+        ("shadow_captures", "window_id"),
+        ("shadow_lineage", "window_id"),
+        ("shadow_gaps", "window_id"),
+        ("shadow_aggregates", "window_id"),
+    ];
+
+    fn observation(n: u64, more: &Value) -> Value {
+        let mut o = json!({"observation_id": format!("o{n}"), "observed_at": NOW,
+            "capture": {"run_id": "r", "ordinal": n}});
+        let more = more.as_object().unwrap().clone();
+        o.as_object_mut().unwrap().extend(more);
+        o
+    }
+
+    fn fact(n: u64, member: &str) -> Value {
+        observation(
+            n,
+            &json!({"kind": "fact", "fact": "session_bound", "data": {"member_id": member,
+                "agent_ref": format!("ag-{member}"), "provider": "codex", "generation": 1}}),
+        )
+    }
+
+    fn stage(n: u64, attempt: &str, operation: &str, stage: &str, data: &Value) -> Value {
+        observation(
+            n,
+            &json!({"kind": "stage", "attempt_id": attempt, "operation": operation,
+                "stage": stage, "policy_revision": 1, "native": {"outcome": "allow"},
+                "data": data}),
+        )
+    }
+
+    fn comparisons(_: &H) -> Requests {
+        let of = json!({"swarm_id": BAD, "window_id": id("win", BAD, 1)});
+        let passed = json!({"live_sender": "passed", "grants": "passed", "ancestry": "passed",
+            "project": "passed", "workspace": "passed"});
+        let send = json!({"from_member_id": "lead", "to_member_id": "alice",
+            "target_count": "one", "thread_id": "t", "body_bytes": 1, "summary_bytes": 1,
+            "checks": passed, "label_routing": true, "sender_binding": "matched",
+            "recipient_binding": "matched", "recipient_occupancy": "idle",
+            "recipient_reserved": false});
+        let items = json!([stage(9, "c", "direct_send", "submit", &send)]);
+        let submit = json!({"window_id": of["window_id"], "observations": items});
+        vec![
+            ("operator", "shadow.report", of.clone()),
+            ("operator", "shadow.stages", of),
+            ("operator", "shadow.windows", json!({"swarm_id": BAD})),
+            ("observer", "shadow.submit", submit),
+        ]
+    }
+
+    /// Facts of the window that cannot be read refuse the submission that needs them.
+    #[test]
+    fn a_submission_marks_what_it_is_compared_with() {
+        for damage in ["", "body = x'7b'", "body = x'5b5d'", "observed_at = -1"] {
+            let mut h = compared();
+            if !damage.is_empty() {
+                let sql = format!("UPDATE shadow_observations SET {damage} WHERE kind = 'fact'");
+                assert_eq!(raw(&h).execute(&sql, []).unwrap(), 2);
+            }
+            let (who, method, p) = comparisons(&h).pop().unwrap();
+            let before = shadow_rows(&h, BAD);
+            let c = caller_of(&h, who, true);
+            let (raw, notes, _) = answer(&mut h, &c, method, &p);
+            let sound = damage.is_empty();
+            assert_eq!(raw.contains("\"recorded\""), sound, "{damage}: {raw}");
+            assert_eq!(raw.contains("corrupt_store"), !sound, "{damage}: {raw}");
+            assert_eq!(notes.len(), usize::from(!sound), "{damage}: {notes:?}");
+            assert_eq!(h.service.is_served(&BAD.parse().unwrap()), sound);
+            assert_eq!(shadow_rows(&h, BAD) == before, !sound, "{damage}");
+        }
+    }
+
+    /// The numbers that the writes of every Swarm take: whoever needs one gets
+    /// `corrupt_store`, one line says so, and no Swarm is marked. Reads go on.
+    #[test]
+    fn a_damaged_counter_marks_no_swarm() {
+        for value in ["-1", "9223372036854775807"] {
+            let mut h = harness();
+            copy(&raw(&h), "seqs");
+            let sql = format!("UPDATE counters SET value = {value}");
+            assert!(raw(&h).execute(&sql, []).unwrap() > 0);
+            let mut lines = Vec::new();
+            for swarm in [BAD, GOOD, BAD] {
+                let p = json!({"swarm_id": swarm, "to": "lead", "thread_id": "t",
+                    "summary": "s", "body": "b", "idempotency_key": "new",
+                    "from": {"session_id": session(swarm, "alice"), "epoch": 1}});
+                let c = caller_of(&h, "driver", true);
+                let (raw, notes, _) = answer(&mut h, &c, "message.send", &p);
+                assert!(raw.contains("corrupt_store"), "{value}: {raw}");
+                lines.extend(notes);
+            }
+            let line = "the stored counter rows cannot be read; no swarm is marked for it";
+            assert_eq!(lines, [line], "{value}");
+            for swarm in [BAD, GOOD] {
+                assert!(h.service.is_served(&swarm.parse().unwrap()), "{value}");
+                let status = json!({"swarm_id": swarm});
+                ok(&call(&mut h, "operator", "swarm.status", &status));
+            }
+        }
+    }
+
+    #[test]
+    fn no_damage_of_a_comparison_is_answered_in_silence() {
+        never_silent(&COMPARED, compared, comparisons, |_| true);
+    }
+
     /// The end of carol's wait in each Swarm.
     fn wait_ends(h: &H) -> Vec<(String, i64)> {
         let db = raw(h);
