@@ -8745,6 +8745,226 @@ mod tests {
 
     /// What the damaged Swarm itself and its members may still do (SPEC §15.11): a broken
     /// value never gives anybody a power that the sound ledger refuses.
+    /// Names whose earlier holder has a session that the native host got back (SPEC §14.9),
+    /// on sound ledgers. A later holder that never bound has no session, so its end touches
+    /// none and archives none: the agent may be somebody else's by now.
+    mod handed_back {
+        use super::gains::{begin_switch, caller, done, number, plain, who};
+        use super::*;
+        use swarm_kernel_server::OfflineRequest;
+
+        fn attach(h: &mut H, operation: &str) {
+            let d = caller(h, "driver");
+            let p = json!({"swarm_id": BAD, "worker_generation": 9, "binding_kinds": ["paseo"],
+                "operation_id": operation});
+            done(h, &d, "driver.attach", &p);
+        }
+
+        fn spawn(h: &mut H, operation: &str, name: &str, parent: &Value) {
+            let d = caller(h, "driver");
+            let p = json!({"swarm_id": BAD, "operation_id": operation, "parent": parent,
+                "member_id": name, "grants": [], "request_digest": digest("aa"),
+                "launch_digest": digest("bb"), "prompt_digest": digest("cc"),
+                "replay_key": operation, "provider": "codex"});
+            assert_eq!(done(h, &d, "member.spawn", &p)["outcome"], "admitted");
+        }
+
+        fn intents(h: &mut H) -> Vec<Value> {
+            let d = caller(h, "driver");
+            let r = done(h, &d, "driver.intents", &json!({"swarm_id": BAD}));
+            r["intents"].as_array().unwrap().clone()
+        }
+
+        /// `x` works for a while with the agent `agent-1`.
+        fn worked() -> H {
+            let mut h = plain();
+            attach(&mut h, "attach-1");
+            spawn(&mut h, "first", "x", &who(1, 1));
+            for i in intents(&mut h) {
+                let d = caller(&h, "driver");
+                let p = json!({"swarm_id": BAD, "operation_id": "bind", "member_id": "x",
+                    "intent_id": i["intent_id"],
+                    "binding": {"kind": "paseo", "agent_id": "agent-1"}});
+                done(&mut h, &d, "session.bind", &p);
+            }
+            h
+        }
+
+        fn hand_back(h: &mut H) {
+            let o = caller(h, "operator");
+            let now = done(h, &o, "swarm.mode.get", &json!({"swarm_id": BAD}));
+            let p = json!({"swarm_id": BAD, "operation_id": "offline", "native_mode": "off",
+                "expected_mode_revision": now["record"]["mode_revision"],
+                "expected_policy_revision": now["policy_revision"],
+                "expected_lineage_revision": now["lineage_revision"],
+                "expected_placement_revision": now["record"]["placement_revision"],
+                "expected_driver_epoch": now["record"]["driver_epoch"]});
+            let request = OfflineRequest {
+                operator: OP.parse().unwrap(),
+                params: serde_json::from_value(p).unwrap(),
+                request_digest: [1; 32],
+            };
+            h.service.offline_downgrade(&request, 1).unwrap();
+        }
+
+        /// A policy with `add` and without `out`.
+        fn policy(h: &mut H, operation: &str, add: Option<Value>, out: &str) {
+            let o = caller(h, "operator");
+            let now = done(h, &o, "policy.get", &json!({"swarm_id": BAD}));
+            let mut policy = now["policy"].clone();
+            let members = policy["members"].as_array_mut().unwrap();
+            members.retain(|m| m["member_id"] != out);
+            members.extend(add);
+            let mut p = json!({"swarm_id": BAD, "expected_revision": now["revision"],
+                "digest": digest("dd"), "policy": policy, "operation_id": operation});
+            let mode = done(h, &o, "swarm.mode.get", &json!({"swarm_id": BAD}));
+            if mode["record"]["authority"] == "kernel" {
+                assert_eq!(out, "dora");
+                p["plan"] = json!([{"action": "archive", "member_id": out,
+                    "replay_key": operation, "expected_session": who(5, 1)}]);
+            }
+            approve(h, "policy.commit", &p, number(operation));
+            done(h, &o, "policy.commit", &p);
+        }
+
+        fn stored(h: &mut H) -> PolicyWire {
+            let o = caller(h, "operator");
+            let now = done(h, &o, "policy.get", &json!({"swarm_id": BAD}));
+            serde_json::from_value(now["policy"].clone()).unwrap()
+        }
+
+        /// The switch back to `kernel`; `resulting` is the policy without the imported.
+        fn take_over(h: &mut H, resulting: &PolicyWire, import: &Value, bindings: &Value) {
+            use swarm_kernel_proto::authority::manifest_digest;
+            let o = caller(h, "operator");
+            let none = manifest_digest(std::iter::empty::<(&str, SettlementKind)>()).unwrap();
+            let t = begin_switch(
+                h,
+                "take-over",
+                &json!({"to": "kernel", "manifest_digest": none.as_str(), "manifest_count": 0,
+                    "placement": {"project_ref": "p", "workspace_ref": "w"},
+                    "import": import, "parentless_generated": [],
+                    "resulting_policy_digest": resulting.digest().unwrap().as_str(),
+                    "confirmed_differences": [], "drivers": [DRV], "last_native_seq": 0}),
+            );
+            let p = json!({"operation_id": "commit", "transition_id": t, "bindings": bindings});
+            done(h, &o, "swarm.mode.commit", &p);
+            attach(h, "attach-2");
+        }
+
+        /// `dora` as a member that may spawn; `x` and `bob` are her children.
+        fn parent() -> Value {
+            json!({"member_id": "dora", "role_id": "boss", "provider": "codex"})
+        }
+
+        /// The native host gives the agent of `x` to the configured member `y`, and `x` is
+        /// spawned again.
+        fn agent_of_another() -> H {
+            let mut h = worked();
+            hand_back(&mut h);
+            policy(&mut h, "parent", Some(parent()), "dora");
+            let y = json!({"member_id": "y", "role_id": "boss", "provider": "codex"});
+            policy(&mut h, "with-y", Some(y), "");
+            let resulting = stored(&mut h);
+            let y = json!([{"member_id": "y", "driver_id": DRV,
+                "binding": {"kind": "paseo", "agent_id": "agent-1"}}]);
+            take_over(&mut h, &resulting, &json!([]), &y);
+            spawn(&mut h, "second", "x", &who(5, 1));
+            h
+        }
+
+        /// `x` is imported without a binding.
+        fn imported() -> H {
+            let mut h = worked();
+            hand_back(&mut h);
+            policy(&mut h, "parent", Some(parent()), "dora");
+            let resulting = stored(&mut h);
+            let x = json!({"member_id": "x", "role_id": "worker", "provider": "codex",
+                "parent_member_id": "dora"});
+            policy(&mut h, "with-x", Some(x), "");
+            take_over(&mut h, &resulting, &json!(["x"]), &json!([]));
+            h
+        }
+
+        /// The configured `bob` leaves the policy on the native Swarm, and another `bob` is
+        /// spawned later.
+        fn configured() -> H {
+            let mut h = plain();
+            attach(&mut h, "attach-1");
+            hand_back(&mut h);
+            policy(&mut h, "parent", Some(parent()), "dora");
+            policy(&mut h, "without-bob", None, "bob");
+            let resulting = stored(&mut h);
+            take_over(&mut h, &resulting, &json!([]), &json!([]));
+            spawn(&mut h, "second", "bob", &who(5, 1));
+            h
+        }
+
+        fn sessions(h: &H) -> Vec<String> {
+            let db = raw(h);
+            let mut stmt = db
+                .prepare(
+                    "SELECT member || ' ' || session_id || ' ' || coalesce(ended_at, '-')
+                     FROM sessions WHERE swarm_id = ?1 AND member IN ('x', 'y', 'bob')
+                     ORDER BY 1",
+                )
+                .unwrap();
+            let rows = stmt.query_map([BAD], |r| r.get(0)).unwrap();
+            rows.map(Result::unwrap).collect()
+        }
+
+        #[test]
+        fn a_member_that_never_bound_ends_no_session_of_its_name() {
+            type World = fn() -> H;
+            let worlds: [(&str, World); 3] = [
+                ("x", agent_of_another),
+                ("x", imported),
+                ("bob", configured),
+            ];
+            for (n, (name, world)) in worlds.into_iter().enumerate() {
+                for how in ["deadline", "one", "remove", "stop_all", "parent"] {
+                    let mut h = world();
+                    let before = sessions(&h);
+                    let open = before.iter().filter(|s| s.ends_with(" -")).count();
+                    assert_eq!(open, [3, 2, 1][n], "{before:?}");
+                    let mut p = json!({"swarm_id": BAD, "operation_id": "end", "scope": how});
+                    if how != "stop_all" {
+                        p["target_member_id"] = json!(name);
+                    }
+                    if how == "deadline" {
+                        h.clock.advance(16 * 60_000);
+                        h.tick().unwrap();
+                    } else if how == "parent" {
+                        policy(&mut h, "without-parent", None, "dora");
+                    } else if how == "one" {
+                        p["actor"] = who(5, 1);
+                        let d = caller(&h, "driver");
+                        done(&mut h, &d, "member.terminate", &p);
+                    } else {
+                        let o = caller(&h, "operator");
+                        done(&mut h, &o, "member.terminate", &p);
+                    }
+                    let state: i64 = raw(&h)
+                        .query_row(
+                            "SELECT count(*) FROM lineage
+                             WHERE swarm_id = ?1 AND member_id = ?2 AND state = 'admitted'",
+                            [BAD, name],
+                            |r| r.get(0),
+                        )
+                        .unwrap();
+                    assert_eq!(state, 0, "{n} {how}: the member is over");
+                    assert_eq!(sessions(&h), before, "{n} {how}");
+                    let kinds: Vec<_> = intents(&mut h)
+                        .iter()
+                        .filter(|i| i["kind"] == "archive" && i["member_id"] == name)
+                        .cloned()
+                        .collect();
+                    assert!(kinds.is_empty(), "{n} {how}: {kinds:?}");
+                }
+            }
+        }
+    }
+
     mod gains {
         use super::*;
         use std::collections::{BTreeMap, BTreeSet};

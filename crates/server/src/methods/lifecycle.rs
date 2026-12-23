@@ -1083,9 +1083,15 @@ impl<S: Store> Service<S> {
             // End the generation's current session in this write (Lead #224 B2): its
             // bound deliveries strand here, and no later member with this ID inherits
             // it. Its binding stays readable, so the archive below still goes to the
-            // owner. Then archive it, unless an archive of it is already open. An epoch that
-            // the generation does not cover is damage: the session ends all the same.
-            if let Some(session) = sessions.iter().find(|s| s.member == *id) {
+            // owner. Then archive it, unless an archive of it is already open. The
+            // current session of an active generation is its own, so an epoch that it does
+            // not cover is damage, and the session ends all the same. An admitted generation
+            // never bound: what is found under its name is the session of an earlier holder,
+            // which the native host may have had since a hand-back (SPEC §14.9).
+            let own = |s: &&SessionRecord| {
+                s.member == *id && (members.owns(s) || m.state == LineageState::Active)
+            };
+            if let Some(session) = sessions.iter().find(own) {
                 self.end_session(write, session, SessionEndReason::Terminated, None, &mut seq)?;
                 let pin = pin(session);
                 // Nothing native exists behind a pull-only session (§15.4).
