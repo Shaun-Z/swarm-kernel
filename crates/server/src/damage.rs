@@ -6,6 +6,13 @@
 //! What only removes power stays allowed in a marked Swarm: `session.credential.revoke`,
 //! `session.end`, `member.terminate` with the scopes `stop_all` and `remove`, the expiry
 //! of credentials and the closing of their connections.
+//!
+//! This is the one place in `server` that answers `corrupt_store`: whoever meets a
+//! stored value it cannot use says here whose it is ([`Service::damaged`],
+//! [`Service::damaged_unnamed`]) or that a row is absent ([`Service::missing`]).
+//! `clippy.toml` refuses [`KernelError::corrupt_store`] everywhere else.
+
+#![allow(clippy::disallowed_methods)]
 
 use std::cell::RefCell;
 use std::collections::BTreeSet;
@@ -18,7 +25,7 @@ use swarm_kernel_proto::envelope::Params;
 
 use crate::caller::Caller;
 use crate::event::Event;
-use crate::service::{Service, Store};
+use crate::service::{Service, Store, not_found};
 
 /// The damage this process has met.
 #[derive(Debug, Default)]
@@ -30,6 +37,15 @@ pub(crate) struct Damaged {
     /// Rows whose content the service could not decode, since the last
     /// [`Service::contain_damage`]. The store keeps its own list.
     met: RefCell<BTreeSet<Damage>>,
+}
+
+/// A stored value that cannot be used, from a helper that does not know whose it is. It
+/// becomes a [`KernelError`] only through [`Service::decoded`] and its siblings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Unreadable;
+
+pub(crate) fn unreadable<E>(_: E) -> Unreadable {
+    Unreadable
 }
 
 /// A request that only removes power is served in a marked Swarm too.
@@ -54,6 +70,45 @@ impl<S: Store> Service<S> {
         self.damaged.contains(swarm)
     }
 
+    /// A stored `kind` row of `swarm` is unreadable or contradicts another one: the Swarm
+    /// is marked. A caller without the Swarm gets the answer for a missing row instead,
+    /// and nothing is marked or logged: what a stranger asks for never stops a Swarm.
+    pub(crate) fn damaged(&self, swarm: &SwarmId, kind: &'static str) -> KernelError {
+        if self.store.conceals(swarm) {
+            return not_found();
+        }
+        self.met(Whose::Swarm(*swarm), kind)
+    }
+
+    /// As [`Self::damaged`] for a row that belongs to no Swarm: one log line, no mark.
+    pub(crate) fn damaged_unnamed(&self, kind: &'static str) -> KernelError {
+        self.met(Whose::Nobody, kind)
+    }
+
+    /// A stored row needs a `kind` row that is absent. Nothing says which of the two is
+    /// wrong, or that anything else of the Swarm is: the request fails, no mark.
+    pub(crate) fn missing(&self, _kind: &'static str) -> KernelError {
+        KernelError::corrupt_store()
+    }
+
+    fn met(&self, whose: Whose, kind: &'static str) -> KernelError {
+        self.damaged.met.borrow_mut().insert(Damage { whose, kind });
+        KernelError::corrupt_store()
+    }
+
+    /// `corrupt_store` for damage that was recorded before.
+    pub(crate) fn already_met(&self) -> KernelError {
+        KernelError::corrupt_store()
+    }
+
+    /// `corrupt_store` when damage of `swarm` was met before.
+    pub(crate) fn served(&self, swarm: &SwarmId) -> Result<(), KernelError> {
+        if self.is_damaged(swarm) {
+            return Err(self.already_met());
+        }
+        Ok(())
+    }
+
     /// The decoding of a stored `kind` row of `swarm`: a row that does not decode is
     /// damage of that Swarm. Only for what a stored row holds, never for a missing row
     /// or a value of a request.
@@ -63,13 +118,7 @@ impl<S: Store> Service<S> {
         kind: &'static str,
         row: Result<T, E>,
     ) -> Result<T, KernelError> {
-        row.map_err(|_| {
-            self.damaged.met.borrow_mut().insert(Damage {
-                whose: Whose::Swarm(*swarm),
-                kind,
-            });
-            KernelError::CorruptStore
-        })
+        row.map_err(|_| self.damaged(swarm, kind))
     }
 
     /// Marks the Swarms whose damaged rows were met since the last call, with one log
@@ -143,7 +192,7 @@ impl<S: Store> Service<S> {
     ) -> Result<Option<T>, KernelError> {
         match read {
             Ok(value) => Ok(Some(value)),
-            Err(KernelError::CorruptStore) => {
+            Err(KernelError::CorruptStore(_)) => {
                 self.contain_damage();
                 Ok(None)
             }

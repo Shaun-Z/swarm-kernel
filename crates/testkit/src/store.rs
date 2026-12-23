@@ -494,6 +494,10 @@ impl swarm_kernel_core::traits::DamageStore for MemoryStore {
     }
 
     fn read_as(&mut self, _: Option<swarm_kernel_core::traits::Reader>) {}
+
+    fn conceals(&self, _: &SwarmId) -> bool {
+        false
+    }
 }
 
 impl LedgerStore for MemoryStore {

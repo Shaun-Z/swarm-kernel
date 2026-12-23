@@ -30,6 +30,7 @@ use swarm_kernel_proto::wire::{
 
 use super::Outcome;
 use super::domain::session_domain;
+use super::intents::session_kind;
 use super::lifecycle::refused;
 use crate::caller::Caller;
 use crate::content::record;
@@ -95,18 +96,20 @@ struct SwarmView {
     /// The kinds the caller's attachment declared, on a `kernel` Swarm (SPEC §15.4);
     /// `None` where no attachment applies.
     declared: Option<Vec<BindingKind>>,
+    /// The binding kind of each of `sessions`.
+    kinds: BTreeMap<SessionId, BindingKind>,
 }
 
 impl SwarmView {
     /// Whether the caller's attachment declares `session`'s binding kind (SPEC
     /// §15.4): a session of an undeclared kind waits as if its owner were detached.
-    /// An unreadable binding is never leased.
     fn declares(&self, session: &SessionRecord) -> bool {
-        let Some(kinds) = &self.declared else {
+        let Some(declared) = &self.declared else {
             return true;
         };
-        serde_json::from_slice::<DriverBinding>(&session.binding)
-            .is_ok_and(|b| kinds.contains(&b.kind))
+        self.kinds
+            .get(&session.session_id)
+            .is_some_and(|kind| declared.contains(kind))
     }
 
     /// Eligible FIFO heads (indexes into `pending`) grouped by recipient.
@@ -268,7 +271,10 @@ impl<S: Store> Service<S> {
             used = used.saturating_add(size);
             // The lease records its deduplication domain (SPEC §15.9).
             let domain = DeliveryDomain {
-                domain: Some(session_domain(&g.session)?.ok_or(KernelError::Internal)?),
+                domain: Some(
+                    self.decoded(&g.session.swarm, "session", session_domain(&g.session))?
+                        .ok_or(KernelError::Internal)?,
+                ),
                 session: Some(LeaseSession {
                     session_id: g.session.session_id,
                     epoch: g.session.epoch.get(),
@@ -393,7 +399,7 @@ impl<S: Store> Service<S> {
         let stored = self
             .store
             .message(&delivery.message_id)?
-            .ok_or(KernelError::CorruptStore)?;
+            .ok_or_else(|| self.missing("message"))?;
         let (mut message, _) = self.decoded(&session.swarm, "message", record(&stored))?;
         message.delivery.state = StateWire::from(next.state);
         message.delivery.outcome_unknown = next.outcome_unknown;
@@ -495,8 +501,8 @@ impl<S: Store> Service<S> {
             // `kernel` Swarm in a lower session or from an unattached connection,
             // never a managed `native` one, and nothing from an unreadable record.
             let access = self.driver_access(caller, &swarm, true);
-            if let DriverAccess::Refused(r) = access {
-                if r == DriverRefusal::Corrupt {
+            if let DriverAccess::Refused(r) = &access {
+                if matches!(r, DriverRefusal::Unread(_)) {
                     self.notes.push(format!(
                         "swarm {swarm}: authority record unreadable; not leased"
                     ));
@@ -579,7 +585,7 @@ impl<S: Store> Service<S> {
                         lost.push(w);
                     }
                     Ok(None) => return Err(KernelError::Internal),
-                    Err(KernelError::CorruptStore) => return Ok(Some(d.message_id.swarm)),
+                    Err(KernelError::CorruptStore(_)) => return Ok(Some(d.message_id.swarm)),
                     Err(e) => return Err(e),
                 }
                 continue;
@@ -604,7 +610,7 @@ impl<S: Store> Service<S> {
             if !may_lease_delivery(d.status, &d.domain, &target) {
                 let w = match self.strand_write(&d, self.wall_now(), "lease") {
                     Ok(w) => w,
-                    Err(KernelError::CorruptStore) => return Ok(Some(swarm)),
+                    Err(KernelError::CorruptStore(_)) => return Ok(Some(swarm)),
                     Err(e) => return Err(e),
                 };
                 if let Some(v) = views.get_mut(vi) {
@@ -621,7 +627,7 @@ impl<S: Store> Service<S> {
             // its pair's later messages stay behind it (FIFO, SPEC §7, f416c6e).
             let size = match self.lease_size(caller, &d, &session) {
                 Ok(size) => size,
-                Err(KernelError::CorruptStore) => return Ok(Some(swarm)),
+                Err(KernelError::CorruptStore(_)) => return Ok(Some(swarm)),
                 Err(e) => return Err(e),
             };
             if size.saturating_add(RESPONSE_OVERHEAD) > self.config.max_frame {
@@ -728,6 +734,11 @@ impl<S: Store> Service<S> {
             }
         }
         let sessions: Vec<SessionRecord> = by_id.into_values().collect();
+        let mut kinds = BTreeMap::new();
+        for s in &sessions {
+            let kind = self.decoded(&swarm, "session", session_kind(s))?;
+            kinds.insert(s.session_id, kind);
+        }
         let mut occupied: BTreeSet<SessionId> = sessions
             .iter()
             .filter(|s| {
@@ -824,6 +835,7 @@ impl<S: Store> Service<S> {
             skipped,
             outages,
             declared: None,
+            kinds,
         }))
     }
 
@@ -965,7 +977,7 @@ impl<S: Store> Service<S> {
         for e in entries {
             let current = match self.reportable(caller, &e.session) {
                 // The session's Swarm is damaged: it is served to nobody.
-                Err(KernelError::CorruptStore) => None,
+                Err(KernelError::CorruptStore(_)) => None,
                 current => current?,
             };
             match current {
@@ -1070,7 +1082,7 @@ impl<S: Store> Service<S> {
                         d
                     }
                     // Entries for a damaged Swarm are ignored too (SPEC §15.11).
-                    Ok(_) | Err(KernelError::NotFound | KernelError::CorruptStore) => continue,
+                    Ok(_) | Err(KernelError::NotFound | KernelError::CorruptStore(_)) => continue,
                     Err(err) => return Err(err),
                 },
             };

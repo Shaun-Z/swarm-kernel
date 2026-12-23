@@ -98,7 +98,7 @@ impl<S: Store> Service<S> {
         let authority = self
             .store
             .authority(swarm)?
-            .ok_or(KernelError::CorruptStore)?;
+            .ok_or_else(|| self.missing("authority"))?;
         let view = AdoptView {
             swarm: record,
             team_title: authority.registration.map(|r| r.team_title),

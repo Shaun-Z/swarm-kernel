@@ -2,6 +2,7 @@
 //! submissions (observer), reports (operator), and the timer passes for missing
 //! stages and retention. Shadow writes never touch delivery state.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 
 use sha2::{Digest, Sha256};
@@ -93,10 +94,6 @@ fn wall(v: Uint53) -> WallMs {
 
 fn encode<T: serde::Serialize>(value: &T) -> Result<Vec<u8>, KernelError> {
     serde_json::to_vec(value).map_err(|_| KernelError::Internal)
-}
-
-fn corrupt<E>(_: E) -> KernelError {
-    KernelError::CorruptStore
 }
 
 fn digest<T: serde::Serialize>(value: &T) -> Result<[u8; 32], KernelError> {
@@ -220,14 +217,32 @@ struct View<'a, S: Store> {
     current: Option<(u64, String)>,
     /// The window's lineage overlay: stored rows, then this submission's.
     lineage: Overlay,
+    /// A stored row of the window was unreadable: the submission is refused.
+    damaged: Cell<bool>,
 }
 
 impl<S: Store> View<'_, S> {
+    /// What a read gave; `None` when it failed. A failed read counts as unknown, except
+    /// that a damaged row also refuses the submission.
+    fn known<T>(&self, read: Result<T, StoreError>) -> Option<T> {
+        if matches!(read, Err(StoreError::Corrupt)) {
+            self.damaged.set(true);
+        }
+        read.ok()
+    }
+
+    /// The payload of a fact; `None` when it is unreadable.
+    fn data<T: serde::de::DeserializeOwned>(&self, f: &FactRow) -> Option<T> {
+        let data = serde_json::from_slice(&f.data);
+        if data.is_err() {
+            self.damaged.set(true);
+        }
+        data.ok()
+    }
+
     fn latest(&self, kind: &str, member: Option<&str>, before: &CapturePoint) -> Option<FactRow> {
         let stored = self
-            .store
-            .latest_fact(&self.window, kind, member, before)
-            .ok()
+            .known(self.store.latest_fact(&self.window, kind, member, before))
             .flatten();
         let pending = self
             .facts
@@ -263,8 +278,7 @@ impl<S: Store> Facts for View<'_, S> {
             }
         };
         if let Some(f) = self.latest("session_bound", Some(member), before)
-            && let Ok(d) =
-                serde_json::from_slice::<swarm_kernel_proto::shadow::FactSessionBoundData>(&f.data)
+            && let Some(d) = self.data::<swarm_kernel_proto::shadow::FactSessionBoundData>(&f)
         {
             consider(f.at, Some(true), Some(d.agent_ref.as_str().to_owned()));
         }
@@ -274,8 +288,7 @@ impl<S: Store> Facts for View<'_, S> {
             }
         }
         if let Some(f) = self.latest("snapshot", None, before)
-            && let Ok(d) =
-                serde_json::from_slice::<swarm_kernel_proto::shadow::FactSnapshotData>(&f.data)
+            && let Some(d) = self.data::<swarm_kernel_proto::shadow::FactSnapshotData>(&f)
         {
             let entry = d
                 .placements
@@ -290,10 +303,7 @@ impl<S: Store> Facts for View<'_, S> {
         let (live, agent_ref) = best.map_or((None, None), |(_, l, a)| (l, a));
         let occupancy = self
             .latest("occupancy", Some(member), before)
-            .and_then(|f| {
-                serde_json::from_slice::<swarm_kernel_proto::shadow::FactOccupancyData>(&f.data)
-                    .ok()
-            });
+            .and_then(|f| self.data::<swarm_kernel_proto::shadow::FactOccupancyData>(&f));
         MemberFacts {
             live,
             agent_ref,
@@ -314,9 +324,7 @@ impl<S: Store> Facts for View<'_, S> {
         let spawn = match self.spawns.get(proposal_ref) {
             Some(at) => Some(at.clone()),
             None => self
-                .store
-                .shadow_proposal(&self.window, proposal_ref)
-                .ok()
+                .known(self.store.shadow_proposal(&self.window, proposal_ref))
                 .flatten(),
         };
         spawn.is_some_and(|at| precedes(&at, before))
@@ -337,10 +345,11 @@ impl<S: Store> Facts for View<'_, S> {
         // Bounded: more members than this cannot be listed, so the stage is then
         // `incomplete` rather than paired on a partial set.
         const LIMIT: usize = 1024;
-        let stored = self
-            .store
-            .fact_members(&self.window, "session_bound", before, LIMIT)
-            .ok()?;
+        let stored =
+            self.known(
+                self.store
+                    .fact_members(&self.window, "session_bound", before, LIMIT),
+            )?;
         if stored.len() >= LIMIT {
             return None;
         }
@@ -352,8 +361,7 @@ impl<S: Store> Facts for View<'_, S> {
                 .filter_map(|f| f.member.clone()),
         );
         if let Some(f) = self.latest("snapshot", None, before) {
-            let d = serde_json::from_slice::<swarm_kernel_proto::shadow::FactSnapshotData>(&f.data)
-                .ok()?;
+            let d: swarm_kernel_proto::shadow::FactSnapshotData = self.data(&f)?;
             members.extend(
                 d.placements
                     .iter()
@@ -373,8 +381,7 @@ impl<S: Store> Facts for View<'_, S> {
 
     fn bound(&self, member: &str, before: &CapturePoint) -> Option<(CapturePoint, String)> {
         let f = self.latest("session_bound", Some(member), before)?;
-        let d = serde_json::from_slice::<swarm_kernel_proto::shadow::FactSessionBoundData>(&f.data)
-            .ok()?;
+        let d: swarm_kernel_proto::shadow::FactSessionBoundData = self.data(&f)?;
         Some((f.at, d.provider.0.as_str().to_owned()))
     }
 
@@ -383,8 +390,7 @@ impl<S: Store> Facts for View<'_, S> {
         // paired against a baseline that may no longer hold.
         self.scope_changes.iter().any(|at| precedes(at, before))
             || self
-                .store
-                .scope_changed_before(&self.window, before)
+                .known(self.store.scope_changed_before(&self.window, before))
                 .unwrap_or(true)
     }
 }
@@ -634,12 +640,12 @@ impl<S: Store> Service<S> {
                 observations: Uint53::try_from(observations).map_err(|_| StoreError::Exhausted)?,
                 gaps: Uint53::try_from(gaps).map_err(|_| StoreError::Exhausted)?,
             })
-            .map_err(|_| StoreError::Corrupt)?;
+            .map_err(|_| StoreError::Exhausted)?;
             let op = OperationRecord {
                 key: key.clone(),
                 params_digest,
                 request_digest,
-                result: serde_json::to_vec(&result).map_err(|_| StoreError::Corrupt)?,
+                result: serde_json::to_vec(&result).map_err(|_| StoreError::Exhausted)?,
                 at: now,
                 auth,
             };
@@ -706,10 +712,13 @@ impl<S: Store> Service<S> {
                 .collect();
             return Ok((to_object(&ShadowSubmitResult { results })?, Vec::new()));
         }
-        let policy: Policy = serde_json::from_slice::<PolicyWire>(&window.policy)
-            .map_err(corrupt)?
-            .to_core()
-            .map_err(corrupt)?;
+        let swarm = window.swarm;
+        let policy: PolicyWire = self.decoded(
+            &swarm,
+            "shadow window",
+            serde_json::from_slice(&window.policy),
+        )?;
+        let policy: Policy = self.decoded(&swarm, "shadow window", policy.to_core())?;
         let current = self.store.policy(&window.swarm)?;
         let current_revision = current.as_ref().map_or(0, |c| c.revision);
         let limits = self.config.shadow;
@@ -734,6 +743,7 @@ impl<S: Store> Service<S> {
                 self.store
                     .shadow_lineage(&window.window_id, lineage::LIMIT)?,
             ),
+            damaged: Cell::new(false),
         };
         let mut batch = ShadowBatch::default();
         let mut tally = Tally::default();
@@ -813,13 +823,16 @@ impl<S: Store> Service<S> {
                         let attempt_key = stage.attempt_id.0.as_str().to_owned();
                         let mut attempt = match attempts.remove(&attempt_key) {
                             Some(a) => a,
-                            None => match self
-                                .store
-                                .shadow_attempt(&window.window_id, &attempt_key)?
-                            {
-                                Some(row) => serde_json::from_slice(&row.state).map_err(corrupt)?,
-                                None => Attempt::new(stage.operation),
-                            },
+                            None => {
+                                match self.store.shadow_attempt(&window.window_id, &attempt_key)? {
+                                    Some(row) => self.decoded(
+                                        &swarm,
+                                        "shadow attempt",
+                                        serde_json::from_slice(&row.state),
+                                    )?,
+                                    None => Attempt::new(stage.operation),
+                                }
+                            }
                         };
                         if attempt.operation != stage.operation {
                             attempts.insert(attempt_key, attempt);
@@ -1058,6 +1071,10 @@ impl<S: Store> Service<S> {
                 reason,
             });
         }
+        // Nothing was written yet, and nothing is compared with facts that are damaged.
+        if view.damaged.get() {
+            return Err(self.damaged(&swarm, "shadow fact"));
+        }
         tally.into_batch(&mut batch);
         batch.aliases = aliases;
         if simulated != window.simulated_seq {
@@ -1173,7 +1190,7 @@ impl<S: Store> Service<S> {
         let key = OperationKey {
             principal: PrincipalRef::Operator(w.operator),
             method: Method::ShadowWindowOpen.as_str(),
-            operation_id: OperationId::parse(&w.open_operation).map_err(corrupt)?,
+            operation_id: self.of_window(w, OperationId::parse(&w.open_operation))?,
         };
         Ok(self
             .store
@@ -1182,15 +1199,19 @@ impl<S: Store> Service<S> {
             .map(|a| Str(a.method)))
     }
 
+    /// The decoding of a stored value of the window `w`.
+    fn of_window<T, E>(&self, w: &Window, value: Result<T, E>) -> Result<T, KernelError> {
+        self.decoded(&w.swarm, "shadow window", value)
+    }
+
     fn wire_window(&self, w: &Window, version: Version) -> Result<WireWindow, KernelError> {
         let auth_method = self.window_auth(w, version)?;
         let captures = self.store.shadow_captures(&w.window_id, REPORT_CAPTURES)?;
         let total = self.store.shadow_capture_count(&w.window_id)?;
-        let trust: Trust = serde_json::from_slice(&w.trust).map_err(corrupt)?;
+        let trust: Trust = self.of_window(w, serde_json::from_slice(&w.trust))?;
         let key = |s: &str| {
-            swarm_kernel_core::ids::IdempotencyKey::parse(s)
-                .map(Str)
-                .map_err(corrupt)
+            let key = swarm_kernel_core::ids::IdempotencyKey::parse(s).map(Str);
+            self.of_window(w, key)
         };
         Ok(WireWindow {
             window_id: Str(w.window_id),
@@ -1200,7 +1221,7 @@ impl<S: Store> Service<S> {
             control_revision: uint53(w.control_revision)?,
             mode_revision: uint53(w.mode_revision)?,
             trust,
-            comparator_version: ComparatorVersion::new(&w.comparator_version).map_err(corrupt)?,
+            comparator_version: self.of_window(w, ComparatorVersion::new(&w.comparator_version))?,
             baseline_trusted: w.baseline_trusted,
             control_rollback: w.control_rollback,
             observer: Str(w.observer),
@@ -1212,8 +1233,8 @@ impl<S: Store> Service<S> {
                 .as_ref()
                 .map(|s| {
                     Ok::<_, KernelError>(WireScope {
-                        project_ref: OpaqueRef::new(&s.project_ref).map_err(corrupt)?,
-                        workspace_ref: OpaqueRef::new(&s.workspace_ref).map_err(corrupt)?,
+                        project_ref: self.of_window(w, OpaqueRef::new(&s.project_ref))?,
+                        workspace_ref: self.of_window(w, OpaqueRef::new(&s.workspace_ref))?,
                     })
                 })
                 .transpose()?,
@@ -1275,7 +1296,9 @@ impl<S: Store> Service<S> {
                     if k.code.is_empty() {
                         let e = plain.entry(k.counter.as_str()).or_insert(0);
                         *e = e.saturating_add(*n);
-                    } else if let Ok(code) = swarm_kernel_proto::shadow::Code::new(&k.code) {
+                    } else {
+                        let code = swarm_kernel_proto::shadow::Code::new(&k.code);
+                        let code = self.decoded(&swarm, "shadow count", code)?;
                         let prev = by_code.get(&code).map_or(0, |v| v.get());
                         if by_code.len() >= REPORT_CODES && !by_code.contains_key(&code) {
                             codes_truncated = true;
@@ -1327,7 +1350,11 @@ impl<S: Store> Service<S> {
                     } else {
                         GapSource::Kernel
                     },
-                    reason: swarm_kernel_proto::shadow::Code::new(&g.reason).map_err(corrupt)?,
+                    reason: self.decoded(
+                        &swarm,
+                        "shadow gap",
+                        swarm_kernel_proto::shadow::Code::new(&g.reason),
+                    )?,
                     count: uint53(g.count)?,
                     from: uint53(g.from.0)?,
                     to: uint53(g.to.0)?,
@@ -1459,7 +1486,11 @@ impl<S: Store> Service<S> {
                 break;
             }
             used = used.saturating_add(size);
-            let record: StageRecord = serde_json::from_slice(&row.record).map_err(corrupt)?;
+            let record: StageRecord = self.decoded(
+                &swarm,
+                "shadow observation",
+                serde_json::from_slice(&row.record),
+            )?;
             stages.push(record);
             last = Some(row.seq);
         }
@@ -1493,7 +1524,7 @@ impl<S: Store> Service<S> {
                 let Ok(mut attempt) = serde_json::from_slice::<Attempt>(&row.state) else {
                     // Its Swarm is marked, so the row is not read again.
                     if let Ok(Some(w)) = self.store.shadow_window(&row.window_id) {
-                        let _ = self.decoded::<(), _>(&w.swarm, "shadow attempt", Err(()));
+                        let _ = self.damaged(&w.swarm, "shadow attempt");
                     }
                     continue;
                 };

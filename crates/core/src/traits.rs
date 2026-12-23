@@ -242,6 +242,10 @@ pub trait DamageStore {
     /// the read finds nothing and records no damage (SPEC §15.11). Sound rows are read
     /// as always, so a forgotten reader refuses and never gives access.
     fn read_as(&mut self, reader: Option<Reader>);
+
+    /// Whether damage of `swarm` must look like a missing row to the current reader.
+    /// Also when that cannot be read.
+    fn conceals(&self, swarm: &SwarmId) -> bool;
 }
 
 /// The Swarms a request may touch: `scopes`, and the stored grants of `principal`.

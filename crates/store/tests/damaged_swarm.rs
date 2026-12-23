@@ -1391,8 +1391,8 @@ mod tests {
             let before = h.service.store().snapshot_text();
             let adopted = h.service.adopt_check(other, &BAD.parse().unwrap());
             assert_eq!(
-                adopted.map(drop).unwrap_err(),
-                swarm_kernel_core::error::KernelError::CorruptStore,
+                adopted.map(drop).unwrap_err().code(),
+                swarm_kernel_core::error::ErrorCode::CorruptStore,
                 "{who}"
             );
             assert_eq!(h.service.store().snapshot_text(), before, "{who}");

@@ -418,7 +418,10 @@ impl<S: Store> Service<S> {
         if checks.contains(&Some(false)) {
             Err(not_found())
         } else if checks.contains(&None) {
-            Err(KernelError::CorruptStore)
+            Err(key.swarm.map_or_else(
+                || self.damaged_unnamed("session"),
+                |s| self.damaged(&s, "session"),
+            ))
         } else {
             Ok(())
         }
@@ -468,19 +471,18 @@ impl<S: Store> Service<S> {
             "credential",
             c.ceiling.as_deref().map(lineage_grants).transpose(),
         )?;
-        let ceiling_wire = c
-            .ceiling
-            .as_deref()
-            .map(serde_json::from_slice)
-            .transpose()
-            .map_err(|_| KernelError::CorruptStore)?;
+        let ceiling_wire = self.decoded(
+            &c.swarm,
+            "credential",
+            c.ceiling.as_deref().map(serde_json::from_slice).transpose(),
+        )?;
         Ok(Some(OwnCredential {
             credential_id: c.credential_id,
             swarm: c.swarm,
             member: c.member,
             session: SessionRef {
                 session_id: Str(c.session),
-                epoch: Positive::try_from(c.epoch.get()).map_err(|_| KernelError::CorruptStore)?,
+                epoch: Positive::try_from(c.epoch.get()).map_err(|_| KernelError::Internal)?,
             },
             ceiling,
             ceiling_wire,
@@ -530,8 +532,7 @@ impl<S: Store> Service<S> {
             member_id: Str(own.member),
             session: own.session,
             credential_id: Str(own.credential_id),
-            expires_at_ms: Uint53::try_from(own.expires_at.0)
-                .map_err(|_| KernelError::CorruptStore)?,
+            expires_at_ms: Uint53::try_from(own.expires_at.0).map_err(|_| KernelError::Internal)?,
             ceiling: own.ceiling_wire,
             effective,
             as_of: self.as_of(&record, policy_revision, now)?,

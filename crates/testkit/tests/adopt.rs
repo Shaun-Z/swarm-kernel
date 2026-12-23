@@ -11,7 +11,7 @@ mod tests {
     use swarm_kernel_core::authority::{
         Adoption, AuthorityRecord, SwitchStep, SwitchWrite, TransitionPhase,
     };
-    use swarm_kernel_core::error::{KernelError, Reason};
+    use swarm_kernel_core::error::{ErrorCode, KernelError, Reason};
     use swarm_kernel_core::ids::{IntentId, OperationId, OperatorId, SwarmId};
     use swarm_kernel_core::lineage::{IntentState, SettlementReason};
     use swarm_kernel_core::operator::{Attempts, Grant, GrantId, GrantKind};
@@ -390,8 +390,8 @@ mod tests {
         let op = k.operator();
         k.h.service.store_mut().corrupt_authority(&swarm()).unwrap();
         assert_eq!(
-            k.adopt(op, &swarm()).unwrap_err(),
-            KernelError::CorruptStore
+            k.adopt(op, &swarm()).unwrap_err().code(),
+            ErrorCode::CorruptStore
         );
         assert!(k.holders(&swarm()).is_empty());
     }

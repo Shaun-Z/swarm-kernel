@@ -39,6 +39,7 @@ use super::lifecycle::{after, digest_bytes, intent_wire, next_seq, refused, repl
 use super::page::{PageBudget, encoded_len};
 use crate::caller::Caller;
 use crate::cursor;
+use crate::damage::{Unreadable, unreadable};
 use crate::members::Members;
 use crate::service::{Service, Store, audit, invalid, not_found, to_object};
 
@@ -1092,8 +1093,11 @@ impl<S: Store> Service<S> {
                 named(i.expected_session)?.is_some_and(|s| s.owner.is_driver(driver))
             }
             IntentKind::Reset => match named(i.expected_session)? {
-                Some(s) if session_kind(&s)? == intent_kind(i) => s.owner.is_driver(driver),
-                _ => true,
+                Some(s) => {
+                    let kind = self.decoded(&s.swarm, "session", session_kind(&s))?;
+                    kind != intent_kind(i) || s.owner.is_driver(driver)
+                }
+                None => true,
             },
             // The pin (checked above) is the cleanup's whole routing rule.
             _ => true,
@@ -1174,7 +1178,7 @@ impl<S: Store> Service<S> {
                 more = true;
                 break;
             }
-            let wire = intent_wire(row)?;
+            let wire = self.decoded(&swarm, "intent", intent_wire(row))?;
             if !budget.take(encoded_len(&wire)?) {
                 more = true;
                 break;
@@ -1219,7 +1223,7 @@ impl<S: Store> Service<S> {
         // A token-only reset never changes a member's kind (SPEC §15.8): the approved
         // launch's kind must be the expected session's, which a pull-only session
         // (`none`) never is. A kind change goes through a gated plan.
-        if launch.binding_kind != session_kind(&session)? {
+        if launch.binding_kind != self.decoded(&swarm, "session", session_kind(&session))? {
             return Err(refused(Reason::KindChangeGated));
         }
         let intents = self.store.open_intents(&swarm)?;
@@ -1318,7 +1322,7 @@ impl<S: Store> Service<S> {
             spec.expected_session = Some(pin(&session));
             spec.placement = Some(placement.clone());
             // A rebind moves the session's own native object.
-            spec.binding_kind = Some(session_kind(&session)?);
+            spec.binding_kind = Some(self.decoded(&swarm, "session", session_kind(&session))?);
             let intent = self.issue(spec, swarm, seq, now)?;
             seq = seq.checked_add(1).ok_or(KernelError::Internal)?;
             write.intents.push(IntentUpsert {
@@ -1623,7 +1627,9 @@ impl<S: Store> Service<S> {
             PlanAction::Create => Some(named.unwrap_or_else(kind_from_0_3_input)),
             PlanAction::Reset => match named {
                 Some(k) => Some(k),
-                None => session.map(session_kind).transpose()?,
+                None => session
+                    .map(|s| self.decoded(&swarm, "session", session_kind(s)))
+                    .transpose()?,
             },
             PlanAction::Archive => None,
         };
@@ -1713,9 +1719,9 @@ pub(crate) fn effect_domain(i: &Intent) -> Option<EffectDomain> {
 }
 
 /// The kind of a stored session's binding.
-pub(crate) fn session_kind(s: &SessionRecord) -> Result<BindingKind, KernelError> {
+pub(crate) fn session_kind(s: &SessionRecord) -> Result<BindingKind, Unreadable> {
     Ok(serde_json::from_slice::<DriverBinding>(&s.binding)
-        .map_err(|_| KernelError::CorruptStore)?
+        .map_err(unreadable)?
         .kind)
 }
 

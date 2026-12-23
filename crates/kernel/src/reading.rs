@@ -50,9 +50,11 @@ fn refusal(code: &str, text: impl fmt::Display) -> Refusal {
 /// The kernel's codes that the table names; any other error is a failed read.
 fn kernel_refusal(e: &KernelError) -> Refusal {
     match e {
-        KernelError::NotFound | KernelError::Conflict(_) | KernelError::CorruptStore => Refusal {
-            line: downgrade::kernel_err(e),
-        },
+        KernelError::NotFound | KernelError::Conflict(_) | KernelError::CorruptStore(_) => {
+            Refusal {
+                line: downgrade::kernel_err(e),
+            }
+        }
         e => refusal("ledger_unusable", format_args!("the read failed ({e})")),
     }
 }
@@ -184,7 +186,10 @@ mod tests {
         };
         assert_eq!(code(KernelError::NotFound), "not_found");
         assert_eq!(code(KernelError::Conflict("x")), "conflict");
-        assert_eq!(code(KernelError::CorruptStore), "corrupt_store");
+        assert_eq!(
+            code(swarm_kernel_core::traits::StoreError::Corrupt.into()),
+            "corrupt_store"
+        );
         for e in [
             KernelError::Internal,
             KernelError::Busy { retry_after_ms: 1 },

@@ -51,6 +51,7 @@ use super::intents::{archiving, bump, intent_kind, pin, settle, upsert};
 use super::page::{PageBudget, encoded_len};
 use crate::caller::Caller;
 use crate::cursor;
+use crate::damage::{Unreadable, unreadable};
 use crate::event::Event;
 use crate::members::{Members, lineage_grants};
 use crate::methods::driver::RESPONSE_OVERHEAD;
@@ -63,20 +64,24 @@ pub(super) fn refused(reason: Reason) -> KernelError {
     KernelError::Refused(reason)
 }
 
-pub(super) fn corrupt<E>(_: E) -> KernelError {
-    KernelError::CorruptStore
-}
-
 pub(super) fn internal<E>(_: E) -> KernelError {
     KernelError::Internal
 }
 
+/// A number the kernel counts or read before. The store refuses a stored one above the
+/// limit, so this is never damage.
 pub(super) fn uint(value: u64) -> Result<Uint53, KernelError> {
-    Uint53::try_from(value).map_err(corrupt)
+    Uint53::try_from(value).map_err(internal)
 }
 
-pub(super) fn positive(value: u64) -> Result<Positive, KernelError> {
-    Positive::try_from(value).map_err(corrupt)
+/// A number of a stored row on its way to the wire.
+pub(super) fn stored_uint(value: u64) -> Result<Uint53, Unreadable> {
+    Uint53::try_from(value).map_err(unreadable)
+}
+
+/// As [`stored_uint`], for a number that starts at 1.
+pub(super) fn stored_positive(value: u64) -> Result<Positive, Unreadable> {
+    Positive::try_from(value).map_err(unreadable)
 }
 
 pub(super) fn digest_bytes(d: &Digest) -> Result<[u8; 32], KernelError> {
@@ -112,8 +117,8 @@ fn grants_json(grants: &[GrantWire]) -> Result<Vec<u8>, KernelError> {
     canonical::to_vec(&value).map_err(internal)
 }
 
-pub(super) fn grants_wire(json: &[u8]) -> Result<Vec<GrantWire>, KernelError> {
-    serde_json::from_slice(json).map_err(corrupt)
+pub(super) fn grants_wire(json: &[u8]) -> Result<Vec<GrantWire>, Unreadable> {
+    serde_json::from_slice(json).map_err(unreadable)
 }
 
 fn core_grants(grants: &[GrantWire]) -> Result<Vec<Grant>, KernelError> {
@@ -152,27 +157,27 @@ pub(super) fn session_wire(id: SessionId, epoch: u64) -> Result<SessionRef, Kern
 
 /// `proposal_digest` (SPEC §14.6).
 fn proposal_digest(swarm: SwarmId, p: &Proposal) -> Result<[u8; 32], KernelError> {
-    swarm_kernel_proto::lifecycle::proposal_digest(swarm, p).ok_or(KernelError::CorruptStore)
+    swarm_kernel_proto::lifecycle::proposal_digest(swarm, p).ok_or(KernelError::Internal)
 }
 
 // ------------------------------------------------------------------ views
 
-pub(crate) fn lineage_wire(m: &LineageMember) -> Result<LineageMemberWire, KernelError> {
+pub(crate) fn lineage_wire(m: &LineageMember) -> Result<LineageMemberWire, Unreadable> {
     Ok(LineageMemberWire {
         member_id: Str(m.member_id.clone()),
-        generation: positive(m.generation)?,
+        generation: stored_positive(m.generation)?,
         parent_member_id: Str(m.parent.clone()),
         provider: Str(m.pool.clone()),
         grants: m.grants_json.as_deref().map(grants_wire).transpose()?,
         depth: m.depth,
         state: Str(m.state),
         origin_node: Str(m.origin_node),
-        admitted_at_ms: uint(m.admitted_at.0)?,
-        activated_at_ms: m.activated_at.map(|t| uint(t.0)).transpose()?,
+        admitted_at_ms: stored_uint(m.admitted_at.0)?,
+        activated_at_ms: m.activated_at.map(|t| stored_uint(t.0)).transpose()?,
     })
 }
 
-pub(crate) fn proposal_wire(p: &Proposal) -> Result<ProposalWire, KernelError> {
+pub(crate) fn proposal_wire(p: &Proposal) -> Result<ProposalWire, Unreadable> {
     Ok(ProposalWire {
         proposal_id: Str(p.proposal_id),
         parent_member_id: Str(p.parent.clone()),
@@ -187,52 +192,52 @@ pub(crate) fn proposal_wire(p: &Proposal) -> Result<ProposalWire, KernelError> {
         reasons: p.reasons.iter().map(|r| Str(*r)).collect(),
         proposal_digest: Digest::sha256(&p.proposal_digest),
         state: Str(p.state),
-        created_at_ms: uint(p.created_at.0)?,
-        expires_at_ms: uint(p.expires_at.0)?,
-        decided_at_ms: p.decided_at.map(|t| uint(t.0)).transpose()?,
+        created_at_ms: stored_uint(p.created_at.0)?,
+        expires_at_ms: stored_uint(p.expires_at.0)?,
+        decided_at_ms: p.decided_at.map(|t| stored_uint(t.0)).transpose()?,
         decided_by: p.decided_by.map(Str),
         decision_auth_method: p.decision_auth.map(Str),
     })
 }
 
-pub(crate) fn intent_wire(i: &Intent) -> Result<IntentWire, KernelError> {
+pub(crate) fn intent_wire(i: &Intent) -> Result<IntentWire, Unreadable> {
     Ok(IntentWire {
         intent_id: Str(i.intent_id),
         swarm_id: Str(i.swarm),
         kind: Str(i.kind),
         member_id: i.member.clone().map(Str),
-        generation: i.generation.map(positive).transpose()?,
+        generation: i.generation.map(stored_positive).transpose()?,
         origin: Str(i.origin),
         expected_session: i
             .expected_session
-            .map(|pin| session_ref(pin.session_id, pin.epoch).ok_or(KernelError::CorruptStore))
+            .map(|pin| session_ref(pin.session_id, pin.epoch).ok_or(Unreadable))
             .transpose()?,
         binding: i
             .binding
             .as_ref()
-            .map(|b| serde_json::from_slice(b).map_err(corrupt))
+            .map(|b| serde_json::from_slice(b).map_err(unreadable))
             .transpose()?,
         launch_digest: i.launch.map(|l| Digest::sha256(&l.launch)),
         prompt_digest: i.launch.map(|l| Digest::sha256(&l.prompt)),
         placement: i
             .placement
             .as_ref()
-            .map(|p| PlacementWire::from_core(p).map_err(corrupt))
+            .map(|p| PlacementWire::from_core(p).map_err(unreadable))
             .transpose()?,
         project_ref: i
             .project_ref
             .clone()
-            .map(|r| r.try_into().map_err(corrupt))
+            .map(|r| r.try_into().map_err(unreadable))
             .transpose()?,
         publication_digest: i.publication_digest.map(|d| Digest::sha256(&d)),
         depends_on: i.depends_on.iter().map(|d| Str(*d)).collect(),
         replay_key: Str(i.replay_key.clone()),
         state: Str(i.state),
-        lease_epoch: uint(i.lease_epoch)?,
+        lease_epoch: stored_uint(i.lease_epoch)?,
         outcome_unknown: i.outcome_unknown,
-        issued_at_ms: uint(i.issued_at.0)?,
-        expires_at_ms: uint(i.expires_at.0)?,
-        settled_at_ms: i.settled_at.map(|t| uint(t.0)).transpose()?,
+        issued_at_ms: stored_uint(i.issued_at.0)?,
+        expires_at_ms: stored_uint(i.expires_at.0)?,
+        settled_at_ms: i.settled_at.map(|t| stored_uint(t.0)).transpose()?,
         reason: i.reason.map(Str),
     })
 }
@@ -532,7 +537,7 @@ impl<S: Store> Service<S> {
                 return Err(refused(Reason::ProposalExists));
             }
             let result = to_object(&MemberSpawnResult::Pending {
-                proposal: proposal_wire(existing)?,
+                proposal: self.decoded(&swarm, "proposal", proposal_wire(existing))?,
             })?;
             write.audit.push(audit(
                 "member.spawn",
@@ -573,7 +578,7 @@ impl<S: Store> Service<S> {
             )?;
             let revision = write.raise_lineage()?;
             let result = to_object(&MemberSpawnResult::Admitted {
-                member: lineage_wire(&member)?,
+                member: lineage_wire(&member).map_err(internal)?,
                 intent_id: Str(intent.intent_id),
                 lineage_revision: uint(revision)?,
             })?;
@@ -633,7 +638,7 @@ impl<S: Store> Service<S> {
                 ),
             ));
             let result = to_object(&MemberSpawnResult::Pending {
-                proposal: proposal_wire(&proposal)?,
+                proposal: proposal_wire(&proposal).map_err(internal)?,
             })?;
             write.proposals.push(proposal);
             result
@@ -681,7 +686,7 @@ impl<S: Store> Service<S> {
         if !members.reachable(&proposal.parent) {
             return Err(refused(Reason::NotLive));
         }
-        let grants = lineage_grants(&proposal.grants_json)?;
+        let grants = self.decoded(&swarm, "proposal", lineage_grants(&proposal.grants_json))?;
         let live = self.live(&swarm)?;
         check(authorize(
             &members.effective(),
@@ -740,7 +745,7 @@ impl<S: Store> Service<S> {
         )?;
         let revision = write.raise_lineage()?;
         let result = to_object(&MemberApproveResult {
-            member: lineage_wire(&member)?,
+            member: lineage_wire(&member).map_err(internal)?,
             intent_id: Str(intent.intent_id),
             lineage_revision: uint(revision)?,
         })?;
@@ -794,7 +799,7 @@ impl<S: Store> Service<S> {
         rejected.decided_at = Some(now);
         rejected.decided_by = Some(operator);
         let result = to_object(&MemberRejectResult {
-            proposal: proposal_wire(&rejected)?,
+            proposal: self.decoded(&swarm, "proposal", proposal_wire(&rejected))?,
         })?;
         let mut write = LifecycleWrite::new(swarm, now, record.lineage_revision);
         write.audit.push(audit(
@@ -1058,7 +1063,11 @@ impl<S: Store> Service<S> {
             ));
             settled.terminated.push(TerminatedWire {
                 member_id: Str(id.clone()),
-                generation: positive(m.generation)?,
+                generation: self.decoded(
+                    &swarm,
+                    "lineage member",
+                    stored_positive(m.generation),
+                )?,
                 reason: Str(*reason),
             });
             write.availability.extend(self.availability_end(
@@ -1098,7 +1107,8 @@ impl<S: Store> Service<S> {
         let Some(current) = self.store.policy(swarm)? else {
             return Ok(None);
         };
-        let mut wire: PolicyWire = serde_json::from_slice(&current.policy).map_err(corrupt)?;
+        let mut wire: PolicyWire =
+            self.decoded(swarm, "policy", serde_json::from_slice(&current.policy))?;
         let Some(spawn) = wire.spawn_policy.as_mut() else {
             return Ok(None);
         };
@@ -1327,7 +1337,7 @@ impl<S: Store> Service<S> {
         if let Some(members) = &members {
             for id in members.entries.keys() {
                 let m = members.latest.get(id).ok_or(KernelError::Internal)?;
-                out.push(lineage_wire(m)?);
+                out.push(self.decoded(&swarm, "lineage member", lineage_wire(m))?);
             }
         }
         let result = to_object(&LineageGetResult {
@@ -1398,7 +1408,7 @@ impl<S: Store> Service<S> {
                 more = true;
                 break;
             }
-            let wire = proposal_wire(row)?;
+            let wire = self.decoded(&swarm, "proposal", proposal_wire(row))?;
             if !budget.take(encoded_len(&wire)?) {
                 more = true;
                 break;
@@ -1502,7 +1512,7 @@ impl<S: Store> Service<S> {
                 principal: caller.driver_id(),
                 attach_epoch: self.attach_epoch_of(caller, &swarm),
             });
-            let wire = intent_wire(&next)?;
+            let wire = self.decoded(&swarm, "intent", intent_wire(&next))?;
             let size = serde_json::to_vec(&wire)
                 .map_err(internal)?
                 .len()
@@ -1670,7 +1680,8 @@ impl<S: Store> Service<S> {
             .collect::<BTreeSet<MemberId>>();
         for s in self.current_sessions_of(&swarm, &others)?.values() {
             if s.owner.is_driver(driver) && members.owns(s) {
-                let bound: DriverBinding = serde_json::from_slice(&s.binding).map_err(corrupt)?;
+                let bound: DriverBinding =
+                    self.decoded(&swarm, "session", serde_json::from_slice(&s.binding))?;
                 if bound == p.binding {
                     return Err(refused(Reason::BindingInUse));
                 }
@@ -1717,7 +1728,8 @@ impl<S: Store> Service<S> {
         // The replaced session's other pinned intents are revoked (§14.7).
         if let Some(prev) = &previous {
             // Parsed, not bytes: an encoding difference must not archive a live session.
-            let old: DriverBinding = serde_json::from_slice(&prev.binding).map_err(corrupt)?;
+            let old: DriverBinding =
+                self.decoded(&swarm, "session", serde_json::from_slice(&prev.binding))?;
             let mut seq = next_seq(self.store.intent_max_seq(&swarm)?)?;
             // The same native object only under the same owner (Lead #224 N2): a
             // `(kind, handle)` names an object within its owner's domain.

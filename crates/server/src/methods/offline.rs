@@ -34,9 +34,10 @@ use swarm_kernel_proto::wire::PolicyWire;
 
 use super::control::policy_view;
 use super::downgrade::{
-    KERNEL_VERSION, OPEN_DELIVERY, Settled, before_after, canon, count_of, refused, stored_header,
-    stored_place, uint,
+    KERNEL_VERSION, OPEN_DELIVERY, Settled, before_after, canon, complete, count_of, refused,
+    stored_header, stored_place, uint,
 };
+use crate::damage::{Unreadable, unreadable};
 use crate::service::{Service, Store, audit, not_found};
 
 /// The consumer principal `swarm receipt consume` records (Lead ruling #1504 item
@@ -104,14 +105,13 @@ struct Found {
 }
 
 /// The hand-back a committed offline downgrade names in its operation record.
-fn stored_handback(op: &OperationRecord) -> Result<HandbackId, KernelError> {
-    let stored: Value =
-        serde_json::from_slice(&op.result).map_err(|_| KernelError::CorruptStore)?;
+fn stored_handback(op: &OperationRecord) -> Result<HandbackId, Unreadable> {
+    let stored: Value = serde_json::from_slice(&op.result).map_err(unreadable)?;
     stored
         .get("handback_id")
         .and_then(Value::as_str)
         .and_then(|s| s.parse().ok())
-        .ok_or(KernelError::CorruptStore)
+        .ok_or(Unreadable)
 }
 
 impl<S: Store> Service<S> {
@@ -151,7 +151,8 @@ impl<S: Store> Service<S> {
         if op.params_digest != r.request_digest {
             return Err(refused(Reason::OperationConflict));
         }
-        stored_handback(&op).map(Some)
+        self.decoded(&r.params.swarm_id.0, "operation", stored_handback(&op))
+            .map(Some)
     }
 
     /// `swarm downgrade prepare`: the operator, an earlier commit of `operation`, and
@@ -175,7 +176,7 @@ impl<S: Store> Service<S> {
         };
         // At most one live operator has a Swarm (SPEC §12.2).
         if live.next().is_some() {
-            return Err(KernelError::CorruptStore);
+            return Err(self.damaged(swarm, "grant"));
         }
         let key = OperationKey {
             principal: PrincipalRef::Operator(operator),
@@ -183,7 +184,9 @@ impl<S: Store> Service<S> {
             operation_id: operation.clone(),
         };
         if let Some(op) = self.store.operation(&key)? {
-            return stored_handback(&op).map(OfflineView::Committed);
+            return self
+                .decoded(swarm, "operation", stored_handback(&op))
+                .map(OfflineView::Committed);
         }
         let (authority, _, revisions) = self.offline_now(swarm)?;
         Ok(OfflineView::State(Box::new(OfflineState {
@@ -208,7 +211,10 @@ impl<S: Store> Service<S> {
             return Err(refused(Reason::AlreadyInMode));
         }
         // A `kernel` Swarm always has a committed policy; the hand-back needs it.
-        let policy = self.store.policy(swarm)?.ok_or(KernelError::CorruptStore)?;
+        let policy = self
+            .store
+            .policy(swarm)?
+            .ok_or_else(|| self.missing("policy"))?;
         let current = Revisions {
             mode: record.mode_revision,
             policy: policy.revision,
@@ -236,7 +242,7 @@ impl<S: Store> Service<S> {
             None => None,
             Some(t) if t.phase == TransitionPhase::DrainingOut => Some(t.transition_id),
             // `fencing_in` belongs to a `native` Swarm: a `kernel` one with it is damaged.
-            Some(_) => return Err(KernelError::CorruptStore),
+            Some(_) => return Err(self.damaged(&p.swarm_id.0, "transition")),
         };
         Ok(Found {
             record,
@@ -380,8 +386,11 @@ impl<S: Store> Service<S> {
             .driver_epoch
             .checked_add(1)
             .ok_or(KernelError::Internal)?;
-        let policy: PolicyWire =
-            serde_json::from_slice(&policy_record.policy).map_err(|_| KernelError::CorruptStore)?;
+        let policy: PolicyWire = self.decoded(
+            &swarm,
+            "policy",
+            serde_json::from_slice(&policy_record.policy),
+        )?;
         let counter = OwnCounter::keep(self.config.node_id, self.own_seq(&swarm)?);
         let header = HandbackHeaderWire {
             handback_id: Str(handback_id),
@@ -401,8 +410,11 @@ impl<S: Store> Service<S> {
             },
             settled,
             last_origin_seq: uint(counter.after)?,
-            policy_digest: Digest::try_from(policy_record.policy_digest.clone())
-                .map_err(|_| KernelError::CorruptStore)?,
+            policy_digest: self.decoded(
+                &swarm,
+                "policy",
+                Digest::try_from(policy_record.policy_digest.clone()),
+            )?,
             handback_digest: None,
             consumed: None,
         };
@@ -514,12 +526,23 @@ impl<S: Store> Service<S> {
 
     // ------------------------------------------------------------ receipts
 
-    fn header_bytes(&self, id: &HandbackId) -> Result<Vec<u8>, KernelError> {
-        self.store
-            .handback_items(id, StorePart::Header, 0, 1)?
-            .into_iter()
-            .next()
-            .ok_or_else(not_found)
+    fn header_bytes(&self, id: &HandbackId) -> Result<Option<Vec<u8>>, KernelError> {
+        let items = self.store.handback_items(id, StorePart::Header, 0, 1)?;
+        Ok(items.into_iter().next())
+    }
+
+    /// The decoding of the header of record `id`: `known` is the Swarm whose record it
+    /// is, `None` for a command that names the record alone. The header is what names the
+    /// Swarm then, so a damaged one names none.
+    fn header_decoded<T>(
+        &self,
+        known: Option<&SwarmId>,
+        header: Result<T, Unreadable>,
+    ) -> Result<T, KernelError> {
+        header.map_err(|_| match known {
+            Some(swarm) => self.damaged(swarm, "hand-back item"),
+            None => self.damaged_unnamed("hand-back item"),
+        })
     }
 
     /// The metadata of record `id`, whose stored header names `found` and `swarm`.
@@ -530,11 +553,11 @@ impl<S: Store> Service<S> {
         swarm: &SwarmId,
     ) -> Result<HandbackMeta, KernelError> {
         if found != *id {
-            return Err(KernelError::CorruptStore);
+            return Err(self.damaged(swarm, "hand-back item"));
         }
         self.store
             .handback(swarm, id)?
-            .ok_or(KernelError::CorruptStore)
+            .ok_or_else(|| self.missing("hand-back"))
     }
 
     /// The stored header of record `id` and its metadata, whatever its Swarm.
@@ -542,33 +565,42 @@ impl<S: Store> Service<S> {
         &self,
         id: &HandbackId,
     ) -> Result<(HandbackHeaderWire, HandbackMeta), KernelError> {
-        let header = stored_header(&self.header_bytes(id)?)?;
+        let header = self.header_bytes(id)?.ok_or_else(not_found)?;
+        let header = complete(self.header_decoded(None, stored_header(&header))?)?;
         let meta = self.meta_of(id, header.handback_id.0, &header.swarm_id.0)?;
         Ok((header, meta))
     }
 
-    /// The revisions and the metadata of record `id`, also of one an earlier kernel
-    /// wrote without `last_origin_seq`.
+    /// The revisions and the metadata of record `id` of `swarm`, also of one an earlier
+    /// kernel wrote without `last_origin_seq`; `None` without a header.
     pub(super) fn handback_place(
         &self,
+        swarm: &SwarmId,
         id: &HandbackId,
-    ) -> Result<(HandbackRevisions, HandbackMeta), KernelError> {
-        let (found, swarm, revisions) = stored_place(&self.header_bytes(id)?)?;
-        let meta = self.meta_of(id, found, &swarm)?;
-        Ok((revisions, meta))
+    ) -> Result<Option<(HandbackRevisions, HandbackMeta)>, KernelError> {
+        let Some(header) = self.header_bytes(id)? else {
+            return Ok(None);
+        };
+        let (found, named, revisions) = self.header_decoded(Some(swarm), stored_place(&header))?;
+        if named != *swarm {
+            return Err(self.damaged(swarm, "hand-back item"));
+        }
+        let meta = self.meta_of(id, found, swarm)?;
+        Ok(Some((revisions, meta)))
     }
 
     /// Every item of `part`, exactly `n` of them.
-    fn all_items(
+    pub(super) fn all_items(
         &self,
+        swarm: &SwarmId,
         id: &HandbackId,
         part: StorePart,
         n: u64,
     ) -> Result<Vec<Vec<u8>>, KernelError> {
-        let n = usize::try_from(n).map_err(|_| KernelError::CorruptStore)?;
+        let n = self.decoded(swarm, "hand-back", usize::try_from(n))?;
         let items = self.store.handback_items(id, part, 0, n)?;
         if items.len() != n {
-            return Err(KernelError::CorruptStore);
+            return Err(self.damaged(swarm, "hand-back"));
         }
         Ok(items)
     }
@@ -583,7 +615,11 @@ impl<S: Store> Service<S> {
         Ok(SwarmShowOutput {
             format: 1,
             mode: self.mode_view(swarm)?,
-            policy: self.store.policy(swarm)?.map(policy_view).transpose()?,
+            policy: self.decoded(
+                swarm,
+                "policy",
+                self.store.policy(swarm)?.map(policy_view).transpose(),
+            )?,
         })
     }
 
@@ -593,13 +629,12 @@ impl<S: Store> Service<S> {
     /// nothing.
     pub fn handback_record(&self, id: &HandbackId) -> Result<HandbackRecordOutput, KernelError> {
         let (_, meta) = self.local_handback(id)?;
-        let header = self.all_items(id, StorePart::Header, 1)?;
-        let policy = self.all_items(id, StorePart::Policy, 1)?;
-        let lineage = self.all_items(id, StorePart::Lineage, meta.lineage)?;
-        let intents = self.all_items(id, StorePart::Intents, meta.intents)?;
-        let deliveries = self.all_items(id, StorePart::Deliveries, meta.deliveries)?;
-        let single = |v: &[Vec<u8>]| v.first().cloned().ok_or(KernelError::CorruptStore);
-        let (header, policy) = (single(&header)?, single(&policy)?);
+        let swarm = &meta.swarm;
+        let header = self.handback_single(id, StorePart::Header)?;
+        let policy = self.handback_single(id, StorePart::Policy)?;
+        let lineage = self.all_items(swarm, id, StorePart::Lineage, meta.lineage)?;
+        let intents = self.all_items(swarm, id, StorePart::Intents, meta.intents)?;
+        let deliveries = self.all_items(swarm, id, StorePart::Deliveries, meta.deliveries)?;
         let digest = handback_digest(
             &header,
             &policy,
@@ -608,42 +643,45 @@ impl<S: Store> Service<S> {
             deliveries.iter().map(Vec::as_slice),
         );
         if digest.as_str() != meta.digest {
-            return Err(KernelError::CorruptStore);
+            return Err(self.damaged(swarm, "hand-back"));
         }
-        fn parse<T: serde::de::DeserializeOwned>(b: &[u8]) -> Result<T, KernelError> {
-            serde_json::from_slice(b).map_err(|_| KernelError::CorruptStore)
+        fn parse<T: serde::de::DeserializeOwned>(b: &[u8]) -> Result<T, Unreadable> {
+            serde_json::from_slice(b).map_err(unreadable)
         }
         fn parse_all<T: serde::de::DeserializeOwned>(
             items: &[Vec<u8>],
-        ) -> Result<Vec<T>, KernelError> {
+        ) -> Result<Vec<T>, Unreadable> {
             items.iter().map(|b| parse(b)).collect()
         }
         let consumed = meta
             .consumed
             .as_ref()
             .map(|c| {
+                let by = c.consumer_operation_id.parse();
                 Ok::<_, KernelError>(HandbackConsumedWire {
                     consumed_at_ms: uint(c.at.0)?,
-                    consumer_operation_id: Str(c
-                        .consumer_operation_id
-                        .parse()
-                        .map_err(|_| KernelError::CorruptStore)?),
+                    consumer_operation_id: Str(self.decoded(swarm, "hand-back", by)?),
                 })
             })
             .transpose()?;
         // The header as `swarm.handback.get` serves it: with its digest and
         // consumption state, which the stored canonical form leaves out.
-        let mut header = stored_header(&header)?;
+        let item = "hand-back item";
+        let mut header = complete(self.decoded(swarm, item, stored_header(&header))?)?;
         header.handback_digest = Some(digest.clone());
         header.consumed = consumed.clone();
         Ok(HandbackRecordOutput {
             format: 1,
             handback: HandbackRecordWire {
                 header,
-                policy: parse(&policy)?,
-                lineage: parse_all::<LineageRecordWire>(&lineage)?,
-                intents: parse_all::<HandbackIntentWire>(&intents)?,
-                deliveries: parse_all::<HandbackDeliveryWire>(&deliveries)?,
+                policy: self.decoded(swarm, item, parse(&policy))?,
+                lineage: self.decoded(swarm, item, parse_all::<LineageRecordWire>(&lineage))?,
+                intents: self.decoded(swarm, item, parse_all::<HandbackIntentWire>(&intents))?,
+                deliveries: self.decoded(
+                    swarm,
+                    item,
+                    parse_all::<HandbackDeliveryWire>(&deliveries),
+                )?,
             },
             handback_digest: digest,
             consumed,
@@ -672,11 +710,11 @@ impl<S: Store> Service<S> {
             (None, Some(t)) => {
                 self.store
                     .transition_detail(&t.0)?
-                    .ok_or(KernelError::CorruptStore)?
+                    .ok_or_else(|| self.missing("transition"))?
                     .record
                     .operation_id
             }
-            _ => return Err(KernelError::CorruptStore),
+            _ => return Err(self.damaged(swarm, "hand-back item")),
         };
         if downgrade_op != *operation_id {
             return Err(refused(Reason::OperationConflict));

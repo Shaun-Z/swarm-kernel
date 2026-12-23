@@ -265,7 +265,7 @@ impl<S: Store> Service<S> {
                 .store
                 .delivery(&delivery_id)
                 .map_err(KernelError::from)
-                .and_then(|r| r.ok_or(KernelError::CorruptStore))
+                .and_then(|r| r.ok_or_else(|| self.missing("delivery")))
                 .and_then(|record| self.state_event(&record));
             match admitted {
                 Ok(event) => events.push(event),

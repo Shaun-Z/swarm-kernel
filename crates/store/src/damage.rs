@@ -45,6 +45,10 @@ impl DamageStore for SqliteStore {
     fn read_as(&mut self, reader: Option<Reader>) {
         self.reader = reader;
     }
+
+    fn conceals(&self, swarm: &SwarmId) -> bool {
+        self.hides(Some(*swarm)).unwrap_or(true)
+    }
 }
 
 impl SqliteStore {

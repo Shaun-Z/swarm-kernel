@@ -252,7 +252,7 @@ impl<S: Store> Service<S> {
                     write
                 }
                 // Only for damaged records: any other failure ends the revocation.
-                Err(KernelError::CorruptStore) => Self::bare_ending(swarm, &sessions, now),
+                Err(KernelError::CorruptStore(_)) => Self::bare_ending(swarm, &sessions, now),
                 Err(e) => return Err(e),
             };
             endings.push(write);

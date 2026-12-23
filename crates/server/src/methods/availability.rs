@@ -55,7 +55,7 @@ pub(super) fn recipient_availability(
     let left = r.wait_left(now).map(Uint53::try_from);
     Ok(Some(RecipientAvailability {
         state: Str(r.state),
-        retry_after_ms: left.transpose().map_err(|_| KernelError::CorruptStore)?,
+        retry_after_ms: left.transpose().map_err(|_| KernelError::Internal)?,
     }))
 }
 
@@ -275,7 +275,7 @@ impl<S: Store> Service<S> {
         let admitted_at = self
             .store
             .admitted_at(&d.message_id)?
-            .ok_or(KernelError::CorruptStore)?;
+            .ok_or_else(|| self.missing("message"))?;
         Ok(d.deadline().held(admitted_at, self.wall_now()))
     }
 
@@ -378,7 +378,7 @@ impl<S: Store> Service<S> {
         let mut closed = Vec::new();
         for w in writes.iter().filter(|w| ends_probe(w.next.state)) {
             let d = self.store.delivery(&w.delivery_id)?;
-            let d = d.ok_or(KernelError::CorruptStore)?;
+            let d = d.ok_or_else(|| self.missing("delivery"))?;
             let record = self.store.availability(&d.message_id.swarm, &d.recipient)?;
             if let Some(r) = record.filter(|r| r.probe == Some(w.delivery_id)) {
                 closed.push(probe_closed(r, self.wall_now()));
