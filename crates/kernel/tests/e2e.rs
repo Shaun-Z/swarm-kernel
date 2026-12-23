@@ -830,9 +830,13 @@ mod tests {
                 )
                 .unwrap();
         }
-        // Pipeline many large responses without reading any of them.
+        // Reads nothing. These requests do not fit in the socket buffers, so once they are
+        // written the kernel has read most of them, and the answers to those, even the
+        // short ones (`busy`), are more than the socket and the queue hold. So no test has
+        // to guess how long a busy machine needs.
+        const SENT: u64 = 10_000;
         let mut op = s.op;
-        for i in 0..64u64 {
+        for i in 0..SENT {
             let req = json!({"id": 1_000u64.saturating_add(i), "method": "message.list", "params": {"swarm_id": swarm}});
             if op
                 .stream
@@ -841,21 +845,6 @@ mod tests {
             {
                 break;
             }
-        }
-        // A write fails once the kernel has closed the connection, however long that takes on
-        // a busy machine. Until then nothing is read.
-        let waiting = Instant::now();
-        for i in 64..u64::MAX {
-            let req = json!({"id": 1_000u64.saturating_add(i), "method": "message.list", "params": {"swarm_id": swarm}});
-            if op
-                .stream
-                .write_all(&frame(req.to_string().as_bytes()))
-                .is_err()
-            {
-                break;
-            }
-            assert!(waiting.elapsed() < Duration::from_secs(60), "still open");
-            std::thread::sleep(Duration::from_millis(10));
         }
         let mut responses = 0;
         let end = loop {
@@ -865,7 +854,7 @@ mod tests {
             }
         };
         assert!(
-            responses < 64,
+            responses < SENT,
             "the kernel should have disconnected the slow client"
         );
         // The reads ended because the kernel closed the connection, not because the

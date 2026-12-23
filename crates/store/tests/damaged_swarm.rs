@@ -7793,7 +7793,9 @@ mod tests {
                 change(
                     &h,
                     &format!(
-                        "INSERT INTO operations SELECT principal, method,
+                        "INSERT INTO operations
+                    (principal, method, operation_id, params_digest, result, at)
+                    SELECT principal, method,
                     'op-more-{n}', params_digest,
                     CAST(replace(CAST(result AS TEXT), {own}, 'trn_{n}') AS BLOB), at
                     FROM operations WHERE operation_id = 'op-begin'"
