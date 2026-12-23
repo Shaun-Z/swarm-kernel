@@ -16,7 +16,7 @@ use swarm_kernel_core::delivery::DeliveryState;
 use swarm_kernel_core::error::{KernelError, Reason};
 use swarm_kernel_core::ids::{DriverId, MemberId, SwarmId};
 use swarm_kernel_core::traits::{
-    AuditEvent, DeliveryRecord, OperationRecord, QueueLimits, TransitionWrite, WallMs,
+    AuditEvent, DeliveryRecord, OperationRecord, QueueLimits, StoreError, TransitionWrite, WallMs,
 };
 use swarm_kernel_proto::availability::{
     DriverAvailabilityParams, DriverAvailabilityResult, MemberReleaseParams, MemberReleaseResult,
@@ -253,7 +253,7 @@ impl<S: Store> Service<S> {
     }
 
     /// The deliveries to `member` in `states`, in admission order.
-    fn deliveries_to(
+    pub(crate) fn deliveries_to(
         &self,
         swarm: &SwarmId,
         member: &MemberId,
@@ -397,8 +397,11 @@ impl<S: Store> Service<S> {
     ) -> Result<Vec<AvailabilityWrite>, KernelError> {
         let mut closed = Vec::new();
         for (swarm, member) in idle {
-            let Some(r) = self.store.availability(swarm, member)? else {
-                continue;
+            let r = match self.store.availability(swarm, member) {
+                Ok(Some(r)) => r,
+                // Damage of one Swarm fails no entry of another.
+                Ok(None) | Err(StoreError::Corrupt) => continue,
+                Err(e) => return Err(e.into()),
             };
             let Some(probe) = r.probe else {
                 continue;
@@ -406,10 +409,11 @@ impl<S: Store> Service<S> {
             let open = match writes.iter().find(|w| w.delivery_id == probe) {
                 Some(w) => w.next.state == DeliveryState::Dispatching || ends_probe(w.next.state),
                 // A retention pass may have removed a delivery handed off long ago.
-                None => self
-                    .store
-                    .delivery(&probe)?
-                    .is_some_and(|d| d.status.state == DeliveryState::Dispatching),
+                None => match self.store.delivery(&probe) {
+                    Ok(d) => d.is_some_and(|d| d.status.state == DeliveryState::Dispatching),
+                    Err(StoreError::Corrupt) => continue,
+                    Err(e) => return Err(e.into()),
+                },
             };
             if !open {
                 closed.push(probe_closed(r, self.wall_now()));
@@ -433,14 +437,11 @@ impl<S: Store> Service<S> {
     }
 
     /// `delivery.available` for the members that may get a delivery after `writes`
-    /// committed and have one waiting (SPEC §14.15). Only a hint, so a failed read
-    /// never turns a committed change into an error: the Driver also polls.
+    /// committed and have one waiting (SPEC §14.15). A failed read never turns the
+    /// committed change into an error; the tick tries that wake-up again.
     pub(super) fn mark_leasable(&mut self, writes: &[AvailabilityWrite]) {
         for w in writes {
-            let waiting = self.deliveries_to(&w.swarm, &w.member, &[DeliveryState::Queued]);
-            if waiting.is_ok_and(|d| !d.is_empty()) {
-                let _ = self.mark_member(&w.swarm, &w.member);
-            }
+            self.wake_if_waiting(&w.swarm, &w.member);
         }
     }
 
@@ -504,12 +505,19 @@ impl<S: Store> Service<S> {
 
     // ------------------------------------------------------------ timer
 
-    /// Once per start, before the first request and the first timer pass: shortens a
-    /// wait whose end is further away than the wait itself, because the wall clock went
-    /// back while the kernel was stopped. It is not part of [`Service::new`], because
-    /// the offline commands open the ledger read-only. A failed write is tried again at
-    /// the next request or pass.
-    pub(crate) fn correct_waits(&mut self, now: WallMs) {
+    /// What a kernel does once before it serves its first request, for no caller. It is
+    /// not part of [`Service::new`], because the offline commands open the ledger
+    /// read-only. Damage it meets marks its Swarm; nothing here stops the start.
+    pub fn start(&mut self) {
+        let now = self.now();
+        self.correct_waits(now);
+    }
+
+    /// Shortens a wait whose end is further away than the wait itself, because the wall
+    /// clock went back while the kernel was stopped. Once per start; the timer pass
+    /// tries a failed write again. Never a request: this writes for every Swarm (SPEC
+    /// §15.11).
+    fn correct_waits(&mut self, now: WallMs) {
         if !self.waits_checked {
             self.waits_checked = self.clamp_waits(now).is_ok();
         }
@@ -522,7 +530,11 @@ impl<S: Store> Service<S> {
         let Ok(due) = self.store.waiting(Some(now)) else {
             return;
         };
+        self.contain_damage();
         for r in due {
+            if self.is_damaged(&r.swarm) {
+                continue;
+            }
             let next = r.probing();
             let write = to_probing(r, next, ProbingCause::Time, now);
             match self.store.write_availability(write.clone()) {
@@ -535,7 +547,13 @@ impl<S: Store> Service<S> {
     }
 
     fn clamp_waits(&mut self, now: WallMs) -> Result<(), KernelError> {
-        for r in self.store.waiting(None)? {
+        let waits = self.store.waiting(None)?;
+        self.contain_damage();
+        let mut all = Ok(());
+        for r in waits {
+            if self.is_damaged(&r.swarm) {
+                continue;
+            }
             if let Some(next) = r.clamped(now) {
                 let write = AvailabilityWrite {
                     swarm: r.swarm,
@@ -546,9 +564,12 @@ impl<S: Store> Service<S> {
                     audit: Vec::new(),
                     at: now,
                 };
-                self.store.write_availability(write)?;
+                // One that fails stops no other; the next call tries it again.
+                if let Err(e) = self.store.write_availability(write) {
+                    all = Err(e.into());
+                }
             }
         }
-        Ok(())
+        all
     }
 }

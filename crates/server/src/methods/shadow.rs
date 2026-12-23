@@ -2,11 +2,11 @@
 //! submissions (observer), reports (operator), and the timer passes for missing
 //! stages and retention. Shadow writes never touch delivery state.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use sha2::{Digest, Sha256};
 use swarm_kernel_core::error::KernelError;
-use swarm_kernel_core::ids::{ObserverId, OperationId, WindowId};
+use swarm_kernel_core::ids::{ObserverId, OperationId, SwarmId, WindowId};
 use swarm_kernel_core::policy::Policy;
 use swarm_kernel_core::shadow::{
     AggregateKey, AliasRow, AttemptRow, CapturePoint, FactRow, GapRow, ObservationBody,
@@ -14,7 +14,7 @@ use swarm_kernel_core::shadow::{
     WindowState as StoredState,
 };
 use swarm_kernel_core::traits::{
-    AuditEvent, MonoMs, OperationKey, OperationRecord, PrincipalRef, StoreError, WallMs,
+    AuditEvent, MonoMs, OperationKey, OperationRecord, PrincipalRef, Reader, StoreError, WallMs,
 };
 use swarm_kernel_proto::envelope::Method;
 use swarm_kernel_proto::handshake::Version;
@@ -712,9 +712,9 @@ impl<S: Store> Service<S> {
             .map_err(corrupt)?;
         let current = self.store.policy(&window.swarm)?;
         let current_revision = current.as_ref().map_or(0, |c| c.revision);
-        let mut stored_total = self.store.shadow_total()?;
-        let mut stored_window = window.observations;
         let limits = self.config.shadow;
+        let mut stored_total = self.store.shadow_total(limits.per_window)?;
+        let mut stored_window = window.observations;
         let lower = window
             .observed_from
             .unwrap_or(window.opened_at)
@@ -1137,10 +1137,15 @@ impl<S: Store> Service<S> {
     /// share); they join the window's kernel gaps with the next write.
     pub fn note_queue_share_drops(&mut self, observer: ObserverId, window: WindowId, count: u64) {
         // Counted only against an open window the observer holds: the transport
-        // answered without the service, so the window ID is untrusted here.
-        let held = self
-            .store
-            .shadow_window(&window)
+        // answered without the service, so the window ID is untrusted here, and a
+        // damaged window of a foreign Swarm is an unknown one (SPEC §15.11).
+        self.store.read_as(Some(Reader {
+            principal: PrincipalRef::Observer(observer),
+            scopes: BTreeSet::new(),
+        }));
+        let window_row = self.store.shadow_window(&window);
+        self.store.read_as(None);
+        let held = window_row
             .ok()
             .flatten()
             .is_some_and(|w| w.observer == observer && w.state == StoredState::Open);
@@ -1481,10 +1486,15 @@ impl<S: Store> Service<S> {
     /// leave the work for the next tick.
     pub(crate) fn shadow_tick(&mut self, now: WallMs, mono: MonoMs) {
         let late = self.config.shadow.late_threshold_ms;
+        self.contain_damage();
         if let Ok(due) = self.store.due_attempts(now, MISSING_BATCH) {
             let mut per_window: BTreeMap<WindowId, ShadowBatch> = BTreeMap::new();
             for row in due {
                 let Ok(mut attempt) = serde_json::from_slice::<Attempt>(&row.state) else {
+                    // Its Swarm is marked, so the row is not read again.
+                    if let Ok(Some(w)) = self.store.shadow_window(&row.window_id) {
+                        let _ = self.decoded::<(), _>(&w.swarm, "shadow attempt", Err(()));
+                    }
                     continue;
                 };
                 let missing = attempt.take_missing(now.0, late);
@@ -1510,12 +1520,29 @@ impl<S: Store> Service<S> {
                     next_deadline: attempt.next_due(late).map(WallMs),
                 });
             }
+            // Every damaged row of the pass, also of the list, is known before the first
+            // write.
+            let owners: BTreeMap<WindowId, SwarmId> = per_window
+                .keys()
+                .filter_map(|w| Some((*w, self.store.shadow_window(w).ok()??.swarm)))
+                .collect();
+            self.contain_damage();
             for (window, batch) in per_window {
-                let _ = self.store.record_shadow(&window, batch, true);
+                if owners.get(&window).is_some_and(|s| !self.is_damaged(s)) {
+                    let _ = self.store.record_shadow(&window, batch, true);
+                }
             }
         }
         // Queue-share drops not yet joined by a later submission.
         for (window, (count, at)) in std::mem::take(&mut self.shadow.pending_drops) {
+            let read = self.store.shadow_window(&window);
+            self.contain_damage();
+            // Nothing is written for a damaged Swarm (SPEC §15.11).
+            if matches!(read, Err(StoreError::Corrupt))
+                || matches!(&read, Ok(Some(w)) if self.is_damaged(&w.swarm))
+            {
+                continue;
+            }
             let batch = ShadowBatch {
                 kernel_gaps: vec![GapRow {
                     source: "kernel".into(),

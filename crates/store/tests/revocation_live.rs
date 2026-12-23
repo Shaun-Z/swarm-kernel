@@ -170,11 +170,6 @@ mod tests {
         value: &'static str,
         /// The ending there cannot be planned, so the Swarm is reported.
         unsettled: bool,
-        /// The healthy Swarm is served while it lasts. `driver.lease` reads the
-        /// lineage and the open deliveries of every Swarm the driver is attached to
-        /// and fails as a whole on a damaged one; that is so without a revocation too
-        /// and no part of what a revocation promises.
-        serves_others: bool,
     }
 
     const fn damage(
@@ -188,14 +183,6 @@ mod tests {
             column,
             value,
             unsettled,
-            serves_others: true,
-        }
-    }
-
-    impl Damage {
-        const fn stops_leases(mut self) -> Self {
-            self.serves_others = false;
-            self
         }
     }
 
@@ -239,13 +226,13 @@ mod tests {
         damage("policies", "policy", "x'7b'", false),
         damage("swarm_authority", "authority", "'garbage'", true),
         damage("swarm_authority", "lineage_revision", "-1", true),
-        damage("lineage", "state", "'garbage'", false).stops_leases(),
+        damage("lineage", "state", "'garbage'", false),
         damage("intents", "state", "'garbage'", true),
         damage("intents", "kind", "'garbage'", true),
         damage("intents", "expected_session", "'garbage'", true),
-        damage("deliveries", "sender", "''", true).stops_leases(),
-        damage("deliveries", "expires_at", "-1", true).stops_leases(),
-        damage("deliveries", "holder", "'garbage'", true).stops_leases(),
+        damage("deliveries", "sender", "''", true),
+        damage("deliveries", "expires_at", "-1", true),
+        damage("deliveries", "holder", "'garbage'", true),
     ];
 
     fn ticks(h: &mut H) {
@@ -298,24 +285,33 @@ mod tests {
             assert_eq!(work["intents"], json!([]), "{damage:?}");
         }
         let healthy = send(&mut h, HEALTHY, LEAD2, "bob", "k3");
-        let mut leased = lease(&mut h, "driver_b");
-        if damage.is_some_and(|d| !d.serves_others) && leased.is_err() {
-            leased = Ok(Vec::new());
-        } else {
-            assert_eq!(leased, Ok(vec![healthy.clone()]), "{damage:?}");
-        }
-        let late = leased.unwrap().is_empty().then_some(healthy);
+        // Damage of one Swarm keeps nothing from another (SPEC §15.11).
+        let leased = lease(&mut h, "driver_b");
+        assert_eq!(leased, Ok(vec![healthy]), "{damage:?}");
+        let marked = !h.service.is_served(&damaged);
 
         if let Some(d) = damage {
             d.repair(&db);
+            // The mark lasts until a restart, whatever the row holds now.
+            h.tick().unwrap();
+            let asked = call(&mut h, "driver_b", "driver.intents", &there);
+            assert_eq!(asked.is_err(), marked, "{damage:?}: {asked:?}");
+            // A Swarm whose damage was met is served again only after a restart
+            // (DAMAGE-CONTAIN, Lead #420). The same instance keeps the grants.
+            let instance = h.service.config().kernel_instance;
+            h = h.restart_with(|c| c.kernel_instance = instance).unwrap();
+            for swarm in [SWARM, HEALTHY] {
+                let p = json!({"swarm_id": swarm, "worker_generation": 1,
+                    "binding_kinds": ["paseo"], "operation_id": format!("again-{swarm}")});
+                call(&mut h, "driver_b", "driver.attach", &p).unwrap();
+            }
         }
         h.tick().unwrap();
         let work = call(&mut h, "driver_b", "driver.intents", &there).unwrap();
         assert_eq!(work["intents"], json!([]), "{damage:?}");
         assert_eq!(lease(&mut h, "driver_a").unwrap_or_default(), [""; 0]);
         let mut arrived = lease(&mut h, "driver_b").unwrap();
-        assert_eq!(arrived, late.into_iter().collect::<Vec<_>>(), "{damage:?}");
-        arrived.clear();
+        assert_eq!(arrived, [""; 0], "{damage:?}");
         // The reset was leased, so it may have run: its `cleanup` stays with the revoked
         // driver, and the operator ends it before the plan (SPEC §15.8).
         let left: Vec<(String, String)> = db

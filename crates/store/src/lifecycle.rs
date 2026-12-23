@@ -20,6 +20,7 @@ use swarm_kernel_core::operator::GrantId;
 use swarm_kernel_core::traits::{StoreError, WallMs};
 
 use crate::codec::{corrupt, int, parse, sql_err, uint};
+use crate::damage::served;
 use crate::{
     AuditCtx, SqliteStore, apply_transitions, bind_session_in, commit_policy_in, points,
     push_audit, record_operation,
@@ -672,10 +673,11 @@ impl SqliteStore {
 
     fn lineage_query(
         &self,
+        swarm: &SwarmId,
         sql: &str,
         args: &[&dyn rusqlite::ToSql],
     ) -> Result<Vec<LineageMember>, StoreError> {
-        let rows: Vec<LineageMember> = self.read(|c| {
+        let rows: Vec<LineageMember> = self.read_for(swarm, "lineage member", |c| {
             let mut stmt = c.prepare(sql).map_err(|e| sql_err(&e))?;
             let rows = stmt.query_map(args, lineage_row).map_err(|e| sql_err(&e))?;
             rows.map(|r| lineage_from(r.map_err(|e| sql_err(&e))?))
@@ -687,10 +689,11 @@ impl SqliteStore {
 
     fn intent_query(
         &self,
+        swarm: &SwarmId,
         sql: &str,
         args: &[&dyn rusqlite::ToSql],
     ) -> Result<Vec<Intent>, StoreError> {
-        let rows: Vec<Intent> = self.read(|c| {
+        let rows: Vec<Intent> = self.read_for(swarm, "intent", |c| {
             let mut stmt = c.prepare(sql).map_err(|e| sql_err(&e))?;
             let rows = stmt.query_map(args, intent_from).map_err(|e| sql_err(&e))?;
             rows.map(|r| r.map_err(|e| sql_err(&e))?).collect()
@@ -757,6 +760,7 @@ impl LifecycleStore for SqliteStore {
     fn live_lineage(&self, swarm: &SwarmId) -> Result<Vec<LineageMember>, StoreError> {
         // `lineage_live` (V11) holds only non-terminated rows.
         self.lineage_query(
+            swarm,
             &format!(
                 "SELECT {LINEAGE_COLUMNS} FROM lineage
                  WHERE swarm_id = ?1 AND state != 'terminated'
@@ -772,6 +776,7 @@ impl LifecycleStore for SqliteStore {
         member: &MemberId,
     ) -> Result<Option<LineageMember>, StoreError> {
         let mut rows = self.lineage_query(
+            swarm,
             &format!(
                 "SELECT {LINEAGE_COLUMNS} FROM lineage WHERE swarm_id = ?1 AND member_id = ?2
                  ORDER BY generation DESC LIMIT 1"
@@ -793,13 +798,17 @@ impl LifecycleStore for SqliteStore {
         let mut out = Vec::new();
         for (member, generation) in pairs {
             let g = int(*generation)?;
-            out.extend(self.lineage_query(&sql, &[&swarm.to_string(), &member.as_str(), &g])?);
+            out.extend(self.lineage_query(
+                swarm,
+                &sql,
+                &[&swarm.to_string(), &member.as_str(), &g],
+            )?);
         }
         Ok(out)
     }
 
     fn pending_proposals(&self, swarm: &SwarmId) -> Result<Vec<Proposal>, StoreError> {
-        let rows: Vec<Proposal> = self.read(|c| {
+        let rows: Vec<Proposal> = self.read_for(swarm, "proposal", |c| {
             let mut stmt = c
                 .prepare(&format!(
                     "SELECT {PROPOSAL_COLUMNS} FROM proposals
@@ -831,9 +840,9 @@ impl LifecycleStore for SqliteStore {
         };
         // `proposals_swarm (swarm_id, created_at)` orders the walk and seeks to the
         // cursor; text compares bytewise, as the service compared proposal IDs.
-        let swarm = swarm.to_string();
+        let swarm_text = swarm.to_string();
         let mut sql = format!("SELECT {PROPOSAL_COLUMNS} FROM proposals WHERE swarm_id = ?1");
-        let mut args: Vec<&dyn rusqlite::ToSql> = vec![&swarm];
+        let mut args: Vec<&dyn rusqlite::ToSql> = vec![&swarm_text];
         if let Some(state) = &state {
             args.push(state);
             sql.push_str(&format!(" AND state = ?{}", args.len()));
@@ -852,7 +861,7 @@ impl LifecycleStore for SqliteStore {
             " ORDER BY created_at DESC, proposal_id DESC LIMIT ?{}",
             args.len()
         ));
-        let rows: Vec<Proposal> = self.read(|c| {
+        let rows: Vec<Proposal> = self.read_for(swarm, "proposal", |c| {
             let mut stmt = c.prepare(&sql).map_err(|e| sql_err(&e))?;
             let rows = stmt
                 .query_map(args.as_slice(), proposal_from)
@@ -864,22 +873,27 @@ impl LifecycleStore for SqliteStore {
     }
 
     fn proposal(&self, id: &ProposalId) -> Result<Option<Proposal>, StoreError> {
-        let row = self.read(|c| {
-            c.query_row(
-                &format!("SELECT {PROPOSAL_COLUMNS} FROM proposals WHERE proposal_id = ?1"),
-                [id.to_string()],
-                proposal_from,
-            )
-            .optional()
-            .map_err(|e| sql_err(&e))?
-            .transpose()
-        })?;
+        let row = self.read_by_id(
+            "proposal",
+            "SELECT swarm_id FROM proposals WHERE proposal_id = ?1",
+            &id.to_string(),
+            |c| {
+                c.query_row(
+                    &format!("SELECT {PROPOSAL_COLUMNS} FROM proposals WHERE proposal_id = ?1"),
+                    [id.to_string()],
+                    proposal_from,
+                )
+                .optional()
+                .map_err(|e| sql_err(&e))?
+                .transpose()
+            },
+        )?;
         self.count_rows(usize::from(row.is_some()));
         Ok(row)
     }
 
     fn spawns_since(&self, swarm: &SwarmId, since: WallMs) -> Result<usize, StoreError> {
-        self.read(|c| {
+        self.read_for(swarm, "spawn history", |c| {
             let n: i64 = c
                 .query_row(
                     "SELECT COUNT(*) FROM spawn_history WHERE swarm_id = ?1 AND at >= ?2",
@@ -898,7 +912,7 @@ impl LifecycleStore for SqliteStore {
         older: usize,
     ) -> Result<Option<WallMs>, StoreError> {
         let older = i64::try_from(older).map_err(|_| StoreError::Exhausted)?;
-        self.read(|c| {
+        self.read_for(swarm, "spawn history", |c| {
             let at: Option<i64> = c
                 .query_row(
                     "SELECT at FROM spawn_history WHERE swarm_id = ?1 AND at >= ?2
@@ -915,6 +929,7 @@ impl LifecycleStore for SqliteStore {
     fn open_intents(&self, swarm: &SwarmId) -> Result<Vec<Intent>, StoreError> {
         // `intents_open` (V11) holds only non-terminal rows.
         self.intent_query(
+            swarm,
             &format!(
                 "SELECT {INTENT_COLUMNS} FROM intents
                  WHERE swarm_id = ?1 AND state NOT IN ('done', 'failed', 'cancelled')
@@ -925,7 +940,7 @@ impl LifecycleStore for SqliteStore {
     }
 
     fn intent_max_seq(&self, swarm: &SwarmId) -> Result<Option<u64>, StoreError> {
-        self.read(|c| {
+        self.read_for(swarm, "intent", |c| {
             let n: Option<i64> = c
                 .query_row(
                     "SELECT MAX(seq) FROM intents WHERE swarm_id = ?1",
@@ -951,9 +966,9 @@ impl LifecycleStore for SqliteStore {
         // (no filter), `intents_by_state`, `intents_by_member` or
         // `intents_by_member_state` (V12): every filter is an equality on the
         // index's leading columns, so non-matching retained rows are never read.
-        let swarm = swarm.to_string();
+        let swarm_text = swarm.to_string();
         let mut sql = format!("SELECT {INTENT_COLUMNS} FROM intents WHERE swarm_id = ?1");
-        let mut args: Vec<&dyn rusqlite::ToSql> = vec![&swarm];
+        let mut args: Vec<&dyn rusqlite::ToSql> = vec![&swarm_text];
         if let Some(before) = &before {
             args.push(before);
             sql.push_str(&format!(" AND seq < ?{}", args.len()));
@@ -968,20 +983,25 @@ impl LifecycleStore for SqliteStore {
         }
         args.push(&limit);
         sql.push_str(&format!(" ORDER BY seq DESC LIMIT ?{}", args.len()));
-        self.intent_query(&sql, &args)
+        self.intent_query(swarm, &sql, &args)
     }
 
     fn intent(&self, id: &IntentId) -> Result<Option<Intent>, StoreError> {
-        let row = self.read(|c| {
-            c.query_row(
-                &format!("SELECT {INTENT_COLUMNS} FROM intents WHERE intent_id = ?1"),
-                [id.to_string()],
-                intent_from,
-            )
-            .optional()
-            .map_err(|e| sql_err(&e))?
-            .transpose()
-        })?;
+        let row = self.read_by_id(
+            "intent",
+            "SELECT swarm_id FROM intents WHERE intent_id = ?1",
+            &id.to_string(),
+            |c| {
+                c.query_row(
+                    &format!("SELECT {INTENT_COLUMNS} FROM intents WHERE intent_id = ?1"),
+                    [id.to_string()],
+                    intent_from,
+                )
+                .optional()
+                .map_err(|e| sql_err(&e))?
+                .transpose()
+            },
+        )?;
         self.count_rows(usize::from(row.is_some()));
         Ok(row)
     }
@@ -992,7 +1012,7 @@ impl LifecycleStore for SqliteStore {
         member: &MemberId,
         generation: u64,
     ) -> Result<Option<ApprovedLaunch>, StoreError> {
-        self.read(|c| {
+        self.read_for(swarm, "launch", |c| {
             let row: Option<(Vec<u8>, Vec<u8>, String)> = c
                 .query_row(
                     "SELECT launch_digest, prompt_digest, binding_kind FROM member_launch
@@ -1032,6 +1052,7 @@ impl LifecycleStore for SqliteStore {
         max: usize,
     ) -> Result<usize, StoreError> {
         let limit = i64::try_from(max).unwrap_or(i64::MAX);
+        let left_out = self.left_out.clone();
         self.write(
             points::LIFECYCLE_PRUNE,
             points::LIFECYCLE_PRUNE_COMMIT,
@@ -1039,12 +1060,12 @@ impl LifecycleStore for SqliteStore {
                 let before = int(before.0)?;
                 let mut removed = 0usize;
                 let statements = [
-                    "DELETE FROM lineage WHERE rowid IN (SELECT rowid FROM lineage
-                       WHERE state = 'terminated' AND terminated_at < ?1 LIMIT ?2)",
-                    "DELETE FROM proposals WHERE proposal_id IN (SELECT proposal_id FROM proposals
-                       WHERE state <> 'pending' AND decided_at < ?1 LIMIT ?2)",
-                    "DELETE FROM intents WHERE intent_id IN (SELECT intent_id FROM intents
-                       WHERE state IN ('done', 'failed', 'cancelled') AND settled_at < ?1 LIMIT ?2)",
+                    concat!("DELETE FROM lineage WHERE rowid IN (SELECT rowid FROM lineage
+                       WHERE state = 'terminated' AND terminated_at < ?1 AND ", served!("swarm_id", "?3"), " LIMIT ?2)"),
+                    concat!("DELETE FROM proposals WHERE proposal_id IN (SELECT proposal_id FROM proposals
+                       WHERE state <> 'pending' AND decided_at < ?1 AND ", served!("swarm_id", "?3"), " LIMIT ?2)"),
+                    concat!("DELETE FROM intents WHERE intent_id IN (SELECT intent_id FROM intents
+                       WHERE state IN ('done', 'failed', 'cancelled') AND settled_at < ?1 AND ", served!("swarm_id", "?3"), " LIMIT ?2)"),
                 ];
                 for sql in statements {
                     let left = limit.saturating_sub(i64::try_from(removed).unwrap_or(i64::MAX));
@@ -1052,7 +1073,7 @@ impl LifecycleStore for SqliteStore {
                         return Ok(removed);
                     }
                     let n = tx
-                        .execute(sql, params![before, left])
+                        .execute(sql, params![before, left, left_out])
                         .map_err(|e| sql_err(&e))?;
                     removed = removed.saturating_add(n);
                 }
@@ -1060,9 +1081,9 @@ impl LifecycleStore for SqliteStore {
                 if left > 0 {
                     let n = tx
                         .execute(
-                            "DELETE FROM spawn_history WHERE rowid IN (SELECT rowid FROM spawn_history
-                               WHERE at < ?1 LIMIT ?2)",
-                            params![int(history_before.0)?, left],
+                            concat!("DELETE FROM spawn_history WHERE rowid IN (SELECT rowid FROM spawn_history
+                               WHERE at < ?1 AND ", served!("swarm_id", "?3"), " LIMIT ?2)"),
+                            params![int(history_before.0)?, left, left_out],
                         )
                         .map_err(|e| sql_err(&e))?;
                     removed = removed.saturating_add(n);

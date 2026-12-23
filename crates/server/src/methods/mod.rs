@@ -9,6 +9,7 @@ mod credential;
 pub(crate) mod domain;
 mod downgrade;
 pub(crate) mod driver;
+mod inbox;
 mod intents;
 mod lifecycle;
 mod manifest;

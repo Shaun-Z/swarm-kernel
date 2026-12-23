@@ -201,11 +201,13 @@ impl DeliverySim {
 pub fn reachable(from: DeliveryState, outcome_unknown: bool, to: DeliveryState) -> bool {
     let current = DeliveryStatus::new(from, outcome_unknown);
     // A delivery without the stranded mark (SPEC §15.9), as every state-machine
-    // vector describes it: the stranded deadline is not an event it can meet.
-    let mut unmarked = DeliveryEvent::ALL
+    // vector describes it: the stranded deadline is not an event it can meet. Nor is
+    // the recipient's acknowledgement: the vectors describe 0.1, where nothing
+    // produces `consumed`.
+    let mut described = DeliveryEvent::ALL
         .iter()
-        .filter(|e| !e.needs_stranded_mark());
-    unmarked.any(|event| {
+        .filter(|e| !e.needs_stranded_mark() && **e != DeliveryEvent::Acknowledge);
+    described.any(|event| {
         [false, true].iter().any(|idem| {
             transition(
                 current,
@@ -223,6 +225,34 @@ pub fn reachable(from: DeliveryState, outcome_unknown: bool, to: DeliveryState) 
 mod tests {
     use super::*;
     use DeliveryState as S;
+
+    /// The acknowledgement is the one way into `consumed` (SPEC §15.9), from the four
+    /// open states, and there is no way out.
+    #[test]
+    fn only_an_acknowledgement_consumes() {
+        for from in S::ALL {
+            for unknown in [false, true] {
+                assert!(!reachable(from, unknown, S::Consumed), "{from:?}");
+                let current = DeliveryStatus::new(from, unknown);
+                for event in DeliveryEvent::ALL {
+                    let next =
+                        transition(current, event, DriverTraits::default()).map(|t| t.next.state);
+                    let open = matches!(
+                        from,
+                        S::Queued | S::Dispatching | S::HandedOff | S::Uncertain
+                    );
+                    if event == DeliveryEvent::Acknowledge && open {
+                        assert_eq!(next, Ok(S::Consumed), "{from:?}");
+                    } else if from != S::Consumed {
+                        assert_ne!(next, Ok(S::Consumed), "{from:?} {event:?}");
+                    }
+                }
+            }
+        }
+        for to in S::ALL {
+            assert!(!reachable(S::Consumed, false, to), "{to:?}");
+        }
+    }
 
     /// The stranded deadline is the one way from `uncertain` to `expired` (SPEC
     /// §15.9), and only a marked delivery meets it.

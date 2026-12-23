@@ -311,6 +311,11 @@ mod tests {
         let session = json!({"session_id": BOB, "epoch": 1});
         let check = json!({"capability": "shell", "purpose": "p"});
         let list = json!({"swarm_id": SWARM});
+        let node = "node_0123456789ABCDEFGHJKMNPQRS";
+        let id = json!({"swarm_id": SWARM, "origin_node": node, "origin_seq": 1});
+        let ack = json!({"message_ids": [id]});
+        let unknown = json!({"results": [{"message_id": id, "result": "not_found"}]});
+        assert_eq!(json!(alice.ok("message.ack", &ack)), unknown);
         for (method, base, field, value) in [
             ("message.send", send("f"), "from", session.clone()),
             ("message.send", send("f"), "swarm_id", json!(SWARM)),
@@ -320,6 +325,9 @@ mod tests {
             ("capability.check", check.clone(), "swarm_id", json!(SWARM)),
             ("capability.check", check, "ceiling", json!([])),
             ("message.list", list.clone(), "viewer", session.clone()),
+            ("message.ack", ack.clone(), "session", session.clone()),
+            ("message.ack", ack.clone(), "member_id", json!("bob")),
+            ("message.ack", ack, "swarm_id", json!(SWARM)),
             ("session.info", json!({}), "session", session),
         ] {
             let mut p = base;
@@ -336,6 +344,7 @@ mod tests {
             "message.send",
             "message.get",
             "message.list",
+            "message.ack",
             "session.info",
             "capability.check",
         ];

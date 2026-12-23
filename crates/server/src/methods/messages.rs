@@ -7,7 +7,7 @@ use swarm_kernel_core::fingerprint::{SendFields, send_fingerprint};
 use swarm_kernel_core::ids::{DeliveryId, MemberId, SwarmId};
 use swarm_kernel_core::policy::Grant;
 use swarm_kernel_core::traits::{
-    Admission, AdmitOutcome, DeliveryRecord, PrincipalRef, StoreError, StoredMessage, WallMs,
+    Admission, AdmitOutcome, PrincipalRef, StoreError, StoredMessage, WallMs,
 };
 use swarm_kernel_proto::credential::SessionMessageSendParams;
 use swarm_kernel_proto::text::Str;
@@ -39,13 +39,6 @@ enum Viewer {
     Session(MemberId),
 }
 
-/// Whether the delivery was ever handed towards its recipient: a driver leased it.
-/// The one rule for a session's `message.get`, `message.list` and `reply_to` (Lead
-/// #349); the inbox's own mark joins it here (H1-5).
-fn exposed(d: &DeliveryRecord) -> bool {
-    d.lease_epoch > 0
-}
-
 impl Viewer {
     fn sees(&self, m: &StoredMessage) -> bool {
         match self {
@@ -55,7 +48,7 @@ impl Viewer {
             }
             Viewer::Session(member) => {
                 m.delivery.sender == *member
-                    || (m.delivery.recipient == *member && exposed(&m.delivery))
+                    || (m.delivery.recipient == *member && m.delivery.exposed)
             }
         }
     }
@@ -222,7 +215,7 @@ impl<S: Store> Service<S> {
             swarm,
             origin_node: self.config.node_id,
             sender,
-            recipient: to,
+            recipient: to.clone(),
             idempotency_key: p.idempotency_key.0.clone(),
             fingerprint,
             delivery_id,
@@ -261,17 +254,15 @@ impl<S: Store> Service<S> {
         self.committed()?;
         let mut events = Vec::new();
         if !duplicate {
-            // The admission committed: a failed read from here on costs the event,
-            // never the reply (EVENTS-AUDIT).
+            // The admission committed: a failed read from here on costs the event or
+            // delays the wake-up, never the reply (EVENTS-AUDIT).
+            self.wake_member(&swarm, &to);
             let admitted = self
                 .store
                 .delivery(&delivery_id)
                 .map_err(KernelError::from)
                 .and_then(|r| r.ok_or(KernelError::CorruptStore))
-                .and_then(|record| {
-                    self.mark_available(&record)?;
-                    self.state_event(&record)
-                });
+                .and_then(|record| self.state_event(&record));
             match admitted {
                 Ok(event) => events.push(event),
                 Err(e) => self.not_sent(&delivery_id, &e),

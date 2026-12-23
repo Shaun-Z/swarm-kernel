@@ -818,8 +818,13 @@ impl<S: Store> Service<S> {
         p: MemberTerminateParams,
     ) -> Outcome {
         let swarm = p.swarm_id.0;
-        self.in_scope(caller, &swarm)?;
         let scope = p.scope.0;
+        // The operator's scopes only remove power; `one` is a driver's call.
+        if scope == TerminateScope::One {
+            self.in_scope(caller, &swarm)?;
+        } else {
+            self.in_scope_to_end(caller, &swarm)?;
+        }
         // Role per scope (the authority gate checks it first as well).
         if (scope == TerminateScope::One) != caller.driver_id().is_some() {
             return Err(KernelError::Forbidden);
@@ -1793,6 +1798,9 @@ impl<S: Store> Service<S> {
             return events;
         };
         for s in swarms {
+            if self.is_damaged(&s.swarm_id) {
+                continue;
+            }
             let kernel = self
                 .store
                 .authority(&s.swarm_id)
@@ -1802,6 +1810,7 @@ impl<S: Store> Service<S> {
             if kernel && let Ok(more) = self.expire_lifecycle(&s.swarm_id, now) {
                 events.extend(more);
             }
+            self.contain_damage();
         }
         let mono = self.mono();
         let due = self

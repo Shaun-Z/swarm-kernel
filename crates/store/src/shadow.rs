@@ -10,7 +10,8 @@ use swarm_kernel_core::shadow::{
 };
 use swarm_kernel_core::traits::{AuditEvent, OperationRecord, PrincipalRef, StoreError, WallMs};
 
-use crate::codec::{corrupt, int, parse, sql_err, uint};
+use crate::codec::{MAX_NUMBER, corrupt, int, parse, sql_err, uint};
+use crate::damage::served;
 use crate::{AuditCtx, SqliteStore, points, push_audit, record_operation};
 
 const WINDOW_COLUMNS: &str = "window_id, swarm_id, observer, operator, state, opened_at, \
@@ -416,9 +417,22 @@ impl SqliteStore {
     }
 }
 
+fn attempt_row(r: &rusqlite::Row<'_>) -> Result<AttemptRow, StoreError> {
+    let g = |e: rusqlite::Error| sql_err(&e);
+    Ok(AttemptRow {
+        window_id: parse(&r.get::<_, String>(0).map_err(g)?)?,
+        attempt_id: r.get(1).map_err(g)?,
+        state: r.get(2).map_err(g)?,
+        next_deadline: opt_time(r.get(3).map_err(g)?)?,
+    })
+}
+
+/// The Swarm of a comparison window, and so of its detail rows.
+const WINDOW_SWARM: &str = "SELECT swarm_id FROM shadow_windows WHERE window_id = ?1";
+
 impl ShadowStore for SqliteStore {
     fn shadow_window(&self, id: &WindowId) -> Result<Option<WindowRecord>, StoreError> {
-        self.read(|c| {
+        self.read_by_id("shadow window", WINDOW_SWARM, &id.to_string(), |c| {
             Ok(query_windows(
                 c,
                 &format!("SELECT {WINDOW_COLUMNS} FROM shadow_windows WHERE window_id = ?1"),
@@ -436,7 +450,7 @@ impl ShadowStore for SqliteStore {
         limit: usize,
     ) -> Result<Vec<WindowRecord>, StoreError> {
         let limit = i64::try_from(limit).map_err(|_| StoreError::Exhausted)?;
-        self.read(|c| match after {
+        self.read_for(swarm, "shadow window", |c| match after {
             None => query_windows(
                 c,
                 &format!(
@@ -463,7 +477,7 @@ impl ShadowStore for SqliteStore {
     }
 
     fn open_window_of(&self, swarm: &SwarmId) -> Result<Option<WindowRecord>, StoreError> {
-        let rows = self.read(|c| {
+        let rows = self.read_for(swarm, "shadow window", |c| {
             query_windows(
                 c,
                 &format!(
@@ -478,7 +492,7 @@ impl ShadowStore for SqliteStore {
     }
 
     fn policy_committer(&self, swarm: &SwarmId) -> Result<Option<PrincipalRef>, StoreError> {
-        self.read(|c| {
+        self.read_for(swarm, "policy", |c| {
             let who: Option<Option<String>> = c
                 .query_row(
                     "SELECT committed_by FROM policies WHERE swarm_id = ?1",
@@ -604,12 +618,21 @@ impl ShadowStore for SqliteStore {
         )
     }
 
-    fn shadow_total(&self) -> Result<u64, StoreError> {
+    fn shadow_total(&self, per_window: u64) -> Result<u64, StoreError> {
         self.read(|c| {
             let n: i64 = c
                 .query_row(
-                    "SELECT coalesce(sum(observations), 0) FROM shadow_windows",
-                    [],
+                    concat!(
+                        "SELECT coalesce(sum(min(observations, ?1)), 0) FROM shadow_windows
+                         WHERE typeof(observations) = 'integer'
+                           AND observations BETWEEN 0 AND ?2 AND ",
+                        served!("swarm_id", "?3")
+                    ),
+                    params![
+                        int(per_window.min(MAX_NUMBER))?,
+                        int(MAX_NUMBER)?,
+                        self.left_out
+                    ],
                     |r| r.get(0),
                 )
                 .map_err(|e| sql_err(&e))?;
@@ -622,20 +645,25 @@ impl ShadowStore for SqliteStore {
         window: &WindowId,
         observation_id: &str,
     ) -> Result<Option<[u8; 32]>, StoreError> {
-        self.read(|c| {
-            let digest: Option<Vec<u8>> = c
-                .query_row(
-                    "SELECT digest FROM shadow_observations
+        self.read_by_id(
+            "shadow observation",
+            WINDOW_SWARM,
+            &window.to_string(),
+            |c| {
+                let digest: Option<Vec<u8>> = c
+                    .query_row(
+                        "SELECT digest FROM shadow_observations
                      WHERE window_id = ?1 AND observation_id = ?2",
-                    params![window.to_string(), observation_id],
-                    |r| r.get(0),
-                )
-                .optional()
-                .map_err(|e| sql_err(&e))?;
-            digest
-                .map(|d| <[u8; 32]>::try_from(d.as_slice()).map_err(|_| corrupt()))
-                .transpose()
-        })
+                        params![window.to_string(), observation_id],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(|e| sql_err(&e))?;
+                digest
+                    .map(|d| <[u8; 32]>::try_from(d.as_slice()).map_err(|_| corrupt()))
+                    .transpose()
+            },
+        )
     }
 
     fn shadow_attempt(
@@ -643,7 +671,7 @@ impl ShadowStore for SqliteStore {
         window: &WindowId,
         attempt_id: &str,
     ) -> Result<Option<AttemptRow>, StoreError> {
-        self.read(|c| {
+        self.read_by_id("shadow attempt", WINDOW_SWARM, &window.to_string(), |c| {
             let row = c
                 .query_row(
                     "SELECT attempt_id, state, next_deadline FROM shadow_attempts
@@ -670,20 +698,25 @@ impl ShadowStore for SqliteStore {
         window: &WindowId,
         before: &CapturePoint,
     ) -> Result<bool, StoreError> {
-        self.read(|c| {
-            c.query_row(
-                "SELECT EXISTS(SELECT 1 FROM shadow_scope_changes WHERE window_id = ?1
+        self.read_by_id(
+            "shadow observation",
+            WINDOW_SWARM,
+            &window.to_string(),
+            |c| {
+                c.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM shadow_scope_changes WHERE window_id = ?1
                    AND ((run_id = ?2 AND ordinal < ?3) OR (run_id <> ?2 AND observed_at < ?4)))",
-                params![
-                    window.to_string(),
-                    before.run_id,
-                    int(before.ordinal)?,
-                    int(before.observed_at.0)?
-                ],
-                |r| r.get(0),
-            )
-            .map_err(|e| sql_err(&e))
-        })
+                    params![
+                        window.to_string(),
+                        before.run_id,
+                        int(before.ordinal)?,
+                        int(before.observed_at.0)?
+                    ],
+                    |r| r.get(0),
+                )
+                .map_err(|e| sql_err(&e))
+            },
+        )
     }
 
     fn fact_members(
@@ -693,30 +726,35 @@ impl ShadowStore for SqliteStore {
         before: &CapturePoint,
         limit: usize,
     ) -> Result<Vec<String>, StoreError> {
-        self.read(|c| {
-            let mut stmt = c
-                .prepare(
-                    "SELECT DISTINCT member FROM shadow_observations
+        self.read_by_id(
+            "shadow observation",
+            WINDOW_SWARM,
+            &window.to_string(),
+            |c| {
+                let mut stmt = c
+                    .prepare(
+                        "SELECT DISTINCT member FROM shadow_observations
                      WHERE window_id = ?1 AND kind = 'fact' AND fact = ?2 AND member IS NOT NULL
                        AND ((run_id = ?3 AND ordinal < ?4) OR (run_id <> ?3 AND observed_at < ?5))
                      ORDER BY member LIMIT ?6",
-                )
-                .map_err(|e| sql_err(&e))?;
-            let rows = stmt
-                .query_map(
-                    params![
-                        window.to_string(),
-                        kind,
-                        before.run_id,
-                        int(before.ordinal)?,
-                        int(before.observed_at.0)?,
-                        i64::try_from(limit).map_err(|_| StoreError::Exhausted)?
-                    ],
-                    |r| r.get::<_, String>(0),
-                )
-                .map_err(|e| sql_err(&e))?;
-            rows.map(|r| r.map_err(|e| sql_err(&e))).collect()
-        })
+                    )
+                    .map_err(|e| sql_err(&e))?;
+                let rows = stmt
+                    .query_map(
+                        params![
+                            window.to_string(),
+                            kind,
+                            before.run_id,
+                            int(before.ordinal)?,
+                            int(before.observed_at.0)?,
+                            i64::try_from(limit).map_err(|_| StoreError::Exhausted)?
+                        ],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .map_err(|e| sql_err(&e))?;
+                rows.map(|r| r.map_err(|e| sql_err(&e))).collect()
+            },
+        )
     }
 
     fn shadow_lineage(
@@ -724,7 +762,7 @@ impl ShadowStore for SqliteStore {
         window: &WindowId,
         limit: usize,
     ) -> Result<Vec<LineageRow>, StoreError> {
-        self.read(|c| {
+        self.read_by_id("shadow lineage", WINDOW_SWARM, &window.to_string(), |c| {
             let mut stmt = c
                 .prepare(
                     "SELECT key, run_id, ordinal, observed_at, data FROM shadow_lineage
@@ -769,7 +807,7 @@ impl ShadowStore for SqliteStore {
         window: &WindowId,
         proposal_ref: &str,
     ) -> Result<Option<CapturePoint>, StoreError> {
-        self.read(|c| {
+        self.read_by_id("shadow proposal", WINDOW_SWARM, &window.to_string(), |c| {
             let row: Option<(Option<String>, Option<i64>, Option<i64>)> = c
                 .query_row(
                     "SELECT run_id, ordinal, observed_at FROM shadow_proposals
@@ -798,52 +836,57 @@ impl ShadowStore for SqliteStore {
         before: &CapturePoint,
     ) -> Result<Option<FactRow>, StoreError> {
         type Raw = (String, i64, i64, Vec<u8>);
-        self.read(|c| {
-            let query =
-                |sql: &str, p: &[&dyn rusqlite::ToSql]| -> Result<Option<Raw>, StoreError> {
-                    c.query_row(sql, p, |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
-                        .optional()
-                        .map_err(|e| sql_err(&e))
-                };
-            let (w, ordinal, at) = (
-                window.to_string(),
-                int(before.ordinal)?,
-                int(before.observed_at.0)?,
-            );
-            // Within the stage's run, capture order only: `observed_at` cannot
-            // reorder facts of one run (SPEC §13.5).
-            let same = query(
-                "SELECT run_id, ordinal, observed_at, body FROM shadow_observations
+        self.read_by_id(
+            "shadow observation",
+            WINDOW_SWARM,
+            &window.to_string(),
+            |c| {
+                let query =
+                    |sql: &str, p: &[&dyn rusqlite::ToSql]| -> Result<Option<Raw>, StoreError> {
+                        c.query_row(sql, p, |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+                            .optional()
+                            .map_err(|e| sql_err(&e))
+                    };
+                let (w, ordinal, at) = (
+                    window.to_string(),
+                    int(before.ordinal)?,
+                    int(before.observed_at.0)?,
+                );
+                // Within the stage's run, capture order only: `observed_at` cannot
+                // reorder facts of one run (SPEC §13.5).
+                let same = query(
+                    "SELECT run_id, ordinal, observed_at, body FROM shadow_observations
                  WHERE window_id = ?1 AND kind = 'fact' AND fact = ?2 AND member IS ?3
                    AND run_id = ?4 AND ordinal < ?5
                  ORDER BY ordinal DESC, seq DESC LIMIT 1",
-                params![w, kind, member, before.run_id, ordinal],
-            )?;
-            let other = query(
-                "SELECT run_id, ordinal, observed_at, body FROM shadow_observations
+                    params![w, kind, member, before.run_id, ordinal],
+                )?;
+                let other = query(
+                    "SELECT run_id, ordinal, observed_at, body FROM shadow_observations
                  WHERE window_id = ?1 AND kind = 'fact' AND fact = ?2 AND member IS ?3
                    AND run_id <> ?4 AND observed_at < ?5
                  ORDER BY observed_at DESC, ordinal DESC, seq DESC LIMIT 1",
-                params![w, kind, member, before.run_id, at],
-            )?;
-            let row = match (same, other) {
-                (Some(s), Some(o)) => Some(if o.2 > s.2 { o } else { s }),
-                (s, o) => s.or(o),
-            };
-            row.map(|(run_id, ordinal, observed_at, data)| {
-                Ok(FactRow {
-                    kind: kind.to_owned(),
-                    member: member.map(str::to_owned),
-                    at: CapturePoint {
-                        run_id,
-                        ordinal: uint(ordinal)?,
-                        observed_at: WallMs(uint(observed_at)?),
-                    },
-                    data,
+                    params![w, kind, member, before.run_id, at],
+                )?;
+                let row = match (same, other) {
+                    (Some(s), Some(o)) => Some(if o.2 > s.2 { o } else { s }),
+                    (s, o) => s.or(o),
+                };
+                row.map(|(run_id, ordinal, observed_at, data)| {
+                    Ok(FactRow {
+                        kind: kind.to_owned(),
+                        member: member.map(str::to_owned),
+                        at: CapturePoint {
+                            run_id,
+                            ordinal: uint(ordinal)?,
+                            observed_at: WallMs(uint(observed_at)?),
+                        },
+                        data,
+                    })
                 })
-            })
-            .transpose()
-        })
+                .transpose()
+            },
+        )
     }
 
     fn shadow_aliases(
@@ -852,7 +895,7 @@ impl ShadowStore for SqliteStore {
         alias: u64,
         run_id: &str,
     ) -> Result<Vec<AliasRow>, StoreError> {
-        self.read(|c| {
+        self.read_by_id("shadow alias", WINDOW_SWARM, &window.to_string(), |c| {
             let mut stmt = c
                 .prepare(
                     "SELECT alias, lineage, run_id, ordinal FROM shadow_aliases
@@ -889,7 +932,7 @@ impl ShadowStore for SqliteStore {
         window: &WindowId,
         gap_id: &str,
     ) -> Result<Option<[u8; 32]>, StoreError> {
-        self.read(|c| {
+        self.read_by_id("shadow gap", WINDOW_SWARM, &window.to_string(), |c| {
             let digest: Option<Option<Vec<u8>>> = c
                 .query_row(
                     "SELECT digest FROM shadow_gaps
@@ -968,7 +1011,7 @@ impl ShadowStore for SqliteStore {
     }
 
     fn shadow_aggregates(&self, window: &WindowId) -> Result<Vec<(AggregateKey, u64)>, StoreError> {
-        self.read(|c| {
+        self.read_by_id("shadow aggregate", WINDOW_SWARM, &window.to_string(), |c| {
             let mut stmt = c
                 .prepare(
                     "SELECT operation, stage, counter, code, n FROM shadow_aggregates
@@ -1000,7 +1043,7 @@ impl ShadowStore for SqliteStore {
         limit: usize,
     ) -> Result<Vec<CaptureRow>, StoreError> {
         let limit = i64::try_from(limit).map_err(|_| StoreError::Exhausted)?;
-        self.read(|c| {
+        self.read_by_id("shadow capture", WINDOW_SWARM, &window.to_string(), |c| {
             let mut stmt = c
                 .prepare(
                     "SELECT run_id, count, min_ordinal, max_ordinal, last_at, duplicates FROM shadow_captures
@@ -1037,7 +1080,7 @@ impl ShadowStore for SqliteStore {
     }
 
     fn shadow_capture_count(&self, window: &WindowId) -> Result<u64, StoreError> {
-        self.read(|c| {
+        self.read_by_id("shadow capture", WINDOW_SWARM, &window.to_string(), |c| {
             let n: i64 = c
                 .query_row(
                     "SELECT count(*) FROM shadow_captures WHERE window_id = ?1",
@@ -1051,7 +1094,7 @@ impl ShadowStore for SqliteStore {
 
     fn shadow_gaps(&self, window: &WindowId, limit: usize) -> Result<Vec<GapRow>, StoreError> {
         let limit = i64::try_from(limit).map_err(|_| StoreError::Exhausted)?;
-        self.read(|c| {
+        self.read_by_id("shadow gap", WINDOW_SWARM, &window.to_string(), |c| {
             let mut stmt = c
                 .prepare(
                     "SELECT source, reason, count, from_ms, to_ms FROM shadow_gaps
@@ -1087,7 +1130,7 @@ impl ShadowStore for SqliteStore {
     }
 
     fn shadow_gap_count(&self, window: &WindowId) -> Result<u64, StoreError> {
-        self.read(|c| {
+        self.read_by_id("shadow gap", WINDOW_SWARM, &window.to_string(), |c| {
             let n: i64 = c
                 .query_row(
                     "SELECT count(*) FROM shadow_gaps WHERE window_id = ?1",
@@ -1168,42 +1211,28 @@ impl ShadowStore for SqliteStore {
     }
 
     fn due_attempts(&self, due: WallMs, limit: usize) -> Result<Vec<AttemptRow>, StoreError> {
-        let limit = i64::try_from(limit).map_err(|_| StoreError::Exhausted)?;
         self.read(|c| {
             let mut stmt = c
-                .prepare(
-                    "SELECT window_id, attempt_id, state, next_deadline FROM shadow_attempts
-                     WHERE next_deadline IS NOT NULL AND next_deadline <= ?1
-                     ORDER BY next_deadline LIMIT ?2",
-                )
+                .prepare(concat!(
+                    "SELECT a.window_id, a.attempt_id, a.state, a.next_deadline, w.swarm_id
+                     FROM shadow_attempts a LEFT JOIN shadow_windows w ON w.window_id = a.window_id
+                     WHERE a.next_deadline IS NOT NULL AND a.next_deadline <= ?1 AND ",
+                    served!("coalesce(w.swarm_id, '')", "?2"),
+                    " ORDER BY a.next_deadline"
+                ))
                 .map_err(|e| sql_err(&e))?;
             let rows = stmt
-                .query_map(params![int(due.0)?, limit], |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, Vec<u8>>(2)?,
-                        r.get::<_, Option<i64>>(3)?,
-                    ))
+                .query_map(params![int(due.0)?, self.left_out], |r| {
+                    Ok((r.get(4).ok(), attempt_row(r)))
                 })
-                .map_err(|e| sql_err(&e))?
-                .collect::<Result<Vec<_>, _>>()
                 .map_err(|e| sql_err(&e))?;
-            rows.into_iter()
-                .map(|(window, attempt_id, state, next)| {
-                    Ok(AttemptRow {
-                        window_id: parse(&window)?,
-                        attempt_id,
-                        state,
-                        next_deadline: opt_time(next)?,
-                    })
-                })
-                .collect()
+            self.readable("shadow attempt", rows, limit)
         })
     }
 
     fn prune_shadow(&mut self, before: WallMs, max: usize) -> Result<usize, StoreError> {
         let max = i64::try_from(max).map_err(|_| StoreError::Exhausted)?;
+        let left_out = self.left_out.clone();
         self.write(
             points::SHADOW_PRUNE,
             points::SHADOW_PRUNE_COMMIT,
@@ -1211,12 +1240,11 @@ impl ShadowStore for SqliteStore {
                 let ids: Vec<String> = {
                     let mut stmt = tx
                         .prepare(
-                            "SELECT window_id FROM shadow_windows
-                         WHERE state <> 'open' AND coalesce(discarded_at, closed_at) < ?1
-                         ORDER BY coalesce(discarded_at, closed_at) LIMIT ?2",
+                            concat!("SELECT window_id FROM shadow_windows
+                         WHERE state <> 'open' AND coalesce(discarded_at, closed_at) < ?1 AND ", served!("swarm_id", "?3"), "                          ORDER BY coalesce(discarded_at, closed_at) LIMIT ?2"),
                         )
                         .map_err(|e| sql_err(&e))?;
-                    stmt.query_map(params![int(before.0)?, max], |r| r.get(0))
+                    stmt.query_map(params![int(before.0)?, max, left_out], |r| r.get(0))
                         .map_err(|e| sql_err(&e))?
                         .collect::<Result<_, _>>()
                         .map_err(|e| sql_err(&e))?

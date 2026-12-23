@@ -316,7 +316,10 @@ pub fn parse_request(bytes: &[u8]) -> Result<Request, String> {
     };
     const MEMBERS: [&str; 6] = ["format", "operator", "kind", "method", "params", "receipt"];
     if let Some(k) = top.keys().find(|k| !MEMBERS.contains(&k.as_str())) {
-        return Err(format!("request file: unknown member `{k}`"));
+        return Err(format!(
+            "request file: unknown member {}",
+            shown(&[quoted(k)])
+        ));
     }
     if top.get("format") != Some(&json!(1)) {
         return Err("request file: format must be 1".into());
@@ -484,12 +487,23 @@ pub(crate) fn shown(lines: &[String]) -> String {
     let lines = lines.iter().map(|line| {
         line.chars()
             .map(|c| match c {
-                '\u{61c}'
+                '\u{ad}'
+                | '\u{34f}'
+                | '\u{61c}'
+                | '\u{115f}'..='\u{1160}'
+                | '\u{17b4}'..='\u{17b5}'
+                | '\u{180e}'
                 | '\u{200b}'..='\u{200f}'
                 | '\u{2028}'..='\u{202e}'
                 | '\u{2060}'..='\u{206f}'
+                | '\u{3164}'
+                | '\u{fe00}'..='\u{fe0f}'
                 | '\u{feff}'
-                | '\u{e0000}'..='\u{e007f}' => c.escape_unicode().to_string(),
+                | '\u{ffa0}'
+                | '\u{fff9}'..='\u{fffb}'
+                | '\u{1d173}'..='\u{1d17a}'
+                | '\u{e0000}'..='\u{e007f}'
+                | '\u{e0100}'..='\u{e01ef}' => c.escape_unicode().to_string(),
                 c if c.is_control() => c.escape_unicode().to_string(),
                 c => c.to_string(),
             })
@@ -498,12 +512,24 @@ pub(crate) fn shown(lines: &[String]) -> String {
     lines.collect::<Vec<_>>().join("\n")
 }
 
+/// `path` as a message shows it: what a request file names may hold any character.
+pub fn shown_path(path: &std::path::Path) -> String {
+    shown(&[path.display().to_string()])
+}
+
+/// A message for stderr. It may have several lines; nothing else in it acts on the
+/// terminal.
+pub fn message(text: &str) -> String {
+    let lines: Vec<String> = text.split('\n').map(str::to_owned).collect();
+    shown(&lines)
+}
+
 fn unreadable(_: StoreError) -> String {
     "the ledger cannot be read, so the request cannot be shown".to_owned()
 }
 
 /// JSON-encoded, so no control character reaches the terminal.
-fn quoted(text: &str) -> String {
+pub(crate) fn quoted(text: &str) -> String {
     json!(text).to_string()
 }
 

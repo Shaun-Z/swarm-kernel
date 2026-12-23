@@ -28,19 +28,28 @@ fn main() -> ExitCode {
     let invocation = match cli::parse(&args) {
         Ok(i) => i,
         Err(e) => {
-            eprintln!("swarm-kernel: {e}");
+            complain(&e);
             return ExitCode::from(2);
         }
     };
     match run(invocation) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            // `eprintln!` would panic, and change the exit status, if stderr were
-            // unwritable.
-            let _ = writeln!(std::io::stderr(), "swarm-kernel: {e}");
+            complain(&e);
             ExitCode::from(1)
         }
     }
+}
+
+/// Prints a message on stderr. It may hold text that somebody else chose, such as a
+/// request file's, so nothing in it acts on the terminal. `eprintln!` would panic, and
+/// change the exit status, if stderr were unwritable.
+fn complain(text: &str) {
+    let _ = writeln!(
+        std::io::stderr(),
+        "swarm-kernel: {}",
+        operator::message(text)
+    );
 }
 
 /// Prints one JSON object on stdout.
@@ -350,7 +359,7 @@ fn approve(
         ttl,
         kernel,
         os::now(),
-        &mut |path, body| home::write_token_file(path, body).map(drop),
+        &mut |path, body| home::write_receipt_file(path, body).map(drop),
     )?;
     emit(&out)
 }
@@ -493,10 +502,10 @@ fn prepare(
         let _ = writeln!(
             err,
             "swarm-kernel: {} is written, but {e}",
-            done.path.display()
+            operator::shown_path(&done.path)
         );
     }
-    let _ = writeln!(err, "{}", done.text);
+    let _ = writeln!(err, "{}", operator::message(&done.text));
     Ok(())
 }
 
@@ -552,7 +561,7 @@ fn downgrade(home: &Path, request_path: &Path, receipt: &Path) -> Result<(), Str
         }
     })?;
     if let Some(note) = &out.note {
-        eprintln!("swarm-kernel: {note}");
+        complain(note);
     }
     emit(&serde_json::to_value(&out.record).map_err(|_| "cannot encode the record")?)
 }

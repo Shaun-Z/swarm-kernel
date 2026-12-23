@@ -36,11 +36,23 @@ pub fn parse<T: std::str::FromStr>(text: &str) -> Result<T, StoreError> {
 
 /// A stored integer as `u64`; negative values are corruption.
 pub fn uint(v: i64) -> Result<u64, StoreError> {
-    u64::try_from(v).map_err(|_| StoreError::Corrupt)
+    match u64::try_from(v) {
+        Ok(v) if v <= MAX_NUMBER => Ok(v),
+        _ => Err(StoreError::Corrupt),
+    }
 }
 
-/// A `u64` for SQLite; values above `i64::MAX` cannot be stored.
+/// The largest number the protocol can carry (SPEC §4). Nothing the kernel stores comes
+/// near it, so a larger stored one is damage. It never gets as far as an answer, where
+/// it could only fail as the kernel's own error.
+pub const MAX_NUMBER: u64 = (1 << 53) - 1;
+
+/// A `u64` for SQLite. One above [`MAX_NUMBER`] is refused: the kernel would take its own
+/// row for damage ([`uint`]).
 pub fn int(v: u64) -> Result<i64, StoreError> {
+    if v > MAX_NUMBER {
+        return Err(StoreError::Exhausted);
+    }
     i64::try_from(v).map_err(|_| StoreError::Exhausted)
 }
 
@@ -136,6 +148,7 @@ impl Row {
             sender: parse(&text(4)?)?,
             recipient: parse(&text(5)?)?,
             status: DeliveryStatus::new(state, flag(7)?),
+            exposed: strict(24)?,
             lease_epoch: num(8)?,
             lease_open: strict(9)?,
             lease_holder: holder,
@@ -149,7 +162,20 @@ impl Row {
         // imported from a native Swarm records none.
         let lease_consistent = !record.lease_open
             || (record.lease_epoch > 0 && record.status.state != DeliveryState::Queued);
-        if record.deadline().is_consistent() && lease_consistent {
+        // Whatever was leased or acknowledged was exposed (SPEC §15.9).
+        let exposure_consistent = record.exposed
+            || (record.lease_epoch == 0 && record.status.state != DeliveryState::Consumed);
+        // Stranding leaves `queued` and `dispatching` for good (SPEC §15.9).
+        let strand_consistent = !record.domain.stranded
+            || !matches!(
+                record.status.state,
+                DeliveryState::Queued | DeliveryState::Dispatching
+            );
+        if record.deadline().is_consistent()
+            && lease_consistent
+            && exposure_consistent
+            && strand_consistent
+        {
             Ok(record)
         } else {
             Err(StoreError::Corrupt)

@@ -240,13 +240,14 @@ impl ShadowStore for MemoryStore {
         })
     }
 
-    fn shadow_total(&self) -> Result<u64, StoreError> {
+    fn shadow_total(&self, per_window: u64) -> Result<u64, StoreError> {
         Ok(self
             .read()?
             .shadow
             .windows
             .values()
-            .map(|w| w.observations)
+            .filter(|w| !self.left_out.contains(&w.swarm))
+            .map(|w| w.observations.min(per_window))
             .fold(0, u64::saturating_add))
     }
 
@@ -675,12 +676,15 @@ impl ShadowStore for MemoryStore {
     }
 
     fn due_attempts(&self, due: WallMs, limit: usize) -> Result<Vec<AttemptRow>, StoreError> {
-        let mut rows: Vec<AttemptRow> = self
-            .read()?
-            .shadow
+        let shadow = &self.read()?.shadow;
+        let mut rows: Vec<AttemptRow> = shadow
             .attempts
             .values()
             .filter(|a| a.next_deadline.is_some_and(|d| d <= due))
+            .filter(|a| {
+                let window = shadow.windows.get(&a.window_id);
+                !window.is_some_and(|w| self.left_out.contains(&w.swarm))
+            })
             .cloned()
             .collect();
         rows.sort_by_key(|a| a.next_deadline);
@@ -689,6 +693,7 @@ impl ShadowStore for MemoryStore {
     }
 
     fn prune_shadow(&mut self, before: WallMs, max: usize) -> Result<usize, StoreError> {
+        let left_out = self.left_out.clone();
         self.write(points::SHADOW_PRUNE, |t| {
             let mut old: Vec<(WallMs, WindowId)> = t
                 .shadow
@@ -696,7 +701,8 @@ impl ShadowStore for MemoryStore {
                 .values()
                 .filter_map(|w| {
                     let ended = w.discarded_at.or(w.closed_at)?;
-                    (w.state != WindowState::Open && ended < before).then_some((ended, w.window_id))
+                    (!left_out.contains(&w.swarm) && w.state != WindowState::Open && ended < before)
+                        .then_some((ended, w.window_id))
                 })
                 .collect();
             old.sort();

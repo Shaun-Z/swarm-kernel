@@ -33,11 +33,12 @@ fn random_error(_: swarm_kernel_core::traits::RandomError) -> KernelError {
 impl<S: Store> Service<S> {
     pub(crate) fn swarm_register(&mut self, caller: &Caller, p: SwarmRegisterParams) -> Outcome {
         match self.register_once(caller, &p) {
-            // Another connection registered this natural key or committed this
-            // operation after the checks: once more, which answers as they do
-            // (the existing registered Swarm, the refusal of a created one,
-            // `not_found` outside the scopes, or the replay), never with a bare
-            // conflict (verifier #319, Lead #334 B1).
+            // Another connection registered this natural key or the first Swarm of
+            // this locator, or committed this operation, after the checks: once
+            // more, which answers as they do (the existing registered Swarm, the
+            // refusal of a created one, `not_found` outside the scopes, or the
+            // replay), never with a bare conflict, or registers the Swarm in that
+            // Project (verifier #319, Lead #334 B1, #342).
             Err(KernelError::Conflict(_)) => self.register_once(caller, &p),
             other => other,
         }
@@ -51,10 +52,11 @@ impl<S: Store> Service<S> {
         }
         let locator = p.locator.as_str();
         let team = p.team_id.0.clone();
-        if let Some(existing) = self.store.swarm_by_key(locator, &team)? {
+        if let Some(existing) = self.store.swarm_id_by_key(locator, &team)? {
             // An existing swarm outside the caller's scopes is not revealed, and a
             // created one is never answered as registered.
-            self.registrable(caller, &existing.swarm_id)?;
+            self.registrable(caller, &existing)?;
+            let existing = self.store.swarm(&existing)?.ok_or_else(not_found)?;
             let result = to_object(&SwarmRegisterResult {
                 project_id: Str(existing.project_id),
                 swarm_id: Str(existing.swarm_id),
@@ -97,12 +99,24 @@ impl<S: Store> Service<S> {
     /// policy revision 1 and its plan's `create` intents, in one transaction. The
     /// gate (a pre-creation grant) ran before; the order here is replay, natural
     /// key, policy and plan, then the write, whose store step re-reads the operator.
+    ///
+    /// The write refuses when another connection committed this operation, a Swarm
+    /// with this natural key or the first Swarm of this locator after the checks
+    /// (verifier #319, Lead #342): once more, which answers as the checks do or
+    /// creates the Swarm in that Project.
     pub(crate) fn swarm_create(&mut self, caller: &Caller, p: SwarmCreateParams) -> Outcome {
+        match self.create_once(caller, &p) {
+            Err(KernelError::Conflict(_)) => self.create_once(caller, &p),
+            other => other,
+        }
+    }
+
+    fn create_once(&mut self, caller: &Caller, p: &SwarmCreateParams) -> Outcome {
         let PrincipalRef::Operator(operator) = caller.principal else {
             return Err(KernelError::Forbidden);
         };
         let key = Self::op_key(caller, Method::SwarmCreate, &p.operation_id.0);
-        let digest = Self::params_digest(&p)?;
+        let digest = Self::params_digest(p)?;
         if let Some(result) = self.replay(&key, &digest)? {
             return Ok((result, Vec::new()));
         }
@@ -110,11 +124,9 @@ impl<S: Store> Service<S> {
         // the caller's scopes is not revealed.
         let locator = p.registration.locator.as_str();
         let team = p.registration.team_id.0.clone();
-        if let Some(existing) = self.store.swarm_by_key(locator, &team)? {
-            self.in_scope(caller, &existing.swarm_id)?;
-            return Err(KernelError::SwarmExists {
-                swarm: existing.swarm_id,
-            });
+        if let Some(existing) = self.store.swarm_id_by_key(locator, &team)? {
+            self.in_scope(caller, &existing)?;
+            return Err(KernelError::SwarmExists { swarm: existing });
         }
         // 2. The policy, as `policy.commit` validates it on a `kernel` Swarm.
         let next = p
@@ -204,31 +216,9 @@ impl<S: Store> Service<S> {
             intents: super::intents::member_intents(&write),
         })?;
         write.policy = Some(record);
-        write.operation = Some(self.operation(key.clone(), digest, &result)?);
-        match self.commit_lifecycle_write(write) {
-            Ok(()) => Ok((result, Vec::new())),
-            // Another connection committed this operation or a Swarm with this
-            // natural key after the checks above (verifier #319): answer as those
-            // checks would have, never with a bare conflict.
-            Err(KernelError::Conflict(_)) => {
-                if let Some(result) = self.replay(&key, &digest)? {
-                    return Ok((result, Vec::new()));
-                }
-                match self
-                    .store
-                    .swarm_by_key(locator, &p.registration.team_id.0)?
-                {
-                    Some(existing) => {
-                        self.in_scope(caller, &existing.swarm_id)?;
-                        Err(KernelError::SwarmExists {
-                            swarm: existing.swarm_id,
-                        })
-                    }
-                    None => Err(KernelError::Conflict("the stored state changed")),
-                }
-            }
-            Err(e) => Err(e),
-        }
+        write.operation = Some(self.operation(key, digest, &result)?);
+        self.commit_lifecycle_write(write)?;
+        Ok((result, Vec::new()))
     }
 
     pub(crate) fn policy_commit(&mut self, caller: &Caller, p: PolicyCommitParams) -> Outcome {

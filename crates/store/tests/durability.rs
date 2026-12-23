@@ -10,7 +10,9 @@ mod tests {
 
     use rusqlite::Connection;
     use serde_json::{Value, json};
-    use swarm_kernel_core::traits::{FaultInjector, LedgerStore, NoFaults, WallMs};
+    use swarm_kernel_core::traits::{
+        FaultInjector, InjectedFault, LedgerStore, NoFaults, StoreError, WallMs,
+    };
     use swarm_kernel_server::service::AFTER_COMMIT;
     use swarm_kernel_store::{DB_FILE, OpenError, SCHEMA_VERSION, SqliteStore, points};
     use swarm_kernel_testkit::backend::{DirGuard, FixtureStore, make_private_dir, temp_store_dir};
@@ -317,6 +319,7 @@ mod tests {
                 sender: "alice".parse().unwrap(),
                 recipient: "bob".parse().unwrap(),
                 status: DeliveryStatus::new(DeliveryState::Queued, false),
+                exposed: false,
                 lease_epoch: 0,
                 lease_open: false,
                 lease_holder: None,
@@ -491,7 +494,7 @@ mod tests {
             pragmas["user_version"],
             format!("Integer({SCHEMA_VERSION})")
         );
-        assert_eq!(SCHEMA_VERSION, 17);
+        assert_eq!(SCHEMA_VERSION, 18);
         use swarm_kernel_core::traits::{ControlStore, OutboxStore, PrincipalRef, PrincipalStore};
         assert!(store.swarm(&SWARM.parse().unwrap()).unwrap().is_some());
         assert!(store.delivery(&D1.parse().unwrap()).unwrap().is_some());
@@ -605,7 +608,7 @@ mod tests {
             store.policy_committer(&SWARM.parse().unwrap()).unwrap(),
             None
         );
-        assert_eq!(store.shadow_total().unwrap(), 0);
+        assert_eq!(store.shadow_total(u64::from(u32::MAX)).unwrap(), 0);
         let obs = PrincipalRef::Observer(OBS.parse().unwrap());
         store
             .create_principal(obs, Some(OP.parse().unwrap()), [7; 32], WallMs(NOW))
@@ -1054,7 +1057,12 @@ mod tests {
         .unwrap();
         drop(c);
         let store = h.service.store_mut();
-        assert!(store.principal(&op).is_err(), "the row is unreadable");
+        // The operator keeps its other Swarms (Lead #461); the list of all principals,
+        // which says who holds a Swarm, stays unreadable.
+        let swarm = SWARM.parse().unwrap();
+        let kept = store.principal(&op).unwrap().unwrap().scopes;
+        assert_eq!(kept.into_iter().collect::<Vec<_>>(), [swarm]);
+        assert!(store.principals().is_err(), "the row is unreadable");
         let done = store
             .revoke_principal(&op, WallMs(NOW), &[])
             .unwrap()
@@ -1465,15 +1473,12 @@ mod tests {
         drop(store);
         let mut store = SqliteStore::open(&dir, faults.clone()).unwrap();
         faults.arm(points::PRUNE_COMMIT, 1);
-        assert!(
-            store
-                .prune(
-                    WallMs(u64::MAX / 2),
-                    WallMs(u64::MAX / 2),
-                    1_000,
-                    WallMs(NOW)
-                )
-                .is_err()
+        let all = WallMs((1 << 53) - 1);
+        assert_eq!(
+            store.prune(all, all, 1_000, WallMs(NOW)),
+            Err(StoreError::Injected(InjectedFault {
+                point: points::PRUNE_COMMIT
+            }))
         );
         assert_eq!(store.snapshot().unwrap(), before);
     }
@@ -2035,6 +2040,145 @@ mod tests {
         );
         drop(c);
         check_invariants(&path, None);
+    }
+
+    /// V18 (H1-5-VC3 V3): a deadline above the largest number of the protocol, which an
+    /// older kernel could store, becomes that number. Damage and every other value stay.
+    #[test]
+    fn a_v17_database_migrates_to_v18_with_no_deadline_after_the_last() {
+        let dir = temp_store_dir().unwrap();
+        let _guard = DirGuard(dir.clone());
+        let path = swarm_kernel_store::create_v17_database(&dir).unwrap();
+        let max: i64 = (1 << 53) - 1;
+        let stored = [
+            (Some(max + 1), Some(max)),
+            (Some(max + 60_000), Some(max)),
+            (Some(i64::MAX), Some(max)),
+            (Some(max), Some(max)),
+            (Some(max - 1), Some(max - 1)),
+            (Some(0), Some(0)),
+            (Some(-1), Some(-1)),
+            (Some(i64::MIN), Some(i64::MIN)),
+            (None, None),
+        ];
+        {
+            let c = Connection::open(&path).unwrap();
+            c.execute_batch("PRAGMA foreign_keys = OFF").unwrap();
+            for (n, (old, _)) in (1..).zip(stored) {
+                let sql =
+                    "INSERT INTO shadow_attempts VALUES ('win', printf('%02d', ?1), x'00', ?2)";
+                c.execute(sql, rusqlite::params![n, old]).unwrap();
+            }
+        }
+        drop(SqliteStore::open(&dir, Arc::new(NoFaults)).unwrap());
+        let c = Connection::open(&path).unwrap();
+        let mut stmt = c
+            .prepare("SELECT next_deadline FROM shadow_attempts ORDER BY attempt_id")
+            .unwrap();
+        let rows = stmt.query_map([], |r| r.get(0)).unwrap();
+        let after: Vec<Option<i64>> = rows.collect::<Result<_, _>>().unwrap();
+        assert_eq!(after, stored.map(|(_, new)| new));
+    }
+
+    /// V18 (H1-5): what was leased is exposed, nothing else is, and every column a v17
+    /// ledger has keeps its value. A leased or consumed row without the mark is corrupt.
+    #[test]
+    fn a_v17_database_migrates_to_v18_with_leased_deliveries_exposed() {
+        use swarm_kernel_core::traits::{OutboxStore, StoreError};
+        let dir = temp_store_dir().unwrap();
+        let _guard = DirGuard(dir.clone());
+        let path = swarm_kernel_store::create_v17_database(&dir).unwrap();
+        let columns: Vec<String> = {
+            let c = Connection::open(&path).unwrap();
+            let mut stmt = c
+                .prepare("SELECT 'quote(' || name || ')' FROM pragma_table_info('deliveries')")
+                .unwrap();
+            let names = stmt.query_map([], |r| r.get(0)).unwrap();
+            names.collect::<Result<_, _>>().unwrap()
+        };
+        let rows = |what: &str| -> Vec<String> {
+            let c = Connection::open(&path).unwrap();
+            let sql = format!("SELECT {what} FROM deliveries ORDER BY delivery_id");
+            let mut stmt = c.prepare(&sql).unwrap();
+            let rows = stmt.query_map([], |r| r.get(0)).unwrap();
+            rows.collect::<Result<_, _>>().unwrap()
+        };
+        let all = format!("concat_ws(' ', {})", columns.join(", "));
+        {
+            let c = Connection::open(&path).unwrap();
+            let expires_at = i64::try_from(NOW + 1_800_000).unwrap();
+            c.execute(
+                &format!("INSERT INTO seqs VALUES ('{SWARM}', '{NODE}', 3)"),
+                [],
+            )
+            .unwrap();
+            for (id, seq, state, unknown, epoch) in [
+                (D1, 1, "queued", 0, 0),
+                (D2, 2, "queued", 1, 3),
+                (D3, 3, "uncertain", 1, 1),
+            ] {
+                c.execute(
+                    &format!(
+                        "INSERT INTO messages VALUES ('{SWARM}', '{NODE}', ?1, ?2, {NOW}, X'7B7D')"
+                    ),
+                    rusqlite::params![seq, id],
+                )
+                .unwrap();
+                c.execute(
+                    &format!(
+                        "INSERT INTO deliveries (delivery_id, swarm, node, seq, sender, recipient,
+                             state, outcome_unknown, lease_epoch, lease_open, holder_idempotent,
+                             expires_at, admission_order) VALUES
+                         (?1, '{SWARM}', '{NODE}', ?2, 'alice', 'bob', ?3, ?4, ?5, 0, 0, ?6, ?2)"
+                    ),
+                    rusqlite::params![id, seq, state, unknown, epoch, expires_at],
+                )
+                .unwrap();
+            }
+        }
+        let before = rows(&all);
+        assert_eq!(before.len(), 3);
+        assert_eq!(
+            SqliteStore::open_with(&dir, Arc::new(NoFaults), false).err(),
+            Some(OpenError::NeedsMigration(17))
+        );
+        let store = SqliteStore::open(&dir, Arc::new(NoFaults)).unwrap();
+        let read = |id: &str| {
+            let fresh = SqliteStore::open(&dir, Arc::new(NoFaults)).unwrap();
+            fresh.delivery(&id.parse().unwrap())
+        };
+        let marks = [D1, D2, D3].map(|id| store.delivery(&id.parse().unwrap()).unwrap());
+        assert_eq!(marks.map(|d| d.unwrap().exposed), [false, true, true]);
+        drop(store);
+        assert_eq!(rows(&all), before);
+        assert_eq!(rows("quote(exposed)"), ["0", "1", "1"]);
+        let c = Connection::open(&path).unwrap();
+        let version: u32 = c
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+        check_invariants(&path, None);
+
+        let set = |id: &str, what: &str| {
+            c.execute_batch(&format!(
+                "UPDATE deliveries SET {what} WHERE delivery_id = '{id}'"
+            ))
+        };
+        assert!(set(D1, "exposed = 2").is_err());
+        assert!(set(D1, "exposed = NULL").is_err());
+        // An inbox exposes without a lease.
+        set(D1, "exposed = 1").unwrap();
+        assert!(read(D1).unwrap().unwrap().exposed);
+        for (id, damage) in [
+            (D2, "exposed = 0"),
+            (D3, "exposed = 0"),
+            (D1, "exposed = 0, state = 'consumed', terminal_at = 5"),
+        ] {
+            set(id, damage).unwrap();
+            assert_eq!(read(id).err(), Some(StoreError::Corrupt), "{damage}");
+        }
+        set(D1, "exposed = 1").unwrap();
+        assert!(read(D1).unwrap().is_some());
     }
 
     /// V13 (REQ-1k) adds the availability records and the two hold columns: the rows of
@@ -3081,7 +3225,7 @@ mod tests {
                 .execute(
                     &format!(
                         "UPDATE deliveries SET state = '{state}', lease_epoch = {epoch}, \
-                         lease_open = {open}, holder = {holder}"
+                         lease_open = {open}, holder = {holder}, exposed = {epoch} > 0"
                     ),
                     [],
                 )
@@ -3106,6 +3250,35 @@ mod tests {
                 Some(StoreError::Corrupt),
                 "{state} {epoch} {open} {holder}"
             );
+        }
+    }
+
+    /// Stranding takes a delivery out of `queued` and `dispatching` for good (SPEC
+    /// §15.9), so a stranded row in one of these states is corrupt.
+    #[test]
+    fn a_stranded_delivery_that_could_be_leased_is_corrupt() {
+        use swarm_kernel_core::traits::{OutboxStore, StoreError};
+        let h = harness();
+        let c = Connection::open(db(&h)).unwrap();
+        for (state, reads) in [
+            ("queued", false),
+            ("dispatching", false),
+            ("uncertain", true),
+            ("expired", true),
+            ("consumed", true),
+        ] {
+            c.execute(
+                "UPDATE deliveries SET state = ?1, lease_epoch = 1, lease_open = 0,
+                     exposed = 1, outcome_unknown = 1, stranded = 1 WHERE delivery_id = ?2",
+                [state, D1],
+            )
+            .unwrap();
+            let read = h.service.store().delivery(&D1.parse().unwrap());
+            if reads {
+                assert!(read.unwrap().unwrap().domain.stranded, "{state}");
+            } else {
+                assert_eq!(read.err(), Some(StoreError::Corrupt), "{state}");
+            }
         }
     }
 

@@ -9,6 +9,7 @@ use crate::ids::{
     DeliveryId, DriverId, Epoch, IdempotencyKey, LeaseEpoch, MemberId, MessageId, NodeId,
     ObserverId, OperationId, OperatorId, ProjectId, Seq, SessionId, SwarmId, TeamId, TransitionId,
 };
+use std::collections::BTreeSet;
 
 /// Milliseconds since the Unix epoch, UTC. Only for persisted deadlines and display.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -165,6 +166,9 @@ pub struct DeliveryRecord {
     pub sender: MemberId,
     pub recipient: MemberId,
     pub status: DeliveryStatus,
+    /// The recipient may have seen it: it was leased, listed by `message.inbox` or
+    /// acknowledged (SPEC §15.9). Set in that transaction and never cleared.
+    pub exposed: bool,
     /// 0 until the first lease.
     pub lease_epoch: u64,
     /// The current lease is open (SPEC §7.1). Stored, never inferred: stores maintain
@@ -201,6 +205,50 @@ impl DeliveryRecord {
 pub struct AuditEvent {
     pub kind: &'static str,
     pub detail: String,
+}
+
+/// An unreadable or contradictory stored row that a read met.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Damage {
+    pub whose: Whose,
+    /// The kind of row, for the operator's log.
+    pub kind: &'static str,
+}
+
+/// Whose a damaged row is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Whose {
+    Swarm(SwarmId),
+    /// The row's Swarm cannot be read either.
+    Nobody,
+    /// A login met the row. Nobody is authenticated yet, so no Swarm is held to account,
+    /// whatever the row says (SPEC §15.11).
+    Login,
+}
+
+/// Damage to one Swarm's rows, so the service can stop serving that Swarm alone (SPEC
+/// §15.11 "A damaged Swarm").
+pub trait DamageStore {
+    /// The damaged rows reads have met since the last call. Never a missing row, a
+    /// failed write or a value of a request.
+    fn take_damage(&self) -> BTreeSet<Damage>;
+
+    /// The lists over all Swarms and the retention passes leave out `swarms` from now
+    /// on. The expiry of credentials keeps them: it only removes power.
+    fn leave_out(&mut self, swarms: &BTreeSet<SwarmId>);
+
+    /// Whose request the reads serve until the next call; `None` for the kernel's own
+    /// work. To a reader without the Swarm of a damaged row, that row is a missing one:
+    /// the read finds nothing and records no damage (SPEC §15.11). Sound rows are read
+    /// as always, so a forgotten reader refuses and never gives access.
+    fn read_as(&mut self, reader: Option<Reader>);
+}
+
+/// The Swarms a request may touch: `scopes`, and the stored grants of `principal`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Reader {
+    pub principal: PrincipalRef,
+    pub scopes: BTreeSet<SwarmId>,
 }
 
 /// The append-only ledger of admitted messages (ADR 034151 §5).
@@ -271,6 +319,15 @@ pub struct TransitionWrite {
     /// Effective wall time of the change; stores record it as the time a delivery
     /// became terminal (retention, SPEC §8).
     pub at: WallMs,
+}
+
+impl TransitionWrite {
+    /// Whether the change shows the delivery to its recipient, or records that the
+    /// recipient has it (SPEC §15.9): a lease and an acknowledgement.
+    #[must_use]
+    pub fn exposes(&self) -> bool {
+        self.lease.is_some() || self.next.state == DeliveryState::Consumed
+    }
 }
 
 /// The delivery table derived from the ledger (transactional outbox).
@@ -439,7 +496,8 @@ pub struct SwarmRecord {
 /// A Swarm `swarm.create` makes, written first in its lifecycle transaction (SPEC
 /// §15.5 steps 0 and 3): the store re-reads the calling operator and refuses with
 /// [`StoreError::Revoked`] when it was revoked, or rotated past `credential_epoch`,
-/// since the request authenticated; a natural-key hit is [`StoreError::Conflict`].
+/// since the request authenticated; a natural-key hit, or another Project for the
+/// same locator, is [`StoreError::Conflict`].
 /// The Swarm joins the scopes of the operator and of every live principal created
 /// under it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -506,15 +564,27 @@ pub trait ControlStore {
 
     fn swarm(&self, id: &SwarmId) -> Result<Option<SwarmRecord>, StoreError>;
     fn swarms(&self) -> Result<Vec<SwarmRecord>, StoreError>;
-    /// The swarm with natural key (`locator`, `team_id`) on this node.
-    fn swarm_by_key(&self, locator: &str, team: &TeamId)
-    -> Result<Option<SwarmRecord>, StoreError>;
+    /// The swarm with natural key (`locator`, `team_id`) on this node. Only its ID, so
+    /// that the caller's scope is checked before the rest of the record is read.
+    fn swarm_id_by_key(&self, locator: &str, team: &TeamId) -> Result<Option<SwarmId>, StoreError>;
+    /// The record of [`Self::swarm_id_by_key`].
+    fn swarm_by_key(
+        &self,
+        locator: &str,
+        team: &TeamId,
+    ) -> Result<Option<SwarmRecord>, StoreError> {
+        match self.swarm_id_by_key(locator, team)? {
+            Some(id) => self.swarm(&id),
+            None => Ok(None),
+        }
+    }
     /// The Project already registered for `locator` on this node.
     fn project_by_locator(&self, locator: &str) -> Result<Option<ProjectId>, StoreError>;
     /// Creates the swarm and grants it to `scope_to` (the registering principal) and,
     /// when `scope_to` is an operator, to every live driver created under it, in the
     /// same transaction (SPEC §12.2).
-    /// [`StoreError::Conflict`] if the natural key or the swarm ID exists;
+    /// [`StoreError::Conflict`] if the natural key or the swarm ID exists, or the
+    /// locator already has another Project (one locator, one Project on this node);
     /// [`StoreError::Revoked`], before any write, unless `scope_to` is stored and not
     /// revoked (a rotation is not checked here).
     /// The Swarm's authority record starts `native`, `off`, revision 0, with
@@ -841,6 +911,11 @@ pub trait PrincipalStore {
         &self,
         token_hash: &[u8; 32],
     ) -> Result<Option<PrincipalRecord>, StoreError>;
+    /// Every principal.
+    ///
+    /// It also answers who holds a Swarm, so a grant that cannot be read makes the list
+    /// `Corrupt`: it may be the one that is asked for. Every other read of a principal
+    /// leaves such a grant out, and the principal keeps its other Swarms (SPEC §15.11).
     fn principals(&self) -> Result<Vec<PrincipalRecord>, StoreError>;
     /// Creates a principal at epoch 1. A driver needs a live `operator` and starts with
     /// that operator's current scopes; [`StoreError::Conflict`] if the ID exists or the

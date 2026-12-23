@@ -1552,6 +1552,13 @@ mod tests {
             (&json!("carol"), &json!("alice"))
         );
 
+        // A login that meets damage is refused, and the log blames no Swarm for it.
+        let db = rusqlite::Connection::open(home.path.join("ledger.sqlite3")).unwrap();
+        assert_eq!(db.execute("UPDATE policies SET revision = -1", []), Ok(1));
+        assert!(Client::connect_at(&home, "session", &carol_token, "0.3").is_err());
+        // The next request takes up what the login met.
+        let _ = op.call("message.list", json!({"swarm_id": swarm}));
+
         kernel.signal("TERM");
         let (ok, stderr) = kernel.wait();
         assert!(ok, "{stderr}");
@@ -1559,5 +1566,7 @@ mod tests {
         for secret in [&alice_token, &bob_token, &carol_token] {
             assert!(!log.contains(secret.as_str()) && !stderr.contains(secret.as_str()));
         }
+        let line = "a login met a damaged stored policy row and was refused; no swarm is marked";
+        assert_eq!(log.matches(line).count(), 1, "{log}");
     }
 }

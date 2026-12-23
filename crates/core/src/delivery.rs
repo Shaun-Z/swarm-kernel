@@ -4,8 +4,8 @@
 
 use std::fmt;
 
-/// Delivery states of protocol 0.1. `consumed` is reserved and deliberately absent:
-/// it must not be reachable in 0.1 (R4).
+/// Delivery states. Only a session principal's `message.ack` reaches `consumed` (SPEC
+/// §15.9): no driver report, reconcile evidence or operator action does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum DeliveryState {
     Admitted,
@@ -15,10 +15,11 @@ pub enum DeliveryState {
     Uncertain,
     Failed,
     Expired,
+    Consumed,
 }
 
 impl DeliveryState {
-    pub const ALL: [DeliveryState; 7] = [
+    pub const ALL: [DeliveryState; 8] = [
         DeliveryState::Admitted,
         DeliveryState::Queued,
         DeliveryState::Dispatching,
@@ -26,6 +27,7 @@ impl DeliveryState {
         DeliveryState::Uncertain,
         DeliveryState::Failed,
         DeliveryState::Expired,
+        DeliveryState::Consumed,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -37,6 +39,7 @@ impl DeliveryState {
             DeliveryState::Uncertain => "uncertain",
             DeliveryState::Failed => "failed",
             DeliveryState::Expired => "expired",
+            DeliveryState::Consumed => "consumed",
         }
     }
 
@@ -44,11 +47,15 @@ impl DeliveryState {
         Self::ALL.into_iter().find(|state| state.as_str() == text)
     }
 
-    /// `handed_off`, `failed` and `expired` never change again.
+    /// `failed`, `expired` and `consumed` never change again, and `handed_off` only
+    /// becomes `consumed`, which settles nothing that waits for the delivery.
     pub const fn is_terminal(self) -> bool {
         matches!(
             self,
-            DeliveryState::HandedOff | DeliveryState::Failed | DeliveryState::Expired
+            DeliveryState::HandedOff
+                | DeliveryState::Failed
+                | DeliveryState::Expired
+                | DeliveryState::Consumed
         )
     }
 }
@@ -131,6 +138,8 @@ pub enum DeliveryEvent {
     /// `expired` with `outcome_unknown` kept, the one exception to §8. The caller
     /// checks that the delivery is stranded.
     StrandedDeadline,
+    /// `message.ack` by a session principal of the recipient (SPEC §15.9).
+    Acknowledge,
 }
 
 /// Why the kernel settled a delivery by the authorization-loss rule (SPEC §8,
@@ -169,7 +178,7 @@ impl DeliveryEvent {
     }
 
     /// Every event value, for exhaustive tests.
-    pub const ALL: [DeliveryEvent; 22] = [
+    pub const ALL: [DeliveryEvent; 23] = [
         DeliveryEvent::Enqueue,
         DeliveryEvent::Lease,
         DeliveryEvent::ReportHandedOff,
@@ -202,6 +211,7 @@ impl DeliveryEvent {
         },
         DeliveryEvent::Strand,
         DeliveryEvent::StrandedDeadline,
+        DeliveryEvent::Acknowledge,
     ];
 }
 
@@ -331,6 +341,11 @@ pub fn transition(
         (S::Uncertain, E::Strand) => Ok(Transition { next: current }),
         (S::Uncertain, E::StrandedDeadline) => Ok(Transition::to(S::Expired, unknown)),
 
+        // Like `handed_off`, it says nothing about earlier attempts: the flag is kept.
+        (S::Queued | S::Dispatching | S::HandedOff | S::Uncertain, E::Acknowledge) => {
+            Ok(Transition::to(S::Consumed, unknown))
+        }
+
         _ => refuse,
     }
 }
@@ -360,46 +375,52 @@ pub struct ReportContext {
 
 /// Whether the current lease is still open after a status change from `from` to `to`
 /// (SPEC §7.1). Issuing a lease (`queued` → `dispatching`, with a new epoch) opens it;
-/// entering `queued` closes it. Every other change, including a direct `dispatching`
-/// → `uncertain` lapse and a move to a terminal state, leaves it as it was.
+/// entering `queued` or `consumed` closes it. Every other change, including a direct
+/// `dispatching` → `uncertain` lapse and a move to another terminal state, leaves it as
+/// it was.
 #[must_use]
 pub const fn lease_open_after(open: bool, from: DeliveryState, to: DeliveryState) -> bool {
     match (from, to) {
         (DeliveryState::Queued, DeliveryState::Dispatching) => true,
-        (_, DeliveryState::Queued) => false,
+        (_, DeliveryState::Queued | DeliveryState::Consumed) => false,
         _ => open,
     }
 }
 
 /// True if a report with this event matches terminal `state`: `handed_off` for
-/// `handed_off`, `refused` with `retryable: false` for `failed`. Kind and `retryable`
-/// are compared; the free-text reason is not part of the event.
+/// `handed_off` and `consumed`, `refused` with `retryable: false` for `failed`. Kind and
+/// `retryable` are compared; the free-text reason is not part of the event.
 #[must_use]
 pub const fn report_matches_terminal(state: DeliveryState, report: DeliveryEvent) -> bool {
     matches!(
         (state, report),
-        (DeliveryState::HandedOff, DeliveryEvent::ReportHandedOff)
-            | (
-                DeliveryState::Failed,
-                DeliveryEvent::ReportRefused { retryable: false }
-            )
+        (
+            DeliveryState::HandedOff | DeliveryState::Consumed,
+            DeliveryEvent::ReportHandedOff
+        ) | (
+            DeliveryState::Failed,
+            DeliveryEvent::ReportRefused { retryable: false }
+        )
     )
 }
 
 /// Accepts or refuses a report with event `report` for `report_epoch`, in SPEC §7.1
 /// order after `not_found`: a different epoch or a closed lease gets `stale_lease`;
 /// then a terminal delivery answers a matching report ([`ReportGate::Repeat`]) and
-/// refuses any other with `conflict` (the caller writes an audit event for it).
+/// refuses any other with `conflict` (the caller writes an audit event for it). The
+/// acknowledgement closed the lease of a `consumed` delivery, so only the epoch counts
+/// there (SPEC §15.9 "Terminal rule").
 pub fn gate_report(
     context: ReportContext,
     report_epoch: u64,
     report: DeliveryEvent,
 ) -> Result<ReportGate, crate::ErrorCode> {
     use crate::ErrorCode;
-    if report_epoch != context.lease_epoch || !context.lease_open {
+    let state = context.status.state;
+    let ended = !context.lease_open && state != DeliveryState::Consumed;
+    if report_epoch != context.lease_epoch || ended {
         return Err(ErrorCode::StaleLease);
     }
-    let state = context.status.state;
     if state.is_terminal() {
         return if report_matches_terminal(state, report) {
             Ok(ReportGate::Repeat)
@@ -778,6 +799,63 @@ mod tests {
                 None,
                 (S::Expired, false),
             ),
+            // SPEC §15.9 "Transitions to `consumed`".
+            (
+                S::Queued,
+                Some(false),
+                E::Acknowledge,
+                None,
+                (S::Consumed, false),
+            ),
+            (
+                S::Queued,
+                Some(true),
+                E::Acknowledge,
+                None,
+                (S::Consumed, true),
+            ),
+            (
+                S::Dispatching,
+                Some(false),
+                E::Acknowledge,
+                None,
+                (S::Consumed, false),
+            ),
+            (
+                S::Dispatching,
+                Some(true),
+                E::Acknowledge,
+                None,
+                (S::Consumed, true),
+            ),
+            (
+                S::HandedOff,
+                Some(false),
+                E::Acknowledge,
+                None,
+                (S::Consumed, false),
+            ),
+            (
+                S::HandedOff,
+                Some(true),
+                E::Acknowledge,
+                None,
+                (S::Consumed, true),
+            ),
+            (
+                S::Uncertain,
+                Some(false),
+                E::Acknowledge,
+                None,
+                (S::Consumed, false),
+            ),
+            (
+                S::Uncertain,
+                Some(true),
+                E::Acknowledge,
+                None,
+                (S::Consumed, true),
+            ),
         ];
         // The reason never changes the transition: every reason uses the rows
         // written for one of them.
@@ -838,9 +916,12 @@ mod tests {
     }
 
     #[test]
-    fn terminal_states_refuse_everything() {
+    fn terminal_states_refuse_everything_but_the_acknowledgement_of_a_handoff() {
         for state in S::ALL.into_iter().filter(|s| s.is_terminal()) {
             for event in E::ALL {
+                if (state, event) == (S::HandedOff, E::Acknowledge) {
+                    continue;
+                }
                 assert!(
                     transition(
                         DeliveryStatus::new(state, false),
@@ -964,6 +1045,17 @@ mod tests {
                 Err(ErrorCode::Conflict)
             );
         }
+        // An acknowledgement closed the lease: only the epoch counts (SPEC §15.9).
+        for open in [false, true] {
+            let consumed = |epoch, report| gate_report(ctx(S::Consumed, 2, open), epoch, report);
+            assert_eq!(consumed(2, handed), Ok(ReportGate::Repeat));
+            for report in [failed, retry, E::ReportUncertain] {
+                assert_eq!(consumed(2, report), Err(ErrorCode::Conflict));
+            }
+            for report in [handed, failed, retry, E::ReportUncertain] {
+                assert_eq!(consumed(1, report), Err(ErrorCode::StaleLease));
+            }
+        }
         for terminal in [S::HandedOff, S::Failed, S::Expired] {
             for report in [handed, failed] {
                 assert_eq!(
@@ -979,7 +1071,10 @@ mod tests {
     }
 
     #[test]
-    fn lease_opens_on_issue_and_closes_on_entering_queued() {
+    fn lease_opens_on_issue_and_closes_on_entering_queued_or_consumed() {
+        for from in [S::Queued, S::Dispatching, S::HandedOff, S::Uncertain] {
+            assert!(!lease_open_after(true, from, S::Consumed));
+        }
         assert!(lease_open_after(false, S::Queued, S::Dispatching));
         assert!(!lease_open_after(true, S::Dispatching, S::Queued));
         assert!(!lease_open_after(true, S::Uncertain, S::Queued));
@@ -1006,10 +1101,9 @@ mod tests {
     }
 
     #[test]
-    fn states_round_trip_and_consumed_is_absent() {
+    fn states_round_trip() {
         for state in S::ALL {
             assert_eq!(S::parse(state.as_str()), Some(state));
         }
-        assert_eq!(S::parse("consumed"), None);
     }
 }

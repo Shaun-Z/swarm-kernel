@@ -38,15 +38,17 @@ mod authority;
 mod availability;
 mod codec;
 mod credential;
+mod damage;
 mod lifecycle;
 mod operator;
 mod schema;
 mod shadow;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use crate::damage::served;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use swarm_kernel_core::authority::{AuthMethod, AuthorityRecord, Registration};
 use swarm_kernel_core::availability::AvailabilityWrite;
@@ -159,6 +161,9 @@ pub mod points {
         [CREDENTIAL, CREDENTIAL_AFTER_ROW, CREDENTIAL_COMMIT];
     /// Simulated integrity failure: when it fires, the call fails with `Corrupt`.
     pub const INTEGRITY: &str = "store.integrity";
+    /// Checked by every read outside a write transaction: a fault there is a read
+    /// that failed but may work later, where [`INTEGRITY`] is a damaged row.
+    pub const READ: &str = "store.read";
 
     /// Every point inside a write transaction, for crash matrices.
     pub const WRITE_POINTS: [&str; 22] = [
@@ -319,6 +324,13 @@ pub struct SqliteStore {
     relied: Vec<swarm_kernel_core::traits::ReliedSession>,
     /// A write was refused by [`Self::fence`].
     fence_tripped: bool,
+    /// Damaged rows met by reads since [`DamageStore::take_damage`].
+    damage: std::cell::RefCell<BTreeSet<swarm_kernel_core::traits::Damage>>,
+    /// The Swarms the lists over all Swarms and the retention passes leave out: a JSON
+    /// array of their IDs, bound as a parameter.
+    left_out: String,
+    /// Whose request the reads serve ([`DamageStore::read_as`]).
+    reader: Option<swarm_kernel_core::traits::Reader>,
 }
 
 impl std::fmt::Debug for SqliteStore {
@@ -471,6 +483,9 @@ impl SqliteStore {
             fence: None,
             relied: Vec::new(),
             fence_tripped: false,
+            damage: Default::default(),
+            left_out: "[]".to_owned(),
+            reader: None,
         };
         store.configure()?;
         store.migrate(migrate)?;
@@ -508,6 +523,9 @@ impl SqliteStore {
             fence: None,
             relied: Vec::new(),
             fence_tripped: false,
+            damage: Default::default(),
+            left_out: "[]".to_owned(),
+            reader: None,
         };
         store
             .conn
@@ -662,7 +680,24 @@ impl SqliteStore {
         f: impl FnOnce(&Connection) -> Result<T, StoreError>,
     ) -> Result<T, StoreError> {
         self.check_integrity_point()?;
+        self.faults.check(points::READ)?;
         f(&self.conn)
+    }
+
+    /// The principal that `find` finds; an unreadable grant of it is noted as damage
+    /// that names no Swarm.
+    fn principal_found(
+        &self,
+        find: impl FnOnce(&Connection) -> Result<Option<FoundPrincipal>, StoreError>,
+    ) -> Result<Option<PrincipalRecord>, StoreError> {
+        Ok(self.read(find)?.map(|found| self.principal_record(found)))
+    }
+
+    fn principal_record(&self, found: FoundPrincipal) -> PrincipalRecord {
+        if found.unreadable_grant {
+            self.damaged(None, "grant");
+        }
+        found.record
     }
 
     /// Runs `f` in one `BEGIN IMMEDIATE` transaction. `point` fires before it begins
@@ -871,7 +906,8 @@ fn record_operation(tx: &Connection, op: &OperationRecord) -> Result<(), StoreEr
 const DELIVERY_COLUMNS: &str = "delivery_id, swarm, node, seq, sender, recipient, state,
     outcome_unknown, lease_epoch, lease_open, holder, holder_idempotent, expires_at,
     admission_order, holder_driver_epoch, held_remaining, hard_end, holder_attach_epoch,
-    domain_driver, domain_kind, domain_handle, stranded, lease_session_id, lease_session_epoch";
+    domain_driver, domain_kind, domain_handle, stranded, lease_session_id, lease_session_epoch,
+    exposed";
 
 fn query_deliveries(
     c: &Connection,
@@ -898,9 +934,10 @@ fn delivery_by_id(c: &Connection, id: &DeliveryId) -> Result<Option<DeliveryReco
     )
 }
 
-fn stored_message(c: &Connection, d: DeliveryRecord) -> Result<StoredMessage, StoreError> {
+/// The message of `d`, or `None` when its row is missing.
+fn stored_message(c: &Connection, d: DeliveryRecord) -> Result<Option<StoredMessage>, StoreError> {
     let m = d.message_id;
-    let (admitted_at, content): (i64, Vec<u8>) = c
+    let row: Option<(i64, Vec<u8>)> = c
         .query_row(
             "SELECT admitted_at, content FROM messages WHERE swarm = ?1 AND node = ?2 AND seq = ?3",
             params![
@@ -910,12 +947,16 @@ fn stored_message(c: &Connection, d: DeliveryRecord) -> Result<StoredMessage, St
             ],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
+        .optional()
         .map_err(|e| sql_err(&e))?;
-    Ok(StoredMessage {
+    let Some((admitted_at, content)) = row else {
+        return Ok(None);
+    };
+    Ok(Some(StoredMessage {
         delivery: d,
         admitted_at: WallMs(uint(admitted_at)?),
         content,
-    })
+    }))
 }
 
 fn insert_delivery(
@@ -928,7 +969,7 @@ fn insert_delivery(
         &format!(
             "INSERT INTO deliveries ({DELIVERY_COLUMNS}, terminal_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
-                     ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25)"
+                     ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26)"
         ),
         params![
             d.delivery_id.to_string(),
@@ -964,6 +1005,7 @@ fn insert_delivery(
             d.domain.stranded,
             d.domain.session.map(|l| l.session_id.to_string()),
             d.domain.session.map(|l| int(l.epoch)).transpose()?,
+            d.exposed,
             terminal_at.map(|t| int(t.0)).transpose()?,
         ],
     )
@@ -1055,6 +1097,7 @@ impl LedgerStore for SqliteStore {
                 sender: a.sender.clone(),
                 recipient: a.recipient.clone(),
                 status: DeliveryStatus::new(DeliveryState::Queued, false),
+                exposed: false,
                 lease_epoch: 0,
                 lease_open: false,
                 lease_holder: None,
@@ -1125,43 +1168,54 @@ impl LedgerStore for SqliteStore {
         max: u64,
         at: WallMs,
     ) -> Result<PruneReport, StoreError> {
-        self.write(points::PRUNE, points::PRUNE_COMMIT, |tx, _| {
-            let doomed: Vec<(String, String, String, i64)> = {
+        let left_out = self.left_out.clone();
+        let mut damaged = BTreeSet::new();
+        let report = self.write(points::PRUNE, points::PRUNE_COMMIT, |tx, _| {
+            // Read before anything is deleted, so a Swarm with a damaged row keeps all.
+            let mut doomed: Vec<Doomed> = Vec::new();
+            damaged = {
                 let mut stmt = tx
-                    .prepare(
-                        "SELECT d.delivery_id, d.swarm, d.node, d.seq FROM deliveries d
+                    .prepare(concat!(
+                        "SELECT d.delivery_id, d.swarm, d.node, d.seq, d.state, d.terminal_at,
+                                m.admitted_at
+                         FROM deliveries d
                          JOIN messages m ON m.swarm = d.swarm AND m.node = d.node AND m.seq = d.seq
                          WHERE d.terminal_at IS NOT NULL AND d.terminal_at < ?1
-                           AND m.admitted_at < ?2
-                         ORDER BY d.terminal_at, d.admission_order
-                         LIMIT ?3",
-                    )
+                           AND m.admitted_at < ?2 AND ",
+                        served!("d.swarm", "?3"),
+                        " ORDER BY d.terminal_at, d.admission_order"
+                    ))
                     .map_err(|e| sql_err(&e))?;
                 let rows = stmt
                     .query_map(
-                        params![int(terminal_before.0)?, int(admitted_before.0)?, int(max)?],
-                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                        params![int(terminal_before.0)?, int(admitted_before.0)?, left_out],
+                        |r| Ok((r.get(1).ok(), doomed_row(r))),
                     )
                     .map_err(|e| sql_err(&e))?;
-                rows.collect::<Result<_, _>>().map_err(|e| sql_err(&e))?
+                let max = usize::try_from(max).unwrap_or(usize::MAX);
+                damage::split(rows, max, &mut doomed)?
             };
+            doomed.retain(|d| !damaged.contains(&Some(d.swarm)));
             let mut ranges: BTreeMap<(SwarmId, NodeId), (Seq, Seq)> = BTreeMap::new();
-            for (dlv, swarm, node, seq) in &doomed {
-                tx.execute("DELETE FROM deliveries WHERE delivery_id = ?1", [dlv])
-                    .map_err(|e| sql_err(&e))?;
+            for d in &doomed {
                 tx.execute(
-                    "DELETE FROM messages WHERE swarm = ?1 AND node = ?2 AND seq = ?3",
-                    params![swarm, node, seq],
+                    "DELETE FROM deliveries WHERE delivery_id = ?1",
+                    [&d.delivery],
                 )
                 .map_err(|e| sql_err(&e))?;
-                tx.execute("DELETE FROM idempotency WHERE delivery_id = ?1", [dlv])
-                    .map_err(|e| sql_err(&e))?;
-                let seq = Seq::new(uint(*seq)?).map_err(|_| StoreError::Corrupt)?;
-                let r = ranges
-                    .entry((parse(swarm)?, parse(node)?))
-                    .or_insert((seq, seq));
-                r.0 = r.0.min(seq);
-                r.1 = r.1.max(seq);
+                tx.execute(
+                    "DELETE FROM messages WHERE swarm = ?1 AND node = ?2 AND seq = ?3",
+                    params![d.swarm.to_string(), d.node.to_string(), int(d.seq.get())?],
+                )
+                .map_err(|e| sql_err(&e))?;
+                tx.execute(
+                    "DELETE FROM idempotency WHERE delivery_id = ?1",
+                    [&d.delivery],
+                )
+                .map_err(|e| sql_err(&e))?;
+                let r = ranges.entry((d.swarm, d.node)).or_insert((d.seq, d.seq));
+                r.0 = r.0.min(d.seq);
+                r.1 = r.1.max(d.seq);
             }
             let report = PruneReport {
                 messages: u64::try_from(doomed.len()).map_err(|_| StoreError::Exhausted)?,
@@ -1186,8 +1240,40 @@ impl LedgerStore for SqliteStore {
                 )?;
             }
             Ok(report)
-        })
+        })?;
+        for swarm in damaged {
+            self.damaged(swarm, "delivery");
+        }
+        Ok(report)
     }
+}
+
+/// A message the retention pass removes.
+struct Doomed {
+    delivery: String,
+    swarm: SwarmId,
+    node: NodeId,
+    seq: Seq,
+}
+
+/// A row with a retention time whose delivery is not terminal contradicts itself: a
+/// message that was never settled must not go.
+fn doomed_row(r: &rusqlite::Row<'_>) -> Result<Doomed, StoreError> {
+    let g = |e: rusqlite::Error| sql_err(&e);
+    let text = |i: usize| r.get::<_, String>(i).map_err(g);
+    let num = |i: usize| r.get::<_, i64>(i).map_err(g).and_then(uint);
+    let state = DeliveryState::parse(&text(4)?).ok_or_else(corrupt)?;
+    if !state.is_terminal() {
+        return Err(corrupt());
+    }
+    num(5)?;
+    num(6)?;
+    Ok(Doomed {
+        delivery: text(0)?,
+        swarm: parse(&text(1)?)?,
+        node: parse(&text(2)?)?,
+        seq: Seq::new(num(3)?).map_err(|_| corrupt())?,
+    })
 }
 
 /// The audit detail of a retention pass: counts and ranges, never content.
@@ -1248,7 +1334,7 @@ fn within_limits(tx: &Connection, a: &Admission) -> Result<bool, StoreError> {
 
 impl MessageStore for SqliteStore {
     fn admitted_at(&self, id: &MessageId) -> Result<Option<WallMs>, StoreError> {
-        self.read(|c| {
+        self.read_for(&id.swarm, "message", |c| {
             c.query_row(
                 "SELECT admitted_at FROM messages WHERE swarm = ?1 AND node = ?2 AND seq = ?3",
                 params![
@@ -1266,7 +1352,7 @@ impl MessageStore for SqliteStore {
     }
 
     fn message(&self, id: &MessageId) -> Result<Option<StoredMessage>, StoreError> {
-        self.read(|c| {
+        let found = self.read_for(&id.swarm, "message", |c| {
             let d = query_deliveries(
                 c,
                 "WHERE swarm = ?1 AND node = ?2 AND seq = ?3",
@@ -1279,7 +1365,12 @@ impl MessageStore for SqliteStore {
             .into_iter()
             .next();
             d.map(|d| stored_message(c, d)).transpose()
-        })
+        })?;
+        match found {
+            // A delivery without its message: an integrity failure, but no damaged row.
+            Some(None) if !self.hides(Some(id.swarm))? => Err(StoreError::Corrupt),
+            found => Ok(found.flatten()),
+        }
     }
 
     fn messages_after(
@@ -1287,7 +1378,7 @@ impl MessageStore for SqliteStore {
         swarm: &SwarmId,
         after: Option<&MessageId>,
     ) -> Result<Vec<StoredMessage>, StoreError> {
-        self.read(|c| {
+        self.read_for(swarm, "message", |c| {
             let (node, seq) = match after {
                 Some(a) => (a.origin_node.to_string(), int(a.origin_seq.get())?),
                 None => (String::new(), 0),
@@ -1297,7 +1388,9 @@ impl MessageStore for SqliteStore {
                 "WHERE swarm = ?1 AND (node > ?2 OR (node = ?2 AND seq > ?3)) ORDER BY node, seq",
                 &[&swarm.to_string(), &node, &seq],
             )?;
-            ds.into_iter().map(|d| stored_message(c, d)).collect()
+            ds.into_iter()
+                .map(|d| stored_message(c, d)?.ok_or(StoreError::Unavailable))
+                .collect()
         })
     }
 }
@@ -1306,7 +1399,12 @@ impl MessageStore for SqliteStore {
 
 impl OutboxStore for SqliteStore {
     fn delivery(&self, id: &DeliveryId) -> Result<Option<DeliveryRecord>, StoreError> {
-        let row = self.read(|c| delivery_by_id(c, id))?;
+        let row = self.read_by_id(
+            "delivery",
+            "SELECT swarm FROM deliveries WHERE delivery_id = ?1",
+            &id.to_string(),
+            |c| delivery_by_id(c, id),
+        )?;
         self.count_rows(usize::from(row.is_some()));
         Ok(row)
     }
@@ -1316,7 +1414,7 @@ impl OutboxStore for SqliteStore {
         swarm: &SwarmId,
         states: &[DeliveryState],
     ) -> Result<Vec<DeliveryRecord>, StoreError> {
-        self.read(|c| {
+        self.read_for(swarm, "delivery", |c| {
             let all = query_deliveries(
                 c,
                 "WHERE swarm = ?1 ORDER BY admission_order",
@@ -1331,14 +1429,22 @@ impl OutboxStore for SqliteStore {
 
     fn deliveries_due(&self, now: WallMs) -> Result<Vec<DeliveryRecord>, StoreError> {
         self.read(|c| {
-            query_deliveries(
-                c,
-                "WHERE (state IN ('queued', 'dispatching')
-                        OR (state = 'uncertain' AND stranded = 1))
-                   AND expires_at <= ?1
-                 ORDER BY admission_order",
-                &[&int(now.0)?],
-            )
+            let mut stmt = c
+                .prepare(&format!(
+                    "SELECT {DELIVERY_COLUMNS} FROM deliveries
+                     WHERE (state IN ('queued', 'dispatching')
+                            OR (state = 'uncertain' AND stranded = 1))
+                       AND expires_at <= ?1 AND {}
+                     ORDER BY admission_order",
+                    served!("swarm", "?2")
+                ))
+                .map_err(|e| sql_err(&e))?;
+            let rows = stmt
+                .query_map(params![int(now.0)?, self.left_out], |r| {
+                    Ok((r.get(1).ok(), Row::delivery(r)))
+                })
+                .map_err(|e| sql_err(&e))?;
+            self.readable("delivery", rows, usize::MAX)
         })
     }
 
@@ -1347,7 +1453,7 @@ impl OutboxStore for SqliteStore {
         swarm: &SwarmId,
         recipient: &MemberId,
     ) -> Result<BTreeMap<MemberId, u64>, StoreError> {
-        self.read(|c| {
+        self.read_for(swarm, "lane", |c| {
             let mut stmt = c
                 .prepare("SELECT sender, position FROM lanes WHERE swarm = ?1 AND recipient = ?2")
                 .map_err(|e| sql_err(&e))?;
@@ -1717,7 +1823,7 @@ impl ControlStore for SqliteStore {
     }
 
     fn swarm(&self, id: &SwarmId) -> Result<Option<SwarmRecord>, StoreError> {
-        self.read(|c| {
+        self.read_for(id, "swarm", |c| {
             c.query_row(
                 "SELECT swarm_id, project_id, locator, team_id FROM swarms WHERE swarm_id = ?1",
                 [id.to_string()],
@@ -1737,43 +1843,37 @@ impl ControlStore for SqliteStore {
                     "SELECT swarm_id, project_id, locator, team_id FROM swarms ORDER BY swarm_id",
                 )
                 .map_err(|e| sql_err(&e))?;
-            let rows = stmt.query_map([], swarm_row).map_err(|e| sql_err(&e))?;
-            rows.map(|r| swarm_record(r.map_err(|e| sql_err(&e))?))
-                .collect()
+            let rows = stmt
+                .query_map([], |r| {
+                    let row = swarm_row(r).map_err(|e| sql_err(&e));
+                    Ok((r.get(0).ok(), row.and_then(swarm_record)))
+                })
+                .map_err(|e| sql_err(&e))?;
+            self.readable("swarm", rows, usize::MAX)
         })
     }
 
-    fn swarm_by_key(
-        &self,
-        locator: &str,
-        team: &TeamId,
-    ) -> Result<Option<SwarmRecord>, StoreError> {
+    fn swarm_id_by_key(&self, locator: &str, team: &TeamId) -> Result<Option<SwarmId>, StoreError> {
         self.read(|c| {
-            c.query_row(
-                "SELECT swarm_id, project_id, locator, team_id FROM swarms
-                 WHERE locator = ?1 AND team_id = ?2",
-                params![locator, team.as_str()],
-                swarm_row,
-            )
-            .optional()
-            .map_err(|e| sql_err(&e))?
-            .map(swarm_record)
-            .transpose()
+            let id = c
+                .query_row(
+                    "SELECT swarm_id FROM swarms WHERE locator = ?1 AND team_id = ?2",
+                    params![locator, team.as_str()],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()
+                .map_err(|e| sql_err(&e))
+                .and_then(|id| id.map(|id| parse(&id)).transpose());
+            // The row says readably which key it has, but not which Swarm it is.
+            if matches!(id, Err(StoreError::Corrupt)) {
+                self.damaged(None, "swarm");
+            }
+            id
         })
     }
 
     fn project_by_locator(&self, locator: &str) -> Result<Option<ProjectId>, StoreError> {
-        self.read(|c| {
-            let p: Option<String> = c
-                .query_row(
-                    "SELECT project_id FROM swarms WHERE locator = ?1 LIMIT 1",
-                    [locator],
-                    |r| r.get(0),
-                )
-                .optional()
-                .map_err(|e| sql_err(&e))?;
-            p.map(|p| parse(&p)).transpose()
-        })
+        self.read(|c| project_of(c, locator))
     }
 
     fn register_swarm(
@@ -1799,6 +1899,7 @@ impl ControlStore for SqliteStore {
             if revoked != Some(false) {
                 return Err(StoreError::Revoked);
             }
+            settle_project(tx, &swarm)?;
             let inserted = tx
                 .execute(
                     "INSERT INTO swarms (swarm_id, project_id, locator, team_id) VALUES (?1, ?2, ?3, ?4)
@@ -1855,14 +1956,19 @@ impl ControlStore for SqliteStore {
                 .prepare("SELECT swarm_id FROM grants WHERE principal = ?1")
                 .map_err(|e| sql_err(&e))?;
             let rows = stmt
-                .query_map([principal(&who)], |r| r.get::<_, String>(0))
+                .query_map([principal(&who)], |r| {
+                    let swarm: Option<String> = r.get(0).ok();
+                    let id = swarm.as_deref().ok_or_else(corrupt).and_then(parse);
+                    Ok((swarm, id))
+                })
                 .map_err(|e| sql_err(&e))?;
-            rows.map(|r| parse(&r.map_err(|e| sql_err(&e))?)).collect()
+            // A grant that names no Swarm grants nothing.
+            self.readable("grant", rows, usize::MAX)
         })
     }
 
     fn policy(&self, swarm: &SwarmId) -> Result<Option<PolicyRecord>, StoreError> {
-        self.read(|c| {
+        self.read_for(swarm, "policy", |c| {
             let row: Option<(i64, String, String, Vec<u8>, i64)> = c
                 .query_row(
                     "SELECT revision, digest, policy_digest, policy, committed_at FROM policies
@@ -1904,16 +2010,21 @@ impl ControlStore for SqliteStore {
     }
 
     fn session(&self, id: &SessionId) -> Result<Option<SessionRecord>, StoreError> {
-        let row = self.read(|c| {
-            c.query_row(
-                &format!("SELECT {SESSION_COLUMNS} FROM sessions AS s WHERE s.session_id = ?1"),
-                [id.to_string()],
-                session_record,
-            )
-            .optional()
-            .map_err(|e| sql_err(&e))?
-            .transpose()
-        })?;
+        let row = self.read_by_id(
+            "session",
+            "SELECT swarm_id FROM sessions WHERE session_id = ?1",
+            &id.to_string(),
+            |c| {
+                c.query_row(
+                    &format!("SELECT {SESSION_COLUMNS} FROM sessions AS s WHERE s.session_id = ?1"),
+                    [id.to_string()],
+                    session_record,
+                )
+                .optional()
+                .map_err(|e| sql_err(&e))?
+                .transpose()
+            },
+        )?;
         self.count_rows(usize::from(row.is_some()));
         Ok(row)
     }
@@ -1939,6 +2050,14 @@ impl ControlStore for SqliteStore {
             .optional()
             .map_err(|e| sql_err(&e))
         })?;
+        if let Some(k) = &row
+            && (k.swarm.is_none() || k.epoch.is_none() || k.owner.is_none())
+        {
+            if self.hides(k.swarm)? {
+                return Ok(None);
+            }
+            self.damaged(k.swarm, "session");
+        }
         self.count_rows(usize::from(row.is_some()));
         Ok(row)
     }
@@ -1949,7 +2068,7 @@ impl ControlStore for SqliteStore {
         member: &MemberId,
     ) -> Result<Option<SessionRecord>, StoreError> {
         let row = self
-            .read(|c| current_session_of(c, swarm, member))?
+            .read_for(swarm, "session", |c| current_session_of(c, swarm, member))?
             .filter(|s| s.ended.is_none());
         self.count_rows(usize::from(row.is_some()));
         Ok(row)
@@ -1960,7 +2079,7 @@ impl ControlStore for SqliteStore {
         swarm: &SwarmId,
         member: &MemberId,
     ) -> Result<Option<SessionRecord>, StoreError> {
-        let row = self.read(|c| current_session_of(c, swarm, member))?;
+        let row = self.read_for(swarm, "session", |c| current_session_of(c, swarm, member))?;
         self.count_rows(usize::from(row.is_some()));
         Ok(row)
     }
@@ -2040,7 +2159,7 @@ pub(crate) fn apply_transitions(
             "UPDATE deliveries SET state = ?2, outcome_unknown = ?3, lease_epoch = ?4,
                lease_open = ?5, holder = ?6, holder_idempotent = ?7,
                terminal_at = COALESCE(?8, terminal_at), holder_driver_epoch = ?9,
-               holder_attach_epoch = ?10
+               holder_attach_epoch = ?10, exposed = ?11
              WHERE delivery_id = ?1",
             params![
                 w.delivery_id.to_string(),
@@ -2053,6 +2172,7 @@ pub(crate) fn apply_transitions(
                 terminal_at.map(|t| int(t.0)).transpose()?,
                 holder.and_then(|h| h.driver_epoch).map(int).transpose()?,
                 holder.and_then(|h| h.attach_epoch).map(int).transpose()?,
+                record.exposed || w.exposes(),
             ],
         )
         .map_err(|e| sql_err(&e))?;
@@ -2205,13 +2325,36 @@ pub(crate) fn fence_driver(
     fence_principal(tx, &PrincipalRef::Driver(*driver))
 }
 
+/// The Project already registered for `locator`.
+fn project_of(c: &Connection, locator: &str) -> Result<Option<ProjectId>, StoreError> {
+    let p: Option<String> = c
+        .query_row(
+            "SELECT project_id FROM swarms WHERE locator = ?1 LIMIT 1",
+            [locator],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| sql_err(&e))?;
+    p.map(|p| parse(&p)).transpose()
+}
+
+/// Before a new Swarm is written: its locator has no Project yet, or has the one
+/// `swarm` names. Another connection may have written the locator's first Swarm
+/// since the caller looked, and one locator would then have two Projects.
+fn settle_project(tx: &Connection, swarm: &SwarmRecord) -> Result<(), StoreError> {
+    match project_of(tx, &swarm.locator)? {
+        Some(project) if project != swarm.project_id => Err(StoreError::Conflict),
+        _ => Ok(()),
+    }
+}
+
 /// Writes the Swarm of a `swarm.create` (SPEC §15.5 steps 0 and 3), first in its
 /// lifecycle transaction. The calling operator is read again here: `principal
 /// revoke` or `principal rotate` may have committed in another process since the
 /// request authenticated, and the Swarm would then belong to nobody. A revoked or
 /// rotated operator, or one without a row (identity uncertain), is
-/// [`StoreError::Revoked`] before any write; a natural-key hit is
-/// [`StoreError::Conflict`].
+/// [`StoreError::Revoked`] before any write; a natural-key hit, or another Project
+/// for the same locator, is [`StoreError::Conflict`].
 pub(crate) fn create_swarm_in(
     tx: &Connection,
     faults: &dyn FaultInjector,
@@ -2236,6 +2379,7 @@ pub(crate) fn create_swarm_in(
         return Err(StoreError::Revoked);
     }
     let swarm = &c.swarm;
+    settle_project(tx, swarm)?;
     let inserted = tx
         .execute(
             "INSERT INTO swarms (swarm_id, project_id, locator, team_id) VALUES (?1, ?2, ?3, ?4)
@@ -2369,17 +2513,34 @@ fn principal_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<PrincipalRow> {
     Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
 }
 
-fn principal_from(c: &Connection, row: PrincipalRow) -> Result<PrincipalRecord, StoreError> {
+/// A principal and whether one of its grants could not be read. Such a grant names no
+/// Swarm and is left out of the record (SPEC §15.11). That is right where the principal
+/// acts: it keeps its other Swarms. Who asks which principal holds a Swarm must refuse
+/// instead ([`PrincipalStore::principals`]), because the unreadable grant may be the one.
+struct FoundPrincipal {
+    record: PrincipalRecord,
+    unreadable_grant: bool,
+}
+
+fn principal_from(c: &Connection, row: PrincipalRow) -> Result<FoundPrincipal, StoreError> {
     let (id, operator, epoch, hash, revoked) = row;
     let mut stmt = c
         .prepare("SELECT swarm_id FROM grants WHERE principal = ?1")
         .map_err(|e| sql_err(&e))?;
-    let scopes = stmt
-        .query_map([&id], |r| r.get::<_, String>(0))
-        .map_err(|e| sql_err(&e))?
-        .map(|r| parse(&r.map_err(|e| sql_err(&e))?))
-        .collect::<Result<_, _>>()?;
-    Ok(PrincipalRecord {
+    let rows = stmt
+        .query_map([&id], |r| Ok(r.get::<_, String>(0).ok()))
+        .map_err(|e| sql_err(&e))?;
+    let mut scopes = BTreeSet::new();
+    let mut unreadable_grant = false;
+    for row in rows {
+        match row.map_err(|e| sql_err(&e))?.map(|s| s.parse()) {
+            Some(Ok(swarm)) => {
+                scopes.insert(swarm);
+            }
+            _ => unreadable_grant = true,
+        }
+    }
+    let record = PrincipalRecord {
         id: parse_principal(&id)?,
         operator: operator.map(|o| parse(&o)).transpose()?,
         scopes,
@@ -2388,6 +2549,10 @@ fn principal_from(c: &Connection, row: PrincipalRow) -> Result<PrincipalRecord, 
             .map(|h| <[u8; 32]>::try_from(h.as_slice()).map_err(|_| corrupt()))
             .transpose()?,
         revoked,
+    };
+    Ok(FoundPrincipal {
+        record,
+        unreadable_grant,
     })
 }
 
@@ -2418,14 +2583,14 @@ pub(crate) fn principal_live_in(
 pub(crate) fn live_principal_in(
     c: &Connection,
     who: &PrincipalRef,
-) -> Result<Option<PrincipalRecord>, StoreError> {
+) -> Result<Option<FoundPrincipal>, StoreError> {
     match principal_in(c, who)? {
         Some(p) if principal_live_in(c, who)? == Some(true) => Ok(Some(p)),
         _ => Ok(None),
     }
 }
 
-fn principal_in(c: &Connection, id: &PrincipalRef) -> Result<Option<PrincipalRecord>, StoreError> {
+fn principal_in(c: &Connection, id: &PrincipalRef) -> Result<Option<FoundPrincipal>, StoreError> {
     c.query_row(
         &format!("SELECT {PRINCIPAL_COLUMNS} FROM principals WHERE principal_id = ?1"),
         [principal(id)],
@@ -2539,18 +2704,18 @@ impl PrincipalStore for SqliteStore {
     }
 
     fn principal(&self, id: &PrincipalRef) -> Result<Option<PrincipalRecord>, StoreError> {
-        self.read(|c| principal_in(c, id))
+        self.principal_found(|c| principal_in(c, id))
     }
 
     fn live_principal(&self, id: &PrincipalRef) -> Result<Option<PrincipalRecord>, StoreError> {
-        self.read(|c| live_principal_in(c, id))
+        self.principal_found(|c| live_principal_in(c, id))
     }
 
     fn principal_by_token(
         &self,
         token_hash: &[u8; 32],
     ) -> Result<Option<PrincipalRecord>, StoreError> {
-        self.read(|c| {
+        let found = self.read_at_login("principal", |c| {
             c.query_row(
                 &format!(
                     "SELECT {PRINCIPAL_COLUMNS} FROM principals
@@ -2563,7 +2728,8 @@ impl PrincipalStore for SqliteStore {
             .map_err(|e| sql_err(&e))?
             .map(|row| principal_from(c, row))
             .transpose()
-        })
+        })?;
+        Ok(found.map(|found| self.principal_record(found)))
     }
 
     fn principals(&self) -> Result<Vec<PrincipalRecord>, StoreError> {
@@ -2578,7 +2744,13 @@ impl PrincipalStore for SqliteStore {
                 .map_err(|e| sql_err(&e))?
                 .collect::<Result<_, _>>()
                 .map_err(|e| sql_err(&e))?;
-            rows.into_iter().map(|r| principal_from(c, r)).collect()
+            rows.into_iter()
+                .map(|r| match principal_from(c, r)? {
+                    // The list answers who holds a Swarm (SPEC §12.5, §12.6).
+                    p if p.unreadable_grant => Err(corrupt()),
+                    p => Ok(p.record),
+                })
+                .collect()
         })
     }
 
@@ -2976,6 +3148,21 @@ pub fn create_v14_database(dir: &Path) -> Result<PathBuf, StoreError> {
     Ok(path)
 }
 
+/// Creates `<dir>/ledger.sqlite3` with exactly the v17 schema (the last before the
+/// exposure marks, H1-5), for migration tests. Test fixtures only.
+#[cfg(feature = "test-fixtures")]
+pub fn create_v17_database(dir: &Path) -> Result<PathBuf, StoreError> {
+    let path = dir.join(DB_FILE);
+    create_owner_only(&path).map_err(|_| StoreError::Unavailable)?;
+    let conn = Connection::open(&path).map_err(|e| sql_err(&e))?;
+    for migration in schema::MIGRATIONS.get(..17).unwrap_or_default() {
+        conn.execute_batch(migration).map_err(|e| sql_err(&e))?;
+    }
+    conn.execute_batch("PRAGMA user_version=17")
+        .map_err(|e| sql_err(&e))?;
+    Ok(path)
+}
+
 /// Creates `<dir>/ledger.sqlite3` with exactly the v16 schema (the last before
 /// session credentials, H1-4), for migration tests. Test fixtures only.
 #[cfg(feature = "test-fixtures")]
@@ -3231,7 +3418,9 @@ impl SqliteStore {
     pub fn back_to_v11(self) -> Result<(), StoreError> {
         self.conn
             .execute_batch(
-                "DROP TABLE credentials;
+                "DROP INDEX deliveries_inbox;
+                 ALTER TABLE deliveries DROP COLUMN exposed;
+                 DROP TABLE credentials;
                  ALTER TABLE swarm_authority DROP COLUMN origin;
                  ALTER TABLE swarm_authority DROP COLUMN created_title;
                  ALTER TABLE swarm_authority DROP COLUMN created_placement;

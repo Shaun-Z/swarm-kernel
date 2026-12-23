@@ -39,7 +39,7 @@ impl<S: Store> Service<S> {
             .store
             .current_session(&d.message_id.swarm, &d.recipient)?
         {
-            Some(s) => session_domain(&s),
+            Some(s) => self.decoded(&d.message_id.swarm, "session", session_domain(&s)),
             None => Ok(None),
         }
     }
@@ -54,9 +54,10 @@ impl<S: Store> Service<S> {
         at: WallMs,
         cause: &str,
     ) -> Result<TransitionWrite, KernelError> {
-        let next = transition(d.status, DeliveryEvent::Strand, holder_traits(d))
-            .map_err(|_| KernelError::Internal)?
-            .next;
+        // Only a row that contradicts itself is found outside its domain in a state that
+        // cannot be stranded.
+        let next = transition(d.status, DeliveryEvent::Strand, holder_traits(d));
+        let next = self.decoded(&d.message_id.swarm, "delivery", next)?.next;
         Ok(TransitionWrite {
             close_lease: false,
             also_audit: None,

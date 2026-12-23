@@ -8,6 +8,7 @@ use swarm_kernel_core::ids::{DeliveryId, MemberId, SwarmId};
 use swarm_kernel_core::traits::{StoreError, WallMs};
 
 use crate::codec::{corrupt, int, parse, sql_err, uint};
+use crate::damage::served;
 use crate::{AuditCtx, SqliteStore, points, push_audit};
 
 const COLUMNS: &str = "swarm_id, member_id, epoch, state, reason, report_id, report_digest,
@@ -170,11 +171,11 @@ impl AvailabilityStore for SqliteStore {
         swarm: &SwarmId,
         member: &MemberId,
     ) -> Result<Option<AvailabilityRecord>, StoreError> {
-        self.read(|c| read(c, swarm, member))
+        self.read_for(swarm, "availability", |c| read(c, swarm, member))
     }
 
     fn availabilities(&self, swarm: &SwarmId) -> Result<Vec<AvailabilityRecord>, StoreError> {
-        self.read(|c| {
+        self.read_for(swarm, "availability", |c| {
             list(
                 c,
                 "WHERE swarm_id = ?1 ORDER BY member_id",
@@ -186,12 +187,20 @@ impl AvailabilityStore for SqliteStore {
     fn waiting(&self, due: Option<WallMs>) -> Result<Vec<AvailabilityRecord>, StoreError> {
         let due = due.map_or(Ok(i64::MAX), |t| int(t.0))?;
         self.read(|c| {
-            list(
-                c,
-                "WHERE wait_end IS NOT NULL AND wait_end <= ?1
-                 ORDER BY wait_end, swarm_id, member_id",
-                [due],
-            )
+            let mut stmt = c
+                .prepare(&format!(
+                    "SELECT {COLUMNS} FROM availability
+                     WHERE wait_end IS NOT NULL AND wait_end <= ?1 AND {}
+                     ORDER BY wait_end, swarm_id, member_id",
+                    served!("swarm_id", "?2")
+                ))
+                .map_err(|e| sql_err(&e))?;
+            let rows = stmt
+                .query_map(params![due, self.left_out], |r| {
+                    Ok((r.get(0).ok(), record(r)))
+                })
+                .map_err(|e| sql_err(&e))?;
+            self.readable("availability", rows, usize::MAX)
         })
     }
 
