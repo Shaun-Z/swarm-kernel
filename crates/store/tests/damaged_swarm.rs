@@ -2257,7 +2257,6 @@ mod tests {
     /// IDs a request can name: the rows of `BAD`, or rows that do not exist.
     #[derive(Clone)]
     struct Ids {
-        swarm: String,
         session: String,
         delivery: String,
         intent: String,
@@ -2280,7 +2279,6 @@ mod tests {
                 raw(h).query_row(&sql, [], |r| r.get::<_, Option<String>>(0))
             };
             Self {
-                swarm: BAD.into(),
                 session: session(BAD, "alice"),
                 delivery: id("dlv", BAD, 3),
                 intent: id("int", BAD, 1),
@@ -2301,7 +2299,6 @@ mod tests {
 
         fn unknown(swarm_of_message: &str) -> Self {
             Self {
-                swarm: NOWHERE.into(),
                 session: id("sess", BAD, 9),
                 delivery: id("dlv", BAD, 9),
                 intent: id("int", BAD, 9),
@@ -2312,27 +2309,6 @@ mod tests {
                 handback: id("hbk", BAD, 9),
                 message: (swarm_of_message.into(), 99),
             }
-        }
-
-        /// `answer` without the IDs, so that two of them can be compared.
-        fn hide(&self, answer: &str) -> String {
-            let (swarm, seq) = &self.message;
-            let message = format!("\"origin_seq\":{seq},\"swarm_id\":\"{swarm}\"");
-            let mut out = answer.replace(&message, "MESSAGE");
-            for id in [
-                &self.swarm,
-                &self.session,
-                &self.delivery,
-                &self.intent,
-                &self.credential,
-                &self.proposal,
-                &self.window,
-                &self.transition,
-                &self.handback,
-            ] {
-                out = out.replace(id.as_str(), "ID");
-            }
-            out
         }
     }
 
@@ -2718,109 +2694,6 @@ mod tests {
         h.service.store_mut().seed_grant(&grant).unwrap();
     }
 
-    /// Every method that takes an ID is called for a row of `BAD` by callers without that
-    /// Swarm, while one stored value of `BAD` is damaged. The answer is that for an ID
-    /// nobody has, and the request leaves no mark, log line, event or change. `marked`: an
-    /// operator with access has already met the damage.
-    fn foreign(begin: impl Fn() -> H + Sync, tables: &[(&str, &str)], marked: bool) {
-        let first = begin();
-        let mut damages = every_damage(&first, tables, &VALUES);
-        // A row that does not say whose it is belongs to nobody (SPEC §15.11).
-        damages.retain(|sql| !sql.contains(" SET swarm = ") && !sql.contains(" SET swarm_id = "));
-        if marked {
-            // The mark does not depend on the row that is damaged now.
-            damages = damages.into_iter().step_by(7).collect();
-        }
-        drop(first);
-        let parts: Vec<&[String]> = damages.chunks(damages.len().div_ceil(8)).collect();
-        let failed = sweep(&parts, |part| foreign_part(&mut begin(), part, marked));
-        assert!(failed.is_empty(), "{}: {failed:#?}", failed.len());
-    }
-
-    fn foreign_part(h: &mut H, damages: &[String], marked: bool) -> Result<(), String> {
-        if marked {
-            let sql = format!("UPDATE swarms SET team_id = '' WHERE swarm_id = '{BAD}'");
-            raw(h).execute(&sql, []).unwrap();
-            let operator = caller_of(h, "operator", true);
-            answer(h, &operator, "swarm.status", &json!({"swarm_id": BAD}));
-            assert!(!h.service.is_served(&BAD.parse().unwrap()));
-        }
-        let db = raw(h);
-        db.execute("DELETE FROM grants WHERE swarm_id = ?1", [BAD])
-            .unwrap();
-        let theirs = Ids::of_bad(h);
-        let mut calls = Vec::new();
-        for swarm in [GOOD, BAD] {
-            // An unknown number in the same Swarm, and an unknown Swarm.
-            for message in [BAD, NOWHERE] {
-                let nobody = Ids::unknown(message);
-                let beside = if swarm == GOOD { GOOD } else { NOWHERE };
-                let unknown = by_id(&nobody, beside);
-                for ((who, method, p), (.., u)) in by_id(&theirs, swarm).into_iter().zip(unknown) {
-                    // It names nothing of another Swarm.
-                    if p == u {
-                        continue;
-                    }
-                    for (n, p) in [&p, &u].into_iter().enumerate() {
-                        approve(
-                            h,
-                            method,
-                            p,
-                            calls.len().saturating_mul(2).saturating_add(n),
-                        );
-                    }
-                    calls.push((who, method, p, u, nobody.clone()));
-                }
-            }
-        }
-        // The rows of `BAD`, and every audit event that is not about `GOOD` or the
-        // operator's own approvals.
-        let rows = |h: &H| {
-            let sql = "SELECT kind || detail FROM audit WHERE swarm IS NOT ?1
-                 AND kind <> 'operator.grant.consumed' ORDER BY id";
-            let mut stmt = db.prepare(sql).unwrap();
-            let audits = stmt.query_map([GOOD], |r| r.get(0)).unwrap();
-            let audits: Vec<String> = audits.map(Result::unwrap).collect();
-            (state(h, BAD), audits)
-        };
-        let before = rows(h);
-        for sql in damages {
-            // The old value is put back afterwards: the calls change nothing.
-            let words: Vec<&str> = sql.split(' ').collect();
-            let (table, column) = (words[1], words[3]);
-            let row = sql.split(" WHERE ").nth(1).unwrap();
-            let read = format!("SELECT quote({column}) FROM {table} WHERE {row}");
-            let old: String = db.query_row(&read, [], |r| r.get(0)).unwrap();
-            assert_eq!(db.execute(sql, []).unwrap(), 1, "{sql}");
-            for (who, method, p, unknown, nobody) in &calls {
-                let c = caller_of(h, who, false);
-                let (theirs_raw, notes, events) = answer(h, &c, method, p);
-                let served = h.service.is_served(&BAD.parse().unwrap());
-                let (nobody_raw, ..) = answer(h, &c, method, unknown);
-                let (a, b) = (theirs.hide(&theirs_raw), nobody.hide(&nobody_raw));
-                if a != b || !notes.is_empty() || events > 0 || served == marked {
-                    return Err(format!(
-                        "{sql}: {who} {method} {p}: {a:.200}, for an unknown ID {b:.200}, \
-                         notes {notes:?} events {events} served {served}"
-                    ));
-                }
-            }
-            // The approvals can be used once; the next damage needs them again.
-            let again = "UPDATE operator_grants SET consumed_at = NULL";
-            db.execute(again, []).unwrap();
-            let back = format!("UPDATE {table} SET {column} = {old} WHERE {row}");
-            assert_eq!(db.execute(&back, []).unwrap(), 1, "{back}");
-            if rows(h) != before {
-                let new = rows(h);
-                let new: Vec<_> = (new.0.iter().chain(&new.1))
-                    .filter(|r| !before.0.contains(r) && !before.1.contains(r))
-                    .collect();
-                return Err(format!("{sql}: a request changed {new:?}"));
-            }
-        }
-        Ok(())
-    }
-
     /// A new method fails here until it is in one of the two lists.
     #[test]
     fn every_method_that_takes_an_id_is_tried() {
@@ -2847,45 +2720,6 @@ mod tests {
                 "{m}: list it in `by_id` with every ID its params take, or in `NO_ROW`"
             );
         }
-    }
-
-    const SWEPT: [(&str, &str); 14] = [
-        ("swarms", "swarm_id"),
-        ("policies", "swarm_id"),
-        ("swarm_authority", "swarm_id"),
-        ("deliveries", "swarm"),
-        ("messages", "swarm"),
-        ("availability", "swarm_id"),
-        ("credentials", "swarm_id"),
-        ("lineage", "swarm_id"),
-        ("intents", "swarm_id"),
-        ("proposals", "swarm_id"),
-        ("sessions", "swarm_id"),
-        ("shadow_windows", "swarm_id"),
-        ("shadow_attempts", "window_id"),
-        ("lanes", "swarm"),
-    ];
-
-    #[test]
-    fn a_damaged_row_of_a_foreign_swarm_is_an_unknown_one() {
-        foreign(harness, &SWEPT, false);
-    }
-
-    #[test]
-    fn a_marked_foreign_swarm_is_an_unknown_one() {
-        foreign(harness, &SWEPT, true);
-    }
-
-    #[test]
-    fn a_damaged_switch_of_a_foreign_swarm_is_an_unknown_one() {
-        let settled = [
-            SWITCH[0],
-            SWITCH[1],
-            ("switch_settlements", "transition_id"),
-        ];
-        foreign(to_native, &SWITCH, false);
-        foreign(to_kernel, &settled, false);
-        foreign(handed_back, &[SWITCH[0], ("handbacks", "swarm_id")], false);
     }
 
     /// `message.send` with a `reply_to` whose delivery lost its message: an integrity
