@@ -1663,7 +1663,7 @@ New limits (constants unless named in §8 as configurable): credentials 4 per se
   - A row contradicts itself in a way that every read of it refuses: for example a decided proposal, a settled intent, a delivery in a terminal state, an ended session, a terminated member, a consumed hand-back or a closed comparison window without its time or its reason, or one of them that is not over and has it. Of the deliveries in a terminal state the check compares only the state and the time.
   - A committed switch (§14.8) has the time of its commit and no other has it; an open one has no closing time, and a closed one has it. The direction and the deadline of an open switch are the ones that its `swarm.mode.begin` asked for. In every phase, so are its Swarm, its `operation_id` and the four revisions it began at; if the Swarm differs, both Swarms are marked.
   - The manifest of an open switch to `native` does not have the `manifest_digest` and `manifest_count` that its `swarm.mode.begin` answered. `swarm.mode.commit` compares them again and gets `corrupt_store`.
-  - The authority or the `mode_revision` of a Swarm is not what its last change left: a committed switch or an offline downgrade (§12.6), each of which raises the revision by one. The revision says which was the last, never a clock. A Swarm without either has revision 0 and the authority of its origin: `native` when it was registered, `kernel` when it was created.
+  - The authority or the `mode_revision` of a Swarm is not what its last change left: a committed switch or an offline downgrade (§12.5), each of which raises the revision by one. The revision says which was the last, never a clock. A Swarm without either has revision 0 and the authority of its origin: `native` when it was registered, `kernel` when it was created.
   - The items of a hand-back record are not the ones that its `handback_digest` was made of.
   - A credential, whatever its state, names another member than its session, or a driver issued it that is not the one of the session (§15.3).
   - A member that `member.approve` admitted has another parent, pool or list of grants than the approved proposal, for as long as the proposal is stored.
@@ -1674,6 +1674,7 @@ New limits (constants unless named in §8 as configurable): credentials 4 per se
   No request and no failed read or write between the check and the first request undoes such a mark.
 
   The kernel does not start when
+  - it cannot read what one of these comparisons needs, for example because the disk fails. A comparison that did not run is not a passed one, and nothing compares a message again before it is leased or shown. Only the comparisons that a later request repeats, those of a pending proposal and of the manifest of a switch, may fail; the log says so;
   - the check finds other damage of the file, such as a broken page;
   - the value belongs to nobody it can name;
   - the tables, indexes and triggers of the ledger are not, word for word, the ones that the kernel's own migrations make;

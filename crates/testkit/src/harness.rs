@@ -881,7 +881,7 @@ impl<S: FixtureStore> Harness<S> {
         )
         .map_err(|e| format!("service restart: {e}"))?;
         // As the transport does before it reads the first frame.
-        service.start();
+        service.start().map_err(|e| format!("service start: {e}"))?;
         Ok(Self {
             service,
             clock,

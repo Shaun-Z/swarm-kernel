@@ -506,25 +506,31 @@ impl<S: Store> Service<S> {
 
     // ------------------------------------------------------------ timer
 
-    /// What a kernel does once before it serves its first request, for no caller. It is
-    /// not part of [`Service::new`], because the offline commands open the ledger
-    /// read-only. Damage it meets marks its Swarm; nothing here stops the start.
+    /// What a kernel does once before it serves its first request, for no caller; a second
+    /// call does nothing. It is not part of [`Service::new`], because the offline commands
+    /// open the ledger read-only. Damage it meets marks its Swarm.
     ///
     /// A kernel calls it before it announces itself, so that its log names the damage
-    /// first; the transport calls it for whoever did not. Only the first call counts.
-    pub fn start(&mut self) {
-        if std::mem::replace(&mut self.started, true) {
-            return;
+    /// first; the transport calls it for whoever did not.
+    ///
+    /// # Errors
+    /// A comparison that nothing repeats later could not run. The kernel must not serve:
+    /// it would hand out what nobody compared (SPEC §15.11).
+    pub fn start(&mut self) -> Result<(), KernelError> {
+        if self.started {
+            return Ok(());
         }
         // First what the check of the ledger found: whatever fails below, no damaged Swarm
         // is served.
         self.contain_damage();
         self.check_proposals();
-        self.check_messages();
+        self.check_messages()?;
         self.check_manifests();
-        self.check_handbacks();
+        self.check_handbacks()?;
         let now = self.now();
         self.correct_waits(now);
+        self.started = true;
+        Ok(())
     }
 
     /// Shortens a wait whose end is further away than the wait itself, because the wall
