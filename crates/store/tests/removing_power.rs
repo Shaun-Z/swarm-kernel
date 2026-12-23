@@ -691,6 +691,8 @@ mod tests {
             ("deliveries", "sender = CAST(x'ff' AS TEXT)", kid("pal")),
             ("intents", "state = 'garbage'", "1".to_owned()),
             ("intents", "binding_kind = '!'", "1".to_owned()),
+            ("intents", "seq = -1", "1".to_owned()),
+            ("intents", "seq = 9223372036854775807", "1".to_owned()),
             ("messages", "admitted_at = -1", "1".to_owned()),
             (
                 "credentials",

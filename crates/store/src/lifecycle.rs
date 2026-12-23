@@ -20,7 +20,7 @@ use swarm_kernel_core::lineage::{
     TerminationReason,
 };
 use swarm_kernel_core::operator::GrantId;
-use swarm_kernel_core::traits::{StoreError, WallMs};
+use swarm_kernel_core::traits::{Lookups, StoreError, WallMs};
 
 use crate::codec::{Flag, corrupt, int, list_from, list_text, parse, sql_err, uint};
 use crate::damage::Of;
@@ -1038,13 +1038,25 @@ impl LifecycleStore for SqliteStore {
     }
 
     fn intent_max_seq(&self, swarm: &SwarmId) -> Result<Option<u64>, StoreError> {
+        if self.lookups == Lookups::PastDamage {
+            // A number that cannot be read stops nothing that only removes power, and the
+            // next one after the readable ones is free all the same.
+            let sql = format!(
+                "SELECT swarm_id, swarm_id, seq FROM intents {} WHERE swarm_id = ?1",
+                self.by()
+            );
+            let all = self.list_of(swarm, "intent", &sql, &[&swarm.to_string()], |r| {
+                Ok(r.get::<_, i64>(2).map_err(|e| sql_err(&e)).and_then(uint))
+            })?;
+            return Ok(all.into_iter().max());
+        }
         self.read_for(swarm, "intent", |c| {
+            let sql = format!(
+                "SELECT MAX(seq) FROM intents {} WHERE swarm_id = ?1",
+                self.by()
+            );
             let n: Option<i64> = c
-                .query_row(
-                    "SELECT MAX(seq) FROM intents WHERE swarm_id = ?1",
-                    [swarm.to_string()],
-                    |r| r.get(0),
-                )
+                .query_row(&sql, [swarm.to_string()], |r| r.get(0))
                 .map_err(|e| sql_err(&e))?;
             n.map(uint).transpose()
         })

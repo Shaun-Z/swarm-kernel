@@ -313,6 +313,31 @@ mod tests {
         println!("{} indexes and rows; refused {refused}", found.len());
         assert!(refused > 0 && refused < found.len() / 2);
     }
+    /// A new intent takes no number that another one has, also when the index of the
+    /// numbers does not show it: nothing would refuse the second.
+    #[test]
+    fn an_intent_gets_a_number_of_its_own() {
+        let mut h = harness();
+        let end = |who: &str, h: &mut H| {
+            let p = json!({"swarm_id": SWARM, "scope": "remove", "target_member_id": who,
+                "operation_id": who});
+            call(h, "operator", "member.terminate", &p).unwrap();
+        };
+        end("kid", &mut h);
+        let last = "SELECT rowid FROM intents ORDER BY seq DESC LIMIT 1";
+        let last: i64 = raw(&h).query_row(last, [], |r| r.get(0)).unwrap();
+        lose(&h, "intents_seq", "intents", last);
+        assert!(lost(&h));
+        end("pal", &mut h);
+        let numbers = texts(
+            &raw(&h),
+            "SELECT CAST(seq AS TEXT) FROM intents NOT INDEXED",
+        );
+        let distinct: std::collections::BTreeSet<_> = numbers.iter().collect();
+        assert!(numbers.len() > 1, "{numbers:?}");
+        assert_eq!(distinct.len(), numbers.len(), "{numbers:?}");
+    }
+
     #[test]
     fn stop_all() {
         ends_the_same(
