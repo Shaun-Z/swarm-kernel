@@ -175,17 +175,40 @@ pub(super) fn complete(
     ))
 }
 
-/// Where a stored header belongs: its Swarm and its revisions, checked like
-/// [`stored_header`] but also for a record without `last_origin_seq`, which
-/// `swarm.mode.get` still has to name.
-pub(super) fn stored_place(
-    bytes: &[u8],
-) -> Result<(HandbackId, SwarmId, HandbackRevisions), Unreadable> {
+/// What a stored header says of its record.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct Place {
+    id: HandbackId,
+    pub(super) swarm: SwarmId,
+    transition: Option<TransitionId>,
+}
+
+impl Place {
+    pub(super) fn named_by(header: &HandbackHeaderWire) -> Self {
+        Self {
+            id: header.handback_id.0,
+            swarm: header.swarm_id.0,
+            transition: header.transition_id.as_ref().map(|t| t.0),
+        }
+    }
+
+    pub(super) fn of(meta: &HandbackMeta) -> Self {
+        Self {
+            id: meta.handback_id,
+            swarm: meta.swarm,
+            transition: meta.transition,
+        }
+    }
+}
+
+/// Where a stored header belongs, and its revisions, checked like [`stored_header`] but
+/// also for a record without `last_origin_seq`, which `swarm.mode.get` still has to name.
+pub(super) fn stored_place(bytes: &[u8]) -> Result<(Place, HandbackRevisions), Unreadable> {
     let mut object = header_object(bytes)?;
     // Only for the check: the header and this value are dropped here.
     object.entry(NUMBER).or_insert_with(|| 0.into());
     let h = header_from(object)?;
-    Ok((h.handback_id.0, h.swarm_id.0, h.revisions))
+    Ok((Place::named_by(&h), h.revisions))
 }
 
 /// The lineage record of a generation, with its termination.
@@ -950,8 +973,18 @@ impl<S: Store> Service<S> {
 
     // ------------------------------------------------------------ hand-back reads
 
+    /// The place that the header of record `h` names, when it is another one than the row
+    /// says: the digest covers the header and not the row. A header that does not read is
+    /// damage of the Swarm of the row.
+    fn misplaced(&self, h: &HandbackMeta) -> Result<Option<Place>, KernelError> {
+        let header = self.handback_single(&h.handback_id, StorePart::Header)?;
+        let (place, _) = self.decoded(&h.swarm, "handback", stored_place(&header))?;
+        Ok(Some(place).filter(|p| *p != Place::of(h)))
+    }
+
     /// The stored record `id` of `swarm`; `not_found` when unknown there or the Swarm
-    /// is outside the caller's scopes.
+    /// is outside the caller's scopes. A record whose header names another place is
+    /// shown to nobody; the other Swarm is marked too if the caller has it.
     fn read_handback(
         &self,
         caller: &Caller,
@@ -959,7 +992,13 @@ impl<S: Store> Service<S> {
         id: &HandbackId,
     ) -> Result<HandbackMeta, KernelError> {
         self.in_scope(caller, swarm)?;
-        self.store.handback(swarm, id)?.ok_or_else(not_found)
+        let meta = self.store.handback(swarm, id)?.ok_or_else(not_found)?;
+        let Some(place) = self.misplaced(&meta)? else {
+            return Ok(meta);
+        };
+        // A Swarm that the caller does not have is concealed and stays unmarked.
+        self.damaged(&place.swarm, "handback");
+        Err(self.damaged(swarm, "handback"))
     }
 
     /// The single item of `part` (`header` or `policy`).
@@ -1162,8 +1201,9 @@ impl<S: Store> Service<S> {
     }
 
     /// Marks the Swarms with a hand-back whose items are not the ones its digest was made
-    /// of (SPEC §15.11). `swarm.handback.get` shows them without another comparison, so a
-    /// check that fails is an error of the start.
+    /// of (SPEC §15.11), or whose row says another place than its header: then both Swarms.
+    /// `swarm.handback.get` shows the items without another comparison, so a check that
+    /// fails is an error of the start.
     pub(crate) fn check_handbacks(&mut self) -> Result<(), KernelError> {
         let checked = self
             .store
@@ -1171,11 +1211,22 @@ impl<S: Store> Service<S> {
             .map_err(KernelError::from)
             .and_then(|all| {
                 for h in all {
+                    // Recorded here and marked below.
                     match self.stored_digest(&h) {
                         Ok(d) if d.as_str() == h.digest => {}
                         Ok(_) | Err(KernelError::CorruptStore(_)) => {
-                            // Recorded here and marked below.
-                            let _ = self.decoded(&h.swarm, "handback", Err::<(), ()>(()));
+                            self.damaged(&h.swarm, "handback");
+                        }
+                        Err(e) => return Err(e),
+                    }
+                    match self.misplaced(&h) {
+                        Ok(None) | Err(KernelError::CorruptStore(_)) => {}
+                        Ok(Some(place)) => {
+                            self.damaged(&h.swarm, "handback");
+                            // An unknown Swarm has nothing to stop.
+                            if !matches!(self.store.swarm(&place.swarm), Ok(None)) {
+                                self.damaged(&place.swarm, "handback");
+                            }
                         }
                         Err(e) => return Err(e),
                     }
