@@ -279,8 +279,8 @@ pub enum Whose {
     /// A login met the row. Nobody is authenticated yet, so no Swarm is held to account,
     /// whatever the row says (SPEC §15.11).
     Login,
-    /// A write of the Swarm was refused because nothing proves the end of this credential.
-    /// It says which one to look at; whether a row is damaged is said by another entry.
+    /// A write of the Swarm was refused because a row that would prove the end of this
+    /// credential is missing. That marks no Swarm, but the log names the credential.
     Unproven(SwarmId, CredentialId),
 }
 

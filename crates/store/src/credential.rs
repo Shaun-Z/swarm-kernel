@@ -363,7 +363,6 @@ fn settle_by(
                     out.push((row, expires_at, EndCause::SessionEnded.as_str().to_owned()));
                 }
             }
-            Err(e @ StoreError::Corrupt(_)) => return Err(e.unproven(id_of(tx, row))),
             Err(e) => return Err(e),
         }
     }
@@ -444,6 +443,8 @@ fn proven(
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
         .map_err(|e| sql_err(&e))?;
+    // What is missing belongs to this credential, so revoking it is a way out.
+    let named = |e: StoreError| e.unproven(id_of(tx, row));
     match EndCause::parse(cause).ok_or_else(corrupt)? {
         EndCause::AuthorityLeft => {
             let record = crate::authority::read(tx, swarm)?.ok_or_else(missing)?;
@@ -471,7 +472,7 @@ fn proven(
                 // The member is over, whatever its session says: nobody may use the
                 // credential after a repair.
                 Err(StoreError::Corrupt(_)) if past_damage => {}
-                Err(e) => return Err(e),
+                Err(e) => return Err(named(e)),
             }
             // A configured member leaves no generation behind, so a later write finds the
             // proof only in the session: a session that is over serves nobody.
@@ -479,13 +480,15 @@ fn proven(
                 match session_over(tx, swarm, &member, &session, epoch) {
                     Ok(()) => {}
                     Err(StoreError::Corrupt(_)) => {
-                        generation_over(tx, swarm, &member, uint(epoch)?)?;
+                        generation_over(tx, swarm, &member, uint(epoch)?).map_err(named)?;
                     }
                     Err(e) => return Err(e),
                 }
             }
         }
-        EndCause::SessionEnded => session_over(tx, swarm, &member, &session, epoch)?,
+        EndCause::SessionEnded => {
+            session_over(tx, swarm, &member, &session, epoch).map_err(named)?;
+        }
         EndCause::Revoked => return Err(corrupt()),
     }
     Ok(true)

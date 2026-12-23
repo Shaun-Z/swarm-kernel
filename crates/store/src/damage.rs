@@ -173,8 +173,9 @@ impl SqliteStore {
             } else {
                 of
             };
+            // Damage is logged by its row. A missing row is not, so the credential is named.
             let swarm = match &of {
-                Of::Swarm(swarm, _) => Some(**swarm),
+                Of::Swarm(swarm, _) if e.is_missing() => Some(**swarm),
                 _ => None,
             };
             if self.record_of(e, of)? == Seen::No {

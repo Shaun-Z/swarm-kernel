@@ -694,6 +694,14 @@ mod tests {
         }
         assert_eq!(commit(&mut h, "nobody").code(), Some("corrupt_store"));
         assert!(h.service.is_served(&swarm()));
+        // The way out that the line offers.
+        let c = h.caller("operator").unwrap().on(ConnectionId(1));
+        let p = json!({"swarm_id": SWARM, "credential_id": of});
+        let v = "0.4".parse().unwrap();
+        let r = h.call_at(&c, v, "session.credential.revoke", &p);
+        assert!(r.ok().is_some(), "{r:?}");
+        let w = write(&h);
+        h.service.store_mut().commit_lifecycle(w).unwrap();
     }
 
     /// The row of the caller itself is damaged: the write is refused before it touches a
