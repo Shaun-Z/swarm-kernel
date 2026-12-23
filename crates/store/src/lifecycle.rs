@@ -20,7 +20,7 @@ use swarm_kernel_core::lineage::{
 use swarm_kernel_core::operator::GrantId;
 use swarm_kernel_core::traits::{StoreError, WallMs};
 
-use crate::codec::{corrupt, int, list_from, list_text, parse, sql_err, uint};
+use crate::codec::{Flag, corrupt, int, list_from, list_text, parse, sql_err, uint};
 use crate::damage::Of;
 use crate::damage::served;
 use crate::{
@@ -346,14 +346,14 @@ pub(crate) fn intent_from(r: &Row<'_>) -> rusqlite::Result<Result<Intent, StoreE
     );
     let c = (
         r.get::<_, i64>(19)?,
-        r.get::<_, bool>(20)?,
+        r.get::<_, Flag>(20)?,
         r.get::<_, Option<i64>>(21)?,
-        r.get::<_, Option<bool>>(22)?,
+        r.get::<_, Option<Flag>>(22)?,
         r.get::<_, i64>(23)?,
         r.get::<_, i64>(24)?,
         r.get::<_, Option<i64>>(25)?,
         r.get::<_, Option<String>>(26)?,
-        r.get::<_, bool>(27)?,
+        r.get::<_, Flag>(27)?,
     );
     let d = (
         r.get::<_, Option<String>>(28)?,
@@ -402,7 +402,7 @@ pub(crate) fn intent_from(r: &Row<'_>) -> rusqlite::Result<Result<Intent, StoreE
             _ => return Err(corrupt()),
         };
         let lease = match (c.2, c.3) {
-            (Some(e), Some(idempotent)) => Some(IntentLease {
+            (Some(e), Some(Flag(idempotent))) => Some(IntentLease {
                 driver_epoch: uint(e)?,
                 idempotent,
                 principal: leased_by.map(|(p, _)| p),
@@ -424,6 +424,11 @@ pub(crate) fn intent_from(r: &Row<'_>) -> rusqlite::Result<Result<Intent, StoreE
         if depends_on.len() > 2 {
             return Err(corrupt());
         }
+        // Only these two are for no member (SPEC §14.7).
+        let intent_kind = IntentKind::parse(&a.3).ok_or_else(corrupt)?;
+        if a.4.is_none() && !matches!(intent_kind, IntentKind::Publish | IntentKind::Workspace) {
+            return Err(corrupt());
+        }
         let state = IntentState::parse(&b.8).ok_or_else(corrupt)?;
         // The time of the end comes with the end.
         if c.6.is_some() != state.is_terminal() {
@@ -433,7 +438,7 @@ pub(crate) fn intent_from(r: &Row<'_>) -> rusqlite::Result<Result<Intent, StoreE
             intent_id: parse::<IntentId>(&a.0)?,
             swarm: parse::<SwarmId>(&a.1)?,
             seq: uint(a.2)?,
-            kind: IntentKind::parse(&a.3).ok_or_else(corrupt)?,
+            kind: intent_kind,
             member: a.4.as_deref().map(parse::<MemberId>).transpose()?,
             generation: a.5.map(uint).transpose()?,
             origin: IntentOrigin::parse(&a.6).ok_or_else(corrupt)?,
@@ -447,7 +452,7 @@ pub(crate) fn intent_from(r: &Row<'_>) -> rusqlite::Result<Result<Intent, StoreE
             replay_key: parse::<ReplayKey>(&b.7)?,
             state,
             lease_epoch: uint(c.0)?,
-            outcome_unknown: c.1,
+            outcome_unknown: c.1.0,
             lease,
             binding_kind: kind(d.0.as_deref().ok_or_else(corrupt)?)?,
             pin,
@@ -459,7 +464,7 @@ pub(crate) fn intent_from(r: &Row<'_>) -> rusqlite::Result<Result<Intent, StoreE
                 .as_deref()
                 .map(|t| SettlementReason::parse(t).ok_or_else(corrupt))
                 .transpose()?,
-            exempt: c.8,
+            exempt: c.8.0,
         })
     })())
 }

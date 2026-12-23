@@ -7617,6 +7617,172 @@ mod tests {
             }
         }
 
+        /// A flag is 0 or 1. Another number would be read as `true` and decide something.
+        #[test]
+        fn a_flag_is_nothing_but_0_or_1() {
+            for (table, owner, column, kind) in [
+                ("deliveries", "swarm", "outcome_unknown", "delivery"),
+                ("deliveries", "swarm", "holder_idempotent", "delivery"),
+                ("intents", "swarm_id", "outcome_unknown", "intent"),
+                ("intents", "swarm_id", "exempt", "intent"),
+                (
+                    "shadow_windows",
+                    "swarm_id",
+                    "baseline_trusted",
+                    "shadow window",
+                ),
+                (
+                    "shadow_windows",
+                    "swarm_id",
+                    "control_rollback",
+                    "shadow window",
+                ),
+            ] {
+                for value in ["2", "-1"] {
+                    let sql = format!("UPDATE {table} SET {column} = {value} WHERE {owner} = $BAD");
+                    found(harness, &sql, kind);
+                }
+            }
+        }
+
+        /// Only `publish` and `workspace` act for no member (SPEC §14.7).
+        #[test]
+        fn an_intent_for_a_member_names_it() {
+            let sql = "UPDATE intents SET member_id = NULL WHERE swarm_id = $BAD";
+            found_and_met(harness, sql, "intent", "operator", "intent.list");
+        }
+
+        /// Every operation answered with something, so an empty answer is none that a
+        /// repeated request may get. Such a row marks no Swarm.
+        #[test]
+        fn an_empty_answer_is_not_repeated() {
+            let mut h = to_native();
+            change(
+                &h,
+                "UPDATE operations SET result = CAST('{}' AS BLOB) WHERE operation_id = 'op-begin'",
+            );
+            let sql = "SELECT CAST(begin_params AS TEXT) FROM swarm_transitions
+                       WHERE operation_id = 'op-begin'";
+            let p: String = raw(&h).query_row(sql, [], |r| r.get(0)).unwrap();
+            let p: Value = serde_json::from_str(&p).unwrap();
+            let again = |h: &mut H| call(h, "operator", "swarm.mode.begin", &p);
+            assert_eq!(again(&mut h).code(), Some("corrupt_store"));
+            let ask = json!({"method": "swarm.mode.begin", "operation_id": "op-begin"});
+            let r = call(&mut h, "operator", "operation.lookup", &ask);
+            assert_eq!(r.code(), Some("corrupt_store"));
+            assert!(served(&h, BAD) && served(&h, GOOD));
+        }
+
+        /// The source of a gap is one of two words.
+        #[test]
+        fn a_gap_of_an_unknown_source_is_damage() {
+            let mut h = compared();
+            let sql = "SELECT window_id FROM shadow_gaps";
+            let window: String = raw(&h).query_row(sql, [], |r| r.get(0)).unwrap();
+            let report = |h: &mut H| {
+                let p = json!({"swarm_id": BAD, "window_id": window});
+                call(h, "operator", "shadow.report", &p)
+            };
+            ok(&report(&mut h));
+            change(&h, "UPDATE shadow_gaps SET source = 'observex'");
+            assert_eq!(report(&mut h).code(), Some("corrupt_store"));
+            assert!(!served(&h, BAD) && served(&h, GOOD));
+        }
+
+        /// A switch that moved to another Swarm: the one it was begun for would admit
+        /// messages again.
+        #[test]
+        fn f11_a_switch_stays_in_the_swarm_it_was_begun_for() {
+            for world in [to_native as fn() -> H, handed_back, to_kernel, upgraded] {
+                let h = world();
+                change(
+                    &h,
+                    &format!(
+                        "UPDATE swarm_transitions SET swarm_id = '{GOOD}'
+                         WHERE swarm_id = '{BAD}' AND operation_id = 'op-begin'"
+                    ),
+                );
+                // Either ID may be the changed one.
+                assert_eq!(restarted(h), (false, false));
+            }
+        }
+
+        /// The revisions and the operation of a switch are the ones of its request.
+        #[test]
+        fn f11_a_switch_has_the_revisions_it_was_begun_at() {
+            for world in [to_native as fn() -> H, handed_back] {
+                for set in [
+                    "operation_id = 'op-other'",
+                    "mode_revision = mode_revision + 1",
+                    "policy_revision = policy_revision + 1",
+                    "lineage_revision = lineage_revision + 1",
+                    "placement_revision = placement_revision + 1",
+                ] {
+                    let h = world();
+                    change(
+                        &h,
+                        &format!(
+                            "UPDATE swarm_transitions SET {set}
+                             WHERE swarm_id = '{BAD}' AND operation_id = 'op-begin'"
+                        ),
+                    );
+                    assert_eq!(restarted(h), (false, true), "{set}");
+                }
+            }
+        }
+
+        const MANIFEST: &str = "WHERE transition_id IN
+            (SELECT transition_id FROM swarm_transitions WHERE swarm_id = $BAD)";
+
+        /// The manifest of a drain is the one that its begin answered: the commit would not
+        /// wait for an item that is missing in it.
+        #[test]
+        fn f12_the_manifest_of_a_drain_is_the_one_that_was_frozen() {
+            let an_intent = "AND kind = 'intent' AND item_ref IN (SELECT min(item_ref)
+                FROM switch_manifest WHERE kind = 'intent')";
+            let commit = |h: &mut H| {
+                let p = json!({"operation_id": "op-commit", "transition_id": transition(h)});
+                call(h, "operator", "swarm.mode.commit", &p)
+            };
+            for sql in [
+                format!(
+                    "UPDATE switch_manifest SET item_ref = 'int_0A23456789ABCDEFGHJKMNPQRN'
+                     {MANIFEST} {an_intent}"
+                ),
+                format!("DELETE FROM switch_manifest {MANIFEST} {an_intent}"),
+                format!("UPDATE switch_manifest SET kind = 'message' {MANIFEST} {an_intent}"),
+            ] {
+                found(to_native, &sql, "manifest item");
+                // A running kernel compares it when it commits.
+                let mut h = to_native();
+                let waits = String::from_utf8(commit(&mut h).raw).unwrap();
+                assert!(waits.contains("drain_pending"), "{waits}");
+                change(&h, &sql.replace("$BAD", &format!("'{BAD}'")));
+                assert_eq!(commit(&mut h).code(), Some("corrupt_store"), "{sql}");
+                assert!(!served(&h, BAD) && served(&h, GOOD), "{sql}");
+            }
+        }
+
+        /// The answer is found by the request that the switch names and by the switch that
+        /// the answer names. Without an answer nothing follows.
+        #[test]
+        fn f12_the_answer_to_the_begin_is_the_one_of_its_switch() {
+            for set in [
+                "result = CAST(replace(CAST(result AS TEXT), '\"manifest_count\":',
+                     '\"manifest_count\":1') AS BLOB)",
+                "result = CAST(replace(CAST(result AS TEXT), 'trn_', 'trx_') AS BLOB)",
+                "operation_id = 'op-other'",
+            ] {
+                let sql = format!("UPDATE operations SET {set} WHERE operation_id = 'op-begin'");
+                let h = to_native();
+                change(&h, &sql);
+                assert_eq!(restarted(h), (false, true), "{set}");
+            }
+            let h = to_native();
+            change(&h, "DELETE FROM operations WHERE operation_id = 'op-begin'");
+            assert_eq!(restarted(h), (true, true));
+        }
+
         /// The items of a hand-back are the ones its digest was made of. The changed ones
         /// are shown to nobody.
         #[test]
@@ -7666,7 +7832,7 @@ mod tests {
                 "parent_member_id = 'lead'",
                 "provider = 'claude'",
                 "grants = CAST('[{\"capability\":\"swarm.spawn\"}]' AS BLOB)",
-                "grants = NULL",
+                "grants = CAST('null' AS BLOB)",
             ] {
                 let h = approved();
                 change(
@@ -7682,7 +7848,7 @@ mod tests {
                         "UPDATE proposals SET {set} WHERE proposal_id = '{}'",
                         id("prop", BAD, 1)
                     )
-                    .replace("grants = NULL", "grants = x'5b5d20'"),
+                    .replace("CAST('null' AS BLOB)", "x'5b5d20'"),
                 );
                 assert!(!restarted(h).0, "{set}");
             }

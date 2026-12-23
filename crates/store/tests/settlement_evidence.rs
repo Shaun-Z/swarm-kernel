@@ -277,8 +277,7 @@ mod tests {
         }
         let message = h.service.store().messages_after(&swarm(), None).unwrap()[1]
             .delivery
-            .message_id
-            .clone();
+            .message_id;
         let db = raw(&h);
         db.execute("DELETE FROM messages WHERE seq = 2", [])
             .unwrap();

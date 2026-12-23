@@ -21,7 +21,7 @@ use swarm_kernel_core::ids::{
 };
 use swarm_kernel_core::operator::GrantId;
 use swarm_kernel_core::traits::{
-    AttachWrite, AuditEvent, AuthorityStore, FaultInjector, StoreError, WallMs,
+    AttachWrite, AuditEvent, AuthorityStore, DrainAtStart, FaultInjector, StoreError, WallMs,
 };
 
 use crate::codec::{corrupt, int, missing, parse, sql_err, uint};
@@ -664,6 +664,10 @@ impl AuthorityStore for SqliteStore {
                     .collect()
             },
         )
+    }
+
+    fn drains_at_start(&self) -> Result<Vec<DrainAtStart>, StoreError> {
+        self.open_drains()
     }
 
     fn handbacks_at_start(&self) -> Result<Vec<HandbackMeta>, StoreError> {

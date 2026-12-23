@@ -1079,6 +1079,11 @@ impl AuthorityStore for MemoryStore {
 
     /// In ID order: no caller may rely on the order of the list.
     /// Nothing in memory is damaged from outside.
+    fn drains_at_start(&self) -> Result<Vec<swarm_kernel_core::traits::DrainAtStart>, StoreError> {
+        Ok(Vec::new())
+    }
+
+    /// Nothing in memory is damaged from outside.
     fn handbacks_at_start(
         &self,
     ) -> Result<Vec<swarm_kernel_core::authority::HandbackMeta>, StoreError> {

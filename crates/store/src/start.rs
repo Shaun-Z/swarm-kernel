@@ -15,7 +15,9 @@ use swarm_kernel_core::credential::TTL_MAX_MS;
 use swarm_kernel_core::delivery::DeliveryState;
 use swarm_kernel_core::ids::{NodeId, SwarmId, TransitionId};
 use swarm_kernel_core::lineage::{IntentState, LineageState, PROPOSAL_LIFETIME_MS, ProposalState};
-use swarm_kernel_core::traits::{AdmittedOnce, PrincipalRef, StoreError, policy_digest};
+use swarm_kernel_core::traits::{
+    AdmittedOnce, DrainAtStart, PrincipalRef, StoreError, policy_digest,
+};
 
 use crate::codec::{MAX_NUMBER, Row, sql_err};
 use crate::damage::Of;
@@ -789,6 +791,29 @@ impl SqliteStore {
             let swarm = swarms.registered_at(row, 0).ok_or(OpenError::Corrupt)?;
             self.damaged(Some(swarm), "transition");
             Ok(())
+        })?;
+        // In every phase: the revision of a committed switch says which one was the last. A
+        // row that moved is missing in the Swarm that it was begun for.
+        let sql = format!(
+            "SELECT swarm_id, {asked} FROM swarm_transitions NOT INDEXED
+             WHERE begin_params IS NOT NULL
+               AND ({asked} IS NOT swarm_id OR {operation} IS NOT operation_id
+                 OR {mode} IS NOT mode_revision OR {policy} IS NOT policy_revision
+                 OR {lineage} IS NOT lineage_revision OR {placement} IS NOT placement_revision)",
+            asked = begun("swarm_id"),
+            operation = begun("operation_id"),
+            mode = begun("expected_mode_revision"),
+            policy = begun("expected_policy_revision"),
+            lineage = begun("expected_lineage_revision"),
+            placement = begun("expected_placement_revision"),
+        );
+        self.each(&sql, |row| {
+            let swarm = swarms.registered_at(row, 0).ok_or(OpenError::Corrupt)?;
+            self.damaged(Some(swarm), "transition");
+            if let Some(asked) = swarms.registered_at(row, 1) {
+                self.damaged(Some(asked), "transition");
+            }
+            Ok(())
         })
     }
 
@@ -888,6 +913,59 @@ impl SqliteStore {
         })
     }
 
+    /// Every open drain, its manifest and the answers to all requests that began a switch,
+    /// for the comparison of the digest. What does not read was found by the check of the
+    /// ledger and is left out.
+    pub(crate) fn open_drains(&self) -> Result<Vec<DrainAtStart>, StoreError> {
+        self.read(Of::All("transition"), |c| {
+            let mut drains: Vec<(String, String, DrainAtStart)> = Vec::new();
+            let sql = "SELECT swarm_id, transition_id, principal, operation_id
+                       FROM swarm_transitions NOT INDEXED
+                       WHERE phase = 'draining_out' AND begin_params IS NOT NULL";
+            table_rows(c, sql, &mut |r| {
+                if let (Some(swarm), Some(transition), Ok(principal), Ok(operation)) = (
+                    readable(r, 0),
+                    readable(r, 1),
+                    r.get::<_, String>(2),
+                    r.get::<_, String>(3),
+                ) {
+                    let drain = DrainAtStart {
+                        swarm,
+                        transition,
+                        items: Vec::new(),
+                        answers: Vec::new(),
+                    };
+                    drains.push((principal, operation, drain));
+                }
+                Ok(())
+            })?;
+            if drains.is_empty() {
+                return Ok(Vec::new());
+            }
+            let sql = "SELECT transition_id, item_ref, kind FROM switch_manifest NOT INDEXED";
+            table_rows(c, sql, &mut |r| {
+                let of = readable::<TransitionId>(r, 0);
+                let item = (r.get(1)?, r.get(2)?);
+                if let Some((.., d)) = drains.iter_mut().find(|(.., d)| Some(d.transition) == of) {
+                    d.items.push(item);
+                }
+                Ok(())
+            })?;
+            let sql = "SELECT principal, operation_id, result FROM operations NOT INDEXED
+                       WHERE method = 'swarm.mode.begin'";
+            table_rows(c, sql, &mut |r| {
+                let (by, id): (String, String) = (r.get(0)?, r.get(1)?);
+                let result: Vec<u8> = r.get(2)?;
+                for (principal, operation, d) in &mut drains {
+                    let its_own = *principal == by && *operation == id;
+                    d.answers.push((its_own, result.clone()));
+                }
+                Ok(())
+            })?;
+            Ok(drains.into_iter().map(|(.., d)| d).collect())
+        })
+    }
+
     /// Records the Swarms with a member that an approved proposal admitted, but with
     /// another parent, provider or list of grants. The approval gave both rows one time.
     fn members_as_approved(&self) -> Result<(), OpenError> {
@@ -970,16 +1048,7 @@ impl SqliteStore {
         let closed = terminal_states();
         self.read(Of::All("message"), |c| {
             // The columns are text and numbers in every row, by the rules of the tables.
-            let rows = |sql: &str,
-                        f: &mut dyn FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<()>|
-             -> Result<(), StoreError> {
-                let mut stmt = c.prepare(sql).map_err(|e| sql_err(&e))?;
-                let mut rows = stmt.query([]).map_err(|e| sql_err(&e))?;
-                while let Some(row) = rows.next().map_err(|e| sql_err(&e))? {
-                    f(row).map_err(|e| sql_err(&e))?;
-                }
-                Ok(())
-            };
+            let rows = |sql: &str, f: Each<'_>| table_rows(c, sql, f);
             let mut open: BTreeMap<String, (Key, String, String)> = BTreeMap::new();
             let sql = format!(
                 "SELECT delivery_id, swarm, node, seq, sender, recipient
@@ -1356,6 +1425,18 @@ fn schema_text(
         .map_err(|e| open_err(&e))?
         .collect::<Result<_, _>>()
         .map_err(|e| open_err(&e))
+}
+
+type Each<'a> = &'a mut dyn FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<()>;
+
+/// Gives every row of `sql` to `f`.
+fn table_rows(c: &rusqlite::Connection, sql: &str, f: Each<'_>) -> Result<(), StoreError> {
+    let mut stmt = c.prepare(sql).map_err(|e| sql_err(&e))?;
+    let mut rows = stmt.query([]).map_err(|e| sql_err(&e))?;
+    while let Some(row) = rows.next().map_err(|e| sql_err(&e))? {
+        f(row).map_err(|e| sql_err(&e))?;
+    }
+    Ok(())
 }
 
 fn open_err(e: &rusqlite::Error) -> OpenError {

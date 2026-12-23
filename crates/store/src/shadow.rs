@@ -10,7 +10,7 @@ use swarm_kernel_core::shadow::{
 };
 use swarm_kernel_core::traits::{AuditEvent, OperationRecord, PrincipalRef, StoreError, WallMs};
 
-use crate::codec::{MAX_NUMBER, corrupt, int, parse, sql_err, uint};
+use crate::codec::{Flag, MAX_NUMBER, corrupt, int, parse, sql_err, uint};
 use crate::damage::Of;
 use crate::damage::served;
 use crate::{AuditCtx, SqliteStore, points, push_audit, record_operation};
@@ -40,8 +40,8 @@ pub(crate) fn window_from(
     let observed_from: Option<i64> = r.get(8)?;
     let revisions: [i64; 3] = [r.get(9)?, r.get(10)?, r.get(11)?];
     let trust: Vec<u8> = r.get(12)?;
-    let baseline_trusted: bool = r.get(13)?;
-    let control_rollback: bool = r.get(14)?;
+    let Flag(baseline_trusted) = r.get(13)?;
+    let Flag(control_rollback) = r.get(14)?;
     let comparator_version: String = r.get(15)?;
     let policy: Vec<u8> = r.get(16)?;
     let open_operation: String = r.get(17)?;
@@ -1188,6 +1188,9 @@ impl ShadowStore for SqliteStore {
                 .map_err(|e| sql_err(&e))?;
             rows.into_iter()
                 .map(|(source, reason, count, from, to)| {
+                    if source != "observer" && source != "kernel" {
+                        return Err(corrupt());
+                    }
                     Ok(GapRow {
                         source,
                         reason,
