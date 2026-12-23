@@ -1487,9 +1487,7 @@ impl<S: Store> Service<S> {
     pub(crate) fn shadow_tick(&mut self, now: WallMs, mono: MonoMs) {
         let late = self.config.shadow.late_threshold_ms;
         self.contain_damage();
-        let due = self.store.due_attempts(now, MISSING_BATCH);
-        self.contain_damage();
-        if let Ok(due) = due {
+        if let Ok(due) = self.store.due_attempts(now, MISSING_BATCH) {
             let mut per_window: BTreeMap<WindowId, ShadowBatch> = BTreeMap::new();
             for row in due {
                 let Ok(mut attempt) = serde_json::from_slice::<Attempt>(&row.state) else {
@@ -1522,7 +1520,8 @@ impl<S: Store> Service<S> {
                     next_deadline: attempt.next_due(late).map(WallMs),
                 });
             }
-            // Every damaged row of the pass is known before the first write.
+            // Every damaged row of the pass, also of the list, is known before the first
+            // write.
             let owners: BTreeMap<WindowId, SwarmId> = per_window
                 .keys()
                 .filter_map(|w| Some((*w, self.store.shadow_window(w).ok()??.swarm)))

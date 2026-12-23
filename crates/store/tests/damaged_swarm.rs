@@ -2114,6 +2114,28 @@ mod tests {
         }
     }
 
+    /// A list names no Swarm, and still sets no mark for a caller without access.
+    #[test]
+    fn a_list_marks_no_foreign_swarm() {
+        for access in [false, true] {
+            let mut h = harness();
+            let caller = caller_of(&h, "operator", access);
+            let list = |h: &mut H| {
+                let r = h.call_at(&caller, caller.version, "swarm.list", &json!({}));
+                String::from_utf8_lossy(&r.raw).contains("\"error\"")
+            };
+            raw(&h)
+                .execute("DELETE FROM grants WHERE swarm_id = ?1", [BAD])
+                .unwrap();
+            assert!(!list(&mut h));
+            let sql = "UPDATE swarms SET project_id = 'x' WHERE swarm_id = ?1";
+            assert_eq!(raw(&h).execute(sql, [BAD]).unwrap(), 1);
+            h.service.take_notes();
+            assert_eq!(list(&mut h), access);
+            assert_eq!(h.service.is_served(&BAD.parse().unwrap()), !access);
+        }
+    }
+
     /// The transport names a window for an observer without a request (SPEC §13.7): the
     /// window of a Swarm it has no access to sets no mark either.
     #[test]
