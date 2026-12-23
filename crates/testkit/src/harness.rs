@@ -845,7 +845,7 @@ impl<S: FixtureStore> Harness<S> {
             )
             .map_err(|e| format!("purge grants: {e}"))?;
         }
-        let service = Service::new(
+        let mut service = Service::new(
             store,
             clock.clone(),
             Arc::new(SeededRandom::new(next_seed())),
@@ -853,6 +853,8 @@ impl<S: FixtureStore> Harness<S> {
             config,
         )
         .map_err(|e| format!("service restart: {e}"))?;
+        // As the transport does before it reads the first frame.
+        service.start();
         Ok(Self {
             service,
             clock,

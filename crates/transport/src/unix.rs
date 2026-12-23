@@ -515,6 +515,14 @@ impl<S: Store> Engine<S> {
         }
     }
 
+    /// The kernel's own work before the first request.
+    fn start(&mut self) {
+        self.service.start();
+        for note in self.service.take_notes() {
+            self.log.warn(&format!("start: {note}"));
+        }
+    }
+
     fn tick(&mut self) {
         match self.service.tick() {
             Ok(events) => self.route(&events),
@@ -594,6 +602,7 @@ fn run_engine<S: Store>(mut engine: Engine<S>, rx: mpsc::Receiver<ToService>) ->
     let mut last_tick = Instant::now();
     let mut deadline: Option<Instant> = None;
     let global = engine.global.clone();
+    engine.start();
     loop {
         let wait = engine
             .limits
@@ -1412,6 +1421,52 @@ mod tests {
             let start = format!("timer: swarm {SWARM}: a stored policy row is damaged");
             assert!(lines.iter().all(|l| l.starts_with(&start)), "{lines:?}");
             assert!(!lines.iter().any(|l| l.contains("secret")), "{lines:?}");
+        }
+
+        /// The service thread corrects a wait that the clock stretched before it takes
+        /// the first message: here it ends at once, with no request and no timer pass.
+        #[test]
+        fn the_service_thread_starts_with_the_kernels_own_work() {
+            use swarm_kernel_core::availability::{
+                AvailabilityRecord, AvailabilityStore, AvailabilityWrite, OutageReason, OutageState,
+            };
+            use swarm_kernel_core::traits::WallMs;
+            let mut kit = Kit::new();
+            let now = WallMs(1_000_000);
+            let record = AvailabilityRecord {
+                swarm: SWARM.parse().unwrap(),
+                member: "alice".parse().unwrap(),
+                epoch: 1,
+                state: OutageState::Unavailable,
+                reason: OutageReason::Unknown,
+                report: None,
+                since: now,
+                reported_at: now,
+                retry_after_ms: Some(60_000),
+                wait_end: Some(WallMs(u64::MAX >> 12)),
+                probe: None,
+            };
+            let store = kit.engine.service.store_mut();
+            store
+                .write_availability(AvailabilityWrite {
+                    swarm: record.swarm,
+                    member: record.member.clone(),
+                    expected: None,
+                    next: Some(record.clone()),
+                    deadlines: Vec::new(),
+                    audit: Vec::new(),
+                    at: now,
+                })
+                .unwrap();
+            let (tx, rx) = mpsc::channel();
+            drop(tx);
+            let report = run_engine(kit.engine, rx);
+            let store = report.service.store();
+            let stored = store
+                .availability(&record.swarm, &record.member)
+                .unwrap()
+                .unwrap();
+            assert!(stored.wait_end < record.wait_end, "{stored:?}");
         }
 
         /// SPEC §12.2: after a rotation or a revocation, an idle connection of that

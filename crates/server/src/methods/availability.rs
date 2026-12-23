@@ -505,12 +505,19 @@ impl<S: Store> Service<S> {
 
     // ------------------------------------------------------------ timer
 
-    /// Once per start, before the first request and the first timer pass: shortens a
-    /// wait whose end is further away than the wait itself, because the wall clock went
-    /// back while the kernel was stopped. It is not part of [`Service::new`], because
-    /// the offline commands open the ledger read-only. A failed write is tried again at
-    /// the next request or pass.
-    pub(crate) fn correct_waits(&mut self, now: WallMs) {
+    /// What a kernel does once before it serves its first request, for no caller. It is
+    /// not part of [`Service::new`], because the offline commands open the ledger
+    /// read-only. Damage it meets marks its Swarm; nothing here stops the start.
+    pub fn start(&mut self) {
+        let now = self.now();
+        self.correct_waits(now);
+    }
+
+    /// Shortens a wait whose end is further away than the wait itself, because the wall
+    /// clock went back while the kernel was stopped. Once per start; the timer pass
+    /// tries a failed write again. Never a request: this writes for every Swarm (SPEC
+    /// §15.11).
+    fn correct_waits(&mut self, now: WallMs) {
         if !self.waits_checked {
             self.waits_checked = self.clamp_waits(now).is_ok();
         }
