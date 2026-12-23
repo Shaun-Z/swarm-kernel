@@ -2396,10 +2396,17 @@ impl ControlStore for SqliteStore {
             SessionsOf::One(id) => ("s.swarm_id = ?1 AND s.session_id = ?2", id.to_string()),
             SessionsOf::Member(m) => ("s.swarm_id = ?1 AND s.member = ?2", m.to_string()),
             SessionsOf::Owner(o) => ("s.swarm_id = ?1 AND s.driver = ?2", o.to_string()),
+            SessionsOf::Nobody => (
+                "s.swarm_id = ?1 AND s.replaced_at IS NULL AND ?2 = ''",
+                String::new(),
+            ),
         };
         let rows: Vec<DamagedSession> = self.read_for(swarm, "session", |c| {
             let (rows, _) = damaged_open_sessions(c, filter, &[&swarm.to_string(), &key])?;
-            Ok(rows.into_iter().map(|r| r.session).collect())
+            let rows = rows.into_iter().map(|r| r.session);
+            Ok(rows
+                .filter(|s| !matches!(of, SessionsOf::Nobody) || s.member.is_none())
+                .collect())
         })?;
         if !rows.is_empty() {
             self.damaged(Some(*swarm), "session");

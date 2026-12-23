@@ -8778,14 +8778,20 @@ mod tests {
             let mut h = plain();
             attach(&mut h, "attach-1");
             spawn(&mut h, "first", "x", &who(1, 1));
-            for i in intents(&mut h) {
-                let d = caller(&h, "driver");
-                let p = json!({"swarm_id": BAD, "operation_id": "bind", "member_id": "x",
-                    "intent_id": i["intent_id"],
-                    "binding": {"kind": "paseo", "agent_id": "agent-1"}});
-                done(&mut h, &d, "session.bind", &p);
-            }
+            bind(&mut h, "x", "agent-1");
             h
+        }
+
+        /// The session that the `create` of `name` gives it.
+        fn bind(h: &mut H, name: &str, agent: &str) -> Value {
+            let all = intents(h);
+            let of = |i: &&Value| i["kind"] == "create" && i["member_id"] == name;
+            let create = all.iter().find(of).unwrap();
+            let d = caller(h, "driver");
+            let p = json!({"swarm_id": BAD, "operation_id": format!("bind-{name}"),
+                "member_id": name, "intent_id": create["intent_id"],
+                "binding": {"kind": "paseo", "agent_id": agent}});
+            done(h, &d, "session.bind", &p)["session"].clone()
         }
 
         fn hand_back(h: &mut H) {
@@ -8962,6 +8968,31 @@ mod tests {
                         .collect();
                     assert!(kinds.is_empty(), "{n} {how}: {kinds:?}");
                 }
+            }
+        }
+
+        /// Beside a left-over session, a member whose own session ended before leaves nothing
+        /// behind: the left-over row says readably that it is not this member's.
+        #[test]
+        fn a_left_over_session_is_nobodys_unarchived_one() {
+            for how in ["remove", "stop_all"] {
+                let mut h = agent_of_another();
+                spawn(&mut h, "third", "z", &who(5, 1));
+                let session = bind(&mut h, "z", "agent-9");
+                let d = caller(&h, "driver");
+                let p = json!({"swarm_id": BAD, "operation_id": "exit", "session": session,
+                    "reason": "exited"});
+                assert_eq!(done(&mut h, &d, "session.end", &p)["ended"], true);
+                let mut p = json!({"swarm_id": BAD, "operation_id": "end", "scope": how});
+                if how == "remove" {
+                    p["target_member_id"] = json!("z");
+                }
+                let o = caller(&h, "operator");
+                let r = done(&mut h, &o, "member.terminate", &p);
+                let ended = r["terminated"].as_array().unwrap();
+                assert!(ended.iter().any(|m| m["member_id"] == "z"), "{r}");
+                assert!(r.get("unarchived_members").is_none(), "{r}");
+                assert!(h.service.is_served(&BAD.parse().unwrap()), "{how}");
             }
         }
 

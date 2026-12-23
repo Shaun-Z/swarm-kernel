@@ -1064,15 +1064,27 @@ impl<S: Store> Service<S> {
         Ok(counts)
     }
 
-    /// Whether `m`, which ends now, had a session that no row names any more, ended or not.
+    /// Whether the Swarm holds an open session whose row does not say readably whose it is.
+    /// It may be the one of a member that has no other (Lead #733). Nothing native exists
+    /// behind a pull-only one. `known` keeps the answer for the other members of a request.
+    fn unnamed(&self, swarm: &SwarmId, known: &mut Option<bool>) -> Result<bool, KernelError> {
+        if let Some(found) = *known {
+            return Ok(found);
+        }
+        let rows = self.store.damaged_sessions(swarm, SessionsOf::Nobody)?;
+        let found = rows
+            .iter()
+            .any(|s| !matches!(s.owner, Some(SessionOwner::Operator(_))));
+        *known = Some(found);
+        Ok(found)
+    }
+
+    /// Whether the `active` member `m`, which ends now, had a session that no row names any more, ended or not.
     /// An `active` generation was bound, by the write that made it `active`, and no session
     /// is ever deleted. So the Swarm is marked, and the row stays as it is: nothing says
     /// which one it was (Lead #727).
     fn lost_session(&self, swarm: &SwarmId, m: &LineageMember) -> Result<bool, KernelError> {
-        let Some(bound) = m
-            .activated_epoch
-            .filter(|_| m.state == LineageState::Active)
-        else {
+        let Some(bound) = m.activated_epoch else {
             return Ok(false);
         };
         match self.store.latest_session(swarm, &m.member_id) {
@@ -1122,6 +1134,7 @@ impl<S: Store> Service<S> {
         .collect();
         let intents = self.store.open_intents(&swarm)?;
         let mut seq = next_seq(self.store.intent_max_seq(&swarm)?)?;
+        let mut unnamed = None;
         for (id, reason) in targets {
             let m = members.latest.get(id).ok_or(KernelError::Internal)?;
             let mut ended = m.clone();
@@ -1204,7 +1217,11 @@ impl<S: Store> Service<S> {
                         && !pin.is_some_and(|p| archiving(write, &intents, p))
                 });
                 let none = write.damaged_ends.len() == before && !sessions.iter().any(|s| own(&s));
-                if native || none && self.lost_session(&swarm, m)? {
+                if native
+                    || none
+                        && m.state == LineageState::Active
+                        && (self.lost_session(&swarm, m)? || self.unnamed(&swarm, &mut unnamed)?)
+                {
                     settled.unarchived.push(id.clone());
                 }
             }

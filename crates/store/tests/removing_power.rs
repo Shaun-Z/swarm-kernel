@@ -361,6 +361,79 @@ mod tests {
         }
     }
 
+    /// An older session of the member ended, and the row of the newer one no longer says
+    /// whose it is (#730). Only an open row of nobody can be the member's.
+    #[test]
+    fn an_open_session_of_nobody_may_be_that_of_the_member() {
+        let new = "sess_7123456789ABCDEFGHJKMNPQRS";
+        for (sql, named) in [
+            ("member = ''", true),
+            ("member = CAST(x'ff' AS TEXT)", true),
+            // Sound: its own session, which gets its archive.
+            ("member = member", false),
+            // Readable, and of no member: a hand-back can leave it.
+            ("member = 'earlier'", false),
+            // Damaged, but of somebody else.
+            ("member = 'earlier', epoch = -1", false),
+            ("member = '', ended_at = 6, end_reason = 'exited'", false),
+            ("member = '', replaced_at = 6", false),
+            // Pull-only: nothing native is behind it.
+            (
+                "member = '', driver = 'op_0123456789ABCDEFGHJKMNPQRS'",
+                false,
+            ),
+        ] {
+            for p in [stop_all(), remove_kid()] {
+                let case = format!("{sql} {}", p["scope"]);
+                let mut h = harness();
+                let db = raw(&h);
+                db.execute_batch(&format!(
+                    "PRAGMA foreign_keys = OFF;
+                     UPDATE sessions SET ended_at = 5, end_reason = 'exited'
+                     WHERE session_id = '{KID}';
+                     INSERT INTO sessions (session_id, swarm_id, member, epoch, driver, binding)
+                     SELECT '{new}', swarm_id, member, 2, driver, binding FROM sessions
+                     WHERE session_id = '{KID}';
+                     UPDATE sessions SET {sql} WHERE session_id = '{new}'"
+                ))
+                .unwrap();
+                drop(db);
+                let r = ok(&call(&mut h, "operator", "member.terminate", &p));
+                let who = r.get("unarchived_members").cloned();
+                assert_eq!(who, named.then(|| json!(["kid"])), "{case}: {r:?}");
+                let audit = audited(&h, "member.unarchived");
+                assert_eq!(audit.len(), usize::from(named), "{case}");
+                if sql == "member = member" {
+                    assert_eq!(end_of(&h, new).as_deref(), Some("terminated"));
+                }
+                if named {
+                    assert!(!h.service.is_served(&SWARM.parse().unwrap()), "{case}");
+                }
+            }
+        }
+    }
+
+    /// A session from before the generation of the member is not the one it was bound to.
+    #[test]
+    fn a_session_of_an_earlier_generation_proves_nothing() {
+        for (since, named) in [(1, false), (2, true)] {
+            let mut h = harness();
+            raw(&h)
+                .execute_batch(&format!(
+                    "UPDATE sessions SET ended_at = 5, end_reason = 'exited'
+                     WHERE session_id = '{KID}';
+                     UPDATE lineage SET activated_epoch = {since} WHERE member_id = 'kid'"
+                ))
+                .unwrap();
+            let r = ok(&call(&mut h, "operator", "member.terminate", &stop_all()));
+            assert_eq!(
+                r.contains_key("unarchived_members"),
+                named,
+                "{since}: {r:?}"
+            );
+        }
+    }
+
     #[test]
     fn only_a_native_session_is_unarchived() {
         // Sound rows.

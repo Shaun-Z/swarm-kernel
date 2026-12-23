@@ -695,6 +695,8 @@ pub enum SessionsOf<'a> {
     One(&'a SessionId),
     Member(&'a MemberId),
     Owner(&'a crate::binding::SessionOwner),
+    /// Of nobody that can be read, and not replaced.
+    Nobody,
 }
 
 /// A session that has no readable end and whose row cannot be read: what the row still
