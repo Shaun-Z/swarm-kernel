@@ -340,8 +340,12 @@ Defaults (configurable per kernel home):
 | Authenticated connection cap | 64 | A connection that would exceed it is closed right after its `auth` succeeds, with `busy` as the `auth` error |
 | Kernel request queue | 1,024 | Requests accepted from all connections and not yet executed. A request that would exceed it gets `busy` with `retry_after_ms`; the connection stays open. An unauthenticated connection may have one request queued or executing at a time; a second one closes it |
 | Outbound queue per connection | 4 MiB of encoded frames | An event that would exceed it is dropped (events are best-effort, §9). A response that would exceed it closes the connection: the client is not reading. Never less than 2 × `max_frame` |
+| Write stall limit | 30,000 ms | A client that takes none of the bytes that wait for it for this long is closed. Every byte it takes starts the time again, so a slow client that reads stays connected as long as its answers fit in the outbound queue. The kernel sees only what the socket takes, and a full socket buffer takes more only after the client has read a good part of it |
+| Close deadline | 5,000 ms | What a connection may still receive of the answers that were queued when the kernel closed it. After that they are dropped |
 | Drain deadline at shutdown | 5,000 ms | See §12.1 |
 | Ledger retention | Unlimited (no pruning) | Matches `feed.jsonl` today, which keeps every message. When set to N days, see the retention rules below |
+
+**A closed connection.** Whatever the reason, from the moment the kernel closes a connection it reads no further request from it, and its place under the connection caps is free at once, also when the client reads nothing. Requests it read before are carried out, and answers that are ready only then are lost. A connection that has not authenticated has the handshake deadline as its limit: the kernel serves it one request at a time and its answers are short. Other connections and the shutdown (§12.1) never wait for a client that does not read.
 
 Retention rules, when a retention period is configured:
 

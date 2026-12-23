@@ -23,7 +23,7 @@ pub struct Settings {
     pub max_frame: u32,
 }
 
-const MEMBERS: [&str; 21] = [
+const MEMBERS: [&str; 23] = [
     "format",
     "per_sender",
     "per_recipient",
@@ -40,6 +40,8 @@ const MEMBERS: [&str; 21] = [
     "in_flight_requests",
     "request_queue",
     "outbound_queue_bytes",
+    "write_stall_ms",
+    "close_deadline_ms",
     "drain_deadline_ms",
     "max_frame",
     "retention_batch",
@@ -187,6 +189,12 @@ fn parse(map: &Map<String, Value>, mut config: Config) -> Result<Settings, Strin
     if let Some(v) = size("outbound_queue_bytes")? {
         limits.outbound_bytes = v;
     }
+    if let Some(v) = ms("write_stall_ms")? {
+        limits.write_stall = v;
+    }
+    if let Some(v) = ms("close_deadline_ms")? {
+        limits.close_deadline = v;
+    }
     if let Some(v) = ms("drain_deadline_ms")? {
         limits.drain_deadline = v;
     }
@@ -221,6 +229,27 @@ mod tests {
         let s = p(serde_json::json!({"format": 1, "per_sender": 5, "retention_days": 30})).unwrap();
         assert_eq!(s.config.queue.per_sender, 5);
         assert_eq!(s.config.retention_ms, Some(30 * DAY_MS));
+    }
+
+    /// The limits for a client that does not read (SPEC §8).
+    #[test]
+    fn the_limits_of_a_client_that_does_not_read() {
+        let limits = |v: serde_json::Value| {
+            p(v).map(|s| {
+                (
+                    s.limits.write_stall.as_millis(),
+                    s.limits.close_deadline.as_millis(),
+                )
+            })
+        };
+        let of = |stall: serde_json::Value, close: serde_json::Value| serde_json::json!({"format": 1, "write_stall_ms": stall, "close_deadline_ms": close});
+        assert_eq!(
+            limits(serde_json::json!({"format": 1})),
+            Ok((30_000, 5_000))
+        );
+        assert_eq!(limits(of(7.into(), 8.into())), Ok((7, 8)));
+        assert!(limits(of(0.into(), 8.into())).is_err());
+        assert!(limits(of(7.into(), 0.into())).is_err());
     }
 
     #[cfg(unix)]
