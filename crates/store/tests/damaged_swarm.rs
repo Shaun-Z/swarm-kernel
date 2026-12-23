@@ -1847,6 +1847,7 @@ mod tests {
                 let sql = format!("{sql} WHERE part = 'deliveries' AND seq = {seq}");
                 assert_eq!(raw(&h).execute(&sql, []).unwrap(), 1);
                 assert_eq!(ask(&mut h).code(), Some("corrupt_store"), "{sql}");
+                assert!(!h.service.is_served(&BAD.parse().unwrap()), "{sql}");
             }
         }
     }
@@ -3028,7 +3029,10 @@ mod tests {
             raw(&h).execute(sql, []).unwrap();
             let requests = requests(&h);
             let first = damages.iter().position(|d| d == sql).unwrap();
-            let turn = requests.iter().cycle().skip(first % requests.len());
+            let turn = requests
+                .iter()
+                .cycle()
+                .skip(first.checked_rem(requests.len()).unwrap());
             for (n, (who, method, p)) in turn.take(requests.len()).enumerate() {
                 approve(&mut h, method, p, n);
                 let c = caller_of(&h, who, true);
