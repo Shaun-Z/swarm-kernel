@@ -2160,6 +2160,12 @@ mod tests {
             let m = s.latest_lineage(&S.parse().unwrap(), &member).unwrap();
             assert_eq!(m.unwrap().grants_json, list);
         }
+        for sql in [
+            "UPDATE credentials SET ceiling = NULL",
+            "UPDATE lineage SET grants = NULL",
+        ] {
+            assert!(s.conn.execute(sql, []).is_err(), "{sql}");
+        }
         drop(s);
         std::fs::remove_dir_all(dir).unwrap();
     }

@@ -16,8 +16,9 @@ mod tests {
         LifecycleStore as _, LifecycleWrite, LineageMember, LineageState, SessionEnd,
     };
     use swarm_kernel_core::traits::{
-        AuditEvent, AuthorityStore as _, DamageStore as _, ExposeWrite, MessageStore as _,
-        OutboxStore as _, PrincipalRef, PrincipalStore as _, StoreError, WallMs, Whose, WriteFence,
+        AuditEvent, AuthorityStore as _, ControlStore as _, DamageStore as _, ExposeWrite,
+        MessageStore as _, OperationKey, OperationRecord, OutboxStore as _, PrincipalRef,
+        PrincipalStore as _, StoreError, WallMs, Whose, WriteFence,
     };
     use swarm_kernel_server::auth::token_hash;
     use swarm_kernel_server::caller::ConnectionId;
@@ -301,6 +302,60 @@ mod tests {
         let r = call(&mut h, "driver", "driver.intents", &p);
         assert_eq!(r.code(), Some("corrupt_store"));
         assert_eq!(live(&h), [true, true]);
+    }
+
+    /// A policy gives power, so its commit does not go on beside damage: it is refused as a
+    /// whole and the Swarm is marked.
+    #[test]
+    fn a_policy_is_not_committed_beside_damage() {
+        let mut h = harness("kernel", "off");
+        let mut policy = h.service.store().policy(&swarm()).unwrap().unwrap();
+        policy.revision += 1;
+        let operation = OperationRecord {
+            key: OperationKey {
+                principal: PrincipalRef::Operator(OP.parse().unwrap()),
+                method: "policy.commit",
+                operation_id: "p".parse().unwrap(),
+            },
+            params_digest: [0; 32],
+            request_digest: None,
+            result: b"{\"a\":1}".to_vec(),
+            at: WallMs(NOW),
+            auth: None,
+        };
+        let sql = "UPDATE sessions SET epoch = 7 WHERE member = 'alice'";
+        let repair = damage(&h, "sessions", sql);
+        let store = h.service.store_mut();
+        let e = store.commit_policy(policy.clone(), operation.clone());
+        assert!(matches!(e, Err(StoreError::Corrupt(_))), "{e:?}");
+        assert_eq!(store.take_damage().len(), 1);
+        assert_eq!(live(&h), [true, true]);
+        raw(&h).execute_batch(&repair).unwrap();
+        let store = h.service.store_mut();
+        assert_ne!(
+            store.policy(&swarm()).unwrap().unwrap().revision,
+            policy.revision
+        );
+        store.commit_policy(policy, operation).unwrap();
+    }
+
+    /// A login that succeeds passed the damage over; one that fails was refused for it.
+    #[test]
+    fn a_login_says_whether_damage_refused_it() {
+        let h = harness("kernel", "off");
+        damage(&h, "principals", "UPDATE principals SET epoch = -1");
+        let store = h.service.store();
+        for (out, whose) in [(Some(()), Whose::Nobody), (None, Whose::Login)] {
+            store.at_login(|| {
+                let _ = store.principals();
+                out
+            });
+            let met = store.take_damage();
+            assert!(
+                !met.is_empty() && met.iter().all(|d| d.whose == whose),
+                "{met:?}"
+            );
+        }
     }
 
     /// The row of the caller itself is damaged: the write is refused before it touches a
