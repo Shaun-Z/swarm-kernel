@@ -7236,6 +7236,11 @@ mod tests {
                 (to_native, "begin_params = x'00'"),
                 (to_kernel, "to_authority = 'native'"),
                 (to_kernel, "phase = 'draining_out'"),
+                // Only the stored request says that this was a switch to `kernel`.
+                (
+                    to_kernel,
+                    "phase = 'draining_out', from_authority = 'kernel', to_authority = 'native'",
+                ),
             ] {
                 let sql = format!(
                     "UPDATE swarm_transitions SET {set}
