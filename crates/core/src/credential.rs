@@ -206,6 +206,18 @@ pub trait CredentialStore {
         at: WallMs,
         audit: &dyn Fn(&Credential) -> AuditEvent,
     ) -> Result<Vec<CredentialId>, StoreError>;
+    /// Ends every credential of `session` that has not ended and whose row cannot be read,
+    /// with one audit event each: whatever the damage hides, a repair must not bring it
+    /// back. Returns the IDs it can read. A store without unreadable rows has none.
+    fn revoke_damaged_credentials(
+        &mut self,
+        _swarm: &SwarmId,
+        _session: &SessionId,
+        _at: WallMs,
+        _audit: &dyn Fn(Option<CredentialId>) -> AuditEvent,
+    ) -> Result<Vec<CredentialId>, StoreError> {
+        Ok(Vec::new())
+    }
     /// Records the first observation of an expiry; idempotent.
     fn expire_credential(
         &mut self,

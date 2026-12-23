@@ -773,6 +773,34 @@ mod tests {
         assert_eq!(list["principals"][0]["revoked"], json!(true));
     }
 
+    /// The idle connection of a principal whose own record cannot be read closes (SPEC
+    /// §15.11), and no other. The repaired record works with the same token, also in the
+    /// same kernel.
+    #[test]
+    fn an_unreadable_principal_closes_its_live_connection() {
+        let home = Home::new(None);
+        let _kernel = home.serve();
+        let mut s = setup(&home);
+        let set = |epoch: &str| {
+            let db = rusqlite::Connection::open(home.path.join("ledger.sqlite3")).unwrap();
+            db.busy_timeout(Duration::from_secs(5)).unwrap();
+            db.execute_batch(&format!(
+                "PRAGMA ignore_check_constraints = ON;
+                 UPDATE principals SET epoch = {epoch} WHERE principal_id = '{}'",
+                s.op_id
+            ))
+            .unwrap();
+        };
+        set("-1");
+        assert_eq!(s.op.end(), "closed");
+        let refused = Client::connect(&home, "operator", &s.op_token).err();
+        assert_eq!(code(&refused.unwrap()), "unauthenticated");
+        s.drv.call("driver.lease", json!({})).unwrap();
+        set("1");
+        let mut op = Client::connect(&home, "operator", &s.op_token).unwrap();
+        op.call("policy.get", json!({"swarm_id": s.swarm})).unwrap();
+    }
+
     /// A rotation or revocation closes the principal's connections although they send
     /// nothing, and frees their slots (SPEC §12.2). With two slots, the new token can
     /// connect only when the old connection is gone. A request on such a connection

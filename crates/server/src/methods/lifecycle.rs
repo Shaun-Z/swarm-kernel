@@ -25,11 +25,11 @@ use swarm_kernel_core::lineage::{
     LineageMember, LineageState, MAX_EFFECTIVE, MAX_INTENT_BATCH, MAX_INTENTS_PER_MEMBER,
     MAX_INTENTS_PER_SWARM, MAX_LINEAGE, MAX_LINEAGE_DEPTH, MAX_LINEAGE_GRANTS_BYTES,
     MAX_PENDING_PER_PARENT, MAX_PENDING_PROPOSALS, OutOfPolicy, PROPOSAL_LIFETIME_MS, Proposal,
-    ProposalState, SPAWN_HISTORY_MS, SettlementReason, SpawnHistoryRow, SpawnPolicy, SpawnReason,
-    TerminateScope, TerminationReason, exempt_gate_closed,
+    ProposalState, SPAWN_HISTORY_MS, SessionPin, SettlementReason, SpawnHistoryRow, SpawnPolicy,
+    SpawnReason, TerminateScope, TerminationReason, exempt_gate_closed,
 };
 use swarm_kernel_core::policy::{Grant, Policy, PolicyFormat};
-use swarm_kernel_core::traits::{PolicyRecord, SessionRecord, WallMs};
+use swarm_kernel_core::traits::{PolicyRecord, SessionRecord, SessionsOf, WallMs};
 use swarm_kernel_proto::authority::PlacementWire;
 use swarm_kernel_proto::canonical;
 use swarm_kernel_proto::envelope::Method;
@@ -45,6 +45,8 @@ use swarm_kernel_proto::wire::{
     DriverBinding, GrantWire, PolicyWire, SessionBindParams, SessionBindResult, SessionRef,
     grant_to_core,
 };
+
+use serde_json::{Map, Value};
 
 use super::Outcome;
 use super::intents::{archiving, bump, intent_kind, pin, settle, upsert};
@@ -242,11 +244,28 @@ pub(crate) fn intent_wire(i: &Intent) -> Result<IntentWire, Unreadable> {
     })
 }
 
+/// The result of `member.terminate` for a session of `version`: before 0.4 it has no
+/// `unarchived_members`, whichever version made the call that is repeated (SPEC §14.6).
+fn terminate_result_at(version: Version, mut result: Map<String, Value>) -> Map<String, Value> {
+    if version < Version::V0_4 {
+        result.remove("unarchived_members");
+    }
+    result
+}
+
+fn names(members: &[MemberId]) -> String {
+    let ids: Vec<&str> = members.iter().map(MemberId::as_str).collect();
+    ids.join(",")
+}
+
 /// What a termination settled, for the result and the audit trail.
 #[derive(Default)]
 struct Settled {
     terminated: Vec<TerminatedWire>,
     intents: Vec<IntentId>,
+    /// Members whose native session may still run, because no `archive` could be issued
+    /// for a session whose row cannot be read.
+    unarchived: Vec<MemberId>,
 }
 
 impl<S: Store> Service<S> {
@@ -837,7 +856,7 @@ impl<S: Store> Service<S> {
         let key = Self::op_key(caller, Method::MemberTerminate, &p.operation_id.0);
         let digest = Self::params_digest(&p)?;
         if let Some(result) = self.replay(&key, &digest)? {
-            return Ok((result, Vec::new()));
+            return Ok((terminate_result_at(caller.version, result), Vec::new()));
         }
         let now = self.now();
         let record = self.kernel_record(&swarm)?;
@@ -918,7 +937,19 @@ impl<S: Store> Service<S> {
             intents: settled.intents.iter().map(|i| Str(*i)).collect(),
             lineage_revision: uint(write.lineage_revision)?,
             policy_revision: uint(policy_revision)?,
+            unarchived_members: settled.unarchived.iter().cloned().map(Str).collect(),
         })?;
+        if !settled.unarchived.is_empty() {
+            write.audit.push(audit(
+                "member.unarchived",
+                format!("members {}", names(&settled.unarchived)),
+            ));
+            self.notes.push(format!(
+                "swarm {swarm}: {} terminated with a damaged session row; no archive intent \
+                 could be issued, so a native session may still run",
+                names(&settled.unarchived)
+            ));
+        }
         write.audit.push(audit(
             "member.terminate",
             format!(
@@ -936,7 +967,7 @@ impl<S: Store> Service<S> {
         let deliveries = write.deliveries.clone();
         self.commit_lifecycle_write(write)?;
         let events = self.committed_events(&deliveries);
-        Ok((result, events))
+        Ok((terminate_result_at(caller.version, result), events))
     }
 
     /// Terminates `targets` (deepest first) inside `write` (SPEC §14.6 rule 4,
@@ -989,11 +1020,17 @@ impl<S: Store> Service<S> {
             }
             write.deliveries.push(w);
         }
-        // The targets' current sessions only, one point read each (P3-10b3).
-        let sessions: Vec<SessionRecord> = self
-            .current_sessions_of(&swarm, targets.iter().map(|(id, _)| id))?
-            .into_values()
-            .collect();
+        // The targets' current sessions only, one point read each (P3-10b3). An operator's
+        // `remove` or Stop All goes on past a row that it cannot read (SPEC §15.11).
+        let ids = targets.iter().map(|(id, _)| id);
+        let past_damage = matches!(origin, IntentOrigin::Remove | IntentOrigin::StopAll);
+        let sessions: Vec<SessionRecord> = if past_damage {
+            self.readable_sessions_of(&swarm, ids)?
+        } else {
+            self.current_sessions_of(&swarm, ids)?
+        }
+        .into_values()
+        .collect();
         let intents = self.store.open_intents(&swarm)?;
         let mut seq = next_seq(self.store.intent_max_seq(&swarm)?)?;
         for (id, reason) in targets {
@@ -1051,6 +1088,27 @@ impl<S: Store> Service<S> {
                         intent: archive,
                         expected: None,
                     });
+                }
+            }
+            if past_damage {
+                let before = write.damaged_ends.len();
+                self.end_damaged(write, SessionsOf::Member(id), SessionEndReason::Terminated)?;
+                // Nothing native exists behind a pull-only session. An owner that cannot be
+                // read may be a driver.
+                let native = write.damaged_ends.iter().skip(before).any(|e| {
+                    let s = &e.session;
+                    let pin = s
+                        .session_id
+                        .zip(s.epoch)
+                        .map(|(session_id, epoch)| SessionPin {
+                            session_id,
+                            epoch: epoch.get(),
+                        });
+                    !matches!(s.owner, Some(SessionOwner::Operator(_)))
+                        && !pin.is_some_and(|p| archiving(write, &intents, p))
+                });
+                if native {
+                    settled.unarchived.push(id.clone());
                 }
             }
             let (expired, uncertain) = counts.get(id).copied().unwrap_or_default();

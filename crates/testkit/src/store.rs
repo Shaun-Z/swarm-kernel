@@ -2816,6 +2816,10 @@ fn commit_lifecycle_in(t: &mut Tables, w: &LifecycleWrite) -> Result<(), StoreEr
     for end in &w.ended_sessions {
         end_in(t, end, w.at)?;
     }
+    // This store never returns one.
+    if !w.damaged_ends.is_empty() {
+        return Err(StoreError::Conflict);
+    }
     if let Some(session) = &w.session {
         bind_in(t, session.clone(), w.at)?;
     }

@@ -331,6 +331,10 @@ pub struct MemberTerminateResult {
     pub intents: Vec<Str<IntentId>>,
     pub lineage_revision: Uint53,
     pub policy_revision: Uint53,
+    /// 0.4: terminated members whose native session may still run, because their damaged
+    /// session row left no way to issue the `archive` intent.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unarchived_members: Vec<Str<MemberId>>,
 }
 
 // ------------------------------------------------------------------ reads

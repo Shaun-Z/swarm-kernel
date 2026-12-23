@@ -706,6 +706,10 @@ pub struct LifecycleWrite {
     /// the named session is its member's latest and has not ended. Applied before
     /// `session`.
     pub ended_sessions: Vec<SessionEnd>,
+    /// Sessions that end although their rows cannot be read (SPEC §15.4 "Damaged
+    /// records"), each as the store returned it: it must still be unreadable and open.
+    /// The store writes their audit events.
+    pub damaged_ends: Vec<DamagedEnd>,
     /// A policy revision (`stop_all`): must be the current revision + 1.
     pub policy: Option<crate::traits::PolicyRecord>,
     /// Keep the committer of the current revision for `policy`. Stop All runs with the
@@ -750,6 +754,7 @@ impl LifecycleWrite {
             session: None,
             credential: None,
             ended_sessions: Vec::new(),
+            damaged_ends: Vec::new(),
             policy: None,
             keep_policy_committer: false,
             launch: None,
@@ -794,12 +799,20 @@ impl LifecycleWrite {
             && self.deliveries.is_empty()
             && self.session.is_none()
             && self.ended_sessions.is_empty()
+            && self.damaged_ends.is_empty()
             && self.policy.is_none()
             && self.launch.is_none()
             && self.placement.is_none()
             && self.audit.is_empty()
             && self.operation.is_none()
     }
+}
+
+/// One session with an unreadable row ending in a [`LifecycleWrite`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DamagedEnd {
+    pub session: crate::traits::DamagedSession,
+    pub reason: crate::binding::SessionEndReason,
 }
 
 /// One session ending in a [`LifecycleWrite`] (SPEC §15.4 "A session ends").

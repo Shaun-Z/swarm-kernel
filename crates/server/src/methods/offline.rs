@@ -127,8 +127,11 @@ impl<S: Store> Service<S> {
     /// revoked, `not_found` when the Swarm is outside its scopes.
     fn offline_operator(&self, r: &OfflineRequest) -> Result<u64, KernelError> {
         let swarm = r.params.swarm_id.0;
-        match self.store.principal(&PrincipalRef::Operator(r.operator))? {
-            Some(p) if !p.revoked => {
+        match self
+            .store
+            .live_principal(&PrincipalRef::Operator(r.operator))?
+        {
+            Some(p) => {
                 // As `in_scope` (SPEC §7.1) for this operator.
                 let granted =
                     p.scopes.contains(&swarm) || self.store.granted_swarms(p.id)?.contains(&swarm);
@@ -138,7 +141,7 @@ impl<S: Store> Service<S> {
                     Err(not_found())
                 }
             }
-            _ => Err(KernelError::Forbidden),
+            None => Err(KernelError::Forbidden),
         }
     }
 

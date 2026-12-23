@@ -862,6 +862,72 @@
       ],
       "additionalProperties": false
     },
+    "member.terminate.result_v0_4": {
+      "x-since": "0.4",
+      "description": "member.terminate with the terminated members whose native session may still run: their damaged session row left no way to issue the archive intent, so somebody has to end it in the harness (SPEC §14.6). Each is also in terminated; the field is absent instead of empty.",
+      "type": "object",
+      "properties": {
+        "terminated": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "member_id": {
+                "$ref": "urn:swarm-kernel:0.1:common#/$defs/member_id"
+              },
+              "generation": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991
+              },
+              "reason": {
+                "enum": [
+                  "terminated",
+                  "removed",
+                  "stop_all",
+                  "ancestor_terminated"
+                ]
+              }
+            },
+            "required": [
+              "member_id",
+              "generation",
+              "reason"
+            ],
+            "additionalProperties": false
+          },
+          "maxItems": 256
+        },
+        "intents": {
+          "type": "array",
+          "items": {
+            "$ref": "urn:swarm-kernel:0.1:common#/$defs/intent_id"
+          },
+          "maxItems": 512
+        },
+        "lineage_revision": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+        },
+        "policy_revision": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+        },
+        "unarchived_members": {
+          "type": "array",
+          "items": {
+            "$ref": "urn:swarm-kernel:0.1:common#/$defs/member_id"
+          },
+          "minItems": 1,
+          "maxItems": 256
+        }
+      },
+      "required": [
+        "terminated",
+        "intents",
+        "lineage_revision",
+        "policy_revision"
+      ],
+      "additionalProperties": false
+    },
     "lineage.get.params": {
       "type": "object",
       "properties": {

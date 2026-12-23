@@ -65,11 +65,12 @@ use swarm_kernel_core::ids::{
 use swarm_kernel_core::lineage::lifecycle_unsettled;
 use swarm_kernel_core::operator::{Auth, GrantId};
 use swarm_kernel_core::traits::{
-    Admission, AdmitOutcome, AuditEvent, ControlStore, Damage, DeliveryRecord, ExposeWrite,
-    FaultInjector, LEFT_PRINCIPALS_LISTED, LedgerStore, MessageStore, ORPHANED_SWARMS_LISTED,
-    OperationKey, OperationRecord, OutboxStore, PolicyRecord, PrincipalRecord, PrincipalRef,
-    PrincipalStore, PruneReport, Revocation, SessionEnded, SessionKey, SessionRecord, StoreError,
-    StoredMessage, SwarmRecord, TransitionWrite, WallMs, Whose,
+    Admission, AdmitOutcome, AuditEvent, ControlStore, Damage, DamagedSession, DeliveryRecord,
+    ExposeWrite, FaultInjector, LEFT_PRINCIPALS_LISTED, LedgerStore, MessageStore,
+    ORPHANED_SWARMS_LISTED, OperationKey, OperationRecord, OutboxStore, PolicyRecord,
+    PrincipalRecord, PrincipalRef, PrincipalStore, PruneReport, Revocation, SessionEnded,
+    SessionKey, SessionRecord, SessionsOf, StoreError, StoredMessage, SwarmRecord, TransitionWrite,
+    WallMs, Whose,
 };
 
 use codec::{Row, corrupt, int, parse, principal, sql_err, uint};
@@ -1811,6 +1812,99 @@ fn open_sessions_in(
         .collect()
 }
 
+/// The rows of `sessions` (as `s`) that `filter` selects, that are their member's latest or
+/// were never replaced, that have no readable end and that cannot be read. With them,
+/// whether one that `filter` selects can be read and is its member's latest.
+fn damaged_open_sessions(
+    c: &Connection,
+    filter: &str,
+    args: &[&dyn rusqlite::ToSql],
+) -> Result<(Vec<DamagedRow>, bool), StoreError> {
+    let mut stmt = c
+        .prepare(&format!(
+            "SELECT {SESSION_COLUMNS}, s.rowid, {SESSION_LATEST}
+             FROM sessions AS s
+             WHERE {filter} AND (s.replaced_at IS NULL OR {SESSION_LATEST})
+             ORDER BY s.rowid"
+        ))
+        .map_err(|e| sql_err(&e))?;
+    let mut rows = stmt.query(args).map_err(|e| sql_err(&e))?;
+    let mut damaged = Vec::new();
+    let mut readable = false;
+    while let Some(r) = rows.next().map_err(|e| sql_err(&e))? {
+        let ended = matches!(r.get::<_, Option<i64>>(6), Ok(Some(at)) if at >= 0)
+            && matches!(r.get::<_, Option<String>>(7), Ok(Some(reason))
+                if SessionEndReason::parse(&reason).is_some());
+        if ended {
+            continue;
+        }
+        let sound = match session_record(r).map_err(|e| sql_err(&e)).flatten() {
+            Ok(_) => r.get::<_, bool>(14).map_err(|e| sql_err(&e))?,
+            Err(StoreError::Corrupt(_)) => false,
+            Err(e) => return Err(e),
+        };
+        if sound {
+            readable = true;
+            continue;
+        }
+        let text = |i: usize| r.get::<_, String>(i).ok();
+        damaged.push(DamagedRow {
+            swarm: text(1).and_then(|s| s.parse().ok()),
+            session: DamagedSession {
+                row: r.get(13).map_err(|e| sql_err(&e))?,
+                session_id: text(0).and_then(|s| s.parse().ok()),
+                member: text(2).and_then(|s| s.parse().ok()),
+                epoch: r
+                    .get::<_, i64>(3)
+                    .ok()
+                    .and_then(|e| u64::try_from(e).ok())
+                    .and_then(|e| swarm_kernel_core::ids::Epoch::new(e).ok()),
+                owner: text(4).and_then(|s| SessionOwner::parse(&s)),
+            },
+        });
+    }
+    Ok((damaged, readable))
+}
+
+struct DamagedRow {
+    swarm: Option<SwarmId>,
+    session: DamagedSession,
+}
+
+/// Ends the damaged session `s` of `swarm`, with its audit event.
+fn end_damaged_session(
+    tx: &Connection,
+    s: &DamagedSession,
+    swarm: Option<&SwarmId>,
+    reason: SessionEndReason,
+    at: WallMs,
+) -> Result<(), StoreError> {
+    fn shown<T: std::fmt::Display>(value: Option<T>) -> String {
+        value.map_or_else(|| "unreadable".to_owned(), |v| v.to_string())
+    }
+    tx.execute(
+        "UPDATE sessions SET ended_at = ?2, end_reason = ?3 WHERE rowid = ?1",
+        params![s.row, int(at.0)?, reason.as_str()],
+    )
+    .map_err(|e| sql_err(&e))?;
+    let ended = AuditEvent {
+        kind: "session.ended",
+        detail: format!(
+            "session {} member {} epoch {} driver {} reason {reason}",
+            shown(s.session_id),
+            shown(s.member.as_ref()),
+            shown(s.epoch.map(swarm_kernel_core::ids::Epoch::get)),
+            shown(s.owner),
+        ),
+    };
+    let ctx = AuditCtx {
+        at,
+        swarm,
+        delivery: None,
+    };
+    push_audit(tx, ctx, &ended)
+}
+
 /// Ends the open sessions of a revoked `owner` that its planned endings left, because
 /// their rows are damaged: whatever else cannot be read, the stored owner is `owner`
 /// (SPEC §15.4 "Damaged records", Lead #399). That is every row of `owner` that is its
@@ -1823,65 +1917,18 @@ fn end_damaged_sessions(
     at: WallMs,
     revocation: &mut Revocation,
 ) -> Result<(), StoreError> {
-    let mut stmt = tx
-        .prepare(&format!(
-            "SELECT {SESSION_COLUMNS}, s.rowid, {SESSION_LATEST}
-             FROM sessions AS s
-             WHERE s.driver = ?1 AND (s.replaced_at IS NULL OR {SESSION_LATEST})"
-        ))
-        .map_err(|e| sql_err(&e))?;
-    let mut rows = stmt.query([owner.to_string()]).map_err(|e| sql_err(&e))?;
-    let mut damaged = Vec::new();
-    while let Some(r) = rows.next().map_err(|e| sql_err(&e))? {
-        let ended = matches!(r.get::<_, Option<i64>>(6), Ok(Some(at)) if at >= 0)
-            && matches!(r.get::<_, Option<String>>(7), Ok(Some(reason))
-                if SessionEndReason::parse(&reason).is_some());
-        if ended {
-            continue;
-        }
-        let readable = match session_record(r).map_err(|e| sql_err(&e)).flatten() {
-            Ok(_) => r.get::<_, bool>(14).map_err(|e| sql_err(&e))?,
-            Err(StoreError::Corrupt(_)) => false,
-            Err(e) => return Err(e),
-        };
-        if readable {
-            return Err(StoreError::Conflict);
-        }
-        let text = |i: usize| r.get::<_, String>(i).ok();
-        let shown = |s: Option<String>| s.unwrap_or_else(|| "unreadable".to_owned());
-        let id = text(0).and_then(|s| s.parse::<SessionId>().ok());
-        let swarm = text(1).and_then(|s| s.parse::<SwarmId>().ok());
-        let member = text(2).and_then(|s| s.parse::<MemberId>().ok());
-        let epoch = r.get::<_, i64>(3).ok().filter(|e| *e >= 1);
-        let detail = format!(
-            "session {} member {} epoch {} driver {owner} reason {}",
-            shown(id.map(|i| i.to_string())),
-            shown(member.map(|m| m.to_string())),
-            shown(epoch.map(|e| e.to_string())),
-            SessionEndReason::Revoked,
-        );
-        let row: i64 = r.get(13).map_err(|e| sql_err(&e))?;
-        damaged.push((row, swarm, detail));
+    let (damaged, readable) = damaged_open_sessions(tx, "s.driver = ?1", &[&owner.to_string()])?;
+    if readable {
+        return Err(StoreError::Conflict);
     }
-    drop(rows);
-    for (row, swarm, detail) in damaged {
-        tx.execute(
-            "UPDATE sessions SET ended_at = ?2, end_reason = ?3 WHERE rowid = ?1",
-            params![row, int(at.0)?, SessionEndReason::Revoked.as_str()],
-        )
-        .map_err(|e| sql_err(&e))?;
-        let ended = AuditEvent {
-            kind: "session.ended",
-            detail,
+    for DamagedRow { swarm, session } in damaged {
+        end_damaged_session(tx, &session, swarm.as_ref(), SessionEndReason::Revoked, at)?;
+        let ctx = AuditCtx {
+            at,
+            swarm: swarm.as_ref(),
+            delivery: None,
         };
-        for event in [ended, lifecycle_unsettled(1)] {
-            let ctx = AuditCtx {
-                at,
-                swarm: swarm.as_ref(),
-                delivery: None,
-            };
-            push_audit(tx, ctx, &event)?;
-        }
+        push_audit(tx, ctx, &lifecycle_unsettled(1))?;
         match swarm {
             Some(swarm) => revocation.unsettled.push(swarm),
             None => {
@@ -1890,6 +1937,25 @@ fn end_damaged_sessions(
         }
     }
     Ok(())
+}
+
+/// Ends one session that [`ControlStore::damaged_sessions`] returned. What changed since is
+/// a `Conflict`.
+pub(crate) fn end_damaged_in(
+    tx: &Connection,
+    swarm: &SwarmId,
+    end: &swarm_kernel_core::lineage::DamagedEnd,
+    at: WallMs,
+) -> Result<(), StoreError> {
+    let (rows, _) = damaged_open_sessions(
+        tx,
+        "s.rowid = ?1 AND s.swarm_id = ?2",
+        &[&end.session.row, &swarm.to_string()],
+    )?;
+    if !matches!(&rows[..], [row] if row.session == end.session) {
+        return Err(StoreError::Conflict);
+    }
+    end_damaged_session(tx, &end.session, Some(swarm), end.reason, at)
 }
 
 /// Commits one Swarm's part of a revocation. A record that turns out to be damaged
@@ -2187,6 +2253,27 @@ impl ControlStore for SqliteStore {
         )?;
         self.count_rows(usize::from(row.is_some()));
         Ok(row)
+    }
+
+    fn damaged_sessions(
+        &self,
+        swarm: &SwarmId,
+        of: SessionsOf<'_>,
+    ) -> Result<Vec<DamagedSession>, StoreError> {
+        let (filter, key) = match of {
+            SessionsOf::One(id) => ("s.swarm_id = ?1 AND s.session_id = ?2", id.to_string()),
+            SessionsOf::Member(m) => ("s.swarm_id = ?1 AND s.member = ?2", m.to_string()),
+            SessionsOf::Owner(o) => ("s.swarm_id = ?1 AND s.driver = ?2", o.to_string()),
+        };
+        let rows: Vec<DamagedSession> = self.read_for(swarm, "session", |c| {
+            let (rows, _) = damaged_open_sessions(c, filter, &[&swarm.to_string(), &key])?;
+            Ok(rows.into_iter().map(|r| r.session).collect())
+        })?;
+        if !rows.is_empty() {
+            self.damaged(Some(*swarm), "session");
+        }
+        self.count_rows(rows.len());
+        Ok(rows)
     }
 
     fn session_key(&self, id: &SessionId) -> Result<Option<SessionKey>, StoreError> {

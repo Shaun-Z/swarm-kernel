@@ -5,6 +5,7 @@
 //! the audit log, a note or an error.
 
 use swarm_kernel_core::authz::{Decision, ceiling_delegable, effective_grants};
+use swarm_kernel_core::binding::SessionOwner;
 use swarm_kernel_core::credential::{
     Credential, CredentialState, DEAD_RETENTION_MS, NewCredential, Revoke, TTL_DEFAULT_MS,
 };
@@ -377,7 +378,22 @@ impl<S: Store> Service<S> {
         };
         let who = Self::who(caller);
         let now = self.now();
-        let revoked = self.store.revoke_credentials(&swarm, which, now, &|c| {
+        // A damaged row stops neither its own revocation nor that of the others (SPEC
+        // §15.3). It goes first, so what is left can be read.
+        let mut damaged = match which {
+            Revoke::One(_) => Vec::new(),
+            Revoke::Session(s) => {
+                self.store
+                    .revoke_damaged_credentials(&swarm, &s, now, &|id| {
+                        let id = id.map_or_else(|| "unreadable".to_owned(), |id| id.to_string());
+                        audit(
+                            "credential.revoked",
+                            format!("credential {id} session {s} by {who}, its record is damaged"),
+                        )
+                    })?
+            }
+        };
+        let mut revoked = self.store.revoke_credentials(&swarm, which, now, &|c| {
             audit(
                 "credential.revoked",
                 format!(
@@ -389,6 +405,8 @@ impl<S: Store> Service<S> {
                 ),
             )
         })?;
+        revoked.append(&mut damaged);
+        revoked.sort();
         self.committed()?;
         let result = to_object(&SessionCredentialRevokeResult {
             revoked: revoked.into_iter().map(Str).collect(),
@@ -407,13 +425,24 @@ impl<S: Store> Service<S> {
         session: &swarm_kernel_core::ids::SessionId,
         epoch: Option<u64>,
     ) -> Result<(), KernelError> {
+        let owner = caller.driver_id().map(SessionOwner::Driver);
+        self.owns_session(swarm, session, epoch, owner)
+    }
+
+    /// The columns of a session that say whose it is: `swarm`, `epoch` and `owner`, the
+    /// last two when named.
+    pub(super) fn owns_session(
+        &self,
+        swarm: &SwarmId,
+        session: &swarm_kernel_core::ids::SessionId,
+        epoch: Option<u64>,
+        owner: Option<SessionOwner>,
+    ) -> Result<(), KernelError> {
         let key = self.store.session_key(session)?.ok_or_else(not_found)?;
         let checks = [
             key.swarm.map(|s| s == *swarm),
             epoch.map_or(Some(true), |e| key.epoch.map(|k| k.get() == e)),
-            caller
-                .driver_id()
-                .map_or(Some(true), |d| key.owner.map(|o| o.is_driver(d))),
+            owner.map_or(Some(true), |o| key.owner.map(|k| k == o)),
         ];
         if checks.contains(&Some(false)) {
             Err(not_found())

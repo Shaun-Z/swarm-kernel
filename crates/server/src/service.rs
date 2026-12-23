@@ -777,7 +777,17 @@ impl<S: Store> Service<S> {
     /// Whether the credential `caller` authenticated with is still the principal's
     /// current one: neither rotated nor revoked since, and its operator may act (SPEC
     /// §12.2).
+    ///
+    /// Refuse when uncertain: one whose records cannot be read is not current, and its
+    /// connection closes (SPEC §15.11). It works again after a repair.
     pub fn credential_current(&self, caller: &Caller) -> Result<bool, KernelError> {
+        match self.credential_reads_current(caller) {
+            Err(KernelError::CorruptStore(_)) => Ok(false),
+            other => other,
+        }
+    }
+
+    fn credential_reads_current(&self, caller: &Caller) -> Result<bool, KernelError> {
         // A session credential has no principal row: every row of the SPEC §15.3
         // revocation table is read instead.
         if let Some(id) = caller.credential_id() {
@@ -987,6 +997,27 @@ impl<S: Store> Service<S> {
         for id in ids {
             if let Some(s) = self.store.current_session(swarm, id)? {
                 out.insert(id.clone(), s);
+            }
+        }
+        Ok(out)
+    }
+
+    /// [`Self::current_sessions_of`] for what takes power away: a session whose row cannot
+    /// be read is passed over, and its Swarm is marked by the read. The caller ends it
+    /// through [`swarm_kernel_core::traits::ControlStore::damaged_sessions`].
+    pub(crate) fn readable_sessions_of<'a>(
+        &self,
+        swarm: &SwarmId,
+        ids: impl IntoIterator<Item = &'a MemberId>,
+    ) -> Result<BTreeMap<MemberId, SessionRecord>, KernelError> {
+        let mut out = BTreeMap::new();
+        for id in ids {
+            match self.store.current_session(swarm, id) {
+                Ok(Some(s)) => {
+                    out.insert(id.clone(), s);
+                }
+                Ok(None) | Err(StoreError::Corrupt(_)) => {}
+                Err(e) => return Err(e.into()),
             }
         }
         Ok(out)

@@ -460,8 +460,9 @@ impl<S: Store> Engine<S> {
                     && matches!(self.service.credential_current(k), Ok(false))
             });
             if stale && lock(&state.shared.in_flight).is_empty() {
-                self.log
-                    .info(&format!("conn {conn}: principal rotated or revoked"));
+                self.log.info(&format!(
+                    "conn {conn}: principal rotated, revoked or unreadable"
+                ));
                 // Once only: the reader task may report the end after the next tick.
                 state.conn.end();
                 close(&state.shared);

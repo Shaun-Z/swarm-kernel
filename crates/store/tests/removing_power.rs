@@ -1,0 +1,513 @@
+//! DAMAGE-CONTAIN-2c (Lead #420, #438, #587): what only takes power away goes on past a
+//! damaged row of its own target. Stop All, `remove`, `session.end` and `driver.detach` end
+//! a session whose row cannot be read, a revocation by session ends a credential whose row
+//! cannot be read, and a connection whose principal cannot be read closes. A repair brings
+//! nothing of it back. SQLite only, and without Paseo.
+
+#[cfg(test)]
+mod tests {
+    use rusqlite::Connection;
+    use serde_json::{Map, Value, json};
+    use swarm_kernel_core::credential::{
+        Credential, CredentialState, CredentialStore, NewCredential,
+    };
+    use swarm_kernel_core::ids::{CredentialId, Epoch};
+    use swarm_kernel_core::traits::{AuditEvent, PrincipalRef, WallMs};
+    use swarm_kernel_proto::handshake::Version;
+    use swarm_kernel_server::auth::token_hash;
+    use swarm_kernel_server::caller::{Caller, ConnectionId};
+    use swarm_kernel_store::SqliteStore;
+    use swarm_kernel_testkit::backend::FixtureStore;
+    use swarm_kernel_testkit::harness::{Harness, Response, SWARM};
+    use swarm_kernel_testkit::vectors::authority_harness;
+
+    type H = Harness<SqliteStore>;
+
+    const OP: &str = "op_0123456789ABCDEFGHJKMNPQRS";
+    const DRV_A: &str = "drv_0123456789ABCDEFGHJKMNPQRS";
+    const DRV_B: &str = "drv_1123456789ABCDEFGHJKMNPQRS";
+    const LEAD: &str = "sess_0123456789ABCDEFGHJKMNPQRS";
+    const KID: &str = "sess_1123456789ABCDEFGHJKMNPQRS";
+    const PAL: &str = "sess_2123456789ABCDEFGHJKMNPQRS";
+    const NOW: u64 = 1_700_000_000_000;
+    /// Damage of one column of a session row that says readably whose it is.
+    const DAMAGE: [&str; 9] = [
+        "binding = CAST('{}' AS BLOB)",
+        "binding = x'00'",
+        "ended_at = -1",
+        "ended_at = 5",
+        "end_reason = 'garbage'",
+        "end_reason = 'terminated'",
+        "replaced_at = 5",
+        "driver = 'garbage'",
+        "driver = CAST(x'ff' AS TEXT)",
+    ];
+
+    /// `driver_a` owns the sessions of `lead` and `kid`, `driver_b` that of `pal`. `kid` and
+    /// `pal` are generated. Credentials: 1 and 2 of `kid`, 3 of `pal`, 4 of `lead`.
+    fn harness() -> H {
+        let driver = |id: &str| {
+            json!({"kind": "driver", "id": id, "scopes": [SWARM], "operator": OP,
+                "capabilities": ["ack", "lifecycle"]})
+        };
+        let generated = |id: &str| {
+            json!({"member_id": id, "parent_member_id": "lead", "provider": "codex",
+                "depth": 1, "state": "active", "activated_epoch": 1,
+                "grants": [{"capability": "team.message", "scope": "*"}]})
+        };
+        let mut h = authority_harness::<SqliteStore>(&json!({
+            "clock": {"now_utc_ms": NOW},
+            "policy": {"format": 1, "orchestrator_member_id": "lead",
+                "roles": [{"role_id": "boss", "grants": [{"capability": "swarm.spawn"},
+                    {"capability": "team.message", "scope": "*"}]}],
+                "members": [{"member_id": "lead", "role_id": "boss", "provider": "claude"}],
+                "concurrency": {"per_provider": {"codex": 4}, "expiry_minutes": 30},
+                "spawn_policy": {"auto_approve": true, "max_generated_members": 6,
+                    "max_depth": 2, "allowed_providers": ["codex"]}},
+            "principals": {"operator": {"kind": "operator", "id": OP, "scopes": [SWARM]},
+                "driver_a": driver(DRV_A), "driver_b": driver(DRV_B)},
+            "authority": {SWARM: {"authority": "kernel", "native_mode": "off",
+                "mode_revision": 1}},
+            "lineage": [generated("kid"), generated("pal")],
+            "sessions": [
+                {"session_id": LEAD, "member_id": "lead", "driver_id": DRV_A, "epoch": 1},
+                {"session_id": KID, "member_id": "kid", "driver_id": DRV_A, "epoch": 1},
+                {"session_id": PAL, "member_id": "pal", "driver_id": DRV_B, "epoch": 1}]
+        }))
+        .unwrap();
+        for who in ["driver_a", "driver_b"] {
+            let attach = json!({"swarm_id": SWARM, "worker_generation": 1,
+                "binding_kinds": ["paseo"], "operation_id": "att"});
+            ok(&call(&mut h, who, "driver.attach", &attach));
+        }
+        for (n, member, session) in [
+            (1, "kid", KID),
+            (2, "kid", KID),
+            (3, "pal", PAL),
+            (4, "lead", LEAD),
+        ] {
+            let new = NewCredential {
+                credential: Credential {
+                    credential_id: id(n),
+                    swarm: h.swarm,
+                    member: member.parse().unwrap(),
+                    session: session.parse().unwrap(),
+                    epoch: Epoch::new(1).unwrap(),
+                    ceiling: None,
+                    issued_by: PrincipalRef::Operator(OP.parse().unwrap()),
+                    issued_at: WallMs(NOW),
+                    expires_at: WallMs(NOW + 86_400_000),
+                    state: CredentialState::Live,
+                },
+                token_hash: token_hash(&[n; 32]),
+                audit: AuditEvent {
+                    kind: "credential.issued",
+                    detail: String::new(),
+                },
+                operation: None,
+            };
+            let store = h.service.store_mut();
+            store.issue_credential(new, WallMs(NOW)).unwrap();
+        }
+        h
+    }
+
+    fn id(n: u8) -> CredentialId {
+        CredentialId::from_u128(u128::from(n))
+    }
+
+    fn caller(h: &H, label: &str) -> Caller {
+        let mut c = h.caller(label).unwrap().on(ConnectionId(1));
+        c.credential_epoch = Some(1);
+        c
+    }
+
+    fn call(h: &mut H, who: &str, method: &str, p: &Value) -> Response {
+        call_at(h, who, Version::V0_4, method, p)
+    }
+
+    fn call_at(h: &mut H, who: &str, version: Version, method: &str, p: &Value) -> Response {
+        let c = caller(h, who);
+        h.call_at(&c, version, method, p)
+    }
+
+    fn ok(r: &Response) -> Map<String, Value> {
+        assert_eq!(r.code(), None, "{r:?}");
+        r.ok().unwrap().clone()
+    }
+
+    fn raw(h: &H) -> Connection {
+        let c = Connection::open(h.service.store().dir().unwrap().join("ledger.sqlite3")).unwrap();
+        c.execute_batch("PRAGMA foreign_keys = OFF; PRAGMA ignore_check_constraints = ON")
+            .unwrap();
+        c
+    }
+
+    /// Damages the session row of `session`, and returns the statement that repairs it.
+    fn damage(h: &H, session: &str, set: &str) -> String {
+        let column = set.split(' ').next().unwrap();
+        let db = raw(h);
+        let old: String = db
+            .query_row(
+                &format!("SELECT quote({column}) FROM sessions WHERE session_id = ?1"),
+                [session],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let sql = |set: &str| format!("UPDATE sessions SET {set} WHERE session_id = '{session}'");
+        assert_eq!(db.execute(&sql(set), []).unwrap(), 1, "{set}");
+        sql(&format!("{column} = {old}"))
+    }
+
+    fn one(h: &H, sql: &str) -> Option<String> {
+        raw(h).query_row(sql, [], |r| r.get(0)).unwrap()
+    }
+
+    /// Why `session` ended; `None` while its row does not say so.
+    fn end_of(h: &H, session: &str) -> Option<String> {
+        one(
+            h,
+            &format!(
+                "SELECT CASE WHEN ended_at >= {NOW} THEN end_reason END FROM sessions
+                 WHERE session_id = '{session}'"
+            ),
+        )
+    }
+
+    /// The state of the four credentials.
+    fn credentials(h: &H) -> Vec<String> {
+        let state = |n| {
+            let sql = format!(
+                "SELECT state FROM credentials WHERE credential_id = '{}'",
+                id(n)
+            );
+            one(h, &sql).unwrap()
+        };
+        (1..=4).map(state).collect()
+    }
+
+    /// The details of the audit events of `kind`.
+    fn audited(h: &H, kind: &str) -> Vec<String> {
+        let rows = FixtureStore::audit_details(h.service.store());
+        rows.into_iter()
+            .filter(|(k, _)| k == kind)
+            .map(|(_, d)| d)
+            .collect()
+    }
+
+    /// Whether the credential `n` works.
+    fn works(h: &mut H, n: u8) -> bool {
+        let mut c = Caller::session(id(n), h.swarm).on(ConnectionId(9));
+        c.credential_epoch = Some(1);
+        let r = h.call_at(&c, Version::V0_4, "session.info", &json!({}));
+        r.code().is_none()
+    }
+
+    /// The row is repaired while the kernel is stopped.
+    fn repaired(h: H, repair: &str) -> H {
+        let db = raw(&h);
+        assert_eq!(db.execute(repair, []).unwrap(), 1);
+        drop(db);
+        h.restart().unwrap()
+    }
+
+    /// The members of an answer to `member.terminate`.
+    fn listed(r: &Map<String, Value>, field: &str) -> Vec<String> {
+        let name = |v: &Value| v.get("member_id").unwrap_or(v).as_str().unwrap().to_owned();
+        let mut ids: Vec<String> = r
+            .get(field)
+            .map(|v| v.as_array().unwrap().iter().map(name).collect())
+            .unwrap_or_default();
+        ids.sort();
+        ids
+    }
+
+    fn stop_all() -> Value {
+        json!({"swarm_id": SWARM, "scope": "stop_all", "operation_id": "stop"})
+    }
+
+    fn remove_kid() -> Value {
+        json!({"swarm_id": SWARM, "scope": "remove", "target_member_id": "kid",
+            "operation_id": "stop"})
+    }
+
+    /// Stop All ends every generated member, also one whose session row cannot be read, and
+    /// says for which it could issue no `archive` intent.
+    #[test]
+    fn stop_all_ends_a_member_with_a_damaged_session() {
+        for set in DAMAGE {
+            for marked in [false, true] {
+                let mut h = harness();
+                let repair = damage(&h, KID, set);
+                if marked {
+                    let read = json!({"swarm_id": SWARM});
+                    let r = call(&mut h, "operator", "swarm.status", &read);
+                    assert_eq!(r.code(), Some("corrupt_store"), "{set}");
+                }
+                let first = ok(&call(&mut h, "operator", "member.terminate", &stop_all()));
+                assert_eq!(listed(&first, "terminated"), ["kid", "pal"], "{set}");
+                assert_eq!(listed(&first, "unarchived_members"), ["kid"], "{set}");
+                // The other member's native session is archived as ever.
+                assert_eq!(first["intents"].as_array().unwrap().len(), 1, "{set}");
+                for s in [KID, PAL] {
+                    assert_eq!(end_of(&h, s).as_deref(), Some("terminated"), "{set}");
+                }
+                assert_eq!(end_of(&h, LEAD), None);
+                assert_eq!(
+                    credentials(&h),
+                    ["revoked", "revoked", "revoked", "live"],
+                    "{set}"
+                );
+                assert_eq!(audited(&h, "session.ended").len(), 2, "{set}");
+                assert_eq!(audited(&h, "session.lifecycle_unsettled"), ["sessions 1"]);
+                assert_eq!(audited(&h, "member.unarchived"), ["members kid"]);
+                // A repeat says the same, and never the field to a 0.3 session.
+                let again = ok(&call(&mut h, "operator", "member.terminate", &stop_all()));
+                assert_eq!(again, first, "{set}");
+                let v = Version::V0_3;
+                let old = call_at(&mut h, "operator", v, "member.terminate", &stop_all());
+                let mut without = first.clone();
+                without.remove("unarchived_members");
+                assert_eq!(ok(&old), without, "{set}");
+                // The Swarm is marked, whichever request met the row first.
+                let read = json!({"swarm_id": SWARM});
+                let r = call(&mut h, "operator", "swarm.status", &read);
+                assert_eq!(r.code(), Some("corrupt_store"), "{set}");
+                let mut h = repaired(h, &repair);
+                ok(&call(&mut h, "operator", "swarm.status", &read));
+                assert_eq!(credentials(&h).first().unwrap(), "revoked");
+                assert!(!works(&mut h, 1) && !works(&mut h, 2), "{set}");
+                assert!(works(&mut h, 4), "{set}");
+            }
+        }
+    }
+
+    /// A 0.3 session that makes the call itself never gets the field; the audit has it, and
+    /// a 0.4 session that repeats the call does too.
+    #[test]
+    fn a_0_3_session_never_gets_the_field() {
+        let mut h = harness();
+        damage(&h, KID, "binding = CAST('{}' AS BLOB)");
+        let v = Version::V0_3;
+        let old = ok(&call_at(
+            &mut h,
+            "operator",
+            v,
+            "member.terminate",
+            &stop_all(),
+        ));
+        assert_eq!(listed(&old, "terminated"), ["kid", "pal"]);
+        assert!(!old.contains_key("unarchived_members"));
+        assert_eq!(audited(&h, "member.unarchived"), ["members kid"]);
+        let new = ok(&call(&mut h, "operator", "member.terminate", &stop_all()));
+        assert_eq!(listed(&new, "unarchived_members"), ["kid"]);
+    }
+
+    /// `remove` does the same for its one target; damage of another member's session is no
+    /// concern of it.
+    #[test]
+    fn remove_ends_a_member_with_a_damaged_session() {
+        for (row, unarchived) in [(KID, vec!["kid"]), (PAL, vec![])] {
+            let mut h = harness();
+            damage(&h, row, "binding = CAST('{}' AS BLOB)");
+            let r = ok(&call(&mut h, "operator", "member.terminate", &remove_kid()));
+            assert_eq!(listed(&r, "terminated"), ["kid"]);
+            assert_eq!(listed(&r, "unarchived_members"), unarchived);
+            assert_eq!(end_of(&h, KID).as_deref(), Some("terminated"));
+            assert_eq!(end_of(&h, PAL), None);
+            assert_eq!(credentials(&h), ["revoked", "revoked", "live", "live"]);
+        }
+    }
+
+    /// Nobody has to end a native session where there is none, or where it can be archived.
+    #[test]
+    fn only_a_native_session_is_unarchived() {
+        // Sound rows.
+        let mut h = harness();
+        let r = ok(&call(&mut h, "operator", "member.terminate", &stop_all()));
+        assert!(!r.contains_key("unarchived_members"));
+        assert!(audited(&h, "member.unarchived").is_empty());
+        // No session at all.
+        let mut h = harness();
+        let sql = "DELETE FROM sessions WHERE member = 'kid'";
+        assert_eq!(raw(&h).execute(sql, []).unwrap(), 1);
+        let r = ok(&call(&mut h, "operator", "member.terminate", &stop_all()));
+        assert!(!r.contains_key("unarchived_members"));
+        // A pull-only session: its owner is an operator. The binding stays that of a driver,
+        // which is the damage.
+        let mut h = harness();
+        damage(&h, KID, &format!("driver = '{OP}'"));
+        let r = ok(&call(&mut h, "operator", "member.terminate", &stop_all()));
+        assert!(!r.contains_key("unarchived_members"));
+        assert_eq!(end_of(&h, KID).as_deref(), Some("terminated"));
+        assert_eq!(audited(&h, "session.lifecycle_unsettled"), ["sessions 1"]);
+    }
+
+    /// `session.end` of the driver's own damaged session, by its stored owner.
+    #[test]
+    fn a_driver_ends_its_own_damaged_session() {
+        let end = json!({"swarm_id": SWARM, "session": {"session_id": KID, "epoch": 1},
+            "reason": "exited", "operation_id": "end"});
+        for set in DAMAGE {
+            let mut h = harness();
+            let repair = damage(&h, KID, set);
+            // Another driver learns nothing.
+            let other = call(&mut h, "driver_b", "session.end", &end);
+            let r = call(&mut h, "driver_a", "session.end", &end);
+            if set.starts_with("driver") {
+                // Nobody can tell whose it is.
+                assert_eq!(r.code(), Some("corrupt_store"), "{set}");
+                assert_eq!(end_of(&h, KID), None);
+                continue;
+            }
+            assert_eq!(other.code(), Some("not_found"), "{set}");
+            assert_eq!(ok(&r)["ended"], json!(true), "{set}");
+            assert_eq!(end_of(&h, KID).as_deref(), Some("exited"), "{set}");
+            assert_eq!(credentials(&h), ["revoked", "revoked", "live", "live"]);
+            assert_eq!(audited(&h, "session.lifecycle_unsettled"), ["sessions 1"]);
+            // A new call finds it ended. A repeat gets the first answer.
+            assert_eq!(
+                ok(&call(&mut h, "driver_a", "session.end", &end))["ended"],
+                json!(true)
+            );
+            let mut h = repaired(h, &repair);
+            assert!(!works(&mut h, 1), "{set}");
+        }
+    }
+
+    /// `driver.detach` with `end_sessions` ends all sessions of the driver, damaged or not,
+    /// and passes over a damaged one of another driver.
+    #[test]
+    fn a_driver_detaches_with_a_damaged_session() {
+        let detach = json!({"swarm_id": SWARM, "end_sessions": true, "operation_id": "off"});
+        for set in DAMAGE {
+            for row in [KID, PAL] {
+                let mut h = harness();
+                damage(&h, row, set);
+                let r = ok(&call(&mut h, "driver_a", "driver.detach", &detach));
+                let own = row == PAL || !set.starts_with("driver");
+                let mut expected = vec!["lead"];
+                if own {
+                    expected.insert(0, "kid");
+                }
+                assert_eq!(listed(&r, "ended_sessions"), expected, "{set}");
+                assert_eq!(end_of(&h, LEAD).as_deref(), Some("detached"), "{set}");
+                let kid = own.then_some("detached");
+                assert_eq!(end_of(&h, KID).as_deref(), kid, "{set}");
+                assert_eq!(end_of(&h, PAL), None, "{set}");
+            }
+        }
+    }
+
+    /// A marked Swarm lets a driver go, with and without ending its sessions.
+    #[test]
+    fn a_driver_leaves_a_marked_swarm() {
+        for end in [false, true] {
+            let mut h = harness();
+            damage(&h, PAL, "binding = CAST('{}' AS BLOB)");
+            let read = json!({"swarm_id": SWARM});
+            let r = call(&mut h, "operator", "swarm.status", &read);
+            assert_eq!(r.code(), Some("corrupt_store"));
+            let p = json!({"swarm_id": SWARM, "end_sessions": end, "operation_id": "off"});
+            ok(&call(&mut h, "driver_a", "driver.detach", &p));
+            assert_eq!(end_of(&h, KID).is_some(), end);
+            // It is detached, and the Swarm is still marked.
+            let p = json!({"swarm_id": SWARM, "end_sessions": end, "operation_id": "off2"});
+            let r = call(&mut h, "driver_a", "driver.detach", &p);
+            assert!(String::from_utf8_lossy(&r.raw).contains("not_attached"));
+        }
+    }
+
+    /// Revoking by session ends the credentials whose rows cannot be read with the others.
+    #[test]
+    fn a_revocation_by_session_ends_damaged_credentials() {
+        let revoke = json!({"swarm_id": SWARM, "session": {"session_id": KID, "epoch": 1}});
+        for set in [
+            "ceiling = x'00'",
+            "issued_by = 'garbage'",
+            "expires_at = -1",
+            "issued_at = -1",
+            "state = 'garbage'",
+            "state_at = 5",
+            "end_cause = 'revoked'",
+            "swarm_id = 'garbage'",
+            "member = ''",
+            "epoch = 0",
+            "member = CAST(x'ff' AS TEXT)",
+        ] {
+            for who in ["operator", "driver_a"] {
+                let mut h = harness();
+                let column = set.split(' ').next().unwrap();
+                let old = one(
+                    &h,
+                    &format!(
+                        "SELECT quote({column}) FROM credentials WHERE credential_id = '{}'",
+                        id(1)
+                    ),
+                )
+                .unwrap();
+                let sql = |set: &str| {
+                    format!(
+                        "UPDATE credentials SET {set} WHERE credential_id = '{}'",
+                        id(1)
+                    )
+                };
+                assert_eq!(raw(&h).execute(&sql(set), []).unwrap(), 1);
+                let r = ok(&call(&mut h, who, "session.credential.revoke", &revoke));
+                let ids = [id(1).to_string(), id(2).to_string()];
+                assert_eq!(r["revoked"], json!(ids), "{set}");
+                assert_eq!(audited(&h, "credential.revoked").len(), 2, "{set}");
+                assert_eq!(credentials(&h), ["revoked", "revoked", "live", "live"]);
+                // The revocation replaced what was damaged in these.
+                let repair = if ["state", "state_at", "end_cause"].contains(&column) {
+                    sql("ceiling = NULL")
+                } else {
+                    sql(&format!("{column} = {old}"))
+                };
+                let mut h = repaired(h, &repair);
+                assert!(!works(&mut h, 1) && !works(&mut h, 2), "{set}");
+                assert!(works(&mut h, 3), "{set}");
+            }
+        }
+    }
+
+    /// The connection of a principal whose own record cannot be read closes, whatever it
+    /// asks. After a repair the principal works again.
+    #[test]
+    fn a_connection_with_an_unreadable_principal_closes() {
+        for (label, principal) in [("operator", OP), ("driver_a", DRV_A)] {
+            for set in ["epoch = -1", "token_hash = x'00'", "operator = 'garbage'"] {
+                let mut h = harness();
+                let column = set.split(' ').next().unwrap();
+                let sql = |set: &str| {
+                    format!("UPDATE principals SET {set} WHERE principal_id = '{principal}'")
+                };
+                let old = one(
+                    &h,
+                    &format!(
+                        "SELECT quote({column}) FROM principals WHERE principal_id = '{principal}'"
+                    ),
+                )
+                .unwrap();
+                assert_eq!(raw(&h).execute(&sql(set), []).unwrap(), 1);
+                let read = json!({"swarm_id": SWARM});
+                let r = call(&mut h, label, "swarm.mode.get", &read);
+                assert_eq!(r.code(), Some("unauthenticated"), "{label} {set}");
+                // Nothing goes to it, and the pass over idle connections closes it.
+                let c = caller(&h, label);
+                assert!(matches!(h.service.credential_current(&c), Ok(false)));
+                // The damage belongs to no Swarm.
+                let other = if label == "operator" {
+                    None
+                } else {
+                    Some("operator")
+                };
+                if let Some(other) = other {
+                    ok(&call(&mut h, other, "swarm.mode.get", &read));
+                }
+                let mut h = repaired(h, &sql(&format!("{column} = {old}")));
+                ok(&call(&mut h, label, "swarm.mode.get", &read));
+            }
+        }
+    }
+}

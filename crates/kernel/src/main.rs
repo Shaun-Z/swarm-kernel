@@ -95,19 +95,16 @@ fn run(inv: Invocation) -> Result<(), String> {
             let home = home::resolve(inv.home.as_deref())?;
             home::check_home(&home)?;
             let id = parse_principal(&id)?;
-            let (store, _lock) = open_store(&home)?;
+            let (store, _lock) = open_ledger(&home)?.map_err(|e| match e {
+                OpenError::Corrupt => not_revoked(&name(&id)),
+                e => opening(e),
+            })?;
             // Through the service, so every session a revoked driver owns ends in the
             // revocation's transaction (SPEC §15.4 "Revoking a driver principal").
             // While the kernel runs, its timer ends the attachments in memory.
             // Without the start scan: no damaged delivery or Swarm stops a revocation
             // (SPEC §15.4 "Damaged records").
-            let mut service = Service::without_leases(
-                store,
-                Arc::new(os::SystemClock::new()),
-                Arc::new(os::OsRandom),
-                Arc::new(NoFaults),
-                Config::new(NodeId::from_u128(0)),
-            );
+            let mut service = local_service(store);
             let (done, _) = service.revoke_principal(&id).map_err(|e| match e {
                 KernelError::NotFound => admin(AdminError::NotFound),
                 KernelError::Conflict(_) => {
@@ -291,7 +288,7 @@ fn run(inv: Invocation) -> Result<(), String> {
             // Beside a running `serve` the store opens without migrating; the consume
             // is one store transaction (SPEC §12.5, ruling #1504 item 11).
             let (store, _lock) = open_store(&home)?;
-            let mut service = local_service(store)?;
+            let mut service = local_service(store);
             let record = service
                 .handback_consume_local(&id, &swarm, &operation_id, &digest, &consumer)
                 .map_err(|e| swarm_kernel::downgrade::kernel_err(&e))?;
@@ -366,19 +363,20 @@ fn approve(
 
 /// A service over `store` for `swarm receipt consume`: no transport and no listener;
 /// it reads and writes only the hand-back record (SPEC §12.5).
-fn local_service(store: SqliteStore) -> Result<Service<SqliteStore>, String> {
+fn local_service(store: SqliteStore) -> Service<SqliteStore> {
     service_over(store, Config::new(NodeId::from_u128(0)))
 }
 
-fn service_over(store: SqliteStore, config: Config) -> Result<Service<SqliteStore>, String> {
-    Service::new(
+/// No command leases anything, so none reads the leases of every Swarm: a damaged one
+/// stops no command on another (SPEC §15.11).
+fn service_over(store: SqliteStore, config: Config) -> Service<SqliteStore> {
+    Service::without_leases(
         store,
         Arc::new(os::SystemClock::new()),
         Arc::new(os::OsRandom),
         Arc::new(NoFaults),
         config,
     )
-    .map_err(|e| format!("service: {}", e.code().as_str()))
 }
 
 /// A service over `store` for the commands that run while the kernel is stopped: the
@@ -390,7 +388,7 @@ fn offline_service(home: &Path, mut store: SqliteStore) -> Result<Service<Sqlite
     settings.config.node_id = store
         .node_id(fresh)
         .map_err(|_| "cannot read the node identity")?;
-    service_over(store, settings.config)
+    Ok(service_over(store, settings.config))
 }
 
 /// `swarm adopt` is Unix-only, as `swarm downgrade`.
@@ -492,7 +490,7 @@ fn prepare(
         e => format!("store: {e}"),
     })?;
     let settings = config::load(home, Config::new(NodeId::from_u128(0)))?;
-    let mut service = service_over(store, settings.config)?;
+    let mut service = service_over(store, settings.config);
     let done = steps::prepare(&mut service, &args, &mut |path, body| {
         home::write_request_file(path, body)
     })?;
@@ -629,20 +627,38 @@ fn parse_principal(text: &str) -> Result<PrincipalRef, String> {
 /// Opens the store for a `principal` command. Holding the lock allows migrating;
 /// while `serve` holds it an older schema is refused (SPEC §12.3).
 fn open_store(home: &Path) -> Result<(SqliteStore, Option<home::Lock>), String> {
-    let faults: Arc<dyn FaultInjector> = Arc::new(NoFaults);
-    match home::lock(home, true)? {
-        LockState::Held(lock) => {
-            let store = SqliteStore::open(home, faults).map_err(|e| e.to_string())?;
-            Ok((store, Some(lock)))
+    open_ledger(home)?.map_err(opening)
+}
+
+fn opening(e: OpenError) -> String {
+    match e {
+        OpenError::NeedsMigration(_) => {
+            "the store needs an upgrade; stop the kernel (serve) to upgrade".into()
         }
-        LockState::Busy => match SqliteStore::open_with(home, faults, false) {
-            Ok(store) => Ok((store, None)),
-            Err(OpenError::NeedsMigration(_)) => {
-                Err("the store needs an upgrade; stop the kernel (serve) to upgrade".into())
-            }
-            Err(e) => Err(e.to_string()),
-        },
+        e => e.to_string(),
     }
+}
+
+#[allow(clippy::type_complexity)]
+fn open_ledger(
+    home: &Path,
+) -> Result<Result<(SqliteStore, Option<home::Lock>), OpenError>, String> {
+    let faults: Arc<dyn FaultInjector> = Arc::new(NoFaults);
+    Ok(match home::lock(home, true)? {
+        LockState::Held(lock) => SqliteStore::open(home, faults).map(|s| (s, Some(lock))),
+        LockState::Busy => SqliteStore::open_with(home, faults, false).map(|s| (s, None)),
+    })
+}
+
+/// What `principal revoke` says about a ledger that fails its integrity check (SPEC §15.4).
+fn not_revoked(id: &str) -> String {
+    format!(
+        "{}. No record in it can be trusted, so {id} is not revoked and nothing was recorded. \
+         A kernel that is already running keeps serving this ledger: stop it to take the \
+         access away at once. That stops every Swarm on it, and it may not start again until \
+         the ledger is repaired",
+        OpenError::Corrupt
+    )
 }
 
 fn status(home: &Path) -> Result<(), String> {

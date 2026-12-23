@@ -573,6 +573,67 @@ impl CredentialStore for SqliteStore {
         )
     }
 
+    fn revoke_damaged_credentials(
+        &mut self,
+        swarm: &SwarmId,
+        session: &SessionId,
+        at: WallMs,
+        audit: &dyn Fn(Option<CredentialId>) -> AuditEvent,
+    ) -> Result<Vec<CredentialId>, StoreError> {
+        let mut found = false;
+        let out = self.write(
+            points::CREDENTIAL,
+            points::CREDENTIAL_COMMIT,
+            Of::Swarm(swarm, "credential"),
+            |tx, faults| {
+                // By the session alone: a row whose Swarm or state cannot be read may be one
+                // that a repair brings back.
+                let mut stmt = tx
+                    .prepare(&format!(
+                        "SELECT {COLUMNS}, c.rowid FROM credentials AS c WHERE c.session_id = ?1
+                           AND COALESCE(c.state, '') NOT IN ('revoked', 'expired')"
+                    ))
+                    .map_err(|e| sql_err(&e))?;
+                let mut rows = stmt.query([session.to_string()]).map_err(|e| sql_err(&e))?;
+                let mut damaged: Vec<(i64, Option<CredentialId>)> = Vec::new();
+                while let Some(r) = rows.next().map_err(|e| sql_err(&e))? {
+                    match decode(r) {
+                        Ok(c) if c.swarm == *swarm => {}
+                        Ok(_) | Err(StoreError::Corrupt(_)) => damaged.push((
+                            r.get(12).map_err(|e| sql_err(&e))?,
+                            r.get::<_, String>(0).ok().and_then(|s| s.parse().ok()),
+                        )),
+                        Err(e) => return Err(e),
+                    }
+                }
+                drop(rows);
+                found = !damaged.is_empty();
+                let mut moved = Vec::new();
+                for (row, id) in damaged {
+                    tx.execute(
+                        "UPDATE credentials SET state = 'revoked', state_at = ?2, end_cause = ?3
+                         WHERE rowid = ?1",
+                        params![row, int(at.0)?, EndCause::Revoked.as_str()],
+                    )
+                    .map_err(|e| sql_err(&e))?;
+                    let ctx = AuditCtx {
+                        at,
+                        swarm: Some(swarm),
+                        delivery: None,
+                    };
+                    push_audit(tx, ctx, &audit(id))?;
+                    faults.check(points::CREDENTIAL_AFTER_ROW)?;
+                    moved.extend(id);
+                }
+                Ok(moved)
+            },
+        )?;
+        if found {
+            self.damaged(Some(*swarm), "credential");
+        }
+        Ok(out)
+    }
+
     fn expire_credential(
         &mut self,
         id: &CredentialId,

@@ -635,6 +635,9 @@ pub(crate) fn commit_in(
     for end in &w.ended_sessions {
         crate::end_session_in(tx, end, w.at)?;
     }
+    for end in &w.damaged_ends {
+        crate::end_damaged_in(tx, &w.swarm, end, w.at)?;
+    }
     if let Some(session) = &w.session {
         bind_session_in(tx, faults, session, w.at)?;
     }

@@ -10,8 +10,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use swarm_kernel_core::binding::{SessionEndReason, SessionOwner};
 use swarm_kernel_core::error::KernelError;
 use swarm_kernel_core::ids::{DriverId, IntentId, MemberId, SwarmId};
-use swarm_kernel_core::lineage::{Intent, IntentKind, LifecycleWrite, SessionEnd};
-use swarm_kernel_core::traits::{PrincipalRef, Revocation, SessionRecord, WallMs};
+use swarm_kernel_core::lineage::{DamagedEnd, Intent, IntentKind, LifecycleWrite, SessionEnd};
+use swarm_kernel_core::traits::{
+    PrincipalRef, Revocation, SessionRecord, SessionsOf, StoreError, WallMs,
+};
 use swarm_kernel_proto::authority::{
     DriverDetachParams, DriverDetachResult, EndedSession, SessionEndParams, SessionEndResult,
 };
@@ -47,23 +49,30 @@ impl<S: Store> Service<S> {
             return Ok((result, Vec::new()));
         }
         let record = self.kernel_record(&swarm)?;
-        // A session of another Swarm or another owner, or a ref whose epoch does not
-        // name it, is not the caller's: `not_found`, alike.
-        let session = self
-            .store
-            .session(&p.session.session_id.0)?
-            .filter(|s| {
-                s.swarm == swarm && s.owner == owner && s.epoch.get() == p.session.epoch.get()
-            })
-            .ok_or_else(not_found)?;
-        let members = self.members(&swarm)?.ok_or_else(not_found)?;
         let now = self.now();
         let mut write = LifecycleWrite::new(swarm, now, record.lineage_revision);
-        let ends = self.still_current(&members, &session)?;
-        if ends {
-            let mut seq = self.next_free_seq(&write)?;
-            self.end_session(&mut write, &session, p.reason.to_core(), None, &mut seq)?;
-        }
+        // A session of another Swarm or another owner, or a ref whose epoch does not
+        // name it, is not the caller's: `not_found`, alike.
+        let (id, epoch) = (p.session.session_id.0, p.session.epoch.get());
+        let ends = match self.store.session(&id) {
+            Err(StoreError::Corrupt(_)) => {
+                self.owns_session(&swarm, &id, Some(epoch), Some(owner))?;
+                self.end_damaged(&mut write, SessionsOf::One(&id), p.reason.to_core())?;
+                !write.damaged_ends.is_empty()
+            }
+            session => {
+                let session = session?
+                    .filter(|s| s.swarm == swarm && s.owner == owner && s.epoch.get() == epoch)
+                    .ok_or_else(not_found)?;
+                let members = self.members(&swarm)?.ok_or_else(not_found)?;
+                let ends = self.still_current(&members, &session)?;
+                if ends {
+                    let mut seq = self.next_free_seq(&write)?;
+                    self.end_session(&mut write, &session, p.reason.to_core(), None, &mut seq)?;
+                }
+                ends
+            }
+        };
         let result = to_object(&SessionEndResult { ended: ends })?;
         write.operation = Some(self.operation(key, digest, &result)?);
         self.commit_lifecycle_write(write)?;
@@ -74,10 +83,11 @@ impl<S: Store> Service<S> {
 
     /// SPEC §15.4. Order: scope, repeat (a stored result also after the attachment
     /// ended), authority, attachment, then the end. Allowed whatever kinds the
-    /// attachment declares.
+    /// attachment declares, and while the Swarm is marked as damaged: it only removes
+    /// power (SPEC §15.11).
     pub(crate) fn driver_detach(&mut self, caller: &Caller, p: DriverDetachParams) -> Outcome {
         let swarm = p.swarm_id.0;
-        self.in_scope(caller, &swarm)?;
+        self.in_scope_to_end(caller, &swarm)?;
         let driver = caller.driver_id().ok_or(KernelError::Forbidden)?;
         let key = Self::op_key(caller, Method::DriverDetach, &p.operation_id.0);
         let digest = Self::params_digest(&p)?;
@@ -98,10 +108,30 @@ impl<S: Store> Service<S> {
                     session: session_wire(s.session_id, s.epoch.get())?,
                 });
             }
+            let owner = SessionOwner::Driver(driver);
+            self.end_damaged(
+                &mut write,
+                SessionsOf::Owner(&owner),
+                SessionEndReason::Detached,
+            )?;
+            for DamagedEnd { session: s, .. } in &write.damaged_ends {
+                if let (Some(id), Some(member), Some(epoch)) = (s.session_id, &s.member, s.epoch) {
+                    ended.push(EndedSession {
+                        member_id: Str(member.clone()),
+                        session: session_wire(id, epoch.get())?,
+                    });
+                }
+            }
         }
         write.audit.push(audit(
             "driver.detached",
-            format!("driver {driver} ended_sessions {}", ended.len()),
+            format!(
+                "driver {driver} ended_sessions {}",
+                write
+                    .ended_sessions
+                    .len()
+                    .saturating_add(write.damaged_ends.len())
+            ),
         ));
         let result = to_object(&DriverDetachResult {
             ended_sessions: ended,
@@ -115,6 +145,11 @@ impl<S: Store> Service<S> {
             if by_driver.is_empty() {
                 self.attachments.by_swarm.remove(&swarm);
             }
+        }
+        // In a damaged Swarm nothing is settled: its leases lapse when it is served again.
+        self.contain_damage();
+        if self.is_damaged(&swarm) {
+            return Ok((result, Vec::new()));
         }
         let events = match self.revoke_leases(&swarm) {
             Ok(events) => events,
@@ -351,7 +386,7 @@ impl<S: Store> Service<S> {
     }
 
     /// The current sessions `driver` owns in `swarm`: those of policy members and of
-    /// lineage members, in member order.
+    /// lineage members, in member order. Without the ones whose rows cannot be read.
     fn owned_sessions(
         &mut self,
         swarm: &SwarmId,
@@ -365,7 +400,7 @@ impl<S: Store> Service<S> {
             .chain(members.latest.keys().cloned())
             .collect::<std::collections::BTreeSet<MemberId>>();
         Ok(self
-            .current_sessions_of(swarm, &ids)?
+            .readable_sessions_of(swarm, &ids)?
             .into_values()
             .filter(|s| s.owner.is_driver(driver) && members.owns(s))
             .collect())
@@ -390,6 +425,30 @@ impl<S: Store> Service<S> {
                 session.owner
             ),
         ));
+    }
+
+    /// Adds the ends of the sessions `of` the write's Swarm that cannot be read. As after a
+    /// revocation (SPEC §15.4 "Damaged records"), the session and its credentials end, and
+    /// what rests on it waits for the repair.
+    pub(super) fn end_damaged(
+        &self,
+        write: &mut LifecycleWrite,
+        of: SessionsOf<'_>,
+        reason: SessionEndReason,
+    ) -> Result<(), KernelError> {
+        let found = self.store.damaged_sessions(&write.swarm, of)?;
+        if found.is_empty() {
+            return Ok(());
+        }
+        write.audit.push(audit(
+            "session.lifecycle_unsettled",
+            format!("sessions {}", found.len()),
+        ));
+        let ends = found
+            .into_iter()
+            .map(|session| DamagedEnd { session, reason });
+        write.damaged_ends.extend(ends);
+        Ok(())
     }
 
     /// Adds the end of `session` to `write`: the mark, the open intents pinned to it

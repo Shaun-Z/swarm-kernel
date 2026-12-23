@@ -51,7 +51,9 @@ pub(crate) fn unreadable<E>(_: E) -> Unreadable {
 /// A request that only removes power is served in a marked Swarm too.
 pub(crate) fn only_removes_power(params: &Params) -> bool {
     match params {
-        Params::SessionCredentialRevoke(_) | Params::SessionEnd(_) => true,
+        Params::SessionCredentialRevoke(_) | Params::SessionEnd(_) | Params::DriverDetach(_) => {
+            true
+        }
         Params::MemberTerminate(p) => {
             matches!(p.scope.0, TerminateScope::StopAll | TerminateScope::Remove)
         }

@@ -600,6 +600,26 @@ pub struct SessionKey {
     pub owner: Option<crate::binding::SessionOwner>,
 }
 
+/// Which damaged sessions of a Swarm to look for ([`ControlStore::damaged_sessions`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SessionsOf<'a> {
+    One(&'a SessionId),
+    Member(&'a MemberId),
+    Owner(&'a crate::binding::SessionOwner),
+}
+
+/// A session that has no readable end and whose row cannot be read: what the row still
+/// says. `None` stands for a value that cannot be read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DamagedSession {
+    /// Names the row to the store that returned it, and to nobody else.
+    pub row: i64,
+    pub session_id: Option<SessionId>,
+    pub member: Option<MemberId>,
+    pub epoch: Option<Epoch>,
+    pub owner: Option<crate::binding::SessionOwner>,
+}
+
 /// A bound member session. Sessions of earlier epochs stay readable so a stale
 /// reference gets `conflict` rather than `not_found` (SPEC §7.1).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -681,6 +701,17 @@ pub trait ControlStore {
     /// Whose the session `id` is. Only for what takes power away: a damaged row must not
     /// keep its credentials alive (SPEC §15.3 "Revocation").
     fn session_key(&self, id: &SessionId) -> Result<Option<SessionKey>, StoreError>;
+    /// The sessions of `swarm` whose rows cannot be read and that are their member's latest
+    /// or were never replaced, without those that say readably that they ended. Only for
+    /// what takes power away: [`crate::lineage::LifecycleWrite::damaged_ends`] ends them
+    /// (SPEC §15.4 "Damaged records"). A store that holds no unreadable rows has none.
+    fn damaged_sessions(
+        &self,
+        _swarm: &SwarmId,
+        _of: SessionsOf<'_>,
+    ) -> Result<Vec<DamagedSession>, StoreError> {
+        Ok(Vec::new())
+    }
     /// The current session of `member` in `swarm`: its highest-epoch session, unless
     /// that one has ended (SPEC §15.4 "A session ends").
     fn current_session(
