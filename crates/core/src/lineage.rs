@@ -137,6 +137,7 @@ wire_enum!(
     /// Why a spawn is outside `spawn_policy` (§14.5), in wire order. `Pool`: the
     /// child's pool is not in `allowed_pools`; its 0.3 wire name is `provider`, which
     /// 0.4 renames `pool` (SPEC §15.11) with the 0.4 wire (H1-6).
+    /// These words are also stored and part of `proposal_digest`: there they stay.
     SpawnReason {
         Disabled => "disabled",
         Count => "count",

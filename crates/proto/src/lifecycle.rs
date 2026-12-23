@@ -785,6 +785,46 @@ mod tests {
         ));
     }
 
+    /// The digest of a stored proposal never changes: the kernel compares it at every start
+    /// (SPEC §15.11). The reasons keep the names they had when it was made, whatever a later
+    /// wire calls them. The value was calculated apart from this code.
+    #[test]
+    fn a_proposal_digest_is_the_same_for_good() {
+        use swarm_kernel_core::lineage::{LaunchDigests, Proposal, ProposalState};
+        use swarm_kernel_core::traits::WallMs;
+        let p = Proposal {
+            proposal_id: "prop_0123456789ABCDEFGHJKMNPQRS".parse().unwrap(),
+            swarm: SWARM.parse().unwrap(),
+            parent: "alice".parse().unwrap(),
+            member_id: "kid".parse().unwrap(),
+            pool: "codex".parse().unwrap(),
+            grants_json:
+                br#"[{"capability":"team.message","scope":"*"},{"capability":"swarm.spawn"}]"#
+                    .to_vec(),
+            depth: 1,
+            request_digest: [0xaa; 32],
+            launch: LaunchDigests {
+                launch: [0xbb; 32],
+                prompt: [0xcc; 32],
+            },
+            replay_key: "rk".parse().unwrap(),
+            reasons: SpawnReason::ALL.to_vec(),
+            proposal_digest: [0; 32],
+            state: ProposalState::Pending,
+            created_at: WallMs(1),
+            expires_at: WallMs(2),
+            decided_at: None,
+            decided_by: None,
+            decision_auth: None,
+            decision_grant: None,
+        };
+        let digest = proposal_digest(p.swarm, &p).unwrap();
+        assert_eq!(
+            Digest::sha256(&digest).as_str(),
+            "sha256:d78ca9f3737f0261f109def8d0434536bebc8e845a0376dab2a0568eef2bd1b9"
+        );
+    }
+
     #[test]
     fn spawn_result_is_tagged_by_outcome() {
         let v = json!({"outcome": "pending", "proposal": {}});
