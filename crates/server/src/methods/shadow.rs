@@ -2,7 +2,7 @@
 //! submissions (observer), reports (operator), and the timer passes for missing
 //! stages and retention. Shadow writes never touch delivery state.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use sha2::{Digest, Sha256};
 use swarm_kernel_core::error::KernelError;
@@ -14,7 +14,7 @@ use swarm_kernel_core::shadow::{
     WindowState as StoredState,
 };
 use swarm_kernel_core::traits::{
-    AuditEvent, MonoMs, OperationKey, OperationRecord, PrincipalRef, StoreError, WallMs,
+    AuditEvent, MonoMs, OperationKey, OperationRecord, PrincipalRef, Reader, StoreError, WallMs,
 };
 use swarm_kernel_proto::envelope::Method;
 use swarm_kernel_proto::handshake::Version;
@@ -1137,10 +1137,15 @@ impl<S: Store> Service<S> {
     /// share); they join the window's kernel gaps with the next write.
     pub fn note_queue_share_drops(&mut self, observer: ObserverId, window: WindowId, count: u64) {
         // Counted only against an open window the observer holds: the transport
-        // answered without the service, so the window ID is untrusted here.
-        let held = self
-            .store
-            .shadow_window(&window)
+        // answered without the service, so the window ID is untrusted here, and a
+        // damaged window of a foreign Swarm is an unknown one (SPEC §15.11).
+        self.store.read_as(Some(Reader {
+            principal: PrincipalRef::Observer(observer),
+            scopes: BTreeSet::new(),
+        }));
+        let window_row = self.store.shadow_window(&window);
+        self.store.read_as(None);
+        let held = window_row
             .ok()
             .flatten()
             .is_some_and(|w| w.observer == observer && w.state == StoredState::Open);

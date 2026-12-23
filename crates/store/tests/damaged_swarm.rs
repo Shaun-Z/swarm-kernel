@@ -92,7 +92,7 @@ mod tests {
                 "operator": {"kind": "operator", "id": OP, "scopes": [BAD, GOOD]},
                 "driver": {"kind": "driver", "id": DRV, "scopes": [BAD, GOOD], "operator": OP,
                     "capabilities": ["ack", "lifecycle", "availability"]},
-                "observer": {"kind": "observer", "id": OBS, "scopes": [BAD, GOOD],
+                "observer": {"kind": "observer", "id": WATCHER, "scopes": [BAD, GOOD],
                     "operator": OP}},
             "authority": {
                 BAD: {"authority": "kernel", "native_mode": "off", "mode_revision": 1},
@@ -1936,6 +1936,33 @@ mod tests {
         assert_eq!(hints(true), 0);
     }
 
+    /// The transport names a window for an observer without a request (SPEC §13.7): the
+    /// window of a Swarm it has no access to sets no mark either.
+    #[test]
+    fn dropped_frames_mark_no_foreign_swarm() {
+        for access in [false, true] {
+            let mut h = harness();
+            let watcher = WATCHER.parse().unwrap();
+            let db = raw(&h);
+            db.execute("DELETE FROM shadow_attempts", []).unwrap();
+            db.execute(
+                &format!("UPDATE shadow_windows SET state = 'x' WHERE swarm_id = '{BAD}'"),
+                [],
+            )
+            .unwrap();
+            db.execute("DELETE FROM grants WHERE principal = ?1", [WATCHER])
+                .unwrap();
+            if access {
+                db.execute("INSERT INTO grants VALUES (?1, ?2)", [WATCHER, BAD])
+                    .unwrap();
+            }
+            let window = id("win", BAD, 1).parse().unwrap();
+            h.service.note_queue_share_drops(watcher, window, 7);
+            h.tick().unwrap();
+            assert_eq!(h.service.is_served(&BAD.parse().unwrap()), !access);
+        }
+    }
+
     /// An `idle` closes the open probe of a member, but not when another entry of the same
     /// call marks the Swarm.
     #[test]
@@ -1994,9 +2021,9 @@ mod tests {
 
     // ------------------------------------------------ H1-5-VC1 D1: rows by ID
 
-    const OBS: &str = "obs_2123456789ABCDEFGHJKMNPQRS";
+    const WATCHER: &str = "obs_2123456789ABCDEFGHJKMNPQRS";
     /// Nobody made this Swarm.
-    const NONE: &str = "swarm_3123456789ABCDEFGHJKMNPQRS";
+    const NOWHERE: &str = "swarm_3123456789ABCDEFGHJKMNPQRS";
 
     /// IDs a request can name: the rows of `BAD`, or rows that do not exist.
     #[derive(Clone)]
@@ -2045,7 +2072,7 @@ mod tests {
 
         fn unknown(swarm_of_message: &str) -> Self {
             Self {
-                swarm: NONE.into(),
+                swarm: NOWHERE.into(),
                 session: id("sess", BAD, 9),
                 delivery: id("dlv", BAD, 9),
                 intent: id("int", BAD, 9),
@@ -2334,7 +2361,7 @@ mod tests {
                 "shadow.window.open",
                 with(
                     &operation,
-                    json!({"observer": OBS, "policy_revision": 1, "control_revision": 0,
+                    json!({"observer": WATCHER, "policy_revision": 1, "control_revision": 0,
                         "mode_revision": 0, "trust": {"host": "sandboxed",
                             "operator_approved_baseline": false, "members_sandboxed": false}}),
                 ),
@@ -2496,9 +2523,9 @@ mod tests {
         let mut calls = Vec::new();
         for swarm in [GOOD, BAD] {
             // An unknown number in the same Swarm, and an unknown Swarm.
-            for message in [BAD, NONE] {
+            for message in [BAD, NOWHERE] {
                 let nobody = Ids::unknown(message);
-                let beside = if swarm == GOOD { GOOD } else { NONE };
+                let beside = if swarm == GOOD { GOOD } else { NOWHERE };
                 let unknown = by_id(&nobody, beside);
                 for ((who, method, p), (.., u)) in by_id(&theirs, swarm).into_iter().zip(unknown) {
                     // It names nothing of another Swarm.
@@ -2506,7 +2533,12 @@ mod tests {
                         continue;
                     }
                     for (n, p) in [&p, &u].into_iter().enumerate() {
-                        approve(h, method, p, 2 * calls.len() + n);
+                        approve(
+                            h,
+                            method,
+                            p,
+                            calls.len().saturating_mul(2).saturating_add(n),
+                        );
                     }
                     calls.push((who, method, p, u, nobody.clone()));
                 }
@@ -2564,13 +2596,13 @@ mod tests {
     #[test]
     fn every_method_that_takes_an_id_is_tried() {
         use swarm_kernel_proto::envelope::Method;
-        let tried: Vec<&str> = by_id(&Ids::unknown(NONE), GOOD)
+        let tried: Vec<&str> = by_id(&Ids::unknown(NOWHERE), GOOD)
             .iter()
             .map(|(_, m, _)| *m)
             .collect();
         let mut h = harness();
         let mut malformed = Vec::new();
-        for (who, method, p) in by_id(&Ids::unknown(NONE), GOOD) {
+        for (who, method, p) in by_id(&Ids::unknown(NOWHERE), GOOD) {
             let c = caller_of(&h, who, false);
             let raw = answer(&mut h, &c, method, &p).0;
             let m = Method::ALL.iter().find(|m| m.as_str() == method).unwrap();
