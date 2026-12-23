@@ -134,4 +134,91 @@ mod tests {
             assert_eq!(store.shadow_total(10), Ok(0), "{count}");
         }
     }
+
+    /// All Swarms share the row numbers of observations. Whatever number a row of another
+    /// Swarm has, new rows are stored, read, and listed in order, page by page (verifier N1
+    /// of H1-5-VC3-FIX).
+    #[test]
+    fn a_wrong_row_number_of_another_swarm_harms_no_new_row() {
+        const HALF: i64 = 1 << 52;
+        const MAX: i64 = (1 << 53) - 1;
+        for wrong in [
+            &[MAX][..],
+            &[MAX - 1],
+            &[MAX - 2],
+            &[MAX + 1],
+            &[i64::MAX],
+            &[i64::MIN],
+            &[-1],
+            &[HALF],
+            &[HALF - 1],
+            &[HALF - 3],
+            &[HALF - 3, HALF, HALF + 1, MAX, i64::MAX],
+        ] {
+            let (mut h, window) = harness();
+            other_window(&h, "1");
+            let mut sent: Vec<String> = Vec::new();
+            let submit = |h: &mut H, sent: &mut Vec<String>| {
+                let new = (sent.len()..).skip(1).take(3);
+                let items: Vec<Value> = new
+                    .clone()
+                    .map(|n| {
+                        json!({"observation_id": format!("o-{n}"), "observed_at": NOW,
+                            "capture": {"run_id": "r", "ordinal": n}, "kind": "stage",
+                            "attempt_id": format!("a{n}"), "operation": "capped_send",
+                            "stage": "submit", "policy_revision": 1,
+                            "native": {"outcome": "allow"}, "data": {}})
+                    })
+                    .collect();
+                sent.extend(new.map(|n| format!("a{n}")));
+                let c = h.caller("observer").unwrap();
+                let p = json!({"window_id": window, "observations": items});
+                let r = h.call(&c, "shadow.submit", &p);
+                let results = r.ok().unwrap()["results"].as_array().unwrap();
+                assert!(
+                    results.iter().all(|r| r["status"] == "recorded"),
+                    "{wrong:?}: {results:?}"
+                );
+            };
+            let listed = |h: &mut H| {
+                let c = h.caller("operator").unwrap();
+                let (mut ids, mut cursor) = (Vec::new(), Value::Null);
+                loop {
+                    let mut p = json!({"swarm_id": SWARM, "limit": 2});
+                    if !cursor.is_null() {
+                        p["cursor"] = cursor;
+                    }
+                    let r = h.call(&c, "shadow.stages", &p);
+                    let raw = String::from_utf8_lossy(&r.raw).into_owned();
+                    let page = r.ok().unwrap_or_else(|| panic!("{wrong:?}: {raw}"));
+                    for s in page["stages"].as_array().unwrap() {
+                        ids.push(s["attempt_id"].as_str().unwrap().to_owned());
+                    }
+                    cursor = page.get("next_cursor").cloned().unwrap_or(Value::Null);
+                    if cursor.is_null() {
+                        return ids;
+                    }
+                }
+            };
+            submit(&mut h, &mut sent);
+            for seq in wrong {
+                let sql = "INSERT INTO shadow_observations (seq, window_id, observation_id, digest,
+                        run_id, ordinal, observed_at, recorded_at, kind, body)
+                     VALUES (?1, 'win_1A23456789ABCDEFGHJKMNPQR1', ?2, x'00', 'r', 1, 1, 1,
+                        'fact', x'7b7d')";
+                db(&h)
+                    .execute(sql, rusqlite::params![seq, format!("b{seq}")])
+                    .unwrap();
+            }
+            for _ in 0..4 {
+                submit(&mut h, &mut sent);
+                assert_eq!(listed(&mut h), sent, "{wrong:?}");
+            }
+            // Also after the other Swarm was repaired.
+            let sql = "DELETE FROM shadow_observations WHERE observation_id LIKE 'b%'";
+            db(&h).execute(sql, []).unwrap();
+            submit(&mut h, &mut sent);
+            assert_eq!(listed(&mut h), sent, "{wrong:?}");
+        }
+    }
 }

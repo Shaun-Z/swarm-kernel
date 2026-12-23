@@ -13,16 +13,16 @@ use swarm_kernel_core::policy::{Grant, Policy};
 use swarm_kernel_core::traits::SessionRecord;
 use swarm_kernel_proto::wire::{GrantWire, grant_to_core};
 
+use crate::damage::{Unreadable, unreadable};
 use crate::service::{Service, Store};
 
 /// Grants of a lineage record, parsed with the policy grant schema.
-pub(crate) fn lineage_grants(json: &[u8]) -> Result<Vec<Grant>, KernelError> {
-    let wire: Vec<GrantWire> =
-        serde_json::from_slice(json).map_err(|_| KernelError::CorruptStore)?;
+pub(crate) fn lineage_grants(json: &[u8]) -> Result<Vec<Grant>, Unreadable> {
+    let wire: Vec<GrantWire> = serde_json::from_slice(json).map_err(unreadable)?;
     wire.iter()
         .map(grant_to_core)
         .collect::<Result<_, _>>()
-        .map_err(|_| KernelError::CorruptStore)
+        .map_err(unreadable)
 }
 
 /// One Swarm's members for a request.
@@ -87,7 +87,7 @@ impl<S: Store> Service<S> {
         let kernel = self
             .store
             .authority(swarm)?
-            .ok_or(KernelError::CorruptStore)?
+            .ok_or_else(|| self.missing("authority"))?
             .is_kernel();
         let mut latest: BTreeMap<MemberId, LineageMember> = BTreeMap::new();
         if kernel {

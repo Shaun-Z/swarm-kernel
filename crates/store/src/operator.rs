@@ -11,6 +11,7 @@ use swarm_kernel_core::operator::{
 use swarm_kernel_core::traits::{AuditEvent, StoreError, WallMs};
 
 use crate::codec::{corrupt, int, parse, sql_err, uint};
+use crate::damage::Of;
 use crate::{AuditCtx, SqliteStore, points, push_audit};
 
 fn audit(tx: &Connection, at: WallMs, event: &AuditEvent) -> Result<(), StoreError> {
@@ -154,9 +155,12 @@ fn grants(
     rows.into_iter().map(grant).collect()
 }
 
+/// The Swarm that the approvals of a request are for: its digest covers the Swarm.
+const GRANT_SWARM: &str = "SELECT swarm_id FROM operator_grants WHERE request_digest = ?1";
+
 impl OperatorStore for SqliteStore {
     fn has_passphrase(&self, operator: &OperatorId) -> Result<bool, StoreError> {
-        self.read(|c| {
+        self.read(Of::Nobody("passphrase"), |c| {
             c.query_row(
                 "SELECT 1 FROM operator_passphrase WHERE principal_id = ?1",
                 [operator.to_string()],
@@ -169,7 +173,7 @@ impl OperatorStore for SqliteStore {
     }
 
     fn passphrase(&self, operator: &OperatorId) -> Result<Option<PassphraseRecord>, StoreError> {
-        self.read(|c| {
+        self.read(Of::Nobody("passphrase"), |c| {
             type Row = (String, String, i64, i64, i64);
             let row: Option<Row> = c
                 .query_row(
@@ -195,7 +199,7 @@ impl OperatorStore for SqliteStore {
     }
 
     fn attempts(&self) -> Result<Attempts, StoreError> {
-        self.read(|c| {
+        self.read(Of::All("attempt counter"), |c| {
             let row: Option<(i64, Option<i64>)> = c
                 .query_row(
                     "SELECT failures, next_attempt_at FROM operator_attempts WHERE id = 1",
@@ -220,28 +224,33 @@ impl OperatorStore for SqliteStore {
         expected_epoch: u64,
         event: AuditEvent,
     ) -> Result<(), StoreError> {
-        self.write(points::PASSPHRASE, points::PASSPHRASE_COMMIT, |tx, _| {
-            check_operator(tx, &record.principal, expected_epoch)?;
-            let inserted = tx
-                .execute(
-                    "INSERT INTO operator_passphrase
+        self.write(
+            points::PASSPHRASE,
+            points::PASSPHRASE_COMMIT,
+            Of::Nobody("principal or passphrase"),
+            |tx, _| {
+                check_operator(tx, &record.principal, expected_epoch)?;
+                let inserted = tx
+                    .execute(
+                        "INSERT INTO operator_passphrase
                         (principal_id, phc, recovery_phc, format, set_at, changed_at)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT DO NOTHING",
-                    params![
-                        record.principal.to_string(),
-                        record.phc,
-                        record.recovery_phc,
-                        record.format,
-                        int(record.set_at.0)?,
-                        int(record.changed_at.0)?,
-                    ],
-                )
-                .map_err(|e| sql_err(&e))?;
-            if inserted != 1 {
-                return Err(StoreError::Conflict);
-            }
-            audit(tx, record.set_at, &event)
-        })
+                        params![
+                            record.principal.to_string(),
+                            record.phc,
+                            record.recovery_phc,
+                            record.format,
+                            int(record.set_at.0)?,
+                            int(record.changed_at.0)?,
+                        ],
+                    )
+                    .map_err(|e| sql_err(&e))?;
+                if inserted != 1 {
+                    return Err(StoreError::Conflict);
+                }
+                audit(tx, record.set_at, &event)
+            },
+        )
     }
 
     fn replace_passphrase(
@@ -254,29 +263,34 @@ impl OperatorStore for SqliteStore {
         event: AuditEvent,
         at: WallMs,
     ) -> Result<(), StoreError> {
-        self.write(points::PASSPHRASE, points::PASSPHRASE_COMMIT, |tx, _| {
-            check_operator(tx, operator, expected_epoch)?;
-            let changed = tx
-                .execute(
-                    "UPDATE operator_passphrase
+        self.write(
+            points::PASSPHRASE,
+            points::PASSPHRASE_COMMIT,
+            Of::Nobody("principal or passphrase"),
+            |tx, _| {
+                check_operator(tx, operator, expected_epoch)?;
+                let changed = tx
+                    .execute(
+                        "UPDATE operator_passphrase
                      SET phc = ?2, recovery_phc = COALESCE(?3, recovery_phc), changed_at = ?4
                      WHERE principal_id = ?1",
-                    params![operator.to_string(), phc, recovery_phc, int(at.0)?],
-                )
-                .map_err(|e| sql_err(&e))?;
-            if changed != 1 {
-                return Err(StoreError::Conflict);
-            }
-            if drop_grants {
-                tx.execute(
+                        params![operator.to_string(), phc, recovery_phc, int(at.0)?],
+                    )
+                    .map_err(|e| sql_err(&e))?;
+                if changed != 1 {
+                    return Err(StoreError::Conflict);
+                }
+                if drop_grants {
+                    tx.execute(
                     "DELETE FROM operator_grants WHERE principal_id = ?1 AND consumed_at IS NULL",
                     [operator.to_string()],
                 )
                 .map_err(|e| sql_err(&e))?;
-            }
-            reset_attempts(tx)?;
-            audit(tx, at, &event)
-        })
+                }
+                reset_attempts(tx)?;
+                audit(tx, at, &event)
+            },
+        )
     }
 
     fn record_failure(
@@ -285,8 +299,12 @@ impl OperatorStore for SqliteStore {
         event: AuditEvent,
         at: WallMs,
     ) -> Result<(), StoreError> {
-        self.write(points::PASSPHRASE, points::PASSPHRASE_COMMIT, |tx, _| {
-            tx.execute(
+        self.write(
+            points::PASSPHRASE,
+            points::PASSPHRASE_COMMIT,
+            Of::All("attempt counter"),
+            |tx, _| {
+                tx.execute(
                 "INSERT INTO operator_attempts (id, failures, next_attempt_at) VALUES (1, ?1, ?2)
                  ON CONFLICT (id) DO UPDATE SET failures = excluded.failures,
                     next_attempt_at = excluded.next_attempt_at",
@@ -296,8 +314,9 @@ impl OperatorStore for SqliteStore {
                 ],
             )
             .map_err(|e| sql_err(&e))?;
-            audit(tx, at, &event)
-        })
+                audit(tx, at, &event)
+            },
+        )
     }
 
     fn issue_grant(
@@ -306,32 +325,37 @@ impl OperatorStore for SqliteStore {
         expected_epoch: u64,
         event: AuditEvent,
     ) -> Result<(), StoreError> {
-        self.write(points::GRANT, points::GRANT_COMMIT, |tx, faults| {
-            check_operator(tx, &g.principal, expected_epoch)?;
-            tx.execute(
-                &format!(
-                    "INSERT INTO operator_grants ({GRANT_COLUMNS})
+        self.write(
+            points::GRANT,
+            points::GRANT_COMMIT,
+            Of::Nobody("principal or approval"),
+            |tx, faults| {
+                check_operator(tx, &g.principal, expected_epoch)?;
+                tx.execute(
+                    &format!(
+                        "INSERT INTO operator_grants ({GRANT_COLUMNS})
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, NULL)"
-                ),
-                params![
-                    &g.grant_id.as_bytes()[..],
-                    g.principal.to_string(),
-                    g.node.to_string(),
-                    g.instance.to_string(),
-                    g.kind.as_str(),
-                    g.method,
-                    g.swarm.map(|s| s.to_string()),
-                    g.operation_id.as_ref().map(|o| o.as_str().to_owned()),
-                    g.request_digest.as_ref().map(|d| d.to_vec()),
-                    int(g.issued_at.0)?,
-                    int(g.expires_at.0)?,
-                ],
-            )
-            .map_err(|e| sql_err(&e))?;
-            faults.check(points::GRANT_AFTER_ROW)?;
-            reset_attempts(tx)?;
-            audit(tx, g.issued_at, &event)
-        })
+                    ),
+                    params![
+                        &g.grant_id.as_bytes()[..],
+                        g.principal.to_string(),
+                        g.node.to_string(),
+                        g.instance.to_string(),
+                        g.kind.as_str(),
+                        g.method,
+                        g.swarm.map(|s| s.to_string()),
+                        g.operation_id.as_ref().map(|o| o.as_str().to_owned()),
+                        g.request_digest.as_ref().map(|d| d.to_vec()),
+                        int(g.issued_at.0)?,
+                        int(g.expires_at.0)?,
+                    ],
+                )
+                .map_err(|e| sql_err(&e))?;
+                faults.check(points::GRANT_AFTER_ROW)?;
+                reset_attempts(tx)?;
+                audit(tx, g.issued_at, &event)
+            },
+        )
     }
 
     fn delete_grant(
@@ -340,36 +364,46 @@ impl OperatorStore for SqliteStore {
         event: AuditEvent,
         at: WallMs,
     ) -> Result<(), StoreError> {
-        self.write(points::GRANT, points::GRANT_COMMIT, |tx, _| {
-            tx.execute(
-                "DELETE FROM operator_grants WHERE grant_id = ?1",
-                [&id.as_bytes()[..]],
-            )
-            .map_err(|e| sql_err(&e))?;
-            audit(tx, at, &event)
-        })
+        self.write(
+            points::GRANT,
+            points::GRANT_COMMIT,
+            Of::Nobody("approval"),
+            |tx, _| {
+                tx.execute(
+                    "DELETE FROM operator_grants WHERE grant_id = ?1",
+                    [&id.as_bytes()[..]],
+                )
+                .map_err(|e| sql_err(&e))?;
+                audit(tx, at, &event)
+            },
+        )
     }
 
     fn purge_grants(&mut self, instance: KernelInstanceId, at: WallMs) -> Result<u64, StoreError> {
-        self.write(points::GRANT, points::GRANT_COMMIT, |tx, _| {
-            let removed = tx
-                .execute(
-                    "DELETE FROM operator_grants WHERE instance_id <> ?1",
-                    [instance.to_string()],
-                )
-                .map_err(|e| sql_err(&e))?;
-            let removed = u64::try_from(removed).map_err(|_| StoreError::Exhausted)?;
-            // One event per start, carrying the count even when it is zero (SPEC §12.4).
-            audit(
-                tx,
-                at,
-                &AuditEvent {
-                    kind: "operator.grant.purged",
-                    detail: format!("kernel_instance_id {instance} count {removed}"),
-                },
-            )?;
-            Ok(removed)
-        })
+        self.write(
+            points::GRANT,
+            points::GRANT_COMMIT,
+            Of::Nobody("approval"),
+            |tx, _| {
+                let removed = tx
+                    .execute(
+                        "DELETE FROM operator_grants WHERE instance_id <> ?1",
+                        [instance.to_string()],
+                    )
+                    .map_err(|e| sql_err(&e))?;
+                let removed = u64::try_from(removed).map_err(|_| StoreError::Exhausted)?;
+                // One event per start, carrying the count even when it is zero (SPEC §12.4).
+                audit(
+                    tx,
+                    at,
+                    &AuditEvent {
+                        kind: "operator.grant.purged",
+                        detail: format!("kernel_instance_id {instance} count {removed}"),
+                    },
+                )?;
+                Ok(removed)
+            },
+        )
     }
 
     fn operation_grants(
@@ -377,13 +411,16 @@ impl OperatorStore for SqliteStore {
         operator: &OperatorId,
         request_digest: &[u8; 32],
     ) -> Result<Vec<Grant>, StoreError> {
-        self.read(|c| {
-            grants(
-                c,
-                "principal_id = ?1 AND kind = 'operation' AND request_digest = ?2",
-                &[&operator.to_string(), &&request_digest[..]],
-            )
-        })
+        self.read(
+            Of::Row("approval", GRANT_SWARM, &&request_digest[..]),
+            |c| {
+                grants(
+                    c,
+                    "principal_id = ?1 AND kind = 'operation' AND request_digest = ?2",
+                    &[&operator.to_string(), &&request_digest[..]],
+                )
+            },
+        )
     }
 
     fn read_grants(
@@ -391,7 +428,7 @@ impl OperatorStore for SqliteStore {
         operator: &OperatorId,
         swarm: &SwarmId,
     ) -> Result<Vec<Grant>, StoreError> {
-        self.read(|c| {
+        self.read(Of::Swarm(swarm, "approval"), |c| {
             grants(
                 c,
                 "principal_id = ?1 AND kind = 'read' AND swarm_id = ?2",
@@ -409,6 +446,7 @@ impl OperatorStore for SqliteStore {
         self.write(
             points::GRANT_CONSUME,
             points::GRANT_CONSUME_COMMIT,
+            Of::Nobody("approval"),
             |tx, faults| {
                 let changed = tx
                     .execute(
@@ -427,9 +465,12 @@ impl OperatorStore for SqliteStore {
     }
 
     fn operator_audit(&mut self, event: AuditEvent, at: WallMs) -> Result<(), StoreError> {
-        self.write(points::AUDIT, points::AUDIT_COMMIT, |tx, _| {
-            audit(tx, at, &event)
-        })
+        self.write(
+            points::AUDIT,
+            points::AUDIT_COMMIT,
+            Of::All("audit"),
+            |tx, _| audit(tx, at, &event),
+        )
     }
 }
 

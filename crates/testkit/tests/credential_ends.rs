@@ -17,7 +17,7 @@ mod tests {
     };
     use swarm_kernel_core::traits::{
         AuditEvent, OperationKey, OperationRecord, PolicyRecord, PrincipalRef, SessionRecord,
-        StoreError, WallMs,
+        StoreError, WallMs, policy_digest,
     };
     use swarm_kernel_proto::preauth::TokenVerifier;
     use swarm_kernel_server::OfflineRequest;
@@ -229,9 +229,11 @@ mod tests {
             .iter()
             .map(|m| json!({"member_id": m, "role_id": "plain"}))
             .collect();
+        let policy = serde_json::to_vec(&wire).expect("encode");
         PolicyRecord {
             revision: old.revision.saturating_add(1),
-            policy: serde_json::to_vec(&wire).expect("encode"),
+            policy_digest: policy_digest(&policy),
+            policy,
             ..old
         }
     }

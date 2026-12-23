@@ -21,7 +21,9 @@ use swarm_kernel_proto::wire::StateWire;
 use super::Outcome;
 use crate::caller::Caller;
 use crate::cursor;
+use crate::damage::{Unreadable, unreadable};
 use crate::service::{Service, Store, invalid, not_found, to_object};
+use swarm_kernel_core::ids::SwarmId;
 
 /// Room for the cursor that may follow: base64url of 8 + 4 + 128 bytes.
 const CURSOR_RESERVE: usize = 200;
@@ -30,21 +32,21 @@ fn uint(v: u64) -> Result<Uint53, KernelError> {
     Uint53::try_from(v).map_err(|_| KernelError::Internal)
 }
 
-fn opaque(text: &str) -> Result<OpaqueRef, KernelError> {
-    OpaqueRef::try_from(text.to_owned()).map_err(|_| KernelError::CorruptStore)
+fn opaque(text: &str) -> Result<OpaqueRef, Unreadable> {
+    OpaqueRef::try_from(text.to_owned()).map_err(unreadable)
 }
 
 /// A frozen state as stored at begin: a delivery state for `message`, an intent
 /// state for `intent`.
-fn begin_state(kind: SettlementKind, text: &str) -> Result<ItemStateWire, KernelError> {
+fn begin_state(kind: SettlementKind, text: &str) -> Result<ItemStateWire, Unreadable> {
     match kind {
         SettlementKind::Message => DeliveryState::parse(text)
             .map(|s| ItemStateWire::Delivery(StateWire::from(s)))
-            .ok_or(KernelError::CorruptStore),
+            .ok_or(Unreadable),
         SettlementKind::Intent => IntentState::parse(text)
             .map(|s| ItemStateWire::Intent(Str(s)))
-            .ok_or(KernelError::CorruptStore),
-        _ => Err(KernelError::CorruptStore),
+            .ok_or(Unreadable),
+        _ => Err(Unreadable),
     }
 }
 
@@ -86,9 +88,12 @@ impl<S: Store> Service<S> {
         let begin_op = self
             .store
             .operation(&key)?
-            .ok_or(KernelError::CorruptStore)?;
-        let begin: SwarmModeBeginResult =
-            serde_json::from_slice(&begin_op.result).map_err(|_| KernelError::CorruptStore)?;
+            .ok_or_else(|| self.missing("operation"))?;
+        let begin: SwarmModeBeginResult = self.decoded(
+            &swarm,
+            "operation",
+            serde_json::from_slice(&begin_op.result),
+        )?;
 
         // The cursor is bound to (Swarm, transition, principal), not to `limit`.
         let mut unbound = p.clone();
@@ -159,7 +164,7 @@ impl<S: Store> Service<S> {
                 let rows = self.store.manifest_page(&id, after.as_deref(), limit)?;
                 fetched = rows.len();
                 for m in rows {
-                    let entry = self.manifest_entry(&m)?;
+                    let entry = self.manifest_entry(&swarm, &m)?;
                     let size = serde_json::to_vec(&entry)
                         .map_err(|_| KernelError::Internal)?
                         .len()
@@ -179,7 +184,7 @@ impl<S: Store> Service<S> {
                 fetched = rows.len();
                 for r in rows {
                     let entry = RecordedSettlementWire {
-                        item_ref: opaque(&r.item_ref)?,
+                        item_ref: self.decoded(&swarm, "settlement", opaque(&r.item_ref))?,
                         kind: Str(r.kind),
                         disposition: Str(r.disposition),
                         recorded_at_ms: uint(r.recorded_at.0)?,
@@ -223,13 +228,17 @@ impl<S: Store> Service<S> {
     /// state (one point read).
     fn manifest_entry(
         &self,
+        swarm: &SwarmId,
         m: &swarm_kernel_core::authority::ManifestItem,
     ) -> Result<ManifestEntryWire, KernelError> {
-        let state_at_begin = begin_state(m.kind, &m.state)?;
+        let state_at_begin = self.decoded(swarm, "manifest item", begin_state(m.kind, &m.state))?;
         let (state, outcome_unknown, reason) = match m.kind {
             SettlementKind::Message => {
-                let id: DeliveryId = m.item_ref.parse().map_err(|_| KernelError::CorruptStore)?;
-                let d = self.store.delivery(&id)?.ok_or(KernelError::CorruptStore)?;
+                let id: DeliveryId = self.decoded(swarm, "manifest item", m.item_ref.parse())?;
+                let d = self
+                    .store
+                    .delivery(&id)?
+                    .ok_or_else(|| self.missing("delivery"))?;
                 (
                     ItemStateWire::Delivery(StateWire::from(d.status.state)),
                     d.status.outcome_unknown,
@@ -237,18 +246,21 @@ impl<S: Store> Service<S> {
                 )
             }
             SettlementKind::Intent => {
-                let id: IntentId = m.item_ref.parse().map_err(|_| KernelError::CorruptStore)?;
-                let i = self.store.intent(&id)?.ok_or(KernelError::CorruptStore)?;
+                let id: IntentId = self.decoded(swarm, "manifest item", m.item_ref.parse())?;
+                let i = self
+                    .store
+                    .intent(&id)?
+                    .ok_or_else(|| self.missing("intent"))?;
                 (
                     ItemStateWire::Intent(Str(i.state)),
                     i.outcome_unknown,
                     i.reason.map(Str),
                 )
             }
-            _ => return Err(KernelError::CorruptStore),
+            _ => return Err(self.damaged(swarm, "manifest item")),
         };
         Ok(ManifestEntryWire {
-            item_ref: opaque(&m.item_ref)?,
+            item_ref: self.decoded(swarm, "manifest item", opaque(&m.item_ref))?,
             kind: Str(m.kind),
             state_at_begin,
             outcome_unknown_at_begin: m.outcome_unknown,

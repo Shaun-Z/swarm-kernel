@@ -24,7 +24,8 @@ use swarm_kernel_core::traits::{
     AttachWrite, AuditEvent, AuthorityStore, DrainAtStart, FaultInjector, StoreError, WallMs,
 };
 
-use crate::codec::{corrupt, int, parse, sql_err, uint};
+use crate::codec::{corrupt, int, missing, parse, sql_err, uint};
+use crate::damage::Of;
 use crate::{
     AuditCtx, SqliteStore, bind_session_in, points, push_audit, record_operation, upsert_operation,
 };
@@ -188,6 +189,37 @@ type AuthorityRow = (
     (String, Option<String>, Option<String>),
 );
 
+/// What [`authority_row`] reads; the Swarm is the last one.
+pub(crate) const AUTHORITY_COLUMNS: &str = "authority, native_mode, mode_revision, driver_epoch, \
+    worker_generation, placement_revision, placement_project, placement_workspace, \
+    registration_project, registration_workspace, registration_title, registration_revision, \
+    registered_at, lineage_revision, origin, created_title, created_placement, swarm_id";
+
+fn authority_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<AuthorityRow> {
+    Ok((
+        r.get(0)?,
+        r.get(1)?,
+        r.get(2)?,
+        r.get(3)?,
+        r.get(4)?,
+        r.get(5)?,
+        [r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?],
+        r.get(11)?,
+        r.get(12)?,
+        r.get(13)?,
+        (r.get(14)?, r.get(15)?, r.get(16)?),
+    ))
+}
+
+/// Whether a stored row reads, without the open switch of its Swarm.
+pub(crate) fn authority_reads(r: &rusqlite::Row<'_>) -> bool {
+    let swarm = r.get::<_, String>(17).ok().and_then(|s| s.parse().ok());
+    match (swarm, authority_row(r)) {
+        (Some(swarm), Ok(row)) => authority_from(&swarm, row, None).is_ok(),
+        _ => false,
+    }
+}
+
 /// The record of `swarm`; `None` if the Swarm is not registered, corrupt if it is
 /// registered without a valid record.
 pub(crate) fn read(c: &Connection, swarm: &SwarmId) -> Result<Option<AuthorityRecord>, StoreError> {
@@ -204,31 +236,21 @@ pub(crate) fn read(c: &Connection, swarm: &SwarmId) -> Result<Option<AuthorityRe
     }
     let row: Option<AuthorityRow> = c
         .query_row(
-            "SELECT authority, native_mode, mode_revision, driver_epoch, worker_generation,
-                placement_revision, placement_project, placement_workspace,
-                registration_project, registration_workspace, registration_title,
-                registration_revision, registered_at, lineage_revision, origin,
-                created_title, created_placement
-             FROM swarm_authority WHERE swarm_id = ?1",
+            &format!("SELECT {AUTHORITY_COLUMNS} FROM swarm_authority WHERE swarm_id = ?1"),
             [swarm.to_string()],
-            |r| {
-                Ok((
-                    r.get(0)?,
-                    r.get(1)?,
-                    r.get(2)?,
-                    r.get(3)?,
-                    r.get(4)?,
-                    r.get(5)?,
-                    [r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?],
-                    r.get(11)?,
-                    r.get(12)?,
-                    r.get(13)?,
-                    (r.get(14)?, r.get(15)?, r.get(16)?),
-                ))
-            },
+            authority_row,
         )
         .optional()
         .map_err(|e| sql_err(&e))?;
+    let row = row.ok_or_else(missing)?;
+    authority_from(swarm, row, open_transition(c, swarm)?).map(Some)
+}
+
+fn authority_from(
+    swarm: &SwarmId,
+    row: AuthorityRow,
+    transition: Option<TransitionRecord>,
+) -> Result<AuthorityRecord, StoreError> {
     let (
         authority,
         mode,
@@ -241,7 +263,7 @@ pub(crate) fn read(c: &Connection, swarm: &SwarmId) -> Result<Option<AuthorityRe
         at,
         lin,
         (origin, title, created_placement),
-    ) = row.ok_or_else(corrupt)?;
+    ) = row;
     let origin = match origin.as_str() {
         "registered" if title.is_none() && created_placement.is_none() => SwarmOrigin::Registered,
         "created" => SwarmOrigin::Created(CreatedRegistration {
@@ -274,14 +296,14 @@ pub(crate) fn read(c: &Connection, swarm: &SwarmId) -> Result<Option<AuthorityRe
         worker_generation: ranged(generation)?,
         placement_revision: ranged(placement_revision)?,
         placement,
-        transition: open_transition(c, swarm)?,
+        transition,
         registration,
         registration_revision: ranged(reg_rev)?,
         registered_at: WallMs(ranged(at)?),
         lineage_revision: ranged(lin)?,
     };
     if record.is_consistent() {
-        Ok(Some(record))
+        Ok(record)
     } else {
         Err(corrupt())
     }
@@ -424,6 +446,7 @@ fn attachments_in(
 
 /// The Swarm of a transition, and so of its manifest and settlements.
 const TRANSITION_SWARM: &str = "SELECT swarm_id FROM swarm_transitions WHERE transition_id = ?1";
+const HANDBACK_SWARM: &str = "SELECT swarm_id FROM handbacks WHERE handback_id = ?1";
 
 impl AuthorityStore for SqliteStore {
     fn authority(&self, swarm: &SwarmId) -> Result<Option<AuthorityRecord>, StoreError> {
@@ -454,9 +477,12 @@ impl AuthorityStore for SqliteStore {
     }
 
     fn attach(&mut self, write: AttachWrite) -> Result<(), StoreError> {
-        self.write(points::ATTACH, points::ATTACH_COMMIT, |tx, faults| {
-            attach_in(tx, faults, &write)
-        })
+        self.write(
+            points::ATTACH,
+            points::ATTACH_COMMIT,
+            Of::Swarm(&write.swarm, "authority or attachment"),
+            |tx, faults| attach_in(tx, faults, &write),
+        )
     }
 
     fn attachment(
@@ -483,6 +509,7 @@ impl AuthorityStore for SqliteStore {
         self.write(
             points::AUTHORITY_AUDIT,
             points::AUTHORITY_AUDIT_COMMIT,
+            Of::Swarm(swarm, "authority"),
             |tx, _| {
                 read(tx, swarm)?.ok_or(StoreError::Conflict)?;
                 let ctx = AuditCtx {
@@ -524,16 +551,19 @@ impl AuthorityStore for SqliteStore {
     }
 
     fn settlement_count(&self, id: &TransitionId) -> Result<u64, StoreError> {
-        self.read(|c| {
-            let n: i64 = c
-                .query_row(
-                    "SELECT count(*) FROM switch_settlements WHERE transition_id = ?1",
-                    [id.to_string()],
-                    |r| r.get(0),
-                )
-                .map_err(|e| sql_err(&e))?;
-            u64::try_from(n).map_err(|_| corrupt())
-        })
+        self.read(
+            Of::Row("settlement", TRANSITION_SWARM, &id.to_string()),
+            |c| {
+                let n: i64 = c
+                    .query_row(
+                        "SELECT count(*) FROM switch_settlements WHERE transition_id = ?1",
+                        [id.to_string()],
+                        |r| r.get(0),
+                    )
+                    .map_err(|e| sql_err(&e))?;
+                u64::try_from(n).map_err(|_| corrupt())
+            },
+        )
     }
 
     fn manifest_page(
@@ -551,13 +581,16 @@ impl AuthorityStore for SqliteStore {
     }
 
     fn switch(&mut self, write: SwitchWrite) -> Result<(), StoreError> {
-        self.write(points::SWITCH, points::SWITCH_COMMIT, |tx, faults| {
-            switch_in(tx, faults, &write)
-        })
+        self.write(
+            points::SWITCH,
+            points::SWITCH_COMMIT,
+            Of::Swarm(&write.swarm, "authority, transition or member"),
+            |tx, faults| switch_in(tx, faults, &write),
+        )
     }
 
     fn previous_operator(&self, swarm: &SwarmId) -> Result<Option<OperatorId>, StoreError> {
-        self.read(|c| {
+        self.read(Of::Nobody("audit"), |c| {
             let adopted: Option<String> = c
                 .query_row(
                     "SELECT detail FROM audit WHERE swarm = ?1 AND kind = ?2
@@ -598,12 +631,9 @@ impl AuthorityStore for SqliteStore {
     ) -> Result<Option<HandbackMeta>, StoreError> {
         // Found by its ID alone: a damaged one belongs to the Swarm its row names, not to
         // the one the request names.
-        self.read_by_id(
-            "handback",
-            "SELECT swarm_id FROM handbacks WHERE handback_id = ?1",
-            &id.to_string(),
-            |c| handback_in(c, swarm, id),
-        )
+        self.read_by_id("handback", HANDBACK_SWARM, &id.to_string(), |c| {
+            handback_in(c, swarm, id)
+        })
     }
 
     fn handbacks_of(&self, swarm: &SwarmId) -> Result<Vec<HandbackId>, StoreError> {
@@ -627,31 +657,34 @@ impl AuthorityStore for SqliteStore {
         from: u64,
         limit: usize,
     ) -> Result<Vec<Vec<u8>>, StoreError> {
-        let limit = i64::try_from(limit).map_err(|_| corrupt())?;
-        self.read(|c| {
-            let mut stmt = c
-                .prepare(
-                    "SELECT seq, canonical FROM handback_items
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        self.read(
+            Of::Row("handback item", HANDBACK_SWARM, &id.to_string()),
+            |c| {
+                let mut stmt = c
+                    .prepare(
+                        "SELECT seq, canonical FROM handback_items
                      WHERE handback_id = ?1 AND part = ?2 AND seq >= ?3
                      ORDER BY seq LIMIT ?4",
-                )
-                .map_err(|e| sql_err(&e))?;
-            let rows = stmt
-                .query_map(
-                    params![id.to_string(), part.as_str(), int(from)?, limit],
-                    |r| Ok((r.get::<_, i64>(0)?, r.get(1)?)),
-                )
-                .map_err(|e| sql_err(&e))?;
-            // The items of a part are numbered without a gap: one that is missing or has
-            // another number is never passed over.
-            (from..)
-                .zip(rows)
-                .map(|(expected, r)| match r.map_err(|e| sql_err(&e))? {
-                    (seq, item) if uint(seq)? == expected => Ok(item),
-                    _ => Err(corrupt()),
-                })
-                .collect()
-        })
+                    )
+                    .map_err(|e| sql_err(&e))?;
+                let rows = stmt
+                    .query_map(
+                        params![id.to_string(), part.as_str(), int(from)?, limit],
+                        |r| Ok((r.get::<_, i64>(0)?, r.get(1)?)),
+                    )
+                    .map_err(|e| sql_err(&e))?;
+                // The items of a part are numbered without a gap: one that is missing or
+                // has another number is never passed over.
+                (from..)
+                    .zip(rows)
+                    .map(|(expected, r)| match r.map_err(|e| sql_err(&e))? {
+                        (seq, item) if uint(seq)? == expected => Ok(item),
+                        _ => Err(corrupt()),
+                    })
+                    .collect()
+            },
+        )
     }
 
     fn drains_at_start(&self) -> Result<Vec<DrainAtStart>, StoreError> {
@@ -660,7 +693,7 @@ impl AuthorityStore for SqliteStore {
 
     fn handbacks_at_start(&self) -> Result<Vec<HandbackMeta>, StoreError> {
         // One that does not read was marked by the check of the ledger.
-        self.read(|c| {
+        self.read(Of::All("handback"), |c| {
             let sql = format!("SELECT {HANDBACK_COLUMNS} FROM handbacks NOT INDEXED");
             let mut stmt = c.prepare(&sql).map_err(|e| sql_err(&e))?;
             let rows = stmt
@@ -678,6 +711,7 @@ impl AuthorityStore for SqliteStore {
         self.write(
             points::HANDBACK_CONSUME,
             points::HANDBACK_CONSUME_COMMIT,
+            Of::Swarm(&w.swarm, "handback"),
             |tx, _| {
                 let changed = tx
                     .execute(
@@ -1307,7 +1341,7 @@ fn switch_in(
         SwitchStep::Offline(o) => offline_in(tx, faults, w, o)?,
         SwitchStep::Adopt(a) => adopt_in(tx, faults, w, a)?,
     }
-    crate::credential::settle_in(tx, &w.swarm, w.at)?;
+    crate::credential::settle_in(tx, &w.swarm, w.at, &BTreeSet::new(), false)?;
     faults.check(points::SWITCH_AFTER_ROWS)?;
     for event in &w.audit {
         let ctx = AuditCtx {

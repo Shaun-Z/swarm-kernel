@@ -13,13 +13,15 @@ use swarm_kernel_core::credential::{
     PER_SESSION, PER_SWARM, Revoke, TTL_MAX_MS, ended_event,
 };
 use swarm_kernel_core::ids::{CredentialId, Epoch, SessionId, SwarmId};
+use swarm_kernel_core::lineage::{LineageMember, LineageState};
 use swarm_kernel_core::traits::{AuditEvent, PrincipalRef, SessionRecord, StoreError, WallMs};
 
-use crate::codec::{corrupt, int, parse, principal, sql_err, uint};
+use crate::codec::{corrupt, int, list_from, list_text, missing, parse, principal, sql_err, uint};
+use crate::damage::Of;
 use crate::damage::served;
 use crate::{
     AuditCtx, SESSION_COLUMNS, SESSION_CURRENT, SqliteStore, live_principal_in, parse_principal,
-    points, principal_live_in, push_audit, record_operation, session_record,
+    points, principal_in, principal_live_in, push_audit, record_operation, session_record,
 };
 
 pub(crate) const COLUMNS: &str =
@@ -69,7 +71,7 @@ pub(crate) fn decode(r: &rusqlite::Row<'_>) -> Result<Credential, StoreError> {
         member: parse(&text(2)?)?,
         session: parse(&text(3)?)?,
         epoch: Epoch::new(num(4)?).map_err(|_| corrupt())?,
-        ceiling: r.get::<_, Option<Vec<u8>>>(5).map_err(g)?,
+        ceiling: list_from(r.get(5).map_err(g)?),
         issued_by,
         issued_at,
         expires_at,
@@ -97,26 +99,24 @@ fn current_in(
     session: &SessionId,
     epoch: Epoch,
 ) -> Result<Option<SessionRecord>, StoreError> {
-    let row = c
-        .query_row(
-            &format!(
-                "SELECT {SESSION_COLUMNS} FROM sessions AS s
+    c.query_row(
+        &format!(
+            "SELECT {SESSION_COLUMNS} FROM sessions AS s
                  WHERE s.session_id = ?1 AND s.swarm_id = ?2 AND s.epoch = ?3
                    AND {SESSION_CURRENT}"
-            ),
-            params![session.to_string(), swarm.to_string(), int(epoch.get())?],
-            session_record,
-        )
-        .optional()
-        .map_err(|e| sql_err(&e))
-        .and_then(Option::transpose);
-    uncertain_is_none(row)
+        ),
+        params![session.to_string(), swarm.to_string(), int(epoch.get())?],
+        session_record,
+    )
+    .optional()
+    .map_err(|e| sql_err(&e))
+    .and_then(Option::transpose)
 }
 
 /// What cannot be read does not hold: a damaged record refuses instead of failing.
 fn uncertain_is_none<T>(row: Result<Option<T>, StoreError>) -> Result<Option<T>, StoreError> {
     match row {
-        Err(StoreError::Corrupt) => Ok(None),
+        Err(StoreError::Corrupt(_)) => Ok(None),
         row => row,
     }
 }
@@ -127,15 +127,22 @@ pub(crate) fn session_current_in(
     session: &SessionId,
     epoch: Epoch,
 ) -> Result<bool, StoreError> {
-    Ok(current_in(c, swarm, session, epoch)?.is_some())
+    Ok(uncertain_is_none(current_in(c, swarm, session, epoch))?.is_some())
+}
+
+/// Whether the session of `cred` is current and is its member's.
+fn session_holds_in(c: &Connection, cred: &Credential) -> Result<bool, StoreError> {
+    let session = current_in(c, &cred.swarm, &cred.session, cred.epoch)?;
+    Ok(session.is_some_and(|s| s.member == cred.member))
 }
 
 /// Whether what `cred` rests on holds now: its session is current and is its member's,
 /// and its issuer may act ([`principal_live_in`], SPEC §15.3).
 fn stands_in(c: &Connection, cred: &Credential) -> Result<bool, StoreError> {
-    let session = current_in(c, &cred.swarm, &cred.session, cred.epoch)?;
-    Ok(session.is_some_and(|s| s.member == cred.member)
-        && uncertain_is_none(live_principal_in(c, &cred.issued_by))?.is_some())
+    Ok(
+        uncertain_is_none(session_holds_in(c, cred).map(Some))? == Some(true)
+            && uncertain_is_none(live_principal_in(c, &cred.issued_by))?.is_some(),
+    )
 }
 
 /// Records the end of every live credential of `swarm` that the writes made so far in
@@ -143,9 +150,20 @@ fn stands_in(c: &Connection, cred: &Credential) -> Result<bool, StoreError> {
 /// "Revocation"). Every transaction that can end a session, a member, an issuer or a
 /// Swarm's `kernel` authority calls this once, after its last such write. It reads
 /// the resulting state instead of being told what ended, so no caller can name too
-/// little; what still holds is left alone. `principal revoke` uses
-/// [`settle_revoked_in`] instead.
-pub(crate) fn settle_in(tx: &Connection, swarm: &SwarmId, at: WallMs) -> Result<(), StoreError> {
+/// little; what still holds is left alone. A credential ends for good, so none ends
+/// because a row cannot be read or is not there: that fails the write ([`proven`],
+/// SPEC §15.11). A write that does nothing but take power away (`past_damage`) goes on:
+/// such a credential stays live and refused, and the answer says that damage was met.
+/// `before` are the members that this write can have ended itself: those whose generation it
+/// terminates, and the [`configured`] ones before it, if it commits a policy.
+/// `principal revoke` uses [`settle_revoked_in`] instead.
+pub(crate) fn settle_in(
+    tx: &Connection,
+    swarm: &SwarmId,
+    at: WallMs,
+    before: &BTreeSet<String>,
+    past_damage: bool,
+) -> Result<bool, StoreError> {
     // The first cause in the order of `EndCause` wins.
     settle_by(
         tx,
@@ -154,7 +172,8 @@ pub(crate) fn settle_in(tx: &Connection, swarm: &SwarmId, at: WallMs) -> Result<
         &format!(
             "WITH configured AS MATERIALIZED (
                 SELECT json_extract(m.value, '$.member_id') AS member
-                FROM policies AS p, json_each(CAST(p.policy AS TEXT), '$.members') AS m
+                FROM policies AS p, json_each(CASE WHEN json_valid(CAST(p.policy AS TEXT))
+                    THEN CAST(p.policy AS TEXT) ELSE '{{}}' END, '$.members') AS m
                 WHERE p.swarm_id = ?1)
              SELECT * FROM (
                 SELECT c.rowid AS id, c.expires_at, CASE
@@ -173,6 +192,8 @@ pub(crate) fn settle_in(tx: &Connection, swarm: &SwarmId, at: WallMs) -> Result<
                 WHERE c.swarm_id = ?1 AND c.state = 'live')
              WHERE cause IS NOT NULL"
         ),
+        before,
+        past_damage,
     )
 }
 
@@ -266,17 +287,26 @@ const ISSUER_REVOKED: &str = concat!("WHEN NOT ", issuer_stored!(), " THEN 'issu
 const SESSION_ENDED: &str = concat!("WHEN NOT ", own_session_current!(), " THEN 'session_ended'");
 
 /// Marks the live credentials of `swarm` that `query` (row, `expires_at`, cause) selects.
-fn settle_by(tx: &Connection, swarm: &SwarmId, at: WallMs, query: &str) -> Result<(), StoreError> {
+/// The answer is whether it met a damaged row and went on (`past_damage`).
+fn settle_by(
+    tx: &Connection,
+    swarm: &SwarmId,
+    at: WallMs,
+    query: &str,
+    before: &BTreeSet<String>,
+    past_damage: bool,
+) -> Result<bool, StoreError> {
     let swarm_key = swarm.to_string();
     let any: bool = tx
         .query_row(
-            "SELECT EXISTS (SELECT 1 FROM credentials WHERE swarm_id = ?1 AND state = 'live')",
+            "SELECT EXISTS (SELECT 1 FROM credentials
+             WHERE swarm_id = ?1 AND state = 'live')",
             [&swarm_key],
             |r| r.get(0),
         )
         .map_err(|e| sql_err(&e))?;
     if !any {
-        return Ok(());
+        return Ok(false);
     }
     let mut stmt = tx.prepare(query).map_err(|e| sql_err(&e))?;
     let ended = stmt
@@ -285,7 +315,245 @@ fn settle_by(tx: &Connection, swarm: &SwarmId, at: WallMs, query: &str) -> Resul
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| sql_err(&e))?;
     drop(stmt);
-    mark_ended(tx, Some(swarm), at, ended)
+    let mut met_damage = false;
+    let mut policy_read = false;
+    let mut out = Vec::with_capacity(ended.len());
+    for (row, expires_at, cause) in ended {
+        match proven(
+            tx,
+            swarm,
+            (row, &cause),
+            before,
+            past_damage,
+            &mut policy_read,
+        ) {
+            Ok(true) => out.push((row, expires_at, cause)),
+            // Its issuer cannot be read, but it may be over for another reason. Left alive,
+            // it would lack the proof of that once the issuer reads again.
+            Ok(false) => match over_without_issuer(tx, swarm, row, at, before) {
+                Ok(Some(cause)) => out.push((row, expires_at, cause.as_str().to_owned())),
+                // Nothing proves an end, so it stays as it is.
+                Ok(None) | Err(StoreError::Corrupt(_)) => {}
+                Err(e) => return Err(e),
+            },
+            Err(e @ StoreError::Corrupt(_)) if past_damage => {
+                // A missing row is no damage.
+                met_damage |= !e.is_missing();
+                if session_ended_at(tx, row, at)? {
+                    out.push((row, expires_at, EndCause::SessionEnded.as_str().to_owned()));
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    mark_ended(tx, Some(swarm), at, out)?;
+    Ok(met_damage)
+}
+
+/// Whether this write, at `at`, ended the session of the credential in `row`. That proves
+/// the end of the credential, whatever else cannot be read.
+fn session_ended_at(tx: &Connection, row: i64, at: WallMs) -> Result<bool, StoreError> {
+    tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM sessions AS s
+             WHERE s.ended_at = ?2
+               AND s.session_id = (SELECT session_id FROM credentials WHERE rowid = ?1))",
+        params![row, int(at.0)?],
+        |r| r.get(0),
+    )
+    .map_err(|e| sql_err(&e))
+}
+
+/// What else than its issuer ended the credential in `row`: this write ended its member or
+/// its session, or the session is over.
+fn over_without_issuer(
+    tx: &Connection,
+    swarm: &SwarmId,
+    row: i64,
+    at: WallMs,
+    before: &BTreeSet<String>,
+) -> Result<Option<EndCause>, StoreError> {
+    if session_ended_at(tx, row, at)? {
+        return Ok(Some(EndCause::SessionEnded));
+    }
+    let (member, session, epoch): (String, String, i64) = tx
+        .query_row(
+            "SELECT member, session_id, epoch FROM credentials WHERE rowid = ?1",
+            [row],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .map_err(|e| sql_err(&e))?;
+    match session_over(tx, swarm, &member, &session, epoch) {
+        Ok(()) => return Ok(Some(EndCause::SessionEnded)),
+        Err(StoreError::Corrupt(_)) => {}
+        Err(e) => return Err(e),
+    }
+    let gone = before.contains(&member)
+        && !configured(tx, swarm)?.contains(&member)
+        && !crate::lifecycle::generations(tx, swarm, &member)?
+            .iter()
+            .any(|m| m.state == LineageState::Active);
+    Ok(gone.then_some(EndCause::MemberEnded))
+}
+
+/// Whether the rows prove that the credential in `row` ended by `cause`. The query compares
+/// stored values, and a damaged one compares like an end: a policy without members, a
+/// lineage state nobody knows, an epoch that is no longer the session's. Such a row of the
+/// Swarm is an error. A principal belongs to no Swarm: a credential whose issuer cannot be
+/// read stays as it is, and every request refuses it. An issuer without a record counts
+/// as gone (SPEC §15.3).
+fn proven(
+    tx: &Connection,
+    swarm: &SwarmId,
+    (row, cause): (i64, &str),
+    before: &BTreeSet<String>,
+    past_damage: bool,
+    policy_read: &mut bool,
+) -> Result<bool, StoreError> {
+    let (member, session, epoch, issuer): (String, String, i64, String) = tx
+        .query_row(
+            "SELECT member, session_id, epoch, issued_by FROM credentials WHERE rowid = ?1",
+            [row],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .map_err(|e| sql_err(&e))?;
+    match EndCause::parse(cause).ok_or_else(corrupt)? {
+        EndCause::AuthorityLeft => {
+            let record = crate::authority::read(tx, swarm)?.ok_or_else(missing)?;
+            if record.is_kernel() {
+                return Err(corrupt());
+            }
+        }
+        EndCause::IssuerRevoked => {
+            let issuer = parse_principal(&issuer)?;
+            match principal_in(tx, &issuer) {
+                Ok(None) => {}
+                Ok(Some(p)) if p.record.revoked => {}
+                Ok(Some(_)) | Err(StoreError::Corrupt(_)) => return Ok(false),
+                Err(e) => return Err(e),
+            }
+        }
+        EndCause::MemberEnded => {
+            if !*policy_read {
+                policy_reads(tx, swarm)?;
+                *policy_read = true;
+            }
+            match own_session(tx, &session) {
+                Ok(s) if s.member.as_str() == member && s.epoch.get() == uint(epoch)? => {}
+                Ok(_) => return Err(corrupt()),
+                // The member is over, whatever its session says: nobody may use the
+                // credential after a repair.
+                Err(StoreError::Corrupt(_)) if past_damage => {}
+                Err(e) => return Err(e),
+            }
+            // A configured member leaves no generation behind, so a later write finds the
+            // proof only in the session: a session that is over serves nobody.
+            if !before.contains(&member) {
+                match session_over(tx, swarm, &member, &session, epoch) {
+                    Ok(()) => {}
+                    Err(StoreError::Corrupt(_)) => {
+                        generation_over(tx, swarm, &member, uint(epoch)?)?;
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        EndCause::SessionEnded => session_over(tx, swarm, &member, &session, epoch)?,
+        EndCause::Revoked => return Err(corrupt()),
+    }
+    Ok(true)
+}
+
+/// The members of the stored policy of `swarm`: whoever is missing after a commit was
+/// taken out by it.
+pub(crate) fn configured(c: &Connection, swarm: &SwarmId) -> Result<BTreeSet<String>, StoreError> {
+    match policy_reads(c, swarm) {
+        Ok(()) => {}
+        Err(e) if e.is_missing() => return Ok(BTreeSet::new()),
+        Err(e) => return Err(e),
+    }
+    c.prepare(
+        "SELECT json_extract(m.value, '$.member_id')
+         FROM policies AS p, json_each(CAST(p.policy AS TEXT), '$.members') AS m
+         WHERE p.swarm_id = ?1",
+    )
+    .and_then(|mut s| s.query_map([swarm.to_string()], |r| r.get(0))?.collect())
+    .map_err(|e| sql_err(&e))
+}
+
+/// Whether a stored generation of `member` proves that the one which had a session at
+/// `epoch` is over. It stays stored beside its live credentials, so an absent one is a
+/// missing row. An active one that began later contradicts the credential: the write
+/// that ended the generation before it ended its credentials.
+fn generation_over(
+    c: &Connection,
+    swarm: &SwarmId,
+    member: &str,
+    epoch: u64,
+) -> Result<(), StoreError> {
+    let all = crate::lifecycle::generations(c, swarm, member)?;
+    if all.iter().any(|m| m.state == LineageState::Active) {
+        return Err(corrupt());
+    }
+    let over = |m: &LineageMember| {
+        m.state == LineageState::Terminated && m.activated_epoch.is_some_and(|e| e <= epoch)
+    };
+    if all.iter().any(over) {
+        Ok(())
+    } else {
+        Err(missing())
+    }
+}
+
+fn policy_reads(c: &Connection, swarm: &SwarmId) -> Result<(), StoreError> {
+    let sound = c
+        .query_row(
+            "SELECT policy_digest, policy FROM policies WHERE swarm_id = ?1",
+            [swarm.to_string()],
+            |r| Ok(crate::start::policy_as_hashed(r, 0, 1)),
+        )
+        .optional()
+        .map_err(|e| sql_err(&e))?;
+    if sound.ok_or_else(missing)? {
+        Ok(())
+    } else {
+        Err(corrupt())
+    }
+}
+
+/// The session a credential names. No kernel deletes one.
+fn own_session(c: &Connection, session: &str) -> Result<SessionRecord, StoreError> {
+    c.query_row(
+        &format!("SELECT {SESSION_COLUMNS} FROM sessions AS s WHERE s.session_id = ?1"),
+        [session],
+        session_record,
+    )
+    .optional()
+    .map_err(|e| sql_err(&e))?
+    .ok_or_else(missing)?
+}
+
+/// Whether the session of a credential reads as the one it was given for, and has ended
+/// or has a readable successor.
+fn session_over(
+    c: &Connection,
+    swarm: &SwarmId,
+    member: &str,
+    session: &str,
+    epoch: i64,
+) -> Result<(), StoreError> {
+    let own = own_session(c, session)?;
+    if own.swarm != *swarm || own.member.as_str() != member || own.epoch.get() != uint(epoch)? {
+        return Err(corrupt());
+    }
+    if own.ended.is_some() {
+        return Ok(());
+    }
+    let latest = crate::current_session_of(c, swarm, &own.member)?;
+    if latest.is_some_and(|l| l.epoch > own.epoch) {
+        Ok(())
+    } else {
+        Err(corrupt())
+    }
 }
 
 /// Ends the credentials `ended`, all of `swarm` (`None`: it cannot be read), with one
@@ -399,7 +667,7 @@ pub(crate) fn issue_in(
             c.member.as_str(),
             c.session.to_string(),
             int(c.epoch.get())?,
-            c.ceiling.as_deref(),
+            list_text(c.ceiling.as_deref()),
             principal(&c.issued_by),
             int(c.issued_at.0)?,
             int(c.expires_at.0)?,
@@ -422,14 +690,13 @@ pub(crate) fn issue_in(
     Ok(())
 }
 
+const CREDENTIAL_SWARM: &str = "SELECT swarm_id FROM credentials WHERE credential_id = ?1";
+
 impl CredentialStore for SqliteStore {
     fn credential(&self, id: &CredentialId) -> Result<Option<Credential>, StoreError> {
-        self.read_by_id(
-            "credential",
-            "SELECT swarm_id FROM credentials WHERE credential_id = ?1",
-            &id.to_string(),
-            |c| by_id(c, id),
-        )
+        self.read_by_id("credential", CREDENTIAL_SWARM, &id.to_string(), |c| {
+            by_id(c, id)
+        })
     }
 
     fn credential_by_token(
@@ -461,17 +728,33 @@ impl CredentialStore for SqliteStore {
         session: &SessionId,
         epoch: Epoch,
     ) -> Result<bool, StoreError> {
-        self.read(|c| session_current_in(c, swarm, session, epoch))
+        // Damage is recorded, then refuses as in a write.
+        let current = self.read_for(swarm, "session", |c| {
+            Ok(current_in(c, swarm, session, epoch)?.is_some())
+        });
+        Ok(uncertain_is_none(current.map(Some))? == Some(true))
     }
 
     fn credential_stands(&self, credential: &Credential) -> Result<bool, StoreError> {
-        self.read(|c| stands_in(c, credential))
+        // As `stands_in`, with the damage recorded: a session row is its Swarm's, an
+        // issuer's nobody's.
+        let session = self.read_for(&credential.swarm, "session", |c| {
+            session_holds_in(c, credential)
+        });
+        if uncertain_is_none(session.map(Some))? != Some(true) {
+            return Ok(false);
+        }
+        let issuer = self.read(Of::Nobody("principal"), |c| {
+            live_principal_in(c, &credential.issued_by)
+        });
+        Ok(uncertain_is_none(issuer)?.is_some())
     }
 
     fn issue_credential(&mut self, new: NewCredential, now: WallMs) -> Result<(), StoreError> {
         self.write(
             points::CREDENTIAL,
             points::CREDENTIAL_COMMIT,
+            Of::Swarm(&new.credential.swarm, "session, member or credential"),
             |tx, faults| {
                 issue_in(tx, &new, now).map_err(|e| match e {
                     StoreError::CredentialLimit => StoreError::Exhausted,
@@ -493,6 +776,7 @@ impl CredentialStore for SqliteStore {
         self.write(
             points::CREDENTIAL,
             points::CREDENTIAL_COMMIT,
+            Of::Swarm(swarm, "credential"),
             |tx, faults| {
                 let (filter, key) = match which {
                     Revoke::One(id) => ("credential_id", id.to_string()),
@@ -559,34 +843,39 @@ impl CredentialStore for SqliteStore {
         at: WallMs,
         audit: AuditEvent,
     ) -> Result<bool, StoreError> {
-        self.write(points::CREDENTIAL, points::CREDENTIAL_COMMIT, |tx, _| {
-            let Some(cred) = by_id(tx, id)? else {
-                return Ok(false);
-            };
-            if cred.state != CredentialState::Live || !cred.expired_at(at) {
-                return Ok(false);
-            }
-            tx.execute(
-                "UPDATE credentials SET state = 'expired', state_at = ?2
+        self.write(
+            points::CREDENTIAL,
+            points::CREDENTIAL_COMMIT,
+            Of::Row("credential", CREDENTIAL_SWARM, &id.to_string()),
+            |tx, _| {
+                let Some(cred) = by_id(tx, id)? else {
+                    return Ok(false);
+                };
+                if cred.state != CredentialState::Live || !cred.expired_at(at) {
+                    return Ok(false);
+                }
+                tx.execute(
+                    "UPDATE credentials SET state = 'expired', state_at = ?2
                  WHERE credential_id = ?1 AND state = 'live'",
-                params![id.to_string(), int(at.0)?],
-            )
-            .map_err(|e| sql_err(&e))?;
-            push_audit(
-                tx,
-                AuditCtx {
-                    at,
-                    swarm: Some(&cred.swarm),
-                    delivery: None,
-                },
-                &audit,
-            )?;
-            Ok(true)
-        })
+                    params![id.to_string(), int(at.0)?],
+                )
+                .map_err(|e| sql_err(&e))?;
+                push_audit(
+                    tx,
+                    AuditCtx {
+                        at,
+                        swarm: Some(&cred.swarm),
+                        delivery: None,
+                    },
+                    &audit,
+                )?;
+                Ok(true)
+            },
+        )
     }
 
     fn credentials_expiring(&self, now: WallMs, max: usize) -> Result<Vec<Credential>, StoreError> {
-        self.read(|c| {
+        self.read(Of::All("credential"), |c| {
             // Every Swarm, also one that is no longer served: an expiry only removes power.
             let mut stmt = c
                 .prepare(&format!(
@@ -605,36 +894,41 @@ impl CredentialStore for SqliteStore {
     fn prune_credentials(&mut self, before: WallMs, max: usize) -> Result<usize, StoreError> {
         let max = i64::try_from(max).unwrap_or(i64::MAX);
         let left_out = self.left_out.clone();
-        self.write(points::PRUNE, points::PRUNE_COMMIT, |tx, _| {
-            let old = tx
-                .execute(
-                    concat!(
-                        "DELETE FROM credentials WHERE credential_id IN (
+        self.write(
+            points::PRUNE,
+            points::PRUNE_COMMIT,
+            Of::All("credential"),
+            |tx, _| {
+                let old = tx
+                    .execute(
+                        concat!(
+                            "DELETE FROM credentials WHERE credential_id IN (
                             SELECT credential_id FROM credentials
                             WHERE state <> 'live' AND state_at < ?1 AND ",
-                        served!("swarm_id", "?3"),
-                        " ORDER BY state_at, credential_id LIMIT ?2)"
-                    ),
-                    params![int(before.0)?, max, left_out],
-                )
-                .map_err(|e| sql_err(&e))?;
-            let left = max.saturating_sub(i64::try_from(old).unwrap_or(i64::MAX));
-            let over = tx
-                .execute(
-                    concat!(
-                        "DELETE FROM credentials WHERE credential_id IN (
+                            served!("swarm_id", "?3"),
+                            " ORDER BY state_at, credential_id LIMIT ?2)"
+                        ),
+                        params![int(before.0)?, max, left_out],
+                    )
+                    .map_err(|e| sql_err(&e))?;
+                let left = max.saturating_sub(i64::try_from(old).unwrap_or(i64::MAX));
+                let over = tx
+                    .execute(
+                        concat!(
+                            "DELETE FROM credentials WHERE credential_id IN (
                             SELECT credential_id FROM (
                                 SELECT credential_id, state_at, ROW_NUMBER() OVER (
                                     PARTITION BY swarm_id
                                     ORDER BY state_at DESC, credential_id DESC) AS n
                                 FROM credentials WHERE state <> 'live' AND ",
-                        served!("swarm_id", "?3"),
-                        ") WHERE n > ?1 ORDER BY state_at, credential_id LIMIT ?2)"
-                    ),
-                    params![int(DEAD_PER_SWARM)?, left, left_out],
-                )
-                .map_err(|e| sql_err(&e))?;
-            Ok(old.saturating_add(over))
-        })
+                            served!("swarm_id", "?3"),
+                            ") WHERE n > ?1 ORDER BY state_at, credential_id LIMIT ?2)"
+                        ),
+                        params![int(DEAD_PER_SWARM)?, left, left_out],
+                    )
+                    .map_err(|e| sql_err(&e))?;
+                Ok(old.saturating_add(over))
+            },
+        )
     }
 }

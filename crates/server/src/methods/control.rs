@@ -24,6 +24,7 @@ use super::lifecycle::refused;
 
 use super::Outcome;
 use crate::caller::Caller;
+use crate::damage::{Unreadable, unreadable};
 use crate::service::{Service, Store, invalid, not_found, to_object};
 
 fn random_error(_: swarm_kernel_core::traits::RandomError) -> KernelError {
@@ -202,7 +203,7 @@ impl<S: Store> Service<S> {
             committed_at: now,
         };
         // Every committed policy must be readable (SPEC §7.1, Lead ruling #1441).
-        let (_, size) = policy_get_result(record.clone())?;
+        let (_, size) = policy_get_result(&new_view(&record)?)?;
         if size.saturating_add(super::driver::RESPONSE_OVERHEAD) > self.config.max_frame {
             return Err(invalid(
                 "the policy.get result of this policy would exceed max_frame",
@@ -266,7 +267,7 @@ impl<S: Store> Service<S> {
         };
         // Every committed policy must be readable (SPEC §7.1, Lead ruling #1441): its
         // `policy.get` result, encoded as it will be served, must fit `max_frame`.
-        let (_, size) = policy_get_result(record.clone())?;
+        let (_, size) = policy_get_result(&new_view(&record)?)?;
         if size.saturating_add(super::driver::RESPONSE_OVERHEAD) > self.config.max_frame {
             return Err(invalid(
                 "the policy.get result of this policy would exceed max_frame",
@@ -291,7 +292,8 @@ impl<S: Store> Service<S> {
         self.in_scope(caller, &swarm)?;
         let record = self.store.policy(&swarm)?.ok_or_else(not_found)?;
         let revision = record.revision;
-        let (result, size) = policy_get_result(record)?;
+        let (result, size) =
+            policy_get_result(&self.decoded(&swarm, "policy", policy_view(record))?)?;
         // Only possible after max_frame was lowered by configuration (SPEC §7.1):
         // `internal` with an operational note, as `message.get`.
         if size.saturating_add(super::driver::RESPONSE_OVERHEAD) > self.config.max_frame {
@@ -364,26 +366,28 @@ impl<S: Store> Service<S> {
     }
 }
 
-/// The `policy.get` result for `record` and the length of its encoding.
-fn policy_get_result(record: PolicyRecord) -> Result<(Map<String, Value>, usize), KernelError> {
-    let result = to_object(&policy_view(record)?)?;
+/// The `policy.get` result as an object and the length of its encoding.
+fn policy_get_result(view: &PolicyGetResult) -> Result<(Map<String, Value>, usize), KernelError> {
+    let result = to_object(view)?;
     let size = serde_json::to_vec(&result)
         .map_err(|_| KernelError::Internal)?
         .len();
     Ok((result, size))
 }
 
+/// The `policy.get` result for a policy that is about to be stored.
+fn new_view(record: &PolicyRecord) -> Result<PolicyGetResult, KernelError> {
+    policy_view(record.clone()).map_err(|_| KernelError::Internal)
+}
+
 /// The `policy.get` result for `record`.
-pub(super) fn policy_view(record: PolicyRecord) -> Result<PolicyGetResult, KernelError> {
-    let corrupt = |_| KernelError::CorruptStore;
-    let policy: PolicyWire =
-        serde_json::from_slice(&record.policy).map_err(|_| KernelError::CorruptStore)?;
+pub(super) fn policy_view(record: PolicyRecord) -> Result<PolicyGetResult, Unreadable> {
+    let policy: PolicyWire = serde_json::from_slice(&record.policy).map_err(unreadable)?;
     Ok(PolicyGetResult {
-        revision: Positive::try_from(record.revision).map_err(corrupt)?,
-        digest: Digest::try_from(record.digest).map_err(|_| KernelError::CorruptStore)?,
-        policy_digest: Digest::try_from(record.policy_digest)
-            .map_err(|_| KernelError::CorruptStore)?,
+        revision: Positive::try_from(record.revision).map_err(unreadable)?,
+        digest: Digest::try_from(record.digest).map_err(unreadable)?,
+        policy_digest: Digest::try_from(record.policy_digest).map_err(unreadable)?,
         policy,
-        committed_at_ms: Uint53::try_from(record.committed_at.0).map_err(corrupt)?,
+        committed_at_ms: Uint53::try_from(record.committed_at.0).map_err(unreadable)?,
     })
 }

@@ -22,6 +22,7 @@ use super::page::{PageBudget, encoded_len};
 use crate::caller::Caller;
 use crate::content::{SenderAuth, record};
 use crate::cursor;
+use crate::damage::Unreadable;
 use crate::members::Members;
 use crate::service::{Live, Service, Store, audit, holder_traits, not_found, to_object};
 
@@ -90,14 +91,14 @@ impl OwnCredential {
 }
 
 /// The stored message as `message.inbox` lists it.
-fn inbox_item(m: &StoredMessage) -> Result<InboxItem, KernelError> {
+fn inbox_item(m: &StoredMessage) -> Result<InboxItem, Unreadable> {
     let (message, content) = record(m)?;
     let delivery_state = match m.delivery.status.state {
         DeliveryState::Queued => InboxState::Queued,
         DeliveryState::Dispatching => InboxState::Dispatching,
         DeliveryState::HandedOff => InboxState::HandedOff,
         DeliveryState::Uncertain => InboxState::Uncertain,
-        _ => return Err(KernelError::Internal),
+        _ => return Err(Unreadable),
     };
     let credential = match content.sender_auth()? {
         SenderAuth::Driver(_) => None,

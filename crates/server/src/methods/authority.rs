@@ -22,7 +22,7 @@ use swarm_kernel_core::traits::{
 };
 use swarm_kernel_proto::authority::{
     AuthorityRecordWire, DriverAttachParams, DriverAttachResult, HandbackRefWire,
-    OperationLookupParams, OperationLookupResult, RegistrationWire, StoredMismatch, SwarmListEntry,
+    OperationLookupParams, OperationLookupResult, RegistrationWire, SwarmListEntry,
     SwarmListParams, SwarmListResult, SwarmModeGetParams, SwarmModeGetResult, TransitionView,
 };
 use swarm_kernel_proto::envelope::{Method, Named, Params};
@@ -30,6 +30,7 @@ use swarm_kernel_proto::handshake::Version;
 use swarm_kernel_proto::text::{Digest, Str, Uint53};
 
 use super::Outcome;
+use super::intents::session_kind;
 use super::page::{PageBudget, encoded_len};
 use crate::caller::{Caller, ConnectionId};
 use crate::damage::only_removes_power;
@@ -97,12 +98,8 @@ fn refused(reason: Reason) -> KernelError {
     KernelError::Refused(reason)
 }
 
-fn stored(_: StoredMismatch) -> KernelError {
-    KernelError::CorruptStore
-}
-
 fn uint(value: u64) -> Result<Uint53, KernelError> {
-    Uint53::try_from(value).map_err(|_| KernelError::CorruptStore)
+    Uint53::try_from(value).map_err(|_| KernelError::Internal)
 }
 
 /// The methods of the Paseo migration extension (SPEC §15.12), under their 0.3
@@ -213,7 +210,7 @@ fn is_attached_only(caller: &Caller, params: &Params) -> bool {
 }
 
 /// How a Driver may act on one Swarm's deliveries and sessions.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum DriverAccess {
     /// 0.1/0.2 rules: a never-switched `native` Swarm.
     Native,
@@ -223,10 +220,10 @@ pub(crate) enum DriverAccess {
     Refused(DriverRefusal),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum DriverRefusal {
     /// The record could not be read: fail closed.
-    Corrupt,
+    Unread(KernelError),
     Error(Reason),
     /// A lower session on a `kernel` or managed `native` Swarm.
     Forbidden,
@@ -235,7 +232,7 @@ pub(crate) enum DriverRefusal {
 impl DriverRefusal {
     pub fn error(self) -> KernelError {
         match self {
-            DriverRefusal::Corrupt => KernelError::CorruptStore,
+            DriverRefusal::Unread(e) => e,
             DriverRefusal::Error(r) => refused(r),
             DriverRefusal::Forbidden => KernelError::Forbidden,
         }
@@ -248,7 +245,7 @@ impl<S: Store> Service<S> {
     pub(crate) fn authority_of(&self, swarm: &SwarmId) -> Result<AuthorityRecord, KernelError> {
         self.store
             .authority(swarm)?
-            .ok_or(KernelError::CorruptStore)
+            .ok_or_else(|| self.missing("authority"))
     }
 
     /// `not_attached` or `attachment_revoked` unless `caller`'s connection holds its
@@ -287,9 +284,9 @@ impl<S: Store> Service<S> {
         swarm: &SwarmId,
         _lease_only: bool,
     ) -> DriverAccess {
-        let record = match self.store.authority(swarm) {
-            Ok(Some(r)) => r,
-            _ => return DriverAccess::Refused(DriverRefusal::Corrupt),
+        let record = match self.authority_of(swarm) {
+            Ok(r) => r,
+            Err(e) => return DriverAccess::Refused(DriverRefusal::Unread(e)),
         };
         let managed = record.is_managed_native();
         if caller.version < Version::V0_3 {
@@ -308,7 +305,7 @@ impl<S: Store> Service<S> {
         match self.check_attached(caller, &record) {
             Ok(epoch) => DriverAccess::Attached(epoch),
             Err(KernelError::Refused(r)) => DriverAccess::Refused(DriverRefusal::Error(r)),
-            Err(_) => DriverAccess::Refused(DriverRefusal::Corrupt),
+            Err(e) => DriverAccess::Refused(DriverRefusal::Unread(e)),
         }
     }
 
@@ -338,8 +335,9 @@ impl<S: Store> Service<S> {
         else {
             return false;
         };
-        !serde_json::from_slice::<swarm_kernel_proto::wire::DriverBinding>(&session.binding)
-            .is_ok_and(|b| a.kinds.contains(&b.kind))
+        !self
+            .decoded(swarm, "session", session_kind(session))
+            .is_ok_and(|kind| a.kinds.contains(&kind))
     }
 
     /// Whether a lease or intent lease recorded as issued to `(principal,
@@ -485,7 +483,7 @@ impl<S: Store> Service<S> {
         }
         let record = match self.authority_of(&swarm) {
             // A credential dies without the authority record (SPEC §15.11).
-            Err(KernelError::CorruptStore)
+            Err(KernelError::CorruptStore(_))
                 if matches!(params, Params::SessionCredentialRevoke(_)) =>
             {
                 return Ok(());
@@ -721,10 +719,10 @@ impl<S: Store> Service<S> {
         let last_transition = self
             .store
             .last_transition(swarm)?
-            .map(|t| TransitionView::from_core(&t).map_err(stored))
+            .map(|t| self.decoded(swarm, "transition", TransitionView::from_core(&t)))
             .transpose()?;
         Ok(SwarmModeGetResult {
-            record: AuthorityRecordWire::from_core(&record).map_err(stored)?,
+            record: self.decoded(swarm, "authority", AuthorityRecordWire::from_core(&record))?,
             policy_revision: uint(policy_revision)?,
             lineage_revision: uint(record.lineage_revision)?,
             last_transition,
@@ -744,20 +742,18 @@ impl<S: Store> Service<S> {
             return Ok(None);
         }
         for id in self.store.handbacks_of(swarm)? {
-            let (revisions, meta) = self.handback_place(&id).map_err(|e| match e {
-                KernelError::NotFound => KernelError::CorruptStore,
-                e => e,
-            })?;
+            let (revisions, meta) = self
+                .handback_place(swarm, &id)?
+                .ok_or_else(|| self.missing("handback"))?;
             if revisions.mode_revision.after.get() == record.mode_revision {
-                let digest =
-                    Digest::try_from(meta.digest).map_err(|_| KernelError::CorruptStore)?;
+                let digest = self.decoded(swarm, "handback", Digest::try_from(meta.digest))?;
                 return Ok(Some(HandbackRefWire {
                     handback_id: Str(id),
                     handback_digest: digest,
                 }));
             }
         }
-        Err(KernelError::CorruptStore)
+        Err(self.missing("handback"))
     }
 
     fn list_entry(
@@ -770,12 +766,14 @@ impl<S: Store> Service<S> {
             swarm_id: Str(s.swarm_id),
             project_id: Str(s.project_id),
             team_id: Str(s.team_id.clone()),
-            registration: r
-                .registration
-                .as_ref()
-                .map(RegistrationWire::from_core)
-                .transpose()
-                .map_err(stored)?,
+            registration: self.decoded(
+                &s.swarm_id,
+                "authority",
+                r.registration
+                    .as_ref()
+                    .map(RegistrationWire::from_core)
+                    .transpose(),
+            )?,
             registration_revision: uint(r.registration_revision)?,
             registered_at_ms: uint(r.registered_at.0)?,
             authority: Str(r.authority),
@@ -811,7 +809,7 @@ impl<S: Store> Service<S> {
         let left_out =
             |s: &SwarmId| self.is_damaged(s) || (unnamed(&met, "swarm") && !scoped.contains(s));
         if unnamed(&met, "grant") || granted.iter().chain(&caller.scopes).any(left_out) {
-            return Err(KernelError::CorruptStore);
+            return Err(self.already_met());
         }
         for swarm in scoped {
             let Some(s) = self.store.swarm(&swarm)? else {
@@ -883,10 +881,7 @@ impl<S: Store> Service<S> {
         let Some(digest) = op.request_digest else {
             return Err(refused(Reason::OperationConflict));
         };
-        let result = match serde_json::from_slice(&op.result) {
-            Ok(serde_json::Value::Object(map)) => map,
-            _ => return Err(KernelError::CorruptStore),
-        };
+        let result = self.stored_answer(&op.result)?;
         let out = OperationLookupResult::Committed {
             params_digest: Digest::sha256(&digest),
             result,

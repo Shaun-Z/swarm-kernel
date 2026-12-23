@@ -11,6 +11,8 @@ use swarm_kernel_proto::wire::{
     Tag,
 };
 
+use crate::damage::{Unreadable, unreadable};
+
 /// Who vouched for a message's sender (SPEC §15.3): the driver that attested the
 /// `from` session, or the sender's own session credential.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -72,11 +74,11 @@ impl StoredContent {
 
     /// Who vouched for the sender. Content that names both, neither, or the one its
     /// `sender_auth` does not say is an integrity failure.
-    pub fn sender_auth(&self) -> Result<SenderAuth, KernelError> {
+    pub fn sender_auth(&self) -> Result<SenderAuth, Unreadable> {
         match (self.sender_auth, &self.attested_by, &self.credential_id) {
             (None | Some(AuthKind::Driver), Some(d), None) => Ok(SenderAuth::Driver(d.0)),
             (Some(AuthKind::Session), None, Some(c)) => Ok(SenderAuth::Session(c.0)),
-            _ => Err(KernelError::CorruptStore),
+            _ => Err(Unreadable),
         }
     }
 
@@ -85,23 +87,23 @@ impl StoredContent {
     }
 
     /// Stored content that does not parse is an integrity failure.
-    pub fn decode(bytes: &[u8]) -> Result<Self, KernelError> {
-        let content: Self = serde_json::from_slice(bytes).map_err(|_| KernelError::CorruptStore)?;
+    pub fn decode(bytes: &[u8]) -> Result<Self, Unreadable> {
+        let content: Self = serde_json::from_slice(bytes).map_err(unreadable)?;
         content.sender_auth()?;
         Ok(content)
     }
 }
 
-fn id_wire(m: &StoredMessage) -> Result<MessageIdWire, KernelError> {
-    MessageIdWire::from_core(m.delivery.message_id).ok_or(KernelError::CorruptStore)
+fn id_wire(m: &StoredMessage) -> Result<MessageIdWire, Unreadable> {
+    MessageIdWire::from_core(m.delivery.message_id).ok_or(Unreadable)
 }
 
-fn uint53(value: u64) -> Result<Uint53, KernelError> {
-    Uint53::try_from(value).map_err(|_| KernelError::CorruptStore)
+fn uint53(value: u64) -> Result<Uint53, Unreadable> {
+    Uint53::try_from(value).map_err(unreadable)
 }
 
 /// The wire record of a stored message, with its delivery as stored.
-pub fn record(m: &StoredMessage) -> Result<(MessageRecord, StoredContent), KernelError> {
+pub fn record(m: &StoredMessage) -> Result<(MessageRecord, StoredContent), Unreadable> {
     let c = StoredContent::decode(&m.content)?;
     let d = &m.delivery;
     let record = MessageRecord {
@@ -145,7 +147,7 @@ mod tests {
     const DRIVER: &str = "drv_0123456789ABCDEFGHJKMNPQRS";
     const CREDENTIAL: &str = "cred_0123456789ABCDEFGHJKMNPQRS";
 
-    fn decode(extra: serde_json::Value) -> Result<SenderAuth, KernelError> {
+    fn decode(extra: serde_json::Value) -> Result<SenderAuth, Unreadable> {
         let mut v = serde_json::json!({"thread_id": "t", "summary": "s", "body": "b"});
         for (k, x) in extra.as_object().unwrap() {
             v.as_object_mut().unwrap().insert(k.clone(), x.clone());
@@ -175,7 +177,7 @@ mod tests {
             serde_json::json!({"sender_auth": "session"}),
             serde_json::json!({"sender_auth": "operator", "attested_by": DRIVER}),
         ] {
-            assert_eq!(decode(bad.clone()), Err(KernelError::CorruptStore), "{bad}");
+            assert_eq!(decode(bad.clone()), Err(Unreadable), "{bad}");
         }
     }
 }

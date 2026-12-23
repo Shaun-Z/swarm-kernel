@@ -494,7 +494,7 @@ mod tests {
             pragmas["user_version"],
             format!("Integer({SCHEMA_VERSION})")
         );
-        assert_eq!(SCHEMA_VERSION, 18);
+        assert_eq!(SCHEMA_VERSION, 19);
         use swarm_kernel_core::traits::{ControlStore, OutboxStore, PrincipalRef, PrincipalStore};
         assert!(store.swarm(&SWARM.parse().unwrap()).unwrap().is_some());
         assert!(store.delivery(&D1.parse().unwrap()).unwrap().is_some());
@@ -1676,11 +1676,11 @@ mod tests {
         check_invariants(&path, None);
     }
 
-    /// A v8 database migrates to v9: lineage rows keep their explicit grants, the
-    /// rebuilt table accepts NULL grants (default rules, #1393 B) and the switch
-    /// settlement table starts empty.
+    /// A v8 database is upgraded: lineage rows keep their explicit grants, the switch
+    /// settlement table starts empty, and a row without a list (default rules, #1393 B)
+    /// says so with the word `null`. A missing value is refused (V19, N1).
     #[test]
-    fn a_v8_database_migrates_to_v9_with_nullable_lineage_grants() {
+    fn a_v8_database_keeps_its_grants_and_can_store_that_there_are_none() {
         use swarm_kernel_core::lineage::LineageState;
         let dir = temp_store_dir().unwrap();
         let _guard = DirGuard(dir.clone());
@@ -1710,12 +1710,16 @@ mod tests {
         assert_eq!(lineage[0].state, LineageState::Admitted);
         drop(store);
         let c = Connection::open(&path).unwrap();
-        c.execute_batch(&format!(
-            "INSERT INTO lineage (swarm_id, member_id, generation, parent_member_id, provider,
-               grants, depth, state, origin_node, admitted_at)
-             VALUES ('{SWARM}', 'imported', 1, 'lead', 'codex', NULL, 1, 'admitted', '{NODE}', {NOW});"
-        ))
-        .unwrap();
+        let insert = |grants: &str| {
+            c.execute_batch(&format!(
+                "INSERT INTO lineage (swarm_id, member_id, generation, parent_member_id, provider,
+                   grants, depth, state, origin_node, admitted_at)
+                 VALUES ('{SWARM}', 'imported', 1, 'lead', 'codex', {grants}, 1, 'admitted',
+                   '{NODE}', {NOW});"
+            ))
+        };
+        insert("NULL").unwrap_err();
+        insert("CAST('null' AS BLOB)").unwrap();
         let settlements: i64 = c
             .query_row("SELECT COUNT(*) FROM switch_settlements", [], |r| r.get(0))
             .unwrap();
@@ -2174,7 +2178,7 @@ mod tests {
             (D1, "exposed = 0, state = 'consumed', terminal_at = 5"),
         ] {
             set(id, damage).unwrap();
-            assert_eq!(read(id).err(), Some(StoreError::Corrupt), "{damage}");
+            assert_eq!(read(id).err(), Some(StoreError::corrupt()), "{damage}");
         }
         set(D1, "exposed = 1").unwrap();
         assert!(read(D1).unwrap().is_some());
@@ -2542,7 +2546,7 @@ mod tests {
             ),
         ] {
             set(damage);
-            assert_eq!(read_intent(), Err(StoreError::Corrupt), "{damage}");
+            assert_eq!(read_intent(), Err(StoreError::corrupt()), "{damage}");
             set(repair);
             assert_eq!(read_intent(), Ok(true), "{repair}");
         }
@@ -2550,7 +2554,7 @@ mod tests {
             set(&format!("UPDATE driver_attachments SET kinds = '{kinds}'"));
             assert_eq!(
                 read_attachment(),
-                Err(StoreError::Corrupt),
+                Err(StoreError::corrupt()),
                 "kinds {kinds:?}"
             );
         }
@@ -2749,7 +2753,7 @@ mod tests {
             c.execute_batch(&sql).unwrap();
             assert_eq!(
                 fresh().authority(&id).err(),
-                Some(StoreError::Corrupt),
+                Some(StoreError::corrupt()),
                 "{sql}"
             );
             c.execute_batch(
@@ -2822,7 +2826,7 @@ mod tests {
             format!(
                 "INSERT INTO credentials (credential_id, swarm_id, member, session_id, epoch,
                      ceiling, issued_by, issued_at, expires_at, token_hash, state, state_at)
-                 VALUES ('{id}', '{SWARM}', 'alice', '{S1}', {epoch}, NULL, '{issued_by}',
+                 VALUES ('{id}', '{SWARM}', 'alice', '{S1}', {epoch}, x'6E756C6C', '{issued_by}',
                      1000, {expires}, {hash}, '{state}', {state_at})"
             )
         };
@@ -2863,7 +2867,7 @@ mod tests {
             "UPDATE credentials SET issued_by = '{C2}' WHERE credential_id = '{C1}'"
         ))
         .unwrap();
-        assert_eq!(fresh().credential(&c1).err(), Some(StoreError::Corrupt));
+        assert_eq!(fresh().credential(&c1).err(), Some(StoreError::corrupt()));
         c.execute_batch(&format!("UPDATE credentials SET issued_by = '{OP}'"))
             .unwrap();
 
@@ -2883,7 +2887,7 @@ mod tests {
             .unwrap();
             assert_eq!(
                 fresh().session(&s2).err(),
-                Some(StoreError::Corrupt),
+                Some(StoreError::corrupt()),
                 "{owner} {binding}"
             );
             c.execute_batch(&format!("DELETE FROM sessions WHERE session_id = '{S2}'"))
@@ -2987,7 +2991,7 @@ mod tests {
         let store = SqliteStore::open(&dir, Arc::new(NoFaults)).unwrap();
         assert_eq!(
             store.current_session(&swarm, &alice).err(),
-            Some(StoreError::Corrupt)
+            Some(StoreError::corrupt())
         );
     }
 
@@ -3012,7 +3016,7 @@ mod tests {
                 "INSERT INTO intents (intent_id, swarm_id, seq, kind, member_id, generation,
                      origin, launch_digest, prompt_digest, depends_on, replay_key, state,
                      lease_epoch, outcome_unknown, issued_at, expires_at, exempt, binding_kind)
-                 VALUES ('{id}', '{SWARM}', {seq}, 'create', 'alice', 0, 'apply',
+                 VALUES ('{id}', '{SWARM}', {seq}, 'create', 'alice', NULL, 'apply',
                      zeroblob(32), zeroblob(32), '', 'rk{seq}', 'pending', 0, 0, {NOW},
                      {expires_at}, 0, {kind});"
             )
@@ -3097,7 +3101,7 @@ mod tests {
         let store = SqliteStore::open(&dir, Arc::new(NoFaults)).unwrap();
         assert_eq!(
             store.intent(&I2.parse().unwrap()).err(),
-            Some(StoreError::Corrupt)
+            Some(StoreError::corrupt())
         );
     }
 
@@ -3149,7 +3153,7 @@ mod tests {
             put(&bad);
             assert_eq!(
                 store.availability(&swarm, &member).err(),
-                Some(StoreError::Corrupt),
+                Some(StoreError::corrupt()),
                 "{bad}"
             );
             assert!(store.availabilities(&swarm).is_err(), "{bad}");
@@ -3246,7 +3250,7 @@ mod tests {
             set(state, epoch, open, holder);
             assert_eq!(
                 h.service.store().delivery(&id).err(),
-                Some(StoreError::Corrupt),
+                Some(StoreError::corrupt()),
                 "{state} {epoch} {open} {holder}"
             );
         }
@@ -3276,7 +3280,7 @@ mod tests {
             if reads {
                 assert!(read.unwrap().unwrap().domain.stranded, "{state}");
             } else {
-                assert_eq!(read.err(), Some(StoreError::Corrupt), "{state}");
+                assert_eq!(read.err(), Some(StoreError::corrupt()), "{state}");
             }
         }
     }
@@ -3321,7 +3325,7 @@ mod tests {
             let read = h.service.store().delivery(&id);
             assert_eq!(
                 read.err(),
-                Some(StoreError::Corrupt),
+                Some(StoreError::corrupt()),
                 "{expires} {remaining}"
             );
         }

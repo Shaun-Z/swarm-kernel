@@ -13,7 +13,9 @@ mod tests {
     use swarm_kernel_core::credential::{Credential, CredentialState, NewCredential};
     use swarm_kernel_core::delivery::DeliveryState;
     use swarm_kernel_core::ids::{CredentialId, OperatorId};
-    use swarm_kernel_core::lineage::{IntentKind, IntentState, SettlementReason};
+    use swarm_kernel_core::lineage::{
+        IntentKind, IntentState, LifecycleWrite, LineageMember, LineageState, SettlementReason,
+    };
     use swarm_kernel_core::operator::{Grant, GrantId, GrantKind};
     use swarm_kernel_core::traits::{
         AuditEvent, NoFaults, PrincipalRef, SessionRecord, StoreError, WallMs,
@@ -261,9 +263,33 @@ mod tests {
     }
 
     /// 1,024 live credentials: one for alice's session, the others for sessions of
-    /// members that no policy names.
+    /// generated members.
     fn fill<S: FixtureStore>(h: &mut Harness<S>) {
+        let (swarm, node) = (h.swarm, h.node);
         let store = h.service.store_mut();
+        let record = store.authority(&swarm).expect("read").expect("authority");
+        let mut w = LifecycleWrite::new(swarm, WallMs(NOW), record.lineage_revision);
+        w.raise_lineage().expect("revision");
+        for n in 0..256 {
+            w.lineage.push(LineageMember {
+                swarm,
+                member_id: format!("m{n}").parse().expect("member"),
+                generation: 1,
+                parent: "lead".parse().expect("member"),
+                pool: "codex".parse().expect("pool"),
+                grants_json: None,
+                depth: 1,
+                state: LineageState::Active,
+                origin_node: node,
+                admitted_at: WallMs(NOW),
+                activated_at: Some(WallMs(NOW)),
+                activated_epoch: Some(1),
+                terminated_at: None,
+                terminated_reason: None,
+                terminated_by: None,
+            });
+        }
+        store.commit_lifecycle(w).expect("members");
         let model = SessionRecord {
             owner: SessionOwner::Driver(DRV.parse().expect("driver")),
             ..store

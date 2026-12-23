@@ -26,6 +26,7 @@ use swarm_kernel_proto::wire::{DriverBinding, SessionRef};
 
 use super::Outcome;
 use super::authority::Attachment;
+use super::intents::session_kind;
 use crate::caller::Caller;
 use crate::cursor;
 use crate::members::Members;
@@ -425,8 +426,7 @@ impl<S: Store> Service<S> {
             .next()
             .is_some();
         let mut result = SwarmStatusResult {
-            record: AuthorityRecordWire::from_core(&record)
-                .map_err(|_| KernelError::CorruptStore)?,
+            record: self.decoded(&swarm, "authority", AuthorityRecordWire::from_core(&record))?,
             policy_revision: uint(policy_revision)?,
             lineage_revision: uint(record.lineage_revision)?,
             providers,
@@ -530,7 +530,7 @@ impl<S: Store> Service<S> {
                     LineageState::Terminated => MemberStatusState::Terminated,
                 };
                 let generation =
-                    Positive::try_from(m.generation).map_err(|_| KernelError::CorruptStore)?;
+                    self.decoded(swarm, "lineage member", Positive::try_from(m.generation))?;
                 (MemberOrigin::Generated, state, Some(generation))
             }
         };
@@ -589,9 +589,7 @@ impl<S: Store> Service<S> {
             if !members.owns(&s) {
                 continue;
             }
-            let kind = serde_json::from_slice::<DriverBinding>(&s.binding)
-                .map_err(|_| KernelError::CorruptStore)?
-                .kind;
+            let kind = self.decoded(swarm, "session", session_kind(&s))?;
             let owner_attached = s
                 .owner
                 .driver()
@@ -650,7 +648,7 @@ impl<S: Store> Service<S> {
                 continue;
             }
             let b: DriverBinding =
-                serde_json::from_slice(&s.binding).map_err(|_| KernelError::CorruptStore)?;
+                self.decoded(swarm, "session", serde_json::from_slice(&s.binding))?;
             if let Some((_, _, other)) = seen.iter().find(|(d, x, _)| *d == s.owner && *x == b) {
                 return Ok(Some((other.clone(), id)));
             }

@@ -17,14 +17,14 @@ use swarm_kernel_core::lineage::LifecycleWrite;
 use swarm_kernel_core::traits::{DeliveryRecord, SessionRecord, TransitionWrite, WallMs};
 use swarm_kernel_proto::wire::DriverBinding;
 
+use crate::damage::{Unreadable, unreadable};
 use crate::event::Event;
 use crate::service::{Service, Store, audit, holder_traits};
 
 /// The deduplication domain a lease to `session` records: its owner and binding.
 /// `None` for a pull-only session, which nothing leases.
-pub(crate) fn session_domain(session: &SessionRecord) -> Result<Option<DedupDomain>, KernelError> {
-    let binding: DriverBinding =
-        serde_json::from_slice(&session.binding).map_err(|_| KernelError::CorruptStore)?;
+pub(crate) fn session_domain(session: &SessionRecord) -> Result<Option<DedupDomain>, Unreadable> {
+    let binding: DriverBinding = serde_json::from_slice(&session.binding).map_err(unreadable)?;
     let binding: Binding = binding.to_core();
     Ok(DedupDomain::of_session(&session.owner, &binding))
 }
@@ -114,7 +114,10 @@ impl<S: Store> Service<S> {
             after.insert(e.member.clone(), None);
         }
         if let Some(s) = write.session.as_ref().filter(|s| s.swarm == write.swarm) {
-            after.insert(s.member.clone(), session_domain(s)?);
+            after.insert(
+                s.member.clone(),
+                session_domain(s).map_err(|_| KernelError::Internal)?,
+            );
         }
         if after.is_empty() {
             return Ok(Vec::new());
@@ -197,7 +200,7 @@ impl<S: Store> Service<S> {
         });
         self.store
             .delivery(&d.delivery_id)?
-            .ok_or(KernelError::CorruptStore)
+            .ok_or_else(|| self.missing("delivery"))
     }
 
     /// `message.state` events for the deliveries a committed change stranded or

@@ -55,7 +55,7 @@ pub(super) fn recipient_availability(
     let left = r.wait_left(now).map(Uint53::try_from);
     Ok(Some(RecipientAvailability {
         state: Str(r.state),
-        retry_after_ms: left.transpose().map_err(|_| KernelError::CorruptStore)?,
+        retry_after_ms: left.transpose().map_err(|_| KernelError::Internal)?,
     }))
 }
 
@@ -275,7 +275,7 @@ impl<S: Store> Service<S> {
         let admitted_at = self
             .store
             .admitted_at(&d.message_id)?
-            .ok_or(KernelError::CorruptStore)?;
+            .ok_or_else(|| self.missing("message"))?;
         Ok(d.deadline().held(admitted_at, self.wall_now()))
     }
 
@@ -378,7 +378,7 @@ impl<S: Store> Service<S> {
         let mut closed = Vec::new();
         for w in writes.iter().filter(|w| ends_probe(w.next.state)) {
             let d = self.store.delivery(&w.delivery_id)?;
-            let d = d.ok_or(KernelError::CorruptStore)?;
+            let d = d.ok_or_else(|| self.missing("delivery"))?;
             let record = self.store.availability(&d.message_id.swarm, &d.recipient)?;
             if let Some(r) = record.filter(|r| r.probe == Some(w.delivery_id)) {
                 closed.push(probe_closed(r, self.wall_now()));
@@ -400,7 +400,7 @@ impl<S: Store> Service<S> {
             let r = match self.store.availability(swarm, member) {
                 Ok(Some(r)) => r,
                 // Damage of one Swarm fails no entry of another.
-                Ok(None) | Err(StoreError::Corrupt) => continue,
+                Ok(None) | Err(StoreError::Corrupt(_)) => continue,
                 Err(e) => return Err(e.into()),
             };
             let Some(probe) = r.probe else {
@@ -411,7 +411,7 @@ impl<S: Store> Service<S> {
                 // A retention pass may have removed a delivery handed off long ago.
                 None => match self.store.delivery(&probe) {
                     Ok(d) => d.is_some_and(|d| d.status.state == DeliveryState::Dispatching),
-                    Err(StoreError::Corrupt) => continue,
+                    Err(StoreError::Corrupt(_)) => continue,
                     Err(e) => return Err(e.into()),
                 },
             };
@@ -509,6 +509,9 @@ impl<S: Store> Service<S> {
     /// What a kernel does once before it serves its first request, for no caller; a second
     /// call does nothing. It is not part of [`Service::new`], because the offline commands
     /// open the ledger read-only. Damage it meets marks its Swarm.
+    ///
+    /// A kernel calls it before it announces itself, so that its log names the damage
+    /// first; the transport calls it for whoever did not.
     ///
     /// # Errors
     /// A comparison that nothing repeats later could not run. The kernel must not serve:

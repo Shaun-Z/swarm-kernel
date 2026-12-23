@@ -737,10 +737,8 @@ impl<S: Store> Service<S> {
     pub(crate) fn in_scope(&self, caller: &Caller, swarm: &SwarmId) -> Result<(), KernelError> {
         if !self.is_granted(caller, swarm)? || self.store.swarm(swarm)?.is_none() {
             Err(not_found())
-        } else if self.is_damaged(swarm) {
-            Err(KernelError::CorruptStore)
         } else {
-            Ok(())
+            self.served(swarm)
         }
     }
 
@@ -761,7 +759,7 @@ impl<S: Store> Service<S> {
         }
         match self.store.swarm(swarm) {
             // An unreadable record still says that the Swarm exists.
-            Ok(Some(_)) | Err(StoreError::Corrupt) => Ok(()),
+            Ok(Some(_)) | Err(StoreError::Corrupt(_)) => Ok(()),
             Ok(None) => Err(not_found()),
             Err(e) => Err(e.into()),
         }
@@ -845,14 +843,18 @@ impl<S: Store> Service<S> {
     ) -> Result<Option<Map<String, Value>>, KernelError> {
         match self.store.operation(key)? {
             None => Ok(None),
-            Some(op) if op.params_digest == *digest => {
-                match serde_json::from_slice::<Value>(&op.result) {
-                    Ok(Value::Object(map)) => Ok(Some(map)),
-                    _ => Err(KernelError::CorruptStore),
-                }
-            }
+            Some(op) if op.params_digest == *digest => self.stored_answer(&op.result).map(Some),
             // Used with other params (SPEC §7.1).
             Some(_) => Err(KernelError::Refused(Reason::OperationConflict)),
+        }
+    }
+
+    /// The stored answer to an operation. Every operation answers with something, so an
+    /// empty one is damage.
+    pub(crate) fn stored_answer(&self, result: &[u8]) -> Result<Map<String, Value>, KernelError> {
+        match serde_json::from_slice(result) {
+            Ok(Value::Object(map)) if !map.is_empty() => Ok(map),
+            _ => Err(self.damaged_unnamed("operation")),
         }
     }
 
@@ -1130,12 +1132,16 @@ impl<S: Store> Service<S> {
         let message = self
             .store
             .message(&delivery.message_id)?
-            .ok_or(KernelError::CorruptStore)?;
+            .ok_or_else(|| self.missing("message"))?;
         let content = StoredContent::decode(&message.content);
         let content = self.decoded(&delivery.message_id.swarm, "message", content)?;
         Ok(Event::MessageState {
             swarm: delivery.message_id.swarm,
-            driver: match content.sender_auth()? {
+            driver: match self.decoded(
+                &delivery.message_id.swarm,
+                "message",
+                content.sender_auth(),
+            )? {
                 SenderAuth::Driver(d) => Some(d),
                 SenderAuth::Session(_) => None,
             },
@@ -1166,7 +1172,7 @@ impl<S: Store> Service<S> {
             .store
             .delivery(&w.delivery_id)
             .map_err(KernelError::from)
-            .and_then(|r| r.ok_or(KernelError::CorruptStore));
+            .and_then(|r| r.ok_or_else(|| self.missing("delivery")));
         let record = match record {
             Ok(record) => record,
             Err(e) => {
@@ -1253,7 +1259,7 @@ impl<S: Store> Service<S> {
     /// next tick, except when the stored row is damaged: that read fails on every
     /// tick, so the log says it once and the Driver's own polling remains.
     fn missed(&mut self, wake: Wake, e: &KernelError) {
-        if matches!(e, KernelError::CorruptStore) {
+        if matches!(e, KernelError::CorruptStore(_)) {
             self.notes
                 .push(format!("no delivery.available for {wake} ({})", e.code()));
         } else {
@@ -1436,7 +1442,7 @@ impl<S: Store> Service<S> {
                 }
                 // Spent as well: nothing settles a delivery of a Swarm that is not
                 // served, and a restart gives the lease its grace period.
-                Err(KernelError::CorruptStore) => {
+                Err(KernelError::CorruptStore(_)) => {
                     self.contain_damage();
                     true
                 }

@@ -320,7 +320,7 @@ pub enum KernelError {
     #[error("the lease epoch is not current")]
     StaleLease,
     #[error("stored data failed an integrity check; the operation was refused")]
-    CorruptStore,
+    CorruptStore(Recorded),
     #[error("internal error")]
     Internal,
     /// A refusal under a rule of protocol 0.3 with its closed reason (SPEC §14.13):
@@ -349,7 +349,19 @@ fn refusal_message(reason: Reason) -> String {
     }
 }
 
+/// Shows that somebody decided whose the damage is. It can only be made by
+/// [`KernelError::corrupt_store`], which production code of the other crates may not
+/// call (`clippy.toml`): `server` makes it in its `damage` module alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Recorded(());
+
 impl KernelError {
+    /// `corrupt_store`. Only for the module of `server` that records damage, and for
+    /// tests.
+    pub const fn corrupt_store() -> Self {
+        KernelError::CorruptStore(Recorded(()))
+    }
+
     pub const fn code(&self) -> ErrorCode {
         match self {
             KernelError::Protocol(_) => ErrorCode::ProtocolError,
@@ -362,7 +374,7 @@ impl KernelError {
             KernelError::Conflict(_) => ErrorCode::Conflict,
             KernelError::Busy { .. } => ErrorCode::Busy,
             KernelError::StaleLease => ErrorCode::StaleLease,
-            KernelError::CorruptStore => ErrorCode::CorruptStore,
+            KernelError::CorruptStore(_) => ErrorCode::CorruptStore,
             KernelError::Internal => ErrorCode::Internal,
             KernelError::Refused(reason) => reason.code(),
             KernelError::SpawnRefused { .. } => Reason::SpawnRefused.code(),
@@ -375,7 +387,8 @@ impl From<crate::traits::StoreError> for KernelError {
     fn from(error: crate::traits::StoreError) -> Self {
         use crate::traits::StoreError;
         match error {
-            StoreError::Corrupt => KernelError::CorruptStore,
+            // The store has recorded it ([`StoreError::corrupt`]).
+            StoreError::Corrupt(_) => KernelError::CorruptStore(Recorded(())),
             StoreError::Conflict => KernelError::Conflict("the stored state changed"),
             StoreError::Revoked => KernelError::Unauthenticated,
             StoreError::NotLive => KernelError::Refused(Reason::NotLive),

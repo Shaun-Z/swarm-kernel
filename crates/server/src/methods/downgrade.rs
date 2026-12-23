@@ -11,7 +11,6 @@
 //! recorded; nothing is handed to the native path by the kernel.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::convert::Infallible;
 
 use swarm_kernel_core::authority::{
     Authority, AuthorityRecord, HandbackConsume, HandbackConsumption, HandbackMeta,
@@ -46,10 +45,11 @@ use swarm_kernel_proto::text::{Cursor, Digest, Str, Uint53};
 use swarm_kernel_proto::wire::{MessageIdWire, PolicyWire, SessionRef, StateWire};
 
 use super::Outcome;
-use super::lifecycle::{grants_wire, positive};
+use super::lifecycle::{grants_wire, stored_positive, stored_uint};
 use super::page::PageBudget;
 use crate::caller::Caller;
 use crate::cursor;
+use crate::damage::{Unreadable, unreadable};
 use crate::service::{Service, Store, audit, invalid, not_found, to_object};
 
 /// The most items a `to: native` manifest may hold: the open deliveries (at most the
@@ -143,28 +143,36 @@ pub(super) fn count_of(items: &[Vec<u8>]) -> Result<u64, KernelError> {
 
 const NUMBER: &str = "last_origin_seq";
 
-fn header_object(bytes: &[u8]) -> Result<serde_json::Map<String, serde_json::Value>, KernelError> {
-    serde_json::from_slice(bytes).map_err(|_| KernelError::CorruptStore)
+fn header_object(bytes: &[u8]) -> Result<serde_json::Map<String, serde_json::Value>, Unreadable> {
+    serde_json::from_slice(bytes).map_err(unreadable)
 }
 
 fn header_from(
     object: serde_json::Map<String, serde_json::Value>,
-) -> Result<HandbackHeaderWire, KernelError> {
-    serde_json::from_value(object.into()).map_err(|_| KernelError::CorruptStore)
+) -> Result<HandbackHeaderWire, Unreadable> {
+    serde_json::from_value(object.into()).map_err(unreadable)
 }
 
 /// A stored hand-back header. A record an earlier kernel wrote has no
-/// `last_origin_seq`: it is refused, never read as 0, because a host that took 0 for
-/// it would assign numbers the kernel already used (SPEC §14.10).
-pub(super) fn stored_header(bytes: &[u8]) -> Result<HandbackHeaderWire, KernelError> {
+/// `last_origin_seq` and is `None`: it is refused ([`complete`]), never read as 0,
+/// because a host that took 0 for it would assign numbers the kernel already used (SPEC
+/// §14.10).
+pub(super) fn stored_header(bytes: &[u8]) -> Result<Option<HandbackHeaderWire>, Unreadable> {
     let object = header_object(bytes)?;
     if !object.contains_key(NUMBER) {
-        return Err(KernelError::Conflict(
-            "an earlier kernel wrote this hand-back record without last_origin_seq; \
-             it cannot be read or consumed",
-        ));
+        return Ok(None);
     }
-    header_from(object)
+    header_from(object).map(Some)
+}
+
+/// The header of a record that can be read and consumed.
+pub(super) fn complete(
+    header: Option<HandbackHeaderWire>,
+) -> Result<HandbackHeaderWire, KernelError> {
+    header.ok_or(KernelError::Conflict(
+        "an earlier kernel wrote this hand-back record without last_origin_seq; \
+         it cannot be read or consumed",
+    ))
 }
 
 /// What a stored header says of its record.
@@ -195,7 +203,7 @@ impl Place {
 
 /// Where a stored header belongs, and its revisions, checked like [`stored_header`] but
 /// also for a record without `last_origin_seq`, which `swarm.mode.get` still has to name.
-pub(super) fn stored_place(bytes: &[u8]) -> Result<(Place, HandbackRevisions), KernelError> {
+pub(super) fn stored_place(bytes: &[u8]) -> Result<(Place, HandbackRevisions), Unreadable> {
     let mut object = header_object(bytes)?;
     // Only for the check: the header and this value are dropped here.
     object.entry(NUMBER).or_insert_with(|| 0.into());
@@ -204,19 +212,19 @@ pub(super) fn stored_place(bytes: &[u8]) -> Result<(Place, HandbackRevisions), K
 }
 
 /// The lineage record of a generation, with its termination.
-fn lineage_record(m: &LineageMember) -> Result<LineageRecordWire, KernelError> {
+fn lineage_record(m: &LineageMember) -> Result<LineageRecordWire, Unreadable> {
     Ok(LineageRecordWire {
         member_id: Str(m.member_id.clone()),
-        generation: positive(m.generation)?,
+        generation: stored_positive(m.generation)?,
         parent_member_id: Str(m.parent.clone()),
         provider: Str(m.pool.clone()),
         grants: m.grants_json.as_deref().map(grants_wire).transpose()?,
         depth: m.depth,
         state: Str(m.state),
         origin_node: Str(m.origin_node),
-        admitted_at_ms: uint(m.admitted_at.0)?,
-        activated_at_ms: m.activated_at.map(|t| uint(t.0)).transpose()?,
-        terminated_at_ms: m.terminated_at.map(|t| uint(t.0)).transpose()?,
+        admitted_at_ms: stored_uint(m.admitted_at.0)?,
+        activated_at_ms: m.activated_at.map(|t| stored_uint(t.0)).transpose()?,
+        terminated_at_ms: m.terminated_at.map(|t| stored_uint(t.0)).transpose()?,
         terminated_reason: m.terminated_reason.map(Str),
     })
 }
@@ -253,7 +261,7 @@ impl<S: Store> Service<S> {
         let begin_policy = self
             .store
             .policy(&swarm)?
-            .ok_or(KernelError::CorruptStore)?;
+            .ok_or_else(|| self.missing("policy"))?;
         // Lineage rows above the grants cap exist only in unreleased stores; the
         // hand-back could not page them (Lead ruling #1438).
         // Checked on the live rows and on the terminated generations the open intents
@@ -468,7 +476,7 @@ impl<S: Store> Service<S> {
         let policy_record = self
             .store
             .policy(&swarm)?
-            .ok_or(KernelError::CorruptStore)?;
+            .ok_or_else(|| self.missing("policy"))?;
         let current = Revisions {
             mode: record.mode_revision,
             policy: policy_record.revision,
@@ -483,16 +491,22 @@ impl<S: Store> Service<S> {
         let begin_digest = detail
             .policy_digest
             .as_deref()
-            .ok_or(KernelError::CorruptStore)?;
+            .ok_or_else(|| self.damaged(&swarm, "transition"))?;
         if current.mode != detail.revisions.mode
             || current.placement != detail.revisions.placement
             || policy_record.digest != begin_digest
         {
             return Err(refused(Reason::RevisionMismatch));
         }
-        let begin: SwarmModeBeginParams =
-            serde_json::from_slice(&detail.begin_params).map_err(|_| KernelError::CorruptStore)?;
-        let native_mode = begin.native_mode.ok_or(KernelError::CorruptStore)?.0;
+        let begin: SwarmModeBeginParams = self.decoded(
+            &swarm,
+            "transition",
+            serde_json::from_slice(&detail.begin_params),
+        )?;
+        let native_mode = begin
+            .native_mode
+            .ok_or_else(|| self.damaged(&swarm, "transition"))?
+            .0;
         let manifest = self.store.manifest(&detail.record.transition_id)?;
         let answer = self.store.operation(&OperationKey {
             principal: PrincipalRef::Operator(detail.principal),
@@ -520,15 +534,19 @@ impl<S: Store> Service<S> {
             .iter()
             .filter(|m| m.kind == SettlementKind::Message)
         {
-            let id: DeliveryId = m.item_ref.parse().map_err(|_| KernelError::CorruptStore)?;
-            frozen_deliveries.push(self.store.delivery(&id)?.ok_or(KernelError::CorruptStore)?);
+            let id: DeliveryId = self.decoded(&swarm, "manifest item", m.item_ref.parse())?;
+            frozen_deliveries.push(
+                self.store
+                    .delivery(&id)?
+                    .ok_or_else(|| self.missing("delivery"))?,
+            );
         }
         // The open intents and the frozen ones (settled since begin), by ID; in issue
         // order, as the whole-Swarm read returned them (P3-10b3).
         let mut intents = self.store.open_intents(&swarm)?;
         let open_ids: BTreeSet<IntentId> = intents.iter().map(|i| i.intent_id).collect();
         for m in manifest.iter().filter(|m| m.kind == SettlementKind::Intent) {
-            let id: IntentId = m.item_ref.parse().map_err(|_| KernelError::CorruptStore)?;
+            let id: IntentId = self.decoded(&swarm, "manifest item", m.item_ref.parse())?;
             if open_ids.contains(&id) {
                 continue;
             }
@@ -589,8 +607,11 @@ impl<S: Store> Service<S> {
             .driver_epoch
             .checked_add(1)
             .ok_or(KernelError::Internal)?;
-        let policy: PolicyWire =
-            serde_json::from_slice(&policy_record.policy).map_err(|_| KernelError::CorruptStore)?;
+        let policy: PolicyWire = self.decoded(
+            &swarm,
+            "policy",
+            serde_json::from_slice(&policy_record.policy),
+        )?;
         let begin_epoch = begin.expected_driver_epoch.get();
         let counter = OwnCounter::keep(self.config.node_id, self.own_seq(&swarm)?);
         let header = HandbackHeaderWire {
@@ -611,8 +632,11 @@ impl<S: Store> Service<S> {
             },
             settled: settled.clone(),
             last_origin_seq: uint(counter.after)?,
-            policy_digest: Digest::try_from(policy_record.policy_digest.clone())
-                .map_err(|_| KernelError::CorruptStore)?,
+            policy_digest: self.decoded(
+                &swarm,
+                "policy",
+                Digest::try_from(policy_record.policy_digest.clone()),
+            )?,
             handback_digest: None,
             consumed: None,
         };
@@ -823,29 +847,34 @@ impl<S: Store> Service<S> {
             if let (Some(m), Some(g)) = (&i.member, i.generation) {
                 referenced.insert((m.clone(), g));
             }
-            let before = frozen_state(i.intent_id.to_string().as_str())
-                .map(str::parse::<IntentState>)
-                .transpose()
-                .map_err(|_| KernelError::CorruptStore)?
+            let state = frozen_state(i.intent_id.to_string().as_str());
+            let state = state.map(str::parse::<IntentState>).transpose();
+            let before = self
+                .decoded(&swarm, "manifest item", state)?
                 .unwrap_or(*before);
             intent_items.push(canon(&HandbackIntentWire {
                 intent_id: Str(i.intent_id),
                 kind: Str(i.kind),
                 member_id: i.member.clone().map(Str),
-                generation: i.generation.map(positive).transpose()?,
+                generation: self.decoded(
+                    &swarm,
+                    "intent",
+                    i.generation.map(stored_positive).transpose(),
+                )?,
                 expected_session: i
                     .expected_session
                     .map(|pin| {
+                        let epoch = stored_positive(pin.epoch);
                         Ok::<_, KernelError>(SessionRef {
                             session_id: Str(pin.session_id),
-                            epoch: positive(pin.epoch)?,
+                            epoch: self.decoded(&swarm, "intent", epoch)?,
                         })
                     })
                     .transpose()?,
                 binding: i
                     .binding
                     .as_ref()
-                    .map(|b| serde_json::from_slice(b).map_err(|_| KernelError::CorruptStore))
+                    .map(|b| self.decoded(&swarm, "intent", serde_json::from_slice(b)))
                     .transpose()?,
                 replay_key: Str(i.replay_key.clone()),
                 state: BeforeAfter {
@@ -874,7 +903,7 @@ impl<S: Store> Service<S> {
                     let m = f
                         .get(d.delivery_id.to_string().as_str())
                         .ok_or(KernelError::Internal)?;
-                    delivery_state(&m.state).ok_or(KernelError::CorruptStore)?
+                    delivery_state(&m.state).ok_or_else(|| self.damaged(&swarm, "manifest item"))?
                 }
                 None => StateWire::from(d.status.state),
             };
@@ -919,7 +948,11 @@ impl<S: Store> Service<S> {
         });
         for m in &lineage {
             if !m.is_terminated() || referenced.contains(&(m.member_id.clone(), m.generation)) {
-                lineage_items.push(canon(&lineage_record(m)?)?);
+                lineage_items.push(canon(&self.decoded(
+                    &swarm,
+                    "lineage member",
+                    lineage_record(m),
+                )?)?);
             }
         }
         if lineage_items.len() > MAX_HANDBACK_LINEAGE {
@@ -944,18 +977,9 @@ impl<S: Store> Service<S> {
     /// says: the digest covers the header and not the row. A header that does not read is
     /// damage of the Swarm of the row.
     fn misplaced(&self, h: &HandbackMeta) -> Result<Option<Place>, KernelError> {
-        let header = self.handback_single(&h.handback_id, StorePart::Header);
-        match header.and_then(|bytes| stored_place(&bytes)) {
-            Ok((place, _)) => Ok(Some(place).filter(|p| *p != Place::of(h))),
-            Err(KernelError::CorruptStore) => Err(self.damaged_handback(&h.swarm)),
-            Err(e) => Err(e),
-        }
-    }
-
-    /// Records that a hand-back of `swarm` is damaged.
-    fn damaged_handback(&self, swarm: &SwarmId) -> KernelError {
-        let Err(e) = self.decoded(swarm, "handback", Err::<Infallible, ()>(()));
-        e
+        let header = self.handback_single(&h.handback_id, StorePart::Header)?;
+        let (place, _) = self.decoded(&h.swarm, "handback", stored_place(&header))?;
+        Ok(Some(place).filter(|p| *p != Place::of(h)))
     }
 
     /// The stored record `id` of `swarm`; `not_found` when unknown there or the Swarm
@@ -972,19 +996,22 @@ impl<S: Store> Service<S> {
         let Some(place) = self.misplaced(&meta)? else {
             return Ok(meta);
         };
-        if place.swarm != *swarm && self.in_scope(caller, &place.swarm).is_ok() {
-            self.damaged_handback(&place.swarm);
-        }
-        Err(self.damaged_handback(swarm))
+        // A Swarm that the caller does not have is concealed and stays unmarked.
+        self.damaged(&place.swarm, "handback");
+        Err(self.damaged(swarm, "handback"))
     }
 
     /// The single item of `part` (`header` or `policy`).
-    fn handback_single(&self, id: &HandbackId, part: StorePart) -> Result<Vec<u8>, KernelError> {
+    pub(super) fn handback_single(
+        &self,
+        id: &HandbackId,
+        part: StorePart,
+    ) -> Result<Vec<u8>, KernelError> {
         self.store
             .handback_items(id, part, 0, 1)?
             .into_iter()
             .next()
-            .ok_or(KernelError::CorruptStore)
+            .ok_or_else(|| self.missing("handback item"))
     }
 
     /// `swarm.handback.get` (SPEC §14.10; operator, not gated): one part per page,
@@ -999,7 +1026,7 @@ impl<S: Store> Service<S> {
         let id = p.handback_id.0;
         let meta = self.read_handback(caller, &swarm, &id)?;
         let handback_digest =
-            Digest::try_from(meta.digest.clone()).map_err(|_| KernelError::CorruptStore)?;
+            self.decoded(&swarm, "handback", Digest::try_from(meta.digest.clone()))?;
         let mut unbound = p.clone();
         unbound.cursor = None;
         let tag = cursor::params_tag(
@@ -1021,18 +1048,17 @@ impl<S: Store> Service<S> {
         };
         let result = match p.part {
             HandbackPart::Header => {
-                let mut header = stored_header(&self.handback_single(&id, StorePart::Header)?)?;
+                let header = stored_header(&self.handback_single(&id, StorePart::Header)?);
+                let mut header = complete(self.decoded(&swarm, "handback item", header)?)?;
                 header.handback_digest = Some(handback_digest.clone());
                 header.consumed = meta
                     .consumed
                     .as_ref()
                     .map(|c| {
+                        let by = c.consumer_operation_id.parse();
                         Ok::<_, KernelError>(HandbackConsumedWire {
                             consumed_at_ms: uint(c.at.0)?,
-                            consumer_operation_id: Str(c
-                                .consumer_operation_id
-                                .parse()
-                                .map_err(|_| KernelError::CorruptStore)?),
+                            consumer_operation_id: Str(self.decoded(&swarm, "handback", by)?),
                         })
                     })
                     .transpose()?;
@@ -1042,15 +1068,16 @@ impl<S: Store> Service<S> {
                 }
             }
             HandbackPart::Policy => {
+                let policy = self.handback_single(&id, StorePart::Policy)?;
                 let policy: PolicyWire =
-                    serde_json::from_slice(&self.handback_single(&id, StorePart::Policy)?)
-                        .map_err(|_| KernelError::CorruptStore)?;
+                    self.decoded(&swarm, "handback item", serde_json::from_slice(&policy))?;
                 SwarmHandbackGetResult::Policy {
                     handback_digest,
                     policy: Box::new(policy),
                 }
             }
             HandbackPart::Lineage => self.page(
+                &swarm,
                 &id,
                 StorePart::Lineage,
                 meta.lineage,
@@ -1063,6 +1090,7 @@ impl<S: Store> Service<S> {
                 },
             )?,
             HandbackPart::Intents => self.page(
+                &swarm,
                 &id,
                 StorePart::Intents,
                 meta.intents,
@@ -1075,6 +1103,7 @@ impl<S: Store> Service<S> {
                 },
             )?,
             HandbackPart::Deliveries => self.page(
+                &swarm,
                 &id,
                 StorePart::Deliveries,
                 meta.deliveries,
@@ -1108,8 +1137,10 @@ impl<S: Store> Service<S> {
     /// The page of `part` from `start`, as `wrap` builds it from the items and the
     /// cursor: the items that fit in `max_frame` (at least one when any remain), read
     /// from the store in batches, and a cursor when more remain.
+    #[allow(clippy::too_many_arguments)]
     fn page<T: serde::de::DeserializeOwned>(
         &self,
+        swarm: &SwarmId,
         id: &HandbackId,
         part: StorePart,
         total: u64,
@@ -1132,13 +1163,13 @@ impl<S: Store> Service<S> {
             let batch = self.store.handback_items(id, part, next, BATCH)?;
             if batch.is_empty() {
                 // The stored count promised more rows.
-                return Err(KernelError::CorruptStore);
+                return Err(self.damaged(swarm, "handback"));
             }
             for bytes in batch {
                 if !budget.take(bytes.len()) {
                     break 'fill;
                 }
-                items.push(serde_json::from_slice(&bytes).map_err(|_| KernelError::CorruptStore)?);
+                items.push(self.decoded(swarm, "handback item", serde_json::from_slice(&bytes))?);
                 next = next.saturating_add(1);
             }
         }
@@ -1183,18 +1214,18 @@ impl<S: Store> Service<S> {
                     // Recorded here and marked below.
                     match self.stored_digest(&h) {
                         Ok(d) if d.as_str() == h.digest => {}
-                        Ok(_) | Err(KernelError::CorruptStore) => {
-                            self.damaged_handback(&h.swarm);
+                        Ok(_) | Err(KernelError::CorruptStore(_)) => {
+                            self.damaged(&h.swarm, "handback");
                         }
                         Err(e) => return Err(e),
                     }
                     match self.misplaced(&h) {
-                        Ok(None) | Err(KernelError::CorruptStore) => {}
+                        Ok(None) | Err(KernelError::CorruptStore(_)) => {}
                         Ok(Some(place)) => {
-                            self.damaged_handback(&h.swarm);
+                            self.damaged(&h.swarm, "handback");
                             // An unknown Swarm has nothing to stop.
                             if !matches!(self.store.swarm(&place.swarm), Ok(None)) {
-                                self.damaged_handback(&place.swarm);
+                                self.damaged(&place.swarm, "handback");
                             }
                         }
                         Err(e) => return Err(e),
@@ -1209,23 +1240,13 @@ impl<S: Store> Service<S> {
     /// Recomputes `handback_digest` from the stored items, part by part.
     pub(super) fn stored_digest(&self, meta: &HandbackMeta) -> Result<Digest, KernelError> {
         let id = &meta.handback_id;
-        let all = |part: StorePart, n: u64| -> Result<Vec<Vec<u8>>, KernelError> {
-            let n = usize::try_from(n).map_err(|_| KernelError::CorruptStore)?;
-            let items = self.store.handback_items(id, part, 0, n)?;
-            if items.len() != n {
-                return Err(KernelError::CorruptStore);
-            }
-            Ok(items)
-        };
-        let header = all(StorePart::Header, 1)?;
-        let policy = all(StorePart::Policy, 1)?;
+        let all = |part: StorePart, n: u64| self.all_items(&meta.swarm, id, part, n);
         let lineage = all(StorePart::Lineage, meta.lineage)?;
         let intents = all(StorePart::Intents, meta.intents)?;
         let deliveries = all(StorePart::Deliveries, meta.deliveries)?;
-        let single = |v: &[Vec<u8>]| v.first().cloned().ok_or(KernelError::CorruptStore);
         Ok(handback_digest(
-            &single(&header)?,
-            &single(&policy)?,
+            &self.handback_single(id, StorePart::Header)?,
+            &self.handback_single(id, StorePart::Policy)?,
             lineage.iter().map(Vec::as_slice),
             intents.iter().map(Vec::as_slice),
             deliveries.iter().map(Vec::as_slice),
@@ -1255,9 +1276,11 @@ impl<S: Store> Service<S> {
                 // The record is verified once, when it is consumed: the stored items
                 // must still hash to the digest the consumer names.
                 if self.stored_digest(h)?.as_str() != h.digest {
-                    return Err(KernelError::CorruptStore);
+                    return Err(self.damaged(&h.swarm, "handback"));
                 }
-                stored_header(&self.handback_single(&h.handback_id, StorePart::Header)?)?;
+                let header =
+                    stored_header(&self.handback_single(&h.handback_id, StorePart::Header)?);
+                complete(self.decoded(&h.swarm, "handback item", header)?)?;
                 let consumption = HandbackConsumption {
                     at: self.now(),
                     consumer_operation_id: consumer.to_owned(),

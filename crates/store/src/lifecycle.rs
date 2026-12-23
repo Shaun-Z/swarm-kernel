@@ -4,6 +4,8 @@
 //! delivery settlements, an optional bind and policy revision, audit and the
 //! operation record.
 
+use std::collections::BTreeSet;
+
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use swarm_kernel_core::authority::{AuthMethod, Placement};
 use swarm_kernel_core::binding::EffectDomain;
@@ -20,7 +22,8 @@ use swarm_kernel_core::lineage::{
 use swarm_kernel_core::operator::GrantId;
 use swarm_kernel_core::traits::{StoreError, WallMs};
 
-use crate::codec::{corrupt, int, parse, sql_err, uint};
+use crate::codec::{Flag, corrupt, int, list_from, list_text, parse, sql_err, uint};
+use crate::damage::Of;
 use crate::damage::served;
 use crate::{
     AuditCtx, SqliteStore, apply_transitions, bind_session_in, commit_policy_in, points,
@@ -60,13 +63,29 @@ pub(crate) const LINEAGE_COLUMNS: &str = "swarm_id, member_id, generation, paren
     grants, depth, state, origin_node, admitted_at, activated_at, activated_epoch, \
     terminated_at, terminated_reason, terminated_by";
 
+/// Every stored generation of `member`.
+pub(crate) fn generations(
+    c: &Connection,
+    swarm: &SwarmId,
+    member: &str,
+) -> Result<Vec<LineageMember>, StoreError> {
+    let sql =
+        format!("SELECT {LINEAGE_COLUMNS} FROM lineage WHERE swarm_id = ?1 AND member_id = ?2");
+    let mut stmt = c.prepare(&sql).map_err(|e| sql_err(&e))?;
+    let rows = stmt
+        .query_map(params![swarm.to_string(), member], lineage_row)
+        .map_err(|e| sql_err(&e))?;
+    rows.map(|row| lineage_from(row.map_err(|e| sql_err(&e))?))
+        .collect()
+}
+
 pub(crate) type LineageRow = (
     String,
     String,
     i64,
     String,
     String,
-    Option<Vec<u8>>,
+    Vec<u8>,
     i64,
     String,
     String,
@@ -122,7 +141,7 @@ pub(crate) fn lineage_from(row: LineageRow) -> Result<LineageMember, StoreError>
         generation,
         parent: parse::<MemberId>(&parent)?,
         pool: parse::<PoolId>(&provider)?,
-        grants_json: grants,
+        grants_json: list_from(grants),
         depth: u32::try_from(uint(depth)?).map_err(|_| corrupt())?,
         state,
         origin_node: parse::<NodeId>(&node)?,
@@ -153,7 +172,7 @@ fn upsert_lineage(tx: &Connection, m: &LineageMember) -> Result<(), StoreError> 
             int(m.generation)?,
             m.parent.as_str(),
             m.pool.as_str(),
-            m.grants_json,
+            list_text(m.grants_json.as_deref()),
             i64::from(m.depth),
             m.state.as_str(),
             m.origin_node.to_string(),
@@ -327,14 +346,14 @@ pub(crate) fn intent_from(r: &Row<'_>) -> rusqlite::Result<Result<Intent, StoreE
     );
     let c = (
         r.get::<_, i64>(19)?,
-        r.get::<_, bool>(20)?,
+        r.get::<_, Flag>(20)?,
         r.get::<_, Option<i64>>(21)?,
-        r.get::<_, Option<bool>>(22)?,
+        r.get::<_, Option<Flag>>(22)?,
         r.get::<_, i64>(23)?,
         r.get::<_, i64>(24)?,
         r.get::<_, Option<i64>>(25)?,
         r.get::<_, Option<String>>(26)?,
-        r.get::<_, bool>(27)?,
+        r.get::<_, Flag>(27)?,
     );
     let d = (
         r.get::<_, Option<String>>(28)?,
@@ -383,7 +402,7 @@ pub(crate) fn intent_from(r: &Row<'_>) -> rusqlite::Result<Result<Intent, StoreE
             _ => return Err(corrupt()),
         };
         let lease = match (c.2, c.3) {
-            (Some(e), Some(idempotent)) => Some(IntentLease {
+            (Some(e), Some(Flag(idempotent))) => Some(IntentLease {
                 driver_epoch: uint(e)?,
                 idempotent,
                 principal: leased_by.map(|(p, _)| p),
@@ -405,7 +424,16 @@ pub(crate) fn intent_from(r: &Row<'_>) -> rusqlite::Result<Result<Intent, StoreE
         if depends_on.len() > 2 {
             return Err(corrupt());
         }
+        // Only these two are for no member (SPEC §14.7).
+        let intent_kind = IntentKind::parse(&a.3).ok_or_else(corrupt)?;
+        if a.4.is_none() && !matches!(intent_kind, IntentKind::Publish | IntentKind::Workspace) {
+            return Err(corrupt());
+        }
         let state = IntentState::parse(&b.8).ok_or_else(corrupt)?;
+        // Generations count from 1; a configured member has none.
+        if a.5 == Some(0) {
+            return Err(corrupt());
+        }
         // The time of the end comes with the end.
         if c.6.is_some() != state.is_terminal() {
             return Err(corrupt());
@@ -414,7 +442,7 @@ pub(crate) fn intent_from(r: &Row<'_>) -> rusqlite::Result<Result<Intent, StoreE
             intent_id: parse::<IntentId>(&a.0)?,
             swarm: parse::<SwarmId>(&a.1)?,
             seq: uint(a.2)?,
-            kind: IntentKind::parse(&a.3).ok_or_else(corrupt)?,
+            kind: intent_kind,
             member: a.4.as_deref().map(parse::<MemberId>).transpose()?,
             generation: a.5.map(uint).transpose()?,
             origin: IntentOrigin::parse(&a.6).ok_or_else(corrupt)?,
@@ -428,7 +456,7 @@ pub(crate) fn intent_from(r: &Row<'_>) -> rusqlite::Result<Result<Intent, StoreE
             replay_key: parse::<ReplayKey>(&b.7)?,
             state,
             lease_epoch: uint(c.0)?,
-            outcome_unknown: c.1,
+            outcome_unknown: c.1.0,
             lease,
             binding_kind: kind(d.0.as_deref().ok_or_else(corrupt)?)?,
             pin,
@@ -440,7 +468,7 @@ pub(crate) fn intent_from(r: &Row<'_>) -> rusqlite::Result<Result<Intent, StoreE
                 .as_deref()
                 .map(|t| SettlementReason::parse(t).ok_or_else(corrupt))
                 .transpose()?,
-            exempt: c.8,
+            exempt: c.8.0,
         })
     })())
 }
@@ -722,7 +750,7 @@ impl SqliteStore {
 impl SqliteStore {
     /// Every lineage record of the Swarm, unbounded, uncounted: test assertions only.
     pub fn all_lineage(&self, swarm: &SwarmId) -> Result<Vec<LineageMember>, StoreError> {
-        self.read(|c| {
+        self.read(Of::Swarm(swarm, "lineage member"), |c| {
             let mut stmt = c
                 .prepare(&format!(
                     "SELECT {LINEAGE_COLUMNS} FROM lineage WHERE swarm_id = ?1
@@ -740,7 +768,7 @@ impl SqliteStore {
     /// Every intent of the Swarm in issue order, unbounded, uncounted: test
     /// assertions only.
     pub fn all_intents(&self, swarm: &SwarmId) -> Result<Vec<Intent>, StoreError> {
-        self.read(|c| {
+        self.read(Of::Swarm(swarm, "intent"), |c| {
             let mut stmt = c
                 .prepare(&format!(
                     "SELECT {INTENT_COLUMNS} FROM intents WHERE swarm_id = ?1 ORDER BY seq"
@@ -756,7 +784,7 @@ impl SqliteStore {
     /// Every proposal of the Swarm by `created_at`, then ID, unbounded, uncounted:
     /// test assertions only.
     pub fn all_proposals(&self, swarm: &SwarmId) -> Result<Vec<Proposal>, StoreError> {
-        self.read(|c| {
+        self.read(Of::Swarm(swarm, "proposal"), |c| {
             let mut stmt = c
                 .prepare(&format!(
                     "SELECT {PROPOSAL_COLUMNS} FROM proposals WHERE swarm_id = ?1
@@ -841,7 +869,7 @@ impl LifecycleStore for SqliteStore {
     }
 
     fn proposals_at_start(&self) -> Result<Vec<Proposal>, StoreError> {
-        self.read(|c| {
+        self.read(Of::All("proposal"), |c| {
             // `NOT INDEXED`: an index that lost a row must not hide it.
             let sql = format!(
                 "SELECT {PROPOSAL_COLUMNS} FROM proposals NOT INDEXED WHERE state = 'pending'"
@@ -1071,10 +1099,31 @@ impl LifecycleStore for SqliteStore {
     }
 
     fn commit_lifecycle(&mut self, write: LifecycleWrite) -> Result<(), StoreError> {
-        self.write(points::LIFECYCLE, points::LIFECYCLE_COMMIT, |tx, faults| {
-            commit_in(tx, faults, &write)?;
-            crate::credential::settle_in(tx, &write.swarm, write.at)
-        })
+        let past_damage = write.only_removes_power();
+        let met_damage = self.write(
+            points::LIFECYCLE,
+            points::LIFECYCLE_COMMIT,
+            Of::Swarm(
+                &write.swarm,
+                "member, intent, session, delivery, policy or credential",
+            ),
+            |tx, faults| {
+                let mut over = match &write.policy {
+                    Some(_) => crate::credential::configured(tx, &write.swarm)?,
+                    None => BTreeSet::new(),
+                };
+                // The write itself ends these, whatever epoch their generation has.
+                let ended = write.lineage.iter();
+                let ended = ended.filter(|m| m.state == LineageState::Terminated);
+                over.extend(ended.map(|m| m.member_id.to_string()));
+                commit_in(tx, faults, &write)?;
+                crate::credential::settle_in(tx, &write.swarm, write.at, &over, past_damage)
+            },
+        )?;
+        if met_damage {
+            self.damaged(Some(write.swarm), "member, session, policy or credential");
+        }
+        Ok(())
     }
 
     fn prune_lifecycle(
@@ -1088,12 +1137,10 @@ impl LifecycleStore for SqliteStore {
         self.write(
             points::LIFECYCLE_PRUNE,
             points::LIFECYCLE_PRUNE_COMMIT,
-            |tx, _| {
+            Of::All("lineage member, proposal or intent"), |tx, _| {
                 let before = int(before.0)?;
                 let mut removed = 0usize;
                 let statements = [
-                    concat!("DELETE FROM lineage WHERE rowid IN (SELECT rowid FROM lineage
-                       WHERE state = 'terminated' AND terminated_at < ?1 AND ", served!("swarm_id", "?3"), " LIMIT ?2)"),
                     concat!("DELETE FROM proposals WHERE proposal_id IN (SELECT proposal_id FROM proposals
                        WHERE state <> 'pending' AND decided_at < ?1 AND ", served!("swarm_id", "?3"), " LIMIT ?2)"),
                     // The newest `done` `create` or `reset` of a member says which launch
@@ -1108,6 +1155,19 @@ impl LifecycleStore for SqliteStore {
                              AND o.state = 'done' AND o.kind IN ('create', 'reset')
                              AND o.settled_at >= ?1))
                        ORDER BY i.rowid LIMIT ?2)"),
+                    // A member stays as long as its spawn counts for the rate and its `create`
+                    // is stored, whatever the clock said when each ended: both are compared
+                    // with it (SPEC §15.11), and the `create` would speak for a later member
+                    // with its name.
+                    concat!("DELETE FROM lineage WHERE rowid IN (SELECT rowid FROM lineage AS m
+                       WHERE state = 'terminated' AND terminated_at < ?1 AND ", served!("swarm_id", "?3"), "
+                         AND NOT EXISTS (SELECT 1 FROM spawn_history AS h
+                           WHERE h.swarm_id = m.swarm_id AND h.at = m.admitted_at
+                             AND h.member_id = m.member_id)
+                         AND NOT EXISTS (SELECT 1 FROM intents AS i
+                           WHERE i.swarm_id = m.swarm_id AND i.member_id = m.member_id
+                             AND i.generation = m.generation AND i.kind = 'create')
+                       LIMIT ?2)"),
                 ];
                 for sql in statements {
                     let left = limit.saturating_sub(i64::try_from(removed).unwrap_or(i64::MAX));

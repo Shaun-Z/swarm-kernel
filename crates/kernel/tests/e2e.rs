@@ -703,6 +703,8 @@ mod tests {
             let log = std::fs::read_to_string(home.path.join("logs/kernel.log")).unwrap();
             let line = format!("swarm {}: a stored delivery row is damaged", s.swarm);
             assert_eq!(log.matches(&line).count(), 1, "{sql}: {log}");
+            // Whoever waits for the kernel to serve has the damage in the log by then.
+            assert!(log.find(&line) < log.rfind("serving:"), "{sql}: {log}");
         }
     }
 
@@ -828,9 +830,13 @@ mod tests {
                 )
                 .unwrap();
         }
-        // Pipeline many large responses without reading any of them.
+        // Reads nothing. These requests do not fit in the socket buffers, so once they are
+        // written the kernel has read most of them, and the answers to those, even the
+        // short ones (`busy`), are more than the socket and the queue hold. So no test has
+        // to guess how long a busy machine needs.
+        const SENT: u64 = 10_000;
         let mut op = s.op;
-        for i in 0..64u64 {
+        for i in 0..SENT {
             let req = json!({"id": 1_000u64.saturating_add(i), "method": "message.list", "params": {"swarm_id": swarm}});
             if op
                 .stream
@@ -840,7 +846,6 @@ mod tests {
                 break;
             }
         }
-        std::thread::sleep(Duration::from_millis(500));
         let mut responses = 0;
         let end = loop {
             match op.read_frame() {
@@ -849,7 +854,7 @@ mod tests {
             }
         };
         assert!(
-            responses < 64,
+            responses < SENT,
             "the kernel should have disconnected the slow client"
         );
         // The reads ended because the kernel closed the connection, not because the

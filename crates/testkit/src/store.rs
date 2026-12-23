@@ -192,11 +192,11 @@ fn authority_of(t: &Tables, swarm: &SwarmId) -> Result<Option<AuthorityRecord>, 
         return Ok(None);
     }
     if t.unreadable_authority.contains(swarm) {
-        return Err(StoreError::Corrupt);
+        return Err(StoreError::corrupt());
     }
     match t.authority.get(swarm) {
         Some(r) if r.is_consistent() => Ok(Some(r.clone())),
-        _ => Err(StoreError::Corrupt),
+        _ => Err(StoreError::corrupt()),
     }
 }
 
@@ -282,7 +282,7 @@ impl MemoryStore {
     fn read(&self) -> Result<&Tables, StoreError> {
         let fault = self.faults.check(swarm_kernel_store::points::INTEGRITY);
         if self.corrupt || fault.is_err() {
-            Err(StoreError::Corrupt)
+            Err(StoreError::corrupt())
         } else {
             Ok(&self.t)
         }
@@ -295,7 +295,7 @@ impl MemoryStore {
         f: impl FnOnce(&mut Tables) -> Result<T, StoreError>,
     ) -> Result<T, StoreError> {
         if self.corrupt {
-            return Err(StoreError::Corrupt);
+            return Err(StoreError::corrupt());
         }
         self.faults.check(point)?;
         if let Some(fence) = self.fence {
@@ -494,6 +494,12 @@ impl swarm_kernel_core::traits::DamageStore for MemoryStore {
     }
 
     fn read_as(&mut self, _: Option<swarm_kernel_core::traits::Reader>) {}
+
+    fn conceals(&self, _: &SwarmId) -> bool {
+        false
+    }
+
+    fn put_damage(&self, _: std::collections::BTreeSet<swarm_kernel_core::traits::Damage>) {}
 }
 
 impl LedgerStore for MemoryStore {
@@ -685,7 +691,7 @@ impl MessageStore for MemoryStore {
         let Some((dlv, admitted_at, content)) = t.messages.get(id) else {
             return Ok(None);
         };
-        let delivery = t.deliveries.get(dlv).ok_or(StoreError::Corrupt)?;
+        let delivery = t.deliveries.get(dlv).ok_or(StoreError::corrupt())?;
         Ok(Some(StoredMessage {
             delivery: delivery.clone(),
             admitted_at: *admitted_at,
@@ -703,7 +709,7 @@ impl MessageStore for MemoryStore {
             .iter()
             .filter(|(id, _)| id.swarm == *swarm && after.is_none_or(|a| *id > a))
             .map(|(_, (dlv, admitted_at, content))| {
-                let delivery = t.deliveries.get(dlv).ok_or(StoreError::Corrupt)?;
+                let delivery = t.deliveries.get(dlv).ok_or(StoreError::corrupt())?;
                 Ok(StoredMessage {
                     delivery: delivery.clone(),
                     admitted_at: *admitted_at,
@@ -1187,7 +1193,7 @@ fn counter_in(t: &mut Tables, swarm: &SwarmId, c: &OwnCounter) -> Result<(), Sto
         return Err(StoreError::Conflict);
     }
     if c.after > c.before {
-        let after = Seq::new(c.after).map_err(|_| StoreError::Corrupt)?;
+        let after = Seq::new(c.after).map_err(|_| StoreError::corrupt())?;
         t.seqs.insert(key, after);
     }
     Ok(())
@@ -1607,7 +1613,7 @@ fn apply_transitions(t: &mut Tables, writes: &[TransitionWrite]) -> Result<(), S
         if let Some(domain) = &w.domain {
             // The stranded mark is permanent (SPEC §15.9), as the SQLite store.
             if record.domain.stranded && !domain.stranded {
-                return Err(StoreError::Corrupt);
+                return Err(StoreError::corrupt());
             }
             record.domain = domain.clone();
         }
@@ -1772,7 +1778,7 @@ fn end_in(
 
 fn bind_in(t: &mut Tables, session: SessionRecord, at: WallMs) -> Result<(), StoreError> {
     if !owner_fits_bytes(&session.owner, &session.session_id, &session.binding) {
-        return Err(StoreError::Corrupt);
+        return Err(StoreError::corrupt());
     }
     let key = (session.swarm, session.member.clone());
     let current = t
@@ -2583,21 +2589,6 @@ impl LifecycleStore for MemoryStore {
         let left_out = self.left_out.clone();
         self.write(points::LIFECYCLE_PRUNE, |t| {
             let mut removed = 0usize;
-            let lineage: Vec<_> = t
-                .lineage
-                .iter()
-                .filter(|(_, m)| {
-                    !left_out.contains(&m.swarm)
-                        && m.state == LineageState::Terminated
-                        && m.terminated_at.is_some_and(|at| at < before)
-                })
-                .map(|(k, _)| k.clone())
-                .take(max)
-                .collect();
-            for k in lineage {
-                t.lineage.remove(&k);
-                removed = removed.saturating_add(1);
-            }
             let proposals: Vec<_> = t
                 .proposals
                 .iter()
@@ -2648,6 +2639,31 @@ impl LifecycleStore for MemoryStore {
                 .collect();
             for k in intents {
                 t.intents.remove(&k);
+                removed = removed.saturating_add(1);
+            }
+            let lineage: Vec<_> = t
+                .lineage
+                .iter()
+                .filter(|(_, m)| {
+                    !left_out.contains(&m.swarm)
+                        && m.state == LineageState::Terminated
+                        && m.terminated_at.is_some_and(|at| at < before)
+                        // Its spawn still counts for the rate.
+                        && !t.spawn_history.iter().any(|h| {
+                            (h.swarm, &h.member_id, h.at) == (m.swarm, &m.member_id, m.admitted_at)
+                        })
+                        // Its `create` would speak for a later member with its name.
+                        && !t.intents.values().any(|i| {
+                            i.kind == IntentKind::Create
+                                && (i.swarm, i.member.as_ref(), i.generation)
+                                    == (m.swarm, Some(&m.member_id), Some(m.generation))
+                        })
+                })
+                .map(|(k, _)| k.clone())
+                .take(max.saturating_sub(removed))
+                .collect();
+            for k in lineage {
+                t.lineage.remove(&k);
                 removed = removed.saturating_add(1);
             }
             let mut left = max.saturating_sub(removed);
@@ -2948,7 +2964,7 @@ fn settle_credentials(t: &mut Tables, swarm: &SwarmId, at: WallMs) -> Result<(),
         None => None,
         Some(p) => Some(
             serde_json::from_slice::<serde_json::Value>(&p.policy)
-                .map_err(|_| StoreError::Corrupt)?
+                .map_err(|_| StoreError::corrupt())?
                 .get("members")
                 .and_then(serde_json::Value::as_array)
                 .into_iter()
@@ -3476,10 +3492,10 @@ mod tests {
         ));
         assert_eq!(s.snapshot(), Tables::default());
         s.set_corrupt(true);
-        assert_eq!(s.admit(admission("k", "hi", 1)), Err(StoreError::Corrupt));
+        assert_eq!(s.admit(admission("k", "hi", 1)), Err(StoreError::corrupt()));
         assert_eq!(
             s.delivery(&DeliveryId::from_u128(1)),
-            Err(StoreError::Corrupt)
+            Err(StoreError::corrupt())
         );
         s.set_corrupt(false);
         assert!(matches!(

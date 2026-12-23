@@ -276,7 +276,7 @@ mod tests {
         bad.native_mode = NativeMode::Shadow;
         assert!(good.is_consistent() && !bad.is_consistent());
         store.seed_authority(bad).unwrap();
-        assert_eq!(store.authority(&swarm), Err(StoreError::Corrupt));
+        assert_eq!(store.authority(&swarm), Err(StoreError::corrupt()));
         store.seed_authority(good.clone()).unwrap();
         assert_eq!(store.authority(&swarm), Ok(Some(good)));
     }

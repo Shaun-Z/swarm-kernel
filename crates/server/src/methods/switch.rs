@@ -38,6 +38,7 @@ use super::Outcome;
 use super::intents::{settle, upsert};
 use super::lifecycle::session_wire;
 use crate::caller::Caller;
+use crate::damage::{Unreadable, unreadable};
 use crate::service::{Service, Store, audit, invalid, not_found, to_object};
 
 /// The most settlement rows one transition may hold (SPEC §14.9; `busy` beyond).
@@ -148,8 +149,11 @@ impl<S: Store> Service<S> {
             // No policy: no resulting policy can match.
             return Err(refused(Reason::DigestDiffers));
         };
-        let policy: PolicyWire =
-            serde_json::from_slice(&policy_record.policy).map_err(|_| KernelError::CorruptStore)?;
+        let policy: PolicyWire = self.decoded(
+            &swarm,
+            "policy",
+            serde_json::from_slice(&policy_record.policy),
+        )?;
         let generated: BTreeSet<&MemberId> = policy
             .members
             .iter()
@@ -163,7 +167,7 @@ impl<S: Store> Service<S> {
         if !k.parentless_generated.is_empty() {
             return Err(refused(Reason::ParentlessMember));
         }
-        let depths = import_depths(&policy).ok_or(KernelError::CorruptStore)?;
+        let depths = import_depths(&policy).ok_or_else(|| self.damaged(&swarm, "policy"))?;
         if depths.values().any(|d| *d > MAX_LINEAGE_DEPTH) {
             return Err(refused(Reason::DepthExceeded));
         }
@@ -173,7 +177,9 @@ impl<S: Store> Service<S> {
             .iter()
             .filter(|m| import.contains(&m.member_id.0))
         {
-            let bytes = role_grants_json(&policy, &m.role_id.0)?.map_or(0, |g| g.len());
+            let bytes = self
+                .decoded(&swarm, "policy", role_grants_json(&policy, &m.role_id.0))?
+                .map_or(0, |g| g.len());
             if bytes > MAX_LINEAGE_GRANTS_BYTES {
                 return Err(KernelError::InvalidParams(format!(
                     "imported member {} grants exceed {MAX_LINEAGE_GRANTS_BYTES} bytes",
@@ -418,21 +424,21 @@ impl<S: Store> Service<S> {
 /// Canonical JSON of an imported member's grants: its Role's grants, or `None` when
 /// the Role omits them (the default rules, SPEC §14.9). Default rules are never
 /// expanded into a list, so authorization answers stay as they were under the policy.
-fn role_grants_json(policy: &PolicyWire, role: &RoleId) -> Result<Option<Vec<u8>>, KernelError> {
+fn role_grants_json(policy: &PolicyWire, role: &RoleId) -> Result<Option<Vec<u8>>, Unreadable> {
     let Some(grants) = policy
         .roles
         .iter()
         .find(|r| r.role_id.0 == *role)
-        .ok_or(KernelError::CorruptStore)?
+        .ok_or(Unreadable)?
         .grants
         .as_ref()
     else {
         return Ok(None);
     };
-    let value = serde_json::to_value(grants).map_err(|_| KernelError::Internal)?;
+    let value = serde_json::to_value(grants).map_err(unreadable)?;
     swarm_kernel_proto::canonical::to_vec(&value)
         .map(Some)
-        .map_err(|_| KernelError::Internal)
+        .map_err(unreadable)
 }
 
 impl<S: Store> Service<S> {
@@ -465,7 +471,7 @@ impl<S: Store> Service<S> {
         let policy_record = self
             .store
             .policy(&swarm)?
-            .ok_or(KernelError::CorruptStore)?;
+            .ok_or_else(|| self.missing("policy"))?;
         let current = Revisions {
             mode: record.mode_revision,
             policy: policy_record.revision,
@@ -476,8 +482,11 @@ impl<S: Store> Service<S> {
         if current != detail.revisions {
             return Err(refused(Reason::RevisionMismatch));
         }
-        let begin: SwarmModeBeginParams =
-            serde_json::from_slice(&detail.begin_params).map_err(|_| KernelError::CorruptStore)?;
+        let begin: SwarmModeBeginParams = self.decoded(
+            &swarm,
+            "transition",
+            serde_json::from_slice(&detail.begin_params),
+        )?;
         if begin.last_native_seq.is_none() {
             // Begun by a kernel that did not ask for the host's number: continuing at
             // the kernel's own counter could repeat a native one. An abort still works.
@@ -485,7 +494,9 @@ impl<S: Store> Service<S> {
                 "this transition began without last_native_seq; abort it and begin again",
             ));
         }
-        let k = begin.kernel_fields().ok_or(KernelError::CorruptStore)?;
+        let k = begin
+            .kernel_fields()
+            .ok_or_else(|| self.damaged(&swarm, "transition"))?;
         // 2. The settlement matches the manifest the human approved.
         let rows = self.store.settlements(&p.transition_id.0)?;
         let count = u64::try_from(rows.len()).map_err(|_| KernelError::Internal)?;
@@ -497,8 +508,11 @@ impl<S: Store> Service<S> {
             return Err(refused(Reason::SettlementIncomplete));
         }
         // 3. The resulting policy, recomputed.
-        let policy: PolicyWire =
-            serde_json::from_slice(&policy_record.policy).map_err(|_| KernelError::CorruptStore)?;
+        let policy: PolicyWire = self.decoded(
+            &swarm,
+            "policy",
+            serde_json::from_slice(&policy_record.policy),
+        )?;
         let mut resulting = policy.clone();
         resulting.members.retain(|m| m.parent_member_id.is_none());
         let resulting_digest = resulting.digest().map_err(|_| KernelError::Internal)?;
@@ -532,7 +546,7 @@ impl<S: Store> Service<S> {
             self.check_switch_driver(&detail.principal, &b.driver_id.0)?;
         }
         self.check_commit_bindings(&swarm, &bound)?;
-        let depths = import_depths(&policy).ok_or(KernelError::CorruptStore)?;
+        let depths = import_depths(&policy).ok_or_else(|| self.damaged(&swarm, "policy"))?;
         // The transaction.
         let now = self.now();
         let by = Self::who(caller);
@@ -641,7 +655,11 @@ impl<S: Store> Service<S> {
                     .ok_or_else(|| invalid("an imported member has no pool"))?
                     .0
                     .clone(),
-                grants_json: role_grants_json(&policy, &m.role_id.0)?,
+                grants_json: self.decoded(
+                    &swarm,
+                    "policy",
+                    role_grants_json(&policy, &m.role_id.0),
+                )?,
                 depth: depths.get(*id).copied().ok_or(KernelError::Internal)?,
                 state: LineageState::Admitted,
                 origin_node: self.config.node_id,
@@ -877,7 +895,7 @@ impl<S: Store> Service<S> {
             .collect::<BTreeSet<MemberId>>();
         for s in self.current_sessions_of(swarm, &staying)?.values() {
             let current: DriverBinding =
-                serde_json::from_slice(&s.binding).map_err(|_| KernelError::CorruptStore)?;
+                self.decoded(swarm, "session", serde_json::from_slice(&s.binding))?;
             if seen
                 .iter()
                 .any(|(d, b)| s.owner.is_driver(*d) && **b == current)

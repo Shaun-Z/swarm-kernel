@@ -7,7 +7,8 @@ use sha2::{Digest, Sha256};
 use swarm_kernel_core::credential::{CredentialState, CredentialStore};
 use swarm_kernel_core::ids::{CredentialId, DriverId, ObserverId, OperatorId};
 use swarm_kernel_core::traits::{
-    PrincipalRecord, PrincipalRef, PrincipalStore, RandomSource, Revocation, StoreError, WallMs,
+    DamageStore, PrincipalRecord, PrincipalRef, PrincipalStore, RandomSource, Revocation,
+    StoreError, WallMs,
 };
 use swarm_kernel_proto::b64;
 use swarm_kernel_proto::handshake::{AuthResult, Principal, PrincipalKind};
@@ -60,7 +61,7 @@ fn generate(random: &dyn RandomSource, kind: PrincipalKind) -> Result<PrincipalR
 /// the credential rows (SPEC §15.3). After a successful verification,
 /// [`PrincipalVerifier::epoch`] is the principal's credential epoch; for a session
 /// credential it is the epoch of the session the credential is bound to.
-pub struct PrincipalVerifier<'a, S: PrincipalStore + CredentialStore> {
+pub struct PrincipalVerifier<'a, S: PrincipalStore + CredentialStore + DamageStore> {
     store: &'a S,
     epoch: Cell<Option<u64>>,
     /// The kernel wall clock for credential expiry; without it no credential
@@ -69,13 +70,15 @@ pub struct PrincipalVerifier<'a, S: PrincipalStore + CredentialStore> {
     expired: Cell<Option<CredentialId>>,
 }
 
-impl<S: PrincipalStore + CredentialStore> std::fmt::Debug for PrincipalVerifier<'_, S> {
+impl<S: PrincipalStore + CredentialStore + DamageStore> std::fmt::Debug
+    for PrincipalVerifier<'_, S>
+{
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PrincipalVerifier").finish_non_exhaustive()
     }
 }
 
-impl<'a, S: PrincipalStore + CredentialStore> PrincipalVerifier<'a, S> {
+impl<'a, S: PrincipalStore + CredentialStore + DamageStore> PrincipalVerifier<'a, S> {
     pub fn new(store: &'a S) -> Self {
         Self {
             store,
@@ -104,7 +107,7 @@ impl<'a, S: PrincipalStore + CredentialStore> PrincipalVerifier<'a, S> {
     }
 }
 
-impl<S: PrincipalStore + CredentialStore> PrincipalVerifier<'_, S> {
+impl<S: PrincipalStore + CredentialStore + DamageStore> PrincipalVerifier<'_, S> {
     /// A session credential: its row, compared in constant time, live and not
     /// expired, its session current and its issuer able to act. The member's state
     /// is checked by the service, at authentication and at every request.
@@ -141,8 +144,14 @@ impl<S: PrincipalStore + CredentialStore> PrincipalVerifier<'_, S> {
     }
 }
 
-impl<S: PrincipalStore + CredentialStore> TokenVerifier for PrincipalVerifier<'_, S> {
+impl<S: PrincipalStore + CredentialStore + DamageStore> TokenVerifier for PrincipalVerifier<'_, S> {
     fn verify(&self, token: &[u8; 32]) -> Option<AuthResult> {
+        self.store.at_login(|| self.verify_token(token))
+    }
+}
+
+impl<S: PrincipalStore + CredentialStore + DamageStore> PrincipalVerifier<'_, S> {
+    fn verify_token(&self, token: &[u8; 32]) -> Option<AuthResult> {
         let hash = token_hash(token);
         // Any store failure refuses: identity is uncertain.
         let Some(record) = self.store.principal_by_token(&hash).ok()? else {

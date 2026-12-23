@@ -50,9 +50,11 @@ fn refusal(code: &str, text: impl fmt::Display) -> Refusal {
 /// The kernel's codes that the table names; any other error is a failed read.
 fn kernel_refusal(e: &KernelError) -> Refusal {
     match e {
-        KernelError::NotFound | KernelError::Conflict(_) | KernelError::CorruptStore => Refusal {
-            line: downgrade::kernel_err(e),
-        },
+        KernelError::NotFound | KernelError::Conflict(_) | KernelError::CorruptStore(_) => {
+            Refusal {
+                line: downgrade::kernel_err(e),
+            }
+        }
         e => refusal("ledger_unusable", format_args!("the read failed ({e})")),
     }
 }
@@ -64,7 +66,10 @@ fn open_refusal(home: &Path, e: &OpenError) -> Refusal {
         OpenError::NeedsMigration(v) => return refusal("ledger_older", older_schema(home, *v)),
         OpenError::NewerVersion(_) => "ledger_newer",
         OpenError::UnsafeFile(_) | OpenError::Unavailable => "ledger_unusable",
-        OpenError::Corrupt | OpenError::AuditNumbers => "corrupt_store",
+        OpenError::Corrupt
+        | OpenError::AuditNumbers
+        | OpenError::DamagedUpgrade(_)
+        | OpenError::OtherSchema => "corrupt_store",
     };
     refusal(code, e)
 }
@@ -177,6 +182,7 @@ mod tests {
 
     /// No other code than those of the table, whatever the read answers.
     #[test]
+    #[allow(clippy::disallowed_methods)]
     fn kernel_errors_have_a_code_of_the_table() {
         let code = |e: KernelError| {
             let line = kernel_refusal(&e).to_string();
@@ -184,7 +190,10 @@ mod tests {
         };
         assert_eq!(code(KernelError::NotFound), "not_found");
         assert_eq!(code(KernelError::Conflict("x")), "conflict");
-        assert_eq!(code(KernelError::CorruptStore), "corrupt_store");
+        assert_eq!(
+            code(swarm_kernel_core::traits::StoreError::corrupt().into()),
+            "corrupt_store"
+        );
         for e in [
             KernelError::Internal,
             KernelError::Busy { retry_after_ms: 1 },
