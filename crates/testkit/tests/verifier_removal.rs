@@ -134,7 +134,8 @@ mod tests {
         let mut h = authority_harness::<St>(&json!({
             "clock": {"now_utc_ms": NOW},
             "policy": policy(created, &BEFORE),
-            "principals": {"operator": {"kind": "operator", "id": OP, "scopes": [SWARM]},
+            "principals": {"operator": {"kind": "operator", "id": OP, "scopes": [SWARM],
+                    "capabilities": ["availability"]},
                 "driver": {"kind": "driver", "id": DRV, "scopes": [SWARM], "operator": OP,
                     "capabilities": caps},
                 "second": {"kind": "driver", "id": DRV2, "scopes": [SWARM], "operator": OP,
@@ -506,6 +507,109 @@ mod tests {
         ok(&call(&mut h, "driver", "message.send", &p));
         let l = ok(&call(&mut h, "second", "driver.lease", &json!({"max": 16})));
         assert_eq!(bodies(&l), ["new"]);
+    }
+
+    /// The availability of `member`, as its driver reports it.
+    fn report<St: FixtureStore>(h: &mut Harness<St>, member: &str, state: &str, id: &str) {
+        let mut p = json!({"swarm_id": SWARM, "session": session(member), "state": state,
+            "report_id": id});
+        if state == "unavailable" {
+            p["reason"] = json!("usage_limit");
+        }
+        ok(&call(h, "driver", "driver.availability", &p));
+    }
+
+    fn idle<St: FixtureStore>(h: &mut Harness<St>, member: &str) {
+        let p = json!({"sessions": [{"state": "idle", "session": session(member)}]});
+        ok(&call(h, "driver", "driver.occupancy", &p));
+    }
+
+    fn lease<St: FixtureStore>(h: &mut Harness<St>) -> Vec<String> {
+        bodies(&ok(&call(h, "driver", "driver.lease", &json!({"max": 16}))))
+    }
+
+    /// Bob is `unavailable`, so his messages are held and their time stands still. His
+    /// removal releases that time and settles the same messages, in one commit.
+    fn held<St: FixtureStore>() {
+        let rows: Vec<Row> = vec![
+            ("lead", "bob", "queued", false),
+            ("alice", "bob", "queued", true),
+            ("kid", "bob", "queued", false),
+            ("lead", "kid", "queued", false),
+        ];
+        let mut h = harness::<St>(true, &rows);
+        report(&mut h, "bob", "unavailable", "r1");
+        report(&mut h, "kid", "unavailable", "r2");
+        h.clock.advance(60_000);
+        h.tick().unwrap();
+        let was = ledger(&h);
+        assert!(
+            was.values()
+                .all(|d| d.status.state == S::Queued && d.hold.is_some())
+        );
+        ok(&commit(&mut h, 1, 1, &policy(true, &AFTER)));
+        let is = ledger(&h);
+        for (n, row) in (1..).zip(&rows) {
+            let (was, is) = (&was[&id(n)], &is[&id(n)]);
+            let got = (
+                is.status.state,
+                is.status.outcome_unknown,
+                is.domain.stranded,
+            );
+            assert_eq!(got, expected(*row, was), "{row:?}");
+        }
+        h.clock.advance(3_600_000);
+        h.tick().unwrap();
+        let end = ledger(&h);
+        assert_eq!(
+            end[&id(2)].status.state,
+            S::Expired,
+            "stranded, at its deadline"
+        );
+    }
+
+    #[test]
+    fn a_removal_settles_held_messages_sqlite() {
+        held::<SqliteStore>();
+    }
+
+    #[test]
+    fn a_removal_settles_held_messages_memory() {
+        held::<MemoryStore>();
+    }
+
+    /// Alice is `probing`, and the one message that tries her out is bob's. After his removal
+    /// her next `idle` closes the probe, and she gets the next message.
+    fn probe<St: FixtureStore>() {
+        let rows: Vec<Row> = vec![
+            ("bob", "alice", "queued", false),
+            ("bob", "alice", "queued", false),
+            ("lead", "alice", "queued", false),
+        ];
+        let mut h = harness::<St>(true, &rows);
+        idle(&mut h, "alice");
+        report(&mut h, "alice", "unavailable", "r1");
+        assert_eq!(lease(&mut h), [""; 0]);
+        let p = json!({"swarm_id": SWARM, "member_id": "alice", "operation_id": "release"});
+        ok(&call(&mut h, "operator", "member.release", &p));
+        assert_eq!(lease(&mut h), ["body 1"]);
+        ok(&commit(&mut h, 1, 1, &policy(true, &AFTER)));
+        let state = |h: &Harness<St>, n| ledger(h)[&id(n)].status.state;
+        assert_eq!(state(&h, 1), S::Uncertain);
+        assert_eq!(state(&h, 2), S::Expired);
+        assert_eq!(lease(&mut h), [""; 0], "the probe is still open");
+        idle(&mut h, "alice");
+        assert_eq!(lease(&mut h), ["body 3"]);
+    }
+
+    #[test]
+    fn a_removed_sender_leaves_no_probe_open_sqlite() {
+        probe::<SqliteStore>();
+    }
+
+    #[test]
+    fn a_removed_sender_leaves_no_probe_open_memory() {
+        probe::<MemoryStore>();
     }
 
     /// An adopted member keeps its deliveries; removed by a later policy, it loses them like
