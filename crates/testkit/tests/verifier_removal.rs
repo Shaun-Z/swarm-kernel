@@ -297,6 +297,26 @@ mod tests {
         }
         assert!(touched.len() > 100, "{}", touched.len());
         assert_eq!(changed(&r.events), touched, "one message.state each");
+        // Who has a delivery that went from `queued` to `uncertain` is told to look again.
+        let again: BTreeSet<String> = touched
+            .iter()
+            .filter(|n| was[*n].status.state == S::Queued && is[*n].status.state == S::Uncertain)
+            .map(|n| is[n].recipient.to_string())
+            .collect();
+        let mut hints: Vec<String> = r
+            .events
+            .iter()
+            .filter_map(|e| match e {
+                Event::InboxAvailable { member, .. } => Some(member.to_string()),
+                _ => None,
+            })
+            .collect();
+        hints.sort();
+        assert_eq!(
+            hints,
+            again.into_iter().collect::<Vec<_>>(),
+            "inbox.available"
+        );
 
         // What a termination does with kid's deliveries, the removal does with bob's.
         let of = |who: &str, sent: bool| -> Vec<String> {
