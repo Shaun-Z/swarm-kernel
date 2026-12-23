@@ -1676,11 +1676,11 @@ mod tests {
         check_invariants(&path, None);
     }
 
-    /// A v8 database migrates to v9: lineage rows keep their explicit grants, the
-    /// rebuilt table accepts NULL grants (default rules, #1393 B) and the switch
-    /// settlement table starts empty.
+    /// A v8 database is upgraded: lineage rows keep their explicit grants, the switch
+    /// settlement table starts empty, and a row without a list (default rules, #1393 B)
+    /// says so with the word `null`. A missing value is refused (V19, N1).
     #[test]
-    fn a_v8_database_migrates_to_v9_with_nullable_lineage_grants() {
+    fn a_v8_database_keeps_its_grants_and_can_store_that_there_are_none() {
         use swarm_kernel_core::lineage::LineageState;
         let dir = temp_store_dir().unwrap();
         let _guard = DirGuard(dir.clone());
@@ -1710,12 +1710,16 @@ mod tests {
         assert_eq!(lineage[0].state, LineageState::Admitted);
         drop(store);
         let c = Connection::open(&path).unwrap();
-        c.execute_batch(&format!(
-            "INSERT INTO lineage (swarm_id, member_id, generation, parent_member_id, provider,
-               grants, depth, state, origin_node, admitted_at)
-             VALUES ('{SWARM}', 'imported', 1, 'lead', 'codex', NULL, 1, 'admitted', '{NODE}', {NOW});"
-        ))
-        .unwrap();
+        let insert = |grants: &str| {
+            c.execute_batch(&format!(
+                "INSERT INTO lineage (swarm_id, member_id, generation, parent_member_id, provider,
+                   grants, depth, state, origin_node, admitted_at)
+                 VALUES ('{SWARM}', 'imported', 1, 'lead', 'codex', {grants}, 1, 'admitted',
+                   '{NODE}', {NOW});"
+            ))
+        };
+        insert("NULL").unwrap_err();
+        insert("CAST('null' AS BLOB)").unwrap();
         let settlements: i64 = c
             .query_row("SELECT COUNT(*) FROM switch_settlements", [], |r| r.get(0))
             .unwrap();
