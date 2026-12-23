@@ -494,7 +494,7 @@ mod tests {
             pragmas["user_version"],
             format!("Integer({SCHEMA_VERSION})")
         );
-        assert_eq!(SCHEMA_VERSION, 18);
+        assert_eq!(SCHEMA_VERSION, 19);
         use swarm_kernel_core::traits::{ControlStore, OutboxStore, PrincipalRef, PrincipalStore};
         assert!(store.swarm(&SWARM.parse().unwrap()).unwrap().is_some());
         assert!(store.delivery(&D1.parse().unwrap()).unwrap().is_some());
@@ -903,11 +903,11 @@ mod tests {
         for point in [points::PRINCIPAL, points::PRINCIPAL_COMMIT] {
             let mut h = harness();
             let store = h.service.store_mut();
-            for (child, hash) in [(driver, [1; 32]), (observer, [2; 32])] {
-                store
-                    .create_principal(child, Some(OP.parse().unwrap()), hash, WallMs(NOW))
-                    .unwrap();
-            }
+            // The fixture stores its driver itself.
+            assert!(store.principal(&driver).unwrap().is_some());
+            store
+                .create_principal(observer, Some(OP.parse().unwrap()), [2; 32], WallMs(NOW))
+                .unwrap();
             store
                 .set_passphrase(
                     PassphraseRecord {
@@ -1063,10 +1063,9 @@ mod tests {
         let kept = store.principal(&op).unwrap().unwrap().scopes;
         assert_eq!(kept.into_iter().collect::<Vec<_>>(), [swarm]);
         assert!(store.principals().is_err(), "the row is unreadable");
-        let done = store
-            .revoke_principal(&op, WallMs(NOW), &[])
-            .unwrap()
-            .unwrap();
+        // Through the service, which ends the driver's sessions with it.
+        let (done, _) = h.service.revoke_principal(&op).unwrap();
+        let store = h.service.store_mut();
         assert_eq!(done.orphaned_count, 2);
         assert_eq!(done.orphaned, [SWARM.parse().unwrap()]);
         let p = store.principal(&op).unwrap().unwrap();
@@ -2823,7 +2822,7 @@ mod tests {
             format!(
                 "INSERT INTO credentials (credential_id, swarm_id, member, session_id, epoch,
                      ceiling, issued_by, issued_at, expires_at, token_hash, state, state_at)
-                 VALUES ('{id}', '{SWARM}', 'alice', '{S1}', {epoch}, NULL, '{issued_by}',
+                 VALUES ('{id}', '{SWARM}', 'alice', '{S1}', {epoch}, x'6E756C6C', '{issued_by}',
                      1000, {expires}, {hash}, '{state}', {state_at})"
             )
         };

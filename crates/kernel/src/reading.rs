@@ -66,7 +66,10 @@ fn open_refusal(home: &Path, e: &OpenError) -> Refusal {
         OpenError::NeedsMigration(v) => return refusal("ledger_older", older_schema(home, *v)),
         OpenError::NewerVersion(_) => "ledger_newer",
         OpenError::UnsafeFile(_) | OpenError::Unavailable => "ledger_unusable",
-        OpenError::Corrupt | OpenError::AuditNumbers => "corrupt_store",
+        OpenError::Corrupt
+        | OpenError::AuditNumbers
+        | OpenError::DamagedUpgrade(_)
+        | OpenError::OtherSchema => "corrupt_store",
     };
     refusal(code, e)
 }

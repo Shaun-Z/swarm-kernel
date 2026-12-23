@@ -703,6 +703,8 @@ mod tests {
             let log = std::fs::read_to_string(home.path.join("logs/kernel.log")).unwrap();
             let line = format!("swarm {}: a stored delivery row is damaged", s.swarm);
             assert_eq!(log.matches(&line).count(), 1, "{sql}: {log}");
+            // Whoever waits for the kernel to serve has the damage in the log by then.
+            assert!(log.find(&line) < log.rfind("serving:"), "{sql}: {log}");
         }
     }
 

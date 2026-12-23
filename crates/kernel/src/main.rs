@@ -731,7 +731,7 @@ fn serve(home: &Path) -> Result<(), String> {
         .map_err(|_| "the randomness source failed")?;
 
     // Before anything announces this kernel: a ledger it cannot serve stops it here.
-    let service = Service::to_serve(
+    let mut service = Service::to_serve(
         store,
         Arc::new(os::SystemClock::new()),
         Arc::new(os::OsRandom),
@@ -739,6 +739,10 @@ fn serve(home: &Path) -> Result<(), String> {
         settings.config,
     )
     .map_err(|e| format!("service: {}", e.code().as_str()))?;
+    service.start();
+    for note in service.take_notes() {
+        log.warn(&format!("start: {note}"));
+    }
 
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_io()

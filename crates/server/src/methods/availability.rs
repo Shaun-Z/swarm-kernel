@@ -509,7 +509,17 @@ impl<S: Store> Service<S> {
     /// What a kernel does once before it serves its first request, for no caller. It is
     /// not part of [`Service::new`], because the offline commands open the ledger
     /// read-only. Damage it meets marks its Swarm; nothing here stops the start.
+    ///
+    /// A kernel calls it before it announces itself, so that its log names the damage
+    /// first; the transport calls it for whoever did not. Only the first call counts.
     pub fn start(&mut self) {
+        if std::mem::replace(&mut self.started, true) {
+            return;
+        }
+        // First what the check of the ledger found: whatever fails below, no damaged Swarm
+        // is served.
+        self.contain_damage();
+        self.check_proposals();
         let now = self.now();
         self.correct_waits(now);
     }

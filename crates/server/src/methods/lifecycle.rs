@@ -667,6 +667,32 @@ impl<S: Store> Service<S> {
         Ok((result, Vec::new()))
     }
 
+    /// A pending proposal is still what its digest was made of. Otherwise the row is
+    /// damaged, and an approval would admit something that nobody reviewed.
+    fn check_proposal(&self, p: &Proposal) -> Result<(), KernelError> {
+        let made = proposal_digest(p.swarm, p).ok().ok_or(());
+        let same = made.and_then(|d| (d == p.proposal_digest).then_some(()).ok_or(()));
+        self.decoded(&p.swarm, "proposal", same)
+    }
+
+    /// The pending proposals of the ledger at the start (SPEC §15.11).
+    pub(crate) fn check_proposals(&mut self) {
+        match self.store.proposals_at_start() {
+            Ok(pending) => {
+                for p in pending {
+                    // Its Swarm is recorded and marked below.
+                    let _ = self.check_proposal(&p);
+                }
+            }
+            // `member.approve` checks the proposal again.
+            Err(e) => self.notes.push(format!(
+                "the check of the stored proposals failed ({})",
+                KernelError::from(e).code().as_str()
+            )),
+        }
+        self.contain_damage();
+    }
+
     // ------------------------------------------------------------ member.approve
 
     pub(crate) fn member_approve(&mut self, caller: &Caller, p: MemberApproveParams) -> Outcome {
@@ -697,7 +723,8 @@ impl<S: Store> Service<S> {
                 proposal.proposal_id
             )));
         }
-        // 2. The digest the operator reviewed.
+        // 2. The digest the operator reviewed, of the proposal as it is stored now.
+        self.check_proposal(&proposal)?;
         if p.proposal_digest.to_bytes() != Some(proposal.proposal_digest) {
             return Err(refused(Reason::DigestDiffers));
         }

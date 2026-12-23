@@ -5,11 +5,11 @@
 
 /// The schema version this build writes. A database with a higher version was
 /// written by a newer kernel and is refused (no downgrade).
-pub const VERSION: u32 = 18;
+pub const VERSION: u32 = 19;
 
 /// Migration `n` (index `n - 1`) moves the schema from version `n - 1` to `n`.
-pub const MIGRATIONS: [&str; 18] = [
-    V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14, V15, V16, V17, V18,
+pub const MIGRATIONS: [&str; 19] = [
+    V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14, V15, V16, V17, V18, V19,
 ];
 
 const V1: &str = r"
@@ -820,7 +820,7 @@ ALTER TABLE swarm_authority ADD COLUMN created_placement TEXT;
 /// in `state_at`: an observed expiry, or `revoked` with the row of the §15.3 table
 /// that ended it in `end_cause`, written by the transaction that caused it.
 /// `issued_by` is the issuing principal's prefixed ID; `ceiling` is canonical JSON of a grant list
-/// or NULL (the member's effective grants).
+/// or NULL (the member's effective grants); since V19 `null` instead of NULL.
 const V17: &str = r"
 CREATE TABLE credentials (
     credential_id TEXT PRIMARY KEY,
@@ -862,4 +862,68 @@ UPDATE shadow_attempts SET next_deadline = 9007199254740991
     WHERE typeof(next_deadline) = 'integer' AND next_deadline > 9007199254740991;
 CREATE INDEX deliveries_inbox ON deliveries (swarm, recipient, admission_order)
     WHERE state IN ('queued', 'dispatching', 'handed_off', 'uncertain');
+";
+
+/// DAMAGE-CONTAIN: "no ceiling" and "no grants of its own" are written out, as the JSON
+/// `null`. As a missing value they could not be told from a value that was lost, and both
+/// give more than any list does. Only a value that an earlier kernel left out becomes
+/// `null` here; from now on a missing one is damage.
+const V19: &str = r"
+CREATE TABLE credentials_v19 (
+    credential_id TEXT PRIMARY KEY,
+    swarm_id TEXT NOT NULL,
+    member TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    epoch INTEGER NOT NULL CHECK (epoch >= 1),
+    ceiling BLOB NOT NULL,
+    issued_by TEXT NOT NULL,
+    issued_at INTEGER NOT NULL CHECK (issued_at >= 0),
+    expires_at INTEGER NOT NULL CHECK (expires_at > issued_at),
+    token_hash BLOB NOT NULL UNIQUE CHECK (length(token_hash) = 32),
+    state TEXT NOT NULL CHECK (state IN ('live', 'revoked', 'expired')),
+    state_at INTEGER CHECK (state_at IS NULL OR state_at >= 0),
+    end_cause TEXT CHECK (end_cause IS NULL OR end_cause IN
+        ('revoked', 'authority_left', 'issuer_revoked', 'member_ended', 'session_ended')),
+    CHECK ((state = 'live') = (state_at IS NULL)),
+    CHECK ((state = 'revoked') = (end_cause IS NOT NULL))
+) STRICT;
+INSERT INTO credentials_v19
+    SELECT credential_id, swarm_id, member, session_id, epoch, coalesce(ceiling, x'6E756C6C'),
+        issued_by, issued_at, expires_at, token_hash, state, state_at, end_cause
+    FROM credentials;
+DROP TABLE credentials;
+ALTER TABLE credentials_v19 RENAME TO credentials;
+CREATE INDEX credentials_live_by_session ON credentials (session_id) WHERE state = 'live';
+CREATE INDEX credentials_live_by_swarm ON credentials (swarm_id) WHERE state = 'live';
+CREATE INDEX credentials_live_by_issuer ON credentials (issued_by) WHERE state = 'live';
+CREATE INDEX credentials_live_expiry ON credentials (expires_at) WHERE state = 'live';
+CREATE INDEX credentials_dead ON credentials (swarm_id, state_at) WHERE state <> 'live';
+
+CREATE TABLE lineage_v19 (
+    swarm_id TEXT NOT NULL,
+    member_id TEXT NOT NULL,
+    generation INTEGER NOT NULL,
+    parent_member_id TEXT NOT NULL,
+    provider TEXT NOT NULL,
+    grants BLOB NOT NULL,
+    depth INTEGER NOT NULL,
+    state TEXT NOT NULL,
+    origin_node TEXT NOT NULL,
+    admitted_at INTEGER NOT NULL,
+    activated_at INTEGER,
+    activated_epoch INTEGER,
+    terminated_at INTEGER,
+    terminated_reason TEXT,
+    terminated_by TEXT,
+    PRIMARY KEY (swarm_id, member_id, generation)
+) STRICT;
+INSERT INTO lineage_v19
+    SELECT swarm_id, member_id, generation, parent_member_id, provider,
+        coalesce(grants, x'6E756C6C'), depth, state, origin_node, admitted_at, activated_at,
+        activated_epoch, terminated_at, terminated_reason, terminated_by
+    FROM lineage;
+DROP TABLE lineage;
+ALTER TABLE lineage_v19 RENAME TO lineage;
+CREATE INDEX lineage_live ON lineage (swarm_id, member_id, generation)
+    WHERE state != 'terminated';
 ";

@@ -278,6 +278,10 @@ pub enum OpenError {
     NewerVersion(u32),
     /// The integrity check failed, or the file is not a database.
     Corrupt,
+    /// The schema is this old, and an upgrade needs a ledger without damage.
+    DamagedUpgrade(u32),
+    /// The tables, indexes or triggers are not the ones that the migrations make.
+    OtherSchema,
     /// SQLite or the file system refused; no details are exposed.
     Unavailable,
     /// The `audit` table has a row number after which no more can follow, so no write
@@ -297,6 +301,15 @@ impl std::fmt::Display for OpenError {
                 "database schema version {v} needs an upgrade; stop the kernel to upgrade"
             ),
             OpenError::Corrupt => f.write_str("the database failed an integrity check"),
+            OpenError::DamagedUpgrade(v) => write!(
+                f,
+                "the ledger is damaged: a stored value is broken, and a ledger with schema \
+                 version {v} is upgraded only without damage"
+            ),
+            OpenError::OtherSchema => f.write_str(
+                "the tables of the ledger are not the ones this kernel makes: the ledger is \
+                 damaged, or another build of the kernel made it",
+            ),
             OpenError::Unavailable => f.write_str("the database could not be opened"),
             OpenError::AuditNumbers => f.write_str(
                 "a row number of the audit table is damaged: after it nothing more can be written",
@@ -342,6 +355,8 @@ pub struct SqliteStore {
     reader: Option<swarm_kernel_core::traits::Reader>,
     /// Log lines of the check of a serving start.
     start_notes: Vec<String>,
+    /// This open upgraded a ledger from before kernels stored their identity.
+    before_identities: bool,
 }
 
 impl std::fmt::Debug for SqliteStore {
@@ -516,8 +531,10 @@ impl SqliteStore {
             left_out: "[]".to_owned(),
             reader: None,
             start_notes: Vec::new(),
+            before_identities: false,
         };
         store.configure()?;
+        store.before_identities = store.schema_version()? == 1;
         store.migrate(migrate)?;
         Ok(store)
     }
@@ -556,6 +573,7 @@ impl SqliteStore {
             left_out: "[]".to_owned(),
             reader: None,
             start_notes: Vec::new(),
+            before_identities: false,
         };
         store
             .conn
@@ -636,6 +654,19 @@ impl SqliteStore {
         if !allowed && version != 0 && version < schema::VERSION {
             return Err(OpenError::NeedsMigration(version));
         }
+        // No upgrade beside damage: a migration rewrites tables, and what it makes of a
+        // broken value nobody could tell from a sound one.
+        let damaged = |e| match e {
+            // A broken value that the check of the older schema allows.
+            StoreError::Corrupt(_) | StoreError::Conflict => OpenError::DamagedUpgrade(version),
+            e => OpenError::from(e),
+        };
+        if version != 0 && version < schema::VERSION {
+            self.integrity().map_err(|e| match e {
+                OpenError::Corrupt => OpenError::DamagedUpgrade(version),
+                e => e,
+            })?;
+        }
         let pending = schema::MIGRATIONS
             .iter()
             .enumerate()
@@ -649,8 +680,7 @@ impl SqliteStore {
                 .conn
                 .transaction_with_behavior(TransactionBehavior::Exclusive)
                 .map_err(|e| OpenError::from(sql_err(&e)))?;
-            tx.execute_batch(sql)
-                .map_err(|e| OpenError::from(sql_err(&e)))?;
+            tx.execute_batch(sql).map_err(|e| damaged(sql_err(&e)))?;
             tx.execute_batch(&format!("PRAGMA user_version={next}"))
                 .map_err(|e| OpenError::from(sql_err(&e)))?;
             tx.commit().map_err(|e| OpenError::from(sql_err(&e)))?;
@@ -2802,6 +2832,10 @@ fn principal_from(c: &Connection, row: PrincipalRow) -> Result<FoundPrincipal, S
             .transpose()?,
         revoked,
     };
+    // A revocation takes the token hash away, and nothing else does.
+    if record.revoked == record.token_hash.is_some() {
+        return Err(corrupt());
+    }
     Ok(FoundPrincipal {
         record,
         unreadable_grant,
@@ -2813,16 +2847,18 @@ fn principal_from(c: &Connection, row: PrincipalRow) -> Result<FoundPrincipal, S
 /// record. The one rule for authentication, every request, every write, every event and
 /// every credential the principal issued. A record whose operator is gone is refused
 /// while that lasts; nothing marks it as ended, so a repair brings it back (Lead #423).
+/// Only a revocation takes the token hash away, so a record without one is not live
+/// whatever its mark says (SPEC §15.11).
 pub(crate) fn principal_live_in(
     c: &Connection,
     who: &PrincipalRef,
 ) -> Result<Option<bool>, StoreError> {
     c.query_row(
-        "SELECT p.revoked = 0 AND p.kind = ?2 AND CASE ?2
+        "SELECT p.revoked = 0 AND p.token_hash IS NOT NULL AND p.kind = ?2 AND CASE ?2
              WHEN 'operator' THEN p.operator IS NULL
              ELSE EXISTS (SELECT 1 FROM principals AS o
                 WHERE o.principal_id = p.operator AND o.kind = 'operator'
-                  AND o.operator IS NULL AND o.revoked = 0) END
+                  AND o.operator IS NULL AND o.revoked = 0 AND o.token_hash IS NOT NULL) END
          FROM principals AS p WHERE p.principal_id = ?1",
         params![principal(who), who.kind()],
         |r| r.get(0),
@@ -3066,6 +3102,8 @@ impl PrincipalStore for SqliteStore {
             points::PRINCIPAL_COMMIT,
             Of::Nobody("principal"),
             |tx, _| {
+                // A new token would bring a revoked principal back whose mark is damaged.
+                principal_in(tx, id)?;
                 let changed = tx
                     .execute(
                         "UPDATE principals SET epoch = epoch + 1, token_hash = ?2
@@ -3128,7 +3166,7 @@ impl PrincipalStore for SqliteStore {
                 let changed = tx
                     .execute(
                         "UPDATE principals SET epoch = epoch + 1, revoked = 1, token_hash = NULL
-                         WHERE principal_id = ?1 AND revoked <> 1",
+                         WHERE principal_id = ?1 AND (revoked <> 1 OR token_hash IS NOT NULL)",
                         [target],
                     )
                     // Only a damaged epoch breaks a constraint here: not a conflict
@@ -3204,11 +3242,25 @@ impl PrincipalStore for SqliteStore {
     }
 
     fn node_id(&mut self, fresh: NodeId) -> Result<NodeId, StoreError> {
+        let before_identities = self.before_identities;
         self.write(
             points::PRINCIPAL,
             points::PRINCIPAL_COMMIT,
             Of::All("meta"),
             |tx, _| {
+                // Only a kernel with an identity takes a Swarm. One that is gone was
+                // damaged, and a new one would give every later message another origin.
+                let lost: bool = tx
+                    .query_row(
+                        "SELECT EXISTS (SELECT 1 FROM swarms)
+                           AND NOT EXISTS (SELECT 1 FROM meta WHERE key = 'node_id')",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .map_err(|e| sql_err(&e))?;
+                if lost && !before_identities {
+                    return Err(corrupt());
+                }
                 tx.execute(
                     "INSERT OR IGNORE INTO meta (key, value) VALUES ('node_id', ?1)",
                     [fresh.to_string()],
