@@ -8288,6 +8288,9 @@ mod tests {
                     ),
                     true,
                 ),
+                // One that was held and waits again: only its hard end is too late.
+                (delivery(&format!("hard_end = {week}"), 4), true),
+                (delivery(&format!("hard_end = {}", week + 1), 4), false),
                 (
                     delivery(&format!("hard_end = {}, held_remaining = 1", week + 1), 4),
                     false,
