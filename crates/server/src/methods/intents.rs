@@ -15,7 +15,7 @@ use swarm_kernel_core::binding::{
     EffectDomain, intent_may_have_run, kind_from_0_3_input, may_abandon_intent, may_act_on_intent,
 };
 use swarm_kernel_core::error::{KernelError, Reason};
-use swarm_kernel_core::ids::{BindingKind, DeliveryId, IntentId, MemberId, ReplayKey, SwarmId};
+use swarm_kernel_core::ids::{BindingKind, IntentId, MemberId, ReplayKey, SwarmId};
 use swarm_kernel_core::lineage::{
     Intent, IntentFilter, IntentKind, IntentOrigin, IntentState, IntentUpsert, LaunchDigests,
     LifecycleWrite, LineageState, MAX_INTENTS_PER_SWARM, PlacementWrite, SessionPin,
@@ -35,6 +35,7 @@ use swarm_kernel_proto::text::Str;
 use swarm_kernel_proto::wire::{DriverBinding, PolicyCommitParams, SessionRef};
 
 use super::Outcome;
+use super::domain::Stranded;
 use super::lifecycle::{after, digest_bytes, intent_wire, next_seq, refused, replay_in_use, uint};
 use super::page::{PageBudget, encoded_len};
 use crate::caller::Caller;
@@ -270,7 +271,7 @@ impl<S: Store> Service<S> {
     pub(crate) fn prepare_lifecycle_write(
         &self,
         write: &mut LifecycleWrite,
-    ) -> Result<(Vec<DeliveryId>, bool), KernelError> {
+    ) -> Result<(Vec<Stranded>, bool), KernelError> {
         if !write.intents.is_empty() {
             self.cascade_dependencies(write)?;
         }

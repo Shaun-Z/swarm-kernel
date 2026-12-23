@@ -29,6 +29,14 @@ pub(crate) fn session_domain(session: &SessionRecord) -> Result<Option<DedupDoma
     Ok(DedupDomain::of_session(&session.owner, &binding))
 }
 
+/// A delivery that a committed change stranded or expired first, for its events.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Stranded {
+    pub delivery: DeliveryId,
+    /// Its stored state before the change was `queued`.
+    pub was_queued: bool,
+}
+
 impl<S: Store> Service<S> {
     /// The domain of `d`'s recipient's current session, `None` without one.
     pub(crate) fn recipient_domain(
@@ -96,7 +104,7 @@ impl<S: Store> Service<S> {
     pub(crate) fn strand_for_session_changes(
         &self,
         write: &mut LifecycleWrite,
-    ) -> Result<Vec<DeliveryId>, KernelError> {
+    ) -> Result<Vec<Stranded>, KernelError> {
         let mut after: BTreeMap<MemberId, Option<DedupDomain>> = BTreeMap::new();
         for e in write
             .ended_sessions
@@ -157,7 +165,10 @@ impl<S: Store> Service<S> {
                 }
                 None => {
                     write.deliveries.push(strand);
-                    stranded.push(d.delivery_id);
+                    stranded.push(Stranded {
+                        delivery: d.delivery_id,
+                        was_queued: d.status.state == DeliveryState::Queued,
+                    });
                 }
             }
         }
@@ -183,7 +194,10 @@ impl<S: Store> Service<S> {
         };
         self.commit_transitions(std::slice::from_ref(&w), Vec::new(), None)?;
         self.committed()?;
-        self.stranded.push(d.delivery_id);
+        self.stranded.push(Stranded {
+            delivery: d.delivery_id,
+            was_queued: false,
+        });
         self.store
             .delivery(&d.delivery_id)?
             .ok_or_else(|| self.missing("delivery"))
@@ -192,15 +206,19 @@ impl<S: Store> Service<S> {
     /// `message.state` events for the deliveries a committed change stranded or
     /// expired first.
     /// A delivery whose event cannot be built costs only its own event
-    /// ([`Service::not_sent`]).
-    pub(crate) fn stranded_events(&mut self, ids: &[DeliveryId]) -> Vec<Event> {
-        let mut events = Vec::with_capacity(ids.len());
-        for id in ids {
-            let event = self
-                .store
-                .delivery(id)
-                .map_err(KernelError::from)
-                .and_then(|d| d.map(|d| self.state_event(&d)).transpose());
+    /// ([`Service::not_sent`]). A delivery that was `queued` is listed again: its
+    /// recipient gets the hint.
+    pub(crate) fn stranded_events(&mut self, stranded: &[Stranded]) -> Vec<Event> {
+        let mut events = Vec::with_capacity(stranded.len());
+        for s in stranded {
+            let id = &s.delivery;
+            let record = self.store.delivery(id).map_err(KernelError::from);
+            if s.was_queued
+                && let Ok(Some(d)) = &record
+            {
+                self.hint_inbox(&d.message_id.swarm, &d.recipient);
+            }
+            let event = record.and_then(|d| d.map(|d| self.state_event(&d)).transpose());
             match event {
                 Ok(Some(event)) => events.push(event),
                 Ok(None) => {}

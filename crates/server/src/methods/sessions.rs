@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use swarm_kernel_core::binding::{SessionEndReason, SessionOwner};
 use swarm_kernel_core::error::KernelError;
-use swarm_kernel_core::ids::{DeliveryId, DriverId, IntentId, MemberId, SwarmId};
+use swarm_kernel_core::ids::{DriverId, IntentId, MemberId, SwarmId};
 use swarm_kernel_core::lineage::{Intent, IntentKind, LifecycleWrite, SessionEnd};
 use swarm_kernel_core::traits::{PrincipalRef, Revocation, SessionRecord, WallMs};
 use swarm_kernel_proto::authority::{
@@ -19,6 +19,7 @@ use swarm_kernel_proto::envelope::Method;
 use swarm_kernel_proto::text::Str;
 
 use super::Outcome;
+use super::domain::Stranded;
 use super::lifecycle::{next_seq, session_wire};
 use crate::caller::Caller;
 use crate::event::Event;
@@ -198,15 +199,7 @@ impl<S: Store> Service<S> {
     fn revoke_held(
         &mut self,
         id: &PrincipalRef,
-    ) -> Result<
-        (
-            Revocation,
-            BTreeSet<DriverId>,
-            Vec<DeliveryId>,
-            Vec<SwarmId>,
-        ),
-        KernelError,
-    > {
+    ) -> Result<(Revocation, BTreeSet<DriverId>, Vec<Stranded>, Vec<SwarmId>), KernelError> {
         // Already revoked drivers are included, so their sessions end too.
         let drivers: BTreeSet<DriverId> =
             self.store.drivers_revoked_with(id)?.into_iter().collect();
@@ -232,7 +225,7 @@ impl<S: Store> Service<S> {
         &self,
         owners: &[SessionOwner],
         now: WallMs,
-    ) -> Result<(Vec<LifecycleWrite>, Vec<DeliveryId>, Vec<SwarmId>), KernelError> {
+    ) -> Result<(Vec<LifecycleWrite>, Vec<Stranded>, Vec<SwarmId>), KernelError> {
         let mut by_swarm: BTreeMap<SwarmId, Vec<SessionRecord>> = BTreeMap::new();
         for owner in owners {
             for s in self.store.open_sessions_owned_by(owner)? {
@@ -267,7 +260,7 @@ impl<S: Store> Service<S> {
         swarm: SwarmId,
         sessions: &[SessionRecord],
         now: WallMs,
-    ) -> Result<(LifecycleWrite, Vec<DeliveryId>, bool), KernelError> {
+    ) -> Result<(LifecycleWrite, Vec<Stranded>, bool), KernelError> {
         // Only a Swarm with an authority record has sessions (they are bound under
         // kernel authority); a missing one is a damaged ledger.
         let record = self.authority_of(&swarm)?;
