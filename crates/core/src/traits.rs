@@ -265,16 +265,20 @@ pub trait DamageStore {
     fn put_damage(&self, damage: BTreeSet<Damage>);
 
     /// Runs `login`, which nobody is authenticated for yet: damage it meets in any row
-    /// marks no Swarm ([`Whose::Login`]).
-    fn at_login<T>(&self, login: impl FnOnce() -> T) -> T
+    /// marks no Swarm ([`Whose::Login`]). A login that succeeds has passed the damage
+    /// over, so a row that names no Swarm is logged as one, not as the reason of a refusal.
+    fn at_login<T>(&self, login: impl FnOnce() -> Option<T>) -> Option<T>
     where
         Self: Sized,
     {
         let mut all = self.take_damage();
         let out = login();
-        all.extend(self.take_damage().into_iter().map(|d| Damage {
-            whose: Whose::Login,
-            ..d
+        all.extend(self.take_damage().into_iter().map(|d| match d.whose {
+            Whose::Nobody if out.is_some() => d,
+            _ => Damage {
+                whose: Whose::Login,
+                ..d
+            },
         }));
         self.put_damage(all);
         out
