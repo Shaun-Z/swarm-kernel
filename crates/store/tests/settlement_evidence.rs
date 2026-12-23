@@ -14,6 +14,7 @@ mod tests {
     use swarm_kernel_core::ids::{CredentialId, SwarmId};
     use swarm_kernel_core::lineage::{
         LifecycleStore as _, LifecycleWrite, LineageMember, LineageState, SessionEnd,
+        TerminationReason,
     };
     use swarm_kernel_core::operator::{Grant, GrantId, GrantKind};
     use swarm_kernel_core::traits::{
@@ -251,6 +252,45 @@ mod tests {
             raw(&h).execute_batch(&repair).unwrap();
             h.service.store_mut().commit_lifecycle(w).unwrap();
             assert_eq!(live(&h), [true, true], "{sql}");
+        }
+    }
+
+    /// A write that terminates a member is the proof that it is over, also when its generation
+    /// has an epoch that does not cover the credential.
+    #[test]
+    fn a_member_that_the_write_ends_keeps_no_credential() {
+        for epoch in ["1", "2", "5", "NULL"] {
+            let of = format!("lineage SET activated_epoch = {epoch} WHERE member_id = 'kid'");
+            // The kernel ends the session as well.
+            for scope in ["remove", "stop_all"] {
+                let mut h = harness("kernel", "off");
+                assert_eq!(raw(&h).execute(&format!("UPDATE {of}"), []).unwrap(), 1);
+                let mut p = json!({"swarm_id": SWARM, "scope": scope, "operation_id": "t"});
+                if scope == "remove" {
+                    p["target_member_id"] = json!("kid");
+                }
+                let r = call(&mut h, "operator", "member.terminate", &p);
+                assert!(r.ok().is_some(), "{epoch} {scope}: {r:?}");
+                assert_eq!(live(&h), [true, false], "{epoch} {scope}");
+                let sql = "SELECT count(*) FROM sessions WHERE member = 'kid' AND ended_at > 0";
+                let ended: i64 = raw(&h).query_row(sql, [], |r| r.get(0)).unwrap();
+                assert_eq!(ended, 1, "{epoch} {scope}");
+            }
+            // The store does not need that end.
+            let mut h = harness("kernel", "off");
+            assert_eq!(raw(&h).execute(&format!("UPDATE {of}"), []).unwrap(), 1);
+            let mut w = write(&h);
+            w.raise_lineage().unwrap();
+            let mut over = kid();
+            over.activated_epoch = epoch.parse().ok();
+            over.state = LineageState::Terminated;
+            over.terminated_at = Some(WallMs(NOW + 1));
+            over.terminated_reason = Some(TerminationReason::Removed);
+            over.terminated_by = Some("test".into());
+            w.lineage.push(over);
+            let store = h.service.store_mut();
+            store.commit_lifecycle(w).unwrap();
+            assert_eq!(live(&h), [true, false], "{epoch}");
         }
     }
 
