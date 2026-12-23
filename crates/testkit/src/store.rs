@@ -674,6 +674,14 @@ impl LedgerStore for MemoryStore {
 }
 
 impl MessageStore for MemoryStore {
+    /// Nothing in memory is damaged from outside.
+    fn admissions_at_start(
+        &self,
+        _each: &mut dyn FnMut(swarm_kernel_core::traits::AdmittedOnce),
+    ) -> Result<(), StoreError> {
+        Ok(())
+    }
+
     fn admitted_at(&self, id: &MessageId) -> Result<Option<WallMs>, StoreError> {
         Ok(self.read()?.messages.get(id).map(|(_, at, _)| *at))
     }
@@ -1070,6 +1078,13 @@ impl AuthorityStore for MemoryStore {
     }
 
     /// In ID order: no caller may rely on the order of the list.
+    /// Nothing in memory is damaged from outside.
+    fn handbacks_at_start(
+        &self,
+    ) -> Result<Vec<swarm_kernel_core::authority::HandbackMeta>, StoreError> {
+        Ok(Vec::new())
+    }
+
     fn handbacks_of(&self, swarm: &SwarmId) -> Result<Vec<HandbackId>, StoreError> {
         Ok(self
             .read()?

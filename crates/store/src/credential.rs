@@ -23,10 +23,11 @@ use crate::{
     points, principal_in, principal_live_in, push_audit, record_operation, session_record,
 };
 
-const COLUMNS: &str = "credential_id, swarm_id, member, session_id, epoch, ceiling, issued_by,
+pub(crate) const COLUMNS: &str =
+    "credential_id, swarm_id, member, session_id, epoch, ceiling, issued_by,
     issued_at, expires_at, state, state_at, end_cause";
 
-fn decode(r: &rusqlite::Row<'_>) -> Result<Credential, StoreError> {
+pub(crate) fn decode(r: &rusqlite::Row<'_>) -> Result<Credential, StoreError> {
     let g = |e: rusqlite::Error| sql_err(&e);
     let text = |i: usize| r.get::<_, String>(i).map_err(g);
     let num = |i: usize| r.get::<_, i64>(i).map_err(g).and_then(uint);

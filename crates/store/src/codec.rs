@@ -80,7 +80,7 @@ pub fn principal(p: &PrincipalRef) -> String {
 pub struct Row;
 
 impl Row {
-    /// A `deliveries` row in `DELIVERY_COLUMNS` order.
+    /// A `deliveries` row in `DELIVERY_COLUMNS` order, with `terminal_at` after them.
     pub fn delivery(r: &rusqlite::Row<'_>) -> Result<DeliveryRecord, StoreError> {
         let g = |e: rusqlite::Error| super::codec::sql_err(&e);
         let text = |i: usize| r.get::<_, String>(i).map_err(g);
@@ -187,7 +187,10 @@ impl Row {
                 record.status.state,
                 DeliveryState::Queued | DeliveryState::Dispatching
             );
+        // The time of the end comes with the end.
+        let end_consistent = optional(25)?.is_some() == record.status.state.is_terminal();
         if record.deadline().is_consistent()
+            && end_consistent
             && lease_consistent
             && exposure_consistent
             && strand_consistent

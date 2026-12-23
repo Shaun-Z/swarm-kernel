@@ -57,7 +57,7 @@ fn split<T: std::str::FromStr>(text: &str) -> Result<Vec<T>, StoreError> {
 
 // ---------------------------------------------------------------- lineage rows
 
-const LINEAGE_COLUMNS: &str = "swarm_id, member_id, generation, parent_member_id, provider, \
+pub(crate) const LINEAGE_COLUMNS: &str = "swarm_id, member_id, generation, parent_member_id, provider, \
     grants, depth, state, origin_node, admitted_at, activated_at, activated_epoch, \
     terminated_at, terminated_reason, terminated_by";
 
@@ -79,7 +79,7 @@ pub(crate) fn lineage_reads(
     Ok(())
 }
 
-type LineageRow = (
+pub(crate) type LineageRow = (
     String,
     String,
     i64,
@@ -97,7 +97,7 @@ type LineageRow = (
     Option<String>,
 );
 
-fn lineage_row(r: &Row<'_>) -> rusqlite::Result<LineageRow> {
+pub(crate) fn lineage_row(r: &Row<'_>) -> rusqlite::Result<LineageRow> {
     Ok((
         r.get(0)?,
         r.get(1)?,
@@ -117,7 +117,7 @@ fn lineage_row(r: &Row<'_>) -> rusqlite::Result<LineageRow> {
     ))
 }
 
-fn lineage_from(row: LineageRow) -> Result<LineageMember, StoreError> {
+pub(crate) fn lineage_from(row: LineageRow) -> Result<LineageMember, StoreError> {
     let (swarm, member, generation, parent, provider, grants, depth, state, node, admitted) = (
         row.0, row.1, row.2, row.3, row.4, row.5, row.6, row.7, row.8, row.9,
     );
@@ -190,12 +190,12 @@ fn upsert_lineage(tx: &Connection, m: &LineageMember) -> Result<(), StoreError> 
 
 // ---------------------------------------------------------------- proposals
 
-const PROPOSAL_COLUMNS: &str = "proposal_id, swarm_id, parent_member_id, member_id, provider, \
+pub(crate) const PROPOSAL_COLUMNS: &str = "proposal_id, swarm_id, parent_member_id, member_id, provider, \
     grants, depth, request_digest, launch_digest, prompt_digest, replay_key, reasons, \
     proposal_digest, state, created_at, expires_at, decided_at, decided_by, decision_auth, \
     decision_grant";
 
-fn proposal_from(r: &Row<'_>) -> rusqlite::Result<Result<Proposal, StoreError>> {
+pub(crate) fn proposal_from(r: &Row<'_>) -> rusqlite::Result<Result<Proposal, StoreError>> {
     let raw = (
         r.get::<_, String>(0)?,
         r.get::<_, String>(1)?,
@@ -233,6 +233,11 @@ fn proposal_from(r: &Row<'_>) -> rusqlite::Result<Result<Proposal, StoreError>> 
         if !(1..=PROPOSAL_LIFETIME_MS).contains(&expires_at.saturating_sub(created_at)) {
             return Err(corrupt());
         }
+        let state = ProposalState::parse(&rest.3).ok_or_else(corrupt)?;
+        // The time of the decision comes with it.
+        if rest.6.is_some() != (state != ProposalState::Pending) {
+            return Err(corrupt());
+        }
         Ok(Proposal {
             proposal_id: parse::<ProposalId>(&raw.0)?,
             swarm: parse::<SwarmId>(&raw.1)?,
@@ -249,7 +254,7 @@ fn proposal_from(r: &Row<'_>) -> rusqlite::Result<Result<Proposal, StoreError>> 
             replay_key: parse::<ReplayKey>(&rest.0)?,
             reasons,
             proposal_digest: bytes32(rest.2)?,
-            state: ProposalState::parse(&rest.3).ok_or_else(corrupt)?,
+            state,
             created_at: WallMs(created_at),
             expires_at: WallMs(expires_at),
             decided_at: opt_wall(rest.6)?,
@@ -307,7 +312,7 @@ fn upsert_proposal(tx: &Connection, p: &Proposal) -> Result<(), StoreError> {
 
 // ---------------------------------------------------------------- intents
 
-const INTENT_COLUMNS: &str = "intent_id, swarm_id, seq, kind, member_id, generation, origin, \
+pub(crate) const INTENT_COLUMNS: &str = "intent_id, swarm_id, seq, kind, member_id, generation, origin, \
     expected_session, expected_epoch, binding, launch_digest, prompt_digest, \
     placement_project, placement_workspace, project_ref, publication_digest, depends_on, \
     replay_key, state, lease_epoch, outcome_unknown, lease_driver_epoch, lease_idempotent, \
@@ -315,7 +320,7 @@ const INTENT_COLUMNS: &str = "intent_id, swarm_id, seq, kind, member_id, generat
     lease_attach_epoch, pin_driver, pin_kind";
 
 #[allow(clippy::type_complexity)]
-fn intent_from(r: &Row<'_>) -> rusqlite::Result<Result<Intent, StoreError>> {
+pub(crate) fn intent_from(r: &Row<'_>) -> rusqlite::Result<Result<Intent, StoreError>> {
     let a = (
         r.get::<_, String>(0)?,
         r.get::<_, String>(1)?,
@@ -419,6 +424,11 @@ fn intent_from(r: &Row<'_>) -> rusqlite::Result<Result<Intent, StoreError>> {
         if depends_on.len() > 2 {
             return Err(corrupt());
         }
+        let state = IntentState::parse(&b.8).ok_or_else(corrupt)?;
+        // The time of the end comes with the end.
+        if c.6.is_some() != state.is_terminal() {
+            return Err(corrupt());
+        }
         Ok(Intent {
             intent_id: parse::<IntentId>(&a.0)?,
             swarm: parse::<SwarmId>(&a.1)?,
@@ -435,7 +445,7 @@ fn intent_from(r: &Row<'_>) -> rusqlite::Result<Result<Intent, StoreError>> {
             publication_digest: b.5.map(bytes32).transpose()?,
             depends_on,
             replay_key: parse::<ReplayKey>(&b.7)?,
-            state: IntentState::parse(&b.8).ok_or_else(corrupt)?,
+            state,
             lease_epoch: uint(c.0)?,
             outcome_unknown: c.1,
             lease,
@@ -1083,7 +1093,10 @@ impl LifecycleStore for SqliteStore {
         self.write(
             points::LIFECYCLE,
             points::LIFECYCLE_COMMIT,
-            Of::Swarm(&write.swarm, "member, intent, session, delivery, policy or credential"),
+            Of::Swarm(
+                &write.swarm,
+                "member, intent, session, delivery, policy or credential",
+            ),
             |tx, faults| {
                 commit_in(tx, faults, &write)?;
                 crate::credential::settle_in(tx, &write.swarm, write.at)

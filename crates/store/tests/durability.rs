@@ -3272,7 +3272,7 @@ mod tests {
         ] {
             c.execute(
                 "UPDATE deliveries SET state = ?1, lease_epoch = 1, lease_open = 0,
-                     exposed = 1, outcome_unknown = 1, stranded = 1 WHERE delivery_id = ?2",
+                     terminal_at = iif(?1 IN ('expired', 'consumed'), 5, NULL), exposed = 1, outcome_unknown = 1, stranded = 1 WHERE delivery_id = ?2",
                 [state, D1],
             )
             .unwrap();

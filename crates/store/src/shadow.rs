@@ -15,7 +15,7 @@ use crate::damage::Of;
 use crate::damage::served;
 use crate::{AuditCtx, SqliteStore, points, push_audit, record_operation};
 
-const WINDOW_COLUMNS: &str = "window_id, swarm_id, observer, operator, state, opened_at, \
+pub(crate) const WINDOW_COLUMNS: &str = "window_id, swarm_id, observer, operator, state, opened_at, \
      closed_at, discarded_at, observed_from, policy_revision, control_revision, mode_revision, \
      trust, baseline_trusted, control_rollback, comparator_version, policy, open_operation, \
      close_operation, discard_operation, observations, facts, simulated_seq, scope_project, \
@@ -25,7 +25,9 @@ fn opt_time(v: Option<i64>) -> Result<Option<WallMs>, StoreError> {
     v.map(|t| uint(t).map(WallMs)).transpose()
 }
 
-fn window_from(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<WindowRecord, StoreError>> {
+pub(crate) fn window_from(
+    r: &rusqlite::Row<'_>,
+) -> rusqlite::Result<Result<WindowRecord, StoreError>> {
     let get_text = |i: usize| r.get::<_, String>(i);
     let id = get_text(0)?;
     let swarm = get_text(1)?;
@@ -48,6 +50,18 @@ fn window_from(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<WindowRecord, S
     let counts: [i64; 3] = [r.get(20)?, r.get(21)?, r.get(22)?];
     let scope: (Option<String>, Option<String>) = (r.get(23)?, r.get(24)?);
     Ok((|| {
+        // Each end of a window has its time, and an open one has none.
+        let times = (closed_at.is_some(), discarded_at.is_some());
+        let sound = match WindowState::parse(&state) {
+            Some(WindowState::Open) => times == (false, false),
+            Some(WindowState::Closed) => times == (true, false),
+            // Only a closed one is discarded.
+            Some(WindowState::Discarded) => times == (true, true),
+            None => false,
+        };
+        if !sound {
+            return Err(corrupt());
+        }
         Ok(WindowRecord {
             window_id: parse(&id)?,
             swarm: parse(&swarm)?,

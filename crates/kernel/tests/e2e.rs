@@ -1127,6 +1127,8 @@ mod tests {
             .store_mut()
             .seed_scope(&driver, &swarm)
             .unwrap();
+        // The switch that such a ledger has behind it.
+        made.service.store_mut().seed_switches().unwrap();
         made.service.store().checkpoint().unwrap();
         let ledger = home.path.join(swarm_kernel_store::DB_FILE);
         std::fs::copy(made.service.store().path(), &ledger).unwrap();
