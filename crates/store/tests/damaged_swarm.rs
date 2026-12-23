@@ -7288,6 +7288,24 @@ mod tests {
             }
         }
 
+        /// What the reads of a running kernel pass over or meet late (#692).
+        #[test]
+        fn a_value_outside_its_range_marks_at_the_start() {
+            let of = "WHERE swarm_id = $BAD";
+            for (set, kind) in [
+                ("generation = 0", "intent"),
+                ("binding = x'5b5d'", "intent"),
+            ] {
+                found(harness, &format!("UPDATE intents SET {set} {of}"), kind);
+            }
+            let sql = "UPDATE swarm_transitions SET begin_policy_digest = NULL";
+            found(to_native, &format!("{sql} {of}"), "transition");
+            let sql = "UPDATE shadow_observations SET seq = -1 WHERE seq =
+                (SELECT min(seq) FROM shadow_observations JOIN shadow_windows USING (window_id)
+                 WHERE swarm_id = $BAD)";
+            found(compared, sql, "shadow observation");
+        }
+
         /// Changes one value of `BAD` and expects the mark at the next start.
         #[track_caller]
         fn found(world: fn() -> H, sql: &str, kind: &str) {
@@ -8386,6 +8404,14 @@ mod tests {
                 &format!(
                     "UPDATE lineage SET state = 'terminated', terminated_reason = 'terminated',
                          terminated_at = {} WHERE member_id = 'auto'",
+                    NOW - 40 * DAY
+                ),
+            );
+            change(
+                &h,
+                &format!(
+                    "UPDATE intents SET state = 'cancelled', settled_at = {}
+                       WHERE member_id = 'auto'",
                     NOW - 40 * DAY
                 ),
             );

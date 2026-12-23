@@ -730,6 +730,18 @@ impl SqliteStore {
                 Ok(())
             })?;
         }
+        let sql = concat!(
+            "SELECT swarm_id, ",
+            crate::binding_parts!("binding"),
+            " FROM intents NOT INDEXED WHERE binding IS NOT NULL"
+        );
+        self.each(sql, |row| {
+            if !matches!(crate::binding_reads(row, 1), Ok(true)) {
+                let swarm = swarms.registered_at(row, 0).ok_or(OpenError::Corrupt)?;
+                self.damaged(Some(swarm), "intent");
+            }
+            Ok(())
+        })?;
         // The latest session of a member is not one that another replaced.
         let mut latest: BTreeMap<(String, String), i64> = BTreeMap::new();
         let sql = "SELECT swarm_id, member, max(epoch) FROM sessions NOT INDEXED GROUP BY 1, 2";
@@ -757,6 +769,7 @@ impl SqliteStore {
     /// kernel wrote the two together. And those with an intent that waits to be leased for
     /// the first time and is pinned to a driver already: a lease pins it, and what proves
     /// that the lease had no effect ends the pin (SPEC §15.8). A `cleanup` is born pinned.
+    /// And those with a row of a comparison that has no number from 1 on.
     fn states_with_times(&self, swarms: &Swarms) -> Result<(), OpenError> {
         let terminal = terminal_states();
         for (table, kind, owner, contradiction) in [
@@ -775,7 +788,8 @@ impl SqliteStore {
                     .to_owned(),
             ),
             // Kernels before schema 9 had no `closed_at`, no `mode_revision` and no
-            // `begin_params`; since then every switch has all it needs of them.
+            // `begin_params`; since then every switch has all it needs of them. The digest
+            // came with the switch to `native`.
             (
                 "swarm_transitions",
                 "transition",
@@ -783,8 +797,17 @@ impl SqliteStore {
                 "(committed_at IS NOT NULL) <> (phase = 'committed')
                  OR CASE WHEN phase IN ('fencing_in', 'draining_out') THEN closed_at IS NOT NULL
                     ELSE closed_at IS NULL AND mode_revision IS NOT NULL END
-                 OR (mode_revision IS NULL AND begin_params IS NOT NULL)"
+                 OR (mode_revision IS NULL AND begin_params IS NOT NULL)
+                 OR (phase = 'draining_out' AND begin_policy_digest IS NULL)"
                     .to_owned(),
+            ),
+            // The pages of a comparison count its rows from 1 and pass over any other.
+            (
+                "shadow_observations",
+                "shadow observation",
+                "(SELECT swarm_id FROM shadow_windows NOT INDEXED
+                    WHERE shadow_windows.window_id = shadow_observations.window_id)",
+                "seq < 1".to_owned(),
             ),
         ] {
             let sql =

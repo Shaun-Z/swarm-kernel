@@ -430,6 +430,10 @@ pub(crate) fn intent_from(r: &Row<'_>) -> rusqlite::Result<Result<Intent, StoreE
             return Err(corrupt());
         }
         let state = IntentState::parse(&b.8).ok_or_else(corrupt)?;
+        // Generations count from 1; a configured member has none.
+        if a.5 == Some(0) {
+            return Err(corrupt());
+        }
         // The time of the end comes with the end.
         if c.6.is_some() != state.is_terminal() {
             return Err(corrupt());

@@ -1722,31 +1722,58 @@ fn swarm_record(row: (String, String, String, String)) -> Result<SwarmRecord, St
     })
 }
 
+/// The parts of a stored binding that [`binding_reads`] looks at, NULL when it is no JSON.
+macro_rules! binding_parts {
+    ($column:literal) => {
+        concat!(
+            "CASE WHEN json_valid(CAST(",
+            $column,
+            " AS TEXT))
+                THEN json_extract(CAST(",
+            $column,
+            " AS TEXT), '$.kind') END,
+             CASE WHEN json_valid(CAST(",
+            $column,
+            " AS TEXT))
+                THEN json_extract(CAST(",
+            $column,
+            " AS TEXT), '$.handle') END,
+             CASE WHEN json_valid(CAST(",
+            $column,
+            " AS TEXT))
+                THEN json_extract(CAST(",
+            $column,
+            " AS TEXT), '$.agent_id') END,
+             CASE WHEN json_valid(CAST(",
+            $column,
+            " AS TEXT))
+                THEN (SELECT COUNT(*) FROM json_each(CAST(",
+            $column,
+            " AS TEXT))) END"
+        )
+    };
+}
+pub(crate) use binding_parts;
+
 /// The columns [`session_record`] reads, from `sessions AS s`. The ninth says that the row
 /// contradicts itself: its member's latest session, not ended, yet marked as replaced.
-/// The last four are the parts of the binding, NULL when it is no JSON.
+/// The last four are the parts of the binding.
 const SESSION_COLUMNS: &str = concat!(
     "s.session_id, s.swarm_id, s.member, s.epoch, s.driver, s.binding, s.ended_at, s.end_reason,
      s.ended_at IS NULL AND s.replaced_at IS NOT NULL AND ",
     session_latest!(),
-    ",
-     CASE WHEN json_valid(CAST(s.binding AS TEXT))
-        THEN json_extract(CAST(s.binding AS TEXT), '$.kind') END,
-     CASE WHEN json_valid(CAST(s.binding AS TEXT))
-        THEN json_extract(CAST(s.binding AS TEXT), '$.handle') END,
-     CASE WHEN json_valid(CAST(s.binding AS TEXT))
-        THEN json_extract(CAST(s.binding AS TEXT), '$.agent_id') END,
-     CASE WHEN json_valid(CAST(s.binding AS TEXT))
-        THEN (SELECT COUNT(*) FROM json_each(CAST(s.binding AS TEXT))) END"
+    ", ",
+    binding_parts!("s.binding")
 );
 
-/// Whether the parts of a stored binding are one of its two shapes: `{kind, handle}`, or
+/// Whether the parts of a stored binding, from the column `first` on, are one of its two
+/// shapes: `{kind, handle}`, or
 /// `{kind: "paseo", agent_id}` as 0.3 wrote it.
-fn binding_reads(r: &rusqlite::Row<'_>) -> rusqlite::Result<bool> {
-    let kind: Option<String> = r.get(9)?;
-    let handle: Option<String> = r.get(10)?;
-    let agent: Option<String> = r.get(11)?;
-    let fields: Option<i64> = r.get(12)?;
+pub(crate) fn binding_reads(r: &rusqlite::Row<'_>, first: usize) -> rusqlite::Result<bool> {
+    let kind: Option<String> = r.get(first)?;
+    let handle: Option<String> = r.get(first.saturating_add(1))?;
+    let agent: Option<String> = r.get(first.saturating_add(2))?;
+    let fields: Option<i64> = r.get(first.saturating_add(3))?;
     let Some(kind) = kind.and_then(|k| BindingKind::parse(&k).ok()) else {
         return Ok(false);
     };
@@ -1775,7 +1802,7 @@ fn session_record(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<SessionRecor
         r.get(5)?,
     );
     let (ended_at, end_reason): (Option<i64>, Option<String>) = (r.get(6)?, r.get(7)?);
-    let sound = !r.get::<_, bool>(8)? && binding_reads(r)?;
+    let sound = !r.get::<_, bool>(8)? && binding_reads(r, 9)?;
     Ok((|| {
         if !sound {
             return Err(corrupt());
