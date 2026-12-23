@@ -1481,7 +1481,10 @@ impl<S: Store> Service<S> {
                     &removed.id,
                     AvailableCause::Removed,
                 )?);
-                for id in effective.descendants(&removed.id) {
+                // The operator named an adopted member in the approved policy: it stays,
+                // and the cascade does not go through it (SPEC §14.8).
+                let adopted = |id: &MemberId| next.member(id).is_some();
+                for id in effective.descendants_not_through(&removed.id, adopted) {
                     let depth = effective.depth(&id).unwrap_or(0);
                     if !targets.iter().any(|(_, t)| *t == id) {
                         targets.push((depth, id));
@@ -1489,7 +1492,8 @@ impl<S: Store> Service<S> {
                 }
             }
             // A lineage member whose ID the new policy adopts stays in the lineage
-            // until terminated; it is shadowed by the policy member (§14.3).
+            // until terminated; it is shadowed by the policy member (§14.3). It ends
+            // with that policy member (`end_adopted_generations`).
             targets.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
             let targets: Vec<(MemberId, TerminationReason)> = targets
                 .into_iter()
@@ -1510,6 +1514,7 @@ impl<S: Store> Service<S> {
             let removed: BTreeSet<_> = removed.filter(|id| next.member(id).is_none()).collect();
             if !removed.is_empty() {
                 self.settle_ended_deliveries(&mut write, &|m| removed.contains(m), false)?;
+                self.end_adopted_generations(&mut write, &removed, by)?;
             }
         }
         self.close_refused_proposals(&mut write, next)?;
@@ -1542,6 +1547,39 @@ impl<S: Store> Service<S> {
             if self.store.current_session(swarm, id)?.is_none() {
                 self.not_lost(swarm, id, &mut lost)?;
             }
+        }
+        Ok(())
+    }
+
+    /// Terminates the live lineage generation of every removed policy member that was
+    /// once adopted (SPEC §14.8). Otherwise the generation would no longer be shadowed
+    /// after the commit, and the member would be back as `active`. Everything below it
+    /// is among the commit's targets already; its deliveries, session and intents end
+    /// as those of every removed policy member.
+    fn end_adopted_generations(
+        &self,
+        write: &mut LifecycleWrite,
+        removed: &BTreeSet<&MemberId>,
+        by: &str,
+    ) -> Result<(), KernelError> {
+        let reason = TerminationReason::Removed;
+        for mut m in self.store.live_lineage(&write.swarm)? {
+            if !removed.contains(&m.member_id) {
+                continue;
+            }
+            m.state = LineageState::Terminated;
+            m.terminated_at = Some(write.at);
+            m.terminated_reason = Some(reason);
+            m.terminated_by = Some(by.to_owned());
+            write.raise_lineage()?;
+            write.audit.push(audit(
+                "member.terminated",
+                format!(
+                    "member {} generation {} reason {reason} by {by} adopted by the policy before",
+                    m.member_id, m.generation
+                ),
+            ));
+            write.lineage.push(m);
         }
         Ok(())
     }

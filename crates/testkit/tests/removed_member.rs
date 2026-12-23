@@ -5,8 +5,11 @@
 #[cfg(test)]
 mod tests {
     use serde_json::{Value, json};
+    use swarm_kernel_core::lineage::LineageState;
     use swarm_kernel_core::operator::{Grant, GrantId, GrantKind};
     use swarm_kernel_core::traits::{Clock as _, WallMs};
+    use swarm_kernel_proto::authority::manifest_digest;
+    use swarm_kernel_proto::wire::PolicyWire;
     use swarm_kernel_server::caller::{Caller, ConnectionId};
     use swarm_kernel_server::event::Event;
     use swarm_kernel_store::{SqliteStore, points};
@@ -147,14 +150,19 @@ mod tests {
         approved(h, "policy.commit", &p, n)
     }
 
-    /// A generated member with a session.
-    fn spawn<S: FixtureStore>(h: &mut Harness<S>, parent: &str, member: &str) {
-        let p = json!({"swarm_id": SWARM, "parent": {"session_id": parent, "epoch": 1},
+    fn spawn_params(parent: &str, member: &str) -> Value {
+        json!({"swarm_id": SWARM, "parent": {"session_id": parent, "epoch": 1},
             "member_id": member, "provider": "codex",
-            "grants": [{"capability": "team.message", "scope": "*"}],
+            "grants": [{"capability": "swarm.spawn"},
+                {"capability": "team.message", "scope": "*"}],
             "request_digest": digest("aa"), "launch_digest": digest("bb"),
             "prompt_digest": digest("cc"), "replay_key": format!("rk-{member}"),
-            "operation_id": format!("spawn-{member}")});
+            "operation_id": format!("spawn-{member}")})
+    }
+
+    /// A generated member with a session.
+    fn spawn<S: FixtureStore>(h: &mut Harness<S>, parent: &str, member: &str) {
+        let p = spawn_params(parent, member);
         ok(&call(h, "driver", "member.spawn", &p));
         let r = ok(&call(
             h,
@@ -221,6 +229,62 @@ mod tests {
             send(&mut h, LEAD, "kid", "other-kid");
         }
         h
+    }
+
+    /// A policy commit with an `archive` for each of `ended`.
+    fn commit_ending<S: FixtureStore>(
+        h: &mut Harness<S>,
+        revision: u64,
+        members: &[&str],
+        ended: &[&str],
+    ) {
+        let mut plan = Vec::new();
+        for m in ended {
+            let session = session_of(h, m).expect("session");
+            plan.push(json!({"action": "archive", "member_id": m,
+                "replay_key": format!("end-{m}"), "expected_session": session}));
+        }
+        let p = json!({"swarm_id": SWARM, "expected_revision": revision,
+            "digest": digest("dd"), "policy": policy(members), "plan": plan,
+            "operation_id": format!("commit-{revision}")});
+        let n = u8::try_from(revision).expect("small");
+        ok(&approved(h, "policy.commit", &p, n));
+    }
+
+    fn session_of<S: FixtureStore>(h: &Harness<S>, member: &str) -> Option<Value> {
+        let member = member.parse().expect("member");
+        let s = h.service.store().current_session(&h.swarm, &member);
+        s.expect("read")
+            .map(|s| json!({"session_id": s.session_id.to_string(), "epoch": s.epoch.get()}))
+    }
+
+    /// The live lineage as the operator reads it.
+    fn lineage<S: FixtureStore>(h: &mut Harness<S>) -> Vec<String> {
+        let r = ok(&call(
+            h,
+            "operator",
+            "lineage.get",
+            &json!({"swarm_id": SWARM}),
+        ));
+        let members = r["members"].as_array().expect("members").iter();
+        members
+            .map(|m| m["member_id"].as_str().expect("id").to_owned())
+            .collect()
+    }
+
+    /// The latest generation of a member: its state and why it ended.
+    fn latest<S: FixtureStore>(h: &Harness<S>, member: &str) -> (LineageState, Option<String>) {
+        let member = member.parse().expect("member");
+        let m = h.service.store().latest_lineage(&h.swarm, &member);
+        let m = m.expect("read").expect("generation");
+        (m.state, m.terminated_reason.map(|r| r.to_string()))
+    }
+
+    fn send_as<S: FixtureStore>(h: &mut Harness<S>, member: &str, to: &str, key: &str) -> Response {
+        let from = session_of(h, member);
+        let p = json!({"swarm_id": SWARM, "from": from, "to": to, "thread_id": "t",
+            "summary": "s", "body": key, "idempotency_key": key});
+        call(h, "driver", "message.send", &p)
     }
 
     fn row(body: &str, state: &str, unknown: bool) -> (String, String, bool) {
@@ -318,9 +382,127 @@ mod tests {
             ok(&commit(&mut h, 1, &["lead", "bob"]));
             assert_eq!(states(&mut h), before);
         }
+
+        /// One commit removes alice and names her child in the policy: the child and what
+        /// is below it stay, the rest of her descendants end (SPEC §14.8).
+        pub fn an_adopted_child_of_a_removed_member_stays<S: FixtureStore>() {
+            let mut h = harness::<S>("kernel");
+            spawn(&mut h, ALICE, "child");
+            spawn(&mut h, ALICE, "other");
+            for (parent, below) in [("child", "grandchild"), ("other", "nephew")] {
+                let s = session_of(&h, parent).expect("session");
+                spawn(&mut h, s["session_id"].as_str().expect("id"), below);
+            }
+            let kept = ["child", "grandchild"].map(|m| session_of(&h, m));
+            for m in ["child", "grandchild", "other", "nephew"] {
+                send(&mut h, LEAD, m, m);
+            }
+            commit_ending(&mut h, 1, &["lead", "bob", "child"], &["alice"]);
+            assert_eq!(["child", "grandchild"].map(|m| session_of(&h, m)), kept);
+            assert_eq!(["other", "nephew"].map(|m| session_of(&h, m)), [None, None]);
+            let after = [
+                row("child", "queued", false),
+                row("grandchild", "queued", false),
+                row("nephew", "expired", false),
+                row("other", "expired", false),
+            ];
+            assert_eq!(states(&mut h), after);
+            assert_eq!(lineage(&mut h), ["grandchild"]);
+            let ended = (LineageState::Terminated, Some("parent_removed".to_owned()));
+            assert_eq!(latest(&h, "other"), ended);
+            assert_eq!(latest(&h, "nephew"), ended);
+            ok(&send_as(&mut h, "child", "lead", "still"));
+            ok(&send_as(&mut h, "grandchild", "lead", "still-below"));
+        }
+
+        /// A later commit that removes an adopted member ends it completely, with
+        /// everything below it: no lineage generation comes back as `active`.
+        pub fn an_adopted_member_is_removed_for_good<S: FixtureStore>() {
+            let mut h = harness::<S>("kernel");
+            spawn(&mut h, LEAD, "kid");
+            commit_ending(&mut h, 1, &["lead", "alice", "bob", "kid"], &[]);
+            let s = session_of(&h, "kid").expect("session");
+            spawn(&mut h, s["session_id"].as_str().expect("id"), "below");
+            send(&mut h, LEAD, "kid", "to-kid");
+            send(&mut h, LEAD, "below", "to-below");
+            commit_ending(&mut h, 2, &["lead", "alice", "bob"], &["kid"]);
+            assert_eq!(lineage(&mut h), [""; 0]);
+            let removed = (LineageState::Terminated, Some("removed".to_owned()));
+            assert_eq!(latest(&h, "kid"), removed);
+            let below = (LineageState::Terminated, Some("parent_removed".to_owned()));
+            assert_eq!(latest(&h, "below"), below);
+            assert_eq!(["kid", "below"].map(|m| session_of(&h, m)), [None, None]);
+            let after = [
+                row("to-below", "expired", false),
+                row("to-kid", "expired", false),
+            ];
+            assert_eq!(states(&mut h), after);
+            let p = json!({"swarm_id": SWARM, "from": {"session_id": LEAD, "epoch": 1},
+                "to": "kid", "thread_id": "t", "summary": "s", "body": "b",
+                "idempotency_key": "ghost"});
+            let r = call(&mut h, "driver", "message.send", &p);
+            assert_eq!(r.code(), Some("not_found"));
+        }
+
+        /// The same for a member that was adopted before it ever bound: its `create`
+        /// ends, too.
+        pub fn an_adopted_member_that_never_bound<S: FixtureStore>() {
+            let mut h = harness::<S>("kernel");
+            let p = spawn_params(LEAD, "kid");
+            ok(&call(&mut h, "driver", "member.spawn", &p));
+            commit_ending(&mut h, 1, &["lead", "alice", "bob", "kid"], &[]);
+            commit_ending(&mut h, 2, &["lead", "alice", "bob"], &[]);
+            let removed = (LineageState::Terminated, Some("removed".to_owned()));
+            assert_eq!(latest(&h, "kid"), removed);
+            let open = h.service.store().open_intents(&h.swarm).expect("read");
+            assert!(open.is_empty(), "{open:?}");
+        }
+
+        /// A removal on `native` settles nothing; the switch to `kernel` does, so that no
+        /// message waits for, or goes out from, somebody who is not a member (§14.9).
+        pub fn a_switch_settles_what_a_removed_member_left<S: FixtureStore>() {
+            let mut h = waiting::<S>("native");
+            ok(&commit(&mut h, 1, &["lead", "bob"]));
+            let wire: PolicyWire = serde_json::from_value(policy(&["lead", "bob"])).expect("wire");
+            let none = manifest_digest(std::iter::empty()).expect("digest");
+            let p = json!({"swarm_id": SWARM, "operation_id": "begin", "to": "kernel",
+                "drain_timeout_ms": 60_000,
+                "host": {"control_revision": 7, "worker_ref": "w",
+                    "barrier": {"closed_at_ms": NOW, "workers_quiesced": true}},
+                "manifest_digest": none.as_str(), "manifest_count": 0,
+                "placement": {"project_ref": "p", "workspace_ref": "w"},
+                "import": [], "parentless_generated": [],
+                "resulting_policy_digest": wire.digest().expect("digest").as_str(),
+                "confirmed_differences": [], "drivers": [DRV], "last_native_seq": 41,
+                "expected_mode_revision": 0, "expected_policy_revision": 2,
+                "expected_lineage_revision": 0, "expected_placement_revision": 0,
+                "expected_driver_epoch": 0});
+            let begun = ok(&approved(&mut h, "swarm.mode.begin", &p, 7));
+            let p = json!({"operation_id": "end", "transition_id": begun["transition_id"],
+                "bindings": [{"member_id": "lead", "driver_id": DRV,
+                    "binding": {"kind": "paseo", "agent_id": "lead"}}]});
+            let done = ok(&call(&mut h, "operator", "swarm.mode.commit", &p));
+            let settled = [
+                row("from-dispatching", "uncertain", true),
+                row("from-queued", "expired", false),
+                row("other", "queued", false),
+                row("to-queued", "expired", false),
+                row("to-unknown", "uncertain", true),
+            ];
+            assert_eq!(states(&mut h), settled);
+            let counted = json!([
+                {"kind": "delivery", "state": "expired", "reason": "member_terminated", "count": 2},
+                {"kind": "delivery", "state": "uncertain", "reason": "member_terminated", "count": 2}
+            ]);
+            assert_eq!(done["settled"], counted);
+        }
     }
 
     both!(
+        an_adopted_child_of_a_removed_member_stays,
+        an_adopted_member_is_removed_for_good,
+        an_adopted_member_that_never_bound,
+        a_switch_settles_what_a_removed_member_left,
         a_removed_member_leaves_nothing_open,
         an_adopted_member_keeps_its_deliveries,
         a_removed_parent_and_its_child,

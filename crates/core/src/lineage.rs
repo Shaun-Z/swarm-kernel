@@ -583,13 +583,24 @@ impl<'a> Effective<'a> {
     /// The non-terminated lineage descendants of `root` (excluded), deepest first,
     /// ties by member ID.
     pub fn descendants(&self, root: &MemberId) -> Vec<MemberId> {
+        self.descendants_not_through(root, |_| false)
+    }
+
+    /// As [`Self::descendants`], without the members for which `kept` holds and
+    /// without the ones reached only through them (§14.8: a member that the new policy
+    /// adopts stays, and so does everything below it).
+    pub fn descendants_not_through(
+        &self,
+        root: &MemberId,
+        kept: impl Fn(&MemberId) -> bool,
+    ) -> Vec<MemberId> {
         let mut found: Vec<(u32, MemberId)> = Vec::new();
         let mut frontier = vec![root.clone()];
         let mut seen = BTreeSet::new();
         seen.insert(root.clone());
         while let Some(current) = frontier.pop() {
             for (id, e) in &self.lineage {
-                if e.parent == current && seen.insert(id.clone()) {
+                if e.parent == current && !kept(id) && seen.insert(id.clone()) {
                     found.push((e.depth, id.clone()));
                     frontier.push(id.clone());
                 }

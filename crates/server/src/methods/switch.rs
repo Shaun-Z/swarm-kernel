@@ -573,8 +573,6 @@ impl<S: Store> Service<S> {
             write.lineage.push(ended);
             retired.insert(m.member_id.clone());
         }
-        // Deliveries of retired members that are neither kept nor imported lose
-        // authorization (deny by default; none normally exist on a native Swarm).
         let mut settled: BTreeMap<(SettledKind, String, Option<String>), u64> = BTreeMap::new();
         // Every open intent is of an earlier kernel period: a `native` Swarm issues
         // none, and this commit has issued none yet. The hand-back gave them to the
@@ -596,33 +594,30 @@ impl<S: Store> Service<S> {
                 u64::try_from(old.len()).map_err(|_| KernelError::Internal)?,
             );
         }
-        let gone: BTreeSet<&MemberId> = retired
-            .iter()
-            .filter(|id| {
-                !imported.contains_key(id)
-                    && !resulting.members.iter().any(|m| m.member_id.0 == **id)
-            })
-            .collect();
-        if !gone.is_empty() {
-            let open = [DeliveryState::Queued, DeliveryState::Dispatching];
-            for d in self.store.deliveries_in(&swarm, &open)? {
-                if !gone.contains(&d.sender) && !gone.contains(&d.recipient) {
-                    continue;
-                }
-                let note = audit(
-                    "delivery.member_terminated",
-                    format!("{} reason member_terminated", d.delivery_id),
+        // An open delivery whose sender or recipient is not a member after this commit
+        // loses authorization: a member retired here, or one that a policy commit removed
+        // while the Swarm was `native`, which settles nothing (SPEC §14.6, §14.9).
+        let stays = |id: &MemberId| {
+            imported.contains_key(id) || resulting.members.iter().any(|m| m.member_id.0 == *id)
+        };
+        let open = [DeliveryState::Queued, DeliveryState::Dispatching];
+        for d in self.store.deliveries_in(&swarm, &open)? {
+            if stays(&d.sender) && stays(&d.recipient) {
+                continue;
+            }
+            let note = audit(
+                "delivery.member_terminated",
+                format!("{} reason member_terminated", d.delivery_id),
+            );
+            if let Some(w) = self.plan_loss(&d, LossReason::MemberTerminated, note, false)? {
+                let key = (
+                    SettledKind::Delivery,
+                    w.next.state.as_str().to_owned(),
+                    Some(LossReason::MemberTerminated.as_str().to_owned()),
                 );
-                if let Some(w) = self.plan_loss(&d, LossReason::MemberTerminated, note, false)? {
-                    let key = (
-                        SettledKind::Delivery,
-                        w.next.state.as_str().to_owned(),
-                        Some(LossReason::MemberTerminated.as_str().to_owned()),
-                    );
-                    let n = settled.entry(key).or_insert(0);
-                    *n = n.saturating_add(1);
-                    write.deliveries.push(w);
-                }
+                let n = settled.entry(key).or_insert(0);
+                *n = n.saturating_add(1);
+                write.deliveries.push(w);
             }
         }
         // Imports, in policy order, each as its member's next generation.

@@ -150,7 +150,7 @@ mod tests {
 
         /// A request of the operator with its approval.
         fn gated(&mut self, method: &str, p: &Value) -> Result<Value, Refused> {
-            self.n += 1;
+            self.n = self.n.saturating_add(1);
             let mut id = [7; 32];
             id[..4].copy_from_slice(&self.n.to_be_bytes());
             let at = self.h.clock.wall();
@@ -165,7 +165,7 @@ mod tests {
                 operation_id: Some(p["operation_id"].as_str().unwrap().parse().unwrap()),
                 request_digest: Some(request_digest_bytes(method, p.as_object().unwrap()).unwrap()),
                 issued_at: at,
-                expires_at: WallMs(at.0 + 300_000),
+                expires_at: WallMs(at.0.saturating_add(300_000)),
                 consumed_at: None,
             };
             self.h.service.store_mut().seed_grant(&grant).unwrap();
@@ -173,7 +173,7 @@ mod tests {
         }
 
         fn op(&mut self) -> String {
-            self.n += 1;
+            self.n = self.n.saturating_add(1);
             format!("op-{}", self.n)
         }
 

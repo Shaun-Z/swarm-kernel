@@ -1525,10 +1525,10 @@ impl<S: Store> Service<S> {
         }
         // The bind-completing intents of a removed configured member can no longer be
         // bound (§14.3). It has no plan entry, so no current session either: with one,
-        // its open intents were `member_busy` above.
+        // its open intents were `member_busy` above. A member that the policy adopted
+        // before it bound has a `create` of its lineage generation.
         let removed = |i: &&&Intent| {
-            i.generation.is_none()
-                && i.kind.completes_by_bind()
+            i.kind.completes_by_bind()
                 && i.member
                     .as_ref()
                     .is_some_and(|id| in_current(id) && next.member(id).is_none())
