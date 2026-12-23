@@ -283,9 +283,10 @@ impl<S: Store> Service<S> {
     }
 
     /// Whether `p`, encoded as the only lease of a `driver.lease` response or the only
-    /// item of a `message.inbox` response, stays within `max_frame`. Identifiers have fixed lengths; numbers take their longest
-    /// form; the lease wrapper (recipient, session, a binding of at most 128 bytes
-    /// escaped six-fold, epoch, TTL) and the envelope get a fixed allowance.
+    /// item of a `message.inbox` response, stays within `max_frame`. Identifiers have
+    /// fixed lengths; numbers take their longest form; the lease wrapper (recipient,
+    /// session, a binding of at most 128 bytes escaped six-fold, epoch, TTL) and the
+    /// envelope get a fixed allowance.
     fn fits_in_a_lease(
         &self,
         p: &MessageSendParams,
