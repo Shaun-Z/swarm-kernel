@@ -61,15 +61,28 @@ impl FaultInjector for NoFaults {
     }
 }
 
-/// Can only be made by [`StoreError::corrupt`]: `clippy.toml` refuses that outside the
-/// stores, which record whose the damage is (SPEC §15.11).
+/// Can only be made by [`StoreError::corrupt`] and [`StoreError::missing`]: `clippy.toml`
+/// refuses those outside the stores, which record whose the damage is (SPEC §15.11).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Unsound(());
+pub struct Unsound {
+    missing: bool,
+}
 
 impl StoreError {
     /// Only for a store that met a row it cannot use, and for tests.
     pub const fn corrupt() -> Self {
-        StoreError::Corrupt(Unsound(()))
+        StoreError::Corrupt(Unsound { missing: false })
+    }
+
+    /// Only for a store that did not find a row that another row needs. The caller gets
+    /// the same answer as for damage, but nothing says which of the two rows is wrong, so
+    /// it is nobody's damage (SPEC §15.11).
+    pub const fn missing() -> Self {
+        StoreError::Corrupt(Unsound { missing: true })
+    }
+
+    pub const fn is_missing(&self) -> bool {
+        matches!(self, StoreError::Corrupt(Unsound { missing: true }))
     }
 }
 
@@ -491,6 +504,36 @@ pub trait MessageStore {
         swarm: &SwarmId,
         after: Option<&MessageId>,
     ) -> Result<Vec<StoredMessage>, StoreError>;
+
+    /// Gives `each` every unsettled message whose admission the ledger still remembers,
+    /// for the check of a start (SPEC §15.11). A sender that used the key again after the
+    /// idempotency window has replaced what was remembered of the older message.
+    fn admissions_at_start(&self, each: &mut dyn FnMut(AdmittedOnce)) -> Result<(), StoreError>;
+}
+
+/// What the ledger says twice about an unsettled message.
+#[derive(Clone, Debug)]
+pub struct AdmittedOnce {
+    pub swarm: SwarmId,
+    /// The sender of the delivery is the one that the message was admitted from.
+    pub same_sender: bool,
+    /// As text: the row may be damaged.
+    pub recipient: String,
+    pub content: Vec<u8>,
+    /// The fingerprint of the admitted request.
+    pub fingerprint: Vec<u8>,
+}
+
+/// What the ledger says twice about the manifest of an open drain.
+#[derive(Clone, Debug)]
+pub struct DrainAtStart {
+    pub swarm: SwarmId,
+    pub transition: crate::ids::TransitionId,
+    /// `item_ref` and kind of every stored item, as text: the row may be damaged.
+    pub items: Vec<(String, String)>,
+    /// The stored answers to requests that began a switch, with whether the switch names
+    /// that request as its own.
+    pub answers: Vec<(bool, Vec<u8>)>,
 }
 
 /// Who performed an idempotent operation: the authenticated principal.
@@ -895,6 +938,10 @@ pub trait AuthorityStore {
     /// The hand-back records of `swarm`. A store may return the newest first to keep
     /// the search short, but no caller relies on the order.
     fn handbacks_of(&self, swarm: &SwarmId) -> Result<Vec<crate::ids::HandbackId>, StoreError>;
+    /// Every readable open switch to `native`, for the check of a start (SPEC §15.11).
+    fn drains_at_start(&self) -> Result<Vec<DrainAtStart>, StoreError>;
+    /// Every readable hand-back record, for the check of a start (SPEC §15.11).
+    fn handbacks_at_start(&self) -> Result<Vec<crate::authority::HandbackMeta>, StoreError>;
     /// Up to `limit` canonical items of `part` of record `id` from position `from`,
     /// in order (`header` and `policy` have exactly one, at 0).
     fn handback_items(

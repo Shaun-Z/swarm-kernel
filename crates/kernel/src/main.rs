@@ -805,6 +805,9 @@ fn serve(home: &Path) -> Result<(), String> {
         .build()
         .map_err(|_| "cannot start the runtime")?;
     let drained = runtime.block_on(async {
+        // Before anything of this kernel can be seen: whoever finds the discovery file may
+        // stop the kernel at once, and it leaves nothing behind.
+        let mut signals = Signals::install()?;
         let listener = tokio::net::UnixListener::bind(&socket)
             .map_err(|_| format!("cannot listen on {}", socket.display()))?;
         created.socket(&socket)?;
@@ -832,13 +835,13 @@ fn serve(home: &Path) -> Result<(), String> {
         let home_path = home.to_path_buf();
         let signal_log = log.clone();
         let shutdown = async move {
-            wait_for_signal().await;
+            signals.next().await;
             signal_log.info("shutdown requested");
             // The discovery file goes first, so no client starts a new session.
             home::remove_discovery(&home_path);
             // A second signal exits at once.
-            tokio::spawn(async {
-                wait_for_signal().await;
+            tokio::spawn(async move {
+                signals.next().await;
                 std::process::exit(1);
             });
         };
@@ -871,18 +874,30 @@ fn serve(home: &Path) -> Result<(), String> {
     }
 }
 
+/// The signals that ask the kernel to stop. From here on they no longer end the process by
+/// themselves.
 #[cfg(unix)]
-async fn wait_for_signal() {
-    use tokio::signal::unix::{SignalKind, signal};
-    let (Ok(mut int), Ok(mut term)) = (
-        signal(SignalKind::interrupt()),
-        signal(SignalKind::terminate()),
-    ) else {
-        return std::future::pending().await;
-    };
-    tokio::select! {
-        _ = int.recv() => {}
-        _ = term.recv() => {}
+struct Signals {
+    int: tokio::signal::unix::Signal,
+    term: tokio::signal::unix::Signal,
+}
+
+#[cfg(unix)]
+impl Signals {
+    fn install() -> Result<Self, String> {
+        use tokio::signal::unix::{SignalKind, signal};
+        let on = |kind| signal(kind).map_err(|_| "cannot handle signals".to_owned());
+        Ok(Self {
+            int: on(SignalKind::interrupt())?,
+            term: on(SignalKind::terminate())?,
+        })
+    }
+
+    async fn next(&mut self) {
+        tokio::select! {
+            _ = self.int.recv() => {}
+            _ = self.term.recv() => {}
+        }
     }
 }
 

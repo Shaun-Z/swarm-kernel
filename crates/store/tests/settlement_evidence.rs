@@ -1,0 +1,392 @@
+//! A credential ends for good, so no transaction ends one because a row cannot be read or
+//! is not there (SPEC §15.11): the write fails, and after a repair the credential works
+//! again. The reads of messages and of the comparison report say so as well instead of
+//! answering `internal` or leaving something out. Without Paseo.
+
+#[cfg(test)]
+mod tests {
+    use rusqlite::Connection;
+    use serde_json::{Value, json};
+    use swarm_kernel_core::binding::SessionEndReason;
+    use swarm_kernel_core::credential::{
+        Credential, CredentialState, CredentialStore as _, NewCredential,
+    };
+    use swarm_kernel_core::ids::{CredentialId, SwarmId};
+    use swarm_kernel_core::lineage::{
+        LifecycleStore as _, LifecycleWrite, LineageMember, LineageState, SessionEnd,
+    };
+    use swarm_kernel_core::traits::{
+        AuditEvent, AuthorityStore as _, ControlStore as _, DamageStore as _, Lookups,
+        MessageStore as _, OutboxStore as _, PrincipalRef, StoreError, WallMs,
+    };
+    use swarm_kernel_server::auth::token_hash;
+    use swarm_kernel_server::caller::ConnectionId;
+    use swarm_kernel_store::SqliteStore;
+    use swarm_kernel_testkit::harness::{Harness, Response, SWARM};
+    use swarm_kernel_testkit::vectors::authority_harness;
+
+    type H = Harness<SqliteStore>;
+
+    const OP: &str = "op_0123456789ABCDEFGHJKMNPQRS";
+    const DRV: &str = "drv_0123456789ABCDEFGHJKMNPQRS";
+    const LEAD: &str = "sess_0123456789ABCDEFGHJKMNPQRS";
+    const ALICE: &str = "sess_1123456789ABCDEFGHJKMNPQRS";
+    const KID: &str = "sess_2123456789ABCDEFGHJKMNPQRS";
+    const WATCHER: &str = "obs_0123456789ABCDEFGHJKMNPQRS";
+    const NOW: u64 = 1_700_000_000_000;
+
+    /// alice is configured, kid is generated; each has a session with a live credential.
+    fn harness(authority: &str, native_mode: &str) -> H {
+        let session = |id: &str, member: &str| json!({"session_id": id, "member_id": member, "driver_id": DRV, "epoch": 1});
+        let grants = json!([{"capability": "team.message", "scope": "*"}]);
+        let mut h = authority_harness::<SqliteStore>(&json!({
+            "clock": {"now_utc_ms": NOW},
+            "policy": {"format": 1, "orchestrator_member_id": "lead",
+                "roles": [{"role_id": "plain", "grants": grants}],
+                "members": [{"member_id": "lead", "role_id": "plain", "provider": "codex"},
+                    {"member_id": "alice", "role_id": "plain", "provider": "codex"}],
+                "concurrency": {"per_provider": {}, "expiry_minutes": 30}},
+            "principals": {
+                "operator": {"kind": "operator", "id": OP, "scopes": [SWARM]},
+                "driver": {"kind": "driver", "id": DRV, "scopes": [SWARM], "operator": OP,
+                    "capabilities": ["ack", "lifecycle"]},
+                "observer": {"kind": "observer", "id": WATCHER, "scopes": [SWARM],
+                    "operator": OP}},
+            "authority": {SWARM: {"authority": authority, "native_mode": native_mode,
+                "mode_revision": u8::from(authority == "kernel")}},
+            "sessions": [session(LEAD, "lead"), session(ALICE, "alice"), session(KID, "kid")],
+            "grants": []
+        }))
+        .unwrap();
+        if authority == "kernel" {
+            let mut w = write(&h);
+            w.raise_lineage().unwrap();
+            w.lineage.push(kid());
+            h.service.store_mut().commit_lifecycle(w).unwrap();
+            issue(&mut h, 1, "alice", ALICE);
+            issue(&mut h, 2, "kid", KID);
+        }
+        h
+    }
+
+    fn swarm() -> SwarmId {
+        SWARM.parse().unwrap()
+    }
+
+    fn kid() -> LineageMember {
+        LineageMember {
+            swarm: swarm(),
+            member_id: "kid".parse().unwrap(),
+            generation: 1,
+            parent: "lead".parse().unwrap(),
+            pool: "claude".parse().unwrap(),
+            grants_json: Some(b"[]".to_vec()),
+            depth: 1,
+            state: LineageState::Active,
+            origin_node: swarm_kernel_core::ids::NodeId::from_u128(1),
+            admitted_at: WallMs(NOW),
+            activated_at: Some(WallMs(NOW)),
+            activated_epoch: Some(1),
+            terminated_at: None,
+            terminated_reason: None,
+            terminated_by: None,
+        }
+    }
+
+    /// A write that changes nothing: it only settles the credentials.
+    fn write(h: &H) -> LifecycleWrite {
+        let record = h.service.store().authority(&swarm()).unwrap().unwrap();
+        LifecycleWrite::new(swarm(), WallMs(NOW + 1), record.lineage_revision)
+    }
+
+    fn issue(h: &mut H, n: u8, member: &str, session: &str) {
+        let new = NewCredential {
+            credential: Credential {
+                credential_id: CredentialId::from_u128(u128::from(n)),
+                swarm: swarm(),
+                member: member.parse().unwrap(),
+                session: session.parse().unwrap(),
+                epoch: swarm_kernel_core::ids::Epoch::new(1).unwrap(),
+                ceiling: None,
+                issued_by: PrincipalRef::Driver(DRV.parse().unwrap()),
+                issued_at: WallMs(NOW),
+                expires_at: WallMs(NOW + 86_400_000),
+                state: CredentialState::Live,
+            },
+            token_hash: token_hash(&[n; 32]),
+            audit: AuditEvent {
+                kind: "credential.issued",
+                detail: String::new(),
+            },
+            operation: None,
+        };
+        let store = h.service.store_mut();
+        store.issue_credential(new, WallMs(NOW)).unwrap();
+    }
+
+    fn live(h: &H) -> Vec<bool> {
+        let sql = "SELECT state = 'live' FROM credentials ORDER BY member";
+        let db = raw(h);
+        let mut stmt = db.prepare(sql).unwrap();
+        let rows = stmt.query_map([], |r| r.get(0)).unwrap();
+        rows.map(Result::unwrap).collect()
+    }
+
+    fn raw(h: &H) -> Connection {
+        let c = Connection::open(h.service.store().dir().unwrap().join("ledger.sqlite3")).unwrap();
+        c.execute_batch("PRAGMA foreign_keys = OFF; PRAGMA ignore_check_constraints = ON")
+            .unwrap();
+        c
+    }
+
+    fn call(h: &mut H, who: &str, method: &str, p: &Value) -> Response {
+        let c = h.caller(who).unwrap().on(ConnectionId(1));
+        h.call_at(&c, "0.3".parse().unwrap(), method, p)
+    }
+
+    fn attach(h: &mut H) {
+        let p = json!({"swarm_id": SWARM, "worker_generation": 1, "binding_kinds": ["paseo"],
+            "operation_id": "a"});
+        assert!(call(h, "driver", "driver.attach", &p).ok().is_some());
+    }
+
+    /// Damages a table and gives back what restores it.
+    fn damage(h: &H, table: &str, sql: &str) -> String {
+        let keep = format!("CREATE TABLE kept AS SELECT * FROM {table}");
+        let db = raw(h);
+        db.execute_batch(&keep).unwrap();
+        assert!(db.execute(sql, []).unwrap() > 0, "{sql}");
+        format!("DELETE FROM {table}; INSERT INTO {table} SELECT * FROM kept; DROP TABLE kept")
+    }
+
+    /// Table, damage, and whether it only takes a row away.
+    const DAMAGE: &[(&str, &str, bool)] = &[
+        ("policies", "UPDATE policies SET policy = x'7b7d'", false),
+        ("policies", "UPDATE policies SET policy = x'5b5d'", false),
+        ("policies", "UPDATE policies SET policy = x'7b'", false),
+        (
+            "policies",
+            "UPDATE policies SET policy =
+                CAST(replace(CAST(policy AS TEXT), '\"alice\"', '\"alicf\"') AS BLOB)",
+            false,
+        ),
+        ("policies", "DELETE FROM policies", true),
+        ("lineage", "UPDATE lineage SET state = 'x'", false),
+        (
+            "lineage",
+            "UPDATE lineage SET activated_epoch = 9007199254740993",
+            false,
+        ),
+        (
+            "sessions",
+            "UPDATE sessions SET epoch = 7 WHERE member = 'alice'",
+            false,
+        ),
+        (
+            "sessions",
+            "UPDATE sessions SET ended_at = 1 WHERE member = 'kid'",
+            false,
+        ),
+        (
+            "sessions",
+            "UPDATE sessions SET replaced_at = 1 WHERE member = 'kid'",
+            false,
+        ),
+        (
+            "sessions",
+            "UPDATE sessions SET swarm_id = 'x' WHERE member = 'kid'",
+            false,
+        ),
+        (
+            "sessions",
+            "DELETE FROM sessions WHERE member = 'alice'",
+            true,
+        ),
+        (
+            "swarm_authority",
+            "UPDATE swarm_authority SET authority = 'x'",
+            false,
+        ),
+        ("swarm_authority", "DELETE FROM swarm_authority", true),
+        (
+            "credentials",
+            "UPDATE credentials SET member = 'zoe' WHERE member = 'alice'",
+            false,
+        ),
+    ];
+
+    #[test]
+    fn damage_ends_no_credential() {
+        for (table, sql, gone) in DAMAGE {
+            let mut h = harness("kernel", "off");
+            let w = write(&h);
+            let repair = damage(&h, table, sql);
+            let e = h.service.store_mut().commit_lifecycle(w.clone());
+            let e = e.expect_err(sql);
+            assert!(matches!(e, StoreError::Corrupt(_)), "{sql}: {e:?}");
+            assert_eq!(e.is_missing(), *gone, "{sql}");
+            assert_eq!(live(&h), [true, true], "{sql}");
+            // A missing row is nobody's damage.
+            assert_eq!(h.service.store().take_damage().is_empty(), *gone, "{sql}");
+            raw(&h).execute_batch(&repair).unwrap();
+            h.service.store_mut().commit_lifecycle(w).unwrap();
+            assert_eq!(live(&h), [true, true], "{sql}");
+        }
+    }
+
+    /// What does nothing but take power away goes on beside the damage: the credential of
+    /// the session that ends is over, and no other one is. After the repair the other one
+    /// works again.
+    #[test]
+    fn an_ended_session_takes_only_its_own_credential_along() {
+        for (table, sql, gone) in DAMAGE {
+            // The row of the session itself, or of its credential, is another test. Without
+            // the authority record no lifecycle write goes through (SPEC §15.11).
+            if sql.contains("'alice'") && *table != "policies" || *table == "swarm_authority" {
+                continue;
+            }
+            let mut h = harness("kernel", "off");
+            let mut w = write(&h);
+            w.ended_sessions.push(SessionEnd {
+                session_id: ALICE.parse().unwrap(),
+                swarm: swarm(),
+                member: "alice".parse().unwrap(),
+                epoch: swarm_kernel_core::ids::Epoch::new(1).unwrap(),
+                reason: SessionEndReason::Lost,
+            });
+            let repair = damage(&h, table, sql);
+            let store = h.service.store_mut();
+            store.look_up(Lookups::PastDamage);
+            store
+                .commit_lifecycle(w)
+                .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+            store.look_up(Lookups::Indexed);
+            assert_eq!(store.take_damage().is_empty(), *gone, "{sql}");
+            assert_eq!(live(&h), [false, true], "{sql}");
+            raw(&h).execute_batch(&repair).unwrap();
+            // The repair brings back the row of the ended session too, if it is in the table.
+            let w = write(&h);
+            h.service.store_mut().commit_lifecycle(w).unwrap();
+            assert_eq!(live(&h), [false, true], "{sql}");
+        }
+    }
+
+    /// A damaged issuer belongs to no Swarm: it stops nothing and ends nothing. One
+    /// without a record counts as gone.
+    #[test]
+    fn an_unreadable_issuer_ends_no_credential() {
+        let mut h = harness("kernel", "off");
+        let w = write(&h);
+        let sql = "UPDATE principals SET revoked = 7 WHERE principal_id LIKE 'drv_%'";
+        let repair = damage(&h, "principals", sql);
+        h.service.store_mut().commit_lifecycle(w.clone()).unwrap();
+        assert_eq!(live(&h), [true, true]);
+        raw(&h).execute_batch(&repair).unwrap();
+        raw(&h)
+            .execute("DELETE FROM principals WHERE principal_id LIKE 'drv_%'", [])
+            .unwrap();
+        h.service.store_mut().commit_lifecycle(w).unwrap();
+        assert_eq!(live(&h), [false, false]);
+    }
+
+    /// The same through a request, which marks the Swarm.
+    #[test]
+    fn a_request_that_meets_a_damaged_policy_ends_nothing() {
+        let mut h = harness("kernel", "off");
+        attach(&mut h);
+        damage(&h, "policies", "UPDATE policies SET policy = x'7b7d'");
+        h.clock.advance(1_000);
+        h.tick().unwrap();
+        let p = json!({"swarm_id": SWARM});
+        let r = call(&mut h, "driver", "driver.intents", &p);
+        assert_eq!(r.code(), Some("corrupt_store"));
+        assert_eq!(live(&h), [true, true]);
+    }
+
+    #[test]
+    fn a_delivery_without_its_message_is_no_internal_error() {
+        let mut h = harness("kernel", "off");
+        attach(&mut h);
+        for key in ["a", "b"] {
+            let p = json!({"swarm_id": SWARM, "from": {"session_id": LEAD, "epoch": 1},
+                "to": "alice", "thread_id": "t", "summary": "s", "body": key,
+                "idempotency_key": key});
+            assert!(call(&mut h, "driver", "message.send", &p).ok().is_some());
+        }
+        let message = h.service.store().messages_after(&swarm(), None).unwrap()[1]
+            .delivery
+            .message_id;
+        let db = raw(&h);
+        db.execute("DELETE FROM messages WHERE seq = 2", [])
+            .unwrap();
+        let store = h.service.store();
+        let missing = StoreError::missing();
+        assert_eq!(store.message(&message).unwrap_err(), missing);
+        assert_eq!(store.messages_after(&swarm(), None).unwrap_err(), missing);
+        let inbox = store.inbox(&swarm(), &"alice".parse().unwrap(), None, 8);
+        assert_eq!(inbox.unwrap_err(), missing);
+        assert!(store.take_damage().is_empty());
+        let r = call(
+            &mut h,
+            "operator",
+            "message.list",
+            &json!({"swarm_id": SWARM}),
+        );
+        assert_eq!(r.code(), Some("corrupt_store"));
+        // Nothing is marked: the rest of the Swarm works.
+        let r = call(
+            &mut h,
+            "operator",
+            "policy.get",
+            &json!({"swarm_id": SWARM}),
+        );
+        assert!(r.ok().is_some(), "{r:?}");
+    }
+
+    /// A count that no row of the report has a place for fails the report. At start the
+    /// words are compared, too.
+    #[test]
+    fn a_report_leaves_no_count_out() {
+        let of = |changed: &str| {
+            let mut h = harness("native", "shadow");
+            let open = json!({"swarm_id": SWARM, "observer": WATCHER, "operation_id": "open",
+                "policy_revision": 1, "control_revision": 1, "mode_revision": 0,
+                "trust": {"host": "sandboxed", "operator_approved_baseline": true,
+                    "members_sandboxed": true}});
+            let r = call(&mut h, "operator", "shadow.window.open", &open);
+            assert!(r.ok().is_some(), "{r:?}");
+            let sql = "INSERT INTO shadow_aggregates
+                SELECT window_id, 'spawn', 'submit', 'mismatch', '', 1 FROM shadow_windows";
+            raw(&h).execute(sql, []).unwrap();
+            let sql = format!("UPDATE shadow_aggregates SET {changed}");
+            raw(&h).execute(&sql, []).unwrap();
+            h
+        };
+        let report = |h: &mut H| {
+            let p = json!({"swarm_id": SWARM});
+            let r = call(h, "operator", "shadow.report", &p);
+            r.code().map(str::to_owned)
+        };
+        for sound in [
+            "n = 2",
+            "stage = 'handoff', counter = 'dropped', code = 'c'",
+        ] {
+            let mut h = of(sound).restart().unwrap();
+            assert_eq!(report(&mut h), None, "{sound}");
+        }
+        let corrupt = Some("corrupt_store".to_owned());
+        for word in ["counter = 'x'", "operation = 'x'", "stage = 'x'"] {
+            assert_eq!(report(&mut of(word)), corrupt, "{word}");
+            let mut h = of(word).restart().unwrap();
+            let r = call(
+                &mut h,
+                "operator",
+                "policy.get",
+                &json!({"swarm_id": SWARM}),
+            );
+            assert_eq!(r.code(), Some("corrupt_store"), "{word}");
+        }
+        // An operation without this stage.
+        assert_eq!(report(&mut of("stage = 'handoff'")), corrupt);
+    }
+}

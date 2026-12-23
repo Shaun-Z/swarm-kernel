@@ -13,6 +13,11 @@ pub fn corrupt() -> StoreError {
     StoreError::corrupt()
 }
 
+/// A row that another row needs is not there.
+pub fn missing() -> StoreError {
+    StoreError::missing()
+}
+
 /// Maps a SQLite error. Corruption is explicit; constraint violations are a lost
 /// compare-and-set; anything else is reported as unavailable.
 pub fn sql_err(e: &rusqlite::Error) -> StoreError {
@@ -32,6 +37,20 @@ pub fn sql_err(e: &rusqlite::Error) -> StoreError {
 
 pub fn parse<T: std::str::FromStr>(text: &str) -> Result<T, StoreError> {
     text.parse().map_err(|_| StoreError::corrupt())
+}
+
+/// A stored flag: exactly 0 or 1. Any other number is damage; read as `true`, a changed
+/// one would still decide something.
+pub struct Flag(pub bool);
+
+impl rusqlite::types::FromSql for Flag {
+    fn column_result(value: rusqlite::types::ValueRef<'_>) -> rusqlite::types::FromSqlResult<Self> {
+        match value.as_i64()? {
+            0 => Ok(Self(false)),
+            1 => Ok(Self(true)),
+            other => Err(rusqlite::types::FromSqlError::OutOfRange(other)),
+        }
+    }
 }
 
 /// How a column that holds a list says that there is none. A missing value is damage.
@@ -75,19 +94,12 @@ pub fn principal(p: &PrincipalRef) -> String {
 pub struct Row;
 
 impl Row {
-    /// A `deliveries` row in `DELIVERY_COLUMNS` order.
+    /// A `deliveries` row in `DELIVERY_COLUMNS` order, with `terminal_at` after them.
     pub fn delivery(r: &rusqlite::Row<'_>) -> Result<DeliveryRecord, StoreError> {
         let g = |e: rusqlite::Error| super::codec::sql_err(&e);
         let text = |i: usize| r.get::<_, String>(i).map_err(g);
         let num = |i: usize| r.get::<_, i64>(i).map_err(g).and_then(uint);
-        let flag = |i: usize| r.get::<_, bool>(i).map_err(g);
-        // A stored flag that is exactly 0 or 1 (Lead #275 N1: `lease_open` is
-        // stored, never inferred, so a damaged value must not read as open).
-        let strict = |i: usize| match r.get::<_, i64>(i).map_err(g)? {
-            0 => Ok(false),
-            1 => Ok(true),
-            _ => Err(StoreError::corrupt()),
-        };
+        let flag = |i: usize| r.get(i).map(|Flag(f)| f).map_err(g);
         let state = DeliveryState::parse(&text(6)?).ok_or(StoreError::corrupt())?;
         let holder: Option<String> = r.get(10).map_err(g)?;
         let holder = holder
@@ -159,9 +171,9 @@ impl Row {
             sender: parse(&text(4)?)?,
             recipient: parse(&text(5)?)?,
             status: DeliveryStatus::new(state, flag(7)?),
-            exposed: strict(24)?,
+            exposed: flag(24)?,
             lease_epoch: num(8)?,
-            lease_open: strict(9)?,
+            lease_open: flag(9)?,
             lease_holder: holder,
             expires_at: WallMs(num(12)?),
             admission_order: num(13)?,
@@ -182,7 +194,10 @@ impl Row {
                 record.status.state,
                 DeliveryState::Queued | DeliveryState::Dispatching
             );
+        // The time of the end comes with the end.
+        let end_consistent = optional(25)?.is_some() == record.status.state.is_terminal();
         if record.deadline().is_consistent()
+            && end_consistent
             && lease_consistent
             && exposure_consistent
             && strand_consistent

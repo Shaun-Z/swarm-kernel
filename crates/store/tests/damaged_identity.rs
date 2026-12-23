@@ -533,14 +533,7 @@ mod tests {
             damage(&h, &sql);
             assert!(!authenticates(&h, 9), "{sql}");
             let code = call(&mut h, &driver, "swarm.mode.get", &get).unwrap_err();
-            // An `operator` that is no operator's ID makes the record unreadable.
-            let unreadable = sql.contains(DRV_B);
-            let want = if unreadable {
-                "corrupt_store"
-            } else {
-                "unauthenticated"
-            };
-            assert_eq!(code, want, "{sql}");
+            assert_eq!(code, "unauthenticated", "{sql}");
             assert_eq!(asks(&mut h, 1, "damaged"), refused(), "{sql}");
             let fence = |principal| {
                 Some(WriteFence {
@@ -559,9 +552,14 @@ mod tests {
                 store.set_write_fence(None);
                 assert_eq!(out, Err(StoreError::Revoked), "{sql}: {principal}");
             }
-            // Revoked and still with a token: a list that says who holds a Swarm is refused.
-            if !unreadable && !sql.contains("revoked = 1") {
-                assert_eq!(h.service.store().principals().unwrap().len(), 4, "{sql}");
+            // A row that contradicts itself: a list that says who holds a Swarm is refused.
+            let contradicts = ["revoked = 1", "kind = ", "= NULL", DRV_B]
+                .iter()
+                .any(|s| sql.contains(s));
+            let listed = h.service.store().principals().map(|all| all.len());
+            match listed {
+                Ok(n) => assert!(!contradicts && n == 4, "{sql}: {n}"),
+                Err(e) => assert!(contradicts && e == StoreError::corrupt(), "{sql}: {e:?}"),
             }
 
             // Another principal's revocation looks at this Swarm, and ends none of it.
@@ -577,7 +575,9 @@ mod tests {
             assert_eq!(asks(&mut h, 1, "repaired"), [const { Ok(()) }; 4], "{sql}");
 
             damage(&h, &sql);
-            h.service.revoke_principal(&who(DRV_A)).unwrap();
+            h.service
+                .revoke_principal(&who(DRV_A))
+                .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
             damage(&h, &repair);
             assert_eq!(asks(&mut h, 1, "revoked"), refused(), "{sql}");
         }
@@ -703,7 +703,9 @@ mod tests {
             }
             let mut h = harness();
             damage(&h, &sql);
-            h.service.revoke_principal(&who(DRV_A)).unwrap();
+            h.service
+                .revoke_principal(&who(DRV_A))
+                .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
             assert!(!live(&h).contains(&hash(1)), "{sql}");
         }
     }

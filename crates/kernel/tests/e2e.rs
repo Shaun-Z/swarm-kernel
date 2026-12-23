@@ -564,6 +564,48 @@ mod tests {
         assert_eq!(home.cli(&["status"]).1["running"], json!(false));
     }
 
+    /// Whoever finds the discovery file may stop the kernel at once: it stops in order and
+    /// leaves neither the file nor its socket. A shell waits for the file, because its loop
+    /// and its `kill` need no new process.
+    #[test]
+    fn a_kernel_stops_in_order_as_soon_as_it_is_announced() {
+        let home = Home::new(None);
+        let file = home.path.join("discovery.json");
+        for round in 0..20 {
+            let child = Command::new(BIN)
+                .arg("--home")
+                .arg(&home.path)
+                .arg("serve")
+                .env("XDG_RUNTIME_DIR", &home.root)
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let kernel = Kernel { child: Some(child) };
+            let pid = kernel.child.as_ref().unwrap().id().to_string();
+            let stop = Command::new("sh")
+                .args([
+                    "-c",
+                    "while [ ! -e \"$1\" ]; do kill -0 \"$2\" || exit 1; done; kill -TERM \"$2\"",
+                    "sh",
+                ])
+                .arg(&file)
+                .arg(&pid)
+                .status()
+                .unwrap();
+            assert!(stop.success(), "round {round}");
+            let (ok, stderr) = kernel.wait();
+            assert!(ok, "round {round}: {stderr}");
+            assert!(!file.exists(), "round {round}");
+            let sockets = std::fs::read_dir(&home.root).unwrap().flatten();
+            let left: Vec<_> = sockets
+                .map(|e| e.path())
+                .filter(|p| p.extension().is_some_and(|e| e == "sock"))
+                .collect();
+            assert!(left.is_empty(), "round {round}: {left:?}");
+        }
+    }
+
     #[test]
     fn sigkill_then_restart_cleans_stale_files_keeps_state_and_applies_grace() {
         let home = Home::new(Some(json!({"format": 1, "restart_grace_ms": 500})));
@@ -691,7 +733,8 @@ mod tests {
                 continue;
             }
             if sql.contains("stranded") {
-                assert!(!home.cli(&["principal", "list"]).0, "{sql}");
+                // It needs no row of a Swarm (SPEC §12.3 "Beside damage").
+                assert!(home.cli(&["principal", "list"]).0, "{sql}");
             }
             let kernel = home.serve();
             let mut op = Client::connect(&home, "operator", &s.op_token).unwrap();
@@ -1155,6 +1198,8 @@ mod tests {
             .store_mut()
             .seed_scope(&driver, &swarm)
             .unwrap();
+        // The switch that such a ledger has behind it.
+        made.service.store_mut().seed_switches().unwrap();
         made.service.store().checkpoint().unwrap();
         let ledger = home.path.join(swarm_kernel_store::DB_FILE);
         std::fs::copy(made.service.store().path(), &ledger).unwrap();

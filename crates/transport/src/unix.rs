@@ -1754,22 +1754,19 @@ mod tests {
             assert_eq!(kit.take(DRIVER), ["unauthenticated", "closed"]);
         }
 
-        /// While credentials cannot be read, no event is sent and no connection is
-        /// closed; afterwards both go on as before.
+        /// A principal whose record cannot be read gets no event, and its idle connection
+        /// closes with the next timer pass (SPEC §15.11).
         #[test]
-        fn an_unreadable_credential_gets_no_events_and_stays_open() {
+        fn an_unreadable_credential_gets_no_events_and_closes() {
             let mut kit = Kit::new();
             kit.engine.service.store_mut().set_corrupt(true);
             kit.route_all(DRIVER);
-            kit.engine.tick();
             for conn in [OPERATOR, DRIVER, OBSERVER] {
-                assert!(kit.take(conn).is_empty(), "{conn}");
+                assert!(kit.take(conn).is_empty(), "{conn} events");
             }
-            kit.engine.service.store_mut().set_corrupt(false);
-            kit.route_all(DRIVER);
             kit.engine.tick();
             for conn in [OPERATOR, DRIVER, OBSERVER] {
-                assert_eq!(kit.take(conn), events_of(conn), "{conn}");
+                assert_eq!(kit.take(conn), ["closed"], "{conn} tick");
             }
         }
     }

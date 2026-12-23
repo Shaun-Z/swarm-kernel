@@ -867,14 +867,18 @@ impl<S: Store> Service<S> {
     ) -> Result<Option<Map<String, Value>>, KernelError> {
         match self.store.operation(key)? {
             None => Ok(None),
-            Some(op) if op.params_digest == *digest => {
-                match serde_json::from_slice::<Value>(&op.result) {
-                    Ok(Value::Object(map)) => Ok(Some(map)),
-                    _ => Err(self.damaged_unnamed("operation")),
-                }
-            }
+            Some(op) if op.params_digest == *digest => self.stored_answer(&op.result).map(Some),
             // Used with other params (SPEC §7.1).
             Some(_) => Err(KernelError::Refused(Reason::OperationConflict)),
+        }
+    }
+
+    /// The stored answer to an operation. Every operation answers with something, so an
+    /// empty one is damage.
+    pub(crate) fn stored_answer(&self, result: &[u8]) -> Result<Map<String, Value>, KernelError> {
+        match serde_json::from_slice(result) {
+            Ok(Value::Object(map)) if !map.is_empty() => Ok(map),
+            _ => Err(self.damaged_unnamed("operation")),
         }
     }
 

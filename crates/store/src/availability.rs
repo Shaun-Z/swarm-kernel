@@ -12,10 +12,11 @@ use crate::damage::Of;
 use crate::damage::served;
 use crate::{AuditCtx, SqliteStore, points, push_audit};
 
-const COLUMNS: &str = "swarm_id, member_id, epoch, state, reason, report_id, report_digest,
+pub(crate) const COLUMNS: &str =
+    "swarm_id, member_id, epoch, state, reason, report_id, report_digest,
     since, reported_at, retry_after, wait_end, probe";
 
-fn record(r: &Row<'_>) -> Result<AvailabilityRecord, StoreError> {
+pub(crate) fn record(r: &Row<'_>) -> Result<AvailabilityRecord, StoreError> {
     let g = |e: rusqlite::Error| sql_err(&e);
     let text = |i: usize| r.get::<_, String>(i).map_err(g);
     let num = |i: usize| r.get::<_, i64>(i).map_err(g).and_then(uint);

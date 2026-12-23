@@ -884,10 +884,7 @@ impl<S: Store> Service<S> {
         let Some(digest) = op.request_digest else {
             return Err(refused(Reason::OperationConflict));
         };
-        let result = match serde_json::from_slice(&op.result) {
-            Ok(serde_json::Value::Object(map)) => map,
-            _ => return Err(self.damaged_unnamed("operation")),
-        };
+        let result = self.stored_answer(&op.result)?;
         let out = OperationLookupResult::Committed {
             params_digest: Digest::sha256(&digest),
             result,

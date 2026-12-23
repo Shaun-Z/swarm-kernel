@@ -28,11 +28,12 @@ use swarm_kernel_core::lineage::{
     Intent, IntentState, IntentUpsert, LifecycleWrite, LineageMember, MAX_LINEAGE_GRANTS_BYTES,
     ProposalState, SettlementReason,
 };
-use swarm_kernel_core::traits::{DeliveryRecord, OperationKey, WallMs};
+use swarm_kernel_core::traits::{DeliveryRecord, DrainAtStart, OperationKey, PrincipalRef, WallMs};
 use swarm_kernel_proto::authority::{
     SettledCount, SettledKind, SwarmModeBeginParams, SwarmModeBeginResult, SwarmModeCommitParams,
     SwarmModeCommitResult, manifest_digest,
 };
+use swarm_kernel_proto::envelope::Method;
 use swarm_kernel_proto::handback::{
     BeforeAfter, HandbackConsumedWire, HandbackDeliveryWire, HandbackHeaderWire,
     HandbackIntentWire, HandbackPart, HandbackRevisions, LineageRecordWire,
@@ -56,6 +57,35 @@ use crate::service::{Service, Store, audit, invalid, not_found, to_object};
 /// derivation is next to `MAX_HANDBACK_INTENTS`). Both hold by construction, so the
 /// begin refusal is defensive.
 const MAX_NATIVE_MANIFEST: usize = 5_887;
+
+/// Whether a manifest has the digest and the count that the answer to its begin gave. The
+/// answer is the one to the request that the switch names, or the one that names the
+/// switch; without either nothing follows.
+fn as_begun(d: &DrainAtStart) -> bool {
+    let parsed = |bytes: &[u8]| serde_json::from_slice::<SwarmModeBeginResult>(bytes).ok();
+    let kinds = d
+        .items
+        .iter()
+        .map(|(item, kind)| Some((item.as_str(), SettlementKind::parse(kind)?)))
+        .collect::<Option<Vec<_>>>();
+    let stored = kinds.and_then(|k| manifest_digest(k).ok());
+    d.answers.iter().all(|(its_own, answer)| {
+        let answer = parsed(answer);
+        let names = answer
+            .as_ref()
+            .is_some_and(|a| a.transition_id.0 == d.transition);
+        match answer {
+            _ if !its_own && !names => true,
+            Some(a) => {
+                *its_own
+                    && names
+                    && Some(&a.manifest_digest) == stored.as_ref()
+                    && u64::try_from(d.items.len()) == Ok(a.manifest_count.get())
+            }
+            None => false,
+        }
+    })
+}
 
 /// The kernel version recorded in hand-back records.
 pub(super) const KERNEL_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -455,6 +485,23 @@ impl<S: Store> Service<S> {
             .ok_or_else(|| self.damaged(&swarm, "transition"))?
             .0;
         let manifest = self.store.manifest(&detail.record.transition_id)?;
+        let answer = self.store.operation(&OperationKey {
+            principal: PrincipalRef::Operator(detail.principal),
+            method: Method::SwarmModeBegin.as_str(),
+            operation_id: detail.record.operation_id.clone(),
+        })?;
+        let begun = DrainAtStart {
+            swarm,
+            transition: detail.record.transition_id,
+            items: manifest
+                .iter()
+                .map(|m| (m.item_ref.clone(), m.kind.as_str().to_owned()))
+                .collect(),
+            answers: answer.into_iter().map(|a| (true, a.result)).collect(),
+        };
+        if !as_begun(&begun) {
+            return self.decoded(&swarm, "manifest item", Err::<_, ()>(()));
+        }
         let frozen: BTreeMap<&str, &ManifestItem> =
             manifest.iter().map(|m| (m.item_ref.as_str(), m)).collect();
         // Current state of every item the downgrade settles or reports.
@@ -1093,6 +1140,55 @@ impl<S: Store> Service<S> {
             None
         };
         Ok(wrap(items, cursor))
+    }
+
+    /// Marks the Swarms with an open drain whose manifest is not the one that the answer to
+    /// `swarm.mode.begin` names (SPEC §15.11): the commit would not wait for an item that
+    /// is still open.
+    pub(crate) fn check_manifests(&mut self) {
+        match self.store.drains_at_start() {
+            Ok(drains) => {
+                for d in drains.iter().filter(|d| !as_begun(d)) {
+                    // Recorded here and marked below.
+                    let _ = self.decoded(&d.swarm, "manifest item", Err::<(), ()>(()));
+                }
+            }
+            Err(e) => self.notes.push(format!(
+                "the check of the open switches failed ({})",
+                KernelError::from(e).code().as_str()
+            )),
+        }
+        self.contain_damage();
+    }
+
+    /// Marks the Swarms with a hand-back whose items are not the ones its digest was made
+    /// of (SPEC §15.11), so that nobody is shown them.
+    pub(crate) fn check_handbacks(&mut self) {
+        let checked = self
+            .store
+            .handbacks_at_start()
+            .map_err(KernelError::from)
+            .and_then(|all| {
+                for h in all {
+                    match self.stored_digest(&h) {
+                        Ok(d) if d.as_str() == h.digest => {}
+                        Ok(_) | Err(KernelError::CorruptStore(_)) => {
+                            // Recorded here and marked below.
+                            let _ = self.decoded(&h.swarm, "handback", Err::<(), ()>(()));
+                        }
+                        // `swarm.handback.consume` compares it again.
+                        Err(e) => return Err(e),
+                    }
+                }
+                Ok(())
+            });
+        if let Err(e) = checked {
+            self.notes.push(format!(
+                "the check of the stored hand-backs failed ({})",
+                e.code().as_str()
+            ));
+        }
+        self.contain_damage();
     }
 
     /// Recomputes `handback_digest` from the stored items, part by part.

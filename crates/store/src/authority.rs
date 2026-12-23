@@ -21,10 +21,10 @@ use swarm_kernel_core::ids::{
 };
 use swarm_kernel_core::operator::GrantId;
 use swarm_kernel_core::traits::{
-    AttachWrite, AuditEvent, AuthorityStore, FaultInjector, StoreError, WallMs,
+    AttachWrite, AuditEvent, AuthorityStore, DrainAtStart, FaultInjector, StoreError, WallMs,
 };
 
-use crate::codec::{corrupt, int, parse, sql_err, uint};
+use crate::codec::{corrupt, int, missing, parse, sql_err, uint};
 use crate::damage::Of;
 use crate::{
     AuditCtx, SqliteStore, bind_session_in, points, push_audit, record_operation, upsert_operation,
@@ -130,12 +130,17 @@ fn transition_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<TransitionRow> {
 
 fn transition(row: TransitionRow) -> Result<TransitionRecord, StoreError> {
     let (id, op, from, to, phase, started, deadline, committed, auth) = row;
+    let phase = TransitionPhase::parse(&phase).ok_or_else(corrupt)?;
+    // The time of the commit comes with it.
+    if committed.is_some() != (phase == TransitionPhase::Committed) {
+        return Err(corrupt());
+    }
     Ok(TransitionRecord {
         transition_id: parse::<TransitionId>(&id)?,
         operation_id: OperationId::parse(&op).map_err(|_| corrupt())?,
         from: Authority::parse(&from).ok_or_else(corrupt)?,
         to: Authority::parse(&to).ok_or_else(corrupt)?,
-        phase: TransitionPhase::parse(&phase).ok_or_else(corrupt)?,
+        phase,
         started_at: WallMs(ranged(started)?),
         drain_deadline: WallMs(ranged(deadline)?),
         committed_at: committed.map(ranged).transpose()?.map(WallMs),
@@ -237,7 +242,7 @@ pub(crate) fn read(c: &Connection, swarm: &SwarmId) -> Result<Option<AuthorityRe
         at,
         lin,
         (origin, title, created_placement),
-    ) = row.ok_or_else(corrupt)?;
+    ) = row.ok_or_else(missing)?;
     let origin = match origin.as_str() {
         "registered" if title.is_none() && created_placement.is_none() => SwarmOrigin::Registered,
         "created" => SwarmOrigin::Created(CreatedRegistration {
@@ -661,6 +666,26 @@ impl AuthorityStore for SqliteStore {
         )
     }
 
+    fn drains_at_start(&self) -> Result<Vec<DrainAtStart>, StoreError> {
+        self.open_drains()
+    }
+
+    fn handbacks_at_start(&self) -> Result<Vec<HandbackMeta>, StoreError> {
+        // One that does not read was marked by the check of the ledger.
+        self.read(Of::All("handback"), |c| {
+            let sql = format!("SELECT {HANDBACK_COLUMNS} FROM handbacks NOT INDEXED");
+            let mut stmt = c.prepare(&sql).map_err(|e| sql_err(&e))?;
+            let rows = stmt
+                .query_map([], |r| Ok(handback_from(r)))
+                .map_err(|e| sql_err(&e))?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.extend(row.map_err(|e| sql_err(&e))?.ok());
+            }
+            Ok(out)
+        })
+    }
+
     fn consume_handback(&mut self, w: HandbackConsume) -> Result<(), StoreError> {
         self.write(
             points::HANDBACK_CONSUME,
@@ -700,50 +725,20 @@ impl AuthorityStore for SqliteStore {
     }
 }
 
-type HandbackRow = (
-    String,
-    Option<String>,
-    String,
-    i64,
-    [i64; 3],
-    Option<i64>,
-    Option<String>,
-    Option<String>,
-);
+/// The columns [`handback_from`] reads.
+pub(crate) const HANDBACK_COLUMNS: &str = "handback_id, swarm_id, transition_id, digest,
+    created_at, lineage_count, intents_count, deliveries_count, consumed_at,
+    consumer_operation_id, consumer";
 
-fn handback_in(
-    c: &Connection,
-    swarm: &SwarmId,
-    id: &HandbackId,
-) -> Result<Option<HandbackMeta>, StoreError> {
-    let row: Option<HandbackRow> = c
-        .query_row(
-            "SELECT swarm_id, transition_id, digest, created_at, lineage_count, intents_count,
-               deliveries_count, consumed_at, consumer_operation_id, consumer
-             FROM handbacks WHERE handback_id = ?1",
-            [id.to_string()],
-            |r| {
-                Ok((
-                    r.get(0)?,
-                    r.get(1)?,
-                    r.get(2)?,
-                    r.get(3)?,
-                    [r.get(4)?, r.get(5)?, r.get(6)?],
-                    r.get(7)?,
-                    r.get(8)?,
-                    r.get(9)?,
-                ))
-            },
-        )
-        .optional()
-        .map_err(|e| sql_err(&e))?;
-    let Some((owner, transition, digest, created, counts, at, op, consumer)) = row else {
-        return Ok(None);
-    };
-    if parse::<SwarmId>(&owner)? != *swarm {
-        return Ok(None);
-    }
-    let consumed = match (at, op, consumer) {
+pub(crate) fn handback_from(r: &rusqlite::Row<'_>) -> Result<HandbackMeta, StoreError> {
+    let g = |e: rusqlite::Error| sql_err(&e);
+    let text = |i: usize| r.get::<_, String>(i).map_err(g);
+    let number = |i: usize| r.get::<_, i64>(i).map_err(g).and_then(ranged);
+    let consumed = match (
+        r.get::<_, Option<i64>>(8).map_err(g)?,
+        r.get::<_, Option<String>>(9).map_err(g)?,
+        r.get::<_, Option<String>>(10).map_err(g)?,
+    ) {
         (None, None, None) => None,
         (Some(at), Some(consumer_operation_id), Some(principal)) => Some(HandbackConsumption {
             at: WallMs(ranged(at)?),
@@ -752,21 +747,45 @@ fn handback_in(
         }),
         _ => return Err(corrupt()),
     };
-    let [lineage, intents, deliveries] = counts;
-    Ok(Some(HandbackMeta {
-        handback_id: *id,
-        swarm: *swarm,
-        transition: transition
+    Ok(HandbackMeta {
+        handback_id: parse::<HandbackId>(&text(0)?)?,
+        swarm: parse::<SwarmId>(&text(1)?)?,
+        transition: r
+            .get::<_, Option<String>>(2)
+            .map_err(g)?
             .as_deref()
             .map(parse::<TransitionId>)
             .transpose()?,
-        digest,
-        created_at: WallMs(ranged(created)?),
+        digest: text(3)?,
+        created_at: WallMs(number(4)?),
         consumed,
-        lineage: ranged(lineage)?,
-        intents: ranged(intents)?,
-        deliveries: ranged(deliveries)?,
-    }))
+        lineage: number(5)?,
+        intents: number(6)?,
+        deliveries: number(7)?,
+    })
+}
+
+fn handback_in(
+    c: &Connection,
+    swarm: &SwarmId,
+    id: &HandbackId,
+) -> Result<Option<HandbackMeta>, StoreError> {
+    let found = c
+        .query_row(
+            &format!("SELECT {HANDBACK_COLUMNS} FROM handbacks WHERE handback_id = ?1"),
+            [id.to_string()],
+            |r| {
+                let owner: String = r.get(1)?;
+                Ok((owner, handback_from(r)))
+            },
+        )
+        .optional()
+        .map_err(|e| sql_err(&e))?;
+    match found {
+        // Whose it is comes first: to anybody else it does not exist.
+        Some((owner, meta)) if parse::<SwarmId>(&owner)? == *swarm => meta.map(Some),
+        _ => Ok(None),
+    }
 }
 
 /// Writes a hand-back record, one row per item, inside the commit transaction.
@@ -869,11 +888,16 @@ fn detail(c: &Connection, id: &TransitionId) -> Result<Option<TransitionDetail>,
     else {
         return Ok(None);
     };
+    let record = transition(t)?;
+    // The V9 columns are there (below), so a closed switch says when it was closed.
+    if closed.is_some() == record.phase.is_open() {
+        return Err(corrupt());
+    }
     let [mode, policy, lineage, placement] = revisions;
     let rev = |v: Option<i64>| v.ok_or_else(corrupt).and_then(ranged);
     Ok(Some(TransitionDetail {
         swarm: parse::<SwarmId>(&swarm)?,
-        record: transition(t)?,
+        record,
         principal: OperatorId::parse(&principal.ok_or_else(corrupt)?).map_err(|_| corrupt())?,
         grant: grant
             .map(|g| GrantId::parse(&g).ok_or_else(corrupt))
@@ -1296,7 +1320,7 @@ fn switch_in(
         SwitchStep::Offline(o) => offline_in(tx, faults, w, o)?,
         SwitchStep::Adopt(a) => adopt_in(tx, faults, w, a)?,
     }
-    crate::credential::settle_in(tx, &w.swarm, w.at)?;
+    crate::credential::settle_in(tx, &w.swarm, w.at, false)?;
     faults.check(points::SWITCH_AFTER_ROWS)?;
     for event in &w.audit {
         let ctx = AuditCtx {
@@ -1314,6 +1338,44 @@ fn switch_in(
 
 #[cfg(feature = "test-fixtures")]
 impl SqliteStore {
+    /// Gives each registered Swarm with a seeded authority the switch and the settlement
+    /// that a kernel would have written, once (test-only). Without them a start finds
+    /// that the authority contradicts the ledger.
+    pub fn seed_switches(&mut self) -> Result<(), StoreError> {
+        let seeded = std::mem::take(&mut self.seeded);
+        let tx = self.conn.transaction().map_err(|e| sql_err(&e))?;
+        for swarm in seeded {
+            let id = TransitionId::from_u128(swarm.as_u128() ^ 1).to_string();
+            let swarm = swarm.to_string();
+            tx.execute(
+                "INSERT INTO swarm_transitions
+                   (transition_id, swarm_id, operation_id, from_authority, to_authority, phase,
+                    started_at, drain_deadline, committed_at, closed_at, mode_revision)
+                 SELECT ?1, swarm_id, 'op-seeded-switch',
+                    iif(authority = 'kernel', 'native', 'kernel'), authority, 'committed', 0, 0,
+                    0, iif(mode_revision > 0, 0, NULL),
+                    -- Revision 0 is what a switch of an old schema would have left.
+                    iif(mode_revision > 0, mode_revision - 1, NULL)
+                 FROM swarm_authority WHERE swarm_id = ?2 AND origin = 'registered'
+                   AND (authority = 'kernel' OR mode_revision > 0)
+                   AND swarm_id IN (SELECT swarm_id FROM swarms)
+                   AND NOT EXISTS (SELECT 1 FROM swarm_transitions AS t
+                     WHERE t.swarm_id = ?2 AND t.phase = 'committed')",
+                params![id, swarm],
+            )
+            .map_err(|e| sql_err(&e))?;
+            tx.execute(
+                "INSERT INTO switch_settlements
+                   (transition_id, item_ref, kind, disposition, recorded_at)
+                 SELECT transition_id, 'seeded', 'message', 'delivered', 0
+                 FROM swarm_transitions WHERE transition_id = ?1",
+                [id],
+            )
+            .map_err(|e| sql_err(&e))?;
+        }
+        tx.commit().map_err(|e| sql_err(&e))
+    }
+
     /// Replaces the Swarm's authority record and its open switch exactly as given
     /// (test-only: the only way a fixture gets a `kernel` Swarm before P3-10).
     pub fn seed_authority(&mut self, r: &AuthorityRecord) -> Result<(), StoreError> {
@@ -1329,6 +1391,7 @@ impl SqliteStore {
             [r.swarm.to_string()],
         )
         .map_err(|e| sql_err(&e))?;
+        self.seeded.insert(r.swarm);
         insert(&tx, r)?;
         if let Some(t) = &r.transition {
             insert_transition(&tx, &r.swarm, t)?;

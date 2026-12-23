@@ -36,6 +36,7 @@ macro_rules! session_current {
     };
 }
 const SESSION_CURRENT: &str = session_current!("sessions");
+const SESSION_LATEST: &str = session_latest!("sessions");
 /// SQL, in a `WITH`: every session, read from the table and not through an index. What
 /// takes power away finds its rows this way: an index that lost a row must not leave
 /// anything alive that the answer says has ended (SPEC §15.11).
@@ -73,15 +74,15 @@ use swarm_kernel_core::ids::{
 use swarm_kernel_core::lineage::lifecycle_unsettled;
 use swarm_kernel_core::operator::{Auth, GrantId};
 use swarm_kernel_core::traits::{
-    Admission, AdmitOutcome, AuditEvent, ControlStore, Damage, DamagedSession, DeliveryRecord,
-    ExposeWrite, FaultInjector, LEFT_PRINCIPALS_LISTED, LedgerStore, Lookups, MessageStore,
-    ORPHANED_SWARMS_LISTED, OperationKey, OperationRecord, OutboxStore, PolicyRecord,
+    Admission, AdmitOutcome, AdmittedOnce, AuditEvent, ControlStore, Damage, DamagedSession,
+    DeliveryRecord, ExposeWrite, FaultInjector, LEFT_PRINCIPALS_LISTED, LedgerStore, Lookups,
+    MessageStore, ORPHANED_SWARMS_LISTED, OperationKey, OperationRecord, OutboxStore, PolicyRecord,
     PrincipalRecord, PrincipalRef, PrincipalStore, PruneReport, Revocation, SessionEnded,
     SessionKey, SessionRecord, SessionsOf, StoreError, StoredMessage, SwarmRecord, TransitionWrite,
     WallMs, Whose,
 };
 
-use codec::{Row, corrupt, int, parse, principal, sql_err, uint};
+use codec::{Row, corrupt, int, missing, parse, principal, sql_err, uint};
 
 pub use schema::VERSION as SCHEMA_VERSION;
 
@@ -364,6 +365,9 @@ pub struct SqliteStore {
     reader: Option<swarm_kernel_core::traits::Reader>,
     /// Log lines of the check of a serving start.
     start_notes: Vec<String>,
+    /// The Swarms whose authority a test wrote, see [`Self::seed_switches`].
+    #[cfg(feature = "test-fixtures")]
+    seeded: BTreeSet<SwarmId>,
     /// This open upgraded a ledger from before kernels stored their identity.
     before_identities: bool,
 }
@@ -590,6 +594,8 @@ impl SqliteStore {
             lookups: Lookups::Indexed,
             reader: None,
             start_notes: Vec::new(),
+            #[cfg(feature = "test-fixtures")]
+            seeded: BTreeSet::new(),
             before_identities: false,
         };
         store.configure()?;
@@ -633,6 +639,8 @@ impl SqliteStore {
             lookups: Lookups::Indexed,
             reader: None,
             start_notes: Vec::new(),
+            #[cfg(feature = "test-fixtures")]
+            seeded: BTreeSet::new(),
             before_identities: false,
         };
         store
@@ -1071,7 +1079,7 @@ fn query_deliveries(
     sql_tail: &str,
     args: &[&dyn rusqlite::ToSql],
 ) -> Result<Vec<DeliveryRecord>, StoreError> {
-    let sql = format!("SELECT {DELIVERY_COLUMNS} FROM deliveries {sql_tail}");
+    let sql = format!("SELECT {DELIVERY_COLUMNS}, terminal_at FROM deliveries {sql_tail}");
     let mut stmt = c.prepare(&sql).map_err(|e| sql_err(&e))?;
     let rows = stmt
         .query_map(args, |r| Ok(Row::delivery(r)))
@@ -1501,6 +1509,10 @@ fn within_limits(tx: &Connection, a: &Admission) -> Result<bool, StoreError> {
 }
 
 impl MessageStore for SqliteStore {
+    fn admissions_at_start(&self, each: &mut dyn FnMut(AdmittedOnce)) -> Result<(), StoreError> {
+        self.open_admissions(each)
+    }
+
     fn admitted_at(&self, id: &MessageId) -> Result<Option<WallMs>, StoreError> {
         self.read_for(&id.swarm, "message", |c| {
             c.query_row(
@@ -1520,7 +1532,7 @@ impl MessageStore for SqliteStore {
     }
 
     fn message(&self, id: &MessageId) -> Result<Option<StoredMessage>, StoreError> {
-        let found = self.read_for(&id.swarm, "message", |c| {
+        self.read_for(&id.swarm, "message", |c| {
             let d = query_deliveries(
                 c,
                 "WHERE swarm = ?1 AND node = ?2 AND seq = ?3",
@@ -1532,13 +1544,9 @@ impl MessageStore for SqliteStore {
             )?
             .into_iter()
             .next();
-            d.map(|d| stored_message(c, d)).transpose()
-        })?;
-        match found {
-            // A delivery without its message: an integrity failure, but no damaged row.
-            Some(None) if !self.hides(Some(id.swarm))? => Err(StoreError::corrupt()),
-            found => Ok(found.flatten()),
-        }
+            d.map(|d| stored_message(c, d)?.ok_or_else(missing))
+                .transpose()
+        })
     }
 
     fn messages_after(
@@ -1557,7 +1565,7 @@ impl MessageStore for SqliteStore {
                 &[&swarm.to_string(), &node, &seq],
             )?;
             ds.into_iter()
-                .map(|d| stored_message(c, d)?.ok_or(StoreError::Unavailable))
+                .map(|d| stored_message(c, d)?.ok_or_else(missing))
                 .collect()
         })
     }
@@ -1580,7 +1588,8 @@ impl OutboxStore for SqliteStore {
         states: &[DeliveryState],
     ) -> Result<Vec<DeliveryRecord>, StoreError> {
         let sql = format!(
-            "SELECT {DELIVERY_COLUMNS} FROM deliveries {} WHERE swarm = ?1 ORDER BY admission_order",
+            "SELECT {DELIVERY_COLUMNS}, terminal_at FROM deliveries {}
+             WHERE swarm = ?1 ORDER BY admission_order",
             self.by()
         );
         let row = |r: &rusqlite::Row<'_>| Ok(Row::delivery(r));
@@ -1595,7 +1604,7 @@ impl OutboxStore for SqliteStore {
         self.read(Of::All("delivery"), |c| {
             let mut stmt = c
                 .prepare(&format!(
-                    "SELECT {DELIVERY_COLUMNS} FROM deliveries
+                    "SELECT {DELIVERY_COLUMNS}, terminal_at FROM deliveries
                      WHERE (state IN ('queued', 'dispatching')
                             OR (state = 'uncertain' AND stranded = 1))
                        AND expires_at <= ?1 AND {}
@@ -1693,7 +1702,7 @@ impl OutboxStore for SqliteStore {
             self.count_rows(found.len());
             found
                 .into_iter()
-                .map(|d| stored_message(c, d)?.ok_or(StoreError::Unavailable))
+                .map(|d| stored_message(c, d)?.ok_or_else(missing))
                 .collect()
         })
     }
@@ -2321,7 +2330,7 @@ impl ControlStore for SqliteStore {
             |tx, faults| {
                 let by = Some(&operation.key.principal);
                 commit_policy_in(tx, faults, &policy, operation.at, by)?;
-                credential::settle_in(tx, &policy.swarm, operation.at)?;
+                credential::settle_in(tx, &policy.swarm, operation.at, false)?;
                 record_operation(tx, &operation)
             },
         )
@@ -2457,7 +2466,7 @@ impl ControlStore for SqliteStore {
             Of::Swarm(&session.swarm, "session, delivery or credential"),
             |tx, faults| {
                 bind_session_in(tx, faults, &session, operation.at)?;
-                credential::settle_in(tx, &session.swarm, operation.at)?;
+                credential::settle_in(tx, &session.swarm, operation.at, false)?;
                 record_operation(tx, &operation)
             },
         )
@@ -2965,7 +2974,10 @@ pub(crate) fn live_principal_in(
     }
 }
 
-fn principal_in(c: &Connection, id: &PrincipalRef) -> Result<Option<FoundPrincipal>, StoreError> {
+pub(crate) fn principal_in(
+    c: &Connection,
+    id: &PrincipalRef,
+) -> Result<Option<FoundPrincipal>, StoreError> {
     c.query_row(
         &format!("SELECT {PRINCIPAL_COLUMNS} FROM principals WHERE principal_id = ?1"),
         [principal(id)],
