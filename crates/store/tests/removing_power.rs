@@ -131,6 +131,7 @@ mod tests {
         h.call_at(&c, version, method, p)
     }
 
+    #[track_caller]
     fn ok(r: &Response) -> Map<String, Value> {
         assert_eq!(r.code(), None, "{r:?}");
         r.ok().unwrap().clone()
@@ -145,7 +146,7 @@ mod tests {
 
     /// Damages the session row of `session`, and returns the statement that repairs it.
     fn damage(h: &H, session: &str, set: &str) -> String {
-        let column = set.split(' ').next().unwrap();
+        let (column, broken) = set.split_once(" = ").unwrap();
         let db = raw(h);
         let old: String = db
             .query_row(
@@ -156,7 +157,14 @@ mod tests {
             .unwrap();
         let sql = |set: &str| format!("UPDATE sessions SET {set} WHERE session_id = '{session}'");
         assert_eq!(db.execute(&sql(set), []).unwrap(), 1, "{set}");
-        sql(&format!("{column} = {old}"))
+        // Nobody repairs what the kernel wrote over the damage: the end of the session.
+        let damaged = match column {
+            "end_reason" => "ended_at IS NULL".to_owned(),
+            _ => format!("{column} IS {broken}"),
+        };
+        sql(&format!(
+            "{column} = CASE WHEN {damaged} THEN {old} ELSE {column} END"
+        ))
     }
 
     fn one(h: &H, sql: &str) -> Option<String> {
@@ -372,6 +380,37 @@ mod tests {
             );
             let mut h = repaired(h, &repair);
             assert!(!works(&mut h, 1), "{set}");
+        }
+    }
+
+    /// The policy and the lineage do not decide whether a session ends: one whose member
+    /// they no longer name, or name as ended, is ended all the same.
+    #[test]
+    fn a_session_ends_whatever_the_damage_says_of_its_member() {
+        let policy = "UPDATE policies SET policy =
+            CAST(replace(CAST(policy AS TEXT), '\"lead\"', '\"other\"') AS BLOB)";
+        let lineage = "UPDATE lineage SET state = 'terminated', terminated_at = 5,
+            terminated_reason = 'removed' WHERE member_id = 'kid'";
+        for (sql, session, own) in [(policy, LEAD, 3), (lineage, KID, 0)] {
+            for detach in [false, true] {
+                let mut h = harness();
+                assert_eq!(raw(&h).execute(sql, []).unwrap(), 1, "{sql}");
+                if detach {
+                    let p = json!({"swarm_id": SWARM, "end_sessions": true, "operation_id": "d"});
+                    let r = ok(&call(&mut h, "driver_a", "driver.detach", &p));
+                    let ended = r["ended_sessions"].as_array().unwrap();
+                    let ended: Vec<_> = ended.iter().map(|s| &s["member_id"]).collect();
+                    assert_eq!(ended, ["kid", "lead"], "{sql}");
+                } else {
+                    let p = json!({"swarm_id": SWARM, "reason": "lost", "operation_id": "e",
+                        "session": {"session_id": session, "epoch": 1}});
+                    let r = ok(&call(&mut h, "driver_a", "session.end", &p));
+                    assert_eq!(r["ended"], json!(true), "{sql}");
+                }
+                assert!(end_of(&h, session).is_some(), "{sql} {detach}");
+                assert_eq!(credentials(&h)[own], "revoked", "{sql} {detach}");
+                assert_eq!(credentials(&h)[2], "live", "{sql} {detach}");
+            }
         }
     }
 

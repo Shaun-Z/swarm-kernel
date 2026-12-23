@@ -397,8 +397,10 @@ mod tests {
     fn nothing_is_approved_for_a_damaged_swarm() {
         const INTENT: &str = "int_0123456789ABCDEFGHJKMNPQRS";
         let intent = |kind: &str| {
+            // The Swarm was created as a `kernel` one, so no switch has to be stored.
             format!(
-                "INSERT INTO intents (intent_id, swarm_id, seq, kind, member_id, generation,
+                "UPDATE swarm_authority SET origin = 'created', mode_revision = 0;
+                 INSERT INTO intents (intent_id, swarm_id, seq, kind, member_id, generation,
                      origin, launch_digest, prompt_digest, depends_on, replay_key, state,
                      lease_epoch, outcome_unknown, issued_at, expires_at, exempt, binding_kind)
                  VALUES ('{INTENT}', '{SWARM}', 1, '{kind}', 'lead', 1, 'apply', zeroblob(32),

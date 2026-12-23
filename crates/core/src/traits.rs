@@ -807,10 +807,10 @@ pub trait ControlStore {
     /// The current sessions `owner` owns, in every Swarm: each member's latest
     /// session that has not ended (SPEC §15.4 "Revoking a driver principal", and an
     /// operator's pull-only sessions). Only principal revocation (`Service::revoke_principal`)
-    /// may call it: it is the one exception to the no-whole-Swarm-session-read rule
-    /// (P3-10b3, Lead #1546; approved Lead #186), because revocation is an operator
-    /// act that must end every session the principal owns in its transaction. It reads the
-    /// whole table, so that no index can hide one.
+    /// and `driver.detach` may call it: they are the exceptions to the
+    /// no-whole-Swarm-session-read rule (P3-10b3, Lead #1546; approved for revocation in
+    /// Lead #186), because they must end every session the principal owns in their
+    /// transaction. It reads the whole table, so that no index can hide one.
     /// A row that cannot be read is left out: [`PrincipalStore::revoke_principal`] ends
     /// it (Lead #399).
     fn open_sessions_owned_by(

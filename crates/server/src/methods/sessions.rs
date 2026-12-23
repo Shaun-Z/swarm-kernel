@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use swarm_kernel_core::binding::{SessionEndReason, SessionOwner};
 use swarm_kernel_core::error::KernelError;
-use swarm_kernel_core::ids::{DriverId, IntentId, MemberId, SwarmId};
+use swarm_kernel_core::ids::{DriverId, IntentId, SwarmId};
 use swarm_kernel_core::lineage::{DamagedEnd, Intent, IntentKind, LifecycleWrite, SessionEnd};
 use swarm_kernel_core::traits::{
     Lookups, PrincipalRef, Revocation, SessionRecord, SessionsOf, StoreError, WallMs,
@@ -25,7 +25,6 @@ use super::domain::Stranded;
 use super::lifecycle::{next_seq, session_wire};
 use crate::caller::Caller;
 use crate::event::Event;
-use crate::members::Members;
 use crate::service::{Service, Store, audit, not_found, to_object};
 
 impl<S: Store> Service<S> {
@@ -64,8 +63,7 @@ impl<S: Store> Service<S> {
                 let session = session?
                     .filter(|s| s.swarm == swarm && s.owner == owner && s.epoch.get() == epoch)
                     .ok_or_else(not_found)?;
-                let members = self.members(&swarm)?.ok_or_else(not_found)?;
-                let ends = self.still_current(&members, &session)?;
+                let ends = self.still_current(&session)?;
                 if ends {
                     let mut seq = self.next_free_seq(&write)?;
                     self.end_session(&mut write, &session, p.reason.to_core(), None, &mut seq)?;
@@ -353,8 +351,7 @@ impl<S: Store> Service<S> {
         else {
             return Ok(());
         };
-        let members = self.members(&archive.swarm)?.ok_or_else(not_found)?;
-        if !self.still_current(&members, &session)? {
+        if !self.still_current(&session)? {
             return Ok(());
         }
         let mut seq = self.next_free_seq(write)?;
@@ -373,39 +370,28 @@ impl<S: Store> Service<S> {
         next_seq(self.store.intent_max_seq(&write.swarm)?.max(issued))
     }
 
-    /// Whether `session` is its member's current session: the latest, not ended, and
-    /// owned by its member (§14.3: a terminated generation's epochs are revoked).
-    fn still_current(
-        &self,
-        members: &Members,
-        session: &SessionRecord,
-    ) -> Result<bool, KernelError> {
+    /// Whether `session` is its member's latest one and has not ended. It asks neither the
+    /// policy nor the lineage whether the member is there: what ends a member ends its
+    /// session, so a record that says otherwise is damaged and keeps no session alive.
+    fn still_current(&self, session: &SessionRecord) -> Result<bool, KernelError> {
         let current = self
             .store
-            .current_session(&session.swarm, &session.member)?
-            .is_some_and(|c| c.session_id == session.session_id);
-        Ok(current && members.owns(session))
+            .current_session(&session.swarm, &session.member)?;
+        Ok(current.is_some_and(|c| c.session_id == session.session_id))
     }
 
-    /// The current sessions `driver` owns in `swarm`: those of policy members and of
-    /// lineage members, in member order. Without the ones whose rows cannot be read.
+    /// The current sessions `driver` owns in `swarm`, in member order, whatever the policy
+    /// and the lineage say of their members ([`Self::still_current`]). Without the ones
+    /// whose rows cannot be read.
     fn owned_sessions(
-        &mut self,
+        &self,
         swarm: &SwarmId,
         driver: DriverId,
     ) -> Result<Vec<SessionRecord>, KernelError> {
-        let members = self.members(swarm)?.ok_or_else(not_found)?;
-        let ids = members
-            .policy
-            .members()
-            .map(|m| m.id.clone())
-            .chain(members.latest.keys().cloned())
-            .collect::<std::collections::BTreeSet<MemberId>>();
-        Ok(self
-            .readable_sessions_of(swarm, &ids)?
-            .into_values()
-            .filter(|s| s.owner.is_driver(driver) && members.owns(s))
-            .collect())
+        let mut owned = self.store.open_sessions_of(&driver)?;
+        owned.retain(|s| s.swarm == *swarm);
+        owned.sort_by(|a, b| a.member.cmp(&b.member));
+        Ok(owned)
     }
 
     /// The end of `session` and its audit event, without what follows from it.
