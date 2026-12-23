@@ -3085,11 +3085,15 @@ mod tests {
 
     /// The columns that another row finds this one by: changed, the row is a missing one,
     /// which marks nothing (SPEC §15.11).
-    const KEYS: [&str; 6] = [
+    const KEYS: [&str; 10] = [
+        "policies SET swarm_id",
+        "sessions SET session_id",
+        "credentials SET session_id",
         "messages SET swarm",
         "messages SET node",
         "messages SET seq",
         "swarm_authority SET swarm_id",
+        "handbacks SET swarm_id",
         "handback_items SET handback_id",
         "handback_items SET part",
     ];
