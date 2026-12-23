@@ -56,12 +56,12 @@ pub(crate) fn reset_attempts(tx: &Connection) -> Result<(), StoreError> {
 /// inside their transaction).
 pub(crate) fn forget_operator(tx: &Connection, principal: &str) -> Result<(), StoreError> {
     tx.execute(
-        "DELETE FROM operator_passphrase WHERE principal_id = ?1",
+        "DELETE FROM operator_passphrase NOT INDEXED WHERE principal_id = ?1",
         [principal],
     )
     .map_err(|e| sql_err(&e))?;
     tx.execute(
-        "DELETE FROM operator_grants WHERE principal_id = ?1",
+        "DELETE FROM operator_grants NOT INDEXED WHERE principal_id = ?1",
         [principal],
     )
     .map_err(|e| sql_err(&e))
@@ -387,7 +387,7 @@ impl OperatorStore for SqliteStore {
             |tx, _| {
                 let removed = tx
                     .execute(
-                        "DELETE FROM operator_grants WHERE instance_id <> ?1",
+                        "DELETE FROM operator_grants NOT INDEXED WHERE instance_id <> ?1",
                         [instance.to_string()],
                     )
                     .map_err(|e| sql_err(&e))?;

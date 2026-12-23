@@ -1,0 +1,428 @@
+//! DAMAGE-CONTAIN-2c, D5 part 2: an index that lost a row leaves nothing alive that an
+//! answer says has ended. Every row of the tables that carry power is taken out of every
+//! index in turn, and each operation that takes power away runs: it fails, or it ends what
+//! it ends on a sound ledger. SQLite only, and without Paseo.
+
+#[cfg(test)]
+mod tests {
+    use rusqlite::Connection;
+    use serde_json::{Value, json};
+    use swarm_kernel_core::credential::{
+        Credential, CredentialState, CredentialStore, NewCredential,
+    };
+    use swarm_kernel_core::ids::{CredentialId, Epoch};
+    use swarm_kernel_core::traits::{AuditEvent, PrincipalRef, WallMs};
+    use swarm_kernel_proto::handshake::Version;
+    use swarm_kernel_server::auth::token_hash;
+    use swarm_kernel_server::caller::ConnectionId;
+    use swarm_kernel_store::SqliteStore;
+    use swarm_kernel_testkit::harness::{Harness, SWARM};
+    use swarm_kernel_testkit::vectors::authority_harness;
+
+    type H = Harness<SqliteStore>;
+
+    const OP: &str = "op_0123456789ABCDEFGHJKMNPQRS";
+    const DRV_A: &str = "drv_0123456789ABCDEFGHJKMNPQRS";
+    const DRV_B: &str = "drv_1123456789ABCDEFGHJKMNPQRS";
+    const LEAD: &str = "sess_0123456789ABCDEFGHJKMNPQRS";
+    const KID: &str = "sess_1123456789ABCDEFGHJKMNPQRS";
+    const PAL: &str = "sess_2123456789ABCDEFGHJKMNPQRS";
+    const NOW: u64 = 1_700_000_000_000;
+
+    /// What holds or gives power, and the condition for it.
+    const LIVE: [(&str, &str, &str); 8] = [
+        (
+            "sessions",
+            "session_id",
+            "ended_at IS NULL AND replaced_at IS NULL",
+        ),
+        ("credentials", "credential_id", "state = 'live'"),
+        ("lineage", "member_id", "state <> 'terminated'"),
+        ("principals", "principal_id", "revoked = 0"),
+        ("grants", "principal", "1"),
+        ("driver_attachments", "driver", "1"),
+        ("deliveries", "recipient", "state = 'dispatching'"),
+        ("intents", "kind || ' ' || member_id", "state = 'leased'"),
+    ];
+
+    /// `driver_a` owns the sessions of `lead` and `kid`, `driver_b` that of `pal`; `kid`
+    /// and `pal` are generated. A delivery to each of them is leased. Credentials: 1 and 2
+    /// of `kid`, 3 of `pal`, 4 of `lead`.
+    fn harness() -> H {
+        let driver = |id: &str| {
+            json!({"kind": "driver", "id": id, "scopes": [SWARM], "operator": OP,
+                "capabilities": ["ack", "lifecycle"]})
+        };
+        let generated = |id: &str| {
+            json!({"member_id": id, "parent_member_id": "lead", "provider": "codex",
+                "depth": 1, "state": "active", "activated_epoch": 1,
+                "grants": [{"capability": "team.message", "scope": "*"}]})
+        };
+        let mut h = authority_harness::<SqliteStore>(&json!({
+            "clock": {"now_utc_ms": NOW},
+            "policy": {"format": 1, "orchestrator_member_id": "lead",
+                "roles": [{"role_id": "boss", "grants": [{"capability": "swarm.spawn"},
+                    {"capability": "team.message", "scope": "*"}]}],
+                "members": [{"member_id": "lead", "role_id": "boss", "provider": "claude"}],
+                "concurrency": {"per_provider": {"codex": 4}, "expiry_minutes": 30},
+                "spawn_policy": {"auto_approve": true, "max_generated_members": 6,
+                    "max_depth": 2, "allowed_providers": ["codex"]}},
+            "principals": {"operator": {"kind": "operator", "id": OP, "scopes": [SWARM]},
+                "driver_a": driver(DRV_A), "driver_b": driver(DRV_B)},
+            "authority": {SWARM: {"authority": "kernel", "native_mode": "off",
+                "mode_revision": 1}},
+            "lineage": [generated("kid"), generated("pal")],
+            "sessions": [
+                {"session_id": LEAD, "member_id": "lead", "driver_id": DRV_A, "epoch": 1},
+                {"session_id": KID, "member_id": "kid", "driver_id": DRV_A, "epoch": 1},
+                {"session_id": PAL, "member_id": "pal", "driver_id": DRV_B, "epoch": 1}]
+        }))
+        .unwrap();
+        for who in ["driver_a", "driver_b"] {
+            let attach = json!({"swarm_id": SWARM, "worker_generation": 1,
+                "binding_kinds": ["paseo"], "operation_id": "att"});
+            call(&mut h, who, "driver.attach", &attach).unwrap();
+        }
+        for (n, member, session) in [
+            (1, "kid", KID),
+            (2, "kid", KID),
+            (3, "pal", PAL),
+            (4, "lead", LEAD),
+        ] {
+            let new = NewCredential {
+                credential: Credential {
+                    credential_id: id(n),
+                    swarm: h.swarm,
+                    member: member.parse().unwrap(),
+                    session: session.parse().unwrap(),
+                    epoch: Epoch::new(1).unwrap(),
+                    ceiling: None,
+                    issued_by: PrincipalRef::Operator(OP.parse().unwrap()),
+                    issued_at: WallMs(NOW),
+                    expires_at: WallMs(NOW + 86_400_000),
+                    state: CredentialState::Live,
+                },
+                token_hash: token_hash(&[n; 32]),
+                audit: AuditEvent {
+                    kind: "credential.issued",
+                    detail: String::new(),
+                },
+                operation: None,
+            };
+            let store = h.service.store_mut();
+            store.issue_credential(new, WallMs(NOW)).unwrap();
+        }
+        for to in ["kid", "pal"] {
+            let send = json!({"swarm_id": SWARM, "from": {"session_id": LEAD, "epoch": 1},
+                "to": to, "thread_id": "t", "summary": "s", "body": "b",
+                "idempotency_key": to});
+            call(&mut h, "driver_a", "message.send", &send).unwrap();
+        }
+        for who in ["driver_a", "driver_b"] {
+            let got = call(&mut h, who, "driver.lease", &json!({"max": 8})).unwrap();
+            assert_eq!(got["leases"].as_array().unwrap().len(), 1, "{got}");
+        }
+        h
+    }
+
+    fn id(n: u8) -> CredentialId {
+        CredentialId::from_u128(u128::from(n))
+    }
+
+    fn call(h: &mut H, who: &str, method: &str, p: &Value) -> Result<Value, String> {
+        let mut c = h.caller(who).unwrap().on(ConnectionId(1));
+        c.credential_epoch = Some(1);
+        let r = h.call_at(&c, Version::V0_4, method, p);
+        match r.code() {
+            None => Ok(Value::Object(r.ok().unwrap().clone())),
+            Some(code) => Err(code.to_owned()),
+        }
+    }
+
+    fn raw(h: &H) -> Connection {
+        let c = Connection::open(h.service.store().dir().unwrap().join("ledger.sqlite3")).unwrap();
+        c.execute_batch("PRAGMA foreign_keys = OFF").unwrap();
+        c
+    }
+
+    fn texts(c: &Connection, sql: &str) -> Vec<String> {
+        let mut s = c.prepare(sql).unwrap();
+        s.query_map([], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    }
+
+    /// What is alive, read from the tables.
+    fn alive(h: &H) -> Vec<String> {
+        let db = raw(h);
+        let of = |(table, name, live): &(&str, &str, &str)| {
+            texts(
+                &db,
+                &format!(
+                    "SELECT '{table} ' || {name} FROM {table} NOT INDEXED WHERE {live} ORDER BY 1"
+                ),
+            )
+        };
+        LIVE.iter().flat_map(of).collect()
+    }
+
+    /// Every index of the tables in [`LIVE`], with its table and each row.
+    fn cases(h: &H) -> Vec<(String, String, i64)> {
+        let db = raw(h);
+        let mut out = Vec::new();
+        for (table, ..) in LIVE {
+            let indexes = texts(
+                &db,
+                &format!("SELECT name FROM pragma_index_list('{table}')"),
+            );
+            let rows = texts(&db, &format!("SELECT CAST(rowid AS TEXT) FROM {table}"));
+            for index in &indexes {
+                for row in &rows {
+                    out.push((index.clone(), table.to_owned(), row.parse().unwrap()));
+                }
+            }
+        }
+        out
+    }
+
+    /// Takes one row out of one index. The row is deleted and written again, while the index
+    /// stands for that of a helper table, which gets the entry instead.
+    fn lose(h: &H, index: &str, table: &str, row: i64) {
+        let db = raw(h);
+        let columns = texts(
+            &db,
+            &format!("SELECT name FROM pragma_table_info('{table}')"),
+        );
+        let columns = columns.join(", ");
+        let n = texts(
+            &db,
+            &format!("SELECT CAST(seqno AS TEXT) FROM pragma_index_info('{index}')"),
+        )
+        .len();
+        let keys: Vec<String> = (0..n).map(|i| format!("k{i}")).collect();
+        let keys = keys.join(", ");
+        db.execute_batch(&format!(
+            "CREATE TABLE helper ({keys}, UNIQUE ({keys}));
+             CREATE TABLE kept AS SELECT rowid AS id, {columns} FROM {table} WHERE rowid = {row};
+             DELETE FROM {table} WHERE rowid = {row};"
+        ))
+        .unwrap();
+        let root = |name: &str| -> i64 {
+            let sql = "SELECT rootpage FROM sqlite_schema WHERE name = ?1";
+            db.query_row(sql, [name], |r| r.get(0)).unwrap()
+        };
+        let (own, other) = (root(index), root("sqlite_autoindex_helper_1"));
+        drop(db);
+        let point = |to: i64| {
+            let db = raw(h);
+            let version: i64 = db
+                .query_row("PRAGMA schema_version", [], |r| r.get(0))
+                .unwrap();
+            db.execute_batch(&format!(
+                "PRAGMA writable_schema = ON;
+                 UPDATE sqlite_schema SET rootpage = {to} WHERE name = '{index}';
+                 PRAGMA schema_version = {}",
+                version + 1
+            ))
+            .unwrap();
+        };
+        point(other);
+        raw(h)
+            .execute_batch(&format!(
+                "INSERT INTO {table} (rowid, {columns}) SELECT id, {columns} FROM kept"
+            ))
+            .unwrap();
+        point(own);
+        raw(h)
+            .execute_batch("DROP TABLE helper; DROP TABLE kept")
+            .unwrap();
+    }
+
+    /// Whether the index lost the row, by SQLite's own comparison. A partial index that did
+    /// not have it lost nothing.
+    fn lost(h: &H) -> bool {
+        texts(&raw(h), "PRAGMA integrity_check") != ["ok"]
+    }
+
+    /// The driver that holds the lease of a delivery cannot report on it.
+    fn lapses_later(h: &mut H) {
+        let (delivery, epoch, to): (String, i64, String) = raw(h)
+            .query_row(
+                "SELECT delivery_id, lease_epoch, recipient FROM deliveries NOT INDEXED
+                 WHERE state = 'dispatching' ORDER BY recipient",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        let report = json!({"delivery_id": delivery, "lease_epoch": epoch,
+            "outcome": {"kind": "handed_off"}});
+        let holder = if to == "kid" { "driver_a" } else { "driver_b" };
+        call(h, holder, "driver.report", &report).unwrap_err();
+    }
+
+    type Operation = fn(&mut H) -> Result<(), String>;
+
+    /// Runs `op` on a sound ledger, where it ends `gone`, then beside each index that lost a
+    /// row: it refuses, or it ends the same.
+    fn ends_the_same(op: Operation, gone: &[(&str, usize)]) {
+        let mut sound = harness();
+        let before = alive(&sound);
+        op(&mut sound).unwrap();
+        let after = alive(&sound);
+        let of = |rows: &[String], table: &str| -> usize {
+            let named = |r: &&String| r.split(' ').next() == Some(table);
+            rows.iter().filter(named).count()
+        };
+        let ended: Vec<(&str, usize)> = LIVE
+            .iter()
+            .map(|(t, ..)| (*t, of(&before, t) - of(&after, t)))
+            .filter(|(_, n)| *n > 0)
+            .collect();
+        assert_eq!(ended, gone);
+        // Whether the operation refused beside each index that lost a row.
+        let one = |(index, table, row): &(String, String, i64)| -> Option<bool> {
+            let mut h = harness();
+            lose(&h, index, table, *row);
+            if !lost(&h) {
+                return None;
+            }
+            assert_eq!(alive(&h), before, "{index} {row}");
+            if op(&mut h).is_err() {
+                return Some(true);
+            }
+            let mut left = alive(&h);
+            if left != after && table == "deliveries" {
+                // The leases lapse after the commit. One that cannot is not alive: its
+                // attachment is gone, and the timer tries again.
+                lapses_later(&mut h);
+                left.retain(|r| after.contains(r) || !r.starts_with("deliveries "));
+            }
+            assert_eq!(left, after, "{index} lost the row {row} of {table}");
+            Some(false)
+        };
+        let cases = cases(&harness());
+        let found: Vec<bool> = std::thread::scope(|s| {
+            let part = |n| cases.iter().skip(n).step_by(4).filter_map(&one).collect();
+            let parts: Vec<_> = (0..4)
+                .map(|n| s.spawn(move || -> Vec<bool> { part(n) }))
+                .collect();
+            parts.into_iter().flat_map(|p| p.join().unwrap()).collect()
+        });
+        let refused = found.iter().filter(|r| **r).count();
+        println!("{} indexes and rows; refused {refused}", found.len());
+        assert!(refused > 0 && refused < found.len() / 2);
+    }
+    #[test]
+    fn stop_all() {
+        ends_the_same(
+            |h| {
+                let p = json!({"swarm_id": SWARM, "scope": "stop_all", "operation_id": "stop"});
+                call(h, "operator", "member.terminate", &p).map(drop)
+            },
+            &[
+                ("sessions", 2),
+                ("credentials", 3),
+                ("lineage", 2),
+                ("deliveries", 2),
+            ],
+        );
+    }
+
+    #[test]
+    fn remove() {
+        ends_the_same(
+            |h| {
+                let p = json!({"swarm_id": SWARM, "scope": "remove", "target_member_id": "kid",
+                    "operation_id": "stop"});
+                call(h, "operator", "member.terminate", &p).map(drop)
+            },
+            &[
+                ("sessions", 1),
+                ("credentials", 2),
+                ("lineage", 1),
+                ("deliveries", 1),
+            ],
+        );
+    }
+
+    #[test]
+    fn session_end() {
+        ends_the_same(
+            |h| {
+                let p = json!({"swarm_id": SWARM, "session": {"session_id": KID, "epoch": 1},
+                    "reason": "exited", "operation_id": "end"});
+                call(h, "driver_a", "session.end", &p).map(drop)
+            },
+            &[("sessions", 1), ("credentials", 2)],
+        );
+    }
+
+    #[test]
+    fn detach() {
+        ends_the_same(
+            |h| {
+                let p = json!({"swarm_id": SWARM, "end_sessions": true, "operation_id": "det"});
+                call(h, "driver_a", "driver.detach", &p).map(drop)
+            },
+            &[("sessions", 2), ("credentials", 3), ("deliveries", 1)],
+        );
+    }
+
+    #[test]
+    fn revoke_the_credentials_of_a_session() {
+        ends_the_same(
+            |h| {
+                let p = json!({"swarm_id": SWARM, "session": {"session_id": KID, "epoch": 1}});
+                call(h, "operator", "session.credential.revoke", &p).map(drop)
+            },
+            &[("credentials", 2)],
+        );
+    }
+
+    #[test]
+    fn revoke_a_credential() {
+        ends_the_same(
+            |h| {
+                let p = json!({"swarm_id": SWARM, "credential_id": id(3).to_string()});
+                call(h, "operator", "session.credential.revoke", &p).map(drop)
+            },
+            &[("credentials", 1)],
+        );
+    }
+
+    fn revoke(h: &mut H, id: PrincipalRef) -> Result<(), String> {
+        let done = h.service.revoke_principal(&id);
+        done.map(drop).map_err(|e| e.code().to_string())
+    }
+
+    #[test]
+    fn revoke_a_driver() {
+        ends_the_same(
+            |h| revoke(h, PrincipalRef::Driver(DRV_A.parse().unwrap())),
+            &[
+                ("sessions", 2),
+                ("credentials", 3),
+                ("principals", 1),
+                ("grants", 1),
+                ("driver_attachments", 1),
+                ("deliveries", 1),
+            ],
+        );
+    }
+
+    #[test]
+    fn revoke_the_operator() {
+        ends_the_same(
+            |h| revoke(h, PrincipalRef::Operator(OP.parse().unwrap())),
+            &[
+                ("sessions", 3),
+                ("credentials", 4),
+                ("principals", 3),
+                ("grants", 3),
+                ("driver_attachments", 2),
+                ("deliveries", 2),
+            ],
+        );
+    }
+}

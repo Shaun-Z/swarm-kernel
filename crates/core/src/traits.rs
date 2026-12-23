@@ -713,6 +713,12 @@ pub trait ControlStore {
     ) -> Result<(), StoreError>;
 
     fn session(&self, id: &SessionId) -> Result<Option<SessionRecord>, StoreError>;
+    /// While `on`, the lookups of sessions, credentials, lineage, intents and open
+    /// deliveries read the tables and no index: for the requests that take power away, so
+    /// that an index that lost a row leaves nothing alive (SPEC §15.11). A store without
+    /// indexes that can differ from its rows has nothing to do.
+    fn read_tables(&mut self, _on: bool) {}
+
     /// Whose the session `id` is. Only for what takes power away: a damaged row must not
     /// keep its credentials alive (SPEC §15.3 "Revocation").
     fn session_key(&self, id: &SessionId) -> Result<Option<SessionKey>, StoreError>;
@@ -746,8 +752,8 @@ pub trait ControlStore {
     /// operator's pull-only sessions). Only principal revocation (`Service::revoke_principal`)
     /// may call it: it is the one exception to the no-whole-Swarm-session-read rule
     /// (P3-10b3, Lead #1546; approved Lead #186), because revocation is an operator
-    /// act that must end every session the principal owns in its transaction. It is
-    /// bounded by those sessions; the partial index `sessions_open_by_driver` serves it.
+    /// act that must end every session the principal owns in its transaction. It reads the
+    /// whole table, so that no index can hide one.
     /// A row that cannot be read is left out: [`PrincipalStore::revoke_principal`] ends
     /// it (Lead #399).
     fn open_sessions_owned_by(

@@ -188,7 +188,9 @@ impl<S: Store> Service<S> {
         id: &PrincipalRef,
     ) -> Result<(Revocation, Vec<Event>), KernelError> {
         self.store.hold_writes()?;
+        self.store.read_tables(true);
         let held = self.revoke_held(id);
+        self.store.read_tables(false);
         match &held {
             Ok(_) => self.store.release_writes(true)?,
             // The error is the one to report; the rollback only undoes the hold.

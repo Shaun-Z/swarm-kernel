@@ -137,6 +137,32 @@ fn lineage_from(row: LineageRow) -> Result<LineageMember, StoreError> {
 }
 
 fn upsert_lineage(tx: &Connection, m: &LineageMember) -> Result<(), StoreError> {
+    // The row that ends is found in the table: beside an index that lost it, the statement
+    // below would add a second one and leave the first alive.
+    if m.state == LineageState::Terminated {
+        let ended = tx
+            .execute(
+                "UPDATE lineage NOT INDEXED SET state = ?4, activated_at = ?5,
+                   activated_epoch = ?6, terminated_at = ?7, terminated_reason = ?8,
+                   terminated_by = ?9
+                 WHERE swarm_id = ?1 AND member_id = ?2 AND generation = ?3",
+                params![
+                    m.swarm.to_string(),
+                    m.member_id.as_str(),
+                    int(m.generation)?,
+                    m.state.as_str(),
+                    opt_int(m.activated_at.map(|t| t.0))?,
+                    opt_int(m.activated_epoch)?,
+                    opt_int(m.terminated_at.map(|t| t.0))?,
+                    m.terminated_reason.map(TerminationReason::as_str),
+                    m.terminated_by,
+                ],
+            )
+            .map_err(|e| sql_err(&e))?;
+        if ended == 1 {
+            return Ok(());
+        }
+    }
     tx.execute(
         &format!(
             "INSERT INTO lineage ({LINEAGE_COLUMNS})
@@ -771,9 +797,10 @@ impl LifecycleStore for SqliteStore {
         self.lineage_query(
             swarm,
             &format!(
-                "SELECT {LINEAGE_COLUMNS} FROM lineage
+                "SELECT {LINEAGE_COLUMNS} FROM lineage {}
                  WHERE swarm_id = ?1 AND state != 'terminated'
-                 ORDER BY member_id, generation"
+                 ORDER BY member_id, generation",
+                self.by()
             ),
             &[&swarm.to_string()],
         )
@@ -787,8 +814,10 @@ impl LifecycleStore for SqliteStore {
         let mut rows = self.lineage_query(
             swarm,
             &format!(
-                "SELECT {LINEAGE_COLUMNS} FROM lineage WHERE swarm_id = ?1 AND member_id = ?2
-                 ORDER BY generation DESC LIMIT 1"
+                "SELECT {LINEAGE_COLUMNS} FROM lineage {}
+                 WHERE swarm_id = ?1 AND member_id = ?2
+                 ORDER BY generation DESC LIMIT 1",
+                self.by()
             ),
             &[&swarm.to_string(), &member.as_str()],
         )?;
@@ -957,9 +986,10 @@ impl LifecycleStore for SqliteStore {
         self.intent_query(
             swarm,
             &format!(
-                "SELECT {INTENT_COLUMNS} FROM intents
+                "SELECT {INTENT_COLUMNS} FROM intents {}
                  WHERE swarm_id = ?1 AND state NOT IN ('done', 'failed', 'cancelled')
-                 ORDER BY seq"
+                 ORDER BY seq",
+                self.by()
             ),
             &[&swarm.to_string()],
         )

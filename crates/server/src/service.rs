@@ -283,6 +283,20 @@ pub struct Service<S: Store> {
 /// write runs under a stale fence (Lead #307).
 struct Fenced<'a, S: Store>(&'a mut Service<S>);
 
+/// The methods whose answer says that a session, a credential, a member or a lease has
+/// ended. They look for it in the tables ([`ControlStore::read_tables`]).
+const fn removes_power(method: Method) -> bool {
+    matches!(
+        method,
+        Method::SessionCredentialRevoke
+            | Method::SessionEnd
+            | Method::DriverDetach
+            | Method::MemberTerminate
+            | Method::PolicyCommit
+            | Method::SwarmModeCommit
+    )
+}
+
 impl<S: Store> std::ops::Deref for Fenced<'_, S> {
     type Target = Service<S>;
     fn deref(&self) -> &Service<S> {
@@ -300,6 +314,7 @@ impl<S: Store> Drop for Fenced<'_, S> {
     fn drop(&mut self) {
         self.0.store.set_write_fence(None);
         self.0.store.read_as(None);
+        self.0.store.read_tables(false);
     }
 }
 
@@ -597,6 +612,7 @@ impl<S: Store> Service<S> {
                 principal: caller.principal,
                 scopes: caller.scopes.clone(),
             }));
+            fenced.store.read_tables(removes_power(method));
             fenced.gated(caller, method, params)
         };
         let mut reply = match out {

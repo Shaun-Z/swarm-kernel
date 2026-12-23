@@ -19,8 +19,8 @@ use crate::codec::{corrupt, int, list_from, list_text, parse, principal, sql_err
 use crate::damage::Of;
 use crate::damage::served;
 use crate::{
-    AuditCtx, SESSION_COLUMNS, SESSION_CURRENT, SqliteStore, live_principal_in, parse_principal,
-    points, principal_live_in, push_audit, record_operation, session_record,
+    ALL_SESSIONS, AuditCtx, SESSION_COLUMNS, SESSION_CURRENT, SqliteStore, live_principal_in,
+    parse_principal, points, principal_live_in, push_audit, record_operation, session_record,
 };
 
 const COLUMNS: &str = "credential_id, swarm_id, member, session_id, epoch, ceiling, issued_by,
@@ -77,9 +77,9 @@ fn decode(r: &rusqlite::Row<'_>) -> Result<Credential, StoreError> {
     })
 }
 
-fn by_id(c: &Connection, id: &CredentialId) -> Result<Option<Credential>, StoreError> {
+fn by_id(c: &Connection, by: &str, id: &CredentialId) -> Result<Option<Credential>, StoreError> {
     c.query_row(
-        &format!("SELECT {COLUMNS} FROM credentials WHERE credential_id = ?1"),
+        &format!("SELECT {COLUMNS} FROM credentials {by} WHERE credential_id = ?1"),
         [id.to_string()],
         |r| Ok(decode(r)),
     )
@@ -157,7 +157,11 @@ pub(crate) fn settle_in(tx: &Connection, swarm: &SwarmId, at: WallMs) -> Result<
         swarm,
         at,
         &format!(
-            "WITH configured AS MATERIALIZED (
+            "WITH {ALL_SESSIONS}, {ALL_PRINCIPALS},
+             active AS MATERIALIZED (
+                SELECT member_id, activated_epoch FROM lineage NOT INDEXED
+                WHERE swarm_id = ?1 AND state = 'active'),
+             configured AS MATERIALIZED (
                 SELECT json_extract(m.value, '$.member_id') AS member
                 FROM policies AS p, json_each(CAST(p.policy AS TEXT), '$.members') AS m
                 WHERE p.swarm_id = ?1)
@@ -168,13 +172,12 @@ pub(crate) fn settle_in(tx: &Connection, swarm: &SwarmId, at: WallMs) -> Result<
                         THEN 'authority_left'
                     {ISSUER_REVOKED}
                     WHEN c.member NOT IN (SELECT member FROM configured WHERE member IS NOT NULL)
-                        AND NOT EXISTS (SELECT 1 FROM lineage AS l
-                            WHERE l.swarm_id = c.swarm_id AND l.member_id = c.member
-                              AND l.state = 'active' AND l.activated_epoch <= c.epoch)
+                        AND NOT EXISTS (SELECT 1 FROM active AS l
+                            WHERE l.member_id = c.member AND l.activated_epoch <= c.epoch)
                         THEN 'member_ended'
                     {SESSION_ENDED}
                     END AS cause
-                FROM credentials AS c
+                FROM credentials AS c NOT INDEXED
                 WHERE c.swarm_id = ?1 AND c.state = 'live')
              WHERE cause IS NOT NULL"
         ),
@@ -206,20 +209,21 @@ pub(crate) fn settle_revoked_in(
     let (targets, swarms) = (json(targets), json(swarms));
     let mut stmt = tx
         .prepare(&format!(
-            "WITH targets AS MATERIALIZED (SELECT value FROM json_each(?1)),
+            "WITH {ALL_SESSIONS}, {ALL_PRINCIPALS},
+             targets AS MATERIALIZED (SELECT value FROM json_each(?1)),
              touched AS MATERIALIZED (
                 SELECT value AS swarm FROM json_each(?2)
-                UNION SELECT swarm_id FROM credentials
+                UNION SELECT swarm_id FROM credentials NOT INDEXED
                     WHERE state = 'live' AND issued_by IN targets
-                UNION SELECT l.swarm_id FROM credentials AS l
-                    CROSS JOIN sessions AS o ON o.session_id = l.session_id
-                    WHERE l.state = 'live' AND o.driver IN targets)
+                UNION SELECT l.swarm_id FROM credentials AS l NOT INDEXED
+                    WHERE l.state = 'live' AND l.session_id IN (
+                        SELECT session_id FROM sessions NOT INDEXED WHERE driver IN targets))
              SELECT * FROM (
                 SELECT c.rowid AS id, c.expires_at, CASE
                     {ISSUER_REVOKED}
                     {SESSION_ENDED}
                     END AS cause, c.swarm_id
-                FROM credentials AS c
+                FROM credentials AS c NOT INDEXED
                 WHERE c.swarm_id IN touched AND c.state = 'live')
              WHERE cause IS NOT NULL"
         ))
@@ -249,33 +253,49 @@ fn ended_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Ended> {
 /// counts as gone (SPEC §15.3). One whose operator is gone may not act
 /// ([`principal_live_in`]) but has not ended: a repair brings it back.
 macro_rules! issuer_stored {
-    () => {
-        "EXISTS (SELECT 1 FROM principals AS p
-            WHERE p.principal_id = c.issued_by AND p.revoked = 0)"
+    ($from:literal) => {
+        concat!(
+            "EXISTS (SELECT 1 FROM ",
+            $from,
+            " AS p WHERE p.principal_id = c.issued_by AND p.revoked = 0)"
+        )
     };
 }
 macro_rules! own_session_current {
-    () => {
+    ($from:literal) => {
         concat!(
-            "EXISTS (SELECT 1 FROM sessions AS s
-                WHERE s.session_id = c.session_id AND s.swarm_id = c.swarm_id
+            "EXISTS (SELECT 1 FROM ",
+            $from,
+            " AS s WHERE s.session_id = c.session_id AND s.swarm_id = c.swarm_id
                   AND s.epoch = c.epoch AND ",
-            session_current!(),
+            session_current!($from),
             ")"
         )
     };
 }
 /// What ends a credential for good. Requests refused it before ([`stands_in`] is false
 /// whenever one of the two holds), so no revocation ends a credential that worked.
-const ISSUER_REVOKED: &str = concat!("WHEN NOT ", issuer_stored!(), " THEN 'issuer_revoked'");
-const SESSION_ENDED: &str = concat!("WHEN NOT ", own_session_current!(), " THEN 'session_ended'");
+const ISSUER_REVOKED: &str = concat!(
+    "WHEN NOT ",
+    issuer_stored!("all_principals"),
+    " THEN 'issuer_revoked'"
+);
+const SESSION_ENDED: &str = concat!(
+    "WHEN NOT ",
+    own_session_current!("all_sessions"),
+    " THEN 'session_ended'"
+);
+/// As [`ALL_SESSIONS`].
+const ALL_PRINCIPALS: &str = "all_principals AS MATERIALIZED (
+    SELECT principal_id, revoked FROM principals NOT INDEXED)";
 
 /// Marks the live credentials of `swarm` that `query` (row, `expires_at`, cause) selects.
 fn settle_by(tx: &Connection, swarm: &SwarmId, at: WallMs, query: &str) -> Result<(), StoreError> {
     let swarm_key = swarm.to_string();
     let any: bool = tx
         .query_row(
-            "SELECT EXISTS (SELECT 1 FROM credentials WHERE swarm_id = ?1 AND state = 'live')",
+            "SELECT EXISTS (SELECT 1 FROM credentials NOT INDEXED
+             WHERE swarm_id = ?1 AND state = 'live')",
             [&swarm_key],
             |r| r.get(0),
         )
@@ -342,7 +362,7 @@ fn mark_ended(
 /// the row ([`settle_in`]). The write fence of a `session` principal reads this
 /// inside each write transaction.
 pub(crate) fn credential_usable_in(c: &Connection, id: &CredentialId) -> Result<bool, StoreError> {
-    let Some(cred) = by_id(c, id)? else {
+    let Some(cred) = by_id(c, "", id)? else {
         return Ok(false);
     };
     if cred.state != CredentialState::Live {
@@ -355,9 +375,9 @@ pub(crate) fn credential_usable_in(c: &Connection, id: &CredentialId) -> Result<
 /// nothing has ended them. One that only waits for a repair counts.
 const COUNTED: &str = concat!(
     "c.state = 'live' AND c.expires_at > ?2 AND ",
-    own_session_current!(),
+    own_session_current!("sessions"),
     " AND ",
-    issuer_stored!()
+    issuer_stored!("principals")
 );
 
 fn count(c: &Connection, filter: &str, key: &str, now: WallMs) -> Result<u64, StoreError> {
@@ -432,7 +452,7 @@ const CREDENTIAL_SWARM: &str = "SELECT swarm_id FROM credentials WHERE credentia
 impl CredentialStore for SqliteStore {
     fn credential(&self, id: &CredentialId) -> Result<Option<Credential>, StoreError> {
         self.read_by_id("credential", CREDENTIAL_SWARM, &id.to_string(), |c| {
-            by_id(c, id)
+            by_id(c, self.by(), id)
         })
     }
 
@@ -521,19 +541,22 @@ impl CredentialStore for SqliteStore {
                 };
                 let mut stmt = tx
                     .prepare(&format!(
-                        "SELECT {COLUMNS} FROM credentials
+                        "SELECT {COLUMNS}, rowid FROM credentials NOT INDEXED
                      WHERE {filter} = ?1 AND swarm_id = ?2 AND state = 'live'
                      ORDER BY credential_id"
                     ))
                     .map_err(|e| sql_err(&e))?;
                 let live = stmt
-                    .query_map(params![key, swarm.to_string()], |r| Ok(decode(r)))
+                    .query_map(params![key, swarm.to_string()], |r| {
+                        let row: i64 = r.get(12)?;
+                        Ok(decode(r).map(|c| (row, c)))
+                    })
                     .map_err(|e| sql_err(&e))?
                     .map(|r| r.map_err(|e| sql_err(&e))?)
                     .collect::<Result<Vec<_>, _>>()?;
                 drop(stmt);
                 let mut moved = Vec::with_capacity(live.len());
-                for cred in live {
+                for (row, cred) in live {
                     // An expiry observed here first is recorded as one (SPEC §15.3).
                     let expired = cred.expired_at(at);
                     let (state, cause) = if expired {
@@ -544,8 +567,8 @@ impl CredentialStore for SqliteStore {
                     let changed = tx
                         .execute(
                             "UPDATE credentials SET state = ?2, state_at = ?3, end_cause = ?4
-                         WHERE credential_id = ?1 AND state = 'live'",
-                            params![cred.credential_id.to_string(), state, int(at.0)?, cause],
+                         WHERE rowid = ?1 AND state = 'live'",
+                            params![row, state, int(at.0)?, cause],
                         )
                         .map_err(|e| sql_err(&e))?;
                     if changed != 1 {
@@ -591,7 +614,7 @@ impl CredentialStore for SqliteStore {
                 // that a repair brings back.
                 let mut stmt = tx
                     .prepare(&format!(
-                        "SELECT {COLUMNS}, c.rowid FROM credentials AS c WHERE c.session_id = ?1
+                        "SELECT {COLUMNS}, c.rowid FROM credentials AS c NOT INDEXED WHERE c.session_id = ?1
                            AND COALESCE(c.state, '') NOT IN ('revoked', 'expired')"
                     ))
                     .map_err(|e| sql_err(&e))?;
@@ -646,7 +669,7 @@ impl CredentialStore for SqliteStore {
             points::CREDENTIAL_COMMIT,
             Of::Row("credential", CREDENTIAL_SWARM, &id.to_string()),
             |tx, _| {
-                let Some(cred) = by_id(tx, id)? else {
+                let Some(cred) = by_id(tx, "", id)? else {
                     return Ok(false);
                 };
                 if cred.state != CredentialState::Live || !cred.expired_at(at) {
