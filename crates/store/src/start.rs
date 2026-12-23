@@ -929,8 +929,8 @@ impl SqliteStore {
     }
 
     /// Every open drain, its manifest and the answers to all requests that began a switch,
-    /// for the comparison of the digest. What does not read was found by the check of the
-    /// ledger and is left out.
+    /// for the comparison of the digest. A value that does not read is given as an empty
+    /// one, which matches nothing.
     pub(crate) fn open_drains(&self) -> Result<Vec<DrainAtStart>, StoreError> {
         self.read(Of::All("transition"), |c| {
             let mut drains: Vec<(String, String, DrainAtStart)> = Vec::new();
@@ -938,21 +938,20 @@ impl SqliteStore {
                        FROM swarm_transitions NOT INDEXED
                        WHERE phase = 'draining_out' AND begin_params IS NOT NULL";
             table_rows(c, sql, &mut |r| {
-                if let (Some(swarm), Some(transition), Ok(principal), Ok(operation)) = (
-                    readable(r, 0),
-                    readable(r, 1),
-                    r.get::<_, String>(2),
-                    r.get::<_, String>(3),
-                ) {
-                    let drain = DrainAtStart {
-                        swarm,
-                        transition,
-                        items: Vec::new(),
-                        answers: Vec::new(),
-                    };
-                    drains.push((principal, operation, drain));
-                }
-                Ok(())
+                // The check of the owners found a Swarm that is none.
+                let Some(swarm) = readable(r, 0) else { return };
+                let (Some(transition), Ok(principal), Ok(operation)) =
+                    (readable(r, 1), r.get(2), r.get(3))
+                else {
+                    return self.damaged(Some(swarm), "transition");
+                };
+                let drain = DrainAtStart {
+                    swarm,
+                    transition,
+                    items: Vec::new(),
+                    answers: Vec::new(),
+                };
+                drains.push((principal, operation, drain));
             })?;
             if drains.is_empty() {
                 return Ok(Vec::new());
@@ -960,22 +959,21 @@ impl SqliteStore {
             let sql = "SELECT transition_id, item_ref, kind FROM switch_manifest NOT INDEXED";
             table_rows(c, sql, &mut |r| {
                 let of = readable::<TransitionId>(r, 0);
-                let item = (r.get(1)?, r.get(2)?);
                 if let Some((.., d)) = drains.iter_mut().find(|(.., d)| Some(d.transition) == of) {
-                    d.items.push(item);
+                    let text = |at| r.get(at).unwrap_or_default();
+                    d.items.push((text(1), text(2)));
                 }
-                Ok(())
             })?;
             let sql = "SELECT principal, operation_id, result FROM operations NOT INDEXED
                        WHERE method = 'swarm.mode.begin'";
             table_rows(c, sql, &mut |r| {
-                let (by, id): (String, String) = (r.get(0)?, r.get(1)?);
-                let result: Vec<u8> = r.get(2)?;
+                let (by, id): (String, String) =
+                    (r.get(0).unwrap_or_default(), r.get(1).unwrap_or_default());
+                let result: Vec<u8> = r.get(2).unwrap_or_default();
                 for (principal, operation, d) in &mut drains {
                     let its_own = *principal == by && *operation == id;
                     d.answers.push((its_own, result.clone()));
                 }
-                Ok(())
             })?;
             Ok(drains.into_iter().map(|(.., d)| d).collect())
         })
@@ -1054,7 +1052,8 @@ impl SqliteStore {
     }
 
     /// Gives `each` every unsettled message with what the ledger remembers of its
-    /// admission. The content is read by its row number, one at a time.
+    /// admission. The content is read by its row number, one at a time. A row that does not
+    /// read marks its Swarm and hides nothing of the others.
     pub(crate) fn open_admissions(
         &self,
         each: &mut dyn FnMut(AdmittedOnce),
@@ -1062,51 +1061,79 @@ impl SqliteStore {
         type Key = (String, String, i64);
         let closed = terminal_states();
         self.read(Of::All("message"), |c| {
-            // The columns are text and numbers in every row, by the rules of the tables.
-            let rows = |sql: &str, f: Each<'_>| table_rows(c, sql, f);
+            // The check of the owners found a Swarm that is none.
+            let broken = |swarm: Option<SwarmId>| {
+                if swarm.is_some() {
+                    self.damaged(swarm, "message, delivery or idempotency");
+                }
+            };
             let mut open: BTreeMap<String, (Key, String, String)> = BTreeMap::new();
             let sql = format!(
                 "SELECT delivery_id, swarm, node, seq, sender, recipient
                  FROM deliveries NOT INDEXED WHERE state NOT IN ({closed})"
             );
-            rows(&sql, &mut |r| {
-                let key = (r.get(1)?, r.get(2)?, r.get(3)?);
-                open.insert(r.get(0)?, (key, r.get(4)?, r.get(5)?));
-                Ok(())
+            table_rows(c, &sql, &mut |r| {
+                let read = || -> rusqlite::Result<_> {
+                    let key = (r.get(1)?, r.get(2)?, r.get(3)?);
+                    Ok((r.get(0)?, (key, r.get(4)?, r.get(5)?)))
+                };
+                match read() {
+                    Ok((id, delivery)) => {
+                        open.insert(id, delivery);
+                    }
+                    Err(_) => broken(readable(r, 1)),
+                }
             })?;
             let mut admitted: BTreeMap<Key, AdmittedOnce> = BTreeMap::new();
             let sql = "SELECT delivery_id, swarm, sender, fingerprint FROM idempotency NOT INDEXED";
-            rows(sql, &mut |r| {
-                let Some((key, sender, recipient)) = open.remove(&r.get::<_, String>(0)?) else {
-                    return Ok(());
+            table_rows(c, sql, &mut |r| {
+                let read = || -> rusqlite::Result<(String, String, String, Vec<u8>)> {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
                 };
-                // The check of the owners found a Swarm that is none.
+                let Ok((id, from_swarm, from, fingerprint)) = read() else {
+                    return broken(readable(r, 1));
+                };
+                let Some((key, sender, recipient)) = open.remove(&id) else {
+                    return;
+                };
                 if let Ok(swarm) = key.0.parse() {
-                    let from: (String, String) = (r.get(1)?, r.get(2)?);
                     let once = AdmittedOnce {
                         swarm,
-                        same_sender: from.0 == key.0 && from.1 == sender,
+                        same_sender: from_swarm == key.0 && from == sender,
                         recipient,
                         content: Vec::new(),
-                        fingerprint: r.get(3)?,
+                        fingerprint,
                     };
                     admitted.insert(key, once);
                 }
-                Ok(())
             })?;
             drop(open);
             let mut content = c
                 .prepare("SELECT content FROM messages NOT INDEXED WHERE rowid = ?1")
                 .map_err(|e| sql_err(&e))?;
             let sql = "SELECT rowid, swarm, node, seq FROM messages NOT INDEXED";
-            rows(sql, &mut |r| {
-                let key = (r.get(1)?, r.get(2)?, r.get(3)?);
-                if let Some(mut once) = admitted.remove(&key) {
-                    once.content = content.query_row([r.get::<_, i64>(0)?], |r| r.get(0))?;
-                    each(once);
+            let mut failed = Ok(());
+            table_rows(c, sql, &mut |r| {
+                let read = || -> rusqlite::Result<(i64, Key)> {
+                    Ok((r.get(0)?, (r.get(1)?, r.get(2)?, r.get(3)?)))
+                };
+                let Ok((row, key)) = read() else {
+                    return broken(readable(r, 1));
+                };
+                let Some(mut once) = admitted.remove(&key) else {
+                    return;
+                };
+                // A failed read is not a value that does not read.
+                match content.query_row([row], |r| Ok(r.get(0).ok())) {
+                    Ok(Some(content)) => {
+                        once.content = content;
+                        each(once);
+                    }
+                    Ok(None) => broken(Some(once.swarm)),
+                    Err(e) => failed = Err(sql_err(&e)),
                 }
-                Ok(())
-            })
+            })?;
+            failed
         })
     }
 
@@ -1442,14 +1469,15 @@ fn schema_text(
         .map_err(|e| open_err(&e))
 }
 
-type Each<'a> = &'a mut dyn FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<()>;
+type Each<'a> = &'a mut dyn FnMut(&rusqlite::Row<'_>);
 
-/// Gives every row of `sql` to `f`.
+/// Gives every row of `sql` to `f`. Only a failed read is an error: what a row says, `f`
+/// has to answer for, so that one damaged row never ends the check of the others.
 fn table_rows(c: &rusqlite::Connection, sql: &str, f: Each<'_>) -> Result<(), StoreError> {
     let mut stmt = c.prepare(sql).map_err(|e| sql_err(&e))?;
     let mut rows = stmt.query([]).map_err(|e| sql_err(&e))?;
     while let Some(row) = rows.next().map_err(|e| sql_err(&e))? {
-        f(row).map_err(|e| sql_err(&e))?;
+        f(row);
     }
     Ok(())
 }

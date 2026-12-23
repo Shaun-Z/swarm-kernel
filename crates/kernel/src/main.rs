@@ -794,10 +794,11 @@ fn serve(home: &Path) -> Result<(), String> {
         settings.config,
     )
     .map_err(|e| format!("service: {}", e.code().as_str()))?;
-    service.start();
+    let started = service.start();
     for note in service.take_notes() {
         log.warn(&format!("start: {note}"));
     }
+    started.map_err(|e| format!("the check of the ledger failed: {}", e.code().as_str()))?;
 
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_io()

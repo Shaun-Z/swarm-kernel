@@ -76,7 +76,7 @@ impl<S: Store> Service<S> {
     /// The damaged Swarm that a gated request names, for `operator approve`: a kernel
     /// refuses the request, so it is not approved either (SPEC §12.4).
     pub fn damaged_swarm_named(&mut self, params: &Params) -> Result<Option<SwarmId>, KernelError> {
-        self.check_ledger();
+        self.check_ledger()?;
         let named = self.swarm_named(params);
         self.contain_damage();
         Ok(named?.filter(|s| self.is_damaged(s)))

@@ -1944,8 +1944,12 @@ mod tests {
 
     /// The same message of `BAD` each time, so the second one is a duplicate.
     fn say(h: &mut H) -> Response {
-        let p = json!({"swarm_id": BAD, "to": "lead", "thread_id": "t",
-            "from": {"session_id": session(BAD, "alice"), "epoch": 1},
+        say_in(h, BAD)
+    }
+
+    fn say_in(h: &mut H, swarm: &str) -> Response {
+        let p = json!({"swarm_id": swarm, "to": "lead", "thread_id": "t",
+            "from": {"session_id": session(swarm, "alice"), "epoch": 1},
             "summary": "s", "body": "b", "idempotency_key": "k"});
         call(h, "driver", "message.send", &p)
     }
@@ -3085,7 +3089,10 @@ mod tests {
 
     /// The columns that another row finds this one by: changed, the row is a missing one,
     /// which marks nothing (SPEC §15.11).
-    const KEYS: [&str; 7] = [
+    const KEYS: [&str; 10] = [
+        "policies SET swarm_id",
+        "sessions SET session_id",
+        "credentials SET session_id",
         "messages SET swarm",
         "messages SET node",
         "messages SET seq",
@@ -6710,7 +6717,7 @@ mod tests {
                         .unwrap();
                 faults.arm(point, 1);
                 let before = faults.hits(point);
-                service.start();
+                service.start().unwrap();
                 assert!(faults.hits(point) > before, "{point}");
                 assert!(!service.is_served(&BAD.parse().unwrap()), "{point}");
                 assert!(service.is_served(&GOOD.parse().unwrap()), "{point}");
@@ -6814,7 +6821,7 @@ mod tests {
             h.service =
                 Service::to_serve(store, h.clock.clone(), random, faults.clone(), config).unwrap();
             faults.arm(points::READ, 1);
-            h.service.start();
+            h.service.start().unwrap();
             let lines = h.service.take_notes();
             assert!(
                 lines[0].starts_with("the check of the stored proposals failed"),
@@ -7202,8 +7209,15 @@ mod tests {
     /// contradicts. F1 to F9 are the findings of the second check (#640). Each change is one
     /// that gave somebody more than before.
     mod evidence {
+        use std::sync::Arc;
+
+        use super::start::execute_loose;
         use super::start_rules::{DRV2, OP2, change, marked, reviewed, served, two_operators};
         use super::*;
+        use swarm_kernel_core::traits::{FaultInjector, InjectedFault};
+        use swarm_kernel_server::service::Service;
+        use swarm_kernel_store::points;
+        use swarm_kernel_testkit::fakes::SeededRandom;
 
         fn restarted(h: H) -> (bool, bool) {
             let h = h.restart().unwrap();
@@ -7787,6 +7801,124 @@ mod tests {
             let h = to_native();
             change(&h, "DELETE FROM operations WHERE operation_id = 'op-begin'");
             assert_eq!(restarted(h), (true, true));
+        }
+
+        /// Fails the `.1`-th read of the ledger; `.0` counts them.
+        struct FailRead(AtomicUsize, usize);
+
+        impl FaultInjector for FailRead {
+            fn check(&self, point: &'static str) -> Result<(), InjectedFault> {
+                if point == points::READ && self.0.fetch_add(1, Ordering::Relaxed) == self.1 {
+                    return Err(InjectedFault { point });
+                }
+                Ok(())
+            }
+        }
+
+        /// Starts `h` again with one failed read, for each read of the start in turn, and
+        /// returns for each whether the start went on and whether it serves `BAD`.
+        fn failed_reads(h: &H) -> Vec<(bool, bool)> {
+            let dir = h.service.store().dir().unwrap().to_owned();
+            (0..)
+                .map_while(|n| {
+                    // Nothing fails before the start begins to count.
+                    let faults = Arc::new(FailRead(AtomicUsize::new(usize::MAX / 2), n));
+                    let store = SqliteStore::open_to_serve(&dir, faults.clone()).unwrap();
+                    let random = Arc::new(SeededRandom::new(9));
+                    let config = *h.service.config();
+                    let clock = h.clock.clone();
+                    let mut service =
+                        Service::to_serve(store, clock, random, faults.clone(), config).unwrap();
+                    faults.0.store(0, Ordering::Relaxed);
+                    let started = service.start().is_ok();
+                    let reads = faults.0.load(Ordering::Relaxed);
+                    assert!(service.is_served(&GOOD.parse().unwrap()));
+                    let serves = service.is_served(&BAD.parse().unwrap());
+                    (reads > n).then_some((started, serves))
+                })
+                .collect()
+        }
+
+        const BODY: &str = "UPDATE messages SET content =
+            CAST(replace(CAST(content AS TEXT), '\"body\":\"b\"', '\"body\":\"c\"') AS BLOB)
+            WHERE instr(CAST(content AS TEXT), '\"body\":\"b\"') > 0 AND swarm = $BAD";
+
+        /// Nothing compares a message or a hand-back again before somebody gets it. One
+        /// failed read at the start, whichever it is, serves no changed one.
+        #[test]
+        fn a_failed_check_serves_nothing_that_nobody_compared() {
+            let canonical = "UPDATE handback_items SET canonical =
+                CAST(replace(CAST(canonical AS TEXT), '\"alice\"', '\"bobby\"') AS BLOB)
+                WHERE part = 'deliveries'";
+            for (world, sql) in [(sent as fn() -> H, BODY), (handed_back, canonical)] {
+                let h = world();
+                change(&h, &sql.replace("$BAD", &format!("'{BAD}'")));
+                let starts = failed_reads(&h);
+                assert!(starts.len() >= 4, "{starts:?}");
+                assert!(starts.iter().all(|s| *s != (true, true)), "{starts:?}");
+                // The start is refused for the read that the comparison needs, and goes on
+                // without the ones that a later request repeats.
+                assert!(starts.iter().any(|s| !s.0), "{starts:?}");
+                assert!(starts.iter().any(|s| s.0), "{starts:?}");
+            }
+        }
+
+        /// A row of one Swarm that does not read hides nothing of the other Swarm.
+        #[test]
+        fn an_unreadable_row_ends_no_comparison() {
+            // Text that is no UTF-8, or no value at all.
+            let texts = ["NULL", "CAST(x'ff' AS TEXT)"];
+            let rows = [
+                ("idempotency", "swarm", "fingerprint", &texts[..1]),
+                ("idempotency", "swarm", "sender", &texts),
+                ("idempotency", "swarm", "delivery_id", &texts),
+                ("deliveries", "swarm", "delivery_id", &texts),
+                ("deliveries", "swarm", "sender", &texts),
+                ("deliveries", "swarm", "recipient", &texts),
+                ("messages", "swarm", "node", &texts),
+                ("messages", "swarm", "content", &texts[..1]),
+            ];
+            for (table, swarm, column, values) in rows {
+                for value in values {
+                    let mut h = harness();
+                    ok(&say(&mut h));
+                    ok(&say_in(&mut h, GOOD));
+                    change(&h, &BODY.replace("$BAD", &format!("'{BAD}'")));
+                    let sql = format!(
+                        "UPDATE {table} SET {column} = {value} WHERE rowid =
+                         (SELECT max(rowid) FROM {table} WHERE {swarm} = '{GOOD}')"
+                    );
+                    assert!(execute_loose(&h, table, &sql), "{sql}");
+                    assert_eq!(restarted(h), (false, false), "{table}.{column} = {value}");
+                }
+            }
+            // `BAD` misses an item of its manifest, and another row does not read.
+            for (table, sql) in [
+                ("switch_manifest", "kind = NULL"),
+                ("switch_manifest", "item_ref = CAST(x'ff' AS TEXT)"),
+                ("operations", "result = NULL"),
+                ("operations", "principal = CAST(x'ff' AS TEXT)"),
+            ] {
+                let h = to_native();
+                change(
+                    &h,
+                    &format!(
+                        "DELETE FROM switch_manifest WHERE kind = 'intent' AND transition_id IN
+                         (SELECT transition_id FROM swarm_transitions WHERE swarm_id = '{BAD}')"
+                    ),
+                );
+                let set = format!(
+                    "UPDATE {table} SET {sql} WHERE {}",
+                    if table == "operations" {
+                        "operation_id = 'op-begin'"
+                    } else {
+                        "(transition_id, item_ref) IN (SELECT transition_id, min(item_ref)
+                         FROM switch_manifest GROUP BY 1 ORDER BY 1 DESC LIMIT 1)"
+                    }
+                );
+                assert!(execute_loose(&h, table, &set), "{set}");
+                assert!(!restarted(h).0, "{set}");
+            }
         }
 
         /// The items of a hand-back are the ones its digest was made of. The changed ones
