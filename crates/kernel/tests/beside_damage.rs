@@ -396,10 +396,11 @@ mod tests {
     #[test]
     fn nothing_is_approved_for_a_damaged_swarm() {
         const INTENT: &str = "int_0123456789ABCDEFGHJKMNPQRS";
+        // The Swarm was created as a `kernel` one, so no switch has to be stored.
+        const SOUND: &str = "UPDATE swarm_authority SET origin = 'created', mode_revision = 0";
         let intent = |kind: &str| {
-            // The Swarm was created as a `kernel` one, so no switch has to be stored.
             format!(
-                "UPDATE swarm_authority SET origin = 'created', mode_revision = 0;
+                "{SOUND};
                  INSERT INTO intents (intent_id, swarm_id, seq, kind, member_id, generation,
                      origin, launch_digest, prompt_digest, depends_on, replay_key, state,
                      lease_epoch, outcome_unknown, issued_at, expires_at, exempt, binding_kind)
@@ -411,16 +412,44 @@ mod tests {
         let resolve = json!({"operation_id": "o1", "intent_id": INTENT, "action": "abandon"});
         let begin = json!({"swarm_id": SWARM, "operation_id": "o1", "member_id": "lead",
             "expected_session": null});
-        for (sql, method, params, refused) in [
+        // What a starting kernel reads besides its checks: the row of the Swarm, which the
+        // check at the opening does not read whole, a leased delivery and a wait.
+        let leased = format!(
+            "{SOUND};
+             INSERT INTO messages VALUES ('{SWARM}', 'node_0123456789ABCDEFGHJKMNPQRS', 1,
+                 'dlv_1123456789ABCDEFGHJKMNPQRS', {NOW}, X'00');
+             INSERT INTO deliveries (delivery_id, swarm, node, seq, sender, recipient, state,
+                 outcome_unknown, lease_epoch, lease_open, holder, holder_idempotent,
+                 expires_at, admission_order)
+             VALUES ('dlv_1123456789ABCDEFGHJKMNPQRS', '{SWARM}',
+                 'node_0123456789ABCDEFGHJKMNPQRS', 1, 'not a member', 'lead', 'dispatching',
+                 0, 1, 1, '{DRV}', 0, {NOW}, 2);
+             UPDATE counters SET value = 2 WHERE name = 'admission_order';
+             INSERT INTO seqs VALUES ('{SWARM}', 'node_0123456789ABCDEFGHJKMNPQRS', 1)"
+        );
+        let wait = format!(
+            "{SOUND};
+             INSERT INTO availability (swarm_id, member_id, epoch, state, reason, since,
+                 reported_at, wait_end)
+             VALUES ('{SWARM}', 'lead', 1, 'x', 'x', {NOW}, {NOW}, {NOW})"
+        );
+        let row =
+            |set: &str| format!("{SOUND}; UPDATE swarms SET {set} WHERE swarm_id = '{SWARM}'");
+        for (sql, method, params, refused, named) in [
             (
                 format!("{authority}; {}", intent("create")),
                 "intent.resolve",
                 &resolve,
                 true,
+                true,
             ),
-            (intent("x"), "intent.resolve", &resolve, true),
-            (authority.to_owned(), "session.open", &begin, true),
-            (intent("create"), "intent.resolve", &resolve, false),
+            (intent("x"), "intent.resolve", &resolve, true, false),
+            (authority.to_owned(), "session.open", &begin, true, true),
+            (row("project_id = 'x'"), "session.open", &begin, true, true),
+            (row("team_id = -1"), "session.open", &begin, true, true),
+            (leased, "session.open", &begin, true, true),
+            (wait, "session.open", &begin, true, true),
+            (intent("create"), "intent.resolve", &resolve, false, false),
         ] {
             let home = damaged(&sql);
             let file = home.0.join("request.json");
@@ -441,7 +470,7 @@ mod tests {
                 // Without a terminal even a sound one goes no further than the passphrase.
                 assert!(!done);
                 assert_eq!(err.contains("corrupt_store"), refused, "{sql}: {err}");
-                assert_eq!(err.contains(SWARM), sql.contains(authority), "{sql}: {err}");
+                assert_eq!(err.contains(SWARM), named, "{sql}: {err}");
             });
             assert!(!receipt.exists());
         }

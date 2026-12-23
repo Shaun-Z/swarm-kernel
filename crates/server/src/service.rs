@@ -414,13 +414,20 @@ impl<S: Store> Service<S> {
         config: Config,
     ) -> Result<Self, KernelError> {
         let mut service = Self::without_leases(store, clock, random, faults, config);
-        let mut pending = BTreeMap::new();
-        for swarm in service.store.swarms()? {
-            let leased = service.leased_before(&swarm.swarm_id);
-            pending.extend(service.contained(leased)?.unwrap_or_default());
-        }
+        let pending = service.leased_at_start()?;
         service.grant_grace(pending);
         Ok(service)
+    }
+
+    /// The deliveries that an earlier kernel leased. A Swarm whose own row or whose
+    /// leases cannot be read is marked.
+    pub(crate) fn leased_at_start(&mut self) -> Result<BTreeMap<DeliveryId, u64>, KernelError> {
+        let mut pending = BTreeMap::new();
+        for swarm in self.store.swarms()? {
+            let leased = self.leased_before(&swarm.swarm_id);
+            pending.extend(self.contained(leased)?.unwrap_or_default());
+        }
+        Ok(pending)
     }
 
     /// The deliveries of `swarm` that an earlier kernel leased, with their lease epochs.
