@@ -926,4 +926,7 @@ DROP TABLE lineage;
 ALTER TABLE lineage_v19 RENAME TO lineage;
 CREATE INDEX lineage_live ON lineage (swarm_id, member_id, generation)
     WHERE state != 'terminated';
+-- Until V19 retention could remove a member before the record of its spawn.
+DELETE FROM spawn_history WHERE NOT EXISTS (SELECT 1 FROM lineage AS m
+    WHERE m.swarm_id = spawn_history.swarm_id AND m.member_id = spawn_history.member_id);
 ";

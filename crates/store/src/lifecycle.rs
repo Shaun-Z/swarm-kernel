@@ -4,6 +4,8 @@
 //! delivery settlements, an optional bind and policy revision, audit and the
 //! operation record.
 
+use std::collections::BTreeSet;
+
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use swarm_kernel_core::authority::{AuthMethod, Placement};
 use swarm_kernel_core::binding::EffectDomain;
@@ -61,22 +63,20 @@ pub(crate) const LINEAGE_COLUMNS: &str = "swarm_id, member_id, generation, paren
     grants, depth, state, origin_node, admitted_at, activated_at, activated_epoch, \
     terminated_at, terminated_reason, terminated_by";
 
-/// Whether every lineage generation of `member` can be read.
-pub(crate) fn lineage_reads(
+/// Every stored generation of `member`.
+pub(crate) fn generations(
     c: &Connection,
     swarm: &SwarmId,
     member: &str,
-) -> Result<(), StoreError> {
+) -> Result<Vec<LineageMember>, StoreError> {
     let sql =
         format!("SELECT {LINEAGE_COLUMNS} FROM lineage WHERE swarm_id = ?1 AND member_id = ?2");
     let mut stmt = c.prepare(&sql).map_err(|e| sql_err(&e))?;
     let rows = stmt
         .query_map(params![swarm.to_string(), member], lineage_row)
         .map_err(|e| sql_err(&e))?;
-    for row in rows {
-        lineage_from(row.map_err(|e| sql_err(&e))?)?;
-    }
-    Ok(())
+    rows.map(|row| lineage_from(row.map_err(|e| sql_err(&e))?))
+        .collect()
 }
 
 pub(crate) type LineageRow = (
@@ -1104,8 +1104,12 @@ impl LifecycleStore for SqliteStore {
                 "member, intent, session, delivery, policy or credential",
             ),
             |tx, faults| {
+                let removed = match &write.policy {
+                    Some(_) => crate::credential::configured(tx, &write.swarm)?,
+                    None => BTreeSet::new(),
+                };
                 commit_in(tx, faults, &write)?;
-                crate::credential::settle_in(tx, &write.swarm, write.at, past_damage)
+                crate::credential::settle_in(tx, &write.swarm, write.at, &removed, past_damage)
             },
         )?;
         if met_damage {
@@ -1129,14 +1133,6 @@ impl LifecycleStore for SqliteStore {
                 let before = int(before.0)?;
                 let mut removed = 0usize;
                 let statements = [
-                    // A member stays as long as its spawn counts for the rate, whatever the
-                    // clock said when it ended (SPEC §15.11).
-                    concat!("DELETE FROM lineage WHERE rowid IN (SELECT rowid FROM lineage AS m
-                       WHERE state = 'terminated' AND terminated_at < ?1 AND ", served!("swarm_id", "?3"), "
-                         AND NOT EXISTS (SELECT 1 FROM spawn_history AS h
-                           WHERE h.swarm_id = m.swarm_id AND h.at = m.admitted_at
-                             AND h.member_id = m.member_id)
-                       LIMIT ?2)"),
                     concat!("DELETE FROM proposals WHERE proposal_id IN (SELECT proposal_id FROM proposals
                        WHERE state <> 'pending' AND decided_at < ?1 AND ", served!("swarm_id", "?3"), " LIMIT ?2)"),
                     // The newest `done` `create` or `reset` of a member says which launch
@@ -1151,6 +1147,19 @@ impl LifecycleStore for SqliteStore {
                              AND o.state = 'done' AND o.kind IN ('create', 'reset')
                              AND o.settled_at >= ?1))
                        ORDER BY i.rowid LIMIT ?2)"),
+                    // A member stays as long as its spawn counts for the rate and its `create`
+                    // is stored, whatever the clock said when each ended: both are compared
+                    // with it (SPEC §15.11), and the `create` would speak for a later member
+                    // with its name.
+                    concat!("DELETE FROM lineage WHERE rowid IN (SELECT rowid FROM lineage AS m
+                       WHERE state = 'terminated' AND terminated_at < ?1 AND ", served!("swarm_id", "?3"), "
+                         AND NOT EXISTS (SELECT 1 FROM spawn_history AS h
+                           WHERE h.swarm_id = m.swarm_id AND h.at = m.admitted_at
+                             AND h.member_id = m.member_id)
+                         AND NOT EXISTS (SELECT 1 FROM intents AS i
+                           WHERE i.swarm_id = m.swarm_id AND i.member_id = m.member_id
+                             AND i.generation = m.generation AND i.kind = 'create')
+                       LIMIT ?2)"),
                 ];
                 for sql in statements {
                     let left = limit.saturating_sub(i64::try_from(removed).unwrap_or(i64::MAX));

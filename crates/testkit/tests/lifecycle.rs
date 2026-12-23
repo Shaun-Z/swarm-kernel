@@ -928,12 +928,17 @@ mod tests {
         check::<SqliteStore>();
     }
 
-    /// A member that ended stays as long as its admission counts for the rate: the two
-    /// records say the same time, and each is checked against the other (SPEC §15.11).
+    /// A member that ended stays as long as its admission counts for the rate and its
+    /// `create` is stored: each is checked against the member (SPEC §15.11), and a member
+    /// with the same name that comes later must not be taken for it.
     #[test]
     fn retention_removes_an_admission_before_its_member() {
         fn check<S: FixtureStore>() {
-            let mut h = authority_harness::<S>(&fixture()).unwrap();
+            let mut f = fixture();
+            f["intents"] = json!([{"intent_id": INTENT, "kind": "create", "member_id": "gone",
+                "origin": "spawn", "replay_key": "rk", "state": "done", "generation": 1,
+                "launch_digest": d("bb"), "prompt_digest": d("cc")}]);
+            let mut h = authority_harness::<S>(&f).unwrap();
             let swarm = SWARM.parse().unwrap();
             let store = h.service.store_mut();
             let revision = store.authority(&swarm).unwrap().unwrap().lineage_revision;
@@ -961,16 +966,31 @@ mod tests {
                 member_id: "gone".parse().unwrap(),
                 at: WallMs(NOW),
             });
+            // The clock was ahead when its `create` was settled.
+            let id = INTENT.parse().unwrap();
+            let stored = store.intent(&id).unwrap().unwrap();
+            let mut create = stored.clone();
+            create.settled_at = Some(WallMs(NOW + 5));
+            w.intents.push(IntentUpsert {
+                intent: create,
+                expected: Some((stored.state, stored.lease_epoch)),
+            });
             store.commit_lifecycle(w).unwrap();
-            for (history_before, stays) in [(NOW, true), (NOW + 1, false)] {
+            // What retention removes, and whether the `create` and the member stay.
+            for (before, history_before, create, member) in [
+                (NOW + 1, NOW, true, true),
+                (NOW + 1, NOW + 1, true, true),
+                (NOW + 6, NOW + 1, false, false),
+            ] {
                 for _ in 0..2 {
-                    let (all, history) = (WallMs(NOW + 1), WallMs(history_before));
-                    store.prune_lifecycle(all, history, 9).unwrap();
+                    let history = WallMs(history_before);
+                    store.prune_lifecycle(WallMs(before), history, 9).unwrap();
                 }
                 let left = store
                     .latest_lineage(&swarm, &"gone".parse().unwrap())
                     .unwrap();
-                assert_eq!(left.is_some(), stays, "{history_before}");
+                let left = (store.intent(&id).unwrap().is_some(), left.is_some());
+                assert_eq!(left, (create, member), "{before} {history_before}");
             }
         }
         check::<MemoryStore>();

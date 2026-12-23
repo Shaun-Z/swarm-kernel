@@ -1341,7 +1341,7 @@ fn switch_in(
         SwitchStep::Offline(o) => offline_in(tx, faults, w, o)?,
         SwitchStep::Adopt(a) => adopt_in(tx, faults, w, a)?,
     }
-    crate::credential::settle_in(tx, &w.swarm, w.at, false)?;
+    crate::credential::settle_in(tx, &w.swarm, w.at, &BTreeSet::new(), false)?;
     faults.check(points::SWITCH_AFTER_ROWS)?;
     for event in &w.audit {
         let ctx = AuditCtx {

@@ -747,6 +747,8 @@ impl LifecycleWrite {
             && self.credential.is_none()
             && self.launch.is_none()
             && self.placement.is_none()
+            // Only Stop All writes a policy that gives nobody anything.
+            && (self.policy.is_none() || self.keep_policy_committer)
             && self.spawn_history.is_empty()
             && self
                 .lineage

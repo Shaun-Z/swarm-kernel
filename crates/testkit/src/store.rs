@@ -2589,25 +2589,6 @@ impl LifecycleStore for MemoryStore {
         let left_out = self.left_out.clone();
         self.write(points::LIFECYCLE_PRUNE, |t| {
             let mut removed = 0usize;
-            let lineage: Vec<_> = t
-                .lineage
-                .iter()
-                .filter(|(_, m)| {
-                    !left_out.contains(&m.swarm)
-                        && m.state == LineageState::Terminated
-                        && m.terminated_at.is_some_and(|at| at < before)
-                        // Its spawn still counts for the rate.
-                        && !t.spawn_history.iter().any(|h| {
-                            (h.swarm, &h.member_id, h.at) == (m.swarm, &m.member_id, m.admitted_at)
-                        })
-                })
-                .map(|(k, _)| k.clone())
-                .take(max)
-                .collect();
-            for k in lineage {
-                t.lineage.remove(&k);
-                removed = removed.saturating_add(1);
-            }
             let proposals: Vec<_> = t
                 .proposals
                 .iter()
@@ -2658,6 +2639,31 @@ impl LifecycleStore for MemoryStore {
                 .collect();
             for k in intents {
                 t.intents.remove(&k);
+                removed = removed.saturating_add(1);
+            }
+            let lineage: Vec<_> = t
+                .lineage
+                .iter()
+                .filter(|(_, m)| {
+                    !left_out.contains(&m.swarm)
+                        && m.state == LineageState::Terminated
+                        && m.terminated_at.is_some_and(|at| at < before)
+                        // Its spawn still counts for the rate.
+                        && !t.spawn_history.iter().any(|h| {
+                            (h.swarm, &h.member_id, h.at) == (m.swarm, &m.member_id, m.admitted_at)
+                        })
+                        // Its `create` would speak for a later member with its name.
+                        && !t.intents.values().any(|i| {
+                            i.kind == IntentKind::Create
+                                && (i.swarm, i.member.as_ref(), i.generation)
+                                    == (m.swarm, Some(&m.member_id), Some(m.generation))
+                        })
+                })
+                .map(|(k, _)| k.clone())
+                .take(max.saturating_sub(removed))
+                .collect();
+            for k in lineage {
+                t.lineage.remove(&k);
                 removed = removed.saturating_add(1);
             }
             let mut left = max.saturating_sub(removed);

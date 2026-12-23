@@ -2200,8 +2200,9 @@ impl ControlStore for SqliteStore {
             Of::Swarm(&policy.swarm, "policy, member, session or credential"),
             |tx, faults| {
                 let by = Some(&operation.key.principal);
+                let removed = credential::configured(tx, &policy.swarm)?;
                 commit_policy_in(tx, faults, &policy, operation.at, by)?;
-                credential::settle_in(tx, &policy.swarm, operation.at, false)?;
+                credential::settle_in(tx, &policy.swarm, operation.at, &removed, false)?;
                 record_operation(tx, &operation)
             },
         )
@@ -2302,7 +2303,7 @@ impl ControlStore for SqliteStore {
             Of::Swarm(&session.swarm, "session, delivery or credential"),
             |tx, faults| {
                 bind_session_in(tx, faults, &session, operation.at)?;
-                credential::settle_in(tx, &session.swarm, operation.at, false)?;
+                credential::settle_in(tx, &session.swarm, operation.at, &BTreeSet::new(), false)?;
                 record_operation(tx, &operation)
             },
         )

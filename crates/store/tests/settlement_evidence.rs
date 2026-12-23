@@ -15,11 +15,13 @@ mod tests {
     use swarm_kernel_core::lineage::{
         LifecycleStore as _, LifecycleWrite, LineageMember, LineageState, SessionEnd,
     };
+    use swarm_kernel_core::operator::{Grant, GrantId, GrantKind};
     use swarm_kernel_core::traits::{
         AuditEvent, AuthorityStore as _, ControlStore as _, DamageStore as _, ExposeWrite,
         MessageStore as _, OperationKey, OperationRecord, OutboxStore as _, PrincipalRef,
         PrincipalStore as _, StoreError, WallMs, Whose, WriteFence,
     };
+    use swarm_kernel_proto::canonical::request_digest_bytes;
     use swarm_kernel_server::auth::token_hash;
     use swarm_kernel_server::caller::ConnectionId;
     use swarm_kernel_server::conn::{Connection as Session, Step};
@@ -180,6 +182,21 @@ mod tests {
             "UPDATE lineage SET activated_epoch = 9007199254740993",
             false,
         ),
+        // The credential would be older than its own member.
+        ("lineage", "UPDATE lineage SET activated_epoch = 5", false),
+        // Its key is another one, so it is missing where it was.
+        ("lineage", "UPDATE lineage SET swarm_id = 'x'", true),
+        ("lineage", "DELETE FROM lineage", true),
+        (
+            "credentials",
+            "UPDATE credentials SET epoch = 0 WHERE member = 'kid'",
+            false,
+        ),
+        (
+            "credentials",
+            "UPDATE credentials SET epoch = -1 WHERE member = 'alice'",
+            false,
+        ),
         (
             "sessions",
             "UPDATE sessions SET epoch = 7 WHERE member = 'alice'",
@@ -304,8 +321,100 @@ mod tests {
         assert_eq!(live(&h), [true, true]);
     }
 
+    /// The approved `policy.commit` of a Swarm whose authority is `kernel`, of the stored
+    /// policy without `leaves`.
+    fn commit(h: &mut H, leaves: &str) -> Response {
+        let stored = h.service.store().policy(&swarm()).unwrap().unwrap();
+        let mut policy: Value = serde_json::from_slice(&stored.policy).unwrap();
+        let members = policy["members"].as_array_mut().unwrap();
+        members.retain(|m| m["member_id"] != leaves);
+        let plan = match leaves {
+            "alice" => json!([{"action": "archive", "member_id": "alice", "replay_key": "r",
+                "expected_session": {"session_id": ALICE, "epoch": 1}}]),
+            _ => json!([]),
+        };
+        let p = json!({"swarm_id": SWARM, "expected_revision": 1, "policy": policy, "plan": plan,
+            "digest": format!("sha256:{}", "dd".repeat(32)), "operation_id": "p"});
+        let grant = Grant {
+            grant_id: GrantId::from_bytes([9; 32]),
+            principal: OP.parse().unwrap(),
+            node: h.node,
+            instance: h.service.config().kernel_instance.unwrap(),
+            kind: GrantKind::Operation,
+            method: "policy.commit".into(),
+            swarm: Some(swarm()),
+            operation_id: Some("p".parse().unwrap()),
+            request_digest: request_digest_bytes("policy.commit", p.as_object().unwrap()).ok(),
+            issued_at: WallMs(NOW),
+            expires_at: WallMs(NOW + 60_000),
+            consumed_at: None,
+        };
+        h.service.store_mut().seed_grant(&grant).unwrap();
+        call(h, "operator", "policy.commit", &p)
+    }
+
+    /// An earlier generation that never worked says nothing about the end of a later one.
+    #[test]
+    fn a_generation_that_never_worked_proves_no_end() {
+        let mut h = harness("kernel", "off");
+        let mut w = write(&h);
+        w.raise_lineage().unwrap();
+        w.lineage.push(LineageMember {
+            generation: 2,
+            ..kid()
+        });
+        h.service.store_mut().commit_lifecycle(w).unwrap();
+        raw(&h)
+            .execute_batch(
+                "UPDATE lineage SET state = 'terminated', terminated_reason = 'terminated',
+                     terminated_at = 1, activated_at = NULL, activated_epoch = NULL
+                   WHERE generation = 1",
+            )
+            .unwrap();
+        damage(&h, "lineage", "DELETE FROM lineage WHERE generation = 2");
+        let w = write(&h);
+        let e = h.service.store_mut().commit_lifecycle(w).unwrap_err();
+        assert!(e.is_missing(), "{e:?}");
+        assert_eq!(live(&h), [true, true]);
+    }
+
+    /// Whoever leaves the policy loses the credential, and nobody else does.
+    #[test]
+    fn a_policy_commit_ends_the_credentials_of_whom_it_removes() {
+        for (leaves, left) in [("nobody", [true, true]), ("alice", [false, true])] {
+            let mut h = harness("kernel", "off");
+            let r = commit(&mut h, leaves);
+            assert!(r.ok().is_some(), "{r:?}");
+            assert_eq!(live(&h), left, "{leaves}");
+        }
+    }
+
     /// A policy gives power, so its commit does not go on beside damage: it is refused as a
-    /// whole and the Swarm is marked.
+    /// whole, ends nothing and marks the Swarm, unless a row is only missing.
+    #[test]
+    fn an_approved_policy_is_not_committed_beside_damage() {
+        for (table, sql, gone) in DAMAGE {
+            for leaves in ["nobody", "alice"] {
+                // The request reads these two itself and does not come that far. A plan that
+                // archives alice names her session, and is refused when that is another one.
+                let own = leaves == "alice" && *table == "sessions" && sql.contains("'alice'");
+                if matches!(*table, "policies" | "swarm_authority") || own {
+                    continue;
+                }
+                let mut h = harness("kernel", "off");
+                damage(&h, table, sql);
+                let r = commit(&mut h, leaves);
+                assert_eq!(r.code(), Some("corrupt_store"), "{leaves} {sql}: {r:?}");
+                assert_eq!(live(&h), [true, true], "{leaves} {sql}");
+                let revision = "SELECT revision FROM policies";
+                let revision: i64 = raw(&h).query_row(revision, [], |r| r.get(0)).unwrap();
+                assert_eq!(revision, 1, "{leaves} {sql}");
+                assert_eq!(h.service.is_served(&swarm()), *gone, "{leaves} {sql}");
+            }
+        }
+    }
+
+    /// The same for the write of a Swarm that this kernel does not decide for.
     #[test]
     fn a_policy_is_not_committed_beside_damage() {
         let mut h = harness("kernel", "off");

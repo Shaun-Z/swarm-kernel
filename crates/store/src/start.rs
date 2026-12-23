@@ -2147,6 +2147,8 @@ mod tests {
                      randomblob(32), 'live', NULL, NULL);"
             );
         }
+        fill +=
+            &format!("INSERT INTO spawn_history VALUES ('{S}', 'gen1', 1), ('{S}', 'gone', 1);");
         let dir = ledger_at("up-lists", 18, &fill);
         let mut s = serve(&dir).unwrap();
         assert_eq!(s.take_start_notes(), Vec::<String>::new());
@@ -2160,6 +2162,16 @@ mod tests {
             let m = s.latest_lineage(&S.parse().unwrap(), &member).unwrap();
             assert_eq!(m.unwrap().grants_json, list);
         }
+        // An earlier kernel removed `gone`, and not the record of its spawn.
+        let history: String = s
+            .conn
+            .query_row(
+                "SELECT group_concat(member_id) FROM spawn_history",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(history, "gen1");
         for sql in [
             "UPDATE credentials SET ceiling = NULL",
             "UPDATE lineage SET grants = NULL",
