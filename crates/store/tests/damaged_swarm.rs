@@ -2078,6 +2078,11 @@ mod tests {
                 false,
                 Some("UPDATE shadow_windows SET state = 'x' WHERE swarm_id"),
             ),
+            // As above, by a column that the write does not read itself.
+            (
+                false,
+                Some("UPDATE shadow_windows SET operator = 'x' WHERE swarm_id"),
+            ),
         ] {
             let mut h = harness();
             let db = raw(&h);
