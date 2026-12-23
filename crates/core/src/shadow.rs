@@ -273,8 +273,10 @@ pub trait ShadowStore {
         operation: &dyn Fn(u64, u64) -> Result<(OperationRecord, AuditEvent), StoreError>,
     ) -> Result<(u64, u64), StoreError>;
 
-    /// Stored shadow observations of the whole kernel.
-    fn shadow_total(&self) -> Result<u64, StoreError>;
+    /// Stored shadow observations of the whole kernel. A window adds at most
+    /// `per_window`; one of a Swarm that is not served, or with an unreadable count, adds
+    /// nothing and is not recorded: the caller may have no access to it (SPEC §15.11).
+    fn shadow_total(&self, per_window: u64) -> Result<u64, StoreError>;
     /// The digest of a stored observation.
     fn shadow_observation(
         &self,

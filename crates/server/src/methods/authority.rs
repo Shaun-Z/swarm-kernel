@@ -18,7 +18,7 @@ use swarm_kernel_core::error::{KernelError, Reason};
 use swarm_kernel_core::ids::{BindingKind, DriverId, SwarmId};
 use swarm_kernel_core::lineage::TerminateScope;
 use swarm_kernel_core::traits::{
-    AttachWrite, Damage, DriverRef, OperationKey, PrincipalRef, SwarmRecord,
+    AttachWrite, Damage, DriverRef, OperationKey, PrincipalRef, SwarmRecord, Whose,
 };
 use swarm_kernel_proto::authority::{
     AuthorityRecordWire, DriverAttachParams, DriverAttachResult, HandbackRefWire,
@@ -800,7 +800,12 @@ impl<S: Store> Service<S> {
         self.contain_damage();
         let scoped = self.scoped_swarms(caller)?;
         let granted = self.store.granted_swarms(caller.principal)?;
-        let unnamed = |met: &BTreeSet<Damage>, kind| met.contains(&Damage { swarm: None, kind });
+        let unnamed = |met: &BTreeSet<Damage>, kind| {
+            met.contains(&Damage {
+                whose: Whose::Nobody,
+                kind,
+            })
+        };
         let met = self.contain_damage();
         // Never a list that leaves out a Swarm of the caller without saying so.
         let left_out =
