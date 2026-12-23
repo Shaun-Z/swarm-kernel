@@ -428,6 +428,38 @@ mod tests {
         }
     }
 
+    /// The activation of a member writes its time and its epoch with its state, so a row with
+    /// one of them alone does not read: at the start, and in a request of a running kernel.
+    #[test]
+    fn a_member_has_the_activation_of_its_state() {
+        let all = json!({"swarm_id": SWARM});
+        for (set, sound) in [
+            ("activated_epoch = 1", true),
+            ("activated_epoch = NULL", false),
+            ("activated_at = NULL", false),
+            ("state = 'admitted'", false),
+            ("state = 'admitted', activated_at = NULL", false),
+            ("state = 'admitted', activated_epoch = NULL", false),
+            (
+                "state = 'admitted', activated_at = NULL, activated_epoch = NULL",
+                true,
+            ),
+        ] {
+            let sql = format!("UPDATE lineage SET {set} WHERE member_id = 'kid'");
+            for restart in [false, true] {
+                let mut h = harness();
+                assert_eq!(raw(&h).execute(&sql, []).unwrap(), 1);
+                if restart {
+                    h = h.restart().unwrap();
+                    assert_eq!(h.service.is_served(&h.swarm), sound, "{set}");
+                }
+                let r = call(&mut h, "operator", "lineage.get", &all);
+                assert_eq!(r.code().is_none(), sound, "{set}: {r:?}");
+                assert_eq!(credentials(&h), ["live"; 4], "{set}");
+            }
+        }
+    }
+
     /// The driver keeps the sessions that it owns in another Swarm.
     #[test]
     fn a_driver_detaches_from_one_swarm_only() {
