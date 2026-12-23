@@ -32,7 +32,7 @@ use crate::service::{Service, Store, not_found};
 pub(crate) struct Damaged {
     /// The marked Swarms.
     swarms: BTreeSet<SwarmId>,
-    /// The damage that marks no Swarm, each kind logged once.
+    /// What marks no Swarm by itself, each kind or credential logged once.
     unnamed: BTreeSet<Damage>,
     /// Rows whose content the service could not decode, since the last
     /// [`Service::contain_damage`]. The store keeps its own list.
@@ -153,6 +153,14 @@ impl<S: Store> Service<S> {
                     if self.damaged.unnamed.insert(damage) {
                         self.notes.push(format!(
                             "the stored {kind} rows cannot be read; no swarm is marked for it"
+                        ));
+                    }
+                }
+                Whose::Unproven(swarm, credential) => {
+                    if self.damaged.unnamed.insert(damage) {
+                        self.notes.push(format!(
+                            "swarm {swarm}: a write was refused, because it ends credential \
+                             {credential} and the stored rows do not prove that end"
                         ));
                     }
                 }

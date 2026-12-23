@@ -8964,6 +8964,83 @@ mod tests {
                 }
             }
         }
+
+        /// Every row of `table`, as text.
+        fn rows(h: &H, table: &str) -> Vec<String> {
+            let db = raw(h);
+            let mut stmt = db.prepare(&format!("SELECT * FROM {table}")).unwrap();
+            let n = stmt.column_count();
+            let rows = stmt.query_map([], |r| {
+                let of = |i| {
+                    r.get::<_, rusqlite::types::Value>(i)
+                        .map(|v| format!("{v:?}"))
+                };
+                (0..n).map(of).collect::<Result<Vec<_>, _>>()
+            });
+            rows.unwrap().map(|r| r.unwrap().join("|")).collect()
+        }
+
+        /// `session.end` and `driver.detach` go by the session row alone, so they also end
+        /// the kernel's record of a left-over session. That asks nobody to do anything and
+        /// changes nothing of the later holder of the name.
+        #[test]
+        fn the_end_of_a_left_over_session_is_only_a_record() {
+            type World = fn() -> H;
+            let worlds: [(&str, World); 3] = [
+                ("x", agent_of_another),
+                ("x", imported),
+                ("bob", configured),
+            ];
+            for (name, world) in worlds {
+                for how in ["session.end", "driver.detach"] {
+                    let mut h = world();
+                    let d = caller(&h, "driver");
+                    let p = json!({"swarm_id": BAD, "thread_id": "t", "summary": "s",
+                        "from": who(1, 1), "to": name, "body": "b", "idempotency_key": "k"});
+                    let sent = answer(&mut h, &d, "message.send", &p).0;
+                    // Nobody can write to a member that never bound, so it has no delivery.
+                    assert!(sent.contains("not_found"), "{sent}");
+                    let left: (String, u32) = raw(&h)
+                        .query_row(
+                            "SELECT session_id, epoch FROM sessions WHERE swarm_id = ?1
+                             AND member = ?2 ORDER BY epoch DESC",
+                            [BAD, name],
+                            |r| Ok((r.get(0)?, r.get(1)?)),
+                        )
+                        .unwrap();
+                    let kept = [
+                        "intents",
+                        "lineage",
+                        "deliveries",
+                        "messages",
+                        "spawn_history",
+                    ];
+                    let before = kept.map(|t| rows(&h, t));
+                    let others = format!("sessions WHERE session_id <> '{}'", left.0);
+                    let beside = (rows(&h, &others), rows(&h, "credentials"));
+                    let mut p = json!({"swarm_id": BAD, "operation_id": "end"});
+                    if how == "session.end" {
+                        p["session"] = json!({"session_id": left.0, "epoch": left.1});
+                        p["reason"] = json!("lost");
+                    } else {
+                        p["end_sessions"] = json!(true);
+                    }
+                    let r = done(&mut h, &d, how, &p);
+                    let ended = format!(
+                        "sessions WHERE session_id = '{}' AND ended_at IS NOT NULL",
+                        left.0
+                    );
+                    assert_eq!(rows(&h, &ended).len(), 1, "{name} {how}: {r}");
+                    // A detach ends every session of the driver.
+                    if how == "session.end" {
+                        assert_eq!((rows(&h, &others), rows(&h, "credentials")), beside);
+                    }
+                    for (t, before) in kept.iter().zip(before) {
+                        assert_eq!(rows(&h, t), before, "{name} {how}: {t}");
+                    }
+                }
+            }
+        }
     }
 
     /// A ledger that a repair left with the live credential of a member who is gone, because

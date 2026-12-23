@@ -6,8 +6,9 @@ use crate::availability::{AvailabilityWrite, Deadline, Hold};
 use crate::delivery::{DeliveryState, DeliveryStatus};
 use crate::fingerprint::Fingerprint;
 use crate::ids::{
-    DeliveryId, DriverId, Epoch, IdempotencyKey, LeaseEpoch, MemberId, MessageId, NodeId,
-    ObserverId, OperationId, OperatorId, ProjectId, Seq, SessionId, SwarmId, TeamId, TransitionId,
+    CredentialId, DeliveryId, DriverId, Epoch, IdempotencyKey, LeaseEpoch, MemberId, MessageId,
+    NodeId, ObserverId, OperationId, OperatorId, ProjectId, Seq, SessionId, SwarmId, TeamId,
+    TransitionId,
 };
 use std::collections::BTreeSet;
 
@@ -66,23 +67,50 @@ impl FaultInjector for NoFaults {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Unsound {
     missing: bool,
+    unproven: Option<CredentialId>,
 }
 
 impl StoreError {
     /// Only for a store that met a row it cannot use, and for tests.
     pub const fn corrupt() -> Self {
-        StoreError::Corrupt(Unsound { missing: false })
+        StoreError::Corrupt(Unsound {
+            missing: false,
+            unproven: None,
+        })
     }
 
     /// Only for a store that did not find a row that another row needs. The caller gets
     /// the same answer as for damage, but nothing says which of the two rows is wrong, so
     /// it is nobody's damage (SPEC §15.11).
     pub const fn missing() -> Self {
-        StoreError::Corrupt(Unsound { missing: true })
+        StoreError::Corrupt(Unsound {
+            missing: true,
+            unproven: None,
+        })
+    }
+
+    /// The same error, met because nothing proves the end of `credential`, which is to end
+    /// in the refused write: the operator's log names it (SPEC §15.11).
+    #[must_use]
+    pub fn unproven(self, credential: Option<CredentialId>) -> Self {
+        match self {
+            StoreError::Corrupt(u) => StoreError::Corrupt(Unsound {
+                unproven: credential,
+                ..u
+            }),
+            other => other,
+        }
+    }
+
+    pub const fn unproven_credential(&self) -> Option<CredentialId> {
+        match self {
+            StoreError::Corrupt(u) => u.unproven,
+            _ => None,
+        }
     }
 
     pub const fn is_missing(&self) -> bool {
-        matches!(self, StoreError::Corrupt(Unsound { missing: true }))
+        matches!(self, StoreError::Corrupt(Unsound { missing: true, .. }))
     }
 }
 
@@ -251,6 +279,9 @@ pub enum Whose {
     /// A login met the row. Nobody is authenticated yet, so no Swarm is held to account,
     /// whatever the row says (SPEC §15.11).
     Login,
+    /// A write of the Swarm was refused because nothing proves the end of this credential.
+    /// It says which one to look at; whether a row is damaged is said by another entry.
+    Unproven(SwarmId, CredentialId),
 }
 
 /// Damage to one Swarm's rows, so the service can stop serving that Swarm alone (SPEC

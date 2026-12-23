@@ -363,6 +363,7 @@ fn settle_by(
                     out.push((row, expires_at, EndCause::SessionEnded.as_str().to_owned()));
                 }
             }
+            Err(e @ StoreError::Corrupt(_)) => return Err(e.unproven(id_of(tx, row))),
             Err(e) => return Err(e),
         }
     }
@@ -381,6 +382,13 @@ fn session_ended_at(tx: &Connection, row: i64, at: WallMs) -> Result<bool, Store
         |r| r.get(0),
     )
     .map_err(|e| sql_err(&e))
+}
+
+/// The ID of the credential in `row`, if it can be read.
+fn id_of(tx: &Connection, row: i64) -> Option<CredentialId> {
+    let sql = "SELECT credential_id FROM credentials WHERE rowid = ?1";
+    let id: String = tx.query_row(sql, [row], |r| r.get(0)).ok()?;
+    id.parse().ok()
 }
 
 /// What else than its issuer ended the credential in `row`: this write ended its member or

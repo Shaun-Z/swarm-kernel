@@ -18,7 +18,7 @@ mod tests {
     };
     use swarm_kernel_core::operator::{Grant, GrantId, GrantKind};
     use swarm_kernel_core::traits::{
-        AuditEvent, AuthorityStore as _, ControlStore as _, DamageStore as _, ExposeWrite,
+        AuditEvent, AuthorityStore as _, ControlStore as _, DamageStore, ExposeWrite,
         MessageStore as _, OperationKey, OperationRecord, OutboxStore as _, PrincipalRef,
         PrincipalStore as _, StoreError, WallMs, Whose, WriteFence,
     };
@@ -249,7 +249,7 @@ mod tests {
             assert_eq!(e.is_missing(), *gone, "{sql}");
             assert_eq!(live(&h), [true, true], "{sql}");
             // A missing row is nobody's damage.
-            assert_eq!(h.service.store().take_damage().is_empty(), *gone, "{sql}");
+            assert_eq!(rows_met(h.service.store()).is_empty(), *gone, "{sql}");
             raw(&h).execute_batch(&repair).unwrap();
             h.service.store_mut().commit_lifecycle(w).unwrap();
             assert_eq!(live(&h), [true, true], "{sql}");
@@ -419,7 +419,7 @@ mod tests {
             store
                 .commit_lifecycle(w)
                 .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
-            assert_eq!(store.take_damage().is_empty(), *gone, "{sql}");
+            assert_eq!(rows_met(store).is_empty(), *gone, "{sql}");
             assert_eq!(live(&h), [false, true], "{sql}");
             raw(&h).execute_batch(&repair).unwrap();
             // The repair brings back the row of the ended session too, if it is in the table.
@@ -585,7 +585,7 @@ mod tests {
         let store = h.service.store_mut();
         let e = store.commit_policy(policy.clone(), operation.clone());
         assert!(matches!(e, Err(StoreError::Corrupt(_))), "{e:?}");
-        assert_eq!(store.take_damage().len(), 1);
+        assert_eq!(rows_met(store).len(), 1);
         assert_eq!(live(&h), [true, true]);
         raw(&h).execute_batch(&repair).unwrap();
         let store = h.service.store_mut();
@@ -613,6 +613,87 @@ mod tests {
                 "{met:?}"
             );
         }
+    }
+
+    /// The damaged rows met, without the names of credentials that lack a proof.
+    fn rows_met(store: &impl DamageStore) -> Vec<Whose> {
+        let met = store.take_damage().into_iter().map(|d| d.whose);
+        met.filter(|w| !matches!(w, Whose::Unproven(..))).collect()
+    }
+
+    /// A write that is refused because nothing proves the end of a credential says which
+    /// one, to a caller with the Swarm.
+    #[test]
+    fn a_refused_write_names_the_credential_without_a_proof() {
+        // Another valid session ID, so the credential's own is not there.
+        let lose = format!(
+            "PRAGMA foreign_keys = OFF;
+             UPDATE sessions SET session_id = '{NEXT}' WHERE session_id = '{ALICE}'"
+        );
+        for access in [true, false] {
+            let mut h = harness("kernel", "off");
+            raw(&h).execute_batch(&lose).unwrap();
+            let of: String = raw(&h)
+                .query_row(
+                    "SELECT credential_id FROM credentials WHERE session_id = ?1",
+                    [ALICE],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let w = write(&h);
+            h.service
+                .store_mut()
+                .read_as(Some(swarm_kernel_core::traits::Reader {
+                    principal: PrincipalRef::Operator(OP.parse().unwrap()),
+                    scopes: access.then(swarm).into_iter().collect(),
+                }));
+            if !access {
+                raw(&h).execute("DELETE FROM grants", []).unwrap();
+            }
+            let store = h.service.store_mut();
+            let e = store.commit_lifecycle(w).unwrap_err();
+            let met = store.take_damage();
+            if access {
+                assert!(e.is_missing(), "{e:?}");
+                let named = Whose::Unproven(swarm(), of.parse().unwrap());
+                assert!(met.iter().map(|d| d.whose).eq([named]), "{met:?}");
+            } else {
+                assert_eq!(e, StoreError::Conflict);
+                assert!(met.is_empty(), "{met:?}");
+            }
+        }
+    }
+
+    /// The log names it once, and the Swarm is not marked for a missing row.
+    #[test]
+    fn the_log_names_the_credential_without_a_proof_once() {
+        let mut h = harness("kernel", "off");
+        raw(&h)
+            .execute_batch(&format!(
+                "PRAGMA foreign_keys = OFF;
+                 UPDATE sessions SET session_id = '{NEXT}' WHERE session_id = '{ALICE}'"
+            ))
+            .unwrap();
+        let of: String = raw(&h)
+            .query_row(
+                "SELECT credential_id FROM credentials WHERE session_id = ?1",
+                [ALICE],
+                |r| r.get(0),
+            )
+            .unwrap();
+        h.service.take_notes();
+        for lines in [1, 0] {
+            let w = write(&h);
+            let e = h.service.store_mut().commit_lifecycle(w).unwrap_err();
+            assert!(e.is_missing(), "{e:?}");
+            h.tick().unwrap();
+            let notes = h.service.take_notes();
+            assert_eq!(notes.len(), lines, "{notes:?}");
+            let named = |n: &String| n.contains(SWARM) && n.contains(&of);
+            assert!(notes.iter().all(named), "{notes:?}");
+        }
+        assert_eq!(commit(&mut h, "nobody").code(), Some("corrupt_store"));
+        assert!(h.service.is_served(&swarm()));
     }
 
     /// The row of the caller itself is damaged: the write is refused before it touches a

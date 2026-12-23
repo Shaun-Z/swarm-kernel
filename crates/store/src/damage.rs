@@ -173,8 +173,18 @@ impl SqliteStore {
             } else {
                 of
             };
+            let swarm = match &of {
+                Of::Swarm(swarm, _) => Some(**swarm),
+                _ => None,
+            };
             if self.record_of(e, of)? == Seen::No {
                 return Err(StoreError::Conflict);
+            }
+            if let (Some(swarm), Some(credential)) = (swarm, e.unproven_credential()) {
+                self.damage.borrow_mut().insert(Damage {
+                    whose: Whose::Unproven(swarm, credential),
+                    kind: "credential",
+                });
             }
         }
         out
