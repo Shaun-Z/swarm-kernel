@@ -7767,7 +7767,14 @@ mod tests {
         /// the answer names. Without an answer nothing follows.
         #[test]
         fn f12_the_answer_to_the_begin_is_the_one_of_its_switch() {
+            // An answer that names the sound switch of the other Swarm.
+            let another = format!(
+                "result = CAST(json_set(CAST(result AS TEXT), '$.transition_id',
+                     (SELECT transition_id FROM swarm_transitions
+                      WHERE swarm_id = '{GOOD}')) AS BLOB)"
+            );
             for set in [
+                another.as_str(),
                 "result = CAST(replace(CAST(result AS TEXT), '\"manifest_count\":',
                      '\"manifest_count\":1') AS BLOB)",
                 "result = CAST(replace(CAST(result AS TEXT), 'trn_', 'trx_') AS BLOB)",
