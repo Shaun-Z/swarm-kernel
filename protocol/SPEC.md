@@ -1695,8 +1695,11 @@ New limits (constants unless named in §8 as configurable): credentials 4 per se
 
   A credential without a ceiling (§15.3) and a generated member that follows the default rules say so in their records. A missing value there is damage and never means "no limit".
 
-  What the check does not find: a value that was changed into another allowed one, where nothing in the ledger contradicts it or the check does not compare what does. The first are for example the member of a session that never had a credential, the content of a message whose delivery is terminal, and a grant that moved to another operator while its former operator has no driver or observer in that Swarm. The second are
+  What the check does not find: a value that was changed into another allowed one, where nothing in the ledger contradicts it or the check does not compare what does. Neither list below is complete. The first are, for example, the member of a session that never had a credential, and a grant that moved to another operator while its former operator has no driver or observer in that Swarm. The second are, for example,
   - the driver of a session that never had a credential, which the stored answer of `session.bind` repeats. The check reads only the answers of `member.spawn`, `member.approve` and an open `swarm.mode.begin`;
+  - the content, the sender and the recipient of a message whose delivery is terminal, against its idempotency record, which normally is still stored;
+  - the launch or prompt digest of an open `reset` intent, against the stored launch that `member.reset` copied it from;
+  - a stored launch that was moved to another member;
   - an `attach_epoch`, `driver_epoch` or worker generation that was lowered;
   - an ID that was changed into the ID of another Swarm of the ledger, except where the list above names it. An intent, or a message whose delivery is terminal, can then stand in the wrong Swarm;
   - an index that differs from its table. The check itself reads the tables and no index. For a stopped kernel's ledger, SQLite's `PRAGMA integrity_check` compares the indexes with their tables; it takes about ten times as long.
