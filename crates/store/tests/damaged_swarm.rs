@@ -2941,11 +2941,11 @@ mod tests {
         const NONE: &str = "swarm_2123456789ABCDEFGHJKMNPQRS";
 
         type Refused = std::collections::BTreeSet<(String, String)>;
-        type Callers = std::collections::BTreeMap<&'static str, Caller>;
+        pub(super) type Callers = std::collections::BTreeMap<&'static str, Caller>;
 
         /// `GOOD` gets an operator, a driver and an observer of its own, and everybody loses
         /// the other Swarm. Returns the callers that hold `BAD` and those that hold `GOOD`.
-        fn divided(begin: fn() -> H) -> (H, Callers, Callers) {
+        pub(super) fn divided(begin: fn() -> H) -> (H, Callers, Callers) {
             let h = begin();
             let db = raw(&h);
             copy(&db, "seqs");
@@ -3021,7 +3021,12 @@ mod tests {
         }
 
         /// The answer, and everything else somebody could notice: log lines and events.
-        fn ask(h: &mut H, who: &Caller, method: &str, p: &Value) -> (String, Vec<String>) {
+        pub(super) fn ask(
+            h: &mut H,
+            who: &Caller,
+            method: &str,
+            p: &Value,
+        ) -> (String, Vec<String>) {
             use swarm_kernel_server::conn::{Connection, Step};
             use swarm_kernel_testkit::{fakes::SeededRandom, harness::NoTokens};
             let who = who.clone().at("0.4".parse().unwrap());
@@ -3048,14 +3053,14 @@ mod tests {
 
         /// What the switch and the hand-back of `BAD` are called.
         #[derive(Default)]
-        struct Switch {
+        pub(super) struct Switch {
             transition: Option<String>,
             handback: Option<(String, String)>,
         }
 
         /// Every method that takes an ID, for every role that may call it, with IDs of `BAD`
         /// and `named` as the Swarm of the request.
-        fn probes(named: &str, switch: &Switch) -> Vec<Probe> {
+        pub(super) fn probes(named: &str, switch: &Switch) -> Vec<Probe> {
             let node = swarm_kernel_testkit::harness::NODE;
             let who = |m: &str| json!({"session_id": session(BAD, m), "epoch": 1});
             let own = |m: &str| json!({"session_id": session(GOOD, m), "epoch": 1});
@@ -4061,6 +4066,308 @@ mod tests {
                 "shadow_windows",
             ] {
                 assert!(met.contains_key(table), "{met:?}");
+            }
+        }
+    }
+
+    /// H1-5-VC2 (SPEC §15.11, Lead #529, #530): the kernel itself corrects the waits once at
+    /// start. No request does it, whoever sends it and whatever it asks for.
+    mod cold_start {
+        use super::*;
+        use swarm_kernel_server::Service;
+        use swarm_kernel_store::points;
+
+        /// Requests to one started kernel.
+        const PER_START: usize = 64;
+        const HOUR: u64 = 3_600_000;
+        /// The longest wait `carol` may still have.
+        const WAIT: u64 = 60_000;
+        const OP3: &str = "op_3A23456789ABCDEFGHJKMNPQRS";
+        const DRV3: &str = "drv_3A23456789ABCDEFGHJKMNPQRS";
+        const OBS3: &str = "obs_3A23456789ABCDEFGHJKMNPQRS";
+
+        /// The clock went back: `carol` of both Swarms waits hours too long. `damage` hits
+        /// her row in `BAD`. Not started again yet.
+        fn stopped(damage: Option<&str>) -> (H, Vec<(&'static str, Caller)>) {
+            let (h, theirs, own) = strangers::divided(harness);
+            let db = raw(&h);
+            let sql = "UPDATE availability SET wait_end = ?1 WHERE member_id = 'carol'";
+            let far = i64::try_from(NOW + 5 * HOUR).unwrap();
+            assert_eq!(db.execute(sql, [far]).unwrap(), 2);
+            if let Some(set) = damage {
+                let sql = format!("UPDATE availability SET {set} WHERE swarm_id = '{BAD}'");
+                assert_eq!(db.execute(&sql, []).unwrap(), 1, "{sql}");
+            }
+            let sql = "INSERT INTO principals (principal_id, kind, operator, epoch, revoked)
+                 VALUES (?1, ?2, ?3, 1, 0)";
+            for (kind, id, operator) in [
+                ("operator", OP3, None),
+                ("driver", DRV3, Some(OP3)),
+                ("observer", OBS3, Some(OP3)),
+            ] {
+                db.execute(sql, (id, kind, operator)).unwrap();
+            }
+            // Somebody with access to neither Swarm, then the people of `GOOD`, then of `BAD`.
+            let mut driver = theirs["driver"].clone();
+            driver.principal = PrincipalRef::Driver(DRV3.parse().unwrap());
+            driver.scopes = std::collections::BTreeSet::default();
+            let mut all = vec![
+                ("operator", Caller::operator(OP3.parse().unwrap(), [])),
+                ("driver", driver),
+                ("observer", Caller::observer(OBS3.parse().unwrap(), [])),
+            ];
+            for (n, (_, c)) in all.iter_mut().enumerate() {
+                let n = u64::try_from(n).unwrap().wrapping_add(40);
+                *c = c.clone().on(ConnectionId(n)).with_availability(true);
+                c.credential_epoch = Some(1);
+            }
+            all.extend(own);
+            all.extend(theirs);
+            (h, all)
+        }
+
+        fn waits(h: &H) -> Vec<(String, Option<i64>)> {
+            let sql = "SELECT swarm_id || member_id, wait_end FROM availability ORDER BY 1";
+            let db = raw(h);
+            let mut stmt = db.prepare(sql).unwrap();
+            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+            rows.map(Result::unwrap).collect()
+        }
+
+        fn wait_of(h: &H, swarm: &str) -> Option<u64> {
+            let row = waits(h)
+                .into_iter()
+                .find(|r| r.0 == format!("{swarm}carol"));
+            row.unwrap().1.map(|t| u64::try_from(t).unwrap())
+        }
+
+        fn writes(h: &H) -> u64 {
+            h.faults.hits(points::AVAILABILITY)
+        }
+
+        fn served(h: &H, swarm: &str) -> bool {
+            h.service.is_served(&swarm.parse().unwrap())
+        }
+
+        /// The kernel starts with a wait that is too long in `GOOD` and a damaged one in
+        /// `BAD`. Before anybody asks, the one is corrected and the other Swarm marked, with
+        /// one line. The first request, of every role and every method, writes no wait and
+        /// says nothing about either.
+        #[test]
+        fn the_first_request_corrects_and_marks_nothing() {
+            let (h, all) = stopped(Some("epoch = 0"));
+            drop(h);
+            let switch = strangers::Switch::default();
+            let mut cases = Vec::new();
+            for (n, (role, _)) in all.iter().enumerate() {
+                for named in [BAD, GOOD] {
+                    let mut of = strangers::probes(named, &switch);
+                    of.retain(|p| p.0 == *role);
+                    // Whichever comes first, and the others after it.
+                    let first = n.checked_rem(of.len()).unwrap();
+                    of.rotate_left(first);
+                    let own = of.into_iter().map(|(_, method, p)| (method, p));
+                    let all: Vec<_> = [("session.info", json!({}))]
+                        .into_iter()
+                        .chain(own)
+                        .collect();
+                    for part in all.chunks(PER_START) {
+                        cases.push((n, part.to_vec()));
+                    }
+                }
+            }
+            let failed = sweep(&cases, |(n, asks)| {
+                let (h, all) = stopped(Some("epoch = 0"));
+                let mut h = h.restart().unwrap();
+                let notes = h.service.take_notes();
+                if wait_of(&h, GOOD) != Some(NOW + WAIT) || served(&h, BAD) || !served(&h, GOOD) {
+                    return Err(format!("start: {:?} {}", waits(&h), served(&h, BAD)));
+                }
+                if notes.iter().filter(|n| n.contains(BAD)).count() != 1 || notes.len() != 1 {
+                    return Err(format!("start: {notes:?}"));
+                }
+                let (role, who) = &all[*n];
+                for (method, p) in asks {
+                    let (before, tried) = (waits(&h), writes(&h));
+                    let (answer, seen) = strangers::ask(&mut h, who, method, p);
+                    if seen.iter().any(|s| s.contains("availability row")) {
+                        return Err(format!("{n} {role} {method}: {seen:?}"));
+                    }
+                    // Only the driver of `GOOD` may report about its own members.
+                    let may = *method == "driver.availability" && answer.contains("result");
+                    if !may && (waits(&h) != before || writes(&h) != tried) {
+                        return Err(format!("{n} {role} {method} wrote: {answer}"));
+                    }
+                }
+                Ok(())
+            });
+            assert!(failed.is_empty(), "{}: {failed:#?}", failed.len());
+        }
+
+        /// The write fails at start, before or at its commit. The start goes on, no request
+        /// tries it again, and the timer does until it is written; then nobody writes it.
+        #[test]
+        fn only_the_timer_repeats_a_correction_that_failed() {
+            for point in [points::AVAILABILITY, points::AVAILABILITY_COMMIT] {
+                let (h, all) = stopped(None);
+                h.faults.arm(point, u32::MAX);
+                let mut h = h.restart().unwrap();
+                let far = Some(NOW + 5 * HOUR);
+                let start = writes(&h);
+                assert!(
+                    start >= 2,
+                    "{point}: one that fails stops no other: {start}"
+                );
+                for armed in [true, false] {
+                    if !armed {
+                        h.faults.disarm(point);
+                    }
+                    for (role, who) in &all {
+                        for (method, p) in [
+                            ("swarm.list", json!({})),
+                            ("swarm.status", json!({"swarm_id": GOOD})),
+                            ("session.info", json!({})),
+                            ("driver.lease", json!({"max": 1})),
+                        ] {
+                            strangers::ask(&mut h, who, method, &p);
+                            assert_eq!(writes(&h), start, "{point} {role} {method}");
+                        }
+                    }
+                    assert_eq!((wait_of(&h, GOOD), wait_of(&h, BAD)), (far, far), "{point}");
+                }
+                h.faults.arm(point, u32::MAX);
+                h.tick().unwrap();
+                assert!(writes(&h) > start, "{point}: the timer did not try");
+                assert_eq!(wait_of(&h, GOOD), far, "{point}");
+                h.faults.disarm(point);
+                h.tick().unwrap();
+                let end = Some(NOW + WAIT);
+                assert_eq!((wait_of(&h, GOOD), wait_of(&h, BAD)), (end, end), "{point}");
+                let done = writes(&h);
+                h.tick().unwrap();
+                assert_eq!(writes(&h), done, "{point}: written twice");
+            }
+        }
+
+        /// One write of two fails: the other one is made at start, and the timer makes the
+        /// rest, also when a mark hides the Swarm of the damaged row in between.
+        #[test]
+        fn a_failed_write_stops_no_other() {
+            let (h, _) = stopped(None);
+            h.faults.arm(points::AVAILABILITY, 1);
+            let mut h = h.restart().unwrap();
+            let end = Some(NOW + WAIT);
+            let done = [BAD, GOOD].map(|s| wait_of(&h, s) == end);
+            assert_eq!(done.iter().filter(|d| **d).count(), 1, "{done:?}");
+            h.tick().unwrap();
+            assert_eq!([BAD, GOOD].map(|s| wait_of(&h, s)), [end, end]);
+        }
+
+        /// No stored value of a wait stops the start or changes what `GOOD` gets.
+        #[test]
+        fn no_damaged_wait_stops_the_start() {
+            let (h, _) = stopped(None);
+            let mut damages = every_damage(&h, &[("availability", "swarm_id")], &VALUES);
+            damages.extend(every_damage(
+                &h,
+                &[("availability", "swarm_id")],
+                &["-1", "0", "''"],
+            ));
+            drop(h);
+            assert!(damages.len() > 20, "{}", damages.len());
+            let marked = AtomicUsize::new(0);
+            let failed = sweep(&damages, |sql| {
+                let (h, _) = stopped(None);
+                raw(&h).execute(sql, []).unwrap();
+                let h = h.restart().map_err(|e| format!("{sql}: {e}"))?;
+                if !served(&h, BAD) {
+                    marked.fetch_add(1, Ordering::Relaxed);
+                }
+                if wait_of(&h, GOOD) != Some(NOW + WAIT) || !served(&h, GOOD) {
+                    return Err(format!("{sql}: {:?}", waits(&h)));
+                }
+                Ok(())
+            });
+            assert!(failed.is_empty(), "{}: {failed:#?}", failed.len());
+            let marked = marked.into_inner();
+            println!("{marked} of {} marked at start", damages.len());
+            assert!(marked > 10, "{marked}");
+        }
+
+        /// What the offline commands do: they open the ledger and make a [`Service`]. That
+        /// alone writes no wait, also when the ledger can be written.
+        #[test]
+        fn a_service_alone_corrects_nothing() {
+            use swarm_kernel_testkit::fakes::SeededRandom;
+            let (h, _) = stopped(Some("epoch = 0"));
+            let (before, tried) = (waits(&h), writes(&h));
+            let config = *h.service.config();
+            let store =
+                SqliteStore::open(std::path::Path::new(&dir(&h)), h.faults.clone()).unwrap();
+            let random = std::sync::Arc::new(SeededRandom::new(9));
+            let mut s =
+                Service::new(store, h.clock.clone(), random, h.faults.clone(), config).unwrap();
+            assert!(s.take_notes().is_empty());
+            assert!(s.is_served(&BAD.parse().unwrap()));
+            drop(s);
+            assert_eq!((waits(&h), writes(&h)), (before, tried));
+        }
+
+        fn dir(h: &H) -> String {
+            let file: String = raw(h)
+                .query_row(
+                    "SELECT file FROM pragma_database_list WHERE name = 'main'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let parent = std::path::Path::new(&file).parent().unwrap();
+            parent.to_str().unwrap().to_owned()
+        }
+
+        /// The Swarm that a natural key names has an ID that cannot be read. `corrupt_store`,
+        /// no mark, and one line for its kind however often and by whichever of the two
+        /// methods it is met.
+        #[test]
+        fn an_unreadable_swarm_behind_a_natural_key_is_logged_once() {
+            for bad in ["'x'", "''", "'swarm_'"] {
+                for order in [[0, 1], [1, 0]] {
+                    let mut h = harness();
+                    let sql =
+                        format!("SELECT locator, team_id FROM swarms WHERE swarm_id = '{BAD}'");
+                    let (locator, team): (String, String) = raw(&h)
+                        .query_row(&sql, [], |r| Ok((r.get(0)?, r.get(1)?)))
+                        .unwrap();
+                    let c = caller_of(&h, "operator", true);
+                    let key = json!({"locator": locator, "team_id": team});
+                    let mut register = key.clone();
+                    register["operation_id"] = json!("op-r");
+                    let mut title = key;
+                    title["title"] = json!("T");
+                    let create = json!({"operation_id": "op-c", "registration": title,
+                        "policy": fixture()["policy"], "plan": []});
+                    let asks = [("swarm.register", register), ("swarm.create", create)];
+                    let sql =
+                        format!("UPDATE swarms SET swarm_id = {bad} WHERE swarm_id = '{BAD}'");
+                    let db = raw(&h);
+                    db.execute_batch("PRAGMA foreign_keys = OFF").unwrap();
+                    assert_eq!(db.execute(&sql, []).unwrap(), 1);
+                    let mut lines = Vec::new();
+                    for (grant, n) in order.into_iter().chain(order).enumerate() {
+                        let (method, p) = &asks[n];
+                        approve(&mut h, method, p, grant);
+                        let (raw, notes, _) = answer(&mut h, &c, method, p);
+                        assert!(raw.contains("corrupt_store"), "{bad} {method}: {raw}");
+                        lines.extend(notes);
+                        assert_eq!(lines.len(), 1, "{bad} {method}: {lines:?}");
+                        assert!(served(&h, BAD) && served(&h, GOOD), "{bad} {method}");
+                    }
+                    assert!(
+                        lines[0].contains("swarm") && !lines[0].contains(BAD),
+                        "{lines:?}"
+                    );
+                    println!("{}", lines[0]);
+                }
             }
         }
     }
