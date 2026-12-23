@@ -519,8 +519,21 @@ impl<S: Store> Service<S> {
     /// tries a failed write again. Never a request: this writes for every Swarm (SPEC
     /// §15.11).
     fn correct_waits(&mut self, now: WallMs) {
-        if !self.waits_checked {
-            self.waits_checked = self.clamp_waits(now).is_ok();
+        if self.waits_checked {
+            return;
+        }
+        match self.clamp_waits(now) {
+            Ok(()) => self.waits_checked = true,
+            // One line until it succeeds, not one per pass.
+            Err(e) if !self.waits_noted => {
+                self.waits_noted = true;
+                self.notes.push(format!(
+                    "the correction of waits after a change of the clock failed ({}); \
+                     retried by the timer",
+                    e.code().as_str()
+                ));
+            }
+            Err(_) => {}
         }
     }
 

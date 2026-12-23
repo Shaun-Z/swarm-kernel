@@ -634,7 +634,7 @@ impl<S: FixtureStore> Harness<S> {
             return Err("fixture: a delivery has no message".into());
         }
 
-        let service = Service::new(
+        let service = Service::to_serve(
             store,
             clock.clone(),
             Arc::new(SeededRandom::new(next_seed())),
@@ -845,7 +845,7 @@ impl<S: FixtureStore> Harness<S> {
             )
             .map_err(|e| format!("purge grants: {e}"))?;
         }
-        let mut service = Service::new(
+        let mut service = Service::to_serve(
             store,
             clock.clone(),
             Arc::new(SeededRandom::new(next_seed())),

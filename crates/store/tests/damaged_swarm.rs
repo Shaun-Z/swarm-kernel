@@ -1825,6 +1825,32 @@ mod tests {
         h
     }
 
+    /// An item that is missing in the middle of a list, or has another number, is never
+    /// passed over: the list is refused instead of answered without it.
+    #[test]
+    fn a_gap_in_a_hand_back_is_no_shorter_list() {
+        let ask = |h: &mut H| {
+            let id: String = raw(h)
+                .query_row("SELECT handback_id FROM handbacks", [], |r| r.get(0))
+                .unwrap();
+            let p = json!({"swarm_id": BAD, "handback_id": id, "part": "deliveries"});
+            call(h, "operator", "swarm.handback.get", &p)
+        };
+        let listed = ok(&ask(&mut handed_back()));
+        assert!(listed["deliveries"].as_array().unwrap().len() > 2);
+        for sql in [
+            "DELETE FROM handback_items",
+            "UPDATE handback_items SET seq = 1000",
+        ] {
+            for seq in [0, 1] {
+                let mut h = handed_back();
+                let sql = format!("{sql} WHERE part = 'deliveries' AND seq = {seq}");
+                assert_eq!(raw(&h).execute(&sql, []).unwrap(), 1);
+                assert_eq!(ask(&mut h).code(), Some("corrupt_store"), "{sql}");
+            }
+        }
+    }
+
     #[test]
     fn no_stored_value_of_a_hand_back_reaches_another_swarm() {
         let tables = [
@@ -3011,10 +3037,19 @@ mod tests {
             let h = harness();
             h.clock.set_wall(WallMs(NOW - HOUR));
             // Both Swarms have one wait to correct.
-            h.faults.arm(point, 2);
+            h.faults.arm(point, 4);
             let mut h = h.restart().unwrap();
             let stretched = i64::try_from(NOW + 60_000).unwrap();
             assert!(wait_ends(&h).iter().all(|(_, end)| *end == stretched));
+            // One line for the failure, not one per pass.
+            let notes = h.service.take_notes();
+            assert!(
+                notes.len() == 1 && notes[0].contains("correction of waits"),
+                "{notes:?}"
+            );
+            h.tick().unwrap();
+            assert!(wait_ends(&h).iter().all(|(_, end)| *end == stretched));
+            assert_eq!(h.service.take_notes(), Vec::<String>::new());
             for swarm in [BAD, GOOD] {
                 let p = json!({"swarm_id": swarm});
                 ok(&call(&mut h, "operator", "swarm.status", &p));
@@ -3079,6 +3114,530 @@ mod tests {
             Err(last)
         });
         assert!(failed.is_empty(), "{}: {failed:#?}", failed.len());
+    }
+
+    // --------------------------------------------- DAMAGE-CONTAIN-2 part 2a
+
+    /// A kernel starts on a ledger with one broken value (SPEC §15.11, Lead #535).
+    mod start {
+        use super::*;
+        use swarm_kernel_core::traits::PrincipalStore;
+        use swarm_kernel_store::OpenError;
+        use swarm_kernel_testkit::fakes::Failpoints;
+
+        /// The tables that hold rows of a Swarm in the fixture.
+        pub(super) fn tables() -> Vec<(&'static str, &'static str)> {
+            let mut tables = TABLES.to_vec();
+            tables.extend([
+                ("policies", "swarm_id"),
+                ("swarms", "swarm_id"),
+                ("driver_attachments", "swarm_id"),
+                ("seqs", "swarm"),
+            ]);
+            tables
+        }
+
+        fn begin() -> H {
+            let h = harness();
+            copy(&raw(&h), "seqs");
+            driver_principal(&h);
+            h
+        }
+
+        /// What `quick_check` says about the ledger, as an offline command asks it.
+        pub(super) fn quick_check(h: &H) -> Vec<String> {
+            let db = raw(h);
+            db.execute_batch("PRAGMA ignore_check_constraints = OFF")
+                .unwrap();
+            let mut stmt = db.prepare("PRAGMA quick_check").unwrap();
+            let rows = stmt.query_map([], |r| r.get(0)).unwrap();
+            rows.map(Result::unwrap).collect()
+        }
+
+        /// Runs `sql` where `table` takes a NULL in every column, as after damage of the
+        /// file. The stored schema is the old one again afterwards. Whether a row changed.
+        pub(super) fn execute_loose(h: &H, table: &str, sql: &str) -> bool {
+            let set = |from: &str, to: &str| {
+                raw(h)
+                    .execute_batch(&format!(
+                        "PRAGMA writable_schema = ON;
+                         UPDATE sqlite_schema SET sql = replace(sql, '{from}', '{to}')
+                         WHERE type = 'table' AND name = '{table}';"
+                    ))
+                    .unwrap();
+            };
+            // `IS NOT NULL` inside a CHECK stays as it is.
+            set("IS NOT NULL", "IS NOT  NULL");
+            set("NOT NULL", "/*n n*/");
+            // A key of a STRICT table takes no NULL either way.
+            set(") STRICT", ") /*s*/");
+            let changed = raw(h).execute(sql, []).is_ok_and(|n| n > 0);
+            set(") /*s*/", ") STRICT");
+            set("/*n n*/", "NOT NULL");
+            set("IS NOT  NULL", "IS NOT NULL");
+            changed
+        }
+
+        /// The log lines of the check at start.
+        fn notes(h: &H) -> Result<Vec<String>, OpenError> {
+            let dir = h.service.store().dir().unwrap();
+            let faults = std::sync::Arc::new(Failpoints::new());
+            SqliteStore::open_to_serve(dir, faults).map(|mut s| s.take_start_notes())
+        }
+
+        pub(super) fn offline_refuses(h: &H) -> bool {
+            let dir = h.service.store().dir().unwrap();
+            let faults = std::sync::Arc::new(Failpoints::new());
+            matches!(SqliteStore::open(dir, faults), Err(OpenError::Corrupt))
+        }
+
+        pub(super) type Got = (
+            bool,
+            Vec<String>,
+            Vec<Vec<(String, String)>>,
+            Vec<String>,
+            Vec<String>,
+        );
+
+        /// What the healthy Swarm gets from a kernel that starts with the damage.
+        pub(super) fn healthy(h: H) -> Result<(Got, H), String> {
+            let mut h = h.restart()?;
+            let p = json!({"swarm_id": GOOD, "worker_generation": 2,
+                "binding_kinds": ["paseo"], "operation_id": "attach-again"});
+            let r = call(&mut h, "driver", "driver.attach", &p);
+            if r.code().is_some() {
+                return Err(format!("driver.attach {:?}", r.code()));
+            }
+            h.clock.advance(LATER);
+            let mut events = vec![sent(&h.tick()?, GOOD)];
+            let r = call(&mut h, "driver", "driver.lease", &json!({"max": 64}));
+            let r = r.ok().ok_or(format!("driver.lease {:?}", r.code()))?;
+            let all = r["leases"].as_array().unwrap().iter();
+            let ids = all.map(|l| l["delivery_id"].to_string());
+            let leases = ids.filter(|d| d.contains("_1A")).collect();
+            h.clock.advance(1_000);
+            events.push(sent(&h.tick()?, GOOD));
+            let clients = clients(&mut h, GOOD);
+            let served = h.service.is_served(&GOOD.parse().unwrap());
+            let mut state = state(&h, GOOD);
+            let random = ["seq=Integer(1)", "seq=Integer(6)", "seq=Integer(7)"];
+            state.retain(|r| !random.iter().any(|n| r.contains(n)));
+            Ok(((served, leases, events, clients, state), h))
+        }
+
+        /// One damage, a start, and the healthy Swarm as in `control`. `mark`: the start
+        /// itself has to find the damage and mark `BAD`, and offline commands refuse it.
+        fn check(h: H, mark: bool, control: &Got) -> Result<(), String> {
+            if mark {
+                let h2 = h.restart()?;
+                if h2.service.is_served(&BAD.parse().unwrap()) {
+                    return Err("not marked at start".into());
+                }
+                return compare(healthy(h2)?.0, control);
+            }
+            compare(healthy(h)?.0, control)
+        }
+
+        fn compare(got: Got, control: &Got) -> Result<(), String> {
+            if &got == control {
+                return Ok(());
+            }
+            let clients: Vec<_> = got.3.iter().filter(|c| !control.3.contains(c)).collect();
+            Err(format!(
+                "served {} leases {} events {} state {} clients {clients:?}",
+                got.0,
+                got.1 == control.1,
+                got.2 == control.2,
+                got.4 == control.4
+            ))
+        }
+
+        /// A column by whose words rows are selected without a `CHECK`.
+        const WORDS: [(&str, &str); 6] = [
+            ("deliveries", "state"),
+            ("lineage", "state"),
+            ("intents", "state"),
+            ("proposals", "state"),
+            ("swarm_authority", "authority"),
+            ("swarm_authority", "native_mode"),
+        ];
+
+        /// Part `n` of every value of the fixture's rows of `BAD`. The start marks `BAD`
+        /// for each one that the integrity check reports or that is an unknown word.
+        fn part(n: usize) {
+            let control = healthy(begin()).unwrap().0;
+            assert!(control.0 && !control.1.is_empty());
+            assert!(
+                control.3.iter().all(|c| c.ends_with(" None")),
+                "{control:?}"
+            );
+            let mut damages = every_damage(&begin(), &tables(), &VALUES);
+            let mut i = 0_usize;
+            damages.retain(|_| {
+                i = i.saturating_add(1);
+                i % PARTS == n
+            });
+            let marked = AtomicUsize::new(0);
+            let failed = sweep(&damages, |sql| {
+                let h = begin();
+                assert_eq!(raw(&h).execute(sql, []).unwrap(), 1);
+                let word = WORDS
+                    .iter()
+                    .any(|(t, c)| sql.starts_with(&format!("UPDATE {t} SET {c} = ")));
+                let broken = quick_check(&h) != ["ok"];
+                // The Swarm of the row itself cannot be read: see the test for those.
+                let nobody = ["swarm", "swarm_id", "window_id"]
+                    .iter()
+                    .any(|c| sql.contains(&format!(" SET {c} = ")));
+                let mark = (word || broken) && !nobody;
+                if mark {
+                    marked.fetch_add(1, Ordering::Relaxed);
+                }
+                if broken != offline_refuses(&h) {
+                    return Err(format!("{sql}: offline"));
+                }
+                check(h, mark, &control).map_err(|e| format!("{sql}: {e}"))
+            });
+            assert!(failed.is_empty(), "{}: {failed:#?}", failed.len());
+            assert!(marked.into_inner() > 10);
+        }
+
+        #[test]
+        fn a_start_beside_every_broken_value_0() {
+            part(0);
+        }
+
+        #[test]
+        fn a_start_beside_every_broken_value_1() {
+            part(1);
+        }
+
+        #[test]
+        fn a_start_beside_every_broken_value_2() {
+            part(2);
+        }
+
+        #[test]
+        fn a_start_beside_every_broken_value_3() {
+            part(3);
+        }
+
+        /// The same for a NULL where the schema allows none.
+        #[test]
+        fn a_start_beside_every_missing_value() {
+            let control = healthy(begin()).unwrap().0;
+            let h = begin();
+            let db = raw(&h);
+            let mut damages = Vec::new();
+            for (table, key) in tables() {
+                let whose = if key == "window_id" {
+                    id("win", BAD, 1)
+                } else {
+                    BAD.to_owned()
+                };
+                let sql = "SELECT name FROM pragma_table_info(?1) WHERE \"notnull\" AND name <> ?2";
+                let mut stmt = db.prepare(sql).unwrap();
+                let columns = stmt.query_map([table, key], |r| r.get(0)).unwrap();
+                for column in columns.map(Result::<String, _>::unwrap) {
+                    damages.push((
+                        table,
+                        format!("UPDATE {table} SET {column} = NULL WHERE {key} = '{whose}'"),
+                    ));
+                }
+            }
+            let taken = AtomicUsize::new(0);
+            let failed = sweep(&damages, |(table, sql)| {
+                let h = begin();
+                if !execute_loose(&h, table, sql) {
+                    return Ok(());
+                }
+                taken.fetch_add(1, Ordering::Relaxed);
+                assert!(quick_check(&h)[0].starts_with("NULL value in "), "{sql}");
+                assert!(offline_refuses(&h));
+                check(h, true, &control).map_err(|e| format!("{sql}: {e}"))
+            });
+            assert!(failed.is_empty(), "{}: {failed:#?}", failed.len());
+            let taken = taken.into_inner();
+            assert!(taken > 80, "{taken} of {}", damages.len());
+        }
+
+        fn refused(h: &H) -> bool {
+            matches!(notes(h), Err(OpenError::Corrupt))
+        }
+
+        /// Rows that belong to no Swarm: what rests on them stops, and one line says so.
+        #[test]
+        fn a_start_passes_over_rows_that_mark_no_swarm() {
+            let audit = "a stored audit row is damaged; it marks no swarm and is passed over";
+            let operation =
+                "a stored operation row is damaged; it marks no swarm and is passed over";
+            let phrase = "a stored passphrase row is damaged; it marks no swarm and is passed over";
+            let approval = "a stored approval row is damaged; it marks no swarm and is passed over";
+            let of = |p: &str, kind: &str| {
+                format!(
+                    "{p}: a stored {kind} row is damaged; what rests on it is refused until it is \
+                     repaired"
+                )
+            };
+            let grant = format!(
+                "INSERT INTO operator_grants (grant_id, principal_id, node_id, instance_id, kind,
+                     method, issued_at, expires_at)
+                 VALUES (x'01', '{OP}', 'n', 'i', NULL, 'm', 1, 2)"
+            );
+            let phc =
+                format!("INSERT INTO operator_passphrase VALUES ('{OP}', NULL, 'r', 1, 1, 1)");
+            for (table, sql, line) in [
+                (
+                    "audit",
+                    "INSERT INTO audit (at, kind, detail) VALUES (1, NULL, 'd')",
+                    audit,
+                ),
+                (
+                    "audit",
+                    &format!(
+                        "INSERT INTO audit (at, swarm, kind, detail) VALUES (1, '{BAD}', NULL, 'd')"
+                    ),
+                    audit,
+                ),
+                (
+                    "operations",
+                    "UPDATE operations SET result = NULL",
+                    operation,
+                ),
+                ("operator_passphrase", &phc, phrase),
+                ("operator_grants", &grant, approval),
+                (
+                    "principals",
+                    &format!("UPDATE principals SET kind = 'x' WHERE principal_id = '{DRV}'"),
+                    &of(DRV, "principal"),
+                ),
+                (
+                    "principals",
+                    &format!("UPDATE principals SET epoch = NULL WHERE principal_id = '{OP}'"),
+                    &of(OP, "principal"),
+                ),
+                (
+                    "grants",
+                    &format!("INSERT INTO grants VALUES ('{DRV}', NULL)"),
+                    &of(DRV, "grant"),
+                ),
+            ] {
+                let h = begin();
+                assert!(execute_loose(&h, table, sql), "{sql}");
+                assert!(offline_refuses(&h), "{sql}");
+                assert_eq!(notes(&h).unwrap(), [line], "{sql}");
+                let mut h = h.restart().unwrap();
+                h.tick().unwrap();
+                for swarm in [BAD, GOOD] {
+                    assert!(h.service.is_served(&swarm.parse().unwrap()), "{sql}");
+                }
+            }
+        }
+
+        /// An approval that names a readable Swarm marks it, as other rows do.
+        #[test]
+        fn a_broken_approval_of_a_swarm_marks_it() {
+            let h = begin();
+            let sql = format!(
+                "INSERT INTO operator_grants (grant_id, principal_id, node_id, instance_id, kind,
+                     method, swarm_id, issued_at, expires_at)
+                 VALUES (x'01', '{OP}', 'n', 'i', NULL, 'm', '{BAD}', 1, 2)"
+            );
+            assert!(execute_loose(&h, "operator_grants", &sql));
+            let h = h.restart().unwrap();
+            assert!(!h.service.is_served(&BAD.parse().unwrap()));
+            assert!(h.service.is_served(&GOOD.parse().unwrap()));
+        }
+
+        /// Nobody knows what rests on these: the kernel does not start.
+        #[test]
+        fn a_start_refuses_what_it_cannot_assign() {
+            for (table, sql) in [
+                (
+                    "counters",
+                    "INSERT INTO counters VALUES ('c', NULL)".to_owned(),
+                ),
+                ("meta", "INSERT INTO meta VALUES ('m', NULL)".to_owned()),
+                (
+                    "operator_attempts",
+                    "INSERT OR REPLACE INTO operator_attempts VALUES (2, 1, 1)".to_owned(),
+                ),
+                (
+                    "deliveries",
+                    format!(
+                        "UPDATE deliveries SET swarm = 'x', stranded = 7 WHERE swarm = '{BAD}'"
+                    ),
+                ),
+                (
+                    "deliveries",
+                    format!("UPDATE deliveries SET swarm = 'x', state = 'y' WHERE swarm = '{BAD}'"),
+                ),
+                // A window that is not there, and one that does not say whose it is.
+                (
+                    "shadow_attempts",
+                    "INSERT INTO shadow_attempts VALUES ('win_x', 'a', NULL, 1)".to_owned(),
+                ),
+                (
+                    "principals",
+                    format!(
+                        "UPDATE principals SET kind = 'x', principal_id = 'y' WHERE principal_id = '{DRV}'"
+                    ),
+                ),
+            ] {
+                let h = begin();
+                assert!(execute_loose(&h, table, &sql), "{sql}");
+                assert!(refused(&h), "{sql}");
+                assert!(h.restart().is_err(), "{sql}");
+            }
+        }
+
+        /// Every write of every Swarm adds an audit row, numbered after the last one. A
+        /// damaged number is passed over while enough numbers follow it, and stops the
+        /// start when they do not (Lead #548).
+        #[test]
+        fn a_start_refuses_when_audit_rows_have_no_numbers_left() {
+            let row = |id: i64| {
+                format!("INSERT INTO audit (id, at, kind, detail) VALUES ({id}, 1, 'k', 'd')")
+            };
+            let seq =
+                |n: &str| format!("UPDATE sqlite_sequence SET seq = {n} WHERE name = 'audit'");
+            let (safe, end) = ((1_i64 << 53) - 1, 1_i64 << 62);
+            let line =
+                "a stored audit row has a damaged number; new audit rows are numbered after it";
+            let noted: &[&str] = &[line];
+            for (sql, want) in [
+                (row(safe), Some(&[][..])),
+                (row(safe + 1), Some(noted)),
+                (row(end - 1), Some(noted)),
+                (row(end), None),
+                (row(i64::MAX), None),
+                (seq(&safe.to_string()), Some(&[][..])),
+                (seq(&(safe + 1).to_string()), Some(noted)),
+                (seq(&(end - 1).to_string()), Some(noted)),
+                (seq(&end.to_string()), None),
+                (seq("'x'"), None),
+            ] {
+                let h = begin();
+                assert_eq!(raw(&h).execute(&sql, []).unwrap(), 1, "{sql}");
+                let Some(want) = want else {
+                    let refused = notes(&h).unwrap_err();
+                    assert_eq!(refused, OpenError::AuditNumbers, "{sql}");
+                    assert!(refused.to_string().contains("audit"));
+                    assert!(h.restart().is_err(), "{sql}");
+                    continue;
+                };
+                assert_eq!(notes(&h).unwrap(), want, "{sql}");
+                // Every Swarm goes on, and its writes succeed.
+                let mut h = h.restart().unwrap();
+                h.tick().unwrap();
+                for swarm in [BAD, GOOD] {
+                    assert!(h.service.is_served(&swarm.parse().unwrap()), "{sql}");
+                    let p = json!({"swarm_id": swarm, "worker_generation": 2,
+                        "binding_kinds": ["paseo"], "operation_id": format!("again-{swarm}")});
+                    ok(&call(&mut h, "driver", "driver.attach", &p));
+                }
+            }
+        }
+
+        /// A broken value never hides damage of the file itself, not even behind more
+        /// findings than SQLite reports by itself.
+        #[test]
+        fn a_start_refuses_a_damaged_file_beside_broken_values() {
+            for damage in ["none", "tree", "free list"] {
+                let h = begin();
+                let db = raw(&h);
+                db.execute_batch(&format!(
+                    "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 300)
+                     INSERT INTO shadow_gaps (window_id, gap_id, source, reason, count, from_ms, to_ms)
+                       SELECT '{}', 'g' || i, 'x', 'r', 1, 1, 1 FROM n;",
+                    id("win", BAD, 1)
+                ))
+                .unwrap();
+                if damage == "tree" {
+                    // The root of an index now points at the page of a table.
+                    db.execute_batch(
+                        "PRAGMA writable_schema = ON;
+                         UPDATE sqlite_schema SET rootpage =
+                             (SELECT rootpage FROM sqlite_schema WHERE name = 'swarms')
+                         WHERE name = 'switch_manifest';",
+                    )
+                    .unwrap();
+                }
+                if damage == "free list" {
+                    // The file header counts one unused page more than there are. Every
+                    // table reads as before: only the check itself can say this.
+                    use std::os::unix::fs::FileExt;
+                    db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
+                        .unwrap();
+                    let path = h.service.store().dir().unwrap().join("ledger.sqlite3");
+                    let mut file = std::fs::OpenOptions::new();
+                    let file = file.read(true).write(true).open(path).unwrap();
+                    let mut count = [0; 4];
+                    file.read_exact_at(&mut count, 36).unwrap();
+                    let more = u32::from_be_bytes(count).checked_add(1).unwrap();
+                    file.write_all_at(&more.to_be_bytes(), 36).unwrap();
+                }
+                drop(db);
+                assert!(offline_refuses(&h), "{damage}");
+                assert_eq!(refused(&h), damage != "none", "{damage}");
+            }
+        }
+
+        /// A principal with a broken row cannot act, and neither can a credential that it
+        /// issued. What another principal issued goes on.
+        #[test]
+        fn a_broken_principal_stops_what_rests_on_it() {
+            for sql in [
+                format!("UPDATE principals SET kind = 'x' WHERE principal_id = '{DRV}'"),
+                format!("UPDATE principals SET operator = NULL WHERE principal_id = '{DRV}'"),
+                format!("UPDATE principals SET epoch = NULL WHERE principal_id = '{DRV}'"),
+                format!("UPDATE principals SET revoked = NULL WHERE principal_id = '{DRV}'"),
+            ] {
+                let h = begin();
+                assert!(execute_loose(&h, "principals", &sql), "{sql}");
+                let mut h = h.restart().unwrap();
+                let v04 = "0.4".parse().unwrap();
+                for (n, want) in [(3, None), (4, Some("unauthenticated"))] {
+                    let cred = id("cred", GOOD, n).parse().unwrap();
+                    let mut agent =
+                        Caller::session(cred, GOOD.parse().unwrap()).on(ConnectionId(9));
+                    agent.credential_epoch = Some(1);
+                    let r = h.call_at(&agent, v04, "session.info", &json!({}));
+                    assert_eq!(r.code(), want, "{sql} {n}");
+                }
+                let list = json!({"swarm_id": GOOD});
+                ok(&call(&mut h, "operator", "message.list", &list));
+                // A list of all refuses a row that it cannot read.
+                let unreadable = sql.contains("epoch") || sql.contains("revoked");
+                let list = h.service.store().principals();
+                assert_eq!(list.is_err(), unreadable, "{sql}");
+                let lease = call(&mut h, "driver", "driver.lease", &json!({"max": 1}));
+                // Which of the two depends on whether the row can be read at all.
+                let refused = [Some("unauthenticated"), Some("corrupt_store")];
+                assert!(refused.contains(&lease.code()), "{sql}: {:?}", lease.code());
+            }
+        }
+
+        /// A request that meets a broken record of itself is refused, not carried out
+        /// again.
+        #[test]
+        fn a_broken_operation_is_not_repeated() {
+            let mut h = begin();
+            let p = json!({"swarm_id": GOOD, "worker_generation": 5,
+                "binding_kinds": ["paseo"], "operation_id": "once"});
+            ok(&call(&mut h, "driver", "driver.attach", &p));
+            for column in ["result", "params_digest"] {
+                let sql =
+                    format!("UPDATE operations SET {column} = NULL WHERE operation_id = 'once'");
+                assert!(execute_loose(&h, "operations", &sql));
+            }
+            let mut h = h.restart().unwrap();
+            let before = state(&h, GOOD);
+            let r = call(&mut h, "driver", "driver.attach", &p);
+            assert_eq!(r.code(), Some("corrupt_store"));
+            assert_eq!(state(&h, GOOD), before);
+            assert!(h.service.is_served(&GOOD.parse().unwrap()));
+        }
     }
 
     /// Written by the verifier from SPEC §15.11 and Lead #495, #500 and #507.
@@ -4527,6 +5086,245 @@ mod tests {
     /// H1-5-VC3 (SPEC §15.11, Lead #541, #542): what `strangers` and `contained` leave out.
     /// Two `native` Swarms with an open comparison window each, whose people send every
     /// `shadow.*` method, and the login itself.
+    /// Starts beside damage in the tables that the fixture leaves empty: a drain, an
+    /// upgrade, a hand-back, launches and comparison windows (tests of the verifier).
+    mod start_worlds {
+        use super::native_and_login::{native, people};
+        use super::start::{Got, execute_loose, healthy, offline_refuses, quick_check};
+        use super::*;
+
+        /// The words by which a query selects rows, where no `CHECK` knows them.
+        const WORDS: [(&str, &str); 12] = [
+            ("deliveries", "state"),
+            ("lineage", "state"),
+            ("intents", "state"),
+            ("proposals", "state"),
+            ("swarm_authority", "authority"),
+            ("swarm_authority", "native_mode"),
+            ("swarm_transitions", "phase"),
+            ("shadow_observations", "fact"),
+            ("shadow_observations", "operation"),
+            ("shadow_observations", "stage"),
+            ("shadow_observations", "classification"),
+            ("handback_items", "part"),
+        ];
+        const KEYS: [&str; 5] = [
+            "swarm",
+            "swarm_id",
+            "window_id",
+            "transition_id",
+            "handback_id",
+        ];
+        /// These rows mark no Swarm: `a_start_passes_over_rows_that_mark_no_swarm`.
+        const OTHER: [&str; 2] = ["audit", "grants"];
+
+        /// The start sweeps of the fixture have these.
+        fn swept(table: &str) -> bool {
+            table != "swarm_authority" && super::start::tables().iter().any(|(t, _)| *t == table)
+        }
+
+        /// The tables with a row of `BAD`, each with the column that says so.
+        fn tables(h: &H) -> Vec<(String, &'static str)> {
+            let db = raw(h);
+            let sql = "SELECT name FROM sqlite_schema WHERE type = 'table'
+                 AND name NOT LIKE 'sqlite%' ORDER BY name";
+            let mut names = db.prepare(sql).unwrap();
+            let names = names.query_map([], |r| r.get(0)).unwrap();
+            let mut out = Vec::new();
+            for name in names.map(Result::<String, _>::unwrap) {
+                let has = "SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2";
+                let has = |k: &&&str| db.prepare(has).unwrap().exists([name.as_str(), k]).unwrap();
+                let Some(key) = KEYS.iter().find(has) else {
+                    continue;
+                };
+                let of = match *key {
+                    "window_id" => "SELECT window_id FROM shadow_windows WHERE swarm_id = ?1",
+                    "transition_id" => {
+                        "SELECT transition_id FROM swarm_transitions WHERE swarm_id = ?1"
+                    }
+                    "handback_id" => "SELECT handback_id FROM handbacks WHERE swarm_id = ?1",
+                    _ => "SELECT ?1",
+                };
+                let sql = format!("SELECT 1 FROM {name} WHERE {key} IN ({of})");
+                if !OTHER.contains(&name.as_str())
+                    && !swept(&name)
+                    && db.prepare(&sql).unwrap().exists([BAD]).unwrap()
+                {
+                    out.push((name, *key));
+                }
+            }
+            out
+        }
+
+        /// The healthy Swarm after a start beside `sqls`; `mark` when the start has to find
+        /// the damage, `nobody` when it cannot know whose the row is.
+        fn one<T: PartialEq>(
+            h: H,
+            sqls: &[&(String, String)],
+            nobody: bool,
+            word: bool,
+            control: &T,
+            ask: fn(H) -> Result<T, String>,
+            marked: &AtomicUsize,
+        ) -> Result<(), String> {
+            for (table, sql) in sqls {
+                if !execute_loose(&h, table, sql) {
+                    return Ok(());
+                }
+            }
+            let findings = quick_check(&h);
+            let broken = findings != ["ok"];
+            if broken != offline_refuses(&h) {
+                return Err("offline".into());
+            }
+            let h = match h.restart() {
+                Ok(h) => h,
+                Err(_) if nobody && (broken || word) => return Ok(()),
+                Err(e) => return Err(format!("not started: {e} {findings:?}")),
+            };
+            let served = h.service.is_served(&BAD.parse().unwrap());
+            if broken || word {
+                if nobody {
+                    return Err(format!("started: {findings:?}"));
+                }
+                if served {
+                    return Err(format!("not marked: {findings:?}"));
+                }
+                marked.fetch_add(1, Ordering::Relaxed);
+            }
+            if &ask(h)? != control {
+                return Err("the healthy Swarm notices".into());
+            }
+            Ok(())
+        }
+
+        fn everything<T: PartialEq + Sync + Send>(
+            begin: fn() -> H,
+            ask: fn(H) -> Result<T, String>,
+        ) {
+            let control = ask(begin().restart().unwrap()).unwrap();
+            let h = begin();
+            let tables = tables(&h);
+            println!("{tables:?}");
+            let mut damages: Vec<(String, String)> = Vec::new();
+            for (table, key) in &tables {
+                let mut values = VALUES.to_vec();
+                values.push("-1");
+                let all = every_damage(&h, &[(table.as_str(), key)], &values);
+                damages.extend(all.into_iter().map(|sql| (table.clone(), sql)));
+                // A NULL that the schema forbids, which `every_damage` leaves out.
+                let sql = "SELECT name FROM pragma_table_info(?1) WHERE \"notnull\"";
+                let db = raw(&h);
+                let mut columns = db.prepare(sql).unwrap();
+                let columns = columns.query_map([table], |r| r.get(0)).unwrap();
+                for c in columns.map(Result::<String, _>::unwrap) {
+                    let row = damages
+                        .iter()
+                        .rfind(|(t, _)| t == table)
+                        .and_then(|(_, sql)| sql.split_once(" WHERE "))
+                        .map(|(_, row)| row.to_owned());
+                    if let Some(row) = row {
+                        damages.push((
+                            table.clone(),
+                            format!("UPDATE {table} SET {c} = NULL WHERE {row}"),
+                        ));
+                    }
+                }
+            }
+            let set = |sql: &str| {
+                let c = sql.split(" SET ").nth(1).unwrap();
+                c.split(" = ").next().unwrap().to_owned()
+            };
+            let kind = |(table, sql): &(String, String)| {
+                let c = set(sql);
+                (
+                    KEYS.contains(&c.as_str()) && tables.iter().any(|(t, k)| t == table && *k == c),
+                    WORDS.contains(&(table.as_str(), c.as_str())) && !sql.contains("= NULL WHERE"),
+                )
+            };
+            // The first and the last row of each table. A row number of all Swarms is open
+            // until DAMAGE-CONTAIN step 2b (N1, Lead #547).
+            let row = |d: &(String, String)| d.1.split_once(" WHERE ").unwrap().1.to_owned();
+            let mut ends: std::collections::BTreeMap<String, [String; 2]> =
+                std::collections::BTreeMap::new();
+            for d in &damages {
+                let e = ends.entry(d.0.clone()).or_insert_with(|| [row(d), row(d)]);
+                e[1] = row(d);
+            }
+            damages.retain(|d| {
+                ends[&d.0].contains(&row(d)) && !d.1.contains("shadow_observations SET seq")
+            });
+            // Alone, and with the damage some places further: often in the same row.
+            let mut cases: Vec<Vec<&(String, String)>> = damages.iter().map(|d| vec![d]).collect();
+            let far = damages.iter().zip(damages.iter().skip(7)).step_by(3);
+            cases.extend(
+                far.filter(|(a, b)| !kind(a).0 && !kind(b).0)
+                    .map(|(a, b)| vec![a, b]),
+            );
+            let marked = AtomicUsize::new(0);
+            let failed = sweep(&cases, |sqls| {
+                let nobody = sqls.iter().any(|d| kind(d).0);
+                let word = sqls.iter().any(|d| kind(d).1);
+                one(begin(), sqls, nobody, word, &control, ask, &marked).map_err(|e| {
+                    format!("{:?}: {e}", sqls.iter().map(|d| &d.1).collect::<Vec<_>>())
+                })
+            });
+            println!("{} cases, {marked:?} marked", cases.len());
+            assert!(failed.is_empty(), "{}: {failed:#?}", failed.len());
+            assert!(marked.into_inner() > 40);
+        }
+
+        fn kernel(h: H) -> Result<Got, String> {
+            Ok(healthy(h)?.0)
+        }
+
+        fn windows(mut h: H) -> Result<Vec<String>, String> {
+            Ok(people(&mut h).0)
+        }
+
+        /// A part that no query asks for: the list went on with the next item and gave the
+        /// last one twice.
+        #[test]
+        fn a_hand_back_with_an_unknown_part_is_not_listed() {
+            let h = handed_back();
+            let sql = "UPDATE handback_items SET part = 'x' WHERE part = 'deliveries' AND seq = 1";
+            assert_eq!(raw(&h).execute(sql, []).unwrap(), 1);
+            let mut h = h.restart().unwrap();
+            let sql = "SELECT json_extract(CAST(result AS TEXT), '$.handback_id')
+                 FROM operations WHERE operation_id = 'op-commit'";
+            let id: String = raw(&h).query_row(sql, [], |r| r.get(0)).unwrap();
+            let p = json!({"swarm_id": BAD, "handback_id": id, "part": "deliveries"});
+            let r = call(&mut h, "operator", "swarm.handback.get", &p);
+            assert_eq!(r.code(), Some("corrupt_store"));
+            assert!(!h.service.is_served(&BAD.parse().unwrap()));
+        }
+
+        #[test]
+        fn beside_a_drain() {
+            everything(to_native, kernel);
+        }
+
+        #[test]
+        fn beside_an_upgrade() {
+            everything(to_kernel, kernel);
+        }
+
+        #[test]
+        fn beside_a_hand_back() {
+            everything(handed_back, kernel);
+        }
+
+        #[test]
+        fn beside_launches() {
+            everything(launched, kernel);
+        }
+
+        #[test]
+        fn beside_comparison_windows() {
+            everything(|| native(None), windows);
+        }
+    }
+
     mod native_and_login {
         use super::*;
 
@@ -4567,7 +5365,7 @@ mod tests {
         }
 
         /// Both Swarms are `native`, and each has one open window that has recorded something.
-        fn native(limits: Option<(u64, u64)>) -> H {
+        pub(super) fn native(limits: Option<(u64, u64)>) -> H {
             let h = harness();
             raw(&h)
                 .execute_batch(
@@ -4664,7 +5462,7 @@ mod tests {
 
         /// The people of `GOOD` send every `shadow.*` method, before and after a timer pass:
         /// their answers, and what a request logged.
-        fn people(h: &mut H) -> (Vec<String>, Vec<String>) {
+        pub(super) fn people(h: &mut H) -> (Vec<String>, Vec<String>) {
             let window = id("win", GOOD, 1);
             let of = json!({"swarm_id": GOOD, "window_id": window});
             let (mut answers, mut lines) = (Vec::new(), Vec::new());

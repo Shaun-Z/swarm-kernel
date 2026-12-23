@@ -43,6 +43,7 @@ mod lifecycle;
 mod operator;
 mod schema;
 mod shadow;
+mod start;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -277,6 +278,9 @@ pub enum OpenError {
     Corrupt,
     /// SQLite or the file system refused; no details are exposed.
     Unavailable,
+    /// The `audit` table has a row number after which no more can follow, so no write
+    /// would succeed ([`SqliteStore::open_to_serve`]).
+    AuditNumbers,
 }
 
 impl std::fmt::Display for OpenError {
@@ -292,6 +296,9 @@ impl std::fmt::Display for OpenError {
             ),
             OpenError::Corrupt => f.write_str("the database failed an integrity check"),
             OpenError::Unavailable => f.write_str("the database could not be opened"),
+            OpenError::AuditNumbers => f.write_str(
+                "a row number of the audit table is damaged: after it nothing more can be written",
+            ),
         }
     }
 }
@@ -331,6 +338,8 @@ pub struct SqliteStore {
     left_out: String,
     /// Whose request the reads serve ([`DamageStore::read_as`]).
     reader: Option<swarm_kernel_core::traits::Reader>,
+    /// Log lines of the check of a serving start.
+    start_notes: Vec<String>,
 }
 
 impl std::fmt::Debug for SqliteStore {
@@ -469,6 +478,24 @@ impl SqliteStore {
         faults: Arc<dyn FaultInjector>,
         migrate: bool,
     ) -> Result<Self, OpenError> {
+        let store = Self::unchecked(dir, faults, migrate)?;
+        store.integrity()?;
+        Ok(store)
+    }
+
+    /// As [`Self::open`], for a kernel that will serve: a broken value stops only what
+    /// rests on it (SPEC §15.11). See `start.rs`.
+    pub fn open_to_serve(dir: &Path, faults: Arc<dyn FaultInjector>) -> Result<Self, OpenError> {
+        let mut store = Self::unchecked(dir, faults, true)?;
+        store.check_to_serve()?;
+        Ok(store)
+    }
+
+    fn unchecked(
+        dir: &Path,
+        faults: Arc<dyn FaultInjector>,
+        migrate: bool,
+    ) -> Result<Self, OpenError> {
         check_directory(dir)?;
         let path = dir.join(DB_FILE);
         check_files(&path)?;
@@ -486,10 +513,10 @@ impl SqliteStore {
             damage: Default::default(),
             left_out: "[]".to_owned(),
             reader: None,
+            start_notes: Vec::new(),
         };
         store.configure()?;
         store.migrate(migrate)?;
-        store.integrity()?;
         Ok(store)
     }
 
@@ -526,6 +553,7 @@ impl SqliteStore {
             damage: Default::default(),
             left_out: "[]".to_owned(),
             reader: None,
+            start_notes: Vec::new(),
         };
         store
             .conn
