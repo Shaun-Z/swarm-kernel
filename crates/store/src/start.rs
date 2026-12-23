@@ -643,20 +643,32 @@ impl SqliteStore {
                 }
             }
         }
+        let mut attached: BTreeSet<(SwarmId, Option<String>)> = BTreeSet::new();
         let sql = "SELECT swarm_id, driver FROM driver_attachments NOT INDEXED";
         self.each(sql, |row| {
             let swarm = swarms.registered_at(row, 0).ok_or(OpenError::Corrupt)?;
-            // Revoking a driver deletes its attachments and its grants.
-            let sound = row.get::<_, String>(1).is_ok_and(|d| match known.get(&d) {
-                Some(Known::Live(PrincipalRef::Driver(_), _)) => has(&d).contains(&swarm),
-                Some(Known::Damaged) => true,
-                Some(Known::Live(..) | Known::Revoked) | None => false,
-            });
-            if !sound {
-                self.damaged(Some(swarm), "attachment");
-            }
+            attached.insert((swarm, row.get(1).ok()));
             Ok(())
-        })
+        })?;
+        for (swarm, driver) in &attached {
+            // Revoking a driver deletes its attachments and its grants.
+            let had = match driver.as_ref().and_then(|d| known.get(d).map(|k| (d, k))) {
+                Some((d, Known::Live(PrincipalRef::Driver(_), _))) => has(d),
+                Some((_, Known::Damaged)) => continue,
+                _ => &none,
+            };
+            if had.contains(swarm) {
+                continue;
+            }
+            self.damaged(Some(*swarm), "attachment");
+            // The row may have been of any Swarm that its driver has and is not attached to.
+            for other in had {
+                if !attached.contains(&(*other, driver.clone())) {
+                    self.damaged(Some(*other), "attachment");
+                }
+            }
+        }
+        Ok(())
     }
 
     /// The keys of `meta` and `counters`. A row under another key is a lost one: the

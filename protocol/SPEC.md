@@ -1659,7 +1659,7 @@ New limits (constants unless named in §8 as configurable): credentials 4 per se
   - A policy does not match its `policy_digest` (§7.1), or a pending proposal its `proposal_digest` (§14.6). `member.approve` compares the proposal again and gets `corrupt_store`.
   - A credential lasts longer than §15.3 allows, or a proposal longer than 24 hours. The deadline of an unsettled delivery, or its hard end (§14.15), is more than 7 days after its admission, the longest `expiry_minutes`.
   - The message counter of a Swarm and node is missing or stands below a number that it gave.
-  - An attachment (§15.4) names no driver principal that is stored, not revoked and has the Swarm.
+  - An attachment (§15.4) names no driver principal that is stored, not revoked and has the Swarm. The Swarms that this driver has and is not attached to are marked too, because the row may be of one of them.
   - A live driver or observer has a Swarm that its live operator does not have, or two live operators have the same Swarm (§12.2).
   - A principal is marked as revoked and still has a token, or is not marked and has none. It is damaged itself and marks no Swarm. `principal rotate` gives it no token, and revoking it again completes the revocation.
 

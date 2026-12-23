@@ -6556,6 +6556,18 @@ mod tests {
                     "{sql}"
                 );
             }
+            // The row moved to a Swarm that its driver does not have: nobody else says that
+            // the one it came from had a worker.
+            let h = two_operators();
+            raw(&h)
+                .execute_batch(&format!(
+                    "DELETE FROM driver_attachments WHERE swarm_id = '{GOOD}';
+                     DELETE FROM grants WHERE swarm_id = '{GOOD}' AND principal = '{DRV}';
+                     UPDATE driver_attachments SET swarm_id = '{GOOD}'"
+                ))
+                .unwrap();
+            let h = h.restart().unwrap();
+            assert!(!served(&h, BAD) && !served(&h, GOOD));
             // The mark of a revocation without the rest of it.
             let h = harness();
             change(&h, &format!("{revoked} WHERE principal_id = '{DRV}'"));
