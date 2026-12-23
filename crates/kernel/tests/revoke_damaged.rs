@@ -428,26 +428,17 @@ mod tests {
         assert_eq!(shown, 20, "{stderr}");
     }
 
-    /// The principal's own row: a damaged mark is no revocation yet, and a row that
-    /// cannot be changed stops the command with nothing written.
+    /// The principal's own row: whatever is wrong in it, it is revoked (ruling D7).
     #[test]
-    fn a_damaged_own_row_is_revoked_or_stops_it() {
-        let marked = home();
-        marked.damage(&format!(
-            "UPDATE principals SET revoked = -1 WHERE principal_id = '{DRV}'"
-        ));
-        let (ok, stderr) = marked.revoke(DRV);
-        assert!(ok, "{stderr}");
-        marked.check_revoked(&[DRV], "revoked = -1");
-
-        let stuck = home();
-        stuck.damage(&format!(
-            "UPDATE principals SET epoch = 9223372036854775807 WHERE principal_id = '{DRV}'"
-        ));
-        let before = stuck.count("SELECT COUNT(*) FROM audit");
-        let (ok, stderr) = stuck.revoke(DRV);
-        assert!(!ok && stderr.contains("corrupt_store"), "{stderr}");
-        stuck.check_revoked(&[], "epoch");
-        assert_eq!(stuck.count("SELECT COUNT(*) FROM audit"), before);
+    fn a_damaged_own_row_is_revoked() {
+        for set in ["revoked = -1", "epoch = 9223372036854775807"] {
+            let marked = home();
+            marked.damage(&format!(
+                "UPDATE principals SET {set} WHERE principal_id = '{DRV}'"
+            ));
+            let (ok, stderr) = marked.revoke(DRV);
+            assert!(ok, "{stderr}");
+            marked.check_revoked(&[DRV], set);
+        }
     }
 }

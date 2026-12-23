@@ -8,7 +8,9 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use serde_json::{Value, json};
-use swarm_kernel_core::traits::{FaultInjector, NoFaults, PrincipalRef, Revocation};
+use swarm_kernel_core::traits::{
+    DamageStore as _, FaultInjector, NoFaults, PrincipalRef, Revocation,
+};
 use swarm_kernel_server::auth::{self, AdminError};
 use swarm_kernel_server::{Config, Service};
 use swarm_kernel_store::{OpenError, SqliteStore};
@@ -20,6 +22,7 @@ use swarm_kernel::{operator, terminal};
 use swarm_kernel_core::error::KernelError;
 use swarm_kernel_core::ids::{NodeId, OperatorId};
 use swarm_kernel_core::traits::PrincipalStore;
+use swarm_kernel_proto::envelope::parse_params;
 
 const PROTOCOL_VERSIONS: [&str; 3] = ["0.1", "0.2", "0.3"];
 
@@ -71,8 +74,9 @@ fn run(inv: Invocation) -> Result<(), String> {
         Command::List => {
             let home = home::resolve(inv.home.as_deref())?;
             home::check_home(&home)?;
-            let (store, _lock) = open_store(&home)?;
-            let list = auth::list_principals(&store).map_err(admin)?;
+            let (store, _lock) = open_beside_damage(&home)?.map_err(opening)?;
+            store.take_damage();
+            let list = auth::list_principals(&store).map_err(|e| needed(&store, e))?;
             let items: Vec<Value> = list
                 .iter()
                 .map(|p| {
@@ -95,10 +99,13 @@ fn run(inv: Invocation) -> Result<(), String> {
             let home = home::resolve(inv.home.as_deref())?;
             home::check_home(&home)?;
             let id = parse_principal(&id)?;
-            let (store, _lock) = open_ledger(&home)?.map_err(|e| match e {
-                OpenError::Corrupt => not_revoked(&name(&id)),
-                e => opening(e),
-            })?;
+            let (store, _lock) =
+                open_ledger(&home, SqliteStore::open_to_revoke)?.map_err(|e| match e {
+                    OpenError::Corrupt | OpenError::OtherSchema | OpenError::DamagedUpgrade(_) => {
+                        not_revoked(&e, &name(&id))
+                    }
+                    e => opening(e),
+                })?;
             // Through the service, so every session a revoked driver owns ends in the
             // revocation's transaction (SPEC §15.4 "Revoking a driver principal").
             // While the kernel runs, its timer ends the attachments in memory.
@@ -299,7 +306,10 @@ fn run(inv: Invocation) -> Result<(), String> {
             home::ensure_dir(&home)?;
             home::check_home(&home)?;
             let id = parse_principal(&id)?;
-            let (mut store, _lock) = open_store(&home)?;
+            let (mut store, _lock) = open_beside_damage(&home)?.map_err(opening)?;
+            store.take_damage();
+            // Before a token file is written; the rotation reads the row again.
+            store.principal(&id).map_err(|e| needed(&store, e.into()))?;
             let token = auth::fresh_token(&os::OsRandom).map_err(admin)?;
             deliver(token_file.as_deref(), &id, &token, |t| {
                 auth::commit_rotation(&mut store, &id, t, os::now())
@@ -340,15 +350,32 @@ fn approve(
                 .and_then(|s| s.parse().ok())
         })
         .ok_or("kernel_not_running: no valid discovery file")?;
+    let (store, _lock) = open_beside_damage(home)?.map_err(opening)?;
+    let mut service = local_service(store);
+    let params = parse_params(request.method, request.params.clone())
+        .map_err(|e| format!("request file: params: {e}"))?;
+    let named = service.damaged_swarm_named(&params).map_err(|e| {
+        format!(
+            "{}: the record that the request names cannot be read",
+            e.code()
+        )
+    })?;
+    if let Some(swarm) = named {
+        return Err(format!(
+            "corrupt_store: records of {swarm} are damaged, so the kernel does not serve it and \
+             would refuse the approved request. Repair the ledger while the kernel is stopped"
+        ));
+    }
     let mut tty = terminal::open().map_err(|e| e.to_string())?;
-    let (mut store, _lock) = open_store(home)?;
+    let store = service.store_mut();
+    store.take_damage();
     let fresh = NodeId::generate(&os::OsRandom).map_err(|_| "the randomness source failed")?;
     let node = store
         .node_id(fresh)
         .map_err(|_| "cannot read the node identity")?;
     let kernel = operator::Kernel { node, instance };
-    let out = operator::approve(
-        &mut store,
+    let approved = operator::approve(
+        store,
         &mut tty,
         &os::OsRandom,
         &request,
@@ -357,8 +384,31 @@ fn approve(
         kernel,
         os::now(),
         &mut |path, body| home::write_receipt_file(path, body).map(drop),
-    )?;
+    );
+    let out = approved.map_err(|e| match damaged_rows(store) {
+        Some(tables) => format!("{e} ({tables})"),
+        None => e,
+    })?;
     emit(&out)
+}
+
+/// Names the tables of the damaged rows that a command met (SPEC §12.3).
+fn damaged_rows(store: &SqliteStore) -> Option<String> {
+    let tables = store.damaged_tables();
+    (!tables.is_empty()).then(|| {
+        format!(
+            "damaged row in the table {} of the ledger; repair it while the kernel is stopped",
+            tables.join(" or ")
+        )
+    })
+}
+
+/// The refusal of a command that could not read what it needs.
+fn needed(store: &SqliteStore, e: AdminError) -> String {
+    match damaged_rows(store) {
+        Some(tables) => format!("corrupt_store: {tables}"),
+        None => admin(e),
+    }
 }
 
 /// A service over `store` for `swarm receipt consume`: no transport and no listener;
@@ -627,8 +677,17 @@ fn parse_principal(text: &str) -> Result<PrincipalRef, String> {
 /// Opens the store for a `principal` command. Holding the lock allows migrating;
 /// while `serve` holds it an older schema is refused (SPEC §12.3).
 fn open_store(home: &Path) -> Result<(SqliteStore, Option<home::Lock>), String> {
-    open_ledger(home)?.map_err(opening)
+    open_ledger(home, SqliteStore::open_with)?.map_err(opening)
 }
+
+/// As [`open_store`], for the commands that take a ledger that a kernel would serve,
+/// whether or not one runs (SPEC §12.3 "Beside damage").
+fn open_beside_damage(home: &Path) -> Result<Opened, String> {
+    open_ledger(home, SqliteStore::open_beside_damage)
+}
+
+type Opened = Result<(SqliteStore, Option<home::Lock>), OpenError>;
+type Open = fn(&Path, Arc<dyn FaultInjector>, bool) -> Result<SqliteStore, OpenError>;
 
 fn opening(e: OpenError) -> String {
     match e {
@@ -639,25 +698,21 @@ fn opening(e: OpenError) -> String {
     }
 }
 
-#[allow(clippy::type_complexity)]
-fn open_ledger(
-    home: &Path,
-) -> Result<Result<(SqliteStore, Option<home::Lock>), OpenError>, String> {
+fn open_ledger(home: &Path, open: Open) -> Result<Opened, String> {
     let faults: Arc<dyn FaultInjector> = Arc::new(NoFaults);
     Ok(match home::lock(home, true)? {
-        LockState::Held(lock) => SqliteStore::open(home, faults).map(|s| (s, Some(lock))),
-        LockState::Busy => SqliteStore::open_with(home, faults, false).map(|s| (s, None)),
+        LockState::Held(lock) => open(home, faults, true).map(|s| (s, Some(lock))),
+        LockState::Busy => open(home, faults, false).map(|s| (s, None)),
     })
 }
 
-/// What `principal revoke` says about a ledger that fails its integrity check (SPEC §15.4).
-fn not_revoked(id: &str) -> String {
+/// What `principal revoke` says about a ledger that it cannot rely on (SPEC §15.4).
+fn not_revoked(e: &OpenError, id: &str) -> String {
     format!(
-        "{}. No record in it can be trusted, so {id} is not revoked and nothing was recorded. \
+        "{e}. No record in it can be trusted, so {id} is not revoked and nothing was recorded. \
          A kernel that is already running keeps serving this ledger: stop it to take the \
          access away at once. That stops every Swarm on it, and it may not start again until \
-         the ledger is repaired",
-        OpenError::Corrupt
+         the ledger is repaired"
     )
 }
 

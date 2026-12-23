@@ -352,6 +352,21 @@ impl SqliteStore {
         Ok(())
     }
 
+    /// What even a revocation needs: tables that can be read, and the schema of the
+    /// migrations, whose triggers would not undo it.
+    pub(crate) fn check_to_revoke(&self) -> Result<(), OpenError> {
+        self.check_schema()?;
+        self.broken_values().map(drop)
+    }
+
+    /// The tables of the damaged rows met since the last [`DamageStore::take_damage`], for
+    /// the message of a command.
+    pub fn damaged_tables(&self) -> Vec<&'static str> {
+        let met = self.damage.borrow();
+        let named = |t: &&Table| met.iter().any(|d| d.kind == t.kind);
+        TABLES.iter().filter(named).map(|t| t.name).collect()
+    }
+
     /// What the check of the start passed over without marking a Swarm: one line for
     /// each principal and each kind of row, never the content of a row.
     pub fn take_start_notes(&mut self) -> Vec<String> {

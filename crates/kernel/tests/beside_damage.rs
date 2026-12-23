@@ -1,8 +1,8 @@
 //! DAMAGE-CONTAIN-2c (Lead #420, #435, #438): the commands that take a Swarm back or take
 //! power away, beside damage. A damaged Swarm stops no `swarm downgrade`, `swarm downgrade
 //! prepare` or `swarm receipt consume` of another one; an operator that may not act runs
-//! none of them; and `principal revoke` says what a ledger that fails its integrity check
-//! means. The real binary, except where a passphrase is typed. Without Paseo.
+//! none of them; `principal revoke` says what a ledger that fails its integrity check means;
+//! and the commands about principals take every ledger that a kernel serves (ruling D7). The real binary, except where a passphrase is typed. Without Paseo.
 
 #![cfg(unix)]
 
@@ -180,7 +180,7 @@ mod tests {
     }
 
     /// The rule of every request (SPEC §12.2): an operator under another principal is no
-    /// operator, whatever else its row says.
+    /// operator, whatever else its row says. No kernel writes such a row.
     #[test]
     fn an_operator_that_may_not_act_downgrades_nothing() {
         let mut h = harness();
@@ -196,7 +196,7 @@ mod tests {
         set("'op_1123456789ABCDEFGHJKMNPQRS'");
         let refused = h.service.offline_check(&request().offline);
         assert!(
-            matches!(refused, Err(KernelError::Forbidden)),
+            matches!(refused, Err(KernelError::CorruptStore(_))),
             "{refused:?}"
         );
     }
@@ -204,7 +204,7 @@ mod tests {
     #[test]
     fn a_revocation_says_that_a_running_kernel_serves_on() {
         let home = Home::of(&harness());
-        home.sql("UPDATE principals SET operator = 'op_1123456789ABCDEFGHJKMNPQRS'");
+        home.sql(BROKEN_FILE);
         let state = || {
             let c = Connection::open(home.0.join("ledger.sqlite3")).unwrap();
             let sql = "SELECT (SELECT revoked FROM principals), (SELECT COUNT(*) FROM audit)";
@@ -227,5 +227,236 @@ mod tests {
         // The other commands say only that the check failed.
         let (done, _, err) = home.run(&["principal", "list"]);
         assert!(!done && !err.contains("revoked"), "{err}");
+    }
+
+    /// Two tables share their pages.
+    const BROKEN_FILE: &str = "PRAGMA writable_schema = ON;
+        UPDATE sqlite_schema SET rootpage =
+            (SELECT rootpage FROM sqlite_schema WHERE name = 'swarms')
+        WHERE name = 'switch_manifest'";
+    const DRV: &str = "drv_1123456789ABCDEFGHJKMNPQRS";
+
+    /// A home with a driver of the operator, and `sql` done to its ledger.
+    fn damaged(sql: &str) -> Home {
+        let home = Home::of(&harness());
+        home.sql(&format!(
+            "UPDATE principals SET token_hash = randomblob(32) WHERE token_hash IS NULL;
+             INSERT INTO principals (principal_id, kind, operator, epoch, token_hash, revoked)
+                 VALUES ('{DRV}', 'driver', '{OP}', 1, randomblob(32), 0);
+             INSERT INTO grants VALUES ('{DRV}', '{SWARM}');
+             INSERT OR REPLACE INTO counters VALUES ('admission_order', 1);
+             INSERT OR REPLACE INTO seqs SELECT swarm, node, max(seq) FROM deliveries
+                 GROUP BY swarm, node;
+             INSERT OR IGNORE INTO meta VALUES ('node_id', 'node_0123456789ABCDEFGHJKMNPQRS');
+             {sql};"
+        ));
+        home
+    }
+
+    /// The last line that a kernel wrote about damage, while it serves.
+    fn serving(home: &Home, during: impl FnOnce()) {
+        let mut kernel = Command::new(BIN)
+            .arg("--home")
+            .arg(&home.0)
+            .arg("serve")
+            .env("XDG_RUNTIME_DIR", &home.0)
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let start = std::time::Instant::now();
+        while !home.0.join("discovery.json").exists() {
+            assert!(kernel.try_wait().unwrap().is_none(), "it serves");
+            assert!(start.elapsed().as_secs() < 60, "it serves");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(during));
+        kernel.kill().unwrap();
+        kernel.wait().unwrap();
+        done.unwrap();
+    }
+
+    /// Damage of a Swarm, of another principal and of rows of nobody stops none of the
+    /// commands about principals, whether a kernel runs or not.
+    #[test]
+    fn a_damaged_row_elsewhere_stops_no_command_about_principals() {
+        for elsewhere in [
+            "UPDATE deliveries SET stranded = 7",
+            "UPDATE swarm_authority SET authority = 'x'",
+            "UPDATE policies SET policy = x'00'",
+            "INSERT INTO operations (principal, method, operation_id, params_digest, result, at)
+                 VALUES ('x', 'x', 'x', x'00', x'00', 1)",
+        ] {
+            let home = damaged(elsewhere);
+            let commands = || {
+                let (done, out, err) = home.run(&["principal", "list"]);
+                assert!(done && out.contains(DRV), "{elsewhere}: {err}");
+                let (done, _, err) = home.run(&["principal", "rotate", "--id", DRV]);
+                assert!(done, "{elsewhere}: {err}");
+            };
+            commands();
+            serving(&home, || {
+                commands();
+                let (done, _, err) = home.run(&["principal", "revoke", "--id", DRV]);
+                assert!(done, "{elsewhere}: {err}");
+            });
+        }
+    }
+
+    /// The row of the principal itself: it is revoked whatever else is wrong in it, and
+    /// nothing else is done with it. The refusal names the table.
+    #[test]
+    fn a_principal_is_revoked_whatever_else_its_row_says() {
+        for (n, set) in [
+            "kind = 'x'",
+            "kind = 'operator'",
+            "operator = 'x'",
+            "operator = NULL",
+            "epoch = -1",
+            "epoch = 9223372036854775807",
+            "token_hash = x'00'",
+            "token_hash = NULL",
+            "revoked = 7",
+            "revoked = 1",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let home = damaged(&format!(
+                "UPDATE principals SET {set} WHERE principal_id = '{DRV}'"
+            ));
+            let file = home.0.join("token");
+            for command in [
+                &["principal", "list"][..],
+                &["principal", "rotate", "--id", DRV],
+                &[
+                    "principal",
+                    "rotate",
+                    "--id",
+                    DRV,
+                    "--token-file",
+                    file.to_str().unwrap(),
+                ],
+            ] {
+                let (done, out, err) = home.run(command);
+                assert!(!done && out.is_empty(), "{set}: {out}");
+                assert!(err.contains("corrupt_store"), "{set}: {err}");
+                assert!(err.contains("table principals"), "{set}: {err}");
+                assert!(!file.exists(), "{set}");
+            }
+            let revoke = || {
+                let (done, _, err) = home.run(&["principal", "revoke", "--id", DRV]);
+                assert!(done, "{set}: {err}");
+            };
+            // Both ways, half of the cases each.
+            if n % 2 == 0 {
+                revoke();
+            } else {
+                serving(&home, revoke);
+            }
+            let c = Connection::open(home.0.join("ledger.sqlite3")).unwrap();
+            let sql = "SELECT count(*) FROM principals WHERE principal_id = ?1 AND revoked = 1
+                         AND token_hash IS NULL AND epoch BETWEEN 1 AND 9007199254740991";
+            let gone: i64 = c.query_row(sql, [DRV], |r| r.get(0)).unwrap();
+            assert_eq!(gone, 1, "{set}");
+            let sql = "SELECT count(*) FROM grants WHERE principal = ?1";
+            let left: i64 = c.query_row(sql, [DRV], |r| r.get(0)).unwrap();
+            assert_eq!(left, 0, "{set}");
+        }
+    }
+
+    /// A child whose ID cannot be read stops the revocation of its operator no more than
+    /// any other damage, and loses its token with it.
+    #[test]
+    fn an_operator_is_revoked_with_a_child_that_cannot_be_named() {
+        let home = damaged(&format!(
+            "UPDATE principals SET principal_id = 'drv_x' WHERE principal_id = '{DRV}'"
+        ));
+        let (done, _, err) = home.run(&["principal", "revoke", "--id", OP]);
+        assert!(done, "{err}");
+        let c = Connection::open(home.0.join("ledger.sqlite3")).unwrap();
+        let sql = "SELECT count(*) FROM principals WHERE revoked = 0 OR token_hash IS NOT NULL";
+        let live: i64 = c.query_row(sql, [], |r| r.get(0)).unwrap();
+        assert_eq!(live, 0);
+    }
+
+    /// The list says who has which Swarm, so it needs every grant. A rotation needs none.
+    #[test]
+    fn a_damaged_grant_stops_the_list_only() {
+        let home = damaged(&format!(
+            "UPDATE grants SET swarm_id = 'x' WHERE principal = '{DRV}'"
+        ));
+        let (done, _, err) = home.run(&["principal", "list"]);
+        assert!(!done && err.contains("table grants"), "{err}");
+        let (done, _, err) = home.run(&["principal", "rotate", "--id", DRV]);
+        assert!(done, "{err}");
+    }
+
+    /// The kernel would refuse the approved request, so nobody is asked for a passphrase,
+    /// whether the request names the Swarm itself or through an intent.
+    #[test]
+    fn nothing_is_approved_for_a_damaged_swarm() {
+        const INTENT: &str = "int_0123456789ABCDEFGHJKMNPQRS";
+        let intent = |kind: &str| {
+            format!(
+                "INSERT INTO intents (intent_id, swarm_id, seq, kind, member_id, generation,
+                     origin, launch_digest, prompt_digest, depends_on, replay_key, state,
+                     lease_epoch, outcome_unknown, issued_at, expires_at, exempt, binding_kind)
+                 VALUES ('{INTENT}', '{SWARM}', 1, '{kind}', 'lead', 1, 'apply', zeroblob(32),
+                     zeroblob(32), '', 'k', 'pending', 0, 0, 1, 2, 0, 'paseo')"
+            )
+        };
+        let authority = "UPDATE swarm_authority SET authority = 'x'";
+        let resolve = json!({"operation_id": "o1", "intent_id": INTENT, "action": "abandon"});
+        let begin = json!({"swarm_id": SWARM, "operation_id": "o1", "member_id": "lead",
+            "expected_session": null});
+        for (sql, method, params, refused) in [
+            (
+                format!("{authority}; {}", intent("create")),
+                "intent.resolve",
+                &resolve,
+                true,
+            ),
+            (intent("x"), "intent.resolve", &resolve, true),
+            (authority.to_owned(), "session.open", &begin, true),
+            (intent("create"), "intent.resolve", &resolve, false),
+        ] {
+            let home = damaged(&sql);
+            let file = home.0.join("request.json");
+            let body = json!({"format": 1, "operator": OP, "kind": "operation",
+                "method": method, "params": params});
+            std::fs::write(&file, body.to_string()).unwrap();
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+            let receipt = home.0.join("receipt.json");
+            serving(&home, || {
+                let (done, _, err) = home.run(&[
+                    "operator",
+                    "approve",
+                    "--request",
+                    file.to_str().unwrap(),
+                    "--receipt",
+                    receipt.to_str().unwrap(),
+                ]);
+                // Without a terminal even a sound one goes no further than the passphrase.
+                assert!(!done);
+                assert_eq!(err.contains("corrupt_store"), refused, "{sql}: {err}");
+                assert_eq!(err.contains(SWARM), sql.contains(authority), "{sql}: {err}");
+            });
+            assert!(!receipt.exists());
+        }
+    }
+
+    /// What no kernel serves, these commands refuse as well.
+    #[test]
+    fn a_ledger_that_no_kernel_serves_is_refused() {
+        for sql in [BROKEN_FILE, "DROP INDEX lineage_live"] {
+            let home = damaged(sql);
+            for command in [
+                &["principal", "list"][..],
+                &["principal", "rotate", "--id", DRV],
+                &["principal", "revoke", "--id", DRV],
+            ] {
+                assert!(!home.run(command).0, "{sql} {command:?}");
+            }
+        }
     }
 }

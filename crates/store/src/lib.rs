@@ -508,6 +508,44 @@ impl SqliteStore {
         Ok(store)
     }
 
+    /// For an operator's command that a broken value elsewhere must not stop: it takes
+    /// every ledger that a kernel would serve, and the damage it found is recorded as by
+    /// [`Self::open_to_serve`]. A kernel may run beside it, so the whole check reads one
+    /// commit. `migrate` as for [`Self::open_with`].
+    pub fn open_beside_damage(
+        dir: &Path,
+        faults: Arc<dyn FaultInjector>,
+        migrate: bool,
+    ) -> Result<Self, OpenError> {
+        Self::unchecked(dir, faults, migrate)?.checked(Self::check_to_serve)
+    }
+
+    /// As [`Self::open_beside_damage`], for a revocation, which must work wherever it can:
+    /// a kernel that runs may still serve a ledger that none would start with. No broken
+    /// value stops it, only a broken file or another schema (SPEC §15.4).
+    pub fn open_to_revoke(
+        dir: &Path,
+        faults: Arc<dyn FaultInjector>,
+        migrate: bool,
+    ) -> Result<Self, OpenError> {
+        Self::unchecked(dir, faults, migrate)?.checked(|s| s.check_to_revoke())
+    }
+
+    /// Runs `check` on one commit.
+    fn checked(
+        mut self,
+        check: impl FnOnce(&mut Self) -> Result<(), OpenError>,
+    ) -> Result<Self, OpenError> {
+        let run = |sql, store: &Self| {
+            let done = store.conn.execute_batch(sql);
+            done.map_err(|e| OpenError::from(sql_err(&e)))
+        };
+        run("BEGIN", &self)?;
+        check(&mut self)?;
+        run("COMMIT", &self)?;
+        Ok(self)
+    }
+
     fn unchecked(
         dir: &Path,
         faults: Arc<dyn FaultInjector>,
@@ -2049,7 +2087,7 @@ fn principals_left(tx: &Connection, revocation: &mut Revocation) -> Result<(), S
         .prepare(
             "SELECT p.principal_id, p.operator,
                EXISTS (SELECT 1 FROM principals o WHERE o.principal_id = p.operator)
-             FROM principals p WHERE p.revoked <> 1 ORDER BY p.principal_id",
+             FROM principals p WHERE p.revoked IS NOT 1 ORDER BY p.principal_id",
         )
         .map_err(|e| sql_err(&e))?;
     let mut rows = stmt.query([]).map_err(|e| sql_err(&e))?;
@@ -2787,12 +2825,19 @@ fn parse_principal(text: &str) -> Result<PrincipalRef, StoreError> {
     }
 }
 
-const PRINCIPAL_COLUMNS: &str = "principal_id, operator, epoch, token_hash, revoked";
+const PRINCIPAL_COLUMNS: &str = "principal_id, operator, epoch, token_hash, revoked, kind";
 
-type PrincipalRow = (String, Option<String>, i64, Option<Vec<u8>>, bool);
+type PrincipalRow = (String, Option<String>, i64, Option<Vec<u8>>, bool, String);
 
 fn principal_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<PrincipalRow> {
-    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+    Ok((
+        r.get(0)?,
+        r.get(1)?,
+        r.get(2)?,
+        r.get(3)?,
+        r.get(4)?,
+        r.get(5)?,
+    ))
 }
 
 /// A principal and whether one of its grants could not be read. Such a grant names no
@@ -2805,7 +2850,7 @@ struct FoundPrincipal {
 }
 
 fn principal_from(c: &Connection, row: PrincipalRow) -> Result<FoundPrincipal, StoreError> {
-    let (id, operator, epoch, hash, revoked) = row;
+    let (id, operator, epoch, hash, revoked, kind) = row;
     let mut stmt = c
         .prepare("SELECT swarm_id FROM grants WHERE principal = ?1")
         .map_err(|e| sql_err(&e))?;
@@ -2832,8 +2877,12 @@ fn principal_from(c: &Connection, row: PrincipalRow) -> Result<FoundPrincipal, S
             .transpose()?,
         revoked,
     };
-    // A revocation takes the token hash away, and nothing else does.
-    if record.revoked == record.token_hash.is_some() {
+    // The ID says the kind, and only an operator is under nobody. A revocation takes the
+    // token hash away, and nothing else does.
+    if kind != record.id.kind()
+        || matches!(record.id, PrincipalRef::Operator(_)) != record.operator.is_none()
+        || record.revoked == record.token_hash.is_some()
+    {
         return Err(corrupt());
     }
     Ok(FoundPrincipal {
@@ -3021,7 +3070,7 @@ impl PrincipalStore for SqliteStore {
     }
 
     fn principals(&self) -> Result<Vec<PrincipalRecord>, StoreError> {
-        self.read(Of::Nobody("principal"), |c| {
+        let found: Vec<FoundPrincipal> = self.read(Of::Nobody("principal"), |c| {
             let mut stmt = c
                 .prepare(&format!(
                     "SELECT {PRINCIPAL_COLUMNS} FROM principals ORDER BY rowid"
@@ -3032,14 +3081,14 @@ impl PrincipalStore for SqliteStore {
                 .map_err(|e| sql_err(&e))?
                 .collect::<Result<_, _>>()
                 .map_err(|e| sql_err(&e))?;
-            rows.into_iter()
-                .map(|r| match principal_from(c, r)? {
-                    // The list answers who holds a Swarm (SPEC §12.5, §12.6).
-                    p if p.unreadable_grant => Err(corrupt()),
-                    p => Ok(p.record),
-                })
-                .collect()
-        })
+            rows.into_iter().map(|r| principal_from(c, r)).collect()
+        })?;
+        // The list answers who holds a Swarm (SPEC §12.5, §12.6).
+        if found.iter().any(|p| p.unreadable_grant) {
+            self.damaged(None, "grant");
+            return Err(corrupt());
+        }
+        Ok(found.into_iter().map(|p| p.record).collect())
     }
 
     fn create_principal(
@@ -3135,87 +3184,101 @@ impl PrincipalStore for SqliteStore {
         at: WallMs,
         endings: &[swarm_kernel_core::lineage::LifecycleWrite],
     ) -> Result<Option<Revocation>, StoreError> {
-        self.write(points::PRINCIPAL, points::PRINCIPAL_COMMIT, Of::Nobody("principal, session or credential"), |tx, faults| {
-            let mut targets: Vec<String> = {
-                let mut stmt = tx
-                    .prepare("SELECT principal_id FROM principals WHERE principal_id = ?1 OR operator = ?1")
-                    .map_err(|e| sql_err(&e))?;
-                stmt.query_map([principal(id)], |r| r.get(0))
-                    .map_err(|e| sql_err(&e))?
-                    .collect::<Result<_, _>>()
-                    .map_err(|e| sql_err(&e))?
-            };
-            if !targets.contains(&principal(id)) {
-                return Ok(None);
-            }
-            let mut revocation = orphaned_by(tx, id)?;
-            targets.sort();
-            let revoked = targets
-                .iter()
-                .map(|t| parse_principal(t))
-                .collect::<Result<Vec<_>, _>>()?;
-            let drivers: Vec<_> = revoked
-                .iter()
-                .filter_map(|p| match p {
-                    PrincipalRef::Driver(d) => Some(*d),
-                    _ => None,
-                })
-                .collect();
-            for target in &targets {
-                // Revoking a revoked principal changes nothing (SPEC §12.2).
-                let changed = tx
-                    .execute(
-                        "UPDATE principals SET epoch = epoch + 1, revoked = 1, token_hash = NULL
-                         WHERE principal_id = ?1 AND (revoked <> 1 OR token_hash IS NOT NULL)",
-                        [target],
+        self.write(
+            points::PRINCIPAL,
+            points::PRINCIPAL_COMMIT,
+            Of::Nobody("principal, session or credential"),
+            |tx, faults| {
+                // By row: neither a damaged ID nor an index that lost a row hides one.
+                let targets: Vec<(i64, Option<PrincipalRef>)> = {
+                    let mut stmt = tx
+                        .prepare(
+                            "SELECT rowid, principal_id FROM principals NOT INDEXED
+                         WHERE principal_id = ?1 OR operator = ?1 ORDER BY principal_id",
+                        )
+                        .map_err(|e| sql_err(&e))?;
+                    stmt.query_map([principal(id)], |r| Ok((r.get(0)?, stored_principal(r, 1))))
+                        .map_err(|e| sql_err(&e))?
+                        .collect::<Result<_, _>>()
+                        .map_err(|e| sql_err(&e))?
+                };
+                let revoked: Vec<PrincipalRef> = targets.iter().filter_map(|t| t.1).collect();
+                if !revoked.contains(id) {
+                    return Ok(None);
+                }
+                let mut revocation = orphaned_by(tx, id)?;
+                let drivers: Vec<_> = revoked
+                    .iter()
+                    .filter_map(|p| match p {
+                        PrincipalRef::Driver(d) => Some(*d),
+                        _ => None,
+                    })
+                    .collect();
+                for (row, target) in &targets {
+                    // Revoking a revoked principal changes nothing (SPEC §12.2).
+                    let changed = tx
+                        .execute(
+                            // A damaged epoch stops no revocation. It becomes the largest number:
+                            // no connection of this principal can have a later one.
+                            "UPDATE principals SET revoked = 1, token_hash = NULL,
+                             epoch = CASE WHEN epoch BETWEEN 0 AND ?2 - 1 THEN epoch + 1
+                                          ELSE ?2 END
+                         WHERE rowid = ?1 AND (revoked IS NOT 1 OR token_hash IS NOT NULL)",
+                            params![row, int(codec::MAX_NUMBER)?],
+                        )
+                        .map_err(|e| sql_err(&e))?;
+                    if changed == 0 {
+                        continue;
+                    }
+                    // A row whose ID cannot be read has no scopes and no passphrase: both are
+                    // found by the ID.
+                    let Some(target) = target else {
+                        continue;
+                    };
+                    let text = principal(target);
+                    tx.execute(
+                        "DELETE FROM grants NOT INDEXED WHERE principal = ?1",
+                        [&text],
                     )
-                    // Only a damaged epoch breaks a constraint here: not a conflict
-                    // that another try could settle.
-                    .map_err(|e| match sql_err(&e) {
-                        StoreError::Conflict => StoreError::corrupt(),
-                        e => e,
-                    })?;
-                if changed == 0 {
-                    continue;
-                }
-                tx.execute("DELETE FROM grants WHERE principal = ?1", [target])
                     .map_err(|e| sql_err(&e))?;
-                operator::forget_operator(tx, target)?;
-                principal_audit(tx, "principal.revoked", &parse_principal(target)?, at)?;
-            }
-            // SPEC §15.4 "Revoking a driver principal": its attachment records go (which
-            // frees their slots, Lead #160), and every session it owns ends, in this
-            // transaction. A revoked principal never attaches again, so its
-            // `attach_epoch` counter is not needed any more.
-            for d in &drivers {
-                tx.execute(
-                    "DELETE FROM driver_attachments WHERE driver = ?1",
-                    [d.to_string()],
-                )
-                .map_err(|e| sql_err(&e))?;
-            }
-            faults.check(points::REVOKE_AFTER_ATTACHMENTS)?;
-            for w in endings {
-                if commit_ending(tx, faults, w)? {
-                    revocation.unsettled.push(w.swarm);
+                    operator::forget_operator(tx, &text)?;
+                    principal_audit(tx, "principal.revoked", target, at)?;
                 }
-            }
-            let operator = match id {
-                PrincipalRef::Operator(o) => Some(SessionOwner::Operator(*o)),
-                _ => None,
-            };
-            let owners = drivers.iter().map(|d| SessionOwner::Driver(*d));
-            for owner in owners.chain(operator) {
-                end_damaged_sessions(tx, &owner, at, &mut revocation)?;
-            }
-            revocation.unsettled.sort();
-            revocation.unsettled.dedup();
-            // The credentials the targets issued, and those of the sessions that ended.
-            let mut swarms: std::collections::BTreeSet<SwarmId> = endings.iter().map(|w| w.swarm).collect();
-            swarms.extend(&revocation.unsettled);
-            credential::settle_revoked_in(tx, &revoked, &swarms, at)?;
-            Ok(Some(revocation))
-        })
+                // SPEC §15.4 "Revoking a driver principal": its attachment records go (which
+                // frees their slots, Lead #160), and every session it owns ends, in this
+                // transaction. A revoked principal never attaches again, so its
+                // `attach_epoch` counter is not needed any more.
+                for d in &drivers {
+                    tx.execute(
+                        "DELETE FROM driver_attachments NOT INDEXED WHERE driver = ?1",
+                        [d.to_string()],
+                    )
+                    .map_err(|e| sql_err(&e))?;
+                }
+                faults.check(points::REVOKE_AFTER_ATTACHMENTS)?;
+                for w in endings {
+                    if commit_ending(tx, faults, w)? {
+                        revocation.unsettled.push(w.swarm);
+                    }
+                }
+                let operator = match id {
+                    PrincipalRef::Operator(o) => Some(SessionOwner::Operator(*o)),
+                    _ => None,
+                };
+                let owners = drivers.iter().map(|d| SessionOwner::Driver(*d));
+                for owner in owners.chain(operator) {
+                    end_damaged_sessions(tx, &owner, at, &mut revocation)?;
+                }
+                revocation.unsettled.sort();
+                revocation.unsettled.dedup();
+                // The credentials the targets issued, and those of the sessions that ended.
+                let mut swarms: std::collections::BTreeSet<SwarmId> =
+                    endings.iter().map(|w| w.swarm).collect();
+                swarms.extend(&revocation.unsettled);
+                credential::settle_revoked_in(tx, &revoked, &swarms, at)?;
+                Ok(Some(revocation))
+            },
+        )
     }
 
     fn drivers_revoked_with(
@@ -3225,15 +3288,16 @@ impl PrincipalStore for SqliteStore {
         self.read(Of::Nobody("principal"), |c| {
             let mut stmt = c
                 .prepare(
-                    "SELECT principal_id FROM principals WHERE principal_id = ?1 OR operator = ?1",
+                    "SELECT principal_id FROM principals NOT INDEXED
+                     WHERE principal_id = ?1 OR operator = ?1",
                 )
                 .map_err(|e| sql_err(&e))?;
             let rows = stmt
-                .query_map([principal(id)], |r| r.get::<_, String>(0))
+                .query_map([principal(id)], |r| Ok(stored_principal(r, 0)))
                 .map_err(|e| sql_err(&e))?;
             let mut drivers = Vec::new();
             for row in rows {
-                if let PrincipalRef::Driver(d) = parse_principal(&row.map_err(|e| sql_err(&e))?)? {
+                if let Some(PrincipalRef::Driver(d)) = row.map_err(|e| sql_err(&e))? {
                     drivers.push(d);
                 }
             }

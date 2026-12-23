@@ -506,6 +506,13 @@ impl<S: Store> Service<S> {
 
     // ------------------------------------------------------------ timer
 
+    /// Marks the Swarms with damage that the check of the ledger at its opening found, and
+    /// checks what only this crate can. It writes nothing.
+    pub fn check_ledger(&mut self) {
+        self.contain_damage();
+        self.check_proposals();
+    }
+
     /// What a kernel does once before it serves its first request, for no caller. It is
     /// not part of [`Service::new`], because the offline commands open the ledger
     /// read-only. Damage it meets marks its Swarm; nothing here stops the start.
@@ -518,8 +525,7 @@ impl<S: Store> Service<S> {
         }
         // First what the check of the ledger found: whatever fails below, no damaged Swarm
         // is served.
-        self.contain_damage();
-        self.check_proposals();
+        self.check_ledger();
         let now = self.now();
         self.correct_waits(now);
     }

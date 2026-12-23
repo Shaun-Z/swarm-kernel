@@ -46,27 +46,40 @@ impl<S: Store> Service<S> {
         caller: &Caller,
         params: &Params,
     ) -> Result<Option<(SwarmId, AuthorityRecord)>, KernelError> {
-        let swarm = match params.named() {
-            Named::Swarm(s) => s,
-            Named::Window(w) => match self.store.shadow_window(&w)? {
-                Some(window) => window.swarm,
-                None => return Ok(None),
-            },
-            // `intent.resolve` names its Swarm through the intent (§12.4: gated on
-            // `kernel` and managed `native` Swarms).
-            Named::None => match params {
-                Params::IntentResolve(p) => match self.store.intent(&p.intent_id.0)? {
-                    Some(intent) => intent.swarm,
-                    None => return Ok(None),
-                },
-                _ => return Ok(None),
-            },
+        let Some(swarm) = self.swarm_named(params)? else {
+            return Ok(None);
         };
         match self.in_scope(caller, &swarm) {
             Ok(()) => Ok(Some((swarm, self.authority_of(&swarm)?))),
             Err(KernelError::NotFound) => Ok(None),
             Err(e) => Err(e),
         }
+    }
+
+    /// The Swarm that a gated request names, itself or through a record of the Swarm.
+    fn swarm_named(&self, params: &Params) -> Result<Option<SwarmId>, KernelError> {
+        Ok(match params.named() {
+            Named::Swarm(s) => Some(s),
+            Named::Window(w) => self.store.shadow_window(&w)?.map(|w| w.swarm),
+            // `intent.resolve` names its Swarm through the intent (§12.4: gated on
+            // `kernel` and managed `native` Swarms).
+            Named::None => match params {
+                Params::IntentResolve(p) => {
+                    let intent = self.store.intent(&p.intent_id.0)?;
+                    intent.map(|i| i.swarm)
+                }
+                _ => None,
+            },
+        })
+    }
+
+    /// The damaged Swarm that a gated request names, for `operator approve`: a kernel
+    /// refuses the request, so it is not approved either (SPEC §12.4).
+    pub fn damaged_swarm_named(&mut self, params: &Params) -> Result<Option<SwarmId>, KernelError> {
+        self.check_ledger();
+        let named = self.swarm_named(params);
+        self.contain_damage();
+        Ok(named?.filter(|s| self.is_damaged(s)))
     }
 
     /// SPEC §12.4 "When a request needs a grant". Sets `self.auth` for the
