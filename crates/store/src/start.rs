@@ -1069,20 +1069,28 @@ impl SqliteStore {
         // `json_valid` before `json_extract`, which fails on what is no JSON. An answer that
         // does not read, or of a spawn that was only proposed, says nothing about a member.
         // Both texts have no spaces and sorted keys.
-        let sql = "SELECT json_extract(answer, '$.intent_id'),
-                          json_extract(answer, '$.member.member_id'),
-                          json_extract(answer, '$.member.generation'),
-                          json_extract(answer, '$.member.parent_member_id'),
-                          json_extract(answer, '$.member.provider'),
-                          json_extract(answer, '$.member.grants'),
-                          json_extract(answer, '$.member.depth'),
-                          json_extract(answer, '$.member.admitted_at_ms')
-                   FROM (SELECT CASE WHEN json_valid(CAST(result AS TEXT))
-                                    THEN CAST(result AS TEXT) END AS answer
-                         FROM operations NOT INDEXED
-                         WHERE method IN ('member.spawn', 'member.approve'))
-                   WHERE answer IS NOT NULL";
-        self.each(sql, |row| {
+        let columns = [
+            "intent_id",
+            "member.member_id",
+            "member.generation",
+            "member.parent_member_id",
+            "member.provider",
+            "member.grants",
+            "member.depth",
+            "member.admitted_at_ms",
+        ]
+        .map(|of| {
+            format!(
+                "CASE WHEN json_valid(CAST(result AS TEXT))
+                     THEN json_extract(CAST(result AS TEXT), '$.{of}') END"
+            )
+        })
+        .join(", ");
+        let sql = format!(
+            "SELECT {columns} FROM operations NOT INDEXED
+             WHERE method IN ('member.spawn', 'member.approve')"
+        );
+        self.each(&sql, |row| {
             if let (Ok(intent), Ok((member, facts))) = (row.get::<_, String>(0), read(row)) {
                 match swarm_of.get(&intent) {
                     Some(swarm) => {

@@ -7998,6 +7998,8 @@ mod tests {
                 let p = reviewed(&h);
                 approve(&mut h, "member.approve", &p, 1);
                 ok(&call(&mut h, "operator", "member.approve", &p));
+                // The stored answer names the member too (`g3_…`).
+                change(&h, "DELETE FROM operations WHERE method = 'member.approve'");
                 h
             };
             assert_eq!(restarted(approved()), (true, true));
