@@ -2136,6 +2136,30 @@ mod tests {
         }
     }
 
+    /// The limit of a caller ends with its call: the pass that follows is the kernel's own
+    /// work and marks every damaged Swarm it meets.
+    #[test]
+    fn the_pass_after_a_foreign_call_still_marks() {
+        for frames in [false, true] {
+            let mut h = harness();
+            let sql = format!("UPDATE intents SET kind = 'x' WHERE swarm_id = '{BAD}'");
+            raw(&h).execute(&sql, []).unwrap();
+            raw(&h).execute("DELETE FROM grants", []).unwrap();
+            if frames {
+                let window = id("win", BAD, 1).parse().unwrap();
+                h.service
+                    .note_queue_share_drops(WATCHER.parse().unwrap(), window, 1);
+            } else {
+                let caller = caller_of(&h, "operator", false);
+                h.call_at(&caller, caller.version, "swarm.list", &json!({}));
+            }
+            assert!(h.service.is_served(&BAD.parse().unwrap()));
+            h.clock.advance(LATER);
+            h.tick().unwrap();
+            assert!(!h.service.is_served(&BAD.parse().unwrap()), "{frames}");
+        }
+    }
+
     /// The transport names a window for an observer without a request (SPEC §13.7): the
     /// window of a Swarm it has no access to sets no mark either.
     #[test]
