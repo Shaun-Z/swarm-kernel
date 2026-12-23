@@ -479,11 +479,12 @@ mod tests {
             close_deadline: Duration::from_secs(60),
             ..Limits::default()
         };
-        let k = start_with("greeting", limits);
         let hello = json!({"id": 0, "method": "hello", "params": {"versions": ["0.1"],
             "role": "operator", "capabilities": [], "client_nonce": b64::encode(&[1; 32])}});
         let auth = json!({"id": 0, "method": "auth", "params": {"token": b64::encode(&[7; 32])}});
-        for sent in [vec![&hello], vec![&hello, &auth]] {
+        for (tag, sent) in [("greeting", vec![&hello]), ("refused", vec![&hello, &auth])] {
+            // A kernel of its own: the last probe of the other one may still have the place.
+            let k = start_with(tag, limits);
             let mut c = Client(raw(&k));
             let start = Instant::now();
             for v in sent {

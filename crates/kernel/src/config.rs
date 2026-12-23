@@ -231,6 +231,27 @@ mod tests {
         assert_eq!(s.config.retention_ms, Some(30 * DAY_MS));
     }
 
+    /// The limits for a client that does not read (SPEC §8).
+    #[test]
+    fn the_limits_of_a_client_that_does_not_read() {
+        let limits = |v: serde_json::Value| {
+            p(v).map(|s| {
+                (
+                    s.limits.write_stall.as_millis(),
+                    s.limits.close_deadline.as_millis(),
+                )
+            })
+        };
+        let of = |stall: serde_json::Value, close: serde_json::Value| serde_json::json!({"format": 1, "write_stall_ms": stall, "close_deadline_ms": close});
+        assert_eq!(
+            limits(serde_json::json!({"format": 1})),
+            Ok((30_000, 5_000))
+        );
+        assert_eq!(limits(of(7.into(), 8.into())), Ok((7, 8)));
+        assert!(limits(of(0.into(), 8.into())).is_err());
+        assert!(limits(of(7.into(), 0.into())).is_err());
+    }
+
     #[cfg(unix)]
     #[test]
     fn refuses_a_config_file_writable_by_others() {
