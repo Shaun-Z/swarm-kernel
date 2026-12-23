@@ -8751,14 +8751,14 @@ mod tests {
         use super::*;
         use swarm_kernel_server::OfflineRequest;
 
-        fn attach(h: &mut H, operation: &str) {
+        pub(super) fn attach(h: &mut H, operation: &str) {
             let d = caller(h, "driver");
             let p = json!({"swarm_id": BAD, "worker_generation": 9, "binding_kinds": ["paseo"],
                 "operation_id": operation});
             done(h, &d, "driver.attach", &p);
         }
 
-        fn spawn(h: &mut H, operation: &str, name: &str, parent: &Value) {
+        pub(super) fn spawn(h: &mut H, operation: &str, name: &str, parent: &Value) {
             let d = caller(h, "driver");
             let p = json!({"swarm_id": BAD, "operation_id": operation, "parent": parent,
                 "member_id": name, "grants": [], "request_digest": digest("aa"),
@@ -8806,7 +8806,7 @@ mod tests {
         }
 
         /// A policy with `add` and without `out`.
-        fn policy(h: &mut H, operation: &str, add: Option<Value>, out: &str) {
+        pub(super) fn policy(h: &mut H, operation: &str, add: Option<Value>, out: &str) {
             let o = caller(h, "operator");
             let now = done(h, &o, "policy.get", &json!({"swarm_id": BAD}));
             let mut policy = now["policy"].clone();
@@ -8817,6 +8817,9 @@ mod tests {
                 "digest": digest("dd"), "policy": policy, "operation_id": operation});
             let mode = done(h, &o, "swarm.mode.get", &json!({"swarm_id": BAD}));
             if mode["record"]["authority"] == "kernel" {
+                p["plan"] = json!([]);
+            }
+            if p.get("plan").is_some() && !out.is_empty() {
                 assert_eq!(out, "dora");
                 p["plan"] = json!([{"action": "archive", "member_id": out,
                     "replay_key": operation, "expected_session": who(5, 1)}]);
@@ -8958,6 +8961,47 @@ mod tests {
                         .cloned()
                         .collect();
                     assert!(kinds.is_empty(), "{n} {how}: {kinds:?}");
+                }
+            }
+        }
+    }
+
+    /// A ledger that a repair left with the live credential of a member who is gone, because
+    /// the write that removed the member did not see the damaged row.
+    #[test]
+    fn a_repaired_ledger_gets_free_of_an_overlooked_credential() {
+        use gains::who;
+        use handed_back::{attach, policy, spawn};
+        let cred = id("cred", BAD, 4);
+        for (column, sound) in [("state", "live"), ("swarm_id", BAD)] {
+            for first in ["member.spawn", "policy.commit"] {
+                let mut h = gains::plain();
+                let set = |h: &H, value: &str| {
+                    let sql = format!(
+                        "UPDATE credentials SET {column} = '{value}' WHERE credential_id = '{cred}'"
+                    );
+                    assert_eq!(raw(h).execute(&sql, []).unwrap(), 1);
+                };
+                let state = |h: &H| -> String {
+                    let sql = "SELECT state FROM credentials WHERE credential_id = ?1";
+                    raw(h).query_row(sql, [&cred], |r| r.get(0)).unwrap()
+                };
+                set(&h, "x");
+                policy(&mut h, "without-dora", None, "dora");
+                set(&h, sound);
+                assert_eq!(state(&h), "live");
+                let mut h = h.restart().unwrap();
+                assert!(h.service.is_served(&BAD.parse().unwrap()));
+                attach(&mut h, "attach");
+                let mut writes = ["member.spawn", "policy.commit"];
+                writes.sort_by_key(|w| *w != first);
+                for write in writes {
+                    if write == "member.spawn" {
+                        spawn(&mut h, "spawn", "new", &who(1, 1));
+                    } else {
+                        policy(&mut h, "same-members", None, "");
+                    }
+                    assert_eq!(state(&h), "revoked", "{column}: {write}");
                 }
             }
         }
