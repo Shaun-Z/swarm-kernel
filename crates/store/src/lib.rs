@@ -64,11 +64,11 @@ use swarm_kernel_core::ids::{
 use swarm_kernel_core::lineage::lifecycle_unsettled;
 use swarm_kernel_core::operator::{Auth, GrantId};
 use swarm_kernel_core::traits::{
-    Admission, AdmitOutcome, AuditEvent, ControlStore, DeliveryRecord, ExposeWrite, FaultInjector,
-    LEFT_PRINCIPALS_LISTED, LedgerStore, MessageStore, ORPHANED_SWARMS_LISTED, OperationKey,
-    OperationRecord, OutboxStore, PolicyRecord, PrincipalRecord, PrincipalRef, PrincipalStore,
-    PruneReport, Revocation, SessionEnded, SessionKey, SessionRecord, StoreError, StoredMessage,
-    SwarmRecord, TransitionWrite, WallMs,
+    Admission, AdmitOutcome, AdmittedOnce, AuditEvent, ControlStore, DeliveryRecord, ExposeWrite,
+    FaultInjector, LEFT_PRINCIPALS_LISTED, LedgerStore, MessageStore, ORPHANED_SWARMS_LISTED,
+    OperationKey, OperationRecord, OutboxStore, PolicyRecord, PrincipalRecord, PrincipalRef,
+    PrincipalStore, PruneReport, Revocation, SessionEnded, SessionKey, SessionRecord, StoreError,
+    StoredMessage, SwarmRecord, TransitionWrite, WallMs,
 };
 
 use codec::{Row, corrupt, int, parse, principal, sql_err, uint};
@@ -340,6 +340,9 @@ pub struct SqliteStore {
     reader: Option<swarm_kernel_core::traits::Reader>,
     /// Log lines of the check of a serving start.
     start_notes: Vec<String>,
+    /// The Swarms whose authority a test wrote, see [`Self::seed_switches`].
+    #[cfg(feature = "test-fixtures")]
+    seeded: BTreeSet<SwarmId>,
     /// This open upgraded a ledger from before kernels stored their identity.
     before_identities: bool,
 }
@@ -516,6 +519,8 @@ impl SqliteStore {
             left_out: "[]".to_owned(),
             reader: None,
             start_notes: Vec::new(),
+            #[cfg(feature = "test-fixtures")]
+            seeded: BTreeSet::new(),
             before_identities: false,
         };
         store.configure()?;
@@ -558,6 +563,8 @@ impl SqliteStore {
             left_out: "[]".to_owned(),
             reader: None,
             start_notes: Vec::new(),
+            #[cfg(feature = "test-fixtures")]
+            seeded: BTreeSet::new(),
             before_identities: false,
         };
         store
@@ -947,7 +954,7 @@ fn query_deliveries(
     sql_tail: &str,
     args: &[&dyn rusqlite::ToSql],
 ) -> Result<Vec<DeliveryRecord>, StoreError> {
-    let sql = format!("SELECT {DELIVERY_COLUMNS} FROM deliveries {sql_tail}");
+    let sql = format!("SELECT {DELIVERY_COLUMNS}, terminal_at FROM deliveries {sql_tail}");
     let mut stmt = c.prepare(&sql).map_err(|e| sql_err(&e))?;
     let rows = stmt
         .query_map(args, |r| Ok(Row::delivery(r)))
@@ -1366,6 +1373,10 @@ fn within_limits(tx: &Connection, a: &Admission) -> Result<bool, StoreError> {
 }
 
 impl MessageStore for SqliteStore {
+    fn admissions_at_start(&self, each: &mut dyn FnMut(AdmittedOnce)) -> Result<(), StoreError> {
+        self.open_admissions(each)
+    }
+
     fn admitted_at(&self, id: &MessageId) -> Result<Option<WallMs>, StoreError> {
         self.read_for(&id.swarm, "message", |c| {
             c.query_row(
@@ -1464,7 +1475,7 @@ impl OutboxStore for SqliteStore {
         self.read(|c| {
             let mut stmt = c
                 .prepare(&format!(
-                    "SELECT {DELIVERY_COLUMNS} FROM deliveries
+                    "SELECT {DELIVERY_COLUMNS}, terminal_at FROM deliveries
                      WHERE (state IN ('queued', 'dispatching')
                             OR (state = 'uncertain' AND stranded = 1))
                        AND expires_at <= ?1 AND {}

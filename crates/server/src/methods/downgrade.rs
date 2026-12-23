@@ -1053,6 +1053,36 @@ impl<S: Store> Service<S> {
         Ok(wrap(items, cursor))
     }
 
+    /// Marks the Swarms with a hand-back whose items are not the ones its digest was made
+    /// of (SPEC §15.11), so that nobody is shown them.
+    pub(crate) fn check_handbacks(&mut self) {
+        let checked = self
+            .store
+            .handbacks_at_start()
+            .map_err(KernelError::from)
+            .and_then(|all| {
+                for h in all {
+                    match self.stored_digest(&h) {
+                        Ok(d) if d.as_str() == h.digest => {}
+                        Ok(_) | Err(KernelError::CorruptStore) => {
+                            // Recorded here and marked below.
+                            let _ = self.decoded(&h.swarm, "handback", Err::<(), ()>(()));
+                        }
+                        // `swarm.handback.consume` compares it again.
+                        Err(e) => return Err(e),
+                    }
+                }
+                Ok(())
+            });
+        if let Err(e) = checked {
+            self.notes.push(format!(
+                "the check of the stored hand-backs failed ({})",
+                e.code().as_str()
+            ));
+        }
+        self.contain_damage();
+    }
+
     /// Recomputes `handback_digest` from the stored items, part by part.
     pub(super) fn stored_digest(&self, meta: &HandbackMeta) -> Result<Digest, KernelError> {
         let id = &meta.handback_id;

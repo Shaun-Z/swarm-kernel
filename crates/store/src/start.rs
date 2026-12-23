@@ -13,11 +13,11 @@ use swarm_kernel_core::authority::{Authority, HandbackPart, NativeMode, Transiti
 use swarm_kernel_core::availability::EXPIRY_MAX_MS;
 use swarm_kernel_core::credential::TTL_MAX_MS;
 use swarm_kernel_core::delivery::DeliveryState;
-use swarm_kernel_core::ids::{NodeId, SwarmId};
+use swarm_kernel_core::ids::{NodeId, SwarmId, TransitionId};
 use swarm_kernel_core::lineage::{IntentState, LineageState, PROPOSAL_LIFETIME_MS, ProposalState};
-use swarm_kernel_core::traits::{PrincipalRef, policy_digest};
+use swarm_kernel_core::traits::{AdmittedOnce, PrincipalRef, StoreError, policy_digest};
 
-use crate::codec::{MAX_NUMBER, sql_err};
+use crate::codec::{MAX_NUMBER, Row, sql_err};
 use crate::{OpenError, SqliteStore, parse_principal};
 
 /// Whose the rows of a table are, and what rests on them.
@@ -223,6 +223,22 @@ const FACTS: [&str; 8] = [
 /// than any kernel writes from the largest number of the protocol on.
 const AUDIT_NUMBERS_END: u64 = 1 << 62;
 
+/// `'a', 'b'` for a SQL `IN`.
+fn list(words: impl Iterator<Item = &'static str>) -> String {
+    let quoted: Vec<String> = words.map(|w| format!("'{w}'")).collect();
+    quoted.join(", ")
+}
+
+/// The states after which nothing happens to a delivery any more, for a SQL `IN`.
+fn terminal_states() -> String {
+    list(
+        DeliveryState::ALL
+            .iter()
+            .filter(|s| s.is_terminal())
+            .map(|s| s.as_str()),
+    )
+}
+
 /// The broken values of one table, as `quick_check` counts them.
 #[derive(Default)]
 struct Broken {
@@ -273,6 +289,12 @@ impl SqliteStore {
         self.policies_as_hashed(&swarms)?;
         self.rows_without_end(&swarms)?;
         self.deliveries_without_end(&swarms)?;
+        self.rows_as_read(&swarms)?;
+        self.states_with_times(&swarms)?;
+        self.switches_as_begun(&swarms)?;
+        self.authority_as_switched(&swarms)?;
+        self.members_as_approved()?;
+        self.credentials_of_sessions(&swarms)?;
         self.message_numbers(&swarms)?;
         self.principals_and_scopes(&swarms, &mut notes)?;
         if self.last_audit_number()? > MAX_NUMBER {
@@ -487,18 +509,414 @@ impl SqliteStore {
         Ok(())
     }
 
+    /// Records the Swarms with a row that a later read would refuse. The decoders of the
+    /// store say what contradicts itself, so the start and the reads cannot differ. Of the
+    /// deliveries only the unsettled ones are decoded: there may be very many others.
+    fn rows_as_read(&self, swarms: &Swarms) -> Result<(), OpenError> {
+        type Reads = fn(&rusqlite::Row<'_>) -> bool;
+        fn read<T>(row: rusqlite::Result<Result<T, StoreError>>) -> bool {
+            matches!(row, Ok(Ok(_)))
+        }
+        // A session's ninth column compares it with other rows, which happens below.
+        let sessions = crate::SESSION_COLUMNS.replace(crate::SESSION_LATEST, "0");
+        let deliveries = format!("{}, terminal_at", crate::DELIVERY_COLUMNS);
+        let tables: [(&str, &str, &str, usize, Reads); 9] = [
+            (
+                "credentials AS t",
+                crate::credential::COLUMNS,
+                "credential",
+                1,
+                |r| crate::credential::decode(r).is_ok(),
+            ),
+            ("sessions AS s", &sessions, "session", 1, |r| {
+                read(crate::session_record(r))
+            }),
+            (
+                "lineage AS t",
+                crate::lifecycle::LINEAGE_COLUMNS,
+                "lineage member",
+                0,
+                |r| read(crate::lifecycle::lineage_row(r).map(crate::lifecycle::lineage_from)),
+            ),
+            (
+                "proposals AS t",
+                crate::lifecycle::PROPOSAL_COLUMNS,
+                "proposal",
+                1,
+                |r| read(crate::lifecycle::proposal_from(r)),
+            ),
+            (
+                "intents AS t",
+                crate::lifecycle::INTENT_COLUMNS,
+                "intent",
+                1,
+                |r| read(crate::lifecycle::intent_from(r)),
+            ),
+            (
+                "shadow_windows AS t",
+                crate::shadow::WINDOW_COLUMNS,
+                "shadow window",
+                1,
+                |r| read(crate::shadow::window_from(r)),
+            ),
+            (
+                "availability AS t",
+                crate::availability::COLUMNS,
+                "availability",
+                0,
+                |r| crate::availability::record(r).is_ok(),
+            ),
+            (
+                "handbacks AS t",
+                crate::authority::HANDBACK_COLUMNS,
+                "handback",
+                1,
+                |r| crate::authority::handback_from(r).is_ok(),
+            ),
+            ("deliveries AS t", &deliveries, "delivery", 1, |r| {
+                Row::delivery(r).is_ok()
+            }),
+        ];
+        for (table, columns, kind, owner, reads) in tables {
+            let open = if kind == "delivery" {
+                format!("WHERE state NOT IN ({})", terminal_states())
+            } else {
+                String::new()
+            };
+            let sql = format!("SELECT {columns} FROM {table} NOT INDEXED {open}");
+            self.each(&sql, |row| {
+                if !reads(row) {
+                    let swarm = swarms.registered_at(row, owner).ok_or(OpenError::Corrupt)?;
+                    self.damaged(Some(swarm), kind);
+                }
+                Ok(())
+            })?;
+        }
+        // The latest session of a member is not one that another replaced.
+        let mut latest: BTreeMap<(String, String), i64> = BTreeMap::new();
+        let sql = "SELECT swarm_id, member, max(epoch) FROM sessions NOT INDEXED GROUP BY 1, 2";
+        self.each(sql, |row| {
+            if let (Ok(swarm), Ok(member), Ok(epoch)) = (row.get(0), row.get(1), row.get(2)) {
+                latest.insert((swarm, member), epoch);
+            }
+            Ok(())
+        })?;
+        let sql = "SELECT swarm_id, member, epoch FROM sessions NOT INDEXED
+                   WHERE ended_at IS NULL AND replaced_at IS NOT NULL";
+        self.each(sql, |row| {
+            if let (Ok(swarm), Ok(member), Ok(epoch)) = (row.get(0), row.get(1), row.get(2))
+                && latest.get(&(swarm, member)) == Some(&epoch)
+            {
+                let swarm = swarms.registered_at(row, 0).ok_or(OpenError::Corrupt)?;
+                self.damaged(Some(swarm), "session");
+            }
+            Ok(())
+        })
+    }
+
+    /// Records the Swarms with a settled delivery or a switch whose state and time
+    /// contradict each other: an end without its time, or a time without its end. Every
+    /// kernel wrote the two together.
+    fn states_with_times(&self, swarms: &Swarms) -> Result<(), OpenError> {
+        let terminal = terminal_states();
+        for (table, kind, owner, contradiction) in [
+            (
+                "deliveries",
+                "delivery",
+                "swarm",
+                format!("(terminal_at IS NOT NULL) <> (state IN ({terminal}))"),
+            ),
+            // Kernels before schema 9 had no `closed_at`, no `mode_revision` and no
+            // `begin_params`; since then every switch has all it needs of them.
+            (
+                "swarm_transitions",
+                "transition",
+                "swarm_id",
+                "(committed_at IS NOT NULL) <> (phase = 'committed')
+                 OR CASE WHEN phase IN ('fencing_in', 'draining_out') THEN closed_at IS NOT NULL
+                    ELSE closed_at IS NULL AND mode_revision IS NOT NULL END
+                 OR (mode_revision IS NULL AND begin_params IS NOT NULL)"
+                    .to_owned(),
+            ),
+        ] {
+            let sql =
+                format!("SELECT DISTINCT {owner} FROM {table} NOT INDEXED WHERE {contradiction}");
+            self.each(&sql, |row| {
+                let swarm = swarms.registered_at(row, 0).ok_or(OpenError::Corrupt)?;
+                self.damaged(Some(swarm), kind);
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Records the Swarms with an open switch that is not the one its operator began: its
+    /// direction and its deadline follow from the stored request.
+    fn switches_as_begun(&self, swarms: &Swarms) -> Result<(), OpenError> {
+        // `json_valid` before `json_extract`, which fails on what is no JSON.
+        let begun = |field: &str| {
+            format!(
+                "CASE WHEN json_valid(CAST(begin_params AS TEXT))
+                    THEN json_extract(CAST(begin_params AS TEXT), '$.{field}') END"
+            )
+        };
+        let sql = format!(
+            "SELECT swarm_id FROM swarm_transitions NOT INDEXED
+             WHERE phase IN ('fencing_in', 'draining_out') AND mode_revision IS NOT NULL
+               AND ({to} IS NOT to_authority OR from_authority = to_authority
+                 OR to_authority IS NOT iif(phase = 'fencing_in', 'kernel', 'native')
+                 OR {timeout} IS NOT drain_deadline - started_at)",
+            to = begun("to"),
+            timeout = begun("drain_timeout_ms"),
+        );
+        self.each(&sql, |row| {
+            let swarm = swarms.registered_at(row, 0).ok_or(OpenError::Corrupt)?;
+            self.damaged(Some(swarm), "transition");
+            Ok(())
+        })
+    }
+
+    /// Records the Swarms whose authority or `mode_revision` is not what the last change
+    /// left. Every commit raises the revision by one, and so does the offline downgrade,
+    /// which writes no transition but a hand-back with both revisions. No clock decides
+    /// what came last. A Swarm without either has the authority of its origin and revision
+    /// 0.
+    fn authority_as_switched(&self, swarms: &Swarms) -> Result<(), OpenError> {
+        // What each change left: the revision, and whether the Swarm was `kernel`.
+        let mut last: BTreeMap<SwarmId, (i64, bool)> = BTreeMap::new();
+        // A switch of a schema before 9 says no revision, so it leaves open what came later.
+        let mut unnumbered = BTreeSet::new();
+        let sql = "SELECT swarm_id, mode_revision, to_authority = 'kernel', transition_id,
+                       phase = 'committed'
+                   FROM swarm_transitions NOT INDEXED";
+        self.each(sql, |row| {
+            let swarm = swarms.registered_at(row, 0).ok_or(OpenError::Corrupt)?;
+            let id = row.get::<_, String>(3).ok();
+            let (Some(_), Ok(revision), Ok(to_kernel), Ok(committed)) = (
+                id.and_then(|id| id.parse::<TransitionId>().ok()),
+                row.get::<_, Option<i64>>(1),
+                row.get::<_, bool>(2),
+                row.get::<_, bool>(4),
+            ) else {
+                self.damaged(Some(swarm), "transition");
+                return Ok(());
+            };
+            if !committed {
+                return Ok(());
+            }
+            let Some(before) = revision else {
+                unnumbered.insert(swarm);
+                return Ok(());
+            };
+            let left = (before.saturating_add(1), to_kernel);
+            let known = last.entry(swarm).or_insert(left);
+            *known = (*known).max(left);
+            Ok(())
+        })?;
+        let mut offline: BTreeMap<String, SwarmId> = BTreeMap::new();
+        let sql = "SELECT swarm_id, handback_id FROM handbacks NOT INDEXED
+                   WHERE transition_id IS NULL";
+        self.each(sql, |row| {
+            let swarm = swarms.registered_at(row, 0).ok_or(OpenError::Corrupt)?;
+            if let Ok(id) = row.get(1) {
+                offline.insert(id, swarm);
+            }
+            Ok(())
+        })?;
+        let sql = "SELECT handback_id, CASE WHEN json_valid(CAST(canonical AS TEXT)) THEN
+                       json_extract(CAST(canonical AS TEXT), '$.revisions.mode_revision.after')
+                       END
+                   FROM handback_items NOT INDEXED WHERE part = 'header'";
+        self.each(sql, |row| {
+            let Some(swarm) = row
+                .get::<_, String>(0)
+                .ok()
+                .and_then(|id| offline.remove(&id))
+            else {
+                return Ok(());
+            };
+            let Ok(after) = row.get::<_, i64>(1) else {
+                self.damaged(Some(swarm), "handback");
+                return Ok(());
+            };
+            let left = (after, false);
+            let known = last.entry(swarm).or_insert(left);
+            *known = (*known).max(left);
+            Ok(())
+        })?;
+        for swarm in offline.values() {
+            self.damaged(Some(*swarm), "handback");
+        }
+        let sql = "SELECT swarm_id, authority = 'kernel', mode_revision, origin = 'created'
+                   FROM swarm_authority NOT INDEXED";
+        self.each(sql, |row| {
+            let swarm = swarms.registered_at(row, 0).ok_or(OpenError::Corrupt)?;
+            let (Ok(kernel), Ok(revision), Ok(created)) = (
+                row.get::<_, bool>(1),
+                row.get::<_, i64>(2),
+                row.get::<_, bool>(3),
+            ) else {
+                self.damaged(Some(swarm), "authority");
+                return Ok(());
+            };
+            // A created Swarm never switches (SPEC §15.5).
+            let left = match last.get(&swarm) {
+                Some(left) => *left,
+                None if unnumbered.contains(&swarm) => return Ok(()),
+                None => (0, created),
+            };
+            if (revision, kernel) != left {
+                self.damaged(Some(swarm), "authority");
+            }
+            Ok(())
+        })
+    }
+
+    /// Records the Swarms with a member that an approved proposal admitted, but with
+    /// another parent, provider or list of grants. The approval gave both rows one time.
+    fn members_as_approved(&self) -> Result<(), OpenError> {
+        type Admitted = (String, String, i64);
+        type Given = (String, String, Option<Vec<u8>>);
+        let of = |row: &rusqlite::Row<'_>| -> rusqlite::Result<(Admitted, Given)> {
+            Ok((
+                (row.get(0)?, row.get(1)?, row.get(2)?),
+                (row.get(3)?, row.get(4)?, row.get(5)?),
+            ))
+        };
+        let mut approved: BTreeMap<Admitted, Given> = BTreeMap::new();
+        let sql = "SELECT swarm_id, member_id, decided_at, parent_member_id, provider, grants
+                   FROM proposals NOT INDEXED WHERE state = 'approved'";
+        self.each(sql, |row| {
+            // What does not read here was marked by `rows_as_read`.
+            approved.extend(of(row).ok());
+            Ok(())
+        })?;
+        // More than one generation may have been admitted within a millisecond.
+        let mut found: BTreeMap<Admitted, bool> = BTreeMap::new();
+        let sql = "SELECT swarm_id, member_id, admitted_at, parent_member_id, provider, grants
+                   FROM lineage NOT INDEXED";
+        self.each(sql, |row| {
+            if let Ok((member, given)) = of(row)
+                && let Some(right) = approved.get(&member)
+            {
+                *found.entry(member).or_default() |= *right == given;
+            }
+            Ok(())
+        })?;
+        for ((swarm, ..), same) in found {
+            if !same {
+                let swarm = swarm.parse().map_err(|_| OpenError::Corrupt)?;
+                self.damaged(Some(swarm), "lineage or proposal");
+            }
+        }
+        Ok(())
+    }
+
+    /// Records the Swarms with a credential for another member than its session's, or
+    /// issued by another driver than the one of the session: no other can (SPEC §15.3).
+    fn credentials_of_sessions(&self, swarms: &Swarms) -> Result<(), OpenError> {
+        let mut named: BTreeMap<String, BTreeSet<(String, String)>> = BTreeMap::new();
+        let sql = "SELECT DISTINCT session_id, member, issued_by FROM credentials NOT INDEXED";
+        self.each(sql, |row| {
+            if let (Ok(session), Ok(member), Ok(by)) = (row.get(0), row.get(1), row.get(2)) {
+                named.entry(session).or_default().insert((member, by));
+            }
+            Ok(())
+        })?;
+        let sql = "SELECT swarm_id, session_id, member, driver FROM sessions NOT INDEXED";
+        self.each(sql, |row| {
+            let (Ok(session), Ok(member), Ok(driver)) = (
+                row.get::<_, String>(1),
+                row.get::<_, String>(2),
+                row.get::<_, String>(3),
+            ) else {
+                return Ok(());
+            };
+            let other = |(m, by): &(String, String)| {
+                let by_driver = matches!(parse_principal(by), Ok(PrincipalRef::Driver(_)));
+                *m != member || (by_driver && *by != driver)
+            };
+            if named.get(&session).is_some_and(|n| n.iter().any(other)) {
+                let swarm = swarms.registered_at(row, 0).ok_or(OpenError::Corrupt)?;
+                self.damaged(Some(swarm), "session or credential");
+            }
+            Ok(())
+        })
+    }
+
+    /// Gives `each` every unsettled message with what the ledger remembers of its
+    /// admission. The content is read by its row number, one at a time.
+    pub(crate) fn open_admissions(
+        &self,
+        each: &mut dyn FnMut(AdmittedOnce),
+    ) -> Result<(), StoreError> {
+        type Key = (String, String, i64);
+        let closed = terminal_states();
+        self.read(|c| {
+            // The columns are text and numbers in every row, by the rules of the tables.
+            let rows = |sql: &str,
+                        f: &mut dyn FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<()>|
+             -> Result<(), StoreError> {
+                let mut stmt = c.prepare(sql).map_err(|e| sql_err(&e))?;
+                let mut rows = stmt.query([]).map_err(|e| sql_err(&e))?;
+                while let Some(row) = rows.next().map_err(|e| sql_err(&e))? {
+                    f(row).map_err(|e| sql_err(&e))?;
+                }
+                Ok(())
+            };
+            let mut open: BTreeMap<String, (Key, String, String)> = BTreeMap::new();
+            let sql = format!(
+                "SELECT delivery_id, swarm, node, seq, sender, recipient
+                 FROM deliveries NOT INDEXED WHERE state NOT IN ({closed})"
+            );
+            rows(&sql, &mut |r| {
+                let key = (r.get(1)?, r.get(2)?, r.get(3)?);
+                open.insert(r.get(0)?, (key, r.get(4)?, r.get(5)?));
+                Ok(())
+            })?;
+            let mut admitted: BTreeMap<Key, AdmittedOnce> = BTreeMap::new();
+            let sql = "SELECT delivery_id, swarm, sender, fingerprint FROM idempotency NOT INDEXED";
+            rows(sql, &mut |r| {
+                let Some((key, sender, recipient)) = open.remove(&r.get::<_, String>(0)?) else {
+                    return Ok(());
+                };
+                // The check of the owners found a Swarm that is none.
+                if let Ok(swarm) = key.0.parse() {
+                    let from: (String, String) = (r.get(1)?, r.get(2)?);
+                    let once = AdmittedOnce {
+                        swarm,
+                        same_sender: from.0 == key.0 && from.1 == sender,
+                        recipient,
+                        content: Vec::new(),
+                        fingerprint: r.get(3)?,
+                    };
+                    admitted.insert(key, once);
+                }
+                Ok(())
+            })?;
+            drop(open);
+            let mut content = c
+                .prepare("SELECT content FROM messages NOT INDEXED WHERE rowid = ?1")
+                .map_err(|e| sql_err(&e))?;
+            let sql = "SELECT rowid, swarm, node, seq FROM messages NOT INDEXED";
+            rows(sql, &mut |r| {
+                let key = (r.get(1)?, r.get(2)?, r.get(3)?);
+                if let Some(mut once) = admitted.remove(&key) {
+                    once.content = content.query_row([r.get::<_, i64>(0)?], |r| r.get(0))?;
+                    each(once);
+                }
+                Ok(())
+            })
+        })
+    }
+
     /// Records the Swarms with an open delivery whose deadline, or the hard end it gets
     /// when it is held, is later than any policy allows. Closed ones wait for nothing.
     fn deliveries_without_end(&self, swarms: &Swarms) -> Result<(), OpenError> {
-        let closed: Vec<String> = DeliveryState::ALL
-            .iter()
-            .filter(|s| s.is_terminal())
-            .map(|s| format!("'{}'", s.as_str()))
-            .collect();
+        let closed = terminal_states();
         let sql = format!(
             "SELECT swarm, node, seq, max(expires_at, coalesce(hard_end, expires_at))
-             FROM deliveries NOT INDEXED WHERE state NOT IN ({})",
-            closed.join(", ")
+             FROM deliveries NOT INDEXED WHERE state NOT IN ({closed})"
         );
         let mut ends: BTreeMap<(String, String, i64), i64> = BTreeMap::new();
         self.each(&sql, |row| {
@@ -650,6 +1068,13 @@ impl SqliteStore {
             attached.insert((swarm, row.get(1).ok()));
             Ok(())
         })?;
+        // Every attachment raises `driver_epoch`.
+        let mut never_attached = BTreeSet::new();
+        let sql = "SELECT swarm_id FROM swarm_authority NOT INDEXED WHERE driver_epoch = 0";
+        self.each(sql, |row| {
+            never_attached.extend(swarms.registered_at(row, 0));
+            Ok(())
+        })?;
         for (swarm, driver) in &attached {
             // Revoking a driver deletes its attachments and its grants.
             let had = match driver.as_ref().and_then(|d| known.get(d).map(|k| (d, k))) {
@@ -661,9 +1086,11 @@ impl SqliteStore {
                 continue;
             }
             self.damaged(Some(*swarm), "attachment");
-            // The row may have been of any Swarm that its driver has and is not attached to.
+            // The row may have been of any Swarm that its driver has and is not attached to,
+            // if anybody ever attached to that one.
             for other in had {
-                if !attached.contains(&(*other, driver.clone())) {
+                if !never_attached.contains(other) && !attached.contains(&(*other, driver.clone()))
+                {
                     self.damaged(Some(*other), "attachment");
                 }
             }
@@ -1048,11 +1475,12 @@ mod tests {
                      INSERT INTO policies (swarm_id, revision, digest, policy_digest, policy,
                          committed_at)
                        VALUES ('{SWARM}', 1, 'd', '{}', CAST('{policy}' AS BLOB), 1);
-                     INSERT INTO messages VALUES ('{SWARM}', '{NODE}', 1, 'd1', 1, x'00');
+                     INSERT INTO messages VALUES ('{SWARM}', '{NODE}', 1, 'dlv_2123456789ABCDEFGHJKMNPQRS',
+                         1, x'00');
                      INSERT INTO deliveries (delivery_id, swarm, node, seq, sender, recipient,
                          state, outcome_unknown, lease_epoch, lease_open, holder_idempotent,
                          expires_at, admission_order)
-                       VALUES ('d1', '{SWARM}', '{NODE}', 1, 'a', 'b', 'queued', 0, 0, 0, 0, 9, 3);
+                       VALUES ('dlv_2123456789ABCDEFGHJKMNPQRS', '{SWARM}', '{NODE}', 1, 'a', 'b', 'queued', 0, 0, 0, 0, 9, 3);
                      INSERT INTO lanes VALUES ('{SWARM}', 'b', 'a', 2);
                      INSERT INTO counters VALUES ('admission_order', 3), ('lease_order', 2);
                      INSERT INTO seqs VALUES ('{SWARM}', '{NODE}', 1);",

@@ -450,6 +450,24 @@ pub trait MessageStore {
         swarm: &SwarmId,
         after: Option<&MessageId>,
     ) -> Result<Vec<StoredMessage>, StoreError>;
+
+    /// Gives `each` every unsettled message whose admission the ledger still remembers,
+    /// for the check of a start (SPEC §15.11). A sender that used the key again after the
+    /// idempotency window has replaced what was remembered of the older message.
+    fn admissions_at_start(&self, each: &mut dyn FnMut(AdmittedOnce)) -> Result<(), StoreError>;
+}
+
+/// What the ledger says twice about an unsettled message.
+#[derive(Clone, Debug)]
+pub struct AdmittedOnce {
+    pub swarm: SwarmId,
+    /// The sender of the delivery is the one that the message was admitted from.
+    pub same_sender: bool,
+    /// As text: the row may be damaged.
+    pub recipient: String,
+    pub content: Vec<u8>,
+    /// The fingerprint of the admitted request.
+    pub fingerprint: Vec<u8>,
 }
 
 /// Who performed an idempotent operation: the authenticated principal.
@@ -803,6 +821,8 @@ pub trait AuthorityStore {
     /// The hand-back records of `swarm`. A store may return the newest first to keep
     /// the search short, but no caller relies on the order.
     fn handbacks_of(&self, swarm: &SwarmId) -> Result<Vec<crate::ids::HandbackId>, StoreError>;
+    /// Every readable hand-back record, for the check of a start (SPEC §15.11).
+    fn handbacks_at_start(&self) -> Result<Vec<crate::authority::HandbackMeta>, StoreError>;
     /// Up to `limit` canonical items of `part` of record `id` from position `from`,
     /// in order (`header` and `policy` have exactly one, at 0).
     fn handback_items(
