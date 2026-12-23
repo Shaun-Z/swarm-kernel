@@ -643,6 +643,69 @@ mod tests {
         assert_eq!(revoke(&s.op_id), (true, none(&s.op_id)));
     }
 
+    /// `serve` starts beside a broken value, marks its Swarm, and serves the others; the
+    /// offline commands refuse the ledger. Damage of the file itself, or a value that is
+    /// nobody's, stops the start before anything announces a kernel (SPEC §15.11).
+    #[test]
+    fn a_kernel_starts_beside_a_broken_value() {
+        for (sql, starts) in [
+            ("UPDATE deliveries SET stranded = 7", true),
+            ("UPDATE deliveries SET state = 'x'", true),
+            ("UPDATE operator_attempts SET id = 2", false),
+            (
+                "PRAGMA writable_schema = ON;
+                 UPDATE sqlite_schema SET rootpage =
+                   (SELECT rootpage FROM sqlite_schema WHERE name = 'swarms')
+                 WHERE name = 'switch_manifest'",
+                false,
+            ),
+        ] {
+            let home = Home::new(None);
+            let kernel = home.serve();
+            let mut s = setup(&home);
+            send(&mut s, "k1");
+            let reg = json!({"locator": "loc2", "team_id": "t2", "operation_id": "r2"});
+            let other = s.op.call("swarm.register", reg).unwrap()["swarm_id"].clone();
+            kernel.signal("TERM");
+            assert!(kernel.wait().0);
+            let db = rusqlite::Connection::open(home.path.join("ledger.sqlite3")).unwrap();
+            db.execute_batch(&format!(
+                "PRAGMA ignore_check_constraints = ON;
+                 INSERT OR IGNORE INTO operator_attempts VALUES (1, 0, NULL);
+                 {sql};"
+            ))
+            .unwrap();
+            drop(db);
+            if !starts {
+                let out = Command::new(BIN)
+                    .arg("--home")
+                    .arg(&home.path)
+                    .arg("serve")
+                    .env("XDG_RUNTIME_DIR", &home.root)
+                    .output()
+                    .unwrap();
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                assert!(!out.status.success(), "{sql}");
+                assert!(stderr.contains("integrity check"), "{sql}: {stderr}");
+                assert!(!home.path.join("discovery.json").exists(), "{sql}");
+                continue;
+            }
+            if sql.contains("stranded") {
+                assert!(!home.cli(&["principal", "list"]).0, "{sql}");
+            }
+            let kernel = home.serve();
+            let mut op = Client::connect(&home, "operator", &s.op_token).unwrap();
+            let bad = op.call("message.list", json!({"swarm_id": s.swarm}));
+            assert_eq!(code(&bad.unwrap_err()), "corrupt_store", "{sql}");
+            op.call("message.list", json!({"swarm_id": other})).unwrap();
+            kernel.signal("TERM");
+            assert!(kernel.wait().0);
+            let log = std::fs::read_to_string(home.path.join("logs/kernel.log")).unwrap();
+            let line = format!("swarm {}: a stored delivery row is damaged", s.swarm);
+            assert_eq!(log.matches(&line).count(), 1, "{sql}: {log}");
+        }
+    }
+
     /// `principal revoke` names a Swarm whose damaged records left work unsettled on
     /// stderr only; its JSON is the same as without damage (Lead #380).
     #[test]
@@ -1062,6 +1125,8 @@ mod tests {
             .store_mut()
             .seed_scope(&driver, &swarm)
             .unwrap();
+        // The switch that such a ledger has behind it.
+        made.service.store_mut().seed_switches().unwrap();
         made.service.store().checkpoint().unwrap();
         let ledger = home.path.join(swarm_kernel_store::DB_FILE);
         std::fs::copy(made.service.store().path(), &ledger).unwrap();

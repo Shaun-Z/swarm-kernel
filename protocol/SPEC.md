@@ -927,7 +927,7 @@ States: `admitted` → `active` → `terminated`; `admitted` → `terminated`. `
 | Admission deadline | 15 min | `never_bound` by the tick |
 | Spawn history | pruned when older than 1,440 min | — |
 
-Terminated lineage records and decided proposals are retained 30 days, then pruned in bounded passes (§8). Audit events are never pruned.
+Terminated lineage records, decided proposals and settled intents are retained 30 days, then pruned in bounded passes (§8). A completed `create` or `reset` stays longer while an older one of the same member and generation is stored. Audit events are never pruned.
 
 ### 14.5 `spawn_policy`
 
@@ -1647,7 +1647,58 @@ Renamed in 0.4 (the complete list): the error reason `not_kernel_primary` → `n
 New limits (constants unless named in §8 as configurable): credentials 4 per session and 1,024 per Swarm; credential `ttl_ms` 60,000–604,800,000; 4 connections per credential; 16 attachment records per Swarm (stored, attached or not; §15.4); 8 binding kinds per attachment; `contact_members` 16; extension capability names as §15.6; `message.ack` 64 IDs; `purpose` 64 bytes; 8,192 revoked or expired credential records per Swarm (§15.3); session connections together at most the authenticated connection cap minus 16 (§15.3).
 
 **A damaged Swarm.** Damage of one Swarm's records stops that Swarm and no other. When the kernel reads a stored row that is unreadable or contradicts itself, it marks the Swarm the row belongs to and logs one line with the Swarm's ID and the kind of row, never its content. Only such a row sets the mark: not a missing row, not a failed or refused write, and nothing a request says.
-- **Until the kernel restarts**, every request that acts in a marked Swarm gets `corrupt_store`, after the checks of role and scope, so a caller without the Swarm still gets `not_found`. The kernel settles, leases and prunes nothing of the Swarm and sends no event about it. The mark is in memory only: after a restart the Swarm is served again until the damaged row is met again. Repair the ledger while the kernel is stopped.
+- **Until the kernel restarts**, every request that acts in a marked Swarm gets `corrupt_store`, after the checks of role and scope, so a caller without the Swarm still gets `not_found`. The kernel settles, leases and prunes nothing of the Swarm and sends no event about it. The mark is in memory only: after a restart the Swarm is served again, unless the check at the start (below) finds the damage, until the damaged row is met again. Repair the ledger while the kernel is stopped.
+- **A kernel starts beside a broken value.** Before it serves, the kernel checks the whole ledger. These stop only what rests on them: a value that breaks a rule of its column, an unknown word in a column by whose words the kernel selects rows, and a value that contradicts another one in the ledger (the list after this one). The log gets one line for it, without the value:
+  - A row of a Swarm marks the Swarm. A row that names its Swarm through another row marks that row's Swarm.
+  - A principal does not log in, and the credentials it issued are refused.
+  - An audit row marks nothing.
+  - A stored operation answers `corrupt_store` to the request that repeats it, and is not carried out again.
+  - An operator's passphrase verifies nothing, and an approval counts as not given.
+
+  The check compares a value only with what the same ledger says elsewhere. These contradictions mark the Swarm, except for the last one:
+  - A policy does not match its `policy_digest` (§7.1), or a pending proposal its `proposal_digest` (§14.6). `member.approve` compares the proposal again and gets `corrupt_store`.
+  - A credential lasts longer than §15.3 allows, or a proposal longer than 24 hours. The deadline of an unsettled delivery, or its hard end (§14.15), is more than 7 days after its admission, the longest `expiry_minutes`.
+  - The message counter of a Swarm and node is missing or stands below a number that it gave.
+  - An attachment (§15.4) names no driver principal that is stored, not revoked and has the Swarm. The Swarms that this driver has and is not attached to are marked too, because the row may be of one of them. A Swarm that no driver ever attached to (its `driver_epoch` is 0) is not.
+  - A row contradicts itself in a way that every read of it refuses: for example a decided proposal, a settled intent, a delivery in a terminal state, an ended session, a terminated member, a consumed hand-back or a closed comparison window without its time or its reason, or one of them that is not over and has it. Of the deliveries in a terminal state the check compares only the state and the time.
+  - A committed switch (§14.8) has the time of its commit and no other has it; an open one has no closing time, and a closed one has it. The direction and the deadline of an open switch are the ones that its `swarm.mode.begin` asked for. In every phase, so are its Swarm, its `operation_id` and the four revisions it began at; if the Swarm differs, both Swarms are marked.
+  - The manifest of an open switch to `native` does not have the `manifest_digest` and `manifest_count` that its `swarm.mode.begin` answered. `swarm.mode.commit` compares them again and gets `corrupt_store`.
+  - The authority or the `mode_revision` of a Swarm is not what its last change left: a committed switch or an offline downgrade (§12.5), each of which raises the revision by one. The revision says which was the last, never a clock. A Swarm without either has revision 0 and the authority of its origin: `native` when it was registered, `kernel` when it was created.
+  - The items of a hand-back record are not the ones that its `handback_digest` was made of.
+  - A hand-back record is stored under another Swarm, `transition_id` or `handback_id` than its header names. If the Swarm differs, both Swarms are marked. `swarm.handback.get` and `swarm.handback.consume` compare it again and get `corrupt_store`; they mark the other Swarm only if the caller has it.
+  - A credential, whatever its state, names another member than its session, or a driver issued it that is not the one of the session (§15.3).
+  - A member that `member.approve` admitted has another parent, pool or list of grants than the approved proposal, for as long as the proposal is stored.
+  - The `create` intent of a member that `member.approve` admitted has another launch or prompt digest than the approved proposal, for as long as both are stored.
+  - The launch that `member.reset` would use (§14.8) has another launch or prompt digest than the last `create` or `reset` that a bind of the member completed, for as long as that intent is stored. The numbers of the intents say which was the last, never a clock, and retention removes none of them before an older one.
+  - The sender, the recipient or the content of a delivery that is not terminal is not the one that was admitted: the idempotency record (§6) keeps the sender and a fingerprint of the rest. Once the sender has used the key again after the window, the record belongs to the newer message and says nothing about the older one.
+  - A live driver or observer has a Swarm that its live operator does not have, or two live operators have the same Swarm (§12.2).
+  - A principal is marked as revoked and still has a token, or is not marked and has none. It is damaged itself and marks no Swarm. `principal rotate` gives it no token, and revoking it again completes the revocation.
+
+  No request and no failed read or write between the check and the first request undoes such a mark.
+
+  The kernel does not start when
+  - it cannot read what one of these comparisons needs, for example because the disk fails. A comparison that did not run is not a passed one, and nothing compares a message again before it is leased or shown. Only the comparisons that a later request repeats, those of a pending proposal and of the manifest of a switch, may fail; the log says so;
+  - the check finds other damage of the file, such as a broken page;
+  - the value belongs to nobody it can name;
+  - a row of a Swarm, sound or not, names no Swarm that the ledger has, itself or through another row. No request would find that row, and what it says, for example which worker is too old, would be lost. Two kinds of row are exempt. A grant without such a Swarm grants nothing and gives one line. An approval counts only for the kernel instance it was given to, so none is in force at a start;
+  - the ledger has a Swarm but not the identity of its node, or a key among its own settings and counters that the kernel does not know. A kernel takes a new node identity only for a ledger without a Swarm;
+  - a counter stands below a number that it gave;
+  - a damaged row number of the audit table leaves no numbers for new rows.
+
+  What the check does not find: a value that was changed into another allowed one, where nothing in the ledger contradicts it or the check does not compare what does. Neither list below is complete. The first are, for example, the member of a session that never had a credential, and a grant that moved to another operator while its former operator has no driver or observer in that Swarm. The second are, for example,
+  - what the stored answer of a completed operation repeats: the parent, the pool, the grants, the depth and the admission time of a member that no stored proposal admitted (the answers of `member.spawn` and `member.approve`), and the driver of a session that never had a credential (that of `session.bind`). Of these answers the check reads only the one of an open `swarm.mode.begin`;
+  - the depth of a member that a proposal admitted;
+  - the content, the sender and the recipient of a message whose delivery is terminal, against its idempotency record, which normally is still stored;
+  - the member of the `create` intent that `member.approve` issued, against the approved proposal;
+  - the launch or prompt digest of an open `reset` intent, against the stored launch that `member.reset` copied it from;
+  - a stored launch that was moved to another member;
+  - a `dispatching` intent that was changed to `pending`, although it still names the driver that it was leased to;
+  - the time of a spawn that counts for the rate limit (§14.5), against the admission time of its member;
+  - an `attach_epoch`, `driver_epoch` or worker generation that was lowered;
+  - an ID that was changed into the ID of another Swarm of the ledger, except where the list above names it. A message, a delivery or an intent can then stand in the wrong Swarm, and the check may mark that one instead of the one it was taken from;
+  - an index that differs from its table. The check itself reads the tables and no index. For a stopped kernel's ledger, SQLite's `PRAGMA integrity_check` compares the indexes with their tables; it takes about ten times as long.
+
+  Commands on a stopped kernel's ledger refuse every ledger in which SQLite's own check finds anything. A running kernel does not search for damage: it meets a row only when it reads it.
 - **To a caller without the Swarm a damaged row is one that does not exist**, also when the Swarm is marked already. A request that names the row by ID gets the answer for an unknown ID, sets no mark and logs nothing, whatever method it uses. A request that finds the Swarm by its natural key gets `not_found`, as for a sound one. A list passes the row over. So a request never marks, logs or changes anything for a Swarm that its caller has no access to, whether it names an ID or reads a list; only the kernel's own work, such as the timer pass, marks every damaged Swarm it meets.
 - **A login marks no Swarm.** Nobody is authenticated yet, and a damaged row cannot show whether its token is still valid. A login that meets a damaged row is refused. The log gets one line for the kind of row, which names no Swarm.
 - **A count over all Swarms passes over what it cannot read.** A damaged number, or a row of a marked Swarm, adds nothing to it, and the request neither marks nor logs that Swarm. For the store limit of §13.4, one window adds at most what a full window may hold.

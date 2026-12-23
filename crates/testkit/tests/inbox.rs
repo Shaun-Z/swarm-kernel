@@ -530,7 +530,7 @@ mod tests {
     /// follows it and repeats nothing before it.
     fn pruned<S: FixtureStore>() {
         let mut f = fixture();
-        let far = json!({"expires_at_utc_ms": NOW + 1_000 * HOUR});
+        let far = json!({"expires_at_utc_ms": NOW + 100 * HOUR});
         for n in 1..=3 {
             add(&mut f, n, "bob", "queued", &far);
         }

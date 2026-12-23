@@ -248,6 +248,14 @@ pub enum HandbackPart {
 }
 
 impl HandbackPart {
+    pub const ALL: [Self; 5] = [
+        Self::Header,
+        Self::Policy,
+        Self::Lineage,
+        Self::Intents,
+        Self::Deliveries,
+    ];
+
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Header => "header",

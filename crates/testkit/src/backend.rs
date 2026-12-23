@@ -402,10 +402,12 @@ impl FixtureStore for SqliteStore {
         let dir = temp_store_dir()?;
         SqliteStore::open(&dir, faults as Arc<dyn FaultInjector>).map_err(err)
     }
-    fn reopen(self, faults: Arc<Failpoints>) -> Result<Self, String> {
+    fn reopen(mut self, faults: Arc<Failpoints>) -> Result<Self, String> {
+        // A ledger that a test damaged may refuse this; the start then says why.
+        let _ = self.seed_switches();
         let dir = self.dir().ok_or("store directory")?.to_path_buf();
         drop(self);
-        SqliteStore::open(&dir, faults as Arc<dyn FaultInjector>).map_err(err)
+        SqliteStore::open_to_serve(&dir, faults as Arc<dyn FaultInjector>).map_err(err)
     }
     fn seed_swarm(&mut self, s: SwarmRecord) -> Result<(), String> {
         SqliteStore::seed_swarm(self, &s).map_err(err)

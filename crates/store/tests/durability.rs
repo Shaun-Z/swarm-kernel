@@ -903,11 +903,11 @@ mod tests {
         for point in [points::PRINCIPAL, points::PRINCIPAL_COMMIT] {
             let mut h = harness();
             let store = h.service.store_mut();
-            for (child, hash) in [(driver, [1; 32]), (observer, [2; 32])] {
-                store
-                    .create_principal(child, Some(OP.parse().unwrap()), hash, WallMs(NOW))
-                    .unwrap();
-            }
+            // The fixture stores its driver itself.
+            assert!(store.principal(&driver).unwrap().is_some());
+            store
+                .create_principal(observer, Some(OP.parse().unwrap()), [2; 32], WallMs(NOW))
+                .unwrap();
             store
                 .set_passphrase(
                     PassphraseRecord {
@@ -1063,10 +1063,9 @@ mod tests {
         let kept = store.principal(&op).unwrap().unwrap().scopes;
         assert_eq!(kept.into_iter().collect::<Vec<_>>(), [swarm]);
         assert!(store.principals().is_err(), "the row is unreadable");
-        let done = store
-            .revoke_principal(&op, WallMs(NOW), &[])
-            .unwrap()
-            .unwrap();
+        // Through the service, which ends the driver's sessions with it.
+        let (done, _) = h.service.revoke_principal(&op).unwrap();
+        let store = h.service.store_mut();
         assert_eq!(done.orphaned_count, 2);
         assert_eq!(done.orphaned, [SWARM.parse().unwrap()]);
         let p = store.principal(&op).unwrap().unwrap();
@@ -3269,7 +3268,7 @@ mod tests {
         ] {
             c.execute(
                 "UPDATE deliveries SET state = ?1, lease_epoch = 1, lease_open = 0,
-                     exposed = 1, outcome_unknown = 1, stranded = 1 WHERE delivery_id = ?2",
+                     terminal_at = iif(?1 IN ('expired', 'consumed'), 5, NULL), exposed = 1, outcome_unknown = 1, stranded = 1 WHERE delivery_id = ?2",
                 [state, D1],
             )
             .unwrap();

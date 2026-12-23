@@ -506,12 +506,28 @@ impl<S: Store> Service<S> {
 
     // ------------------------------------------------------------ timer
 
-    /// What a kernel does once before it serves its first request, for no caller. It is
-    /// not part of [`Service::new`], because the offline commands open the ledger
-    /// read-only. Damage it meets marks its Swarm; nothing here stops the start.
-    pub fn start(&mut self) {
+    /// What a kernel does once before it serves its first request, for no caller; a second
+    /// call does nothing. It is not part of [`Service::new`], because the offline commands
+    /// open the ledger read-only. Damage it meets marks its Swarm.
+    ///
+    /// # Errors
+    /// A comparison that nothing repeats later could not run. The kernel must not serve:
+    /// it would hand out what nobody compared (SPEC §15.11).
+    pub fn start(&mut self) -> Result<(), KernelError> {
+        if self.started {
+            return Ok(());
+        }
+        // First what the check of the ledger found: whatever fails below, no damaged Swarm
+        // is served.
+        self.contain_damage();
+        self.check_proposals();
+        self.check_messages()?;
+        self.check_manifests();
+        self.check_handbacks()?;
         let now = self.now();
         self.correct_waits(now);
+        self.started = true;
+        Ok(())
     }
 
     /// Shortens a wait whose end is further away than the wait itself, because the wall
@@ -519,8 +535,21 @@ impl<S: Store> Service<S> {
     /// tries a failed write again. Never a request: this writes for every Swarm (SPEC
     /// §15.11).
     fn correct_waits(&mut self, now: WallMs) {
-        if !self.waits_checked {
-            self.waits_checked = self.clamp_waits(now).is_ok();
+        if self.waits_checked {
+            return;
+        }
+        match self.clamp_waits(now) {
+            Ok(()) => self.waits_checked = true,
+            // One line until it succeeds, not one per pass.
+            Err(e) if !self.waits_noted => {
+                self.waits_noted = true;
+                self.notes.push(format!(
+                    "the correction of waits after a change of the clock failed ({}); \
+                     retried by the timer",
+                    e.code().as_str()
+                ));
+            }
+            Err(_) => {}
         }
     }
 

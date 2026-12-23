@@ -11,6 +11,7 @@
 //! recorded; nothing is handed to the native path by the kernel.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::convert::Infallible;
 
 use swarm_kernel_core::authority::{
     Authority, AuthorityRecord, HandbackConsume, HandbackConsumption, HandbackMeta,
@@ -28,11 +29,12 @@ use swarm_kernel_core::lineage::{
     Intent, IntentState, IntentUpsert, LifecycleWrite, LineageMember, MAX_LINEAGE_GRANTS_BYTES,
     ProposalState, SettlementReason,
 };
-use swarm_kernel_core::traits::{DeliveryRecord, OperationKey, WallMs};
+use swarm_kernel_core::traits::{DeliveryRecord, DrainAtStart, OperationKey, PrincipalRef, WallMs};
 use swarm_kernel_proto::authority::{
     SettledCount, SettledKind, SwarmModeBeginParams, SwarmModeBeginResult, SwarmModeCommitParams,
     SwarmModeCommitResult, manifest_digest,
 };
+use swarm_kernel_proto::envelope::Method;
 use swarm_kernel_proto::handback::{
     BeforeAfter, HandbackConsumedWire, HandbackDeliveryWire, HandbackHeaderWire,
     HandbackIntentWire, HandbackPart, HandbackRevisions, LineageRecordWire,
@@ -55,6 +57,35 @@ use crate::service::{Service, Store, audit, invalid, not_found, to_object};
 /// derivation is next to `MAX_HANDBACK_INTENTS`). Both hold by construction, so the
 /// begin refusal is defensive.
 const MAX_NATIVE_MANIFEST: usize = 5_887;
+
+/// Whether a manifest has the digest and the count that the answer to its begin gave. The
+/// answer is the one to the request that the switch names, or the one that names the
+/// switch; without either nothing follows.
+fn as_begun(d: &DrainAtStart) -> bool {
+    let parsed = |bytes: &[u8]| serde_json::from_slice::<SwarmModeBeginResult>(bytes).ok();
+    let kinds = d
+        .items
+        .iter()
+        .map(|(item, kind)| Some((item.as_str(), SettlementKind::parse(kind)?)))
+        .collect::<Option<Vec<_>>>();
+    let stored = kinds.and_then(|k| manifest_digest(k).ok());
+    d.answers.iter().all(|(its_own, answer)| {
+        let answer = parsed(answer);
+        let names = answer
+            .as_ref()
+            .is_some_and(|a| a.transition_id.0 == d.transition);
+        match answer {
+            _ if !its_own && !names => true,
+            Some(a) => {
+                *its_own
+                    && names
+                    && Some(&a.manifest_digest) == stored.as_ref()
+                    && u64::try_from(d.items.len()) == Ok(a.manifest_count.get())
+            }
+            None => false,
+        }
+    })
+}
 
 /// The kernel version recorded in hand-back records.
 pub(super) const KERNEL_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -136,17 +167,40 @@ pub(super) fn stored_header(bytes: &[u8]) -> Result<HandbackHeaderWire, KernelEr
     header_from(object)
 }
 
-/// Where a stored header belongs: its Swarm and its revisions, checked like
-/// [`stored_header`] but also for a record without `last_origin_seq`, which
-/// `swarm.mode.get` still has to name.
-pub(super) fn stored_place(
-    bytes: &[u8],
-) -> Result<(HandbackId, SwarmId, HandbackRevisions), KernelError> {
+/// What a stored header says of its record.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct Place {
+    id: HandbackId,
+    pub(super) swarm: SwarmId,
+    transition: Option<TransitionId>,
+}
+
+impl Place {
+    pub(super) fn named_by(header: &HandbackHeaderWire) -> Self {
+        Self {
+            id: header.handback_id.0,
+            swarm: header.swarm_id.0,
+            transition: header.transition_id.as_ref().map(|t| t.0),
+        }
+    }
+
+    pub(super) fn of(meta: &HandbackMeta) -> Self {
+        Self {
+            id: meta.handback_id,
+            swarm: meta.swarm,
+            transition: meta.transition,
+        }
+    }
+}
+
+/// Where a stored header belongs, and its revisions, checked like [`stored_header`] but
+/// also for a record without `last_origin_seq`, which `swarm.mode.get` still has to name.
+pub(super) fn stored_place(bytes: &[u8]) -> Result<(Place, HandbackRevisions), KernelError> {
     let mut object = header_object(bytes)?;
     // Only for the check: the header and this value are dropped here.
     object.entry(NUMBER).or_insert_with(|| 0.into());
     let h = header_from(object)?;
-    Ok((h.handback_id.0, h.swarm_id.0, h.revisions))
+    Ok((Place::named_by(&h), h.revisions))
 }
 
 /// The lineage record of a generation, with its termination.
@@ -440,6 +494,23 @@ impl<S: Store> Service<S> {
             serde_json::from_slice(&detail.begin_params).map_err(|_| KernelError::CorruptStore)?;
         let native_mode = begin.native_mode.ok_or(KernelError::CorruptStore)?.0;
         let manifest = self.store.manifest(&detail.record.transition_id)?;
+        let answer = self.store.operation(&OperationKey {
+            principal: PrincipalRef::Operator(detail.principal),
+            method: Method::SwarmModeBegin.as_str(),
+            operation_id: detail.record.operation_id.clone(),
+        })?;
+        let begun = DrainAtStart {
+            swarm,
+            transition: detail.record.transition_id,
+            items: manifest
+                .iter()
+                .map(|m| (m.item_ref.clone(), m.kind.as_str().to_owned()))
+                .collect(),
+            answers: answer.into_iter().map(|a| (true, a.result)).collect(),
+        };
+        if !as_begun(&begun) {
+            return self.decoded(&swarm, "manifest item", Err::<_, ()>(()));
+        }
         let frozen: BTreeMap<&str, &ManifestItem> =
             manifest.iter().map(|m| (m.item_ref.as_str(), m)).collect();
         // Current state of every item the downgrade settles or reports.
@@ -869,8 +940,27 @@ impl<S: Store> Service<S> {
 
     // ------------------------------------------------------------ hand-back reads
 
+    /// The place that the header of record `h` names, when it is another one than the row
+    /// says: the digest covers the header and not the row. A header that does not read is
+    /// damage of the Swarm of the row.
+    fn misplaced(&self, h: &HandbackMeta) -> Result<Option<Place>, KernelError> {
+        let header = self.handback_single(&h.handback_id, StorePart::Header);
+        match header.and_then(|bytes| stored_place(&bytes)) {
+            Ok((place, _)) => Ok(Some(place).filter(|p| *p != Place::of(h))),
+            Err(KernelError::CorruptStore) => Err(self.damaged_handback(&h.swarm)),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Records that a hand-back of `swarm` is damaged.
+    fn damaged_handback(&self, swarm: &SwarmId) -> KernelError {
+        let Err(e) = self.decoded(swarm, "handback", Err::<Infallible, ()>(()));
+        e
+    }
+
     /// The stored record `id` of `swarm`; `not_found` when unknown there or the Swarm
-    /// is outside the caller's scopes.
+    /// is outside the caller's scopes. A record whose header names another place is
+    /// shown to nobody; the other Swarm is marked too if the caller has it.
     fn read_handback(
         &self,
         caller: &Caller,
@@ -878,7 +968,14 @@ impl<S: Store> Service<S> {
         id: &HandbackId,
     ) -> Result<HandbackMeta, KernelError> {
         self.in_scope(caller, swarm)?;
-        self.store.handback(swarm, id)?.ok_or_else(not_found)
+        let meta = self.store.handback(swarm, id)?.ok_or_else(not_found)?;
+        let Some(place) = self.misplaced(&meta)? else {
+            return Ok(meta);
+        };
+        if place.swarm != *swarm && self.in_scope(caller, &place.swarm).is_ok() {
+            self.damaged_handback(&place.swarm);
+        }
+        Err(self.damaged_handback(swarm))
     }
 
     /// The single item of `part` (`header` or `policy`).
@@ -1051,6 +1148,62 @@ impl<S: Store> Service<S> {
             None
         };
         Ok(wrap(items, cursor))
+    }
+
+    /// Marks the Swarms with an open drain whose manifest is not the one that the answer to
+    /// `swarm.mode.begin` names (SPEC §15.11): the commit would not wait for an item that
+    /// is still open.
+    pub(crate) fn check_manifests(&mut self) {
+        match self.store.drains_at_start() {
+            Ok(drains) => {
+                for d in drains.iter().filter(|d| !as_begun(d)) {
+                    // Recorded here and marked below.
+                    let _ = self.decoded(&d.swarm, "manifest item", Err::<(), ()>(()));
+                }
+            }
+            Err(e) => self.notes.push(format!(
+                "the check of the open switches failed ({})",
+                KernelError::from(e).code().as_str()
+            )),
+        }
+        self.contain_damage();
+    }
+
+    /// Marks the Swarms with a hand-back whose items are not the ones its digest was made
+    /// of (SPEC §15.11), or whose row says another place than its header: then both Swarms.
+    /// `swarm.handback.get` shows the items without another comparison, so a check that
+    /// fails is an error of the start.
+    pub(crate) fn check_handbacks(&mut self) -> Result<(), KernelError> {
+        let checked = self
+            .store
+            .handbacks_at_start()
+            .map_err(KernelError::from)
+            .and_then(|all| {
+                for h in all {
+                    // Recorded here and marked below.
+                    match self.stored_digest(&h) {
+                        Ok(d) if d.as_str() == h.digest => {}
+                        Ok(_) | Err(KernelError::CorruptStore) => {
+                            self.damaged_handback(&h.swarm);
+                        }
+                        Err(e) => return Err(e),
+                    }
+                    match self.misplaced(&h) {
+                        Ok(None) | Err(KernelError::CorruptStore) => {}
+                        Ok(Some(place)) => {
+                            self.damaged_handback(&h.swarm);
+                            // An unknown Swarm has nothing to stop.
+                            if !matches!(self.store.swarm(&place.swarm), Ok(None)) {
+                                self.damaged_handback(&place.swarm);
+                            }
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+                Ok(())
+            });
+        self.contain_damage();
+        checked
     }
 
     /// Recomputes `handback_digest` from the stored items, part by part.

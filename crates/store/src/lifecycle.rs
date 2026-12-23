@@ -14,7 +14,8 @@ use swarm_kernel_core::ids::{
 use swarm_kernel_core::lineage::{
     ApprovedLaunch, Intent, IntentFilter, IntentKind, IntentLease, IntentOrigin, IntentState,
     IntentUpsert, LaunchDigests, LifecycleStore, LifecycleWrite, LineageMember, LineageState,
-    Proposal, ProposalState, SessionPin, SettlementReason, SpawnReason, TerminationReason,
+    PROPOSAL_LIFETIME_MS, Proposal, ProposalState, SessionPin, SettlementReason, SpawnReason,
+    TerminationReason,
 };
 use swarm_kernel_core::operator::GrantId;
 use swarm_kernel_core::traits::{StoreError, WallMs};
@@ -55,11 +56,11 @@ fn split<T: std::str::FromStr>(text: &str) -> Result<Vec<T>, StoreError> {
 
 // ---------------------------------------------------------------- lineage rows
 
-const LINEAGE_COLUMNS: &str = "swarm_id, member_id, generation, parent_member_id, provider, \
+pub(crate) const LINEAGE_COLUMNS: &str = "swarm_id, member_id, generation, parent_member_id, provider, \
     grants, depth, state, origin_node, admitted_at, activated_at, activated_epoch, \
     terminated_at, terminated_reason, terminated_by";
 
-type LineageRow = (
+pub(crate) type LineageRow = (
     String,
     String,
     i64,
@@ -77,7 +78,7 @@ type LineageRow = (
     Option<String>,
 );
 
-fn lineage_row(r: &Row<'_>) -> rusqlite::Result<LineageRow> {
+pub(crate) fn lineage_row(r: &Row<'_>) -> rusqlite::Result<LineageRow> {
     Ok((
         r.get(0)?,
         r.get(1)?,
@@ -97,7 +98,7 @@ fn lineage_row(r: &Row<'_>) -> rusqlite::Result<LineageRow> {
     ))
 }
 
-fn lineage_from(row: LineageRow) -> Result<LineageMember, StoreError> {
+pub(crate) fn lineage_from(row: LineageRow) -> Result<LineageMember, StoreError> {
     let (swarm, member, generation, parent, provider, grants, depth, state, node, admitted) = (
         row.0, row.1, row.2, row.3, row.4, row.5, row.6, row.7, row.8, row.9,
     );
@@ -170,12 +171,12 @@ fn upsert_lineage(tx: &Connection, m: &LineageMember) -> Result<(), StoreError> 
 
 // ---------------------------------------------------------------- proposals
 
-const PROPOSAL_COLUMNS: &str = "proposal_id, swarm_id, parent_member_id, member_id, provider, \
+pub(crate) const PROPOSAL_COLUMNS: &str = "proposal_id, swarm_id, parent_member_id, member_id, provider, \
     grants, depth, request_digest, launch_digest, prompt_digest, replay_key, reasons, \
     proposal_digest, state, created_at, expires_at, decided_at, decided_by, decision_auth, \
     decision_grant";
 
-fn proposal_from(r: &Row<'_>) -> rusqlite::Result<Result<Proposal, StoreError>> {
+pub(crate) fn proposal_from(r: &Row<'_>) -> rusqlite::Result<Result<Proposal, StoreError>> {
     let raw = (
         r.get::<_, String>(0)?,
         r.get::<_, String>(1)?,
@@ -209,6 +210,15 @@ fn proposal_from(r: &Row<'_>) -> rusqlite::Result<Result<Proposal, StoreError>> 
         if reasons.is_empty() {
             return Err(corrupt());
         }
+        let (created_at, expires_at) = (uint(rest.4)?, uint(rest.5)?);
+        if !(1..=PROPOSAL_LIFETIME_MS).contains(&expires_at.saturating_sub(created_at)) {
+            return Err(corrupt());
+        }
+        let state = ProposalState::parse(&rest.3).ok_or_else(corrupt)?;
+        // The time of the decision comes with it.
+        if rest.6.is_some() != (state != ProposalState::Pending) {
+            return Err(corrupt());
+        }
         Ok(Proposal {
             proposal_id: parse::<ProposalId>(&raw.0)?,
             swarm: parse::<SwarmId>(&raw.1)?,
@@ -225,9 +235,9 @@ fn proposal_from(r: &Row<'_>) -> rusqlite::Result<Result<Proposal, StoreError>> 
             replay_key: parse::<ReplayKey>(&rest.0)?,
             reasons,
             proposal_digest: bytes32(rest.2)?,
-            state: ProposalState::parse(&rest.3).ok_or_else(corrupt)?,
-            created_at: WallMs(uint(rest.4)?),
-            expires_at: WallMs(uint(rest.5)?),
+            state,
+            created_at: WallMs(created_at),
+            expires_at: WallMs(expires_at),
             decided_at: opt_wall(rest.6)?,
             decided_by: rest.7.as_deref().map(parse::<OperatorId>).transpose()?,
             decision_auth: rest
@@ -283,7 +293,7 @@ fn upsert_proposal(tx: &Connection, p: &Proposal) -> Result<(), StoreError> {
 
 // ---------------------------------------------------------------- intents
 
-const INTENT_COLUMNS: &str = "intent_id, swarm_id, seq, kind, member_id, generation, origin, \
+pub(crate) const INTENT_COLUMNS: &str = "intent_id, swarm_id, seq, kind, member_id, generation, origin, \
     expected_session, expected_epoch, binding, launch_digest, prompt_digest, \
     placement_project, placement_workspace, project_ref, publication_digest, depends_on, \
     replay_key, state, lease_epoch, outcome_unknown, lease_driver_epoch, lease_idempotent, \
@@ -291,7 +301,7 @@ const INTENT_COLUMNS: &str = "intent_id, swarm_id, seq, kind, member_id, generat
     lease_attach_epoch, pin_driver, pin_kind";
 
 #[allow(clippy::type_complexity)]
-fn intent_from(r: &Row<'_>) -> rusqlite::Result<Result<Intent, StoreError>> {
+pub(crate) fn intent_from(r: &Row<'_>) -> rusqlite::Result<Result<Intent, StoreError>> {
     let a = (
         r.get::<_, String>(0)?,
         r.get::<_, String>(1)?,
@@ -395,6 +405,11 @@ fn intent_from(r: &Row<'_>) -> rusqlite::Result<Result<Intent, StoreError>> {
         if depends_on.len() > 2 {
             return Err(corrupt());
         }
+        let state = IntentState::parse(&b.8).ok_or_else(corrupt)?;
+        // The time of the end comes with the end.
+        if c.6.is_some() != state.is_terminal() {
+            return Err(corrupt());
+        }
         Ok(Intent {
             intent_id: parse::<IntentId>(&a.0)?,
             swarm: parse::<SwarmId>(&a.1)?,
@@ -411,7 +426,7 @@ fn intent_from(r: &Row<'_>) -> rusqlite::Result<Result<Intent, StoreError>> {
             publication_digest: b.5.map(bytes32).transpose()?,
             depends_on,
             replay_key: parse::<ReplayKey>(&b.7)?,
-            state: IntentState::parse(&b.8).ok_or_else(corrupt)?,
+            state,
             lease_epoch: uint(c.0)?,
             outcome_unknown: c.1,
             lease,
@@ -825,6 +840,23 @@ impl LifecycleStore for SqliteStore {
         Ok(rows)
     }
 
+    fn proposals_at_start(&self) -> Result<Vec<Proposal>, StoreError> {
+        self.read(|c| {
+            // `NOT INDEXED`: an index that lost a row must not hide it.
+            let sql = format!(
+                "SELECT {PROPOSAL_COLUMNS} FROM proposals NOT INDEXED WHERE state = 'pending'"
+            );
+            let mut stmt = c.prepare(&sql).map_err(|e| sql_err(&e))?;
+            let rows = stmt
+                .query_map([], |r| {
+                    let row = proposal_from(r).unwrap_or_else(|e| Err(sql_err(&e)));
+                    Ok((r.get(1).ok(), row))
+                })
+                .map_err(|e| sql_err(&e))?;
+            self.readable("proposal", rows, usize::MAX)
+        })
+    }
+
     fn proposals_page(
         &self,
         swarm: &SwarmId,
@@ -1064,8 +1096,18 @@ impl LifecycleStore for SqliteStore {
                        WHERE state = 'terminated' AND terminated_at < ?1 AND ", served!("swarm_id", "?3"), " LIMIT ?2)"),
                     concat!("DELETE FROM proposals WHERE proposal_id IN (SELECT proposal_id FROM proposals
                        WHERE state <> 'pending' AND decided_at < ?1 AND ", served!("swarm_id", "?3"), " LIMIT ?2)"),
-                    concat!("DELETE FROM intents WHERE intent_id IN (SELECT intent_id FROM intents
-                       WHERE state IN ('done', 'failed', 'cancelled') AND settled_at < ?1 AND ", served!("swarm_id", "?3"), " LIMIT ?2)"),
+                    // The newest `done` `create` or `reset` of a member says which launch
+                    // it was bound with (SPEC §15.11). It stays as long as an older one does,
+                    // whatever the clock said when each was settled.
+                    concat!("DELETE FROM intents WHERE intent_id IN (SELECT intent_id FROM intents AS i
+                       WHERE state IN ('done', 'failed', 'cancelled') AND settled_at < ?1 AND ", served!("swarm_id", "?3"), "
+                         AND NOT (state = 'done' AND kind IN ('create', 'reset') AND EXISTS (
+                           SELECT 1 FROM intents AS o
+                           WHERE o.swarm_id = i.swarm_id AND o.member_id = i.member_id
+                             AND o.seq < i.seq AND o.generation IS i.generation
+                             AND o.state = 'done' AND o.kind IN ('create', 'reset')
+                             AND o.settled_at >= ?1))
+                       ORDER BY i.rowid LIMIT ?2)"),
                 ];
                 for sql in statements {
                     let left = limit.saturating_sub(i64::try_from(removed).unwrap_or(i64::MAX));
