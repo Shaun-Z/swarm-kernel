@@ -15,7 +15,7 @@ mod tests {
     };
     use swarm_kernel_server::service::AFTER_COMMIT;
     use swarm_kernel_store::{DB_FILE, OpenError, SCHEMA_VERSION, SqliteStore, points};
-    use swarm_kernel_testkit::backend::{DirGuard, FixtureStore, make_private_dir, temp_store_dir};
+    use swarm_kernel_testkit::backend::{DirGuard, FixtureStore, temp_store_dir};
     use swarm_kernel_testkit::fakes::Failpoints;
     use swarm_kernel_testkit::harness::{Harness, Response, SWARM};
 
@@ -1532,7 +1532,7 @@ mod tests {
         for run in 0..runs {
             let dir = temp_store_dir().unwrap();
             let _guard = DirGuard(dir.clone());
-            make_private_dir(&dir).unwrap();
+            swarm_kernel_testkit::backend::make_private_dir(&dir).unwrap();
             let mut child = Command::new(&exe)
                 .args([
                     "--exact",

@@ -17,8 +17,10 @@ use swarm_kernel_store::{OpenError, SqliteStore};
 
 use swarm_kernel::cli::{self, Command, Invocation, PassphraseAction};
 use swarm_kernel::home::{self, LockState};
-use swarm_kernel::{config, log, os, reading};
+#[cfg(unix)]
+use swarm_kernel::{config, log};
 use swarm_kernel::{operator, terminal};
+use swarm_kernel::{os, reading};
 use swarm_kernel_core::error::KernelError;
 use swarm_kernel_core::ids::{NodeId, OperatorId};
 use swarm_kernel_core::traits::PrincipalStore;
