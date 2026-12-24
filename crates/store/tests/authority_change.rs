@@ -2414,6 +2414,35 @@ mod tests {
         }
     }
 
+    /// A handle names an object only together with its kind.
+    #[test]
+    fn the_same_handle_of_another_kind_is_another_object() {
+        let mut w = World::new();
+        let sql = format!("DELETE FROM sessions WHERE swarm_id = '{OTHER}' AND member = 'dora'");
+        assert_eq!(w.sql(&sql), 1);
+        let p = json!({"swarm_id": SWARM, "worker_generation": 2,
+            "binding_kinds": ["paseo", "acme.chat"], "operation_id": w.op()});
+        w.done("a", "driver.attach", &p);
+        // `z` waits for its bind while `dora` goes.
+        let z = json!({"member_id": "z", "role_id": "boss", "provider": "p"});
+        let plan = json!([{"action": "create", "member_id": "z", "binding_kind": "acme.chat",
+            "replay_key": "z-1", "launch_digest": digest("bb"), "prompt_digest": digest("cc")}]);
+        w.commit(&[z], "", &plan).unwrap();
+        let all = w.leased("a");
+        let create = all.iter().find(|i| i["member_id"] == "z").unwrap();
+        let p = json!({"swarm_id": SWARM, "operation_id": w.op(), "member_id": "z",
+            "intent_id": create["intent_id"],
+            "binding": {"kind": "acme.chat", "handle": "agent-dora"}});
+        assert!(w.remove("dora"));
+        w.done("a", "session.bind", &p);
+        let all = w.leased("a");
+        assert!(
+            all.iter()
+                .any(|i| i["kind"] == "archive" && i["member_id"] == "dora"),
+            "{all:?}"
+        );
+    }
+
     /// An `archive` that the operator plans for a member that stays names its current session.
     #[test]
     fn a_planned_archive_of_a_current_session_goes_out() {

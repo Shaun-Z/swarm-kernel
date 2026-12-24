@@ -256,6 +256,13 @@ mod tests {
             self.gated("policy.commit", &p)
         }
 
+        fn send_to(&mut self, to: &str) {
+            let key = self.op();
+            let p = json!({"swarm_id": SWARM, "from": lead(SWARM), "to": to, "thread_id": "t",
+                "summary": "s", "body": "b", "idempotency_key": key});
+            self.done("a", "message.send", &p);
+        }
+
         fn name(&mut self, swarm: &str, name: &str) -> Result<Value, Refused> {
             self.commit(swarm, |p| named(p, name))
         }
@@ -806,6 +813,72 @@ mod tests {
             w.is_taken(SWARM, "kid");
             w.spawn(OTHER, "kid").unwrap();
         }
+    }
+
+    /// What only one check of the start finds in a row that waits: a deadline that is too far
+    /// away, a state that contradicts another column, or an approval that says something else.
+    /// The operator gives no used ID beside it, and a start does not serve the Swarm.
+    #[test]
+    fn a_used_name_waits_for_the_repair_of_every_open_row() {
+        const YEAR: u64 = 31_536_000_000;
+        let waits = "state NOT IN ('done', 'failed', 'cancelled')";
+        let of = |table: &str, set: &str, which: &str| {
+            let swarm = if table == "deliveries" {
+                "swarm"
+            } else {
+                "swarm_id"
+            };
+            format!(
+                "UPDATE {table} SET {set} WHERE rowid = (SELECT max(rowid) FROM {table}
+                 WHERE {swarm} = '{SWARM}' AND {which})"
+            )
+        };
+        let far = format!("expires_at = expires_at + {YEAR}");
+        let mut wrong = Vec::new();
+        for damage in [
+            of("proposals", &far, "state = 'pending'"),
+            of("deliveries", &far, "state = 'queued'"),
+            of("deliveries", "terminal_at = 5", "state = 'queued'"),
+            of(
+                "intents",
+                &format!("pin_driver = '{A}', pin_kind = 'paseo'"),
+                "kind = 'create' AND state = 'pending'",
+            ),
+            of("lineage", "provider = 'z'", "member_id = 'asked'"),
+            of("lineage", "parent_member_id = 'bob'", "member_id = 'asked'"),
+            of(
+                "intents",
+                "launch_digest = prompt_digest",
+                &format!("origin = 'approve' AND {waits}"),
+            ),
+            of(
+                "intents",
+                "member_id = 'new'",
+                &format!("origin = 'approve' AND {waits}"),
+            ),
+        ] {
+            let mut w = World::new("");
+            w.end("kid");
+            let first = w.propose(SWARM, "asked");
+            w.approve(&first).unwrap();
+            w.propose(SWARM, "later");
+            w.spawn(SWARM, "new").unwrap();
+            w.send_to("bob");
+            w.one(&damage);
+            let before = w.dump();
+            let r = w.name(SWARM, "kid");
+            let same = w.dump() == before;
+            let marked = !w.served(SWARM);
+            assert!(w.served(OTHER), "{damage}");
+            w = w.restart();
+            assert!(!w.served(SWARM), "{damage}: a start serves it");
+            if r != no("corrupt_store", "") || !same || !marked {
+                wrong.push(format!(
+                    "{damage}: {r:?}, unchanged {same}, marked {marked}"
+                ));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     // ------------------------------------------------------------ one transaction
