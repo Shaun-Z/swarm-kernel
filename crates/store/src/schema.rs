@@ -6,6 +6,8 @@
 /// The schema version this build writes. A database with a higher version was
 /// written by a newer kernel and is refused (no downgrade).
 pub const VERSION: u32 = 19;
+/// The first version with the table `used_members`.
+pub const USED_MEMBERS: u32 = 19;
 
 /// Migration `n` (index `n - 1`) moves the schema from version `n - 1` to `n`.
 pub const MIGRATIONS: [&str; 19] = [
@@ -864,11 +866,84 @@ CREATE INDEX deliveries_inbox ON deliveries (swarm, recipient, admission_order)
     WHERE state IN ('queued', 'dispatching', 'handed_off', 'uncertain');
 ";
 
+/// SQL for whether the text `$name` is a member ID as `MemberId` reads one. A `GLOB` ends at a
+/// NUL, so the bytes are counted too.
+macro_rules! is_member_id {
+    ($name:literal) => {
+        concat!(
+            "(typeof(",
+            $name,
+            ") = 'text' AND length(",
+            $name,
+            ") BETWEEN 1 AND 64
+              AND length(CAST(",
+            $name,
+            " AS BLOB)) = length(",
+            $name,
+            ")
+              AND ",
+            $name,
+            " GLOB '[A-Za-z0-9]*' AND ",
+            $name,
+            " NOT GLOB '*[^A-Za-z0-9_-]*')"
+        )
+    };
+}
+
+/// SQL for every member ID that a Swarm of the ledger has used, as far as the other rows
+/// still tell (SPEC §14.3): whoever is or was a policy member or a generated member, or has a
+/// session, an intent or a message. A message is read from its delivery row, which is written
+/// and deleted with it. A parent was a member when its child was admitted or proposed, also one
+/// that never bound. An ID that was only proposed is not used.
+/// A name that cannot be read is left out.
+macro_rules! names_in_rows {
+    () => {
+        concat!(
+            "SELECT swarm_id, member_id FROM (
+                SELECT p.swarm_id AS swarm_id,
+                    CASE WHEN m.type = 'object' THEN json_extract(m.value, '$.member_id') END
+                        AS member_id
+                FROM policies AS p NOT INDEXED,
+                    json_each(CASE WHEN json_valid(CAST(p.policy AS TEXT))
+                        THEN CAST(p.policy AS TEXT) ELSE '{}' END, '$.members') AS m
+                UNION SELECT swarm_id, member_id FROM lineage NOT INDEXED
+                UNION SELECT swarm_id, parent_member_id FROM lineage NOT INDEXED
+                UNION SELECT swarm_id, parent_member_id FROM proposals NOT INDEXED
+                UNION SELECT swarm_id, member_id FROM spawn_history NOT INDEXED
+                UNION SELECT swarm_id, member_id FROM intents NOT INDEXED
+                UNION SELECT swarm_id, member FROM sessions NOT INDEXED
+                UNION SELECT swarm, sender FROM deliveries NOT INDEXED
+                UNION SELECT swarm, recipient FROM deliveries NOT INDEXED
+                UNION SELECT swarm, sender FROM lanes NOT INDEXED
+                UNION SELECT swarm, recipient FROM lanes NOT INDEXED)
+             WHERE ",
+            crate::schema::is_member_id!("member_id"),
+            "
+                AND swarm_id IN (SELECT swarm_id FROM swarms NOT INDEXED)"
+        )
+    };
+}
+pub(crate) use {is_member_id, names_in_rows};
+
 /// DAMAGE-CONTAIN: "no ceiling" and "no grants of its own" are written out, as the JSON
 /// `null`. As a missing value they could not be told from a value that was lost, and both
 /// give more than any list does. Only a value that an earlier kernel left out becomes
 /// `null` here; from now on a missing one is damage.
-const V19: &str = r"
+const V19: &str = concat!(
+    r"
+-- MEMBER-ID (ADR 261222-212328): a member ID that a Swarm has used names the same member for
+-- good. No statement deletes from this table. It is read without its index, which could lose
+-- a row.
+CREATE TABLE used_members (
+    swarm_id TEXT NOT NULL,
+    member_id TEXT NOT NULL,
+    PRIMARY KEY (swarm_id, member_id)
+) STRICT;
+-- Before the records of spawns whose member is gone are deleted below.
+INSERT INTO used_members ",
+    names_in_rows!(),
+    r";
+
 CREATE TABLE credentials_v19 (
     credential_id TEXT PRIMARY KEY,
     swarm_id TEXT NOT NULL,
@@ -951,4 +1026,5 @@ DROP TABLE sessions;
 ALTER TABLE sessions_v19 RENAME TO sessions;
 CREATE INDEX sessions_open_by_driver ON sessions (driver)
     WHERE ended_at IS NULL AND replaced_at IS NULL;
-";
+"
+);

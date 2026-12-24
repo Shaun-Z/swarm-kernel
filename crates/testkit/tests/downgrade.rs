@@ -1407,10 +1407,10 @@ mod tests {
     /// 50,000 terminated generations (49,000 members and 1,000 generations of
     /// `ghost`), 1,000 old sessions of terminated members, 300 decided proposals
     /// and 300 done intents. Each step reads a bounded number of lineage, proposal,
-    /// intent and session rows (a row counter, not timing): a spawn, both history
+    /// intent and session rows (a row counter, not timing): a spawn (also a
+    /// refused one of a used ID), both history
     /// pages, `driver.intents`, delivery scheduling (`driver.lease`), the begin
-    /// toward `native` and its commit. Behaviour is unchanged: the re-spawned
-    /// `ghost` is generation 1,001 and the hand-back carries the live rows only.
+    /// toward `native` and its commit. The hand-back carries the live rows only.
     #[test]
     fn reads_stay_bounded_with_retained_history() {
         reads_stay_bounded(false);
@@ -1457,6 +1457,14 @@ mod tests {
                 "state": "rejected", "created_at_ms": NOW - 1_000}),
             );
         }
+        let spawn = |name: &str, member: &str| {
+            let p = json!({"swarm_id": SWARM,
+                "parent": {"session_id": LEAD, "epoch": 1}, "member_id": member,
+                "provider": "codex", "grants": [], "request_digest": d("aa"),
+                "launch_digest": d("bb"), "prompt_digest": d("cc"),
+                "replay_key": format!("rk-{member}"), "operation_id": format!("op-{name}")});
+            driver(name, "member.spawn", p)
+        };
         let intents = f["intents"].as_array_mut().unwrap();
         for i in 0..300u32 {
             intents.push(json!({"intent_id": rid("int_", i), "kind": "create",
@@ -1473,11 +1481,8 @@ mod tests {
                 driver("occ", "driver.occupancy", json!({"sessions": [
                     {"session": {"session_id": rid("sess_", 0), "epoch": 1}, "state": "running"},
                     {"session": {"session_id": rid("sess_", 1), "epoch": 1}, "state": "running"}]})),
-                driver("spawn", "member.spawn", json!({"swarm_id": SWARM,
-                    "parent": {"session_id": LEAD, "epoch": 1}, "member_id": "ghost",
-                    "provider": "codex", "grants": [], "request_digest": d("aa"),
-                    "launch_digest": d("bb"), "prompt_digest": d("cc"),
-                    "replay_key": "rk-ghost", "operation_id": "op-spawn"})),
+                spawn("used", "ghost"),
+                spawn("spawn", "fresh"),
                 step("intent_page", "operator", "intent.list",
                     json!({"swarm_id": SWARM, "limit": 5})),
                 step("proposal_page", "operator", "member.proposals",
@@ -1491,6 +1496,8 @@ mod tests {
             json!({
                 "step_expectations": [
                     {"name": "occ", "rows_read_at_most": 8},
+                    {"name": "used", "rows_read_at_most": 32,
+                        "error_code": "conflict", "error_reason": "member_exists"},
                     {"name": "spawn", "rows_read_at_most": 32,
                         "result_fields": {"lineage_revision": 2},
                         "result_has": ["member", "intent_id"]},
@@ -1506,7 +1513,8 @@ mod tests {
                         "result_fields": {"mode_revision": 2}}
                 ],
                 "authority": {SWARM: {"authority": "native", "mode_revision": 2}},
-                "lineage": {"ghost": {"state": "admitted", "generation": 1_001},
+                "lineage": {"ghost": {"state": "terminated", "generation": 1_000},
+                    "fresh": {"state": "admitted", "generation": 1},
                     "kid": {"state": "active", "generation": 1},
                     "x48999": {"state": "terminated", "generation": 1}},
                 "handback_counts": {"c": {"lineage": 3, "intents": 2, "deliveries": 1}}

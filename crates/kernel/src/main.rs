@@ -103,9 +103,10 @@ fn run(inv: Invocation) -> Result<(), String> {
             let id = parse_principal(&id)?;
             let (store, _lock) =
                 open_ledger(&home, SqliteStore::open_to_revoke)?.map_err(|e| match e {
-                    OpenError::Corrupt | OpenError::OtherSchema | OpenError::DamagedUpgrade(_) => {
-                        not_revoked(&e, &name(&id))
-                    }
+                    OpenError::Corrupt
+                    | OpenError::OtherSchema
+                    | OpenError::DamagedUpgrade(_)
+                    | OpenError::DamagedName { .. } => not_revoked(&e, &name(&id)),
                     e => opening(e),
                 })?;
             // Through the service, so every session a revoked driver owns ends in the

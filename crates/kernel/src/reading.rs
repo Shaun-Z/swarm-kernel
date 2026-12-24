@@ -69,6 +69,7 @@ fn open_refusal(home: &Path, e: &OpenError) -> Refusal {
         OpenError::Corrupt
         | OpenError::AuditNumbers
         | OpenError::DamagedUpgrade(_)
+        | OpenError::DamagedName { .. }
         | OpenError::OtherSchema => "corrupt_store",
     };
     refusal(code, e)

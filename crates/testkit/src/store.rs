@@ -143,6 +143,8 @@ pub struct Tables {
     swarms: BTreeMap<SwarmId, SwarmRecord>,
     grants: BTreeSet<(PrincipalRef, SwarmId)>,
     policies: BTreeMap<SwarmId, PolicyRecord>,
+    /// Every member ID that a Swarm has used.
+    used: BTreeSet<(SwarmId, MemberId)>,
     sessions: BTreeMap<SessionId, SessionRecord>,
     current: BTreeMap<(SwarmId, MemberId), SessionId>,
     /// Lease service order per (swarm, recipient, sender), from `lease_counter`.
@@ -336,6 +338,9 @@ impl MemoryStore {
         content: Vec<u8>,
     ) {
         let id = delivery.message_id;
+        for name in [&delivery.sender, &delivery.recipient] {
+            self.t.used.insert((id.swarm, name.clone()));
+        }
         let seq = self
             .t
             .seqs
@@ -364,6 +369,7 @@ impl MemoryStore {
     /// Inserts a session as a fixture; it becomes current if its epoch is the highest.
     pub fn seed_session(&mut self, session: SessionRecord) {
         let key = (session.swarm, session.member.clone());
+        self.t.used.insert(key.clone());
         let newer = match self
             .t
             .current
@@ -437,6 +443,7 @@ impl MemoryStore {
     }
 
     pub fn seed_policy(&mut self, policy: PolicyRecord) {
+        record_used(&mut self.t, &policy);
         self.t.policies.insert(policy.swarm, policy);
     }
 
@@ -1561,6 +1568,12 @@ impl ControlStore for MemoryStore {
         Ok(self.counted(rows))
     }
 
+    fn bindings_of(&self, driver: &DriverId) -> Result<Vec<(SessionId, Vec<u8>)>, StoreError> {
+        let rows = open_sessions_in(self.read()?, &SessionOwner::Driver(*driver));
+        let rows = self.counted(rows).into_iter();
+        Ok(rows.map(|s| (s.session_id, s.binding)).collect())
+    }
+
     fn open_sessions(&self, swarm: &SwarmId) -> Result<Vec<SessionRecord>, StoreError> {
         let t = self.read()?;
         let mut rows: Vec<SessionRecord> = t
@@ -1765,8 +1778,21 @@ fn commit_policy_in(
     if let Some(by) = by {
         t.shadow.committers.insert(policy.swarm, by);
     }
+    record_used(t, &policy);
     t.policies.insert(policy.swarm, policy);
     Ok(())
+}
+
+/// Records the members of `policy` as used IDs.
+fn record_used(t: &mut Tables, policy: &PolicyRecord) {
+    let value: serde_json::Value = serde_json::from_slice(&policy.policy).unwrap_or_default();
+    let members = value.get("members").and_then(|m| m.as_array());
+    for m in members.into_iter().flatten() {
+        let id = m.get("member_id").and_then(|id| id.as_str());
+        if let Some(id) = id.and_then(|id| id.parse().ok()) {
+            t.used.insert((policy.swarm, id));
+        }
+    }
 }
 
 /// SPEC §15.4 "A session ends": the named session must be its member's latest and
@@ -2420,6 +2446,19 @@ impl LifecycleStore for MemoryStore {
         Ok(self.counted(rows))
     }
 
+    fn used_id(
+        &self,
+        swarm: &SwarmId,
+        member: &MemberId,
+    ) -> Result<swarm_kernel_core::traits::UsedId, StoreError> {
+        let used = self.read()?.used.contains(&(*swarm, member.clone()));
+        Ok(if used {
+            swarm_kernel_core::traits::UsedId::Yes
+        } else {
+            swarm_kernel_core::traits::UsedId::No
+        })
+    }
+
     fn latest_lineage(
         &self,
         swarm: &SwarmId,
@@ -2868,6 +2907,7 @@ fn commit_lifecycle_in(t: &mut Tables, w: &LifecycleWrite) -> Result<(), StoreEr
         if m.swarm != w.swarm {
             return Err(StoreError::Conflict);
         }
+        t.used.insert((m.swarm, m.member_id.clone()));
         t.lineage
             .insert((m.swarm, m.member_id.clone(), m.generation), m.clone());
     }

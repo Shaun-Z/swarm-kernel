@@ -17,7 +17,8 @@ use swarm_kernel_core::binding::{
 use swarm_kernel_core::delivery::{DeliveryState, LossReason};
 use swarm_kernel_core::error::{KernelError, Reason};
 use swarm_kernel_core::ids::{
-    DeliveryId, Epoch, IntentId, MemberId, PoolId, ProposalId, ReplayKey, SessionId, SwarmId,
+    DeliveryId, DriverId, Epoch, IntentId, MemberId, PoolId, ProposalId, ReplayKey, SessionId,
+    SwarmId,
 };
 use swarm_kernel_core::lineage::{
     ADMISSION_DEADLINE_MS, ApprovedLaunch, DEFAULT_INTENT_BATCH, Intent, IntentKind, IntentLease,
@@ -29,7 +30,9 @@ use swarm_kernel_core::lineage::{
     SpawnReason, TerminateScope, TerminationReason, exempt_gate_closed,
 };
 use swarm_kernel_core::policy::{Grant, Policy, PolicyFormat};
-use swarm_kernel_core::traits::{PolicyRecord, SessionRecord, SessionsOf, WallMs, policy_digest};
+use swarm_kernel_core::traits::{
+    OpenRows, PolicyRecord, SessionRecord, SessionsOf, UsedId, WallMs, policy_digest,
+};
 use swarm_kernel_proto::authority::PlacementWire;
 use swarm_kernel_proto::canonical;
 use swarm_kernel_proto::envelope::Method;
@@ -501,9 +504,9 @@ impl<S: Store> Service<S> {
         let members = self.members(&swarm)?.ok_or_else(not_found)?;
         // 1. The parent session is current and its member live.
         let parent = self.attest_live(caller, &swarm, &p.parent, &members)?;
-        // 2. The member ID is free.
+        // 2. The member ID was never used in this Swarm (ADR 261222-212328).
         let member_id = p.member_id.0.clone();
-        if members.policy.member(&member_id).is_some() || members.entries.contains_key(&member_id) {
+        if self.is_used(&swarm, &member_id)? {
             return Err(refused(Reason::MemberExists));
         }
         // 3. Chain authorization and delegation. The requested grants use the
@@ -759,9 +762,9 @@ impl<S: Store> Service<S> {
         ))?;
         self.rely_on(&live, &proposal.parent);
         let mut write = LifecycleWrite::new(swarm, now, record.lineage_revision);
-        // 4. The member ID is still free; otherwise the proposal is superseded.
+        // 4. The member ID is still unused; otherwise the proposal is superseded.
         let member_id = proposal.member_id.clone();
-        if members.policy.member(&member_id).is_some() || members.entries.contains_key(&member_id) {
+        if self.is_used(&swarm, &member_id)? {
             let mut closed = proposal.clone();
             closed.state = ProposalState::Superseded;
             closed.decided_at = Some(now);
@@ -1531,6 +1534,62 @@ impl<S: Store> Service<S> {
         }))
     }
 
+    /// The live generation that the policy member `member` had before the policy adopted it.
+    pub(super) fn adopted(
+        &self,
+        swarm: &SwarmId,
+        member: &MemberId,
+    ) -> Result<Option<LineageMember>, KernelError> {
+        Ok(self
+            .latest_lineage(swarm, member)?
+            .filter(|m| !m.is_terminated()))
+    }
+
+    /// Whether an agent may not give `member` to somebody new: a used ID names the same
+    /// member for good (SPEC §14.3). When a damaged record may be the one of this ID, nobody
+    /// can say, and the request is refused.
+    fn is_used(&self, swarm: &SwarmId, member: &MemberId) -> Result<bool, KernelError> {
+        const KIND: &str = "used member ID";
+        match self.store.used_id(swarm, member)? {
+            UsedId::Yes => Ok(true),
+            UsedId::No => Ok(false),
+            UsedId::Unreadable => Err(self.damaged(swarm, KIND)),
+            UsedId::WithoutSwarm => Err(self.damaged_unnamed(KIND)),
+        }
+    }
+
+    /// Refuses a policy that gives a used member ID again, to a member that comes back or to a
+    /// live generated one that it adopts, while an unsettled row is damaged: what the row
+    /// hides could take effect for that member after the repair. The checks are those of a
+    /// start, so the commit is refused exactly when a start would not serve the Swarm for one
+    /// of these rows (SPEC §15.11).
+    pub(super) fn given_again(
+        &mut self,
+        swarm: &SwarmId,
+        next: &Policy,
+    ) -> Result<(), KernelError> {
+        let Some(members) = self.members(swarm)? else {
+            return Ok(());
+        };
+        let mut again = false;
+        for m in next.members() {
+            again |= members.policy.member(&m.id).is_none()
+                && self.store.used_id(swarm, &m.id)? != UsedId::No;
+        }
+        if !again {
+            return Ok(());
+        }
+        match self.store.open_rows(swarm)? {
+            OpenRows::Sound => {}
+            OpenRows::Damaged(kind) => return Err(self.damaged(swarm, kind)),
+            OpenRows::WithoutSwarm(kind) => return Err(self.damaged_unnamed(kind)),
+        }
+        for p in self.store.pending_proposals(swarm)? {
+            self.check_proposal(&p)?;
+        }
+        self.check_messages_of(swarm)
+    }
+
     /// Refuses to remove a configured member for whom no open session is found while the
     /// row of one does not say whose it is: after a repair that session would have its power
     /// back as soon as a policy uses the name again (SPEC §15.11, Lead #797). A pull-only
@@ -1785,6 +1844,7 @@ impl<S: Store> Service<S> {
             .filter_map(|i| i.member.clone())
             .collect();
         let mut write = LifecycleWrite::new(swarm, now, record.lineage_revision);
+        let mut in_use: Option<Vec<(SessionId, DriverBinding)>> = None;
         let mut used = RESPONSE_OVERHEAD;
         let mut ids = Vec::new();
         for i in &intents {
@@ -1831,6 +1891,36 @@ impl<S: Store> Service<S> {
             if !self.may_lease_intent(caller, i)? {
                 continue;
             }
+            // An `archive` never ends what a current session uses (SPEC §14.7). Here the
+            // sessions of every Swarm count: a native object can be bound in several.
+            if i.kind == IntentKind::Archive
+                && let Some(driver) = caller.driver_id()
+            {
+                let sessions = match &in_use {
+                    Some(known) => known,
+                    None => in_use.insert(self.in_use_by(&driver)?),
+                };
+                let binding = self.archived(&swarm, i)?;
+                let named = i.expected_session.map(|s| s.session_id);
+                let other = |(id, b): &&(SessionId, DriverBinding)| {
+                    Some(*id) != named && Some(b) == binding.as_ref()
+                };
+                if let Some((user, _)) = sessions.iter().find(other) {
+                    write.audit.push(audit(
+                        "intent.superseded",
+                        format!(
+                            "intent {} kind {} reason binding_in_use session {user}",
+                            i.intent_id, i.kind
+                        ),
+                    ));
+                    let superseded = Some(SettlementReason::Superseded);
+                    write.intents.push(upsert(
+                        settle(i, IntentState::Cancelled, superseded, now),
+                        i,
+                    ));
+                    continue;
+                }
+            }
             let mut next = i.clone();
             next.state = IntentState::Dispatching;
             // The lease may run it: it is pinned to this effect domain (§15.8). A
@@ -1866,13 +1956,16 @@ impl<S: Store> Service<S> {
             });
         }
         if !write.intents.is_empty() {
-            write.audit.push(audit(
-                "intent.leased",
-                format!("driver_epoch {epoch} intents {}", ids.join(",")),
-            ));
+            if !ids.is_empty() {
+                write.audit.push(audit(
+                    "intent.leased",
+                    format!("driver_epoch {epoch} intents {}", ids.join(",")),
+                ));
+            }
             let timers: Vec<(IntentId, u64)> = write
                 .intents
                 .iter()
+                .filter(|u| u.intent.state == IntentState::Dispatching)
                 .map(|u| (u.intent.intent_id, u.intent.lease_epoch))
                 .collect();
             self.store.commit_lifecycle(write)?;
@@ -1889,6 +1982,71 @@ impl<S: Store> Service<S> {
             to_object(&DriverIntentsResult { intents: leased })?,
             Vec::new(),
         ))
+    }
+
+    /// The current sessions of `driver` in every Swarm, with what each is bound to.
+    fn in_use_by(&self, driver: &DriverId) -> Result<Vec<(SessionId, DriverBinding)>, KernelError> {
+        let rows = self.store.bindings_of(driver)?.into_iter();
+        // One that cannot be read says nothing, as in the store.
+        Ok(rows
+            .filter_map(|(id, b)| Some((id, serde_json::from_slice(&b).ok()?)))
+            .collect())
+    }
+
+    /// The native object that the `archive` `i` is to end.
+    fn archived(&self, swarm: &SwarmId, i: &Intent) -> Result<Option<DriverBinding>, KernelError> {
+        i.binding
+            .as_ref()
+            .map(|b| {
+                self.decoded(
+                    swarm,
+                    "intent",
+                    serde_json::from_slice(b).map_err(unreadable),
+                )
+            })
+            .transpose()
+    }
+
+    /// Cancels in `write`, which binds a session of `driver` to `binding`, every `pending`
+    /// `archive` that would end that native object (SPEC §14.7), whichever member it names.
+    fn supersede_archives(
+        &self,
+        write: &mut LifecycleWrite,
+        driver: DriverId,
+        binding: &DriverBinding,
+    ) -> Result<(), KernelError> {
+        let swarm = write.swarm;
+        for i in &self.store.open_intents(&swarm)? {
+            let settled = write.intents.iter();
+            if i.kind != IntentKind::Archive
+                || i.state != IntentState::Pending
+                || settled.clone().any(|u| u.intent.intent_id == i.intent_id)
+                || self.archived(&swarm, i)?.as_ref() != Some(binding)
+            {
+                continue;
+            }
+            // A `(kind, handle)` names an object within its owner's domain.
+            let Some(named) = i.expected_session else {
+                continue;
+            };
+            let session = self.store.session(&named.session_id)?;
+            if !session.is_some_and(|s| s.swarm == swarm && s.owner.is_driver(driver)) {
+                continue;
+            }
+            let superseded = Some(SettlementReason::Superseded);
+            write.intents.push(upsert(
+                settle(i, IntentState::Cancelled, superseded, write.at),
+                i,
+            ));
+            write.audit.push(audit(
+                "intent.superseded",
+                format!(
+                    "intent {} kind {} session {} reason bound_again",
+                    i.intent_id, i.kind, named.session_id
+                ),
+            ));
+        }
+        Ok(())
     }
 
     // ------------------------------------------------------------ session.bind (0.3)
@@ -1923,9 +2081,11 @@ impl<S: Store> Service<S> {
         let now = self.now();
         let members = self.members(&swarm)?.ok_or_else(not_found)?;
         let member = p.member_id.0.clone();
-        // A policy member, or a non-terminated lineage member.
-        let lineage = if members.policy.member(&member).is_some() {
-            None
+        // A policy member, with the live generation it had before the policy adopted it, or a
+        // non-terminated lineage member.
+        let configured = members.policy.member(&member).is_some();
+        let lineage = if configured {
+            self.adopted(&swarm, &member)?
         } else {
             Some(
                 members
@@ -1936,6 +2096,9 @@ impl<S: Store> Service<S> {
                     .clone(),
             )
         };
+        // Intents issued since the adoption name no generation; earlier ones stay valid.
+        let live = lineage.as_ref().map(|m| m.generation);
+        let its_own = |g: Option<u64>| g == live || (configured && g.is_none());
         let intent = self
             .store
             .intent(&intent_id)?
@@ -1960,7 +2123,7 @@ impl<S: Store> Service<S> {
         let current = intent.kind.completes_by_bind()
             && intent.state == IntentState::Dispatching
             && intent.member.as_ref() == Some(&member)
-            && intent.generation == lineage.as_ref().map(|m| m.generation)
+            && its_own(intent.generation)
             && intent.lease.is_some_and(|l| {
                 self.issued_to_caller(caller, &swarm, l.principal, l.attach_epoch)
             })
@@ -2048,20 +2211,22 @@ impl<S: Store> Service<S> {
             write.lineage.push(active);
         }
         // The approved launch (§14.8 `member.reset`, §15.8): the digests and kind of
-        // the member's last completed `create` or `reset`; configured members use
-        // generation 0. The bind's kind equals the intent's (checked above).
+        // the member's last completed `create` or `reset`, under the generation that the
+        // intent names; configured members use 0 (`Service::launch_of`). The bind's kind
+        // equals the intent's (checked above).
         if matches!(intent.kind, IntentKind::Create | IntentKind::Reset)
             && let Some(launch) = intent.launch
         {
             write.launch = Some(ApprovedLaunch {
                 swarm,
                 member_id: member.clone(),
-                generation: lineage.as_ref().map_or(0, |m| m.generation),
+                generation: intent.generation.unwrap_or(0),
                 launch,
                 binding_kind: intent.binding_kind.clone(),
             });
         }
         // The replaced session's other pinned intents are revoked (§14.7).
+        let generation = live.filter(|_| !configured);
         if let Some(prev) = &replaced {
             // Parsed, not bytes: an encoding difference must not archive a live session.
             let old: DriverBinding =
@@ -2082,7 +2247,7 @@ impl<S: Store> Service<S> {
                 if !archiving(&write, &stored, old_pin) {
                     let archive = self.archive_of(
                         prev,
-                        lineage.as_ref().map(|m| m.generation),
+                        generation,
                         IntentOrigin::Superseded,
                         bump(&mut seq)?,
                         now,
@@ -2101,6 +2266,7 @@ impl<S: Store> Service<S> {
                 }
             }
         }
+        self.supersede_archives(&mut write, driver, &p.binding)?;
         let mut done = intent.clone();
         done.state = IntentState::Done;
         done.settled_at = Some(now);

@@ -539,32 +539,49 @@ mod tests {
             }
         }
 
-        /// An admitted member becomes active, once, and is never `never_bound` later.
+        /// An admitted member becomes active, once, and is never `never_bound` later; also one
+        /// that the policy adopted meanwhile (SPEC §14.8).
         pub fn an_admitted_member_becomes_active<S: FixtureStore>() {
-            let mut h = harness::<S>(json!([]));
-            let revision = |h: &Harness<S>| {
-                let a = h.service.store().authority(&h.swarm).expect("read");
-                a.expect("row").lineage_revision
-            };
-            let before = revision(&h);
-            h.clock.advance(899_999);
-            let p = with(
-                params("kid", &Value::Null, 1),
-                "credential",
-                json!({"ceiling": [{"capability": "team.message", "scope": "*"}]}),
-            );
-            let r = ok(&open(&mut h, &p, 1));
-            assert_eq!(revision(&h), before.saturating_add(1));
-            h.clock.advance(60_000);
-            h.tick().expect("tick");
-            let kid = current(&h, "kid").expect("still open");
-            assert!(kid.ended.is_none());
-            ok(&act(
-                &mut h,
-                &session(&r),
-                "message.send",
-                &send("lead", "k"),
-            ));
+            for adopted in [false, true] {
+                let mut h = harness::<S>(json!([]));
+                let revision = |h: &Harness<S>| {
+                    let a = h.service.store().authority(&h.swarm).expect("read");
+                    a.expect("row").lineage_revision
+                };
+                if adopted {
+                    let p = json!({"swarm_id": SWARM, "expected_revision": 1, "digest": digest("dd"),
+                    "policy": policy(&["lead", "alice", "bob", "carol", "kid"]), "plan": [],
+                    "operation_id": "adopt"});
+                    approve(&mut h, "operator", "policy.commit", &p, 9);
+                    ok(&call(&mut h, "operator", "policy.commit", &p));
+                }
+                let before = revision(&h);
+                h.clock.advance(899_999);
+                let p = with(
+                    params("kid", &Value::Null, 1),
+                    "credential",
+                    json!({"ceiling": [{"capability": "team.message", "scope": "*"}]}),
+                );
+                let r = ok(&open(&mut h, &p, 1));
+                assert_eq!(revision(&h), before.saturating_add(1));
+                h.clock.advance(60_000);
+                h.tick().expect("tick");
+                let kid = current(&h, "kid").expect("still open");
+                assert!(kid.ended.is_none());
+                let id = "kid".parse().expect("id");
+                let m = h.service.store().latest_lineage(&h.swarm, &id);
+                let m = m.expect("read").expect("row");
+                assert_eq!(
+                    (m.state, m.activated_epoch),
+                    (LineageState::Active, Some(1))
+                );
+                ok(&act(
+                    &mut h,
+                    &session(&r),
+                    "message.send",
+                    &send("lead", "k"),
+                ));
+            }
         }
 
         pub fn no_session_for_a_member_that_is_not_live<S: FixtureStore>() {

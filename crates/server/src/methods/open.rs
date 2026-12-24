@@ -142,8 +142,11 @@ impl<S: Store> Service<S> {
             credential_withheld: issued.as_ref().map(|_| Withheld),
             ..fresh.clone()
         })?;
-        if let Some(m) = lineage.filter(|m| m.state == LineageState::Admitted) {
-            let mut active = m.clone();
+        let live = match lineage {
+            Some(m) => Some(m.clone()),
+            None => self.adopted(&swarm, &member)?,
+        };
+        if let Some(mut active) = live.filter(|m| m.state == LineageState::Admitted) {
             active.state = LineageState::Active;
             active.activated_at = Some(now);
             active.activated_epoch = Some(epoch.get());

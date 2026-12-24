@@ -17,8 +17,8 @@ use swarm_kernel_core::binding::{
 use swarm_kernel_core::error::{KernelError, Reason};
 use swarm_kernel_core::ids::{BindingKind, IntentId, MemberId, ReplayKey, SwarmId};
 use swarm_kernel_core::lineage::{
-    Intent, IntentFilter, IntentKind, IntentOrigin, IntentState, IntentUpsert, LaunchDigests,
-    LifecycleWrite, LineageState, MAX_INTENTS_PER_SWARM, PlacementWrite, SessionPin,
+    ApprovedLaunch, Intent, IntentFilter, IntentKind, IntentOrigin, IntentState, IntentUpsert,
+    LaunchDigests, LifecycleWrite, LineageState, MAX_INTENTS_PER_SWARM, PlacementWrite, SessionPin,
     SettlementReason, exempt_gate_closed,
 };
 use swarm_kernel_core::policy::Policy;
@@ -1238,8 +1238,7 @@ impl<S: Store> Service<S> {
             return Err(refused(Reason::KindChangeGated));
         }
         let launch = self
-            .store
-            .approved_launch(&swarm, &member, generation.unwrap_or(0))?
+            .launch_of(&swarm, &member, generation)?
             .ok_or_else(|| refused(Reason::LaunchUnknown))?;
         // A token-only reset never changes a member's kind (SPEC §15.8): the approved
         // launch's kind must be the expected session's, which a pull-only session
@@ -1284,6 +1283,52 @@ impl<S: Store> Service<S> {
         write.operation = Some(self.operation(key, digest, &result)?);
         self.commit_lifecycle_write(write)?;
         Ok((result, Vec::new()))
+    }
+
+    /// The launch that `member` was last bound with (SPEC §14.8 `member.reset`).
+    /// `generation` is `None` for a policy member. One that the policy adopted may have a
+    /// launch from before the adoption, under its live generation, and one from after it or
+    /// from an earlier time in the policy, under 0. Its last `done` `create` or `reset` says
+    /// which is right; without it nobody can tell, and there is none.
+    fn launch_of(
+        &self,
+        swarm: &SwarmId,
+        member: &MemberId,
+        generation: Option<u64>,
+    ) -> Result<Option<ApprovedLaunch>, KernelError> {
+        const PAGE: usize = 64;
+        let of = |g: u64| self.store.approved_launch(swarm, member, g);
+        if let Some(g) = generation {
+            return Ok(of(g)?);
+        }
+        let configured = of(0)?;
+        let Some(live) = self.adopted(swarm, member)? else {
+            return Ok(configured);
+        };
+        let (configured, own) = match (configured, of(live.generation)?) {
+            (Some(c), Some(o)) => (c, o),
+            (one, other) => return Ok(one.or(other)),
+        };
+        let mut filter = IntentFilter {
+            state: Some(IntentState::Done),
+            member: Some(member.clone()),
+            before: None,
+        };
+        loop {
+            let page = self.store.intents_page(swarm, &filter, PAGE)?;
+            let launched = |i: &&Intent| matches!(i.kind, IntentKind::Create | IntentKind::Reset);
+            if let Some(last) = page.iter().find(launched) {
+                return Ok(match last.generation {
+                    None => Some(configured),
+                    Some(g) if g == live.generation => Some(own),
+                    Some(_) => None,
+                });
+            }
+            match page.last() {
+                Some(i) if page.len() == PAGE => filter.before = Some(i.seq),
+                _ => return Ok(None),
+            }
+        }
     }
 
     // ------------------------------------------------------------ placement.change

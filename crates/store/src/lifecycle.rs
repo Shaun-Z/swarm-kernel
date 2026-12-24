@@ -645,6 +645,7 @@ pub(crate) fn commit_in(
             return Err(StoreError::Conflict);
         }
         upsert_lineage(tx, m)?;
+        crate::used::record_in(tx, &m.swarm, &m.member_id)?;
     }
     for p in &w.proposals {
         if p.swarm != w.swarm {
@@ -847,6 +848,21 @@ impl LifecycleStore for SqliteStore {
             ),
             &[&swarm.to_string()],
         )
+    }
+
+    fn used_id(
+        &self,
+        swarm: &SwarmId,
+        member: &MemberId,
+    ) -> Result<swarm_kernel_core::traits::UsedId, StoreError> {
+        self.used(swarm, member)
+    }
+
+    fn open_rows(
+        &self,
+        swarm: &SwarmId,
+    ) -> Result<swarm_kernel_core::traits::OpenRows, StoreError> {
+        self.open_rows_of(swarm)
     }
 
     fn latest_lineage(

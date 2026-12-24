@@ -229,6 +229,24 @@ mod tests {
             assert_eq!(self.done(who, "member.spawn", &p)["outcome"], "admitted");
         }
 
+        /// The operator brings `name` back with a policy: the same member (SPEC §14.3), as a
+        /// configured one without a session, and a `create` for one.
+        fn bring_back(&mut self, name: &str) {
+            let m = json!({"member_id": name, "role_id": "worker", "provider": "p"});
+            let plan = self.plan("create", name, None);
+            self.commit(&[m], "", Some(plan)).unwrap();
+        }
+
+        /// A kernel before schema 19 gave the name of a member that had ended to a new one.
+        fn spawn_as_an_older_kernel(&mut self, name: &str) {
+            let sql = "DELETE FROM used_members WHERE member_id = ?1";
+            assert_eq!(self.db().execute(sql, [name]).unwrap(), 1);
+            self.spawn("a", name);
+            // As the upgrade of such a ledger leaves it.
+            let again = format!("SELECT member_id FROM used_members WHERE member_id = '{name}'");
+            assert_eq!(self.rows(&again), [name]);
+        }
+
         fn intents(&mut self, who: &str) -> Vec<Value> {
             let r = self.done(who, "driver.intents", &json!({"swarm_id": SWARM}));
             r["intents"].as_array().unwrap().clone()
@@ -454,7 +472,7 @@ mod tests {
             let sql = "UPDATE sessions SET ended_at = 1, end_reason = 'authority_changed'
                        WHERE member = 'bob'";
             assert_eq!(db.execute(sql, []).unwrap(), 1);
-            w.spawn("a", "x");
+            w.spawn_as_an_older_kernel("x");
             w
         }
 
@@ -498,16 +516,21 @@ mod tests {
         json!({"member_id": "x", "role_id": "worker", "provider": "p", "parent_member_id": "lead"})
     }
 
-    /// `x` of the kernel period is over. Its agent now works for the configured `y`, and a
-    /// new `x` was spawned.
+    /// `x` of the kernel period is over. Its agent now works for the configured `y`, and the
+    /// operator brought `x` back.
     fn later_x(how: Back) -> (World, Value) {
+        let (mut w, old) = without_x(how);
+        w.bring_back("x");
+        (w, old)
+    }
+
+    fn without_x(how: Back) -> (World, Value) {
         let mut w = World::new();
         let old = w.latest("x");
         w.hand_back(how);
         let y = json!({"member_id": "y", "role_id": "worker", "provider": "p"});
         w.commit(&[y], "", None).unwrap();
         w.take_over(&[], &[LEAD_BACK, ("y", A, "agent-x")]).unwrap();
-        w.spawn("a", "x");
         (w, old)
     }
 
@@ -523,7 +546,7 @@ mod tests {
     // -------------------------------------------------------- 1. a later holder binds
 
     #[test]
-    fn bind_of_a_later_generated_holder_archives_nothing() {
+    fn bind_of_a_member_that_came_back_archives_nothing() {
         for how in BACK {
             let (mut w, old) = later_x(how);
             w.bind("b", "x", "agent-new").unwrap();
@@ -548,7 +571,7 @@ mod tests {
     }
 
     #[test]
-    fn bind_of_a_later_generated_holder_revokes_nothing() {
+    fn bind_of_a_member_that_came_back_revokes_nothing() {
         for driver in ["a", "b"] {
             let (mut w, old) = later_x(Back::Online);
             let r = w.bind(driver, "x", "agent-new").unwrap();
@@ -557,11 +580,12 @@ mod tests {
     }
 
     /// The same on a ledger that an older kernel left, where the session of the earlier `x`
-    /// is still open. The bind itself asks whose it is.
+    /// is still open and a second `x` was spawned. The bind itself asks whose it is.
     #[test]
     fn bind_beside_the_open_session_of_an_earlier_holder_takes_it_for_none() {
         for driver in ["a", "b"] {
-            let (mut w, old) = later_x(Back::Online);
+            let (mut w, old) = without_x(Back::Online);
+            w.spawn_as_an_older_kernel("x");
             w.as_an_older_kernel_left_it();
             let open = "SELECT member || epoch FROM sessions
                             WHERE ended_at IS NULL AND replaced_at IS NULL ORDER BY 1";
@@ -584,11 +608,8 @@ mod tests {
             w.hand_back(how);
             w.commit(&[generated_x()], "", None).unwrap();
             w.take_over(&["x"], &[LEAD_BACK]).unwrap();
-            // An imported member waits for its session; a later spawn gives it one.
-            let p = json!({"swarm_id": SWARM, "operation_id": "end", "scope": "remove",
-                "target_member_id": "x"});
-            w.done("operator", "member.terminate", &p);
-            w.spawn("a", "x");
+            // An imported member waits for its session; the policy that adopts it gives it one.
+            w.bring_back("x");
             w.bind("b", "x", "agent-new").unwrap();
             assert_eq!(w.archives(), Vec::<String>::new(), "{how:?}");
         }
@@ -848,16 +869,16 @@ mod tests {
         }
     }
 
-    /// Another member of the same name with the same native session. The message was for the
-    /// earlier one.
+    /// The member came back, also with the same native session. The message was handed over in
+    /// the earlier period, and nobody knows whether it arrived.
     #[test]
-    fn a_later_holder_of_the_name_gets_no_message_of_the_earlier_one() {
+    fn no_requeue_to_a_member_that_came_back() {
         for how in BACK {
             for to in ["agent-x", "agent-2"] {
                 let mut w = World::new();
                 w.hand_back(how);
                 w.take_over(&[], &[LEAD_BACK]).unwrap();
-                w.spawn("a", "x");
+                w.bring_back("x");
                 let before = w.uncertain("x").1;
                 w.bind("a", "x", to).unwrap();
                 let (id, state) = w.uncertain("x");
@@ -1262,7 +1283,10 @@ mod tests {
                         let abort = json!({"transition_id": p["transition_id"],
                             "operation_id": w.op(), "reason": "damage"});
                         w.done("operator", "swarm.mode.abort", &abort);
-                        w.commit(std::slice::from_ref(&bob), "", None).unwrap();
+                        let r = w.commit(std::slice::from_ref(&bob), "", None);
+                        // Not while a row that may be his names no Swarm (SPEC §15.11).
+                        let expected = damaged.then(|| refused("corrupt_store", ""));
+                        assert_eq!(r.err(), expected, "{case}");
                     }
                     if damaged {
                         set(&w, SWARM);
@@ -1273,6 +1297,9 @@ mod tests {
                         };
                     }
                     if named_before_the_repair {
+                        if damaged {
+                            w.commit(std::slice::from_ref(&bob), "", None).unwrap();
+                        }
                         p = w.before_take_over(&[], &[LEAD_BACK]);
                     }
                     w.finish(Change::Kernel, &p)
@@ -1375,7 +1402,7 @@ mod tests {
         db.execute_batch(&format!(
             "BEGIN; ALTER TABLE sessions RENAME TO kept; DROP INDEX sessions_open_by_driver;
              {old}; INSERT INTO sessions SELECT * FROM kept; DROP TABLE kept; {};
-             PRAGMA user_version = 18; COMMIT",
+             DROP TABLE used_members; PRAGMA user_version = 18; COMMIT",
             index[0]
         ))
         .unwrap();

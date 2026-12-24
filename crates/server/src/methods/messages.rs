@@ -9,7 +9,7 @@ use swarm_kernel_core::fingerprint::{SendFields, send_fingerprint};
 use swarm_kernel_core::ids::{DeliveryId, MemberId, SwarmId};
 use swarm_kernel_core::policy::Grant;
 use swarm_kernel_core::traits::{
-    Admission, AdmitOutcome, AdmittedOnce, PrincipalRef, StoreError, StoredMessage, WallMs,
+    Admission, AdmitOutcome, AdmittedOnce, PrincipalRef, StoreError, StoredMessage, WallMs, Whose,
 };
 use swarm_kernel_proto::credential::SessionMessageSendParams;
 use swarm_kernel_proto::text::Str;
@@ -143,6 +143,24 @@ impl<S: Store> Service<S> {
         }
         self.contain_damage();
         read.map_err(KernelError::from)
+    }
+
+    /// Refuses when an unsettled message of `swarm` is not the one its sender admitted, as
+    /// [`Self::check_messages`]. What it meets of other Swarms is not this request's to mark.
+    pub(crate) fn check_messages_of(&self, swarm: &SwarmId) -> Result<(), KernelError> {
+        const KIND: &str = "message, delivery or idempotency";
+        let before = self.store.take_damage();
+        let mut changed = false;
+        let read = self.store.admissions_at_start(&mut |a| {
+            changed |= a.swarm == *swarm && !as_admitted(&a);
+        });
+        let met = self.store.take_damage();
+        self.store.put_damage(before);
+        read?;
+        if changed || met.iter().any(|d| d.whose == Whose::Swarm(*swarm)) {
+            return Err(self.damaged(swarm, KIND));
+        }
+        Ok(())
     }
 
     pub(crate) fn message_send(&mut self, caller: &Caller, p: MessageSendParams) -> Outcome {
