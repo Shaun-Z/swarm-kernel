@@ -1109,7 +1109,7 @@ impl<S: Store> Service<S> {
     /// member's current one, so that the intent can never bind. The end of a session
     /// settles these with it (§15.4), except where a revocation met damaged records:
     /// then the tick settles them once the records are readable (Lead #391).
-    pub(crate) fn replaces_ended(&self, i: &Intent) -> Result<Option<SessionRecord>, KernelError> {
+    fn replaces_ended(&self, i: &Intent) -> Result<Option<SessionRecord>, KernelError> {
         if !matches!(i.kind, IntentKind::Reset | IntentKind::Rebind) || !i.is_open() {
             return Ok(None);
         }
@@ -1120,10 +1120,30 @@ impl<S: Store> Service<S> {
         if current.is_some_and(|s| pin(&s) == named) {
             return Ok(None);
         }
-        Ok(self
-            .store
-            .session(&named.session_id)?
-            .filter(|s| s.swarm == i.swarm && pin(s) == named))
+        let named_one = self.store.session(&named.session_id)?;
+        let named_one = named_one.filter(|s| s.swarm == i.swarm);
+        // A session keeps its epoch, so one of the two rows is damaged, and nobody can say
+        // whether the intent may still run.
+        if named_one.as_ref().is_some_and(|s| pin(s) != named) {
+            return Err(self.damaged(&i.swarm, "intent"));
+        }
+        Ok(named_one)
+    }
+
+    /// The sessions that [`Self::replaces_ended`] finds for `open`, each once.
+    pub(super) fn replaced_by_nothing(
+        &self,
+        open: &[Intent],
+    ) -> Result<Vec<SessionRecord>, KernelError> {
+        let mut ended: Vec<SessionRecord> = Vec::new();
+        for i in open {
+            if let Some(s) = self.replaces_ended(i)?
+                && !ended.iter().any(|e| e.session_id == s.session_id)
+            {
+                ended.push(s);
+            }
+        }
+        Ok(ended)
     }
 
     // ------------------------------------------------------------ intent.list

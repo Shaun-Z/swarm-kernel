@@ -153,9 +153,24 @@ impl<S: Store> Service<S> {
                 DeliveryState::Uncertain,
             ],
         )?;
+        self.strand_outside(write, &open, "session_change", |d| {
+            after.get(&d.recipient).map(Option::as_ref)
+        })
+    }
+
+    /// Adds to `write` the strands of the deliveries in `open` that are bound outside the
+    /// domain which `current` gives them; it gives nothing for one that is left alone.
+    /// Returns those that the write did not already change.
+    pub(super) fn strand_outside<'a>(
+        &self,
+        write: &mut LifecycleWrite,
+        open: &[DeliveryRecord],
+        cause: &str,
+        current: impl Fn(&DeliveryRecord) -> Option<Option<&'a DedupDomain>>,
+    ) -> Result<Vec<Stranded>, KernelError> {
         let mut stranded = Vec::new();
-        for d in &open {
-            let Some(current) = after.get(&d.recipient) else {
+        for d in open {
+            let Some(current) = current(d) else {
                 continue;
             };
             let planned = write
@@ -170,12 +185,10 @@ impl<S: Store> Service<S> {
                     projected.domain = domain.clone();
                 }
             }
-            if check_domain(projected.status, &projected.domain, current.as_ref())
-                != DomainCheck::Strand
-            {
+            if check_domain(projected.status, &projected.domain, current) != DomainCheck::Strand {
                 continue;
             }
-            let strand = self.strand_write(&projected, write.at, "session_change")?;
+            let strand = self.strand_write(&projected, write.at, cause)?;
             match planned.and_then(|i| write.deliveries.get_mut(i)) {
                 Some(w) => {
                     w.next = strand.next;

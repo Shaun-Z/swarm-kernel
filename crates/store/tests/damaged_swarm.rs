@@ -8910,6 +8910,27 @@ mod tests {
             h
         }
 
+        /// `x` is gone, and nobody has its name.
+        fn retired() -> H {
+            retired_with(&|_| {})
+        }
+
+        /// As [`retired`], with something that happens before the switch back.
+        pub(super) fn retired_with(meanwhile: &dyn Fn(&H)) -> H {
+            let mut h = worked();
+            hand_back(&mut h);
+            meanwhile(&h);
+            h.clock.advance(1_000);
+            let resulting = stored(&mut h);
+            take_over(&mut h, &resulting, &json!([]), &json!([]));
+            h
+        }
+
+        /// Every way in which a hand-back leaves an open session behind.
+        pub(super) fn worlds() -> [H; 4] {
+            [retired(), agent_of_another(), imported(), configured()]
+        }
+
         fn sessions(h: &H) -> Vec<String> {
             let db = raw(h);
             let mut stmt = db
@@ -9694,6 +9715,909 @@ mod tests {
                     assert_eq!(state(&h), "revoked", "{column}: {write}");
                 }
             }
+        }
+    }
+
+    /// What an end passed over is settled after the repair, before anything acts on it (SPEC
+    /// §15.11 "After the repair"). Each case runs twice, on a sound ledger and beside damage
+    /// that is repaired before the next start, and the two must agree afterwards.
+    mod left_over {
+        use super::gains::{caller, done, number, plain, who};
+        use super::handed_back::{attach, spawn};
+        use super::*;
+        use swarm_kernel_store::points;
+
+        /// A column of one row, and a value that cannot be read.
+        struct Broken {
+            table: &'static str,
+            row: &'static str,
+            column: &'static str,
+            value: &'static str,
+        }
+
+        const fn broken(
+            table: &'static str,
+            row: &'static str,
+            column: &'static str,
+            value: &'static str,
+        ) -> Broken {
+            Broken {
+                table,
+                row,
+                column,
+                value,
+            }
+        }
+
+        const N1: &str = "member = 'n1'";
+        /// The operator of the other Swarm.
+        const OP2: &str = "op_1A23456789ABCDEFGHJKMNPQRS";
+        /// The delivery of [`message`].
+        const LAST: &str =
+            "seq = (SELECT max(seq) FROM deliveries AS o WHERE o.swarm = deliveries.swarm)";
+
+        type Step = dyn Fn(&mut H);
+
+        fn rows(h: &H, sql: &str) -> Vec<String> {
+            let db = raw(h);
+            let mut stmt = db.prepare(sql).unwrap();
+            let rows = stmt.query_map([], |r| r.get(0)).unwrap();
+            rows.map(Result::unwrap).collect()
+        }
+
+        /// Everything that an end settles, without the audit and the times. Which of two true
+        /// causes ended a credential, and whether the lease of a settled intent lapsed first,
+        /// depends on what could be read at that moment.
+        fn left(h: &H) -> Vec<String> {
+            let mut out = Vec::new();
+            for sql in [
+                "SELECT 'session ' || member || ' ' || epoch || ' ' || ifnull(end_reason, 'open')
+                 FROM sessions WHERE swarm_id = $BAD ORDER BY member, epoch",
+                "SELECT 'delivery ' || sender || ' ' || recipient || ' ' || state || ' '
+                     || outcome_unknown || ' ' || lease_open || ' ' || stranded
+                 FROM deliveries WHERE swarm = $BAD ORDER BY seq",
+                "SELECT 'intent ' || kind || ' ' || ifnull(member_id, '') || ' '
+                     || ifnull(generation, '') || ' ' || state || ' ' || ifnull(reason, '') || ' '
+                     || origin
+                 FROM intents WHERE swarm_id = $BAD ORDER BY 1",
+                "SELECT 'proposal ' || parent_member_id || ' ' || member_id || ' ' || state
+                 FROM proposals WHERE swarm_id = $BAD ORDER BY 1",
+                "SELECT 'credential ' || member || ' ' || epoch || ' ' || state
+                 FROM credentials WHERE swarm_id = $BAD ORDER BY 1",
+                "SELECT 'lineage ' || member_id || ' ' || generation || ' ' || state || ' '
+                     || ifnull(terminated_reason, '')
+                 FROM lineage WHERE swarm_id = $BAD ORDER BY 1",
+            ] {
+                out.extend(rows(h, &sql.replace("$BAD", &format!("'{BAD}'"))));
+            }
+            out
+        }
+
+        /// Every row of every table, as text.
+        fn whole(h: &H) -> Vec<String> {
+            let tables = rows(
+                h,
+                "SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%'
+                 ORDER BY name",
+            );
+            let mut out = Vec::new();
+            for table in tables {
+                let columns = rows(
+                    h,
+                    &format!("SELECT group_concat(name) FROM pragma_table_info('{table}')"),
+                );
+                let quoted: Vec<String> = columns[0]
+                    .split(',')
+                    .map(|c| format!("quote({c})"))
+                    .collect();
+                let sql = format!(
+                    "SELECT {} FROM {table} ORDER BY 1",
+                    quoted.join(" || ',' || ")
+                );
+                out.extend(rows(h, &sql).into_iter().map(|r| format!("{table}: {r}")));
+            }
+            // Every start drops the grants of the kernel before it, and says so.
+            out.retain(|r| {
+                !r.starts_with("operator_grants: ") && !r.contains("operator.grant.purged")
+            });
+            out
+        }
+
+        /// The ledger of `h`, whose Swarm is served, holds the rows `before`.
+        #[track_caller]
+        fn untouched(h: &H, before: &[String], case: &str) {
+            assert!(h.service.is_served(&BAD.parse().unwrap()), "{case}");
+            same(&whole(h), before, case);
+        }
+
+        /// The two hold the same rows. The message names only the others.
+        #[track_caller]
+        fn same(now: &[String], before: &[String], case: &str) {
+            let new: Vec<_> = now.iter().filter(|r| !before.contains(r)).collect();
+            let gone: Vec<_> = before.iter().filter(|r| !now.contains(r)).collect();
+            assert!(
+                new.is_empty() && gone.is_empty() && now.len() == before.len(),
+                "{case}: new {new:#?}, gone {gone:#?}"
+            );
+        }
+
+        fn n1() -> H {
+            let mut h = plain();
+            attach(&mut h, "attach-a");
+            join(&mut h);
+            h
+        }
+
+        /// `lead` spawns `n1`, which may write to `lead` and spawn.
+        fn join(h: &mut H) {
+            child(h, "n1", &who(1, 1));
+        }
+
+        fn child(h: &mut H, name: &str, parent: &Value) {
+            let d = caller(h, "driver");
+            let p = json!({"swarm_id": BAD, "operation_id": format!("sp-{name}"),
+                "parent": parent, "member_id": name, "request_digest": digest("aa"),
+                "grants": [{"capability": "team.message", "scope": ["lead"]},
+                    {"capability": "swarm.spawn"}],
+                "launch_digest": digest("bb"), "prompt_digest": digest("cc"),
+                "replay_key": format!("sp-{name}"), "provider": "codex"});
+            assert_eq!(done(h, &d, "member.spawn", &p)["outcome"], "admitted");
+        }
+
+        fn lease_intents(h: &mut H) -> Vec<Value> {
+            let d = caller(h, "driver");
+            let r = done(h, &d, "driver.intents", &json!({"swarm_id": BAD}));
+            r["intents"].as_array().unwrap().clone()
+        }
+
+        fn bind(h: &mut H, name: &str, operation: &str) -> Value {
+            let d = caller(h, "driver");
+            let mut all = lease_intents(h);
+            // The `create` of a name waits for the `archive` of its earlier holder.
+            for i in all.iter().filter(|i| i["kind"] == "archive") {
+                let p = json!({"intent_id": i["intent_id"], "lease_epoch": i["lease_epoch"],
+                    "outcome": {"kind": "done"}});
+                done(h, &d, "driver.intent_report", &p);
+            }
+            all.extend(lease_intents(h));
+            let of = |i: &&Value| i["kind"] == "create" && i["member_id"] == name;
+            let create = all.iter().find(of).unwrap();
+            let p = json!({"swarm_id": BAD, "operation_id": operation, "member_id": name,
+                "intent_id": create["intent_id"],
+                "binding": {"kind": "paseo", "agent_id": format!("agent-{name}")}});
+            done(h, &d, "session.bind", &p)["session"].clone()
+        }
+
+        fn bound() -> H {
+            let mut h = n1();
+            bind(&mut h, "n1", "bind-n1");
+            h
+        }
+
+        /// Generated members may have children.
+        fn deeper(h: &mut H) {
+            let o = caller(h, "operator");
+            let now = done(h, &o, "policy.get", &json!({"swarm_id": BAD}));
+            let mut policy = now["policy"].clone();
+            policy["spawn_policy"]["max_depth"] = json!(3);
+            let p = json!({"swarm_id": BAD, "expected_revision": now["revision"],
+                "digest": digest("dd"), "policy": policy, "plan": [], "operation_id": "deeper"});
+            approve(h, "policy.commit", &p, number("deeper"));
+            done(h, &o, "policy.commit", &p);
+        }
+
+        fn session_of(h: &H, member: &str) -> Value {
+            let of = |column: &str| {
+                rows(
+                    h,
+                    &format!(
+                        "SELECT CAST({column} AS TEXT) FROM sessions
+                         WHERE swarm_id = '{BAD}' AND member = '{member}' AND ended_at IS NULL"
+                    ),
+                )
+                .remove(0)
+            };
+            json!({"session_id": of("session_id"), "epoch": of("epoch").parse::<u64>().unwrap()})
+        }
+
+        /// The one message of these tests, `queued`, `dispatching`, `uncertain` or `again`:
+        /// put back into the queue although it may have been handed off.
+        fn message(h: &mut H, from: &str, to: &str, state: &str) -> String {
+            let d = caller(h, "driver");
+            let p = json!({"swarm_id": BAD, "from": session_of(h, from), "to": to,
+                "thread_id": "t", "summary": "s", "body": "work", "idempotency_key": to});
+            done(h, &d, "message.send", &p);
+            let newest = format!(
+                "SELECT delivery_id FROM deliveries WHERE swarm = '{BAD}' ORDER BY seq DESC LIMIT 1"
+            );
+            let id = rows(h, &newest).remove(0);
+            // Older ones of the fixture go first.
+            while state != "queued" {
+                let r = done(h, &d, "driver.lease", &json!({"max": 8}));
+                let leases = r["leases"].as_array().unwrap().clone();
+                assert!(!leases.is_empty(), "{to} {state}");
+                let mine = leases.iter().any(|l| l["delivery_id"] == id.as_str());
+                if mine && state == "dispatching" {
+                    break;
+                }
+                for l in leases {
+                    let kind = if l["delivery_id"] == id.as_str() {
+                        "uncertain"
+                    } else {
+                        "handed_off"
+                    };
+                    let p = json!({"delivery_id": l["delivery_id"],
+                        "lease_epoch": l["lease_epoch"], "outcome": {"kind": kind}});
+                    done(h, &d, "driver.report", &p);
+                }
+                if mine {
+                    break;
+                }
+            }
+            if state == "again" {
+                let o = caller(h, "operator");
+                let p = json!({"swarm_id": BAD, "delivery_id": id, "action": "requeue",
+                    "accept_duplicate": true, "operation_id": "requeue"});
+                approve(h, "delivery.resolve", &p, number("requeue"));
+                done(h, &o, "delivery.resolve", &p);
+            }
+            id
+        }
+
+        fn terminate(scope: &'static str) -> impl Fn(&mut H) {
+            move |h| {
+                let o = caller(h, "operator");
+                let mut p = json!({"swarm_id": BAD, "scope": scope, "operation_id": "the-end"});
+                if scope == "remove" {
+                    p["target_member_id"] = json!("n1");
+                }
+                done(h, &o, "member.terminate", &p);
+            }
+        }
+
+        fn detach(h: &mut H) {
+            let d = caller(h, "driver");
+            let p = json!({"swarm_id": BAD, "end_sessions": true, "operation_id": "the-end"});
+            done(h, &d, "driver.detach", &p);
+        }
+
+        fn revoke(h: &mut H) {
+            let driver = PrincipalRef::Driver(DRV.parse().unwrap());
+            h.service.revoke_principal(&driver).unwrap();
+        }
+
+        /// The state after `end` and a start, when the row `b` could not be read meanwhile.
+        /// A start beside the damage leaves the Swarm out, so nothing binds or is sent before
+        /// the rest is settled. Or it serves the Swarm, because it can read the row well
+        /// enough to settle it: then the start after the repair writes nothing. A start after
+        /// that finds nothing more to do.
+        fn after(world: &dyn Fn() -> H, b: Option<&Broken>, end: &Step) -> H {
+            let mut h = world();
+            let mut repair = None;
+            if let Some(b) = b {
+                let of = format!(
+                    "{} WHERE {} AND {}",
+                    b.table,
+                    if b.table == "deliveries" {
+                        "swarm"
+                    } else {
+                        "swarm_id"
+                    }
+                    .to_owned()
+                        + &format!(" = '{BAD}'"),
+                    b.row
+                );
+                let row: i64 = raw(&h)
+                    .query_row(&format!("SELECT rowid FROM {of}"), [], |r| r.get(0))
+                    .unwrap();
+                let one = format!("{} WHERE rowid = {row}", b.table);
+                let was = rows(&h, &format!("SELECT quote({}) FROM {one}", b.column)).remove(0);
+                let set = |value: &str| {
+                    format!(
+                        "UPDATE {} SET {} = {value} WHERE rowid = {row}",
+                        b.table, b.column
+                    )
+                };
+                assert_eq!(raw(&h).execute(&set(b.value), []).unwrap(), 1);
+                repair = Some(set(&was));
+            }
+            end(&mut h);
+            if let Some(repair) = repair {
+                h = h.restart().unwrap();
+                let of = |h: &H, swarm: &str| h.service.is_served(&swarm.parse().unwrap());
+                assert!(of(&h, GOOD), "{repair}");
+                assert_eq!(raw(&h).execute(&repair, []).unwrap(), 1);
+                if of(&h, BAD) {
+                    let settled = whole(&h);
+                    h = h.restart().unwrap();
+                    same(&whole(&h), &settled, &repair);
+                }
+            }
+            let h = h.restart().unwrap();
+            assert!(h.service.is_served(&BAD.parse().unwrap()));
+            if b.is_none() {
+                return h;
+            }
+            let once = whole(&h);
+            let h = h.restart().unwrap();
+            same(&whole(&h), &once, "again");
+            h
+        }
+
+        /// `end` beside each of `damage` leaves the same as on a sound ledger, except for the
+        /// lines that `except` names.
+        fn agree(world: &dyn Fn() -> H, damage: &[Broken], end: &Step, except: &[&str]) -> H {
+            let mut sound = after(world, None, end);
+            let of = |h: &H| -> Vec<String> {
+                let mut all = left(h);
+                all.retain(|r| !except.iter().any(|e| r.starts_with(e)));
+                all
+            };
+            // The start alone settles it. Only an open lease waits for the timer, because the
+            // attachments of a marked Swarm end without their leases (SPEC §15.11).
+            let leased = |rows: &[String]| rows.iter().any(|r| r.contains(" dispatching "));
+            let started = of(&sound);
+            let _ = sound.tick();
+            for b in damage {
+                let case = format!("{} {} = {}", b.table, b.column, b.value);
+                let mut h = after(world, Some(b), end);
+                if !leased(&of(&h)) {
+                    same(&of(&h), &started, &case);
+                }
+                let _ = h.tick();
+                same(&of(&h), &of(&sound), &case);
+            }
+            sound
+        }
+
+        fn has(h: &H, line: &str) {
+            let all = left(h);
+            assert!(all.iter().any(|r| r == line), "{line}: {all:#?}");
+        }
+
+        /// The session names nobody that can be read, and its deliveries wait for no second
+        /// handoff (D1).
+        #[test]
+        fn a_delivery_to_a_session_of_nobody_is_stranded() {
+            // The lease of a requeued one is over.
+            for (state, open) in [("uncertain", 1), ("again", 0)] {
+                let stranded = format!("delivery lead n1 uncertain 1 {open} 1");
+                let world = || {
+                    let mut h = bound();
+                    message(&mut h, "lead", "n1", state);
+                    h
+                };
+                let end = |h: &mut H| {
+                    let d = caller(h, "driver");
+                    let id = rows(
+                        h,
+                        "SELECT session_id FROM sessions ORDER BY rowid DESC LIMIT 1",
+                    )
+                    .remove(0);
+                    let p = json!({"swarm_id": BAD, "session": {"session_id": id, "epoch": 1},
+                        "reason": "exited", "operation_id": "the-end"});
+                    done(h, &d, "session.end", &p);
+                };
+                let damage = [
+                    broken("sessions", N1, "member", "''"),
+                    broken("sessions", N1, "member", "'Not A Member'"),
+                    broken("sessions", N1, "binding", "x'00'"),
+                ];
+                let sound = agree(&world, &damage, &end, &[]);
+                has(&sound, "session n1 1 exited");
+                has(&sound, &stranded);
+                let sound = agree(&world, &damage, &detach, &[]);
+                has(&sound, "session n1 1 detached");
+            }
+        }
+
+        /// The delivery itself cannot be read (D3), whichever way the session ends.
+        fn passed_over(state: &str) {
+            for (from, to) in [("lead", "n1"), ("n1", "lead")] {
+                let world = || {
+                    let mut h = bound();
+                    message(&mut h, from, to, state);
+                    h
+                };
+                let damage = [
+                    broken("deliveries", LAST, "lease_open", "7"),
+                    broken("deliveries", LAST, "sender", "''"),
+                    broken("deliveries", LAST, "recipient", "''"),
+                    broken("deliveries", LAST, "state", "'x'"),
+                ];
+                let ends: [&Step; 4] = [
+                    &terminate("remove"),
+                    &terminate("stop_all"),
+                    &detach,
+                    &revoke,
+                ];
+                for (n, end) in ends.into_iter().enumerate() {
+                    // Which column it is matters to no end: each meets all in one of them.
+                    let some = if n == 0 { &damage[..] } else { &damage[..2] };
+                    agree(&world, some, end, &[]);
+                }
+            }
+        }
+
+        #[test]
+        fn a_queued_delivery_that_could_not_be_read_is_settled() {
+            passed_over("queued");
+        }
+
+        #[test]
+        fn a_dispatching_delivery_that_could_not_be_read_is_settled() {
+            passed_over("dispatching");
+        }
+
+        #[test]
+        fn an_uncertain_delivery_that_could_not_be_read_is_settled() {
+            passed_over("uncertain");
+        }
+
+        #[test]
+        fn a_requeued_delivery_that_could_not_be_read_is_settled() {
+            passed_over("again");
+        }
+
+        /// No driver starts an agent for a member that has ended (D2).
+        #[test]
+        fn a_create_of_an_ended_member_is_never_leased() {
+            let leased = || {
+                let mut h = n1();
+                lease_intents(&mut h);
+                h
+            };
+            let worlds: [(&dyn Fn() -> H, &str); 2] = [
+                (&n1, "intent create n1 1 cancelled superseded spawn"),
+                (&leased, "intent create n1 1 failed superseded spawn"),
+            ];
+            let mine = "member_id = 'n1' AND kind = 'create'";
+            let damage = [
+                broken("intents", mine, "origin", "'x'"),
+                broken("intents", mine, "state", "'x'"),
+                broken("intents", mine, "launch_digest", "x'00'"),
+                broken("intents", mine, "generation", "0"),
+            ];
+            for (world, line) in worlds {
+                for scope in ["remove", "stop_all"] {
+                    has(&agree(world, &damage, &terminate(scope), &[]), line);
+                    for b in &damage {
+                        let mut h = after(world, Some(b), &terminate(scope));
+                        attach(&mut h, "attach-b");
+                        let all = lease_intents(&mut h);
+                        assert!(all.iter().all(|i| i["kind"] != "create"), "{all:?}");
+                    }
+                }
+            }
+        }
+
+        /// A `reset` that was to replace an ended session.
+        #[test]
+        fn a_reset_of_an_ended_session_is_settled() {
+            for lease in [false, true] {
+                let world = || {
+                    let mut h = bound();
+                    let o = caller(&h, "operator");
+                    let p = json!({"swarm_id": BAD, "member_id": "n1", "operation_id": "reset",
+                        "expected_session": session_of(&h, "n1"), "replay_key": "reset"});
+                    approve(&mut h, "member.reset", &p, number("reset"));
+                    done(&mut h, &o, "member.reset", &p);
+                    if lease {
+                        lease_intents(&mut h);
+                    }
+                    h
+                };
+                let mine = "member_id = 'n1' AND kind = 'reset'";
+                let damage = [
+                    broken("intents", mine, "origin", "'x'"),
+                    broken("intents", mine, "expected_epoch", "0"),
+                    broken("sessions", N1, "member", "''"),
+                ];
+                agree(&world, &damage, &detach, &[]);
+                agree(&world, &damage, &revoke, &[]);
+                for scope in ["remove", "stop_all"] {
+                    // The answer has named `n1` in `unarchived_members` instead.
+                    let except = ["intent archive n1"];
+                    agree(&world, &damage, &terminate(scope), &except);
+                }
+            }
+        }
+
+        /// Makes the one pending proposal of the Swarm a request of `n1`.
+        fn proposed_by_n1(h: &H) {
+            let set = "UPDATE proposals SET parent_member_id = 'n1', state = 'pending',
+                decided_at = NULL WHERE swarm_id = ?1";
+            assert_eq!(raw(h).execute(set, [BAD]).unwrap(), 1);
+            let of = h.service.store().pending_proposals(&BAD.parse().unwrap());
+            let digest = swarm_kernel_proto::lifecycle::proposal_digest(
+                BAD.parse().unwrap(),
+                &of.unwrap()[0],
+            )
+            .unwrap();
+            let set = "UPDATE proposals SET proposal_digest = ?1 WHERE swarm_id = ?2";
+            assert_eq!(raw(h).execute(set, (digest, BAD)).unwrap(), 1);
+        }
+
+        /// Nobody can approve what a member that has ended asked for.
+        #[test]
+        fn a_proposal_of_an_ended_member_is_superseded() {
+            let world = || {
+                let h = bound();
+                proposed_by_n1(&h);
+                h
+            };
+            let damage = [
+                broken("proposals", "state = 'pending'", "reasons", "'x'"),
+                broken("proposals", "state = 'pending'", "parent_member_id", "''"),
+                broken("proposals", "state = 'pending'", "state", "'x'"),
+            ];
+            for scope in ["remove", "stop_all"] {
+                let h = agree(&world, &damage, &terminate(scope), &[]);
+                assert!(
+                    left(&h).iter().any(|r| r.ends_with(" superseded")),
+                    "{:#?}",
+                    left(&h)
+                );
+            }
+        }
+
+        /// A session that names nobody stays open when its member ends, because nothing says
+        /// that it is the member's. After the repair it does.
+        #[test]
+        fn a_session_of_an_ended_member_ends() {
+            let world = || {
+                let mut h = bound();
+                message(&mut h, "lead", "n1", "uncertain");
+                h
+            };
+            let damage = [
+                broken("sessions", N1, "member", "''"),
+                broken("sessions", N1, "binding", "x'00'"),
+                broken("sessions", N1, "driver", "'x'"),
+            ];
+            for scope in ["remove", "stop_all"] {
+                let except = ["intent archive n1"];
+                let h = agree(&world, &damage, &terminate(scope), &except);
+                has(&h, "session n1 1 terminated");
+            }
+            agree(&world, &damage, &revoke, &[]);
+        }
+
+        /// A child that could not be told from somebody else's ends with its parent, and
+        /// everybody below it (#773): its agent is never started.
+        #[test]
+        fn a_child_of_an_ended_member_ends() {
+            // `mid` has a session. `kid` waits for its `create`, or its driver knows of it.
+            for state in ["pending", "dispatching"] {
+                let world = || {
+                    let mut h = plain();
+                    attach(&mut h, "attach-a");
+                    deeper(&mut h);
+                    join(&mut h);
+                    bind(&mut h, "n1", "bind-n1");
+                    let parent = session_of(&h, "n1");
+                    child(&mut h, "mid", &parent);
+                    bind(&mut h, "mid", "bind-mid");
+                    let parent = session_of(&h, "mid");
+                    child(&mut h, "kid", &parent);
+                    message(&mut h, "lead", "mid", "uncertain");
+                    if state == "dispatching" {
+                        lease_intents(&mut h);
+                    }
+                    h
+                };
+                let damage = [
+                    broken("lineage", "member_id = 'mid'", "parent_member_id", "'5'"),
+                    broken("lineage", "member_id = 'kid'", "parent_member_id", "'5'"),
+                ];
+                // The start names itself as the origin of what follows from an end.
+                let except = ["intent archive", "intent cleanup"];
+                let h = agree(&world, &damage, &terminate("remove"), &except);
+                has(&h, "lineage kid 1 terminated ancestor_terminated");
+                for b in &damage {
+                    let h = after(&world, Some(b), &terminate("remove"));
+                    if b.row.contains("mid") {
+                        has(&h, "intent archive mid 1 pending  terminate");
+                    }
+                    let all = left(&h);
+                    let cleanup = all.iter().any(|r| r.starts_with("intent cleanup kid"));
+                    assert_eq!(cleanup, state == "dispatching", "{all:#?}");
+                }
+            }
+        }
+
+        /// The session of such a child is left over for a reason of its own. It ends once.
+        #[test]
+        fn a_child_whose_driver_is_revoked_ends_once() {
+            let mut h = plain();
+            attach(&mut h, "attach-a");
+            deeper(&mut h);
+            join(&mut h);
+            bind(&mut h, "n1", "bind-n1");
+            let parent = session_of(&h, "n1");
+            child(&mut h, "mid", &parent);
+            bind(&mut h, "mid", "bind-mid");
+            let set = |h: &H, parent: &str, driver: &str| {
+                let sql = format!(
+                    "UPDATE lineage SET parent_member_id = '{parent}' WHERE member_id = 'mid';
+                     UPDATE sessions SET driver = '{driver}' WHERE member = 'mid'"
+                );
+                raw(h).execute_batch(&sql).unwrap();
+            };
+            set(&h, "5", "x");
+            terminate("remove")(&mut h);
+            revoke(&mut h);
+            set(&h, "n1", DRV);
+            has(&h, "session mid 1 open");
+            let h = h.restart().unwrap();
+            assert!(h.service.is_served(&BAD.parse().unwrap()));
+            has(&h, "session mid 1 terminated");
+            has(&h, "lineage mid 1 terminated ancestor_terminated");
+            let once = whole(&h);
+            untouched(&h.restart().unwrap(), &once, "again");
+        }
+
+        /// The row of the member itself had another name when it ended, so nothing of it was
+        /// found (#773).
+        #[test]
+        fn a_member_that_ended_under_another_name_is_settled() {
+            for state in ["uncertain", "again"] {
+                let world = || {
+                    let mut h = bound();
+                    message(&mut h, "lead", "n1", state);
+                    h
+                };
+                let damage = [broken("lineage", "member_id = 'n1'", "member_id", "'x'")];
+                let except = ["intent archive n1"];
+                agree(&world, &damage, &terminate("stop_all"), &except);
+                let mut h = after(&world, Some(&damage[0]), &terminate("stop_all"));
+                assert!(!left(&h).iter().any(|r| r.starts_with(except[0])));
+                let notes = h.service.take_notes();
+                assert!(notes.is_empty(), "the second start is silent: {notes:?}");
+            }
+        }
+
+        /// A credential whose own row could not be read.
+        #[test]
+        fn a_credential_of_an_ended_session_ends() {
+            let world = || {
+                let mut h = bound();
+                let d = caller(&h, "driver");
+                let p = json!({"swarm_id": BAD, "session": session_of(&h, "n1")});
+                done(&mut h, &d, "session.credential.issue", &p);
+                h
+            };
+            let damage = [
+                broken("credentials", N1, "ceiling", "x'00'"),
+                broken("credentials", N1, "issued_by", "'x'"),
+                broken("credentials", N1, "state", "'x'"),
+            ];
+            let ends: [&Step; 4] = [
+                &terminate("remove"),
+                &terminate("stop_all"),
+                &detach,
+                &revoke,
+            ];
+            for end in ends {
+                let h = agree(&world, &damage, end, &[]);
+                assert!(
+                    !left(&h)
+                        .iter()
+                        .any(|r| r.starts_with("credential n1 1 live"))
+                );
+            }
+        }
+
+        /// The start changes no byte of a sound ledger, whatever ended in it.
+        #[test]
+        fn a_sound_ledger_stays_as_it_is() {
+            let ends: [(&str, &Step); 5] = [
+                ("nothing", &|_| {}),
+                ("remove", &terminate("remove")),
+                ("stop_all", &terminate("stop_all")),
+                ("detach", &detach),
+                ("revoke", &revoke),
+            ];
+            for (name, end) in ends {
+                for state in ["queued", "dispatching", "uncertain", "again"] {
+                    let mut h = super::gains::world();
+                    attach(&mut h, "attach-a");
+                    join(&mut h);
+                    bind(&mut h, "n1", "bind-n1");
+                    message(&mut h, "lead", "n1", state);
+                    end(&mut h);
+                    let before = whole(&h);
+                    let h = h.restart().unwrap();
+                    untouched(&h, &before, &format!("{name} {state}"));
+                }
+            }
+        }
+
+        /// A delivery that was under way when its session ended, and lapsed after the member
+        /// came back to the same native session, is in its domain: it is not stranded.
+        #[test]
+        fn a_member_that_came_back_keeps_its_delivery() {
+            let mut h = bound();
+            message(&mut h, "lead", "n1", "uncertain");
+            // As a new session of the member with the same native object leaves it.
+            raw(&h)
+                .execute_batch(&format!(
+                    "CREATE TEMP TABLE t AS SELECT * FROM sessions WHERE swarm_id = '{BAD}' AND {N1};
+                     UPDATE t SET epoch = 2, session_id = '{}';
+                     UPDATE sessions SET ended_at = {NOW}, end_reason = 'lost',
+                         replaced_at = {NOW} WHERE swarm_id = '{BAD}' AND {N1};
+                     INSERT INTO sessions SELECT * FROM t",
+                    id("sess", BAD, 0)
+                ))
+                .unwrap();
+            h = h.restart().unwrap();
+            assert!(h.service.is_served(&BAD.parse().unwrap()));
+            let of = format!(
+                "SELECT CAST(stranded AS TEXT) FROM deliveries WHERE swarm = '{BAD}' AND {LAST}"
+            );
+            assert_eq!(rows(&h, &of), ["0"]);
+        }
+
+        /// A session that a hand-back left behind belongs to nobody, and only its driver ends
+        /// it (SPEC §14.9): the start leaves it and what is bound to it alone.
+        #[test]
+        fn a_session_that_a_hand_back_left_stays_open() {
+            for (n, h) in super::handed_back::worlds().into_iter().enumerate() {
+                let before = whole(&h);
+                let h = h.restart().unwrap();
+                untouched(&h, &before, &format!("world {n}"));
+            }
+        }
+
+        /// The name of a removed member went on to a native session before the switch back to
+        /// the kernel. The generation that ended is of an earlier period.
+        #[test]
+        fn a_session_from_after_a_hand_back_stays_open() {
+            let mut h = super::handed_back::retired_with(&|h| {
+                let end = format!(
+                    "UPDATE lineage SET state = 'terminated', terminated_reason = 'removed',
+                         terminated_at = {NOW}, terminated_by = '{OP}' WHERE member_id = 'x'"
+                );
+                assert_eq!(raw(h).execute(&end, []).unwrap(), 1);
+            });
+            let before = whole(&h);
+            h = h.restart().unwrap();
+            untouched(&h, &before, "handed back");
+        }
+
+        /// A new holder of the name of a removed member keeps what it has, and one that never
+        /// bound ends without the session of the earlier holder.
+        #[test]
+        fn a_later_generation_is_not_the_ended_one() {
+            let mut h = bound();
+            terminate("remove")(&mut h);
+            spawn(&mut h, "again", "n1", &who(1, 1));
+            bind(&mut h, "n1", "bind-again");
+            message(&mut h, "lead", "n1", "uncertain");
+            let before = whole(&h);
+            let h = h.restart().unwrap();
+            untouched(&h, &before, "bound again");
+            let mut h = super::handed_back::retired_with(&|_| {});
+            spawn(&mut h, "again", "x", &who(1, 1));
+            let o = caller(&h, "operator");
+            let p = json!({"swarm_id": BAD, "scope": "remove", "target_member_id": "x",
+                "operation_id": "the-end"});
+            done(&mut h, &o, "member.terminate", &p);
+            let before = whole(&h);
+            let h = h.restart().unwrap();
+            untouched(&h, &before, "never bound");
+        }
+
+        /// The policy has given the name of a removed member to a configured one. What that
+        /// one has is its own.
+        #[test]
+        fn a_configured_member_with_an_ended_name_keeps_everything() {
+            let mut h = bound();
+            terminate("remove")(&mut h);
+            let n1 = json!({"member_id": "n1", "role_id": "boss", "provider": "codex"});
+            super::handed_back::policy(&mut h, "configured", Some(n1), "");
+            raw(&h)
+                .execute_batch(&format!(
+                    "CREATE TEMP TABLE t AS SELECT * FROM sessions WHERE swarm_id = '{BAD}' AND {N1};
+                     UPDATE t SET epoch = 2, session_id = '{}', ended_at = NULL, end_reason = NULL;
+                     UPDATE sessions SET replaced_at = {NOW} WHERE swarm_id = '{BAD}' AND {N1};
+                     INSERT INTO sessions SELECT * FROM t",
+                    id("sess", BAD, 0)
+                ))
+                .unwrap();
+            message(&mut h, "lead", "n1", "queued");
+            message(&mut h, "n1", "lead", "queued");
+            proposed_by_n1(&h);
+            let before = whole(&h);
+            let h = h.restart().unwrap();
+            untouched(&h, &before, "configured");
+        }
+
+        /// What cannot be settled is not served, and the next start tries again. The other
+        /// Swarms go on.
+        #[test]
+        fn a_swarm_that_cannot_be_settled_is_not_served() {
+            let mut h = n1();
+            let set = "UPDATE intents SET origin = 'x' WHERE member_id = 'n1'";
+            assert_eq!(raw(&h).execute(set, []).unwrap(), 1);
+            terminate("remove")(&mut h);
+            let set = "UPDATE intents SET origin = 'spawn' WHERE member_id = 'n1'";
+            assert_eq!(raw(&h).execute(set, []).unwrap(), 1);
+            let before = whole(&h);
+            // One failure is tried again at once, so it takes two.
+            h.faults.arm(points::LIFECYCLE_COMMIT, 2);
+            let mut h = h.restart().unwrap();
+            assert!(!h.service.is_served(&BAD.parse().unwrap()));
+            assert!(h.service.is_served(&GOOD.parse().unwrap()));
+            same(&whole(&h), &before, "not served");
+            let notes = h.service.take_notes();
+            let of = |n: &&String| n.contains("could not be settled");
+            assert_eq!(notes.iter().filter(of).count(), 1, "{notes:?}");
+            let h = h.restart().unwrap();
+            assert!(h.service.is_served(&BAD.parse().unwrap()));
+            has(&h, "intent create n1 1 cancelled superseded spawn");
+            let once = whole(&h);
+            untouched(&h.restart().unwrap(), &once, "again");
+        }
+
+        /// No read or write that fails once keeps a sound Swarm out, or leaves anything open.
+        #[test]
+        fn one_failure_is_tried_again() {
+            let world = || {
+                let mut h = n1();
+                let set =
+                    |to: &str| format!("UPDATE intents SET origin = '{to}' WHERE member_id = 'n1'");
+                assert_eq!(raw(&h).execute(&set("x"), []).unwrap(), 1);
+                terminate("remove")(&mut h);
+                assert_eq!(raw(&h).execute(&set("spawn"), []).unwrap(), 1);
+                h
+            };
+            for point in points::LIFECYCLE_WRITE_POINTS {
+                let h = world();
+                h.faults.arm(point, 1);
+                let h = h.restart().unwrap();
+                assert!(h.service.is_served(&BAD.parse().unwrap()), "{point}");
+                has(&h, "intent create n1 1 cancelled superseded spawn");
+            }
+        }
+
+        /// A damaged principal is damage of no Swarm, and does not say that it is revoked:
+        /// its sessions and what it issued stay as they are.
+        #[test]
+        fn a_damaged_principal_ends_nothing() {
+            for (who, set) in [(DRV, "revoked = 1"), (OP, "revoked = 1")] {
+                let h = bound();
+                let sql = format!("UPDATE principals SET {set} WHERE principal_id = '{who}'");
+                assert_eq!(raw(&h).execute(&sql, []).unwrap(), 1);
+                let before = whole(&h);
+                untouched(&h.restart().unwrap(), &before, &sql);
+            }
+        }
+
+        /// The issuer of a credential is revoked while the credential cannot be read. Its
+        /// session is another driver's and goes on.
+        #[test]
+        fn a_credential_of_a_revoked_issuer_ends() {
+            let world = || {
+                let mut h = bound();
+                let d = caller(&h, "driver");
+                let p = json!({"swarm_id": BAD, "session": session_of(&h, "n1")});
+                done(&mut h, &d, "session.credential.issue", &p);
+                let sql = format!("UPDATE credentials SET issued_by = '{OP2}' WHERE {N1}");
+                assert_eq!(raw(&h).execute(&sql, []).unwrap(), 1);
+                h
+            };
+            let end = |h: &mut H| {
+                let issuer = PrincipalRef::Operator(OP2.parse().unwrap());
+                h.service.revoke_principal(&issuer).unwrap();
+            };
+            let damage = [
+                broken("credentials", N1, "ceiling", "x'00'"),
+                broken("credentials", N1, "issued_by", "'x'"),
+            ];
+            let h = agree(&world, &damage, &end, &[]);
+            has(&h, "session n1 1 open");
+            assert!(!left(&h).contains(&"credential n1 1 live".to_owned()));
         }
     }
 

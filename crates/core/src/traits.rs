@@ -1117,6 +1117,9 @@ pub trait PrincipalStore {
     /// Whether a write was refused by the fence since the last call; resets it.
     fn take_fence_tripped(&mut self) -> bool;
     fn principal(&self, id: &PrincipalRef) -> Result<Option<PrincipalRecord>, StoreError>;
+    /// Whether the record of `id` itself says readably that it was revoked: it is marked and
+    /// has no token. It reads nothing else of the principal, and no damage fails it.
+    fn is_revoked(&self, id: &PrincipalRef) -> Result<bool, StoreError>;
     /// The record of `id` if it may act now (SPEC §12.2): stored, not revoked and, for a
     /// driver or an observer, under an operator that is stored and not revoked. The write
     /// fence asks the same. [`Self::principal`] and [`Self::principals`] show the record

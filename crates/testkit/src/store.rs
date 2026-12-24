@@ -30,7 +30,7 @@ use swarm_kernel_core::ids::{
 use swarm_kernel_core::ids::{DriverId, HandbackId, IntentId, ProposalId};
 use swarm_kernel_core::lineage::{
     ApprovedLaunch, Intent, IntentFilter, IntentKind, IntentState, LifecycleStore, LifecycleWrite,
-    LineageMember, LineageState, Proposal, ProposalState, SpawnHistoryRow,
+    LineageMember, LineageState, Proposal, ProposalState, SpawnHistoryRow, TerminationReason,
 };
 use swarm_kernel_core::operator::{
     Attempts, Grant, GrantId, GrantKind, OperatorStore, PassphraseRecord,
@@ -1822,6 +1822,10 @@ impl PrincipalStore for MemoryStore {
         Ok(t.principals.get(id).map(|p| principal_record(t, *id, p)))
     }
 
+    fn is_revoked(&self, id: &PrincipalRef) -> Result<bool, StoreError> {
+        Ok(self.read()?.principals.get(id).is_some_and(|p| p.revoked))
+    }
+
     fn live_principal(&self, id: &PrincipalRef) -> Result<Option<PrincipalRecord>, StoreError> {
         let t = self.read()?;
         let live = principal_live(t, id) == Some(true);
@@ -2416,6 +2420,30 @@ impl LifecycleStore for MemoryStore {
             .max_by_key(|((_, _, g), _)| *g)
             .map(|(_, m)| m.clone());
         Ok(self.counted(row.into_iter().collect()).pop())
+    }
+
+    fn sessions_left_over(&self, swarm: &SwarmId) -> Result<Vec<SessionRecord>, StoreError> {
+        let t = self.read()?;
+        let of = t.current.iter().filter(|((s, _), _)| s == swarm);
+        let rows = of.filter_map(|(_, id)| t.sessions.get(id));
+        let left = rows.filter(|s| {
+            let own = t.lineage.values().filter(|m| {
+                (m.swarm, &m.member_id) == (*swarm, &s.member)
+                    && m.activated_epoch
+                        .is_some_and(|bound| bound <= s.epoch.get())
+            });
+            let over = own.max_by_key(|m| m.generation).is_some_and(|m| {
+                let switched = t.transitions.iter().any(|(of, x)| {
+                    of == swarm && x.committed_at.is_some_and(|at| Some(at) > m.terminated_at)
+                });
+                m.is_terminated()
+                    && m.terminated_reason != Some(TerminationReason::SwitchRetired)
+                    && !switched
+            });
+            let owner = t.principals.get(&s.owner.principal());
+            s.ended.is_none() && (over || owner.is_some_and(|p| p.revoked))
+        });
+        Ok(left.cloned().collect())
     }
 
     fn lineage_generations(

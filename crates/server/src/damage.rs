@@ -180,6 +180,19 @@ impl<S: Store> Service<S> {
         met
     }
 
+    /// Stops serving `swarm`, because what earlier ends passed over could not be settled
+    /// (SPEC §15.11). Without a second log line when that met damage.
+    pub(crate) fn not_settled(&mut self, swarm: &SwarmId, e: &KernelError) {
+        if self.damaged.swarms.insert(*swarm) {
+            self.notes.push(format!(
+                "swarm {swarm}: what earlier ends had passed over could not be settled ({}); \
+                 this swarm is not served until the kernel restarts",
+                e.code().as_str()
+            ));
+            self.store.leave_out(&self.damaged.swarms);
+        }
+    }
+
     /// Whether a session `caller` whose token was just verified may log in. It reads more
     /// than the token's own row, and what it meets damaged marks no Swarm, because the
     /// caller is not authenticated yet.

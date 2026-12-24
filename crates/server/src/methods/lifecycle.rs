@@ -268,7 +268,7 @@ enum StopAllPolicy {
 
 /// What a termination settled, for the result and the audit trail.
 #[derive(Default)]
-struct Settled {
+pub(super) struct Settled {
     terminated: Vec<TerminatedWire>,
     intents: Vec<IntentId>,
     /// Members whose native session may still run, because no `archive` could be issued
@@ -1019,28 +1019,23 @@ impl<S: Store> Service<S> {
         Ok((terminate_result_at(caller.version, result), events))
     }
 
-    /// Settles, inside `write`, the open deliveries to and from `ended` members (SPEC
-    /// §14.6 "Deliveries of a terminated member"): `queued` → `expired` (`uncertain`
+    /// Settles, inside `write`, the open deliveries to and from the members that `ended`
+    /// names (SPEC §14.6 "Deliveries of a terminated member"): `queued` → `expired` (`uncertain`
     /// with an unknown outcome), `dispatching` → `uncertain`. Returns how many of each
     /// member were in either state.
-    fn settle_ended_deliveries(
+    pub(super) fn settle_ended_deliveries(
         &self,
         write: &mut LifecycleWrite,
-        ended: &BTreeSet<&MemberId>,
+        ended: &dyn Fn(&MemberId) -> bool,
         past_damage: bool,
     ) -> Result<BTreeMap<MemberId, (u64, u64)>, KernelError> {
         let mut counts: BTreeMap<MemberId, (u64, u64)> = BTreeMap::new();
-        if ended.is_empty() {
-            return Ok(counts);
-        }
         // One delivery can join two ended members that are settled one after the other.
         let settled: BTreeSet<DeliveryId> =
             write.deliveries.iter().map(|w| w.delivery_id).collect();
         let open = [DeliveryState::Queued, DeliveryState::Dispatching];
         for d in self.store.deliveries_in(&write.swarm, &open)? {
-            if settled.contains(&d.delivery_id)
-                || !(ended.contains(&d.sender) || ended.contains(&d.recipient))
-            {
+            if settled.contains(&d.delivery_id) || !(ended(&d.sender) || ended(&d.recipient)) {
                 continue;
             }
             let note = audit(
@@ -1052,7 +1047,7 @@ impl<S: Store> Service<S> {
                 continue;
             };
             for member in [&d.sender, &d.recipient] {
-                if ended.contains(member) {
+                if ended(member) {
                     let c = counts.entry(member.clone()).or_default();
                     if d.status.state == DeliveryState::Queued {
                         c.0 = c.0.saturating_add(1);
@@ -1105,7 +1100,7 @@ impl<S: Store> Service<S> {
     /// terminated parents. `expire_creates` settles a pending `create` as `failed` /
     /// `expired` (the admission deadline) instead of `cancelled` / `superseded`.
     #[allow(clippy::too_many_arguments)]
-    fn settle_terminations(
+    pub(super) fn settle_terminations(
         &mut self,
         write: &mut LifecycleWrite,
         members: &Members,
@@ -1125,7 +1120,7 @@ impl<S: Store> Service<S> {
         // An operator's `remove` or Stop All goes on past a session that it cannot read
         // (SPEC §15.11).
         let past_damage = matches!(origin, IntentOrigin::Remove | IntentOrigin::StopAll);
-        let counts = self.settle_ended_deliveries(write, &set, past_damage)?;
+        let counts = self.settle_ended_deliveries(write, &|m| set.contains(m), past_damage)?;
         // The targets' current sessions only, one point read each (P3-10b3).
         let ids = targets.iter().map(|(id, _)| id);
         let sessions: Vec<SessionRecord> = if past_damage {
@@ -1267,20 +1262,25 @@ impl<S: Store> Service<S> {
         // Proposals of terminated parents.
         for proposal in self.store.pending_proposals(&swarm)? {
             if proposal.state == ProposalState::Pending && set.contains(&proposal.parent) {
-                let mut closed = proposal;
-                closed.state = ProposalState::Superseded;
-                closed.decided_at = Some(now);
-                write.audit.push(audit(
-                    "member.proposal_superseded",
-                    format!(
-                        "proposal {} parent {} terminated",
-                        closed.proposal_id, closed.parent
-                    ),
-                ));
-                write.proposals.push(closed);
+                Self::supersede_proposal(write, proposal);
             }
         }
         Ok(settled)
+    }
+
+    /// Closes the pending `proposal`, whose parent has ended (SPEC §14.6).
+    pub(super) fn supersede_proposal(write: &mut LifecycleWrite, proposal: Proposal) {
+        let mut closed = proposal;
+        closed.state = ProposalState::Superseded;
+        closed.decided_at = Some(write.at);
+        write.audit.push(audit(
+            "member.proposal_superseded",
+            format!(
+                "proposal {} parent {} terminated",
+                closed.proposal_id, closed.parent
+            ),
+        ));
+        write.proposals.push(closed);
     }
 
     /// `stop_all`: the current policy with `spawn_policy.auto_approve: false` as the
@@ -1428,8 +1428,10 @@ impl<S: Store> Service<S> {
             // A later member with the ID of a removed one gets nothing that was sent to
             // it or by it (SPEC §15.4 "Removal and termination").
             let removed = members.policy.members().map(|m| &m.id);
-            let removed = removed.filter(|id| next.member(id).is_none()).collect();
-            self.settle_ended_deliveries(&mut write, &removed, false)?;
+            let removed: BTreeSet<_> = removed.filter(|id| next.member(id).is_none()).collect();
+            if !removed.is_empty() {
+                self.settle_ended_deliveries(&mut write, &|m| removed.contains(m), false)?;
+            }
         }
         self.close_refused_proposals(&mut write, next)?;
         self.apply_plan(&mut write, members.as_ref(), next, p.into())?;
@@ -2064,14 +2066,7 @@ impl<S: Store> Service<S> {
         let gone: BTreeSet<&MemberId> = never.iter().map(|(id, _)| id).collect();
         let open = self.store.open_intents(swarm)?;
         // Left over where a revocation met damaged records (SPEC §15.4).
-        let mut ended: Vec<SessionRecord> = Vec::new();
-        for i in &open {
-            if let Some(s) = self.replaces_ended(i)?
-                && !ended.iter().any(|e| e.session_id == s.session_id)
-            {
-                ended.push(s);
-            }
-        }
+        let ended = self.replaced_by_nothing(&open)?;
         let intents: Vec<Intent> = open
             .into_iter()
             .filter(|i| {

@@ -3129,6 +3129,18 @@ impl PrincipalStore for SqliteStore {
         self.principal_found(|c| principal_in(c, id))
     }
 
+    fn is_revoked(&self, id: &PrincipalRef) -> Result<bool, StoreError> {
+        self.read(Of::Nobody("principal"), |c| {
+            c.query_row(
+                "SELECT EXISTS (SELECT 1 FROM principals NOT INDEXED
+                     WHERE principal_id = ?1 AND revoked = 1 AND token_hash IS NULL)",
+                [principal(id)],
+                |r| r.get(0),
+            )
+            .map_err(|e| sql_err(&e))
+        })
+    }
+
     fn live_principal(&self, id: &PrincipalRef) -> Result<Option<PrincipalRecord>, StoreError> {
         self.principal_found(|c| live_principal_in(c, id))
     }

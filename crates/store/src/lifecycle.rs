@@ -20,14 +20,14 @@ use swarm_kernel_core::lineage::{
     TerminationReason,
 };
 use swarm_kernel_core::operator::GrantId;
-use swarm_kernel_core::traits::{Lookups, StoreError, WallMs};
+use swarm_kernel_core::traits::{Lookups, SessionRecord, StoreError, WallMs};
 
 use crate::codec::{Flag, corrupt, int, list_from, list_text, parse, sql_err, uint};
 use crate::damage::Of;
 use crate::damage::served;
 use crate::{
-    AuditCtx, SqliteStore, apply_transitions, bind_session_in, commit_policy_in, points,
-    push_audit, record_operation,
+    ALL_SESSIONS, AuditCtx, SESSION_COLUMNS, SqliteStore, apply_transitions, bind_session_in,
+    commit_policy_in, points, push_audit, record_operation, session_record,
 };
 
 fn bytes32(v: Vec<u8>) -> Result<[u8; 32], StoreError> {
@@ -865,6 +865,36 @@ impl LifecycleStore for SqliteStore {
             &[&swarm.to_string(), &member.as_str()],
         )?;
         Ok(rows.pop())
+    }
+
+    fn sessions_left_over(&self, swarm: &SwarmId) -> Result<Vec<SessionRecord>, StoreError> {
+        self.read_for(swarm, "session", |c| {
+            let mut stmt = c
+                .prepare(&format!(
+                    "WITH {ALL_SESSIONS}
+                     SELECT {SESSION_COLUMNS} FROM sessions AS s NOT INDEXED
+                     WHERE s.swarm_id = ?1 AND {current}
+                       AND (s.driver IN (SELECT principal_id FROM principals NOT INDEXED
+                                WHERE revoked = 1 AND token_hash IS NULL)
+                         OR EXISTS (SELECT 1 FROM lineage AS l
+                            WHERE l.swarm_id = s.swarm_id AND l.member_id = s.member
+                              AND l.state = 'terminated'
+                              AND l.terminated_reason <> 'switch_retired'
+                              AND l.generation = (SELECT MAX(g.generation) FROM lineage AS g
+                                WHERE g.swarm_id = l.swarm_id AND g.member_id = l.member_id
+                                  AND g.activated_epoch <= s.epoch)
+                              AND NOT EXISTS (SELECT 1 FROM swarm_transitions AS t
+                                WHERE t.swarm_id = l.swarm_id AND t.phase = 'committed'
+                                  AND t.committed_at > l.terminated_at)))
+                     ORDER BY s.member",
+                    current = session_current!("all_sessions")
+                ))
+                .map_err(|e| sql_err(&e))?;
+            let rows = stmt
+                .query_map([swarm.to_string()], session_record)
+                .map_err(|e| sql_err(&e))?;
+            rows.map(|r| r.map_err(|e| sql_err(&e)).flatten()).collect()
+        })
     }
 
     fn lineage_generations(

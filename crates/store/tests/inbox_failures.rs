@@ -168,13 +168,17 @@ mod tests {
             .collect()
     }
 
-    /// Two to mark and one that expires, because dave is no member any more.
+    /// Two to mark and one that expires, because dave may not write any more.
     fn three() -> (H, Caller) {
         let mut f = fixture();
         add(&mut f, 1, "bob", "queued", &json!({}));
         add(&mut f, 2, "bob", "queued", &json!({}));
         add(&mut f, 3, "bob", "queued", &json!({}));
         f["messages"][2]["from_member_id"] = json!("dave");
+        let mute = json!({"role_id": "mute", "grants": []});
+        f["policy"]["roles"].as_array_mut().unwrap().push(mute);
+        let dave = json!({"member_id": "dave", "role_id": "mute", "provider": "codex"});
+        f["policy"]["members"].as_array_mut().unwrap().push(dave);
         let mut h = harness(&f);
         let who = bob(&mut h);
         (h, who)

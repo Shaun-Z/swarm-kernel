@@ -886,6 +886,16 @@ pub trait LifecycleStore {
         swarm: &SwarmId,
         member: &MemberId,
     ) -> Result<Option<LineageMember>, crate::traits::StoreError>;
+    /// The current sessions of the Swarm whose owner is revoked, or whose own generation, the
+    /// last one that was activated at their epoch or before, was terminated, other than by a
+    /// switch or before one. An end leaves one only when it could not read the row, so there
+    /// are none in a sound ledger. Only the start of a kernel may call it (SPEC §15.11 "After
+    /// the repair"): it is an exception to the no-whole-Swarm-session-read rule (P3-10b3,
+    /// Lead #1546; approved in Lead #784). It reads the table, so that no index can hide one.
+    fn sessions_left_over(
+        &self,
+        swarm: &SwarmId,
+    ) -> Result<Vec<crate::traits::SessionRecord>, crate::traits::StoreError>;
     /// The lineage records of exactly these (member, generation) pairs that exist.
     fn lineage_generations(
         &self,

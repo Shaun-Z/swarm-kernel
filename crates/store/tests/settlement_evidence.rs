@@ -335,7 +335,7 @@ mod tests {
     }
 
     /// A credential that a write did not see, because its row was damaged, is found by the
-    /// next write after a repair. A configured member has no generation that shows its end,
+    /// first start after a repair. A configured member has no generation that shows its end,
     /// but its session does, ended or replaced.
     #[test]
     fn a_credential_that_was_overlooked_ends_after_the_repair() {
@@ -353,11 +353,8 @@ mod tests {
                 assert!(commit(&mut h, "alice").ok().is_some(), "{what} {column}");
                 let sound = if column == "state" { "live" } else { SWARM };
                 of(&h, &format!("{column} = '{sound}'"));
-                let mut h = h.restart().unwrap();
+                let h = h.restart().unwrap();
                 assert!(h.service.is_served(&swarm()), "{what} {column}");
-                assert_eq!(live(&h), [true, true], "{what} {column}");
-                let w = write(&h);
-                h.service.store_mut().commit_lifecycle(w).unwrap();
                 assert_eq!(live(&h), [false, true], "{what} {column}");
             }
         }
