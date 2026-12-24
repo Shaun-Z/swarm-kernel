@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use swarm_kernel_core::authority::Authority;
 use swarm_kernel_core::binding::{SessionEndReason, SessionOwner};
 use swarm_kernel_core::error::KernelError;
-use swarm_kernel_core::ids::{DriverId, IntentId, MemberId, SwarmId};
+use swarm_kernel_core::ids::{DriverId, IntentId, SwarmId};
 use swarm_kernel_core::lineage::{DamagedEnd, Intent, IntentKind, LifecycleWrite, SessionEnd};
 use swarm_kernel_core::traits::{
     DamagedSession, DeliveryRecord, Lookups, PrincipalRef, Revocation, SessionRecord, SessionsOf,
@@ -446,23 +446,26 @@ impl<S: Store> Service<S> {
         {
             return Err(self.damaged(&swarm, "session"));
         }
-        let without_swarm = self.store.sessions_without_swarm()?;
-        // Nothing says that such a row is of this Swarm, so it marks none. Toward `kernel` it
-        // stops the change whoever it names: a `policy.commit` on a `native` Swarm removes a
-        // member and leaves its session open, and nothing stored names that member any more.
-        // A hand-back stays usable as the way out: what it passes over stops the next switch.
-        if to == Authority::Kernel && !without_swarm.is_empty() {
-            return Err(self.damaged_unnamed("session"));
-        }
-        if !without_swarm.is_empty() {
-            let policy = self.policy(&swarm)?.ok_or_else(|| self.missing("policy"))?;
-            let lineage = self.store.live_lineage(&swarm)?;
-            let member = |id: &MemberId| {
-                policy.member(id).is_some() || lineage.iter().any(|m| m.member_id == *id)
-            };
-            if without_swarm.keys().any(member) {
-                return Err(self.damaged_unnamed("session"));
+        // Nothing says that a row without a Swarm is of this one, so it marks none. Toward
+        // `kernel` any open one stops the change, since this is the last write that could end
+        // its session. A `policy.commit` on a `native` Swarm, for example, removes a member and
+        // leaves its session open, and nothing stored names that member any more. A hand-back
+        // stays usable as the way out: what it passes over stops the next switch.
+        let stopped = match to {
+            Authority::Kernel => self.store.open_session_without_swarm()?,
+            Authority::Native => {
+                let without_swarm = self.store.sessions_without_swarm()?;
+                !without_swarm.is_empty() && {
+                    let policy = self.policy(&swarm)?.ok_or_else(|| self.missing("policy"))?;
+                    let lineage = self.store.live_lineage(&swarm)?;
+                    without_swarm.keys().any(|id| {
+                        policy.member(id).is_some() || lineage.iter().any(|m| m.member_id == *id)
+                    })
+                }
             }
+        };
+        if stopped {
+            return Err(self.damaged_unnamed("session"));
         }
         for s in self.store.open_sessions(&swarm)? {
             Self::mark_ended(write, &s, SessionEndReason::AuthorityChanged);

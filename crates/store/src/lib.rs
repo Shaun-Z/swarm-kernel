@@ -1960,10 +1960,7 @@ fn damaged_open_sessions(
     let mut damaged = Vec::new();
     let mut readable = false;
     while let Some(r) = rows.next().map_err(|e| sql_err(&e))? {
-        let ended = matches!(r.get::<_, Option<i64>>(6), Ok(Some(at)) if at >= 0)
-            && matches!(r.get::<_, Option<String>>(7), Ok(Some(reason))
-                if SessionEndReason::parse(&reason).is_some());
-        if ended {
+        if readably_ended(r, 6) {
             continue;
         }
         let sound = match session_record(r).map_err(|e| sql_err(&e)).flatten() {
@@ -1992,6 +1989,14 @@ fn damaged_open_sessions(
         });
     }
     Ok((damaged, readable))
+}
+
+/// Whether a session row says readably that it has ended, by its `ended_at` in the column `at`
+/// and its `end_reason` in the next one.
+fn readably_ended(r: &rusqlite::Row<'_>, at: usize) -> bool {
+    matches!(r.get::<_, Option<i64>>(at), Ok(Some(t)) if t >= 0)
+        && matches!(r.get::<_, Option<String>>(at.saturating_add(1)), Ok(Some(reason))
+            if SessionEndReason::parse(&reason).is_some())
 }
 
 struct DamagedRow {
@@ -2414,6 +2419,25 @@ impl ControlStore for SqliteStore {
         }
         self.count_rows(rows.len());
         Ok(rows)
+    }
+
+    fn open_session_without_swarm(&self) -> Result<bool, StoreError> {
+        self.read(Of::Nobody("session"), |c| {
+            let mut stmt = c
+                .prepare(
+                    "SELECT s.ended_at, s.end_reason FROM sessions AS s NOT INDEXED
+                     WHERE (s.replaced_at IS NULL OR s.replaced_at < 0)
+                       AND NOT EXISTS (SELECT 1 FROM swarms AS w WHERE w.swarm_id = s.swarm_id)",
+                )
+                .map_err(|e| sql_err(&e))?;
+            let mut rows = stmt.query([]).map_err(|e| sql_err(&e))?;
+            while let Some(r) = rows.next().map_err(|e| sql_err(&e))? {
+                if !readably_ended(r, 0) {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        })
     }
 
     fn sessions_without_swarm(&self) -> Result<BTreeMap<MemberId, bool>, StoreError> {

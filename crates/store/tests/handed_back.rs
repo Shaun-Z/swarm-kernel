@@ -1291,36 +1291,66 @@ mod tests {
         }
     }
 
-    /// The two directions beside a row without a Swarm that names nobody of this one: the
-    /// hand-backs go on, the switch does not. What a hand-back passed over ends at the next
+    /// The two directions beside an open row without a Swarm that names nobody of this one, or
+    /// nobody readably (#886), or whose end cannot be read: the hand-backs go on, the switch
+    /// does not. What a hand-back passed over ends at the next
     /// switch after the repair.
     #[test]
-    fn a_row_without_a_swarm_that_names_a_stranger_stops_only_the_switch() {
+    fn a_row_without_a_swarm_that_names_no_member_stops_only_the_switch() {
+        let damages = [
+            "member = 'zed'",
+            "member = '?'",
+            "member = ''",
+            "ended_at = -1",
+        ];
         for change in CHANGES {
-            let (mut w, mut p) = World::before(change);
-            let set = |w: &World, swarm: &str, member: &str| {
-                let sql = "UPDATE sessions SET swarm_id = ?1, member = ?2 WHERE session_id = ?3";
-                assert_eq!(w.db().execute(sql, [swarm, member, BOB]).unwrap(), 1);
-            };
-            let open = format!(
-                "SELECT count(*) || '' FROM sessions WHERE session_id = '{BOB}' AND ended_at IS NULL"
-            );
-            set(&w, "x", "zed");
-            if change != Change::Kernel {
-                w.finish(change, &p).unwrap();
-                p = w.before_take_over(&[], &[LEAD_BACK]);
+            for damage in damages {
+                let case = format!("{change:?} {damage}");
+                let (mut w, mut p) = World::before(change);
+                let set = |w: &World, to: &str| {
+                    let sql = format!("UPDATE sessions SET {to} WHERE session_id = '{BOB}'");
+                    assert_eq!(w.db().execute(&sql, []).unwrap(), 1, "{case}");
+                };
+                let over = format!(
+                    "SELECT coalesce(end_reason, 'open') FROM sessions WHERE session_id = '{BOB}'"
+                );
+                set(&w, &format!("swarm_id = 'x', {damage}"));
+                if change != Change::Kernel {
+                    w.finish(change, &p).unwrap();
+                    p = w.before_take_over(&[], &[LEAD_BACK]);
+                }
+                let before = w.h.service.store().snapshot().unwrap();
+                let r = w.finish(Change::Kernel, &p);
+                assert_eq!(r.unwrap_err(), "corrupt_store", "{case}");
+                assert_eq!(w.h.service.store().snapshot().unwrap(), before, "{case}");
+                assert_eq!(w.rows(&over), ["open"], "{case}");
+                set(
+                    &w,
+                    &format!("swarm_id = '{SWARM}', member = 'bob', ended_at = NULL"),
+                );
+                let World { h, n } = w;
+                let mut w = World {
+                    h: h.restart().unwrap(),
+                    n,
+                };
+                w.finish(Change::Kernel, &p)
+                    .unwrap_or_else(|e| panic!("{case}: {e}"));
+                assert_eq!(w.rows(&over), ["authority_changed"], "{case}");
             }
-            let r = w.finish(Change::Kernel, &p);
-            assert_eq!(r.unwrap_err(), "corrupt_store", "{change:?}");
-            assert_eq!(w.rows(&open), ["1"], "{change:?}");
-            set(&w, SWARM, "bob");
-            let World { h, n } = w;
-            let mut w = World {
-                h: h.restart().unwrap(),
-                n,
-            };
-            w.finish(Change::Kernel, &p).unwrap();
-            assert_eq!(w.rows(&open), ["0"], "{change:?}");
+        }
+    }
+
+    /// A session that is over cannot act again: its row stops no switch, whatever it names.
+    #[test]
+    fn a_row_without_a_swarm_that_is_over_stops_no_switch() {
+        for over in ["ended_at = 5, end_reason = 'archived'", "replaced_at = 5"] {
+            let (mut w, p) = World::before(Change::Kernel);
+            let sql = format!(
+                "UPDATE sessions SET swarm_id = 'x', member = '?', {over} WHERE session_id = '{BOB}'"
+            );
+            assert_eq!(w.db().execute(&sql, []).unwrap(), 1, "{over}");
+            w.finish(Change::Kernel, &p)
+                .unwrap_or_else(|e| panic!("{over}: {e}"));
         }
     }
 

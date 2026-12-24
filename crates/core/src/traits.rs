@@ -825,6 +825,12 @@ pub trait ControlStore {
     ) -> Result<Vec<DamagedSession>, StoreError> {
         Ok(Vec::new())
     }
+    /// Whether a session row that is not over names no Swarm of the ledger, whatever else of it
+    /// can be read. A row whose end cannot be read is not over. It reads the table. A store
+    /// without unreadable rows has none.
+    fn open_session_without_swarm(&self) -> Result<bool, StoreError> {
+        Ok(false)
+    }
     /// The members that a session row names which is marked neither as ended nor as replaced
     /// and names no Swarm of the ledger, and whether something native may be behind one of
     /// them: not behind a pull-only one. It reads the table. A store without unreadable rows
