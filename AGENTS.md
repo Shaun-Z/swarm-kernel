@@ -94,6 +94,14 @@ CI (`.github/workflows/ci.yml`) counts as evidence only for the targets its jobs
 
 On Windows the Unix-only commands (`serve`, `swarm adopt`, `swarm downgrade`, `swarm downgrade prepare`) only return an unsupported-platform error, and their tests are not built. No level covers these commands there.
 
+**Windows type check without a C compiler.** The whole workspace with its tests can be type-checked for Windows on any host, because clippy does not link. Work in a scratch copy, never in the checkout, since it changes the manifest:
+
+1. Remove `"bundled"` from the features of `rusqlite` in the root `Cargo.toml` of the copy.
+2. Set `SQLITE3_LIB_DIR` to an empty directory.
+3. Run `cargo clippy --workspace --all-targets --offline --target x86_64-pc-windows-msvc -- -D warnings`, and the same for `aarch64-pc-windows-msvc`.
+
+This is additional evidence and no level, because it checks a changed copy. It finds what does not compile before CI does; it says nothing about SQLite's own build or about how the tests run.
+
 ## Dependencies and licences
 
 - Every new crate needs the Lead's approval before it is added: purpose, maintenance status, licence, `unsafe` exposure, transitive footprint and alternatives. Use `default-features = false` and enable only needed features.

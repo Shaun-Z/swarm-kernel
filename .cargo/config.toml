@@ -4,3 +4,12 @@
 # with CARGO_BUILD_JOBS; do not raise it on the shared host.
 [build]
 jobs = 16
+
+# SQLite without its memory statistics. With them, every allocation in the process takes one
+# lock: test threads then mostly wait for each other (`settling::` of `damaged_swarm`, 16
+# threads: 174 s, and 10.5 s without). Without them, `sqlite3_memory_used`,
+# `sqlite3_memory_highwater` and the heap limits do nothing; the kernel uses none of them.
+# A LIBSQLITE3_FLAGS in the environment replaces this one: repeat the option there.
+# `crates/store/tests/sqlite_build.rs` checks it.
+[env]
+LIBSQLITE3_FLAGS = "-DSQLITE_DEFAULT_MEMSTATUS=0"
