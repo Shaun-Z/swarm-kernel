@@ -359,6 +359,12 @@ mod tests {
 
         fn began(&mut self, name: &str, session: &Value) {
             self.over(name, "other");
+            // Also one of an earlier holder of the name that an older kernel left open.
+            for (m, _, end) in self.sessions.values_mut() {
+                if m == name {
+                    end.get_or_insert("other");
+                }
+            }
             let s = json!({"session_id": session["session_id"], "epoch": session["epoch"]});
             self.sessions
                 .insert(session_id(&s), (name.to_owned(), s.clone(), None));
@@ -518,6 +524,53 @@ mod tests {
             true
         }
 
+        /// The policy names `dora` again.
+        fn name_again(&mut self) -> bool {
+            let open = |(m, _, end): &(String, Value, Option<&str>)| m == "dora" && end.is_none();
+            // On `kernel` only an older kernel left her a session: SPEC §15.4 says what then.
+            if self.is_member("dora") || self.kernel && self.sessions.values().any(open) {
+                return false;
+            }
+            let dora = json!({"member_id": "dora", "role_id": "boss", "provider": "p"});
+            let plan = json!([{"action": "create", "member_id": "dora", "replay_key": self.op(),
+                "launch_digest": digest("bb"), "prompt_digest": digest("cc")}]);
+            self.commit(&[dora], "", &plan)
+                .unwrap_or_else(|e| panic!("{}: {e:?}", self.what));
+            let member = Member {
+                configured: true,
+                ..Member::default()
+            };
+            self.members.insert("dora".to_owned(), member);
+            if self.kernel {
+                let r = self.bind("dora");
+                assert_eq!(r.get("revoked"), None, "{}: {r}", self.what);
+            }
+            true
+        }
+
+        /// The ledger as an older kernel leaves it after the same change: the last session of
+        /// every member is open unless the change bound a new one.
+        fn as_an_older_kernel(&mut self) {
+            let last = format!(
+                "swarm_id = '{SWARM}' AND end_reason = 'authority_changed'
+                 AND epoch = (SELECT max(epoch) FROM sessions AS l
+                    WHERE l.swarm_id = sessions.swarm_id AND l.member = sessions.member)"
+            );
+            let open = self.rows(&format!("SELECT session_id FROM sessions WHERE {last}"));
+            self.sql(&format!(
+                "UPDATE sessions SET ended_at = NULL, end_reason = NULL WHERE {last}"
+            ));
+            for id in open {
+                let (name, pin, end) = self.sessions.get_mut(&id).unwrap();
+                *end = None;
+                // A configured member works on with it (SPEC §15.4).
+                let of = self.members.get_mut(name).filter(|m| m.configured);
+                if let Some(m) = of.filter(|_| self.kernel) {
+                    m.session = Some(pin.clone());
+                }
+            }
+        }
+
         fn create(&mut self) -> bool {
             let none = |m: &Member| m.configured && m.session.is_none();
             let Some(name) = (self.members.iter()).find_map(|(n, m)| none(m).then(|| n.clone()))
@@ -554,7 +607,20 @@ mod tests {
         }
 
         fn offline_request(&mut self) -> OfflineRequest {
-            let p = self.switch_params(&json!({"native_mode": "off"}));
+            // Read from the ledger, as `swarm downgrade prepare` does: a running kernel may
+            // have marked the Swarm.
+            let p = self.rows(&format!(
+                "SELECT json_object('swarm_id', a.swarm_id, 'native_mode', 'off',
+                    'expected_mode_revision', a.mode_revision,
+                    'expected_policy_revision', p.revision,
+                    'expected_lineage_revision', a.lineage_revision,
+                    'expected_placement_revision', a.placement_revision,
+                    'expected_driver_epoch', a.driver_epoch)
+                 FROM swarm_authority AS a JOIN policies AS p USING (swarm_id)
+                 WHERE a.swarm_id = '{SWARM}'"
+            ));
+            let mut p: Value = serde_json::from_str(&p[0]).unwrap();
+            p["operation_id"] = json!(self.op());
             OfflineRequest {
                 operator: OP.parse().unwrap(),
                 params: serde_json::from_value(p).unwrap(),
@@ -650,6 +716,13 @@ mod tests {
 
         /// One step of a sequence; `false` when it means nothing here.
         fn step(mut self, step: char) -> Option<Self> {
+            if step.is_ascii_uppercase() {
+                let mut w = self.step(step.to_ascii_lowercase())?;
+                w.what.push('*');
+                w.as_an_older_kernel();
+                w.check();
+                return Some(w);
+            }
             self.what.push(' ');
             self.what.push(step);
             let intents = "SELECT intent_id FROM intents ORDER BY 1";
@@ -667,6 +740,7 @@ mod tests {
                 'r' => self.remove("dora"),
                 'x' => self.remove("x"),
                 'e' => self.end("bob"),
+                'g' => self.name_again(),
                 't' => {
                     self = self.restart();
                     true
@@ -810,9 +884,10 @@ mod tests {
             let what = self.what.clone();
             for (id, (m, pin, end)) in self.sessions.clone() {
                 let to = if m == "lead" { "bob" } else { "lead" };
-                if let Some(end) = end {
+                let current = self.members.get(&m).and_then(|m| m.session.as_ref()) == Some(&pin);
+                if end.is_some() || !current {
                     let r = self.send(&m, &pin, to);
-                    assert!(r.is_err(), "{what}: {m} {id} ({end}) sends: {r:?}");
+                    assert!(r.is_err(), "{what}: {m} {id} ({end:?}) sends: {r:?}");
                 } else {
                     // Every member has the grant: a generated one from its parent, one that a
                     // policy adopted from its Role alone, also when that parent is gone
@@ -912,7 +987,11 @@ mod tests {
     /// Every sequence of up to `most` steps that ends with a full one; a sequence with a
     /// step that means nothing is left out, and with it everything that begins so.
     fn sequences(native: bool, most: usize) -> Vec<String> {
-        let all = std::env::var("VERIFIER_STEPS").unwrap_or_else(|_| "scadrxetbonik".to_owned());
+        sequences_of("scadrxegtbonik", native, most)
+    }
+
+    fn sequences_of(steps: &str, native: bool, most: usize) -> Vec<String> {
+        let all = std::env::var("VERIFIER_STEPS").unwrap_or_else(|_| steps.to_owned());
         let mut out = Vec::new();
         let mut now = vec![String::new()];
         for n in 0..most {
@@ -925,17 +1004,19 @@ mod tests {
                     let mut fits = true;
                     for c in s.chars() {
                         fits &= match c {
-                            's' | 'c' | 'e' | 'b' | 'o' => kernel,
-                            'n' | 'i' | 'k' => !kernel,
+                            's' | 'c' | 'e' | 'b' | 'o' | 'B' => kernel,
+                            'n' | 'i' | 'k' | 'N' => !kernel,
                             _ => true,
                         };
                         kernel = match c {
-                            'b' | 'o' => false,
-                            'n' | 'i' | 'k' => true,
+                            'b' | 'o' | 'B' => false,
+                            'n' | 'i' | 'k' | 'N' => true,
                             _ => kernel,
                         };
                     }
-                    let twice = ["tt", "dr", "aa", "dd", "rr", "xx", "da", "rd", "ad", "ee"];
+                    let twice = [
+                        "tt", "dr", "aa", "dd", "rr", "xx", "da", "rd", "ad", "ee", "gg",
+                    ];
                     if fits && !twice.iter().any(|t| s.ends_with(t)) {
                         next.push(s);
                     }
@@ -1321,6 +1402,397 @@ mod tests {
         });
         println!("{did} of {}", cases.len());
     }
+
+    /// How somebody leaves the policy and the lineage beside the hidden row.
+    const LEAVES: [&str; 4] = ["", "remove", "stop_all", "policy"];
+
+    impl World {
+        /// The member and epoch of every open session, of whomever, and its ID in this world.
+        fn open(&self) -> Vec<(String, u64, String)> {
+            self.sessions
+                .iter()
+                .filter(|(_, (_, _, end))| end.is_none())
+                .map(|(id, (m, s, _))| (m.clone(), s["epoch"].as_u64().unwrap(), id.clone()))
+                .collect()
+        }
+
+        fn set_swarm(&self, id: &str, to: &str) {
+            let sql = format!("UPDATE sessions SET swarm_id = '{to}' WHERE session_id = '{id}'");
+            assert_eq!(self.sql(&sql), 1, "{}", self.what);
+        }
+
+        /// Everybody who can leaves past the row `id` of `name`; `false` when nobody does.
+        fn leave(&mut self, how: &str, id: &str, name: &str) -> bool {
+            let generated = self.members.get(name).is_some_and(|m| !m.configured);
+            let gone: Vec<String> = match how {
+                "remove" | "stop_all" if !self.kernel || !generated => return false,
+                "remove" => vec![name.to_owned()],
+                "stop_all" => self.generated(),
+                _ if !self.kernel || !self.may_remove(name) || name == "lead" => return false,
+                _ => {
+                    // The commit needs the session that it archives, so it is refused.
+                    let plan = self.archive(name);
+                    let r = self.commit(&[], name, &plan);
+                    assert!(r.is_err(), "{}: {r:?}", self.what);
+                    return false;
+                }
+            };
+            let mut p = json!({"swarm_id": SWARM, "scope": how, "operation_id": self.op()});
+            if how == "remove" {
+                p["target_member_id"] = json!(name);
+            }
+            self.done("operator", "member.terminate", &p);
+            for m in gone {
+                if self.is_member(&m) {
+                    self.ended(&m);
+                }
+            }
+            self.sessions.get_mut(id).unwrap().2 = None;
+            true
+        }
+
+        /// The rows of the Swarm show by themselves that a session is missing: the latest one of
+        /// a member says that it was replaced. That is damage of this Swarm.
+        fn lacks_one(&self) -> bool {
+            let missing = format!(
+                "SELECT member FROM sessions AS s WHERE swarm_id = '{SWARM}' AND ended_at IS NULL
+                 AND replaced_at IS NOT NULL AND epoch = (SELECT max(epoch) FROM sessions AS l
+                    WHERE l.swarm_id = s.swarm_id AND l.member = s.member)"
+            );
+            !self.rows(&missing).is_empty()
+        }
+
+        /// The change is refused beside the hidden row, changes nothing and marks no Swarm,
+        /// unless the Swarm lacks a session. The offline command never marks one.
+        fn refused(&mut self, last: &Last) {
+            let beside = self.dump();
+            let served = |w: &Self, swarm: &str| w.h.service.is_served(&swarm.parse().unwrap());
+            // An end past the row has marked the Swarm before.
+            let was = served(self, SWARM);
+            let r = self.finish(last);
+            let no = r.as_ref().err().cloned().unwrap_or_default().to_lowercase();
+            assert!(no.contains("corrupt"), "{}: {}", self.what, short(&r));
+            assert!(self.dump() == beside, "{}: changed", self.what);
+            let own = matches!(last, Last::Commit(_)) && self.lacks_one();
+            assert_eq!(served(self, SWARM), was && !own, "{}: served", self.what);
+            assert!(served(self, OTHER), "{}: the other Swarm", self.what);
+        }
+
+        fn repaired(self, id: &str) -> Self {
+            self.set_swarm(id, SWARM);
+            let mut w = self.restart();
+            w.what.push_str(" repaired");
+            w
+        }
+
+        /// The hidden session has no power, also when its name is given again.
+        fn powerless(mut self, id: &str, name: &str) {
+            let again = match name {
+                "dora" => self.name_again(),
+                // `stop_all` turns spawning off (SPEC §14.6).
+                "x" | "y" if !self.is_member(name) && !self.what.contains("stop_all") => {
+                    self.spawn()
+                }
+                _ => false,
+            };
+            if again {
+                self.what.push_str(" named again");
+                self.check();
+            }
+            let pin = self.sessions[id].1.clone();
+            let p = json!({"swarm_id": SWARM, "session": pin});
+            let r = self.call(driver_of(name), "session.credential.issue", &p);
+            assert!(r.is_err(), "{}: a credential: {r:?}", self.what);
+            self.last();
+        }
+    }
+
+    /// One open row of `w` names no Swarm any more. What this returns says how far it went.
+    fn hidden(
+        mut w: World,
+        id: &str,
+        name: &str,
+        to: &str,
+        how: char,
+        leave: &str,
+        late: u8,
+    ) -> bool {
+        w.what
+            .push_str(&format!(" {name} {to} {how} {leave} {late}:"));
+        // The begin comes before the damage or after it.
+        let early = leave.is_empty() && to == "x";
+        let mut last = early.then(|| w.prepare(how));
+        w.set_swarm(id, to);
+        if !leave.is_empty() && !w.leave(leave, id, name) {
+            return false;
+        }
+        if !leave.is_empty() && (how != 'o' || late == 2) {
+            // The end past the row has marked the Swarm: the online hand-back is refused, and
+            // so is everything else until the repair and a start.
+            let r = w.call("operator", "swarm.mode.get", &json!({"swarm_id": SWARM}));
+            assert_eq!(r.unwrap_err().0, "corrupt_store", "{}", w.what);
+            return false;
+        }
+        let last = last.take().unwrap_or_else(|| w.prepare(how));
+        if w.kernel {
+            if w.is_member(name) {
+                if late > 0 {
+                    return false;
+                }
+                w.refused(&last);
+                w.set_swarm(id, SWARM);
+                let h = w.h.restart().unwrap();
+                w.h = h;
+                w.what.push_str(" repaired");
+                let r = w.finish(&last).unwrap();
+                w.changed_by(how, &last, &r);
+                return true;
+            }
+            if late == 0 {
+                w.set_swarm(id, SWARM);
+            } else if w.lacks_one() {
+                w.refused(&last);
+                return false;
+            }
+            let r = w.finish(&last);
+            assert!(r.is_ok(), "{}: {}", w.what, short(&r));
+            w.changed();
+            w.kernel = false;
+            if late > 0 {
+                // The hand-back passed over it, and nothing else.
+                w.sessions.get_mut(id).unwrap().2 = None;
+                let sql = "SELECT session_id FROM sessions WHERE ended_at IS NULL
+                    AND replaced_at IS NULL AND swarm_id <> 'OTHER'";
+                let left = w.rows(&sql.replace("OTHER", OTHER));
+                assert_eq!(left, [id], "{}", w.what);
+            }
+            if late < 2 {
+                w = w.repaired(id);
+                w.check();
+                // Open again, but on the native host nobody acts for the kernel.
+                let pin = w.sessions[id].1.clone();
+                let p = json!({"swarm_id": SWARM, "from": pin, "to": "bob", "thread_id": "t",
+                    "summary": "s", "body": "b", "idempotency_key": "native"});
+                for version in ["0.2", "0.3"] {
+                    let r = w.call_at(version, driver_of(name), "message.send", &p);
+                    assert!(r.is_err(), "{}: sends on native: {r:?}", w.what);
+                }
+            }
+            for next in ['n', 'k'] {
+                if (next == 'n') != (to == "x") {
+                    continue;
+                }
+                let last = w.prepare(next);
+                if late == 2 {
+                    w.refused(&last);
+                    w = w.repaired(id);
+                }
+                let r = w.finish(&last).unwrap();
+                w.what.push_str(" back");
+                w.changed_by(next, &last, &r);
+                w.powerless(id, name);
+                return true;
+            }
+            unreachable!();
+        }
+        if late > 0 {
+            return false;
+        }
+        w.refused(&last);
+        w = w.repaired(id);
+        let r = w.finish(&last).unwrap();
+        w.changed_by(how, &last, &r);
+        w.powerless(id, name);
+        true
+    }
+
+    /// An open row that names a member and no Swarm of the ledger (SPEC §14.9 "Damage"). The
+    /// switch toward `kernel` is refused beside it, whoever it names: a policy can remove a
+    /// member on `native`, and nothing else says then whose session it is. A hand-back is
+    /// refused only when it names somebody who is a member; what it passes over ends at the
+    /// next switch.
+    #[test]
+    fn no_switch_goes_past_a_session_that_names_no_swarm() {
+        let mut cases = Vec::new();
+        for native in [false, true] {
+            for most in 0..=steps(2) {
+                for s in sequences_of("srxgbnBN", native, most) {
+                    cases.push((native, s));
+                }
+            }
+        }
+        let cases = part(cases);
+        let world = |native: bool, steps: &str| {
+            let w = if native {
+                World::native()
+            } else {
+                World::new()
+            };
+            let mut w = steps.chars().try_fold(w, World::step)?;
+            w.what = format!("{} '{steps}'", if native { "native" } else { "kernel" });
+            Some(w)
+        };
+        let count = std::sync::Mutex::new(BTreeMap::<String, u32>::new());
+        sweep(&cases, |(native, steps)| {
+            let Some(w) = world(*native, steps) else {
+                return Ok(false);
+            };
+            let (kernel, open) = (w.kernel, w.open());
+            let of: Vec<bool> = open.iter().map(|(m, ..)| w.is_member(m)).collect();
+            drop(w);
+            for ((name, epoch, _), member) in open.iter().zip(of) {
+                for (to, hows) in [("x", ['b', 'n']), (NOWHERE, ['o', 'k'])] {
+                    let how = hows[usize::from(!kernel)];
+                    for leave in LEAVES {
+                        for late in 0..3 {
+                            let w = world(*native, steps).unwrap();
+                            let all = w.open();
+                            let same = |s: &&(String, u64, String)| s.0 == *name && s.1 == *epoch;
+                            let id = &all.iter().find(same).unwrap().2;
+                            if hidden(w, id, name, to, how, leave, late) {
+                                let key = format!("{how} member {member} '{leave}' {late}");
+                                let mut all = count.lock().unwrap();
+                                let n = all.entry(key).or_default();
+                                *n = n.wrapping_add(1);
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(true)
+        });
+        println!("CASES {:?}", count.into_inner().unwrap());
+    }
+
+    /// What a row without a Swarm may have lost besides, and whether it still says that the
+    /// session is over. Without a readable end the row is open.
+    const LOST: [(&str, bool); 7] = [
+        ("member = '?'", false),
+        ("member = ''", false),
+        ("ended_at = -1", false),
+        ("ended_at = 5, end_reason = '?'", false),
+        ("member = '?', replaced_at = -1", false),
+        ("member = '?', ended_at = 5, end_reason = 'archived'", true),
+        ("member = '?', replaced_at = 5", true),
+    ];
+
+    /// The switch beside the open row `id` of `name` in the Swarm `of`, which has lost its
+    /// Swarm and more. A hand-back finds no member in it and passes over it.
+    fn nameless(mut w: World, row: (&str, &str, &str), to: &str, lost: (&str, bool), how: char) {
+        let ((id, name, of), (lost, over)) = (row, lost);
+        w.what.push_str(&format!(" {name} {of} {to} {lost} {how}:"));
+        let set = |w: &World, to: &str| {
+            let sql = format!("UPDATE sessions SET {to} WHERE session_id = '{id}'");
+            assert_eq!(w.sql(&sql), 1, "{}", w.what);
+        };
+        let early = to == "x";
+        let next = if w.kernel {
+            let last = early.then(|| w.prepare(how));
+            set(&w, &format!("swarm_id = '{to}', {lost}"));
+            let last = last.unwrap_or_else(|| w.prepare(how));
+            if w.lacks_one() {
+                w.refused(&last);
+                return;
+            }
+            let r = w.finish(&last);
+            assert!(r.is_ok(), "{}: {}", w.what, short(&r));
+            w.changed();
+            w.kernel = false;
+            if of == SWARM {
+                w.sessions.get_mut(id).unwrap().2 = None;
+            }
+            w.what.push_str(" passed");
+            let next = if early { 'n' } else { 'k' };
+            (next, w.prepare(next))
+        } else {
+            let last = early.then(|| w.prepare(how));
+            set(&w, &format!("swarm_id = '{to}', {lost}"));
+            (how, last.unwrap_or_else(|| w.prepare(how)))
+        };
+        let (how, last) = next;
+        if over {
+            let r = w.finish(&last);
+            assert!(r.is_ok(), "{}: {}", w.what, short(&r));
+            return;
+        }
+        w.refused(&last);
+        set(
+            &w,
+            &format!(
+                "swarm_id = '{of}', member = '{name}', ended_at = NULL, end_reason = NULL,
+                 replaced_at = NULL"
+            ),
+        );
+        w = w.restart();
+        w.what.push_str(" repaired");
+        let r = w.finish(&last).unwrap();
+        w.changed_by(how, &last, &r);
+        if of == SWARM {
+            w.powerless(id, name);
+        } else {
+            // A session of the other Swarm goes on.
+            let open = format!(
+                "SELECT session_id FROM sessions WHERE session_id = '{id}'
+                 AND swarm_id = '{OTHER}' AND ended_at IS NULL AND replaced_at IS NULL"
+            );
+            assert_eq!(w.rows(&open), [id], "{}", w.what);
+        }
+    }
+
+    /// The same when the row has lost more than its Swarm: whatever else of it can be read,
+    /// and of whichever Swarm it was, an open one stops the switch and one that is over does
+    /// not.
+    #[test]
+    fn no_switch_goes_past_a_nameless_open_session() {
+        let mut cases = Vec::new();
+        for native in [false, true] {
+            for most in 0..=steps(1) {
+                for s in sequences_of("srxgbnBN", native, most) {
+                    for lost in LOST {
+                        cases.push((native, s.clone(), lost));
+                    }
+                }
+            }
+        }
+        let cases = part(cases);
+        let count = std::sync::Mutex::new(0_u32);
+        sweep(&cases, |(native, steps, lost)| {
+            let world = || {
+                let w = if *native {
+                    World::native()
+                } else {
+                    World::new()
+                };
+                let mut w = steps.chars().try_fold(w, World::step)?;
+                w.what = format!("{} '{steps}'", if *native { "native" } else { "kernel" });
+                Some(w)
+            };
+            let Some(w) = world() else {
+                return Ok(false);
+            };
+            let (kernel, open) = (w.kernel, w.open());
+            drop(w);
+            let of_us = open.iter().map(|(m, epoch, _)| (m.clone(), *epoch, SWARM));
+            let rows = of_us.chain([("bob".to_owned(), 1, OTHER)]);
+            for (name, epoch, of) in rows {
+                for (to, hows) in [("x", ['b', 'n']), (NOWHERE, ['o', 'k'])] {
+                    let w = world().unwrap();
+                    let id = w.rows(&format!(
+                        "SELECT session_id FROM sessions WHERE swarm_id = '{of}'
+                         AND member = '{name}' AND epoch = {epoch}"
+                    ));
+                    let how = hows[usize::from(!kernel)];
+                    nameless(w, (&id[0], &name, of), to, *lost, how);
+                    let mut n = count.lock().unwrap();
+                    *n = n.wrapping_add(1);
+                }
+            }
+            Ok(true)
+        });
+        println!("NAMELESS {}", count.into_inner().unwrap());
+    }
+
+    const NOWHERE: &str = "swarm_7123456789ABCDEFGHJKMNPQRS";
 
     fn short(r: &Result<Value, String>) -> String {
         format!("{r:?}").chars().take(160).collect()
