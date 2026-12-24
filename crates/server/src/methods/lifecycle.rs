@@ -1948,7 +1948,9 @@ impl<S: Store> Service<S> {
         {
             return Err(refused(Reason::TransitionInProgress));
         }
-        let previous = self.store.current_session(&swarm, &member)?;
+        // A session of an earlier holder of the name is not the member's (SPEC §15.4).
+        let replaced = self.store.current_session(&swarm, &member)?;
+        let previous = replaced.clone().filter(|s| members.owns(s));
         let pinned = match intent.expected_session {
             None => true,
             Some(pin) => previous
@@ -1975,7 +1977,7 @@ impl<S: Store> Service<S> {
         // pinned `cleanup`), and the bind is refused.
         // A terminated generation's epochs are revoked (§14.3): its last session is
         // not a current session of the member.
-        if intent.kind == IntentKind::Create && previous.as_ref().is_some_and(|s| members.owns(s)) {
+        if intent.kind == IntentKind::Create && previous.is_some() {
             let mut write = LifecycleWrite::new(swarm, now, record.lineage_revision);
             let issued = self.store.intent_max_seq(&swarm)?;
             let mut seq = next_seq(issued)?;
@@ -2060,7 +2062,7 @@ impl<S: Store> Service<S> {
             });
         }
         // The replaced session's other pinned intents are revoked (§14.7).
-        if let Some(prev) = &previous {
+        if let Some(prev) = &replaced {
             // Parsed, not bytes: an encoding difference must not archive a live session.
             let old: DriverBinding =
                 self.decoded(&swarm, "session", serde_json::from_slice(&prev.binding))?;
@@ -2073,7 +2075,8 @@ impl<S: Store> Service<S> {
             // of it is already open (SPEC §15.4 "Binds", §15.8).
             // A pull-only session has no native object: replacing it issues no
             // archive (SPEC §15.4).
-            if prev.owner.driver().is_some_and(|old| old != driver) {
+            // One of an earlier holder is not this member's to archive.
+            if previous.is_some() && prev.owner.driver().is_some_and(|old| old != driver) {
                 let old_pin = pin(prev);
                 let stored = self.store.open_intents(&swarm)?;
                 if !archiving(&write, &stored, old_pin) {

@@ -596,6 +596,7 @@ impl<S: Store> Service<S> {
             Some(&frozen),
             SettlementReason::SwitchAbandoned,
         )?;
+        self.end_period(&mut write, &deliveries)?;
         // 4. The hand-back record.
         let handback_id =
             HandbackId::generate(self.random.as_ref()).map_err(|_| KernelError::Internal)?;

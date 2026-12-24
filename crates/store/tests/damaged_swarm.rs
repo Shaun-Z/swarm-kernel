@@ -8793,7 +8793,33 @@ mod tests {
             done(h, &d, "session.bind", &p)["session"].clone()
         }
 
+        /// Runs `change`, a change of authority, and leaves the ledger as a kernel before
+        /// HANDED-BACK-SESSIONS did: it ended no session and stranded no delivery. Such a
+        /// ledger opens as it is, so what is tested here still holds for it.
+        pub(super) fn as_before(h: &mut H, change: impl FnOnce(&mut H)) {
+            let db = raw(h);
+            db.execute_batch(
+                "ATTACH ':memory:' AS old; CREATE TABLE old.stranded AS
+                 SELECT delivery_id FROM deliveries WHERE stranded = 1",
+            )
+            .unwrap();
+            change(h);
+            db.execute_batch(
+                "UPDATE sessions AS s SET ended_at = NULL, end_reason = NULL, replaced_at =
+                     (SELECT s.ended_at FROM sessions AS t WHERE t.swarm_id = s.swarm_id
+                          AND t.member = s.member AND t.epoch = s.epoch + 1)
+                     WHERE end_reason = 'authority_changed';
+                 UPDATE deliveries SET stranded = 0
+                     WHERE delivery_id NOT IN (SELECT delivery_id FROM old.stranded)",
+            )
+            .unwrap();
+        }
+
         fn hand_back(h: &mut H) {
+            as_before(h, downgrade);
+        }
+
+        fn downgrade(h: &mut H) {
             let o = caller(h, "operator");
             let now = done(h, &o, "swarm.mode.get", &json!({"swarm_id": BAD}));
             let p = json!({"swarm_id": BAD, "operation_id": "offline", "native_mode": "off",
@@ -8833,7 +8859,7 @@ mod tests {
             done(h, &o, "policy.commit", &p);
         }
 
-        fn stored(h: &mut H) -> PolicyWire {
+        pub(super) fn stored(h: &mut H) -> PolicyWire {
             let o = caller(h, "operator");
             let now = done(h, &o, "policy.get", &json!({"swarm_id": BAD}));
             serde_json::from_value(now["policy"].clone()).unwrap()
@@ -8841,6 +8867,17 @@ mod tests {
 
         /// The switch back to `kernel`; `resulting` is the policy without the imported.
         fn take_over(h: &mut H, resulting: &PolicyWire, import: &Value, bindings: &Value) {
+            as_before(h, |h| switch_back(h, resulting, import, bindings));
+            attach(h, "attach-2");
+        }
+
+        /// The switch as this kernel makes it.
+        pub(super) fn switch_back(
+            h: &mut H,
+            resulting: &PolicyWire,
+            import: &Value,
+            bindings: &Value,
+        ) {
             use swarm_kernel_proto::authority::manifest_digest;
             let o = caller(h, "operator");
             let none = manifest_digest(std::iter::empty::<(&str, SettlementKind)>()).unwrap();
@@ -8855,7 +8892,6 @@ mod tests {
             );
             let p = json!({"operation_id": "commit", "transition_id": t, "bindings": bindings});
             done(h, &o, "swarm.mode.commit", &p);
-            attach(h, "attach-2");
         }
 
         /// `dora` as a member that may spawn; `x` and `bob` are her children.
@@ -10730,6 +10766,114 @@ mod tests {
             }
             let c = caller(h, if end == "one" { "driver" } else { "operator" });
             answer(h, &c, "member.terminate", &p).0
+        }
+
+        /// The session of `n1` is lost when `remove` ends `n1`, so it stays open, and so does
+        /// a delivery that `n1` may have got. The row is repaired, and `swarm downgrade` runs
+        /// before any start (D5, D6). Nothing of it comes back with the name: not the session,
+        /// and not the delivery, although the same native session is bound again. Before the
+        /// repair the downgrade is refused, in a process that knows of no mark.
+        #[test]
+        fn a_downgrade_between_the_repair_and_the_start_leaves_nothing_open() {
+            use super::handed_back::{policy, stored, switch_back};
+            use swarm_kernel_server::{OfflineRequest, Service};
+            use swarm_kernel_testkit::fakes::{Failpoints, SeededRandom};
+            for lost in ["", "member = ''", "epoch = 0"] {
+                let mut h = generations("n1", "first");
+                let session = session_of(&h, "n1");
+                let sent = message(&mut h, "lead", "n1", "uncertain");
+                let set = |h: &H, to: &str| {
+                    let id = session["session_id"].as_str().unwrap();
+                    let sql = format!("UPDATE sessions SET {to} WHERE session_id = '{id}'");
+                    assert_eq!(raw(h).execute(&sql, []).unwrap(), 1);
+                };
+                if !lost.is_empty() {
+                    set(&h, lost);
+                }
+                let r = end_n1(&mut h, "remove", "end-1");
+                assert!(r.contains("\"result\""), "{lost}: {r}");
+                let now = |column: &str| -> u64 {
+                    let sql = format!(
+                        "SELECT CAST({column} AS TEXT) FROM swarm_authority AS a JOIN policies
+                         AS p ON p.swarm_id = a.swarm_id WHERE a.swarm_id = '{BAD}'"
+                    );
+                    rows(&h, &sql)[0].parse().unwrap()
+                };
+                let p = json!({"swarm_id": BAD, "operation_id": "offline", "native_mode": "off",
+                    "expected_mode_revision": now("mode_revision"),
+                    "expected_policy_revision": now("revision"),
+                    "expected_lineage_revision": now("lineage_revision"),
+                    "expected_placement_revision": now("placement_revision"),
+                    "expected_driver_epoch": now("driver_epoch")});
+                let downgrade = |h: &H| {
+                    let faults = std::sync::Arc::new(Failpoints::new());
+                    let dir = h.service.store().dir().unwrap();
+                    let store = SqliteStore::open(dir, faults.clone()).unwrap();
+                    let random = std::sync::Arc::new(SeededRandom::new(77));
+                    let config = *h.service.config();
+                    let mut off =
+                        Service::new(store, h.clock.clone(), random, faults, config).unwrap();
+                    let request = OfflineRequest {
+                        operator: OP.parse().unwrap(),
+                        params: serde_json::from_value(p.clone()).unwrap(),
+                        request_digest: [1; 32],
+                    };
+                    off.offline_downgrade(&request, 1).map(drop)
+                };
+                let others = |h: &H| {
+                    rows(
+                        h,
+                        &format!(
+                            "SELECT session_id || quote(ended_at) || quote(end_reason)
+                             FROM sessions WHERE swarm_id <> '{BAD}' ORDER BY 1"
+                        ),
+                    )
+                };
+                let before = others(&h);
+                assert!(!before.is_empty());
+                // A row that still names `n1` ended with it, whatever its epoch says.
+                let open = format!(
+                    "SELECT quote(end_reason) FROM sessions WHERE session_id = '{}'",
+                    session["session_id"].as_str().unwrap()
+                );
+                let left = ["NULL"] == rows(&h, &open)[..];
+                assert_eq!(left, lost == "member = ''", "{lost}");
+                if left {
+                    let ledger = whole(&h);
+                    let e = downgrade(&h).unwrap_err();
+                    assert_eq!(e.code().to_string(), "corrupt_store", "{lost}");
+                    assert_eq!(whole(&h), ledger, "{lost}");
+                }
+                set(&h, "member = 'n1', epoch = 1");
+                downgrade(&h).unwrap();
+                assert_eq!(others(&h), before, "{lost}: another Swarm");
+                let mut h = h.restart().unwrap();
+                h.clock.advance(1_000);
+                let n1 = json!({"member_id": "n1", "role_id": "boss", "provider": "codex"});
+                policy(&mut h, "with-n1", Some(n1), "");
+                let resulting = stored(&mut h);
+                let same = rows(
+                    &h,
+                    "SELECT CAST(binding AS TEXT) FROM sessions WHERE member = 'n1'",
+                );
+                let same: Value = serde_json::from_str(&same[0]).unwrap();
+                let bound = json!([{"member_id": "n1", "driver_id": DRV, "binding": same}]);
+                switch_back(&mut h, &resulting, &json!([]), &bound);
+                let mut h = h.restart().unwrap();
+                assert!(h.service.take_notes().is_empty(), "{lost}");
+                attach(&mut h, "attach-z");
+                let p = json!({"swarm_id": BAD, "from": session, "to": "lead",
+                    "thread_id": "t", "summary": "s", "body": "b", "idempotency_key": "old"});
+                let d = caller(&h, "driver");
+                let r = answer(&mut h, &d, "message.send", &p).0;
+                assert!(r.contains("\"conflict\""), "{lost}: {r}");
+                let p = json!({"swarm_id": BAD, "delivery_id": sent, "action": "requeue",
+                    "accept_duplicate": true, "operation_id": "again"});
+                approve(&mut h, "delivery.resolve", &p, number("again"));
+                let o = caller(&h, "operator");
+                let r = answer(&mut h, &o, "delivery.resolve", &p).0;
+                assert!(r.contains("owner_changed"), "{lost}: {r}");
+            }
         }
 
         fn without_records(h: &H) -> Vec<String> {

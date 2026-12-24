@@ -525,7 +525,15 @@ impl<S: FixtureStore> Harness<S> {
                     None => format!(r#"{{"kind":"paseo","agent_id":"fixture-agent-{member}"}}"#)
                         .into_bytes(),
                 },
-                ended: None,
+                // `end_reason`: the session has ended.
+                ended: match s.get("end_reason").and_then(Value::as_str) {
+                    Some(r) => Some(swarm_kernel_core::traits::SessionEnded {
+                        at: WallMs(now),
+                        reason: swarm_kernel_core::binding::SessionEndReason::parse(r)
+                            .ok_or("session end_reason")?,
+                    }),
+                    None => None,
+                },
             })?;
         }
 

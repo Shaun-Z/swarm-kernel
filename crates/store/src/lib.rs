@@ -2400,6 +2400,7 @@ impl ControlStore for SqliteStore {
                 "s.swarm_id = ?1 AND s.replaced_at IS NULL AND ?2 = ''",
                 String::new(),
             ),
+            SessionsOf::All => ("s.swarm_id = ?1 AND ?2 = ''", String::new()),
         };
         let rows: Vec<DamagedSession> = self.read_for(swarm, "session", |c| {
             let (rows, _) = damaged_open_sessions(c, filter, &[&swarm.to_string(), &key])?;
@@ -2496,6 +2497,26 @@ impl ControlStore for SqliteStore {
             .filter(|s| s.ended.is_none());
         self.count_rows(usize::from(row.is_some()));
         Ok(row)
+    }
+
+    fn open_sessions(&self, swarm: &SwarmId) -> Result<Vec<SessionRecord>, StoreError> {
+        let rows: Vec<SessionRecord> = self.read_for(swarm, "session", |c| {
+            let mut stmt = c
+                .prepare(&format!(
+                    "WITH {ALL_SESSIONS}
+                     SELECT {SESSION_COLUMNS} FROM sessions AS s NOT INDEXED
+                     WHERE s.swarm_id = ?1 AND {}
+                     ORDER BY s.member",
+                    session_current!("all_sessions")
+                ))
+                .map_err(|e| sql_err(&e))?;
+            let rows = stmt
+                .query_map([swarm.to_string()], session_record)
+                .map_err(|e| sql_err(&e))?;
+            rows.map(|r| r.map_err(|e| sql_err(&e)).flatten()).collect()
+        })?;
+        self.count_rows(rows.len());
+        Ok(rows)
     }
 
     fn latest_session(

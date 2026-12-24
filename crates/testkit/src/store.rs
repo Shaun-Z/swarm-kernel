@@ -1561,6 +1561,19 @@ impl ControlStore for MemoryStore {
         Ok(self.counted(rows))
     }
 
+    fn open_sessions(&self, swarm: &SwarmId) -> Result<Vec<SessionRecord>, StoreError> {
+        let t = self.read()?;
+        let mut rows: Vec<SessionRecord> = t
+            .current
+            .values()
+            .filter_map(|id| t.sessions.get(id))
+            .filter(|s| s.swarm == *swarm && s.ended.is_none())
+            .cloned()
+            .collect();
+        rows.sort_by(|a, b| a.member.cmp(&b.member));
+        Ok(self.counted(rows))
+    }
+
     fn latest_session(
         &self,
         swarm: &SwarmId,

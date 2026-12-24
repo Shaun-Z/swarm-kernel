@@ -697,6 +697,8 @@ pub enum SessionsOf<'a> {
     Owner(&'a crate::binding::SessionOwner),
     /// Of nobody that can be read, and not replaced.
     Nobody,
+    /// Of everybody, and of nobody that can be read.
+    All,
 }
 
 /// A session that has no readable end and whose row cannot be read: what the row still
@@ -865,6 +867,10 @@ pub trait ControlStore {
     }
     // There is no whole-Swarm session read: sessions are kept per member ever bound,
     // so every read names its member or session (P3-10b3, Lead ruling #1546).
+    /// The current sessions of `swarm`, by member (SPEC §15.4). A change of authority ends
+    /// them (§14.9). It reads the whole table, so that no index can hide one; a row that
+    /// cannot be read is an error.
+    fn open_sessions(&self, swarm: &SwarmId) -> Result<Vec<SessionRecord>, StoreError>;
     /// Compare-and-set: `session.epoch` must be the member's latest epoch + 1 (1 if
     /// none), ended or not; the earlier session stays readable but is no longer
     /// current.

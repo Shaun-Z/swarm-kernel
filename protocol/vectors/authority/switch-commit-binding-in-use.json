@@ -2,7 +2,7 @@
   "id": "switch-commit-binding-in-use",
   "spec_section": "15.12",
   "applies_to": "kernel",
-  "description": "SPEC \u00a715.4 binding_in_use and \u00a715.12 (Lead #150): a (kind, handle) is the current binding of at most one session per (Swarm, owner). swarm.mode.commit refuses bindings that repeat one handle for the same driver, and a binding equal to a session that stays current, with conflict / binding_in_use, before any effect; distinct handles commit.",
+  "description": "SPEC \u00a715.4 binding_in_use and \u00a715.12 (Lead #150): a (kind, handle) is the current binding of at most one session per (Swarm, owner). swarm.mode.commit refuses bindings that repeat one handle for the same driver with conflict / binding_in_use, before any effect. A handle of an earlier session is free: the commit ends every session that it does not bind (\u00a714.9), so kid gets the one that lead had.",
   "input": {
     "fixture": {
       "policy": {
@@ -266,35 +266,6 @@
         }
       },
       {
-        "name": "c_current",
-        "caller": "operator",
-        "method": "swarm.mode.commit",
-        "params": {
-          "operation_id": "op-c2",
-          "use_results": {
-            "transition_id": "b.transition_id"
-          },
-          "bindings": [
-            {
-              "member_id": "kid",
-              "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS",
-              "binding": {
-                "kind": "paseo",
-                "agent_id": "agent-lead"
-              }
-            },
-            {
-              "member_id": "alice",
-              "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS",
-              "binding": {
-                "kind": "paseo",
-                "agent_id": "agent-alice"
-              }
-            }
-          ]
-        }
-      },
-      {
         "name": "c",
         "caller": "operator",
         "method": "swarm.mode.commit",
@@ -309,7 +280,7 @@
               "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS",
               "binding": {
                 "kind": "paseo",
-                "agent_id": "agent-kid"
+                "agent_id": "agent-lead"
               }
             },
             {
@@ -333,11 +304,6 @@
         "error_reason": "binding_in_use"
       },
       {
-        "name": "c_current",
-        "error_code": "conflict",
-        "error_reason": "binding_in_use"
-      },
-      {
         "name": "c",
         "result_fields": {
           "mode_revision": 1,
@@ -356,7 +322,8 @@
       }
     },
     "audit_counts": {
-      "swarm.mode.commit": 1
+      "swarm.mode.commit": 1,
+      "session.ended": 1
     }
   }
 }

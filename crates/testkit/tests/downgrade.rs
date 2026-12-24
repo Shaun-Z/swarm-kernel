@@ -1413,6 +1413,18 @@ mod tests {
     /// `ghost` is generation 1,001 and the hand-back carries the live rows only.
     #[test]
     fn reads_stay_bounded_with_retained_history() {
+        reads_stay_bounded(false);
+    }
+
+    /// The same where the 1,000 sessions are still open. The kernel ends a session with its
+    /// member, so only an old ledger looks like this. The commit reads each one that it ends
+    /// (SPEC §14.9), once.
+    #[test]
+    fn a_commit_reads_the_sessions_it_ends_once() {
+        reads_stay_bounded(true);
+    }
+
+    fn reads_stay_bounded(open: bool) {
         let b = begin_params("op-b", 2);
         let mut f = with_lineage(fixture());
         grant(&mut f, &b);
@@ -1431,7 +1443,8 @@ mod tests {
         for i in 0..1_000u32 {
             sessions.push(
                 json!({"session_id": rid("sess_", i), "member_id": format!("x{i}"),
-                "driver_id": DRV, "epoch": 1}),
+                "driver_id": DRV, "epoch": 1,
+                "end_reason": if open { Value::Null } else { json!("terminated") }}),
             );
         }
         let proposals = f["proposals"].as_array_mut().unwrap();
@@ -1455,7 +1468,8 @@ mod tests {
         run(
             json!({"fixture": f, "steps": [
                 attach(),
-                // Two retired members' sessions still occupy codex (2 of 4 slots).
+                // While they are open, two retired members' sessions still occupy codex (2 of
+                // 4 slots). An ended one occupies nothing, whatever is reported.
                 driver("occ", "driver.occupancy", json!({"sessions": [
                     {"session": {"session_id": rid("sess_", 0), "epoch": 1}, "state": "running"},
                     {"session": {"session_id": rid("sess_", 1), "epoch": 1}, "state": "running"}]})),
@@ -1488,7 +1502,7 @@ mod tests {
                     {"name": "lease", "rows_read_at_most": 32, "leases": [DLV]},
                     {"name": "b", "rows_read_at_most": 32,
                         "result_fields": {"phase": "draining_out", "manifest_count": 3}},
-                    {"name": "c", "rows_read_at_most": 32,
+                    {"name": "c", "rows_read_at_most": if open { 1_040 } else { 32 },
                         "result_fields": {"mode_revision": 2}}
                 ],
                 "authority": {SWARM: {"authority": "native", "mode_revision": 2}},
@@ -1912,6 +1926,24 @@ mod tests {
     /// nothing is replayed.
     #[test]
     fn offline_downgrade_settles_every_open_item() {
+        offline_downgrade_settles(false);
+    }
+
+    /// What may have been handed over is stranded for good by the change of authority (SPEC
+    /// §15.9, Lead #850), and the deadline ends a stranded delivery: `expired`, still with
+    /// `outcome_unknown`. One that is not stranded would wait for evidence.
+    #[test]
+    fn a_delivery_that_a_downgrade_stranded_ends_at_its_deadline() {
+        offline_downgrade_settles(true);
+    }
+
+    fn offline_downgrade_settles(past_deadline: bool) {
+        let wait = if past_deadline { 3_600_000 } else { 0 };
+        let state = if past_deadline {
+            "expired"
+        } else {
+            "uncertain"
+        };
         run(
             json!({"fixture": offline_fixture(), "steps": [
                 attach(),
@@ -1921,7 +1953,7 @@ mod tests {
                     "use_results": {"handback_id": "d.handback.header.handback_id"}}}},
                 driver("lease_old", "driver.lease", json!({})),
                 {"name": "restart", "restart": true},
-                {"name": "deadline", "tick": true, "advance_ms": 3_600_000},
+                {"name": "deadline", "tick": true, "advance_ms": wait},
                 step("reattach", "driver_a", "driver.attach",
                     json!({"swarm_id": SWARM, "worker_generation": 2,
                         "expected_mode_revision": 2, "operation_id": "op-attach-2"}))
@@ -1946,7 +1978,7 @@ mod tests {
                 ],
                 "authority": {SWARM: {"authority": "native", "native_mode": "off",
                     "mode_revision": 2}},
-                "delivery_states": {DLV: {"state": "uncertain", "outcome_unknown": true},
+                "delivery_states": {DLV: {"state": state, "outcome_unknown": true},
                     DLV2: {"state": "expired"}},
                 "intents_of": {"grandkid": [{"kind": "create", "state": "failed",
                     "reason": "downgraded"}]},

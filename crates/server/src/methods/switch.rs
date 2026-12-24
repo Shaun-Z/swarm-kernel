@@ -82,6 +82,23 @@ pub(crate) fn import_depths(policy: &PolicyWire) -> Option<BTreeMap<MemberId, u3
     Some(out)
 }
 
+/// A `(kind, handle)` is the current binding of at most one session per (Swarm, owner)
+/// (SPEC §15.4 `binding_in_use`, §15.12, Lead #150), so the commit may not repeat one for
+/// the same Driver. Every earlier session ends with the commit.
+fn check_commit_bindings(
+    bound: &BTreeMap<&MemberId, &CommitBindingWire>,
+) -> Result<(), KernelError> {
+    let mut seen: Vec<(DriverId, &DriverBinding)> = Vec::with_capacity(bound.len());
+    for b in bound.values() {
+        let key = (b.driver_id.0, &b.binding);
+        if seen.contains(&key) {
+            return Err(refused(Reason::BindingInUse));
+        }
+        seen.push(key);
+    }
+    Ok(())
+}
+
 impl<S: Store> Service<S> {
     /// The transition `id` and its detail, for the operator that began it: unknown or
     /// out of scope is `not_found`; another operator gets `forbidden`.
@@ -545,7 +562,7 @@ impl<S: Store> Service<S> {
             }
             self.check_switch_driver(&detail.principal, &b.driver_id.0)?;
         }
-        self.check_commit_bindings(&swarm, &bound)?;
+        check_commit_bindings(&bound)?;
         let depths = import_depths(&policy).ok_or_else(|| self.damaged(&swarm, "policy"))?;
         // The transaction.
         let now = self.now();
@@ -600,26 +617,37 @@ impl<S: Store> Service<S> {
         let stays = |id: &MemberId| {
             imported.contains_key(id) || resulting.members.iter().any(|m| m.member_id.0 == *id)
         };
-        let open = [DeliveryState::Queued, DeliveryState::Dispatching];
-        for d in self.store.deliveries_in(&swarm, &open)? {
-            if stays(&d.sender) && stays(&d.recipient) {
+        // One of a member that stays is settled only while its lease is open: that lease is
+        // of the driver epoch which ends here, so its driver may still deliver it.
+        let open = [
+            DeliveryState::Queued,
+            DeliveryState::Dispatching,
+            DeliveryState::Uncertain,
+        ];
+        let open = self.store.deliveries_in(&swarm, &open)?;
+        for d in &open {
+            let (loss, kind) = if !(stays(&d.sender) && stays(&d.recipient)) {
+                (LossReason::MemberTerminated, "delivery.member_terminated")
+            } else if d.status.state == DeliveryState::Dispatching {
+                (LossReason::SwitchAbandoned, "delivery.switch_abandoned")
+            } else {
                 continue;
-            }
-            let note = audit(
-                "delivery.member_terminated",
-                format!("{} reason member_terminated", d.delivery_id),
-            );
-            if let Some(w) = self.plan_loss(&d, LossReason::MemberTerminated, note, false)? {
+            };
+            let note = audit(kind, format!("{} reason {}", d.delivery_id, loss.as_str()));
+            if let Some(w) = self.plan_loss(d, loss, note, false)? {
                 let key = (
                     SettledKind::Delivery,
                     w.next.state.as_str().to_owned(),
-                    Some(LossReason::MemberTerminated.as_str().to_owned()),
+                    Some(loss.as_str().to_owned()),
                 );
                 let n = settled.entry(key).or_insert(0);
                 *n = n.saturating_add(1);
                 write.deliveries.push(w);
             }
         }
+        // Then what is left of the earlier period ends (SPEC §14.9). A binding below makes
+        // a new session, also for the same native object.
+        self.end_period(&mut write, &open)?;
         // Imports, in policy order, each as its member's next generation.
         let mut sessions = Vec::new();
         let mut session_wires = Vec::new();
@@ -858,47 +886,6 @@ impl<S: Store> Service<S> {
             Some(r) if r.operator.as_ref() == Some(operator) => Ok(()),
             _ => Err(invalid("a driver is not a live driver of the operator")),
         }
-    }
-
-    /// A `(kind, handle)` is the current binding of at most one session per (Swarm,
-    /// owner) (SPEC §15.4 `binding_in_use`, §15.12, Lead #150): the commit's
-    /// bindings may not repeat one for the same Driver, nor repeat the binding of a
-    /// session that stays current (a member the commit does not bind). Checked before
-    /// any effect.
-    fn check_commit_bindings(
-        &mut self,
-        swarm: &SwarmId,
-        bound: &BTreeMap<&MemberId, &CommitBindingWire>,
-    ) -> Result<(), KernelError> {
-        let mut seen: Vec<(DriverId, &DriverBinding)> = Vec::with_capacity(bound.len());
-        for b in bound.values() {
-            let key = (b.driver_id.0, &b.binding);
-            if seen.contains(&key) {
-                return Err(refused(Reason::BindingInUse));
-            }
-            seen.push(key);
-        }
-        let Some(members) = self.members(swarm)? else {
-            return Ok(());
-        };
-        let staying = members
-            .policy
-            .members()
-            .map(|m| m.id.clone())
-            .chain(members.latest.keys().cloned())
-            .filter(|id| !bound.contains_key(id))
-            .collect::<BTreeSet<MemberId>>();
-        for s in self.current_sessions_of(swarm, &staying)?.values() {
-            let current: DriverBinding =
-                self.decoded(swarm, "session", serde_json::from_slice(&s.binding))?;
-            if seen
-                .iter()
-                .any(|(d, b)| s.owner.is_driver(*d) && **b == current)
-            {
-                return Err(refused(Reason::BindingInUse));
-            }
-        }
-        Ok(())
     }
 
     /// A new session for `member` at its current epoch + 1, owned by the binding's

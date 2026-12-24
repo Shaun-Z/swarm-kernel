@@ -9,11 +9,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use swarm_kernel_core::binding::{SessionEndReason, SessionOwner};
 use swarm_kernel_core::error::KernelError;
-use swarm_kernel_core::ids::{DriverId, IntentId, SwarmId};
+use swarm_kernel_core::ids::{DriverId, IntentId, MemberId, SwarmId};
 use swarm_kernel_core::lineage::{DamagedEnd, Intent, IntentKind, LifecycleWrite, SessionEnd};
 use swarm_kernel_core::traits::{
-    DamagedSession, Lookups, PrincipalRef, Revocation, SessionRecord, SessionsOf, StoreError,
-    WallMs,
+    DamagedSession, DeliveryRecord, Lookups, PrincipalRef, Revocation, SessionRecord, SessionsOf,
+    StoreError, WallMs,
 };
 use swarm_kernel_proto::authority::{
     DriverDetachParams, DriverDetachResult, EndedSession, SessionEndParams, SessionEndResult,
@@ -425,6 +425,44 @@ impl<S: Store> Service<S> {
                 session.owner
             ),
         ));
+    }
+
+    /// Adds what a change of the Swarm's authority ends (SPEC §14.9): every open session, and
+    /// with it the push of every delivery that may have been handed over. `open` holds the
+    /// Swarm's open deliveries. No intent is issued: the native sessions are the host's. The
+    /// change is refused when a session row cannot be read, so that none stays open unseen.
+    pub(super) fn end_period(
+        &mut self,
+        write: &mut LifecycleWrite,
+        open: &[DeliveryRecord],
+    ) -> Result<(), KernelError> {
+        let swarm = write.swarm;
+        if !self
+            .store
+            .damaged_sessions(&swarm, SessionsOf::All)?
+            .is_empty()
+        {
+            return Err(self.damaged(&swarm, "session"));
+        }
+        let without_swarm = self.store.sessions_without_swarm()?;
+        if !without_swarm.is_empty() {
+            let policy = self.policy(&swarm)?.ok_or_else(|| self.missing("policy"))?;
+            let lineage = self.store.live_lineage(&swarm)?;
+            let member = |id: &MemberId| {
+                policy.member(id).is_some() || lineage.iter().any(|m| m.member_id == *id)
+            };
+            // Nothing says that the row is of this Swarm, so it marks none.
+            if without_swarm.keys().any(member) {
+                return Err(self.damaged_unnamed("session"));
+            }
+        }
+        for s in self.store.open_sessions(&swarm)? {
+            Self::mark_ended(write, &s, SessionEndReason::AuthorityChanged);
+        }
+        // Also what was bound to a session that is over already (Lead #813): the native host
+        // may send it again on a way that the harness cannot recognise as a repeat.
+        self.strand_outside(write, open, "authority_change", |_| Some(None))?;
+        Ok(())
     }
 
     /// Adds the ends of the sessions `of` the write's Swarm that cannot be read. As after a

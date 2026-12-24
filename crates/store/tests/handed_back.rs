@@ -1,11 +1,12 @@
-//! HANDED-BACK-SESSIONS step 1 (Lead #759): what a session from before a hand-back can
-//! still cause after the Swarm is back under the kernel. Every ledger here is sound: the
+//! HANDED-BACK-SESSIONS (Lead #759, #763, #843): a session belongs to one period of
+//! authority of its Swarm. After a hand-back or a switch, nothing of the earlier period can
+//! act, except what the change itself binds. The ledgers of parts 1 to 4 are sound: the
 //! kernel itself spawned, bound, handed back and switched. SQLite only, without Paseo.
-//!
-//! A test says what should happen. Those that fail show what happens today.
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use rusqlite::Connection;
     use serde_json::{Value, json};
     use swarm_kernel_core::authority::SettlementKind;
@@ -15,9 +16,10 @@ mod tests {
     use swarm_kernel_proto::canonical::request_digest_bytes;
     use swarm_kernel_proto::handshake::Version;
     use swarm_kernel_proto::wire::PolicyWire;
-    use swarm_kernel_server::OfflineRequest;
     use swarm_kernel_server::caller::ConnectionId;
+    use swarm_kernel_server::{OfflineRequest, Service};
     use swarm_kernel_store::SqliteStore;
+    use swarm_kernel_testkit::fakes::{Failpoints, SeededRandom};
     use swarm_kernel_testkit::harness::{Harness, SWARM};
     use swarm_kernel_testkit::vectors::authority_harness;
 
@@ -51,6 +53,24 @@ mod tests {
         Offline,
     }
     const BACK: [Back; 2] = [Back::Online, Back::Offline];
+
+    /// The three writes that change the authority of a Swarm.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Change {
+        Online,
+        Offline,
+        Kernel,
+    }
+    const CHANGES: [Change; 3] = [Change::Online, Change::Offline, Change::Kernel];
+
+    impl From<Back> for Change {
+        fn from(how: Back) -> Self {
+            match how {
+                Back::Online => Self::Online,
+                Back::Offline => Self::Offline,
+            }
+        }
+    }
 
     impl World {
         /// The configured `lead` (it may spawn) and `bob`, both bound by driver A, and the
@@ -239,6 +259,12 @@ mod tests {
         }
 
         fn hand_back(&mut self, how: Back) {
+            let p = self.before_hand_back(how);
+            self.finish(how.into(), &p).unwrap();
+        }
+
+        /// Everything up to the write that hands the Swarm back: the parameters of that one.
+        fn before_hand_back(&mut self, how: Back) -> Value {
             let to = json!({"to": "native", "native_mode": "off", "drain_timeout_ms": 60_000,
                 "host": host()});
             match how {
@@ -246,21 +272,73 @@ mod tests {
                     let p = self.switch_params(&to);
                     let t = self.gated("swarm.mode.begin", &p).unwrap();
                     self.h.clock.advance(60_000);
-                    let p = json!({"operation_id": self.op(),
-                        "transition_id": t["transition_id"]});
-                    self.done("operator", "swarm.mode.commit", &p);
+                    json!({"operation_id": self.op(), "transition_id": t["transition_id"]})
                 }
                 Back::Offline => {
                     let mut p = self.switch_params(&json!({"native_mode": "off"}));
                     p.as_object_mut().unwrap().remove("to");
-                    let request = OfflineRequest {
-                        operator: OP.parse().unwrap(),
-                        params: serde_json::from_value(p).unwrap(),
-                        request_digest: [1; 32],
-                    };
-                    self.h.service.offline_downgrade(&request, 1).unwrap();
+                    p
                 }
             }
+        }
+
+        /// The write that changes the authority, with its answer. The offline command is
+        /// another process: it knows of no damage that the kernel met.
+        fn finish(&mut self, change: Change, p: &Value) -> Result<String, String> {
+            if change != Change::Offline {
+                let r = self.call("operator", "swarm.mode.commit", p);
+                return r.map(|r| r.to_string()).map_err(|(code, _)| code);
+            }
+            let faults = Arc::new(Failpoints::new());
+            let store =
+                SqliteStore::open(self.h.service.store().dir().unwrap(), faults.clone()).unwrap();
+            self.n = self.n.saturating_add(1);
+            let random = Arc::new(SeededRandom::new(u64::from(self.n)));
+            let config = *self.h.service.config();
+            let mut off =
+                Service::new(store, self.h.clock.clone(), random, faults, config).unwrap();
+            let request = OfflineRequest {
+                operator: OP.parse().unwrap(),
+                params: serde_json::from_value(p.clone()).unwrap(),
+                request_digest: [1; 32],
+            };
+            off.offline_downgrade(&request, 1)
+                .map(|r| serde_json::to_string(&r).unwrap())
+                .map_err(|e| e.code().to_string())
+        }
+
+        /// A Swarm that waits for the write of `change` with its sessions open. Before the
+        /// commit toward `kernel` it is the ledger of an older kernel, which ended none.
+        fn before(change: Change) -> (Self, Value) {
+            let mut w = Self::new();
+            let p = match change {
+                Change::Online => w.before_hand_back(Back::Online),
+                Change::Offline => w.before_hand_back(Back::Offline),
+                Change::Kernel => {
+                    w.hand_back(Back::Online);
+                    w.as_an_older_kernel_left_it();
+                    w.before_take_over(&[], &[LEAD_BACK])
+                }
+            };
+            (w, p)
+        }
+
+        /// An older kernel ended no session. A later one of the same member replaced it.
+        fn as_an_older_kernel_left_it(&self) {
+            let sql = "UPDATE sessions AS s SET ended_at = NULL, end_reason = NULL,
+                           replaced_at = (SELECT s.ended_at FROM sessions AS t
+                               WHERE t.swarm_id = s.swarm_id AND t.member = s.member
+                                   AND t.epoch = s.epoch + 1)
+                           WHERE end_reason = 'authority_changed';
+                       UPDATE deliveries SET stranded = 0";
+            self.db().execute_batch(sql).unwrap();
+        }
+
+        fn sessions(&self) -> Vec<String> {
+            self.rows(
+                "SELECT member || epoch || ' ' || coalesce(ended_at, 'open') || ' '
+                     || coalesce(end_reason, '-') FROM sessions ORDER BY 1",
+            )
         }
 
         fn switch_params(&mut self, more: &Value) -> Value {
@@ -306,6 +384,15 @@ mod tests {
             import: &[&str],
             bindings: &[(&str, &str, &str)],
         ) -> Result<Value, Refused> {
+            let p = self.before_take_over(import, bindings);
+            let r = self.call("operator", "swarm.mode.commit", &p)?;
+            for who in ["a", "b"] {
+                self.attach(who);
+            }
+            Ok(r)
+        }
+
+        fn before_take_over(&mut self, import: &[&str], bindings: &[(&str, &str, &str)]) -> Value {
             let (mut policy, _) = self.policy();
             let members = policy["members"].as_array_mut().unwrap();
             members.retain(|m| !import.iter().any(|i| m["member_id"] == *i));
@@ -323,13 +410,8 @@ mod tests {
                 .iter()
                 .map(|(m, d, a)| json!({"member_id": m, "driver_id": d, "binding": agent(a)}))
                 .collect();
-            let p = json!({"operation_id": self.op(), "transition_id": t["transition_id"],
-                "bindings": bindings});
-            let r = self.call("operator", "swarm.mode.commit", &p)?;
-            for who in ["a", "b"] {
-                self.attach(who);
-            }
-            Ok(r)
+            json!({"operation_id": self.op(), "transition_id": t["transition_id"],
+                "bindings": bindings})
         }
 
         /// The `archive` intents ever issued, as `member session state`.
@@ -352,8 +434,9 @@ mod tests {
         /// `session.open` is refused on every registered Swarm until the `ext.paseo` echo
         /// exists (H1-6), and a created Swarm is never handed back, so today it cannot meet
         /// such a session. To see what comes with the echo: a created Swarm with the rows
-        /// that a hand-back and a switch back leave, the open session of an earlier `x` and
-        /// of `bob`, and a new `x` that was spawned.
+        /// that a hand-back and a switch back leave: `bob` has no session any more. The one
+        /// of an earlier `x` is open, as a kernel before HANDED-BACK-SESSIONS left it, and a
+        /// new `x` was spawned.
         fn open_world() -> Self {
             let mut w = Self::with(&json!({"origin": "created", "authority": "kernel",
                 "native_mode": "off"}));
@@ -368,6 +451,9 @@ mod tests {
                        WHERE session_id = ?1";
             let id = old["session_id"].as_str().unwrap();
             assert_eq!(db.execute(sql, [id]).unwrap(), 1);
+            let sql = "UPDATE sessions SET ended_at = 1, end_reason = 'authority_changed'
+                       WHERE member = 'bob'";
+            assert_eq!(db.execute(sql, []).unwrap(), 1);
             w.spawn("a", "x");
             w
         }
@@ -467,6 +553,27 @@ mod tests {
             let (mut w, old) = later_x(Back::Online);
             let r = w.bind(driver, "x", "agent-new").unwrap();
             assert_eq!(r.get("revoked"), None, "{driver}: the old one is {old}");
+        }
+    }
+
+    /// The same on a ledger that an older kernel left, where the session of the earlier `x`
+    /// is still open. The bind itself asks whose it is.
+    #[test]
+    fn bind_beside_the_open_session_of_an_earlier_holder_takes_it_for_none() {
+        for driver in ["a", "b"] {
+            let (mut w, old) = later_x(Back::Online);
+            w.as_an_older_kernel_left_it();
+            let open = "SELECT member || epoch FROM sessions
+                            WHERE ended_at IS NULL AND replaced_at IS NULL ORDER BY 1";
+            assert_eq!(
+                w.rows(open),
+                ["bob1", "lead2", "x1", "y1"],
+                "{driver}: {old}"
+            );
+            let r = w.bind(driver, "x", "agent-new").unwrap();
+            assert_eq!(r.get("revoked"), None, "{driver}: {old}");
+            assert_eq!(w.archives(), Vec::<String>::new(), "{driver}");
+            assert_eq!(w.rows(open), ["bob1", "lead2", "x2", "y1"], "{driver}");
         }
     }
 
@@ -643,13 +750,9 @@ mod tests {
     #[test]
     fn open_for_an_unbound_configured_member_archives_nothing() {
         let mut w = World::open_world();
-        let old = w.latest("bob");
-        let absent = w.open("bob", &Value::Null);
-        if absent.is_err() {
-            w.open("bob", &old).unwrap();
-        }
-        let told = w.archives();
-        assert!(told.is_empty(), "{absent:?}, then {told:?}");
+        let opened = w.open("bob", &Value::Null).unwrap();
+        assert!(opened.get("revoked").is_none(), "{opened}");
+        assert_eq!(w.archives(), Vec::<String>::new());
     }
 
     /// Its driver may still say that it is over. Nobody is told to do anything.
@@ -688,16 +791,18 @@ mod tests {
         w
     }
 
-    /// The same member with the same native session: the harness knows the delivery.
+    /// The same member with the same native session. The native host was given the message and
+    /// may have sent it on a way that the harness cannot recognise as a repeat (R2, #763).
     #[test]
-    fn requeue_to_the_same_session_of_an_imported_member() {
+    fn no_requeue_to_the_same_session_of_an_imported_member() {
         for how in BACK {
             let mut w = imported_x(how, A, "agent-x");
             let (id, state) = w.uncertain("x");
             let r = w.requeue(&id);
             let leases = w.lease("a").len();
-            println!("{how:?}: {state}, requeue {r:?}, leases {leases}");
-            assert!(r.is_ok(), "{how:?}: {r:?}");
+            assert_eq!(state, "uncertain stranded", "{how:?}");
+            assert_eq!(r.err(), Some(refused("conflict", "owner_changed")));
+            assert_eq!(leases, 0, "{how:?}");
         }
     }
 
@@ -902,5 +1007,253 @@ mod tests {
             }
             assert!(w.lease("a").is_empty());
         }
+    }
+    // ------------------------------------------------- 5. the three changes themselves
+
+    /// Each ends every open session that it does not bind, with the credentials, and no
+    /// intent follows. What was over keeps its end. Nothing ends before the write itself, and
+    /// the same request again changes nothing. No new word is in the answer or the record.
+    #[test]
+    fn a_change_of_authority_ends_every_session_it_does_not_bind() {
+        for change in CHANGES {
+            let mut w = World::new();
+            let old = w.latest("bob");
+            let p = json!({"swarm_id": SWARM, "session": old, "reason": "lost",
+                "operation_id": "lost"});
+            w.done("a", "session.end", &p);
+            let lost = w.sessions().remove(0);
+            assert!(lost.starts_with("bob1 1"), "{lost}");
+            let p = json!({"swarm_id": SWARM, "session": w.latest("x"), "ttl_ms": 600_000,
+                "operation_id": "issue"});
+            w.gated("session.credential.issue", &p).unwrap();
+            let p = match change {
+                Change::Online => w.before_hand_back(Back::Online),
+                Change::Offline => w.before_hand_back(Back::Offline),
+                Change::Kernel => {
+                    w.hand_back(Back::Offline);
+                    w.as_an_older_kernel_left_it();
+                    w.before_take_over(&[], &[LEAD_BACK])
+                }
+            };
+            let open = [lost.clone(), "lead1 open -".into(), "x1 open -".into()];
+            assert_eq!(w.sessions(), open, "{change:?}: too early");
+            let intents = w.rows("SELECT intent_id FROM intents ORDER BY 1");
+            let answer = w.finish(change, &p).unwrap();
+            let now = w.h.clock.wall().0;
+            let mut over = vec![
+                lost,
+                format!("lead1 {now} authority_changed"),
+                format!("x1 {now} authority_changed"),
+            ];
+            if change == Change::Kernel {
+                over.insert(2, "lead2 open -".into());
+            }
+            assert_eq!(w.sessions(), over, "{change:?}");
+            let live = w.rows("SELECT member FROM credentials WHERE state = 'live'");
+            assert_eq!(live, Vec::<String>::new(), "{change:?}");
+            let after = w.rows("SELECT intent_id FROM intents ORDER BY 1");
+            assert_eq!(after, intents, "{change:?}");
+            let stored = w.h.service.store().snapshot().unwrap();
+            assert_eq!(w.finish(change, &p).unwrap(), answer, "{change:?}");
+            assert_eq!(w.h.service.store().snapshot().unwrap(), stored);
+            let record = w.rows("SELECT CAST(canonical AS TEXT) FROM handback_items");
+            for text in record.iter().chain([&answer]) {
+                for word in ["authority_changed", "owner_changed"] {
+                    assert!(!text.contains(word), "{change:?}: {text}");
+                }
+            }
+        }
+    }
+
+    /// Each strands every bound delivery that stays open, also one whose session was over
+    /// before and that nothing had stranded (D5).
+    #[test]
+    fn a_change_of_authority_strands_every_bound_delivery() {
+        for change in CHANGES {
+            let (mut w, p) = World::before(change);
+            let sql = "UPDATE sessions SET ended_at = 1, end_reason = 'lost' WHERE member = 'bob'";
+            assert_eq!(w.db().execute(sql, []).unwrap(), 1);
+            w.finish(change, &p).unwrap();
+            for name in ["bob", "x"] {
+                assert_eq!(
+                    w.uncertain(name).1,
+                    "uncertain stranded",
+                    "{change:?} {name}"
+                );
+            }
+        }
+    }
+
+    /// The first switch of a Swarm of a 0.2 client, with one message in the hands of its
+    /// driver and one that nobody has taken. The same native session is bound again.
+    #[test]
+    fn a_first_switch_strands_what_a_driver_still_holds() {
+        let mut w = World::native();
+        w.send("a", "lead", "bob").unwrap();
+        assert_eq!(w.lease("a").len(), 1);
+        w.send("a", "bob", "lead").unwrap();
+        let r = w
+            .take_over(&[], &[LEAD_BACK, ("bob", A, "agent-bob")])
+            .unwrap();
+        let settled = json!([{"kind": "delivery", "state": "uncertain",
+            "reason": "switch_abandoned", "count": 1}]);
+        assert_eq!(r["settled"], settled);
+        let (id, state) = w.uncertain("bob");
+        assert_eq!(state, "uncertain stranded");
+        let leases = w.lease("a");
+        let to: Vec<_> = leases
+            .iter()
+            .map(|l| &l["message"]["to_member_id"])
+            .collect();
+        assert_eq!(to, ["lead"], "{leases:?}");
+        assert_eq!(
+            w.requeue(&id).err(),
+            Some(refused("conflict", "owner_changed"))
+        );
+    }
+
+    /// The driver that held the lease may still say what became of the message, and nobody
+    /// else (Lead #850). As after every advance of the driver epoch, `driver.reconcile`
+    /// takes the evidence and `driver.report` does not (SPEC §14.2 "Old epochs").
+    #[test]
+    fn late_evidence_for_the_lease_of_before_the_first_switch_counts() {
+        for (evidence, state) in [
+            ("handed_off", "handed_off stranded"),
+            ("not_attempted", "uncertain stranded"),
+            ("unknown", "uncertain stranded"),
+        ] {
+            let mut w = World::native();
+            w.send("a", "lead", "bob").unwrap();
+            assert_eq!(w.lease("a").len(), 1);
+            w.take_over(&[], &[LEAD_BACK, ("bob", A, "agent-bob")])
+                .unwrap();
+            let (id, _) = w.uncertain("bob");
+            let report = json!({"delivery_id": id, "lease_epoch": 1,
+                "outcome": {"kind": "handed_off"}});
+            assert_eq!(
+                w.call("a", "driver.report", &report).err(),
+                Some(refused("conflict", "epoch_advanced"))
+            );
+            let p = json!({"sessions": [], "deliveries": [{"delivery_id": id,
+                "lease_epoch": 1, "evidence": evidence}]});
+            let r = w.call("b", "driver.reconcile", &p);
+            assert_eq!(w.uncertain("bob").1, "uncertain stranded", "{r:?}");
+            w.call("a", "driver.reconcile", &p).unwrap();
+            assert_eq!(w.uncertain("bob").1, state, "{evidence}");
+        }
+    }
+
+    /// None of the three goes past a session row of the Swarm that cannot be read, or past
+    /// an open one that names a member and no Swarm: it could stay open unseen. After the
+    /// repair the same request works.
+    #[test]
+    fn a_change_of_authority_stops_at_a_session_it_cannot_read() {
+        let damages = [
+            ("binding", "x'00'"),
+            ("driver", "'x'"),
+            ("member", "''"),
+            ("member", "'?'"),
+            ("epoch", "0"),
+            ("epoch", "-1"),
+            ("ended_at", "5"),
+            ("ended_at", "-1"),
+            ("replaced_at", "5"),
+            ("swarm_id", "'x'"),
+        ];
+        let configured = damages.map(|(column, value)| ("bob", column, value));
+        // While `x` is generated, only the lineage says that it is a member.
+        let all = configured.into_iter().chain([("x", "swarm_id", "'x'")]);
+        for change in CHANGES {
+            for (member, column, value) in all.clone() {
+                if member == "x" && change == Change::Kernel {
+                    continue;
+                }
+                let case = format!("{change:?} {member} {column} = {value}");
+                let (mut w, p) = World::before(change);
+                let row: i64 = w
+                    .db()
+                    .query_row(
+                        "SELECT rowid FROM sessions WHERE member = ?1",
+                        [member],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                let old = w.rows(&format!(
+                    "SELECT quote({column}) FROM sessions WHERE rowid = {row}"
+                ));
+                let set = |w: &World, to: &str| {
+                    let sql = format!("UPDATE sessions SET {column} = {to} WHERE rowid = {row}");
+                    assert_eq!(w.db().execute(&sql, []).unwrap(), 1, "{case}");
+                };
+                set(&w, value);
+                let before = w.h.service.store().snapshot().unwrap();
+                assert_eq!(w.finish(change, &p).unwrap_err(), "corrupt_store", "{case}");
+                assert_eq!(w.h.service.store().snapshot().unwrap(), before, "{case}");
+                set(&w, &old[0]);
+                // The kernel serves a Swarm again only after a start.
+                let World { h, n } = w;
+                let mut w = World {
+                    h: h.restart().unwrap(),
+                    n,
+                };
+                assert!(w.h.service.take_notes().is_empty(), "{case}");
+                w.finish(change, &p)
+                    .unwrap_or_else(|e| panic!("{case}: {e}"));
+                let open = w.rows("SELECT member FROM sessions WHERE ended_at IS NULL");
+                let bound: &[&str] = if change == Change::Kernel {
+                    &["lead"]
+                } else {
+                    &[]
+                };
+                assert_eq!(open, bound, "{case}");
+            }
+        }
+    }
+
+    /// A ledger of schema 18 whose sessions a hand-back left open: it upgrades with every row
+    /// as it was, a start settles nothing in it, and the switch ends what is left.
+    #[test]
+    fn a_v18_ledger_from_before_opens_and_the_switch_ends_what_is_left() {
+        let mut w = World::new();
+        w.hand_back(Back::Online);
+        w.as_an_older_kernel_left_it();
+        let db = w.db();
+        let made: String = db
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE name = 'sessions'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let old = made.replace(", 'authority_changed'", "");
+        assert_ne!(old, made);
+        let index = w.rows("SELECT sql FROM sqlite_master WHERE name = 'sessions_open_by_driver'");
+        db.execute_batch(&format!(
+            "BEGIN; ALTER TABLE sessions RENAME TO kept; DROP INDEX sessions_open_by_driver;
+             {old}; INSERT INTO sessions SELECT * FROM kept; DROP TABLE kept; {};
+             PRAGMA user_version = 18; COMMIT",
+            index[0]
+        ))
+        .unwrap();
+        let all = "SELECT session_id || swarm_id || member || epoch || driver || hex(binding) ||
+                   quote(ended_at) || quote(end_reason) || quote(replaced_at) FROM sessions
+                   ORDER BY rowid";
+        let before = w.rows(all);
+        assert_eq!(before.len(), 3);
+        drop(db);
+        let World { h, n } = w;
+        let mut w = World {
+            h: h.restart().unwrap(),
+            n,
+        };
+        assert!(w.h.service.take_notes().is_empty());
+        assert_eq!(w.rows(all), before);
+        assert_eq!(
+            w.rows("SELECT sql FROM sqlite_master WHERE name = 'sessions_open_by_driver'"),
+            index
+        );
+        w.take_over(&[], &[LEAD_BACK]).unwrap();
+        let open = w.rows("SELECT member || epoch FROM sessions WHERE ended_at IS NULL");
+        assert_eq!(open, ["lead2"]);
     }
 }

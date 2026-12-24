@@ -929,4 +929,26 @@ CREATE INDEX lineage_live ON lineage (swarm_id, member_id, generation)
 -- Until V19 retention could remove a member before the record of its spawn.
 DELETE FROM spawn_history WHERE NOT EXISTS (SELECT 1 FROM lineage AS m
     WHERE m.swarm_id = spawn_history.swarm_id AND m.member_id = spawn_history.member_id);
+
+-- A session also ends with a change of authority (HANDED-BACK-SESSIONS).
+CREATE TABLE sessions_v19 (
+    session_id TEXT PRIMARY KEY,
+    swarm_id TEXT NOT NULL,
+    member TEXT NOT NULL,
+    epoch INTEGER NOT NULL,
+    driver TEXT NOT NULL,
+    binding BLOB NOT NULL,
+    ended_at INTEGER,
+    end_reason TEXT CHECK (end_reason IS NULL OR end_reason IN ('archived', 'exited', 'lost',
+        'detached', 'revoked', 'terminated', 'authority_changed')),
+    replaced_at INTEGER,
+    UNIQUE (swarm_id, member, epoch)
+) STRICT;
+INSERT INTO sessions_v19
+    SELECT session_id, swarm_id, member, epoch, driver, binding, ended_at, end_reason, replaced_at
+    FROM sessions ORDER BY rowid;
+DROP TABLE sessions;
+ALTER TABLE sessions_v19 RENAME TO sessions;
+CREATE INDEX sessions_open_by_driver ON sessions (driver)
+    WHERE ended_at IS NULL AND replaced_at IS NULL;
 ";

@@ -98,16 +98,20 @@ pub enum SessionEndReason {
     /// The member's termination or its removal from the policy (Lead #224 B2): the
     /// session's member is gone, so no later member with its ID inherits it.
     Terminated,
+    /// The Swarm changed its authority, and the change did not bind the session
+    /// (SPEC §14.9, §15.4). It is stored and logged only, never on the wire.
+    AuthorityChanged,
 }
 
 impl SessionEndReason {
-    pub const ALL: [SessionEndReason; 6] = [
+    pub const ALL: [SessionEndReason; 7] = [
         SessionEndReason::Archived,
         SessionEndReason::Exited,
         SessionEndReason::Lost,
         SessionEndReason::Detached,
         SessionEndReason::Revoked,
         SessionEndReason::Terminated,
+        SessionEndReason::AuthorityChanged,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -118,6 +122,7 @@ impl SessionEndReason {
             SessionEndReason::Detached => "detached",
             SessionEndReason::Revoked => "revoked",
             SessionEndReason::Terminated => "terminated",
+            SessionEndReason::AuthorityChanged => "authority_changed",
         }
     }
 
