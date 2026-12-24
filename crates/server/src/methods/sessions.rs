@@ -12,7 +12,8 @@ use swarm_kernel_core::error::KernelError;
 use swarm_kernel_core::ids::{DriverId, IntentId, SwarmId};
 use swarm_kernel_core::lineage::{DamagedEnd, Intent, IntentKind, LifecycleWrite, SessionEnd};
 use swarm_kernel_core::traits::{
-    Lookups, PrincipalRef, Revocation, SessionRecord, SessionsOf, StoreError, WallMs,
+    DamagedSession, Lookups, PrincipalRef, Revocation, SessionRecord, SessionsOf, StoreError,
+    WallMs,
 };
 use swarm_kernel_proto::authority::{
     DriverDetachParams, DriverDetachResult, EndedSession, SessionEndParams, SessionEndResult,
@@ -63,12 +64,23 @@ impl<S: Store> Service<S> {
                 let session = session?
                     .filter(|s| s.swarm == swarm && s.owner == owner && s.epoch.get() == epoch)
                     .ok_or_else(not_found)?;
-                let ends = self.still_current(&session)?;
-                if ends {
-                    let mut seq = self.next_free_seq(&write)?;
-                    self.end_session(&mut write, &session, p.reason.to_core(), None, &mut seq)?;
+                match self.still_current(&session) {
+                    // Another session of the member cannot be read, and its row counts as
+                    // the latest. This one ends unless it was replaced.
+                    Err(KernelError::CorruptStore(_)) => {
+                        self.end_damaged(&mut write, SessionsOf::One(&id), p.reason.to_core())?;
+                        !write.damaged_ends.is_empty()
+                    }
+                    current => {
+                        let ends = current?;
+                        if ends {
+                            let mut seq = self.next_free_seq(&write)?;
+                            let reason = p.reason.to_core();
+                            self.end_session(&mut write, &session, reason, None, &mut seq)?;
+                        }
+                        ends
+                    }
                 }
-                ends
             }
         };
         let result = to_object(&SessionEndResult { ended: ends })?;
@@ -425,8 +437,18 @@ impl<S: Store> Service<S> {
         reason: SessionEndReason,
     ) -> Result<(), KernelError> {
         let found = self.store.damaged_sessions(&write.swarm, of)?;
+        Self::add_damaged(write, found, reason);
+        Ok(())
+    }
+
+    /// Adds the ends of `found` ([`Self::end_damaged`]).
+    pub(super) fn add_damaged(
+        write: &mut LifecycleWrite,
+        found: Vec<DamagedSession>,
+        reason: SessionEndReason,
+    ) {
         if found.is_empty() {
-            return Ok(());
+            return;
         }
         write.audit.push(audit(
             "session.lifecycle_unsettled",
@@ -436,7 +458,6 @@ impl<S: Store> Service<S> {
             .into_iter()
             .map(|session| DamagedEnd { session, reason });
         write.damaged_ends.extend(ends);
-        Ok(())
     }
 
     /// Adds the end of `session` to `write`: the mark, the open intents pinned to it

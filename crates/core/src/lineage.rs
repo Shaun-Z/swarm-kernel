@@ -711,6 +711,9 @@ pub struct LifecycleWrite {
     /// records"), each as the store returned it: it must still be unreadable and open.
     /// The store writes their audit events.
     pub damaged_ends: Vec<DamagedEnd>,
+    /// Members whose `active` generation an operator ends here. They have no session after the
+    /// write, whether or not one of theirs was found (SPEC §15.9).
+    pub sessionless: Vec<MemberId>,
     /// A policy revision (`stop_all`): must be the current revision + 1.
     pub policy: Option<crate::traits::PolicyRecord>,
     /// Keep the committer of the current revision for `policy`. Stop All runs with the
@@ -784,6 +787,7 @@ impl LifecycleWrite {
             credential: None,
             ended_sessions: Vec::new(),
             damaged_ends: Vec::new(),
+            sessionless: Vec::new(),
             policy: None,
             keep_policy_committer: false,
             launch: None,

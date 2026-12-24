@@ -555,6 +555,43 @@ mod tests {
         }
     }
 
+    /// Another row of the member, whose epoch is no epoch any more, counts as the latest and
+    /// cannot be read. The session of the request ends all the same, unless it was replaced.
+    #[test]
+    fn a_driver_ends_a_session_beside_a_damaged_one_of_the_member() {
+        const OTHER: &str = "sess_3123456789ABCDEFGHJKMNPQRS";
+        let end = json!({"swarm_id": SWARM, "session": {"session_id": KID, "epoch": 1},
+            "reason": "exited", "operation_id": "end"});
+        for replaced in [false, true] {
+            for restart in [false, true] {
+                let case = format!("replaced {replaced}, restart {restart}");
+                let mut h = harness();
+                let (old, new) = if replaced { (KID, OTHER) } else { (OTHER, KID) };
+                raw(&h)
+                    .execute_batch(&format!(
+                        "CREATE TEMP TABLE t AS SELECT * FROM sessions WHERE session_id = '{KID}';
+                         UPDATE t SET session_id = '{OTHER}', epoch = 9223372036854775807,
+                             replaced_at = 5;
+                         INSERT INTO sessions SELECT * FROM t;
+                         UPDATE sessions SET replaced_at = 5 WHERE session_id = '{old}';
+                         UPDATE sessions SET replaced_at = NULL WHERE session_id = '{new}'"
+                    ))
+                    .unwrap();
+                if restart {
+                    h = h.restart().unwrap();
+                }
+                let r = ok(&call(&mut h, "driver_a", "session.end", &end));
+                assert_eq!(r["ended"], json!(!replaced), "{case}");
+                let expected = (!replaced).then_some("exited");
+                assert_eq!(end_of(&h, KID).as_deref(), expected, "{case}");
+                assert_eq!(end_of(&h, OTHER), None, "{case}");
+                if !replaced {
+                    assert_eq!(credentials(&h)[..2], ["revoked", "revoked"], "{case}");
+                }
+            }
+        }
+    }
+
     /// Stop All ends the members beside a policy that is not the one of its digest. It leaves
     /// the policy as it is, says so, and turns `auto_approve` off when it is repeated after
     /// the repair.
@@ -930,6 +967,45 @@ mod tests {
                          AND ended_at IS NULL"
                     );
                     assert_eq!(one(&h, &left).as_deref(), Some("0"), "{case}");
+                }
+            }
+        }
+    }
+
+    /// An `active` member whose session is not found leaves no delivery that a later session
+    /// of the name could get again. A member that never bound changes nothing for them.
+    #[test]
+    fn a_member_without_a_found_session_strands_its_deliveries() {
+        let sql = "SELECT state || ' ' || outcome_unknown || ' ' || stranded FROM deliveries
+                   WHERE recipient = 'kid'";
+        let lost = format!("UPDATE sessions SET member = 'nobody' WHERE session_id = '{KID}'");
+        let gone = format!(
+            "DELETE FROM credentials WHERE session_id = '{KID}';
+             DELETE FROM sessions WHERE session_id = '{KID}'"
+        );
+        let never = "UPDATE lineage SET state = 'admitted', activated_at = NULL,
+                         activated_epoch = NULL WHERE member_id = 'kid'";
+        for (what, stranded) in [(lost.as_str(), true), (&gone, true), (never, false)] {
+            for state in ["uncertain", "queued", "dispatching"] {
+                for end in [remove_kid(), stop_all()] {
+                    let case = format!("{what}: {state}, {}", end["scope"]);
+                    if !stranded && state != "uncertain" {
+                        continue;
+                    }
+                    let mut h = harness();
+                    with_work(&mut h);
+                    if state != "dispatching" {
+                        // As a lapse of the lease leaves it.
+                        let lapsed = format!(
+                            "UPDATE deliveries SET state = '{state}', outcome_unknown = 1,
+                                 lease_open = 0 WHERE recipient = 'kid'"
+                        );
+                        assert_eq!(raw(&h).execute(&lapsed, []).unwrap(), 1);
+                    }
+                    raw(&h).execute_batch(what).unwrap();
+                    ok(&call(&mut h, "operator", "member.terminate", &end));
+                    let left = format!("uncertain 1 {}", u8::from(stranded));
+                    assert_eq!(one(&h, sql), Some(left), "{case}");
                 }
             }
         }

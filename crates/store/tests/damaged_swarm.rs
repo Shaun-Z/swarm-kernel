@@ -8786,7 +8786,7 @@ mod tests {
             let of = |i: &&Value| i["kind"] == "create" && i["member_id"] == name;
             let create = all.iter().find(of).unwrap();
             let d = caller(h, "driver");
-            let p = json!({"swarm_id": BAD, "operation_id": format!("bind-{name}"),
+            let p = json!({"swarm_id": BAD, "operation_id": format!("bind-{name}-{agent}"),
                 "member_id": name, "intent_id": create["intent_id"],
                 "binding": {"kind": "paseo", "agent_id": agent}});
             done(h, &d, "session.bind", &p)["session"].clone()
@@ -9023,6 +9023,63 @@ mod tests {
                             .unwrap();
                         assert_eq!(archived, 0, "{case}");
                     }
+                }
+            }
+        }
+
+        /// `x` has bound a session of her own beside the one that an earlier holder left. A
+        /// row that reads as older than her activation is not hers: it stays, and it is no
+        /// reason to name her. One that no longer says how old it is may be hers.
+        #[test]
+        fn an_active_member_ends_no_older_damaged_session_of_its_name() {
+            // The row that is damaged, whether `x` is named, and whether the left-over ends.
+            for (own, damage, named, ends) in [
+                (false, "replaced_at = NULL", false, false),
+                (false, "replaced_at = NULL, binding = x'00'", false, false),
+                (true, "member = ''", true, false),
+                (true, "epoch = -1", true, false),
+                (true, "epoch = 0", true, false),
+                (
+                    false,
+                    "replaced_at = NULL, epoch = 9223372036854775807",
+                    true,
+                    true,
+                ),
+            ] {
+                for how in ["remove", "stop_all"] {
+                    let case = format!("own {own} {damage} {how}");
+                    let mut h = agent_of_another();
+                    let old: String = raw(&h)
+                        .query_row(
+                            "SELECT session_id FROM sessions WHERE swarm_id = ?1 AND member = 'x'",
+                            [BAD],
+                            |r| r.get(0),
+                        )
+                        .unwrap();
+                    let session = bind(&mut h, "x", "agent-9");
+                    let new = session["session_id"].as_str().unwrap().to_owned();
+                    let sql = format!("UPDATE sessions SET {damage} WHERE session_id = ?1");
+                    let row = if own { &new } else { &old };
+                    assert_eq!(raw(&h).execute(&sql, [row]).unwrap(), 1);
+                    let mut p = json!({"swarm_id": BAD, "operation_id": "end", "scope": how});
+                    if how == "remove" {
+                        p["target_member_id"] = json!("x");
+                    }
+                    let o = caller(&h, "operator");
+                    let r = done(&mut h, &o, "member.terminate", &p);
+                    let ended = |id: &str| -> bool {
+                        let sql = "SELECT ended_at IS NOT NULL FROM sessions WHERE session_id = ?1";
+                        raw(&h).query_row(sql, [id], |r| r.get(0)).unwrap()
+                    };
+                    let expected = named.then(|| json!(["x"]));
+                    assert_eq!(
+                        r.get("unarchived_members"),
+                        expected.as_ref(),
+                        "{case}: {r}"
+                    );
+                    assert_eq!(ended(&old), ends, "{case}");
+                    // Only a row that does not say whose it is stays open.
+                    assert_eq!(ended(&new), damage != "member = ''", "{case}");
                 }
             }
         }

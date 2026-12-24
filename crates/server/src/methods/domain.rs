@@ -122,6 +122,9 @@ impl<S: Store> Service<S> {
                 session_domain(s).map_err(|_| KernelError::Internal)?,
             );
         }
+        for member in &write.sessionless {
+            after.insert(member.clone(), None);
+        }
         // A session that ends although its row cannot be read, unless its member has a newer
         // one that can: then that one stays current.
         for member in write

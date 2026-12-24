@@ -1205,8 +1205,19 @@ impl<S: Store> Service<S> {
             // An `admitted` generation never bound, so a damaged session under its name is that
             // of an earlier holder too: it stays, and nobody is told to end it.
             if past_damage && m.state == LineageState::Active {
+                write.sessionless.push(id.clone());
                 let before = write.damaged_ends.len();
-                self.end_damaged(write, SessionsOf::Member(id), SessionEndReason::Terminated)?;
+                let mut found = self
+                    .store
+                    .damaged_sessions(&swarm, SessionsOf::Member(id))?;
+                // One that reads as older than the activation is that of an earlier holder
+                // (Lead #750). The epochs of a name have no gaps.
+                found.retain(|s| {
+                    s.epoch
+                        .zip(m.activated_epoch)
+                        .is_none_or(|(epoch, bound)| epoch.get() >= bound)
+                });
+                Self::add_damaged(write, found, SessionEndReason::Terminated);
                 // Nothing native exists behind a pull-only session. An owner that cannot be
                 // read may be a driver.
                 let native = write.damaged_ends.iter().skip(before).any(|e| {
