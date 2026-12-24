@@ -10608,7 +10608,7 @@ mod tests {
                 let before = whole(&h);
                 for (name, plan) in [("empty", &json!([])), ("archive", &archive)] {
                     let r = commit(&mut h, name, false, plan);
-                    assert_eq!(r.code().as_deref(), Some("corrupt_store"), "{set} {name}");
+                    assert_eq!(r.code(), Some("corrupt_store"), "{set} {name}");
                     if marked {
                         break;
                     }
