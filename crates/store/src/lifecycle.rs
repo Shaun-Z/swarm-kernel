@@ -667,6 +667,18 @@ pub(crate) fn commit_in(
         upsert_intent(tx, u)?;
     }
     if let Some(l) = &w.launch {
+        // The member has the launch of its latest bind and no other, so that no intent has to
+        // say which one counts (SPEC §14.8 `member.reset`).
+        tx.execute(
+            "DELETE FROM member_launch NOT INDEXED
+             WHERE swarm_id = ?1 AND member_id = ?2 AND generation <> ?3",
+            params![
+                l.swarm.to_string(),
+                l.member_id.as_str(),
+                int(l.generation)?
+            ],
+        )
+        .map_err(|e| sql_err(&e))?;
         tx.execute(
             "INSERT INTO member_launch (swarm_id, member_id, generation, launch_digest,
                prompt_digest, binding_kind) VALUES (?1, ?2, ?3, ?4, ?5, ?6)

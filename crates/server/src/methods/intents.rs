@@ -1286,17 +1286,16 @@ impl<S: Store> Service<S> {
     }
 
     /// The launch that `member` was last bound with (SPEC §14.8 `member.reset`).
-    /// `generation` is `None` for a policy member. One that the policy adopted may have a
-    /// launch from before the adoption, under its live generation, and one from after it or
-    /// from an earlier time in the policy, under 0. Its last `done` `create` or `reset` says
-    /// which is right; without it nobody can tell, and there is none.
+    /// `generation` is `None` for a policy member. One that the policy adopted has it under its
+    /// live generation or under 0, whichever was bound last: a bind removes the other. A ledger
+    /// from an older kernel can hold both when nothing says which is right, and then there is
+    /// none.
     fn launch_of(
         &self,
         swarm: &SwarmId,
         member: &MemberId,
         generation: Option<u64>,
     ) -> Result<Option<ApprovedLaunch>, KernelError> {
-        const PAGE: usize = 64;
         let of = |g: u64| self.store.approved_launch(swarm, member, g);
         if let Some(g) = generation {
             return Ok(of(g)?);
@@ -1305,30 +1304,10 @@ impl<S: Store> Service<S> {
         let Some(live) = self.adopted(swarm, member)? else {
             return Ok(configured);
         };
-        let (configured, own) = match (configured, of(live.generation)?) {
-            (Some(c), Some(o)) => (c, o),
-            (one, other) => return Ok(one.or(other)),
-        };
-        let mut filter = IntentFilter {
-            state: Some(IntentState::Done),
-            member: Some(member.clone()),
-            before: None,
-        };
-        loop {
-            let page = self.store.intents_page(swarm, &filter, PAGE)?;
-            let launched = |i: &&Intent| matches!(i.kind, IntentKind::Create | IntentKind::Reset);
-            if let Some(last) = page.iter().find(launched) {
-                return Ok(match last.generation {
-                    None => Some(configured),
-                    Some(g) if g == live.generation => Some(own),
-                    Some(_) => None,
-                });
-            }
-            match page.last() {
-                Some(i) if page.len() == PAGE => filter.before = Some(i.seq),
-                _ => return Ok(None),
-            }
-        }
+        Ok(match (configured, of(live.generation)?) {
+            (Some(_), Some(_)) => None,
+            (one, other) => one.or(other),
+        })
     }
 
     // ------------------------------------------------------------ placement.change

@@ -464,6 +464,36 @@ mod tests {
             reset(&mut w, "ee");
         }
 
+        /// The launch of the last bind counts for as long as the member lives, also when
+        /// retention has removed the intents that say which one it was.
+        pub fn an_adopted_member_keeps_its_launch_past_retention<S: FixtureStore>() {
+            let with = ["lead", "alice", "bob", "kid"];
+            for planned in [false, true] {
+                let mut w = World::<S>::new();
+                w.worker("kid", "agent-kid");
+                w.commit(&with, CODEX, &[]).unwrap();
+                if planned {
+                    w.commit(&with, CODEX, &[("archive", "kid")]).unwrap();
+                    w.archived("kid");
+                    w.commit(&with, CODEX, &[("create", "kid")]).unwrap();
+                    w.lease();
+                    w.bind("create", "kid", "agent-two").unwrap();
+                }
+                for _ in 0..40 {
+                    w.h.clock.advance(24 * 60 * 60_000);
+                    w.h.tick().unwrap();
+                }
+                let swarm = w.h.swarm;
+                let left = w.h.service.store().all_intents(&swarm).unwrap();
+                assert!(
+                    left.iter()
+                        .all(|i| i.member != Some("kid".parse().unwrap()))
+                );
+                w.attach();
+                reset(&mut w, if planned { "bb" } else { "ee" });
+            }
+        }
+
         /// A bind cancels the `archive` of its native object that waits, whichever member it
         /// names. Without the bind, or with another object, the `archive` goes out.
         pub fn a_bind_saves_its_object<S: FixtureStore>() {
@@ -584,6 +614,7 @@ mod tests {
         a_member_comes_back,
         an_adopted_member_binds_with_its_create,
         an_adopted_member_keeps_its_launch,
+        an_adopted_member_keeps_its_launch_past_retention,
         the_later_of_two_launches_counts,
         a_bind_saves_its_object,
         a_bind_leaves_the_object_of_another_driver,

@@ -43,37 +43,28 @@ pub(crate) fn record_policy_in(
     .map(drop)
 }
 
-/// The unsettled rows that name somebody besides the member they are about: the table, its
-/// Swarm and name columns, and the states in which nothing happens to a row any more.
-pub(crate) fn naming_rows() -> [(&'static str, &'static str, [&'static str; 2], String); 3] {
-    [
-        (
-            "deliveries",
-            "swarm",
-            ["sender", "recipient"],
-            start::terminal_states(),
-        ),
-        (
-            "proposals",
-            "swarm_id",
-            ["parent_member_id", "parent_member_id"],
-            start::decided_states(),
-        ),
-        (
-            "lineage",
-            "swarm_id",
-            ["parent_member_id", "parent_member_id"],
-            "'terminated'".to_owned(),
-        ),
-    ]
-}
+/// The tables whose rows name somebody besides the member they are about, with their Swarm and
+/// name columns.
+pub(crate) const NAMING_ROWS: [(&str, &str, [&str; 2]); 3] = [
+    ("deliveries", "swarm", ["sender", "recipient"]),
+    (
+        "proposals",
+        "swarm_id",
+        ["parent_member_id", "parent_member_id"],
+    ),
+    (
+        "lineage",
+        "swarm_id",
+        ["parent_member_id", "parent_member_id"],
+    ),
+];
 
 /// Refuses an upgrade of a ledger with schema `version` to the first one that knows the used
 /// IDs, while the name of a sender, a recipient or a parent in an unsettled row cannot be
 /// read. The upgrade could not collect that name, so after its repair it would be one that
 /// nobody ever had, and that is damage.
 pub(crate) fn check_names(c: &Connection, version: u32) -> Result<(), OpenError> {
-    for (table, swarm, [one, other], over) in naming_rows() {
+    for (table, swarm, [one, other]) in NAMING_ROWS {
         let there: bool = c
             .query_row(
                 "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?1)",
@@ -86,8 +77,9 @@ pub(crate) fn check_names(c: &Connection, version: u32) -> Result<(), OpenError>
         }
         let sql = format!(
             "SELECT id, swarm FROM (SELECT rowid AS id, {swarm} AS swarm, {one} AS one,
-                    {other} AS other FROM {table} NOT INDEXED WHERE state NOT IN ({over}))
+                    {other} AS other FROM {table} NOT INDEXED WHERE {})
              WHERE NOT ({} AND {}) ORDER BY id LIMIT 1",
+            start::unsettled(table),
             is_member_id!("one"),
             is_member_id!("other"),
         );
@@ -138,7 +130,8 @@ impl SqliteStore {
         }
         if has(
             "SELECT 1 FROM used_members AS u NOT INDEXED WHERE u.member_id = ?1
-               AND NOT EXISTS (SELECT 1 FROM swarms AS w WHERE w.swarm_id = u.swarm_id)",
+               AND NOT EXISTS (SELECT 1 FROM swarms AS w NOT INDEXED
+                                 WHERE w.swarm_id = u.swarm_id)",
             params![member],
         )? {
             return Ok(UsedId::WithoutSwarm);

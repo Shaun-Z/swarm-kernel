@@ -2603,7 +2603,8 @@ impl ControlStore for SqliteStore {
         let rows = self.read(Of::All("session"), |c| {
             let mut stmt = c
                 .prepare(
-                    "SELECT session_id, binding FROM sessions
+                    // An index that lost a session would let the `archive` of its agent go.
+                    "SELECT session_id, binding FROM sessions NOT INDEXED
                      WHERE driver = ?1 AND ended_at IS NULL AND replaced_at IS NULL",
                 )
                 .map_err(|e| sql_err(&e))?;

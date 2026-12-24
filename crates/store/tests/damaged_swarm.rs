@@ -9965,6 +9965,83 @@ mod tests {
             }
         }
 
+        /// A settled word in `state` does not say that an open row is over: the time of the end
+        /// is missing. A start finds that, and so does the commit, which would otherwise let the
+        /// row take effect for the member that came back.
+        #[test]
+        fn a_settled_word_alone_settles_nothing() {
+            let mut cases = 0;
+            for (world, made) in WORLDS {
+                for (table, swarm, words, time) in [
+                    (
+                        "deliveries",
+                        "swarm",
+                        "handed_off consumed failed expired",
+                        "terminal_at",
+                    ),
+                    ("intents", "swarm_id", "done failed cancelled", "settled_at"),
+                    ("lineage", "swarm_id", "terminated", "terminated_at"),
+                    (
+                        "proposals",
+                        "swarm_id",
+                        "approved rejected expired superseded",
+                        "decided_at",
+                    ),
+                ] {
+                    let sql = format!(
+                        "SELECT CAST(rowid AS TEXT) FROM {table} WHERE {swarm} = ?1 AND {time} IS NULL"
+                    );
+                    let db = raw(&made());
+                    let mut open = db.prepare(&sql).unwrap();
+                    let open: Vec<String> = open
+                        .query_map([BAD], |r| r.get(0))
+                        .unwrap()
+                        .map(Result::unwrap)
+                        .collect();
+                    for (row, word) in open
+                        .iter()
+                        .flat_map(|row| words.split(' ').map(move |w| (row, w)))
+                    {
+                        let case = format!("{world}: {table} {row} {word}");
+                        let mut h = made();
+                        let sql =
+                            format!("UPDATE {table} SET state = '{word}' WHERE rowid = {row}");
+                        assert_eq!(raw(&h).execute(&sql, []).unwrap(), 1);
+                        let before = whole(&h);
+                        assert_eq!(
+                            commit(&mut h, "once").code(),
+                            Some("corrupt_store"),
+                            "{case}"
+                        );
+                        assert!(whole(&h) == before, "{case}");
+                        assert!(!h.service.is_served(&BAD.parse().unwrap()), "{case}");
+                        assert!(!starts(h), "{case}");
+                        cases += 1;
+                    }
+                }
+            }
+            assert!(cases > 20, "{cases}");
+            // An end that lost its time is no end either.
+            for (table, time, row) in [
+                ("lineage", "terminated_at", "member_id = 'once'"),
+                (
+                    "intents",
+                    "settled_at",
+                    "member_id = 'once' AND state = 'done'",
+                ),
+            ] {
+                let mut h = world();
+                let sql = format!("UPDATE {table} SET {time} = NULL WHERE swarm_id = ?1 AND {row}");
+                assert_eq!(raw(&h).execute(&sql, [BAD]).unwrap(), 1, "{table}");
+                assert_eq!(
+                    commit(&mut h, "once").code(),
+                    Some("corrupt_store"),
+                    "{table}"
+                );
+                assert!(!starts(h), "{table}");
+            }
+        }
+
         /// A row that is over and names no Swarm hides nothing that could still happen. The next
         /// start refuses the ledger for it, as before.
         #[test]

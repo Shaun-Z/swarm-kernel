@@ -942,6 +942,19 @@ CREATE TABLE used_members (
 INSERT INTO used_members ",
     names_in_rows!(),
     r";
+-- A member has the launch of its latest bind and no other. Earlier kernels kept one for each
+-- generation; the newest `done` `create` or `reset` says which was the last, and without it
+-- they stay.
+DELETE FROM member_launch WHERE EXISTS (
+    SELECT 1 FROM (
+        SELECT swarm_id, member_id, coalesce(generation, 0) AS generation, max(seq)
+        FROM intents NOT INDEXED WHERE state = 'done' AND kind IN ('create', 'reset')
+        GROUP BY swarm_id, member_id) AS last
+    WHERE last.swarm_id = member_launch.swarm_id AND last.member_id = member_launch.member_id
+        AND last.generation <> member_launch.generation
+        AND EXISTS (SELECT 1 FROM member_launch AS l
+            WHERE l.swarm_id = last.swarm_id AND l.member_id = last.member_id
+                AND l.generation = last.generation));
 
 CREATE TABLE credentials_v19 (
     credential_id TEXT PRIMARY KEY,

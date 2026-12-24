@@ -343,26 +343,8 @@ impl Look<'_> {
     fn at(self, table: &str) -> String {
         match self {
             Self::Ledger => "TRUE".to_owned(),
-            Self::Open(_) => format!("{} AND {}", self.of(table), Self::unsettled(table)),
+            Self::Open(_) => format!("{} AND {}", self.of(table), unsettled(table)),
         }
-    }
-
-    /// SQL for whether a row of `table` waits for something, or does not say readably that it
-    /// is over.
-    fn unsettled(table: &str) -> String {
-        let open = match table {
-            "deliveries" => format!("state NOT IN ({})", terminal_states()),
-            "intents" => "state NOT IN ('done', 'failed', 'cancelled')".to_owned(),
-            "lineage" => "state <> 'terminated'".to_owned(),
-            "proposals" => format!("state NOT IN ({})", decided_states()),
-            "sessions" => format!(
-                "(replaced_at IS NULL OR replaced_at < 0)
-                 AND NOT coalesce(ended_at >= 0 AND end_reason IN ({}), FALSE)",
-                list(SessionEndReason::ALL.iter().map(|r| r.as_str()))
-            ),
-            _ => "TRUE".to_owned(),
-        };
-        format!("coalesce({open}, TRUE)")
     }
 
     /// Whether this looks at `table` at all.
@@ -384,6 +366,52 @@ impl Look<'_> {
             }
         }
     }
+}
+
+/// How a row of `table` says that nothing happens to it any more: the words in `state`, for a
+/// SQL `IN`, and the column of the time that every kernel wrote with them. The start and the
+/// check of a commit both go by it.
+fn settled(table: &str) -> Option<(String, &'static str)> {
+    Some(match table {
+        "deliveries" => (terminal_states(), "terminal_at"),
+        "intents" => (
+            list(
+                IntentState::ALL
+                    .iter()
+                    .filter(|s| s.is_terminal())
+                    .map(|s| s.as_str()),
+            ),
+            "settled_at",
+        ),
+        "lineage" => (
+            list([LineageState::Terminated.as_str()].into_iter()),
+            "terminated_at",
+        ),
+        "proposals" => (decided_states(), "decided_at"),
+        _ => return None,
+    })
+}
+
+/// SQL for whether a row of `table` has the word of [`settled`] without the time, or the time
+/// without the word.
+fn half_settled(table: &str) -> String {
+    settled(table).map_or("FALSE".to_owned(), |(words, time)| {
+        format!("({time} IS NOT NULL) <> (state IN ({words}))")
+    })
+}
+
+/// SQL for whether a row of `table` waits for something, or does not say readably that it is
+/// over. A settled word alone does not say it: damage can make one of any state.
+pub(crate) fn unsettled(table: &str) -> String {
+    let over = match (table, settled(table)) {
+        (_, Some((words, time))) => format!("state IN ({words}) AND {time} IS NOT NULL"),
+        ("sessions", _) => format!(
+            "replaced_at >= 0 OR (ended_at >= 0 AND end_reason IN ({}))",
+            list(SessionEndReason::ALL.iter().map(|r| r.as_str()))
+        ),
+        _ => "FALSE".to_owned(),
+    };
+    format!("NOT coalesce({over}, FALSE)")
 }
 
 /// The states of a proposal that was decided, for a SQL `IN`.
@@ -516,7 +544,7 @@ impl SqliteStore {
             let sql = format!(
                 "SELECT DISTINCT {} FROM {name} AS t NOT INDEXED WHERE {}",
                 table.columns().0,
-                Look::unsettled(name)
+                unsettled(name)
             );
             self.each(&sql, |row| {
                 lost |= swarms.of(table, row, 0).is_none();
@@ -594,11 +622,12 @@ impl SqliteStore {
             }
             Ok(())
         })?;
-        for (table, swarm, [one, other], over) in crate::used::naming_rows() {
+        for (table, swarm, [one, other]) in crate::used::NAMING_ROWS {
             let sql = format!(
                 "SELECT DISTINCT {swarm}, {one}, {other} FROM {table} NOT INDEXED
-                 WHERE {} AND state NOT IN ({over})",
-                look.of(table)
+                 WHERE {} AND {}",
+                look.of(table),
+                unsettled(table)
             );
             let kind = self::table(table)?.kind;
             self.each(&sql, |row| {
@@ -948,7 +977,7 @@ impl SqliteStore {
                 continue;
             }
             let open = if kind == "delivery" {
-                format!("state NOT IN ({})", terminal_states())
+                unsettled(name)
             } else {
                 "TRUE".to_owned()
             };
@@ -1004,20 +1033,32 @@ impl SqliteStore {
         })
     }
 
-    /// Records the Swarms with a settled delivery or a switch whose state and time
-    /// contradict each other: an end without its time, or a time without its end. Every
-    /// kernel wrote the two together. And those with an intent that waits to be leased for
+    /// Records the Swarms with a delivery, an intent, a member, a proposal or a switch whose
+    /// state and time contradict each other: an end without its time, or a time without its
+    /// end. Every kernel wrote the two together. And those with an intent that waits to be leased for
     /// the first time and is pinned to a driver already: a lease pins it, and what proves
     /// that the lease had no effect ends the pin (SPEC §15.8). A `cleanup` is born pinned.
     /// And those with a row of a comparison that has no number from 1 on.
     fn states_with_times(&self, swarms: &Swarms, look: Look<'_>) -> Result<(), OpenError> {
-        let terminal = terminal_states();
         for (table, kind, owner, contradiction) in [
             (
                 "deliveries",
                 "delivery",
                 "swarm",
-                format!("(terminal_at IS NOT NULL) <> (state IN ({terminal}))"),
+                half_settled("deliveries"),
+            ),
+            ("intents", "intent", "swarm_id", half_settled("intents")),
+            (
+                "lineage",
+                "lineage member",
+                "swarm_id",
+                half_settled("lineage"),
+            ),
+            (
+                "proposals",
+                "proposal",
+                "swarm_id",
+                half_settled("proposals"),
             ),
             (
                 "intents",
@@ -2668,6 +2709,71 @@ mod tests {
                 .query_row("SELECT count(*) FROM spawn_history", [], |r| r.get(0))
                 .unwrap();
             assert_eq!(orphans, 0, "{name}");
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    /// Of the launches that an older kernel kept for each generation of a member, the upgrade
+    /// keeps the one that the newest `done` `create` or `reset` names. The ledger passes the
+    /// check of the start.
+    #[cfg(unix)]
+    #[test]
+    fn an_upgrade_keeps_the_launch_of_the_last_bind() {
+        let intent = |seq: u32, member: &str, generation: &str, kind: &str, state: &str| {
+            format!(
+                "INSERT INTO intents (intent_id, swarm_id, seq, kind, member_id, generation, origin,
+                     depends_on, replay_key, state, lease_epoch, outcome_unknown, issued_at,
+                     expires_at, settled_at, exempt, launch_digest, prompt_digest, binding_kind)
+                   VALUES ('int_{seq}123456789ABCDEFGHJKMNPQRS', '{S}', {seq}, '{kind}', '{member}',
+                     {generation}, 'apply', '', 'r{seq}', '{state}', 0, 0, 1, 9, 2, 0,
+                     zeroblob(32), zeroblob(32), 'paseo');"
+            )
+        };
+        let launches = |of: &[u32]| -> String {
+            let one = |g: &u32| {
+                format!(
+                    "INSERT INTO member_launch VALUES ('{S}', 'kid', {g}, zeroblob(32),
+                         zeroblob(32), 'paseo');"
+                )
+            };
+            of.iter().map(one).collect()
+        };
+        for (n, (stored, intents, kept)) in [
+            (
+                &[0, 1][..],
+                intent(1, "kid", "1", "create", "done")
+                    + &intent(2, "kid", "NULL", "reset", "done"),
+                "0",
+            ),
+            (
+                &[0, 1],
+                intent(1, "kid", "NULL", "create", "done")
+                    + &intent(2, "kid", "1", "create", "done"),
+                "1",
+            ),
+            // Nothing says which was the last.
+            (&[0, 1], String::new(), "0,1"),
+            (
+                &[0, 1],
+                intent(1, "kid", "1", "create", "failed")
+                    + &intent(2, "other", "1", "create", "done"),
+                "0,1",
+            ),
+            (&[0, 1], intent(1, "kid", "2", "create", "done"), "0,1"),
+            (&[1], intent(1, "kid", "1", "create", "done"), "1"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let fill = one_swarm() + &launches(stored) + &intents;
+            let dir = ledger_at(&format!("launch-{n}"), 18, &fill);
+            let s = serve(&dir).unwrap();
+            assert!(s.damage.borrow().is_empty(), "{n}: {:?}", s.damage.borrow());
+            let sql = "SELECT group_concat(generation) FROM (SELECT generation FROM member_launch
+                       ORDER BY generation)";
+            let left: String = s.conn.query_row(sql, [], |r| r.get(0)).unwrap();
+            assert_eq!(left, kept, "{n}");
+            drop(s);
             std::fs::remove_dir_all(dir).unwrap();
         }
     }

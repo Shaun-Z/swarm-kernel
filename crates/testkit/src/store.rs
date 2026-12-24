@@ -2951,6 +2951,8 @@ fn commit_lifecycle_in(t: &mut Tables, w: &LifecycleWrite) -> Result<(), StoreEr
     }
     if let Some(l) = &w.launch {
         t.launches
+            .retain(|(swarm, member, _), _| (swarm, member) != (&l.swarm, &l.member_id));
+        t.launches
             .insert((l.swarm, l.member_id.clone(), l.generation), l.clone());
     }
     if let Some(pw) = &w.placement {

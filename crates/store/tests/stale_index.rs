@@ -27,6 +27,7 @@ mod tests {
     const LEAD: &str = "sess_0123456789ABCDEFGHJKMNPQRS";
     const KID: &str = "sess_1123456789ABCDEFGHJKMNPQRS";
     const PAL: &str = "sess_2123456789ABCDEFGHJKMNPQRS";
+    const SWARM2: &str = "swarm_1123456789ABCDEFGHJKMNPQRS";
     const NOW: u64 = 1_700_000_000_000;
 
     /// What holds or gives power, and the condition for it.
@@ -374,6 +375,82 @@ mod tests {
         }
         assert!(ended > refused, "ended {ended}, refused {refused}");
         println!("ended {ended}, refused {refused}");
+    }
+
+    /// `kid` has ended, and a session of another Swarm uses its native object. The `archive` for
+    /// it is cancelled beside each index of the sessions that lost that one.
+    #[test]
+    fn an_object_in_use_is_not_archived() {
+        let world = || {
+            let authority =
+                json!({"authority": "kernel", "native_mode": "off", "mode_revision": 1});
+            let session = |id: &str, member: &str, swarm: &str, agent: &str| {
+                json!({"session_id": id, "member_id": member, "swarm_id": swarm, "driver_id": DRV_A,
+                    "epoch": 1, "binding": {"kind": "paseo", "agent_id": agent}})
+            };
+            let mut h = authority_harness::<SqliteStore>(&json!({
+                "clock": {"now_utc_ms": NOW},
+                "policy": {"format": 1, "orchestrator_member_id": "lead",
+                    "roles": [{"role_id": "boss"}],
+                    "members": [{"member_id": "lead", "role_id": "boss", "provider": "claude"}],
+                    "concurrency": {"per_provider": {"codex": 4}, "expiry_minutes": 30}},
+                "principals": {
+                    "operator": {"kind": "operator", "id": OP, "scopes": [SWARM, SWARM2]},
+                    "driver_a": {"kind": "driver", "id": DRV_A, "scopes": [SWARM, SWARM2],
+                        "operator": OP, "capabilities": ["lifecycle"]}},
+                "authority": {SWARM: authority, SWARM2: authority},
+                "lineage": [{"member_id": "kid", "parent_member_id": "lead", "provider": "codex",
+                    "depth": 1, "state": "active", "activated_epoch": 1}],
+                "sessions": [session(LEAD, "lead", SWARM, "agent-lead"),
+                    session(KID, "kid", SWARM, "agent-kid"),
+                    session(PAL, "zoe", SWARM2, "agent-kid")]
+            }))
+            .unwrap();
+            let p = json!({"swarm_id": SWARM, "worker_generation": 1, "binding_kinds": ["paseo"],
+                "operation_id": "att"});
+            call(&mut h, "driver_a", "driver.attach", &p).unwrap();
+            let p = json!({"swarm_id": SWARM, "scope": "remove", "target_member_id": "kid",
+                "operation_id": "stop"});
+            call(&mut h, "operator", "member.terminate", &p).unwrap();
+            h
+        };
+        let state = |h: &H| {
+            let sql = "SELECT state FROM intents NOT INDEXED WHERE kind = 'archive'";
+            texts(&raw(h), sql)
+        };
+        let mut stale = 0;
+        let whose = "SELECT CAST(rowid AS TEXT) FROM sessions WHERE member = 'zoe'";
+        let sound = world();
+        let row: i64 = texts(&raw(&sound), whose)[0].parse().unwrap();
+        let of = |(_, table, r): &(String, String, i64)| table == "sessions" && *r == row;
+        for (index, table, row) in cases(&sound).into_iter().filter(of) {
+            let mut h = world();
+            assert_eq!(state(&h), ["pending"]);
+            lose(&h, &index, &table, row);
+            stale += u32::from(lost(&h));
+            let r = call(
+                &mut h,
+                "driver_a",
+                "driver.intents",
+                &json!({"swarm_id": SWARM}),
+            )
+            .unwrap();
+            assert_eq!(r["intents"], json!([]), "{index}");
+            assert_eq!(state(&h), ["cancelled"], "{index}");
+        }
+        assert!(stale > 2, "{stale}");
+        // Nobody uses it: the `archive` goes out.
+        let mut h = world();
+        let sql = "UPDATE sessions SET ended_at = 1, end_reason = 'exited' WHERE member = 'zoe'";
+        assert_eq!(raw(&h).execute(sql, []).unwrap(), 1);
+        call(
+            &mut h,
+            "driver_a",
+            "driver.intents",
+            &json!({"swarm_id": SWARM}),
+        )
+        .unwrap();
+        assert_eq!(state(&h), ["dispatching"]);
     }
 
     #[test]
