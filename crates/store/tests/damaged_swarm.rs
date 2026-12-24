@@ -9776,7 +9776,7 @@ mod tests {
     /// §15.11 "After the repair"). Each case runs twice, on a sound ledger and beside damage
     /// that is repaired before the next start, and the two must agree afterwards.
     mod left_over {
-        use super::gains::{caller, done, number, plain, who};
+        use super::gains::{caller, done, number, plain, spawned, who};
         use super::handed_back::{attach, spawn};
         use super::*;
         use swarm_kernel_store::points;
@@ -11452,10 +11452,7 @@ mod tests {
                             {"capability": "swarm.spawn"}],
                         "launch_digest": digest("bb"), "prompt_digest": digest("cc"),
                         "replay_key": operation, "provider": "codex"});
-                    assert_eq!(
-                        done(&mut self.h, &d, "member.spawn", &p)["outcome"],
-                        "admitted"
-                    );
+                    spawned(&mut self.h, &d, &p);
                 }
 
                 fn bind(&mut self) {
@@ -12320,6 +12317,23 @@ mod tests {
             let v: Value = serde_json::from_str(&raw).unwrap();
             assert!(v.get("result").is_some(), "{method} {p}: {raw} {notes:?}");
             v["result"].clone()
+        }
+
+        /// Spawns the member of `p`. The name of an earlier one is refused, because it names the
+        /// same member for good (MEMBER-ID). Only the ledger of an older kernel has it a second
+        /// time, so this makes one.
+        pub(super) fn spawned(h: &mut H, d: &Caller, p: &Value) {
+            let name = p["member_id"].as_str().unwrap();
+            let of = "WHERE swarm_id = ?1 AND member_id = ?2";
+            let sql = format!("SELECT EXISTS (SELECT 1 FROM used_members {of})");
+            if raw(h).query_row(&sql, [BAD, name], |r| r.get(0)).unwrap() {
+                let (e, ..) = answer(h, d, "member.spawn", p);
+                assert!(e.contains("\"member_exists\""), "{e}");
+                let sql = format!("DELETE FROM used_members {of}");
+                assert_eq!(raw(h).execute(&sql, [BAD, name]).unwrap(), 1);
+            }
+            let r = done(h, d, "member.spawn", p);
+            assert_eq!(r["outcome"], "admitted", "{r}");
         }
 
         pub(super) fn who(n: usize, epoch: u64) -> Value {
@@ -14674,7 +14688,9 @@ mod tests {
     /// Sound ledgers whose rows look odd at first sight. A start marks none of them, however
     /// closely it compares states, times, authority and messages (verifier #644).
     mod odd_but_sound {
-        use super::gains::{begin_switch, caller, deliver, done, draining, returned, who, world};
+        use super::gains::{
+            begin_switch, caller, deliver, done, draining, returned, spawned, who, world,
+        };
         use super::*;
         use swarm_kernel_server::OfflineRequest;
 
@@ -15079,8 +15095,7 @@ mod tests {
                     "request_digest": digest("aa"), "launch_digest": digest("bb"),
                     "prompt_digest": digest("cc"), "replay_key": format!("rk-{operation}"),
                     "provider": "codex"});
-                let r = done(h, &d, "member.spawn", &p);
-                assert_eq!(r["outcome"], "admitted", "{r}");
+                spawned(h, &d, &p);
             }
 
             fn intents(h: &mut H) -> Vec<Value> {
@@ -17009,6 +17024,13 @@ mod tests {
                 "member_id": "gen", "grants": [], "request_digest": digest("aa"),
                 "launch_digest": digest("bb"), "prompt_digest": digest("cc"),
                 "replay_key": "rk-gen", "provider": "codex"});
+            let r = call(&mut h, "driver", "member.spawn", &p);
+            assert!(String::from_utf8_lossy(&r.raw).contains("\"member_exists\""));
+            assert_eq!(live(&h), before);
+            // Not refused for its name, in the ledger of an older kernel.
+            let sql =
+                format!("DELETE FROM used_members WHERE member_id = 'gen' AND swarm_id = '{BAD}'");
+            assert_eq!(raw(&h).execute(&sql, []).unwrap(), 1);
             let r = call(&mut h, "driver", "member.spawn", &p);
             assert_eq!(r.code(), Some("corrupt_store"));
             assert_eq!(live(&h), before);

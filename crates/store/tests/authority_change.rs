@@ -430,6 +430,22 @@ mod tests {
                     {"capability": "swarm.spawn"}],
                 "request_digest": digest("aa"), "launch_digest": digest("bb"),
                 "prompt_digest": digest("cc"), "replay_key": op, "provider": "p"});
+            // A name that somebody had before names the same member for good (MEMBER-ID). Only
+            // the ledger of an older kernel has it a second time.
+            if self.sessions.values().any(|(m, ..)| m == name) {
+                let before = self.dump();
+                let r = self.call("a", "member.spawn", &p).unwrap_err();
+                assert_eq!(
+                    r,
+                    ("conflict".into(), "member_exists".into()),
+                    "{}",
+                    self.what
+                );
+                assert!(self.dump() == before, "{}: a refused spawn", self.what);
+                self.sql(&format!(
+                    "DELETE FROM used_members WHERE swarm_id = '{SWARM}' AND member_id = '{name}'"
+                ));
+            }
             assert_eq!(self.done("a", "member.spawn", &p)["outcome"], "admitted");
             let member = Member {
                 parent: Some(parent.to_owned()),
