@@ -338,6 +338,44 @@ mod tests {
         assert_eq!(distinct.len(), numbers.len(), "{numbers:?}");
     }
 
+    /// A session whose row cannot be read, beside each index of its table that lost the row
+    /// as well: the answer says that it may still run, or the request is refused.
+    #[test]
+    fn a_damaged_session_ends_beside_a_stale_index() {
+        let sessions = |(_, table, _): &(String, String, i64)| table == "sessions";
+        let (mut ended, mut refused) = (0, 0);
+        for (index, table, row) in cases(&harness()).into_iter().filter(sessions) {
+            let mut h = harness();
+            let whose = format!("SELECT member FROM sessions WHERE rowid = {row}");
+            if texts(&raw(&h), &whose) != ["kid"] {
+                continue;
+            }
+            lose(&h, &index, &table, row);
+            if !lost(&h) {
+                continue;
+            }
+            let damage =
+                format!("UPDATE sessions NOT INDEXED SET binding = x'00' WHERE rowid = {row}");
+            assert_eq!(raw(&h).execute(&damage, []).unwrap(), 1);
+            let p = json!({"swarm_id": SWARM, "scope": "remove", "target_member_id": "kid",
+                "operation_id": "stop"});
+            // Refused, or true.
+            let Ok(r) = call(&mut h, "operator", "member.terminate", &p) else {
+                assert!(alive(&h).contains(&"lineage kid".to_owned()), "{index}");
+                refused += 1;
+                continue;
+            };
+            assert_eq!(r["unarchived_members"], json!(["kid"]), "{index}: {r}");
+            let open = format!(
+                "SELECT session_id FROM sessions NOT INDEXED WHERE rowid = {row} AND ended_at IS NULL"
+            );
+            assert_eq!(texts(&raw(&h), &open), [""; 0], "{index}");
+            ended += 1;
+        }
+        assert!(ended > refused, "ended {ended}, refused {refused}");
+        println!("ended {ended}, refused {refused}");
+    }
+
     #[test]
     fn stop_all() {
         ends_the_same(

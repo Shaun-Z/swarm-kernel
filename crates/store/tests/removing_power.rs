@@ -434,6 +434,57 @@ mod tests {
         }
     }
 
+    /// Whoever names a damaged session with another epoch does not mean this one.
+    #[test]
+    fn a_damaged_session_ends_only_by_its_own_epoch() {
+        for epoch in [2, 1] {
+            let mut h = harness();
+            damage(&h, KID, "binding = x'00'");
+            let p = json!({"swarm_id": SWARM, "session": {"session_id": KID, "epoch": epoch},
+                "reason": "exited", "operation_id": "end"});
+            let r = call(&mut h, "driver_a", "session.end", &p);
+            if epoch == 1 {
+                assert_eq!(ok(&r)["ended"], json!(true));
+                assert_eq!(end_of(&h, KID).as_deref(), Some("exited"));
+            } else {
+                assert_eq!(r.code(), Some("not_found"));
+                assert_eq!(end_of(&h, KID), None);
+                assert_eq!(credentials(&h), ["live"; 4]);
+            }
+        }
+    }
+
+    /// The native session of a damaged row is no concern of the operator while an `archive`
+    /// intent for it is open: the driver ends it.
+    #[test]
+    fn a_damaged_session_with_an_open_archive_is_not_named() {
+        for (state, named) in [("pending", false), ("done", true)] {
+            for p in [stop_all(), remove_kid()] {
+                let mut h = harness();
+                raw(&h)
+                    .execute_batch(&format!(
+                        "INSERT INTO intents (intent_id, swarm_id, seq, kind, member_id, generation,
+                             origin, expected_session, expected_epoch, binding, depends_on,
+                             replay_key, state, lease_epoch, outcome_unknown, issued_at,
+                             expires_at, settled_at, exempt, binding_kind)
+                         SELECT 'int_0123456789ABCDEFGHJKMNPQRS', swarm_id, 1, 'archive', member, 1,
+                             'apply', session_id, epoch, binding, '', 'k', '{state}', 0, 0,
+                             {NOW}, {NOW} + 1000, iif('{state}' = 'done', {NOW}, NULL), 0, 'paseo'
+                         FROM sessions WHERE session_id = '{KID}'"
+                    ))
+                    .unwrap();
+                damage(&h, KID, "end_reason = 'garbage'");
+                let r = ok(&call(&mut h, "operator", "member.terminate", &p));
+                assert_eq!(end_of(&h, KID).as_deref(), Some("terminated"), "{state}");
+                assert_eq!(
+                    r.contains_key("unarchived_members"),
+                    named,
+                    "{state}: {r:?}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn only_a_native_session_is_unarchived() {
         // Sound rows.
@@ -828,6 +879,57 @@ mod tests {
                     h.clock.advance(1_800_000);
                     let _ = h.tick();
                     assert_eq!(one(&h, sql).as_deref(), Some("expired 1 1"), "{case}");
+                }
+            }
+        }
+    }
+
+    /// The end of a damaged session looks for the deliveries of its member. One among them that
+    /// cannot be read either stays as it is and stops no end.
+    #[test]
+    fn a_damaged_session_ends_beside_a_damaged_delivery() {
+        let end = json!({"swarm_id": SWARM, "session": {"session_id": KID, "epoch": 1},
+            "reason": "exited", "operation_id": "end"});
+        let detach = json!({"swarm_id": SWARM, "end_sessions": true, "operation_id": "end"});
+        for (who, method, p) in [
+            ("driver_a", "session.end", &end),
+            ("driver_a", "driver.detach", &detach),
+            ("operator", "member.terminate", &remove_kid()),
+            ("operator", "member.terminate", &stop_all()),
+        ] {
+            for of in [
+                "state = 'x'",
+                "recipient = ''",
+                "domain_kind = 'x'",
+                "swarm = 'x'",
+            ] {
+                for restart in [false, true] {
+                    let case = format!("{method} {p} {of} {restart}");
+                    let mut h = harness();
+                    with_work(&mut h);
+                    damage(&h, KID, "binding = x'00'");
+                    let db = raw(&h);
+                    db.execute_batch(
+                        "PRAGMA ignore_check_constraints = ON; PRAGMA foreign_keys = OFF",
+                    )
+                    .unwrap();
+                    let sql = format!("UPDATE deliveries SET {of} WHERE recipient = 'kid'");
+                    assert_eq!(db.execute(&sql, []).unwrap(), 1, "{case}");
+                    // Who is attached to nothing cannot detach.
+                    if restart && method == "driver.detach" {
+                        continue;
+                    }
+                    if restart {
+                        let Ok(again) = h.restart() else { continue };
+                        h = again;
+                    }
+                    let r = call(&mut h, who, method, p);
+                    assert!(r.code().is_none(), "{case}: {:?}", r.code());
+                    let left = format!(
+                        "SELECT CAST(count(*) AS TEXT) FROM sessions WHERE session_id = '{KID}'
+                         AND ended_at IS NULL"
+                    );
+                    assert_eq!(one(&h, &left).as_deref(), Some("0"), "{case}");
                 }
             }
         }

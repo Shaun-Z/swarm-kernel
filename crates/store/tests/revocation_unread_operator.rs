@@ -101,7 +101,7 @@ mod tests {
     fn a_repair_brings_the_driver_back_under_a_live_operator() {
         let (mut h, open, db) = open();
         set(&db, "garbage");
-        let damaged = refused("corrupt_store", "unauthenticated");
+        let damaged = refused("unauthenticated", "unauthenticated");
         assert_eq!(send(&mut h, &open, "damaged"), damaged);
 
         set(&db, OP);
@@ -118,7 +118,7 @@ mod tests {
         let (mut h, open, db) = open();
         set(&db, "garbage");
         assert!(revoke_operator(&mut h), "the command says so");
-        let damaged = refused("corrupt_store", "unauthenticated");
+        let damaged = refused("unauthenticated", "unauthenticated");
         assert_eq!(send(&mut h, &open, "damaged"), damaged);
 
         set(&db, OP);

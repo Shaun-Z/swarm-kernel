@@ -308,6 +308,32 @@ mod tests {
         }
     }
 
+    /// The issuer of `kid`'s credential does not read, and the lineage of `kid` is not found
+    /// under that name. A row that is not there proves no end, so the credential stays, and
+    /// it works again after a repair.
+    #[test]
+    fn an_unreadable_issuer_beside_a_missing_generation_ends_nothing() {
+        let mut h = harness("kernel", "off");
+        let issuer = |revoked: u8| {
+            format!("UPDATE principals SET revoked = {revoked} WHERE principal_id = '{DRV}'")
+        };
+        let rename = |from: &str, to: &str| {
+            format!("UPDATE lineage SET member_id = '{to}' WHERE member_id = '{from}'")
+        };
+        assert_eq!(raw(&h).execute(&issuer(7), []).unwrap(), 1);
+        assert_eq!(raw(&h).execute(&rename("kid", "zz"), []).unwrap(), 1);
+        let w = write(&h);
+        h.service.store_mut().commit_lifecycle(w).unwrap();
+        assert_eq!(live(&h), [true, true]);
+        assert_eq!(raw(&h).execute(&issuer(0), []).unwrap(), 1);
+        assert_eq!(raw(&h).execute(&rename("zz", "kid"), []).unwrap(), 1);
+        let mut h = h.restart().unwrap();
+        assert!(h.service.is_served(&swarm()));
+        let w = write(&h);
+        h.service.store_mut().commit_lifecycle(w).unwrap();
+        assert_eq!(live(&h), [true, true]);
+    }
+
     /// A credential that a write did not see, because its row was damaged, is found by the
     /// next write after a repair. A configured member has no generation that shows its end,
     /// but its session does, ended or replaced.
