@@ -9932,7 +9932,10 @@ mod tests {
             );
             let id = rows(h, &newest).remove(0);
             // Older ones of the fixture go first.
-            while state != "queued" {
+            if state == "queued" {
+                return id;
+            }
+            loop {
                 let r = done(h, &d, "driver.lease", &json!({"max": 8}));
                 let leases = r["leases"].as_array().unwrap().clone();
                 assert!(!leases.is_empty(), "{to} {state}");
