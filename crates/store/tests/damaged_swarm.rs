@@ -10326,6 +10326,31 @@ mod tests {
             }
         }
 
+        /// A parent that nobody knows is a damaged name and no ended parent, so the child
+        /// stays, and works again after the repair.
+        #[test]
+        fn a_child_of_an_unknown_parent_does_not_end() {
+            let h = bound();
+            let set = |h: &H, parent: &str| {
+                let sql = "UPDATE lineage SET parent_member_id = ?1 WHERE member_id = 'n1'";
+                assert_eq!(raw(h).execute(sql, [parent]).unwrap(), 1);
+            };
+            // The stored answer of the spawn would say it too; an imported member has none.
+            assert_eq!(
+                raw(&h)
+                    .execute("DELETE FROM operations WHERE method = 'member.spawn'", [])
+                    .unwrap(),
+                1
+            );
+            let before = whole(&h);
+            set(&h, "nobody");
+            let h = h.restart().unwrap();
+            assert!(!h.service.is_served(&BAD.parse().unwrap()));
+            assert!(h.service.is_served(&GOOD.parse().unwrap()));
+            set(&h, "lead");
+            untouched(&h.restart().unwrap(), &before, "repaired");
+        }
+
         /// The session of such a child is left over for a reason of its own. It ends once.
         #[test]
         fn a_child_whose_driver_is_revoked_ends_once() {

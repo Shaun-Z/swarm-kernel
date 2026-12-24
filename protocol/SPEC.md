@@ -1678,6 +1678,7 @@ New limits (constants unless named in §8 as configurable): credentials 4 per se
   - A generated member is `admitted` and has an activation time or epoch, or is `active` and lacks one of them.
   - A generated member has another parent, pool, list of grants, depth or admission time than the stored answer of its `member.spawn` or `member.approve`. The `create` intent in the answer says which Swarm it is about; once that intent is no longer stored, the ID, the generation and the admission time of the member say it, and a changed admission time is not found.
   - A spawn that counts for the rate limit (§14.5) has no member that was admitted at its time. Retention keeps the member as long as its spawn.
+  - The parent of a generated member that has not ended is neither in the policy nor in any lineage or session row: the member does not end for that.
   - An open `reset` or `rebind` names a stored session of its Swarm with another epoch than that session has. The timer pass compares it too.
   - A `pending` intent whose outcome is known, other than a `cleanup`, names a driver that it is pinned to (§15.8): it was leased before and may have run.
   - The `create` intent of a member that `member.approve` admitted has another launch or prompt digest than the approved proposal, for as long as both are stored.

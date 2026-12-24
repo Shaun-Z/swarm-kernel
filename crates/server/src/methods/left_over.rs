@@ -101,6 +101,7 @@ impl<S: Store> Service<S> {
         let Some(members) = self.members(swarm)? else {
             return Ok(());
         };
+        self.parents_known(&members)?;
         let mut write = LifecycleWrite::new(*swarm, now, record.lineage_revision);
         // In this order: what follows rests on who is a member, and then on the sessions.
         self.settle_terminations(
@@ -182,6 +183,21 @@ impl<S: Store> Service<S> {
             "swarm {swarm}: settled what earlier ends had passed over: {counts}"
         ));
         self.notes.extend(native);
+        Ok(())
+    }
+
+    /// Whoever has a child had a session when it asked for it, or was a generated member. A
+    /// parent of whom no row knows is no ended one: its name is damaged, and the child must
+    /// not end for that.
+    fn parents_known(&self, members: &Members) -> Result<(), KernelError> {
+        for m in members.latest.values() {
+            if !is_member(members, &m.parent)
+                && self.store.latest_lineage(&m.swarm, &m.parent)?.is_none()
+                && self.store.latest_session(&m.swarm, &m.parent)?.is_none()
+            {
+                return Err(self.damaged(&m.swarm, "lineage"));
+            }
+        }
         Ok(())
     }
 
