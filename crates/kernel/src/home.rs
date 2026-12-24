@@ -7,6 +7,7 @@ use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+#[cfg(unix)]
 use sha2::{Digest, Sha256};
 
 pub const LOCK_FILE: &str = "lock";

@@ -3979,16 +3979,18 @@ mod tests {
                 if damage == "free list" {
                     // The file header counts one unused page more than there are. Every
                     // table reads as before: only the check itself can say this.
-                    use std::os::unix::fs::FileExt;
+                    use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
                     db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
                         .unwrap();
                     let path = h.service.store().dir().unwrap().join("ledger.sqlite3");
                     let mut file = std::fs::OpenOptions::new();
-                    let file = file.read(true).write(true).open(path).unwrap();
+                    let mut file = file.read(true).write(true).open(path).unwrap();
                     let mut count = [0; 4];
-                    file.read_exact_at(&mut count, 36).unwrap();
+                    file.seek(SeekFrom::Start(36)).unwrap();
+                    file.read_exact(&mut count).unwrap();
                     let more = u32::from_be_bytes(count).checked_add(1).unwrap();
-                    file.write_all_at(&more.to_be_bytes(), 36).unwrap();
+                    file.seek(SeekFrom::Start(36)).unwrap();
+                    file.write_all(&more.to_be_bytes()).unwrap();
                 }
                 drop(db);
                 assert!(offline_refuses(&h), "{damage}");
