@@ -11755,10 +11755,14 @@ mod tests {
 
                 /// A policy takes the name for a configured member.
                 fn named(&mut self) {
+                    fine(&self.name_it());
+                }
+
+                fn name_it(&mut self) -> String {
                     let new =
                         json!({"member_id": self.who, "role_id": "boss", "provider": "codex"});
                     let (plan, op) = (self.create(), self.op("named"));
-                    fine(&commit(&mut self.h, &op, "", Some(new), &plan));
+                    commit(&mut self.h, &op, "", Some(new), &plan)
                 }
 
                 fn spawn(&mut self, operation: &str, name: &str, parent: &Value) {
@@ -12171,14 +12175,29 @@ mod tests {
                     w.right(end)
                 };
                 let ended = w.end_of(right, &session).contains("\"result\"");
-                let free = ended && w.served();
+                let mut free = ended && w.served();
                 if free {
                     let op = w.op("attach");
                     attach(&mut w.h, &op);
                     w.archived();
                     w.configured = true;
-                    w.named();
-                    w.bind();
+                    let before = without_records(&w.h);
+                    let r = w.name_it();
+                    if r.contains("\"corrupt_store\"") {
+                        // The name was used, so the commit goes by the rules of the start. The
+                        // name is given away after the repair.
+                        if w.served() || without_records(&w.h) != before {
+                            return Err(format!("{case}: refused without a mark, or changed"));
+                        }
+                        w = w.restart();
+                        if w.served() {
+                            return Err(format!("{case}: refused, and a start finds nothing"));
+                        }
+                        free = false;
+                    } else {
+                        fine(&r);
+                        w.bind();
+                    }
                 }
                 if raw(&w.h).execute(&back, []).is_err() {
                     // The new session took the epoch of the hidden one (S3 of #813).
@@ -19257,7 +19276,17 @@ mod tests {
             let no = |r: &Result<Value, String>| {
                 r.as_ref().is_err_and(|e| e.contains("\"corrupt_store\""))
             };
-            if names_again(what) && served && second.as_ref().is_some_and(no) {
+            // A `swap` also ends `lead` and its children, and that alone may be refused past a
+            // session that looks lost (SPEC §15.11), whatever name the policy gives.
+            let by_the_end = || -> Result<bool, String> {
+                let mut twin = under_way();
+                let open = known(&twin);
+                damage.put(&twin);
+                take(&mut twin, one, &open)?;
+                Ok(two.is_some_and(|s| s.starts_with("swap "))
+                    && no(&then(&mut twin, "drop lead", &open)))
+            };
+            if names_again(what) && served && second.as_ref().is_some_and(no) && !by_the_end()? {
                 let mut twin = under_way();
                 let open = known(&twin);
                 damage.put(&twin);
