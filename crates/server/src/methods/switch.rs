@@ -647,7 +647,7 @@ impl<S: Store> Service<S> {
         }
         // Then what is left of the earlier period ends (SPEC §14.9). A binding below makes
         // a new session, also for the same native object.
-        self.end_period(&mut write, &open)?;
+        self.end_period(&mut write, Authority::Kernel, &open)?;
         // Imports, in policy order, each as its member's next generation.
         let mut sessions = Vec::new();
         let mut session_wires = Vec::new();

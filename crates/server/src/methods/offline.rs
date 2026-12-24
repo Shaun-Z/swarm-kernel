@@ -362,7 +362,7 @@ impl<S: Store> Service<S> {
             None,
             SettlementReason::Downgraded,
         )?;
-        self.end_period(&mut write, &deliveries)?;
+        self.end_period(&mut write, Authority::Native, &deliveries)?;
         // Pending proposals are superseded: admission ends with the downgrade.
         for proposal in self.store.pending_proposals(&swarm)? {
             if proposal.state != ProposalState::Pending {

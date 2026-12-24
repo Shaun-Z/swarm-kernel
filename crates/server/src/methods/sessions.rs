@@ -7,6 +7,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use swarm_kernel_core::authority::Authority;
 use swarm_kernel_core::binding::{SessionEndReason, SessionOwner};
 use swarm_kernel_core::error::KernelError;
 use swarm_kernel_core::ids::{DriverId, IntentId, MemberId, SwarmId};
@@ -427,13 +428,14 @@ impl<S: Store> Service<S> {
         ));
     }
 
-    /// Adds what a change of the Swarm's authority ends (SPEC §14.9): every open session, and
+    /// Adds what a change of the Swarm's authority to `to` ends (SPEC §14.9): every open session, and
     /// with it the push of every delivery that may have been handed over. `open` holds the
     /// Swarm's open deliveries. No intent is issued: the native sessions are the host's. The
     /// change is refused when a session row cannot be read, so that none stays open unseen.
     pub(super) fn end_period(
         &mut self,
         write: &mut LifecycleWrite,
+        to: Authority,
         open: &[DeliveryRecord],
     ) -> Result<(), KernelError> {
         let swarm = write.swarm;
@@ -445,13 +447,19 @@ impl<S: Store> Service<S> {
             return Err(self.damaged(&swarm, "session"));
         }
         let without_swarm = self.store.sessions_without_swarm()?;
+        // Nothing says that such a row is of this Swarm, so it marks none. Toward `kernel` it
+        // stops the change whoever it names: a `policy.commit` on a `native` Swarm removes a
+        // member and leaves its session open, and nothing stored names that member any more.
+        // A hand-back stays usable as the way out: what it passes over stops the next switch.
+        if to == Authority::Kernel && !without_swarm.is_empty() {
+            return Err(self.damaged_unnamed("session"));
+        }
         if !without_swarm.is_empty() {
             let policy = self.policy(&swarm)?.ok_or_else(|| self.missing("policy"))?;
             let lineage = self.store.live_lineage(&swarm)?;
             let member = |id: &MemberId| {
                 policy.member(id).is_some() || lineage.iter().any(|m| m.member_id == *id)
             };
-            // Nothing says that the row is of this Swarm, so it marks none.
             if without_swarm.keys().any(member) {
                 return Err(self.damaged_unnamed("session"));
             }

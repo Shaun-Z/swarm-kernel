@@ -1165,9 +1165,6 @@ mod tests {
         let all = configured.into_iter().chain([("x", "swarm_id", "'x'")]);
         for change in CHANGES {
             for (member, column, value) in all.clone() {
-                if member == "x" && change == Change::Kernel {
-                    continue;
-                }
                 let case = format!("{change:?} {member} {column} = {value}");
                 let (mut w, p) = World::before(change);
                 let row: i64 = w
@@ -1207,6 +1204,123 @@ mod tests {
                 };
                 assert_eq!(open, bound, "{case}");
             }
+        }
+    }
+
+    /// Whether anything of `bob`'s first session still works, with a message to him.
+    fn bobs_first_session_is_over(w: &mut World, old: &Value, case: &str) {
+        let p = json!({"swarm_id": SWARM, "from": old, "to": "lead", "thread_id": "t",
+            "summary": "s", "body": "b", "idempotency_key": w.op()});
+        assert!(w.call("a", "message.send", &p).is_err(), "{case}: it sends");
+        let p = json!({"swarm_id": SWARM, "session": old});
+        let r = w.call("a", "session.credential.issue", &p);
+        assert!(r.is_err(), "{case}: it gets a credential");
+        w.send("a", "lead", "bob").unwrap();
+        assert_eq!(
+            w.lease("a"),
+            Vec::<Value>::new(),
+            "{case}: it gets messages"
+        );
+    }
+
+    /// `bob` was removed while the Swarm was `native`, which ends no session, so neither the
+    /// policy nor the lineage names him. His row names no Swarm either: only the switch can
+    /// still end his session, and it stops (D7, #882). After the repair the same request ends
+    /// it, and it stays over when the name comes back. `damaged: false` is the sound control.
+    #[test]
+    fn a_switch_stops_beside_the_hidden_session_of_a_member_that_was_removed() {
+        for first_switch in [true, false] {
+            for damaged in [false, true] {
+                for named_before_the_repair in [false, true] {
+                    let case = format!("{first_switch} {damaged} {named_before_the_repair}");
+                    let mut w = if first_switch {
+                        World::native()
+                    } else {
+                        let mut w = World::new();
+                        w.hand_back(Back::Online);
+                        w.as_an_older_kernel_left_it();
+                        w
+                    };
+                    let old = w.latest("bob");
+                    assert_eq!(old["session_id"], BOB);
+                    w.commit(&[], "bob", None).unwrap();
+                    let mut p = w.before_take_over(&[], &[LEAD_BACK]);
+                    let set = |w: &World, to: &str| {
+                        let sql = "UPDATE sessions SET swarm_id = ?1 WHERE session_id = ?2";
+                        assert_eq!(w.db().execute(sql, [to, BOB]).unwrap(), 1);
+                    };
+                    let bob = json!({"member_id": "bob", "role_id": "worker", "provider": "p"});
+                    if damaged {
+                        set(&w, "x");
+                        let before = w.h.service.store().snapshot().unwrap();
+                        let r = w.finish(Change::Kernel, &p);
+                        assert_eq!(r.unwrap_err(), "corrupt_store", "{case}");
+                        assert_eq!(w.h.service.store().snapshot().unwrap(), before, "{case}");
+                        assert!(w.h.service.is_served(&SWARM.parse().unwrap()), "{case}");
+                    }
+                    if named_before_the_repair {
+                        let abort = json!({"transition_id": p["transition_id"],
+                            "operation_id": w.op(), "reason": "damage"});
+                        w.done("operator", "swarm.mode.abort", &abort);
+                        w.commit(std::slice::from_ref(&bob), "", None).unwrap();
+                    }
+                    if damaged {
+                        set(&w, SWARM);
+                        let World { h, n } = w;
+                        w = World {
+                            h: h.restart().unwrap(),
+                            n,
+                        };
+                    }
+                    if named_before_the_repair {
+                        p = w.before_take_over(&[], &[LEAD_BACK]);
+                    }
+                    w.finish(Change::Kernel, &p)
+                        .unwrap_or_else(|e| panic!("{case}: {e}"));
+                    let why = format!("SELECT end_reason FROM sessions WHERE session_id = '{BOB}'");
+                    assert_eq!(w.rows(&why), ["authority_changed"], "{case}");
+                    for who in ["a", "b"] {
+                        w.attach(who);
+                    }
+                    if !named_before_the_repair {
+                        w.commit(&[bob], "", Some(json!([]))).unwrap();
+                    }
+                    bobs_first_session_is_over(&mut w, &old, &case);
+                }
+            }
+        }
+    }
+
+    /// The two directions beside a row without a Swarm that names nobody of this one: the
+    /// hand-backs go on, the switch does not. What a hand-back passed over ends at the next
+    /// switch after the repair.
+    #[test]
+    fn a_row_without_a_swarm_that_names_a_stranger_stops_only_the_switch() {
+        for change in CHANGES {
+            let (mut w, mut p) = World::before(change);
+            let set = |w: &World, swarm: &str, member: &str| {
+                let sql = "UPDATE sessions SET swarm_id = ?1, member = ?2 WHERE session_id = ?3";
+                assert_eq!(w.db().execute(sql, [swarm, member, BOB]).unwrap(), 1);
+            };
+            let open = format!(
+                "SELECT count(*) || '' FROM sessions WHERE session_id = '{BOB}' AND ended_at IS NULL"
+            );
+            set(&w, "x", "zed");
+            if change != Change::Kernel {
+                w.finish(change, &p).unwrap();
+                p = w.before_take_over(&[], &[LEAD_BACK]);
+            }
+            let r = w.finish(Change::Kernel, &p);
+            assert_eq!(r.unwrap_err(), "corrupt_store", "{change:?}");
+            assert_eq!(w.rows(&open), ["1"], "{change:?}");
+            set(&w, SWARM, "bob");
+            let World { h, n } = w;
+            let mut w = World {
+                h: h.restart().unwrap(),
+                n,
+            };
+            w.finish(Change::Kernel, &p).unwrap();
+            assert_eq!(w.rows(&open), ["0"], "{change:?}");
         }
     }
 
