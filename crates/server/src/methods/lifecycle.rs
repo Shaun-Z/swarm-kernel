@@ -1093,6 +1093,12 @@ impl<S: Store> Service<S> {
         id: &MemberId,
         known: &mut Option<LostRows>,
     ) -> Result<(), KernelError> {
+        // With an epoch that cannot be read, the open one is not the latest of the member: an
+        // older one that has ended is.
+        let own = self.store.damaged_sessions(swarm, SessionsOf::Member(id))?;
+        if !own.is_empty() {
+            return Err(self.damaged(swarm, "session"));
+        }
         let rows = self.lost_rows(swarm, known)?;
         if rows.of_nobody {
             return Err(self.damaged(swarm, "session"));

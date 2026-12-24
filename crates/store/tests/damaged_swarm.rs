@@ -10771,15 +10771,17 @@ mod tests {
         /// takes the name over before the start after the repair has ended the session. Every
         /// other end changes nothing.
         fn ends_past_a_lost_session(who_has: &str, past: &str) {
-            for (column, value, end) in ["one", "policy", "remove", "stop_all"]
+            let damage = [
+                ("member", ""),
+                ("swarm_id", "x"),
+                ("member", "zed"),
+                // An older session that has ended counts as the latest then.
+                ("epoch", "0"),
+                ("epoch", "-1"),
+            ];
+            for (end, (column, value)) in ["one", "policy", "remove", "stop_all"]
                 .into_iter()
-                .flat_map(|e| {
-                    [
-                        ("member", "", e),
-                        ("swarm_id", "x", e),
-                        ("member", "zed", e),
-                    ]
-                })
+                .flat_map(|e| damage.map(|d| (e, d)))
             {
                 // A row that names a stranger is one that a hand-back can leave, so only the
                 // epochs show that the member's own is lost.
@@ -10794,7 +10796,10 @@ mod tests {
                         "UPDATE sessions SET {column} = '{to}' WHERE session_id = {}",
                         session["session_id"].to_string().replace('"', "'")
                     );
-                    assert_eq!(raw(h).execute(&sql, []).unwrap(), 1, "{case}");
+                    let db = raw(h);
+                    db.execute_batch("PRAGMA ignore_check_constraints = 1")
+                        .unwrap();
+                    assert_eq!(db.execute(&sql, []).unwrap(), 1, "{case}");
                 };
                 set(&h, value);
                 let before = without_records(&h);
@@ -10827,7 +10832,15 @@ mod tests {
                     let unmarked = column == "swarm_id" && past == "reopened";
                     assert_eq!(served(&h), unmarked, "{case}");
                 }
-                set(&h, if column == "member" { who_has } else { BAD });
+                let epoch = session["epoch"].to_string();
+                set(
+                    &h,
+                    match column {
+                        "member" => who_has,
+                        "epoch" => &epoch,
+                        _ => BAD,
+                    },
+                );
                 let mut h = h.restart().unwrap();
                 assert!(served(&h), "{case}");
                 if !goes_on {
@@ -10835,7 +10848,6 @@ mod tests {
                     let r = end_n1(&mut h, end, "end-2");
                     assert!(r.contains("\"result\""), "{case}: {r}");
                 }
-                let epoch = &session["epoch"];
                 has(&h, &format!("session {who_has} {epoch} terminated"));
                 powerless(&mut h, who_has, &session, past == "reopened", &case);
             }
@@ -10882,6 +10894,59 @@ mod tests {
                 let all = left(&h);
                 let gone = all.iter().any(|r| r.starts_with("lineage n1 1 terminated"));
                 assert!(gone, "{end}: {all:#?}");
+            }
+        }
+
+        /// The first session of `dora` has ended and a second one is open, with an epoch that
+        /// cannot be read: then the first counts as her latest. A policy does not take her
+        /// out, because the second would act for her again when a later one names her. While
+        /// she has no open session, it does.
+        #[test]
+        fn a_configured_member_with_an_unreadable_epoch_is_not_removed() {
+            let served = |h: &H| h.service.is_served(&BAD.parse().unwrap());
+            let dora = json!({"member_id": "dora", "role_id": "boss", "provider": "codex"});
+            for epoch in [None, Some(0), Some(-1)] {
+                let case = format!("{epoch:?}");
+                let mut h = plain();
+                attach(&mut h, "attach-a");
+                let d = caller(&h, "driver");
+                let p = json!({"swarm_id": BAD, "session": who(5, 1), "reason": "exited",
+                    "operation_id": "exited"});
+                done(&mut h, &d, "session.end", &p);
+                let Some(epoch) = epoch else {
+                    let r = commit(&mut h, "out", "dora", None, &json!([]));
+                    assert!(r.contains("\"result\""), "{case}: {r}");
+                    assert!(served(&h));
+                    powerless(&mut h, "dora", &who(5, 1), false, &case);
+                    continue;
+                };
+                let plan = json!([{"action": "create", "member_id": "dora", "replay_key": "back",
+                    "launch_digest": digest("bb"), "prompt_digest": digest("cc")}]);
+                let r = commit(&mut h, "back", "dora", Some(dora.clone()), &plan);
+                assert!(r.contains("\"result\""), "{case}: {r}");
+                let second = bind(&mut h, "dora", "bind-dora");
+                let set = |h: &H, to: &str| {
+                    let sql = format!(
+                        "PRAGMA ignore_check_constraints = 1;
+                         UPDATE sessions SET epoch = {to} WHERE session_id = {}",
+                        second["session_id"].to_string().replace('"', "'")
+                    );
+                    raw(h).execute_batch(&sql).unwrap();
+                };
+                set(&h, &epoch.to_string());
+                let before = without_records(&h);
+                let r = commit(&mut h, "out", "dora", None, &json!([]));
+                assert!(r.contains("\"corrupt_store\""), "{case}: {r}");
+                same(&without_records(&h), &before, &case);
+                assert!(!served(&h), "{case}");
+                set(&h, &second["epoch"].to_string());
+                let mut h = h.restart().unwrap();
+                assert!(served(&h), "{case}");
+                let plan = json!([{"action": "archive", "member_id": "dora", "replay_key": "out-2",
+                    "expected_session": second}]);
+                let r = commit(&mut h, "out-2", "dora", None, &plan);
+                assert!(r.contains("\"result\""), "{case}: {r}");
+                powerless(&mut h, "dora", &second, false, &case);
             }
         }
 
