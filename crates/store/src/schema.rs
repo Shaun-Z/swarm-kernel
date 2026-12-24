@@ -932,12 +932,11 @@ pub(crate) use {is_member_id, names_in_rows};
 const V19: &str = concat!(
     r"
 -- MEMBER-ID (ADR 261222-212328): a member ID that a Swarm has used names the same member for
--- good. No statement deletes from this table. It is read without its index, which could lose
--- a row.
+-- good. No statement deletes from this table. It has no index: one that differs from its rows
+-- could hide a row from a read, or keep an insert from adding it.
 CREATE TABLE used_members (
     swarm_id TEXT NOT NULL,
-    member_id TEXT NOT NULL,
-    PRIMARY KEY (swarm_id, member_id)
+    member_id TEXT NOT NULL
 ) STRICT;
 -- Before the records of spawns whose member is gone are deleted below.
 INSERT INTO used_members ",

@@ -1,6 +1,6 @@
 //! The member IDs that a Swarm has used (SPEC §14.3): each names the same member for good.
 //! They are written with the policy or the lineage row that makes the member, and never
-//! deleted.
+//! deleted. Every write compares with the rows themselves; the table has no index.
 
 use rusqlite::{Connection, OptionalExtension, params};
 use swarm_kernel_core::ids::{MemberId, SwarmId};
@@ -17,7 +17,9 @@ pub(crate) fn record_in(
     member: &MemberId,
 ) -> Result<(), StoreError> {
     tx.execute(
-        "INSERT OR IGNORE INTO used_members (swarm_id, member_id) VALUES (?1, ?2)",
+        "INSERT INTO used_members (swarm_id, member_id)
+         SELECT ?1, ?2 EXCEPT
+         SELECT swarm_id, member_id FROM used_members NOT INDEXED WHERE swarm_id = ?1",
         params![swarm.to_string(), member.as_str()],
     )
     .map_err(|e| sql_err(&e))
@@ -31,9 +33,10 @@ pub(crate) fn record_policy_in(
     policy: &[u8],
 ) -> Result<(), StoreError> {
     tx.execute(
-        "INSERT OR IGNORE INTO used_members (swarm_id, member_id)
+        "INSERT INTO used_members (swarm_id, member_id)
          SELECT ?1, json_extract(m.value, '$.member_id')
-         FROM json_each(CAST(?2 AS TEXT), '$.members') AS m",
+         FROM json_each(CAST(?2 AS TEXT), '$.members') AS m EXCEPT
+         SELECT swarm_id, member_id FROM used_members NOT INDEXED WHERE swarm_id = ?1",
         params![swarm.to_string(), policy],
     )
     .map_err(|e| sql_err(&e))
@@ -156,7 +159,7 @@ impl SqliteStore {
         self.conn
             .execute(
                 concat!(
-                    "INSERT OR IGNORE INTO used_members SELECT * FROM (",
+                    "INSERT INTO used_members SELECT * FROM (",
                     names_in_rows!(),
                     " EXCEPT SELECT swarm_id, member_id FROM used_members NOT INDEXED)
                      WHERE swarm_id NOT IN (SELECT value FROM json_each(?1))"
