@@ -1,0 +1,780 @@
+//! MEMBER-ID (verifier): the record of used member IDs (SPEC §14.3, §15.11). An ID that a
+//! Swarm has used names the same member for good, so the record has to survive an upgrade, a
+//! failed write and damage, and a damaged one gives no ID away. SQLite only, no Paseo.
+
+#[cfg(test)]
+mod tests {
+    use rusqlite::Connection;
+    use serde_json::{Value, json};
+    use std::collections::BTreeSet;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use swarm_kernel_core::operator::{Grant, GrantId, GrantKind};
+    use swarm_kernel_core::traits::{Clock as _, NoFaults, WallMs};
+    use swarm_kernel_proto::canonical::request_digest_bytes;
+    use swarm_kernel_server::caller::ConnectionId;
+    use swarm_kernel_store::SqliteStore;
+    use swarm_kernel_testkit::harness::{Harness, SWARM};
+    use swarm_kernel_testkit::vectors::authority_harness;
+
+    const OP: &str = "op_0123456789ABCDEFGHJKMNPQRS";
+    const A: &str = "drv_0123456789ABCDEFGHJKMNPQRS";
+    const OTHER: &str = "swarm_1123456789ABCDEFGHJKMNPQRS";
+    const NOW: u64 = 1_700_000_000_000;
+    const V18: &str = include_str!("fixtures/ledger-v18-second-holder.sql");
+    const KID1: &str = "swarm_id = 'swarm_0123456789ABCDEFGHJKMNPQRS' AND member_id = 'kid'";
+
+    /// The error code and reason of a refused request.
+    type Refused = (String, String);
+
+    fn digest(byte: &str) -> String {
+        format!("sha256:{}", byte.repeat(32))
+    }
+
+    fn no(code: &str, reason: &str) -> Result<Value, Refused> {
+        Err((code.to_owned(), reason.to_owned()))
+    }
+
+    fn lead(swarm: &str) -> Value {
+        let n = usize::from(swarm == OTHER);
+        json!({"session_id": format!("sess_{n}123456789ABCDEFGHJKMNPQRS"), "epoch": 1})
+    }
+
+    struct World {
+        h: Harness<SqliteStore>,
+        n: u32,
+    }
+
+    impl World {
+        /// The ledger of schema 18 with `change`, before any kernel of today has opened it.
+        fn old(change: &str) -> Self {
+            let f = json!({
+                "clock": {"now_utc_ms": NOW},
+                "policy": {"format": 1, "orchestrator_member_id": "lead",
+                    "roles": [{"role_id": "boss", "grants": []}],
+                    "members": [{"member_id": "lead", "role_id": "boss", "provider": "p"}],
+                    "concurrency": {"per_provider": {"p": 1}, "expiry_minutes": 600}},
+                "authority": {SWARM: {"authority": "kernel", "native_mode": "off",
+                    "mode_revision": 1}},
+                "principals": {
+                    "operator": {"kind": "operator", "id": OP, "scopes": [SWARM]},
+                    "a": {"kind": "driver", "id": A, "scopes": [SWARM], "operator": OP,
+                        "capabilities": ["lifecycle"]}},
+                "passphrases": ["operator"]});
+            let w = Self {
+                h: authority_harness::<SqliteStore>(&f).unwrap(),
+                n: 0,
+            };
+            let db = w.db();
+            db.execute_batch("PRAGMA foreign_keys = OFF").unwrap();
+            for kind in ["trigger", "table"] {
+                let of = format!(
+                    "SELECT 'DROP {kind} \"' || name || '\"' FROM sqlite_schema
+                     WHERE type = '{kind}' AND name NOT LIKE 'sqlite%'"
+                );
+                for sql in w.rows(&of) {
+                    db.execute_batch(&sql).unwrap();
+                }
+            }
+            db.execute_batch(&format!(
+                "BEGIN; {V18} PRAGMA user_version = 18; COMMIT;
+                 PRAGMA ignore_check_constraints = ON; {change}"
+            ))
+            .unwrap_or_else(|e| panic!("{change}: {e}"));
+            w
+        }
+
+        /// The same after its upgrade and start, with the driver there.
+        fn new(change: &str) -> Self {
+            Self::old(change).restart()
+        }
+
+        fn restart(self) -> Self {
+            let h = self.h.restart().unwrap();
+            let mut w = Self { h, n: self.n };
+            for swarm in [SWARM, OTHER] {
+                if w.served(swarm) {
+                    let p = json!({"swarm_id": swarm, "worker_generation": 1,
+                        "binding_kinds": ["paseo"], "operation_id": w.op()});
+                    w.done("a", "driver.attach", &p);
+                }
+            }
+            w
+        }
+
+        fn served(&self, swarm: &str) -> bool {
+            self.h.service.is_served(&swarm.parse().unwrap())
+        }
+
+        fn dir(&self) -> PathBuf {
+            self.h.service.store().dir().unwrap().to_owned()
+        }
+
+        /// Opens the ledger as `serve` does and closes it again.
+        fn opened(&self) -> Result<(), String> {
+            SqliteStore::open_to_serve(&self.dir(), Arc::new(NoFaults))
+                .map(drop)
+                .map_err(|e| e.to_string())
+        }
+
+        fn db(&self) -> Connection {
+            let db = Connection::open(self.dir().join("ledger.sqlite3")).unwrap();
+            db.pragma_update(None, "synchronous", "OFF").unwrap();
+            db
+        }
+
+        /// Changes exactly one row, whatever the tables say of its values.
+        fn one(&self, sql: &str) {
+            let db = self.db();
+            let off = "PRAGMA ignore_check_constraints = ON; PRAGMA foreign_keys = OFF";
+            db.execute_batch(off).unwrap();
+            assert_eq!(db.execute(sql, []).unwrap(), 1, "{sql}");
+        }
+
+        fn rows(&self, sql: &str) -> Vec<String> {
+            let db = self.db();
+            let mut stmt = db.prepare(sql).unwrap();
+            let rows = stmt.query_map([], |r| r.get(0)).unwrap();
+            rows.map(|r| r.unwrap_or_else(|e| panic!("{sql}: {e}")))
+                .collect()
+        }
+
+        /// The used IDs of `swarm` in the record.
+        fn used(&self, swarm: &str) -> Vec<String> {
+            self.rows(&format!(
+                "SELECT member_id FROM used_members WHERE swarm_id = '{swarm}' ORDER BY 1"
+            ))
+        }
+
+        /// Every row of every table as text, but not the audit log and the grants.
+        fn dump(&self) -> Vec<String> {
+            let names = self.rows(
+                "SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite%'
+                 AND name NOT IN ('audit', 'grants', 'approval_grants', 'operator_grants')",
+            );
+            let mut out = Vec::new();
+            for t in names {
+                let columns = self.rows(&format!(
+                    "SELECT 'quote(\"' || name || '\")' FROM pragma_table_info('{t}')"
+                ));
+                let columns = columns.join(" || ' ' || ");
+                out.extend(self.rows(&format!("SELECT '{t} ' || {columns} FROM \"{t}\"")));
+            }
+            out
+        }
+
+        // -------------------------------------------------------------- requests
+
+        fn op(&mut self) -> String {
+            self.n = self.n.wrapping_add(1);
+            format!("op-{}", self.n)
+        }
+
+        fn call(&mut self, who: &str, method: &str, p: &Value) -> Result<Value, Refused> {
+            let on = ConnectionId(if who == "a" { 1 } else { 2 });
+            let c = self.h.caller(who).unwrap().on(on);
+            let r = self.h.call_at(&c, "0.4".parse().unwrap(), method, p);
+            if let Some(ok) = r.ok() {
+                return Ok(Value::Object(ok.clone()));
+            }
+            let raw: Value = serde_json::from_slice(&r.raw).unwrap();
+            let e = &raw["error"];
+            Err((
+                e["code"].as_str().unwrap_or_default().to_owned(),
+                e["data"]["reason"].as_str().unwrap_or_default().to_owned(),
+            ))
+        }
+
+        fn done(&mut self, who: &str, method: &str, p: &Value) -> Value {
+            let r = self.call(who, method, p);
+            r.unwrap_or_else(|e| panic!("{method} {p}: {e:?}"))
+        }
+
+        /// A request that the operator has approved.
+        fn gated(&mut self, method: &str, p: &Value) -> Result<Value, Refused> {
+            self.n = self.n.wrapping_add(1);
+            let mut id = [7; 32];
+            id[..4].copy_from_slice(&self.n.to_be_bytes());
+            let at = self.h.clock.wall();
+            let grant = Grant {
+                grant_id: GrantId::from_bytes(id),
+                principal: OP.parse().unwrap(),
+                node: self.h.node,
+                instance: self.h.service.config().kernel_instance.unwrap(),
+                kind: GrantKind::Operation,
+                method: method.to_owned(),
+                swarm: Some(p["swarm_id"].as_str().unwrap().parse().unwrap()),
+                operation_id: Some(p["operation_id"].as_str().unwrap().parse().unwrap()),
+                request_digest: Some(request_digest_bytes(method, p.as_object().unwrap()).unwrap()),
+                issued_at: at,
+                expires_at: WallMs(at.0.wrapping_add(300_000)),
+                consumed_at: None,
+            };
+            self.h.service.store_mut().seed_grant(&grant).unwrap();
+            self.call("operator", method, p)
+        }
+
+        /// The provider `q` is not in the spawn policy.
+        fn ask(&mut self, swarm: &str, name: &str, provider: &str) -> Value {
+            let op = self.op();
+            json!({"swarm_id": swarm, "operation_id": op, "parent": lead(swarm),
+                "member_id": name, "grants": [{"capability": "team.message", "scope": "*"}],
+                "request_digest": digest("aa"), "launch_digest": digest("bb"),
+                "prompt_digest": digest("cc"), "replay_key": op, "provider": provider})
+        }
+
+        fn spawn(&mut self, swarm: &str, name: &str) -> Result<Value, Refused> {
+            let p = self.ask(swarm, name, "p");
+            self.call("a", "member.spawn", &p)
+        }
+
+        /// Nobody gets the name, and the refusal changes nothing.
+        fn is_taken(&mut self, swarm: &str, name: &str) {
+            let before = self.dump();
+            assert_eq!(
+                self.spawn(swarm, name),
+                no("conflict", "member_exists"),
+                "{name}"
+            );
+            assert!(
+                self.dump() == before,
+                "{name}: a refused spawn changed something"
+            );
+        }
+
+        /// The policy with `change`.
+        fn commit(
+            &mut self,
+            swarm: &str,
+            change: impl FnOnce(&mut Value),
+        ) -> Result<Value, Refused> {
+            let now = self.done("operator", "policy.get", &json!({"swarm_id": swarm}));
+            let mut policy = now["policy"].clone();
+            change(&mut policy);
+            let p = json!({"swarm_id": swarm, "expected_revision": now["revision"],
+                "digest": digest("dd"), "policy": policy, "operation_id": self.op(), "plan": []});
+            self.gated("policy.commit", &p)
+        }
+
+        fn name(&mut self, swarm: &str, name: &str) -> Result<Value, Refused> {
+            self.commit(swarm, |p| named(p, name))
+        }
+
+        fn propose(&mut self, swarm: &str, name: &str) -> Value {
+            let r = self.commit(swarm, |p| {
+                p["spawn_policy"]["out_of_policy"] = json!("propose");
+            });
+            r.unwrap();
+            let p = self.ask(swarm, name, "q");
+            let r = self.done("a", "member.spawn", &p);
+            assert_eq!(r["outcome"], "pending", "{r}");
+            json!({"swarm_id": swarm, "proposal_id": r["proposal"]["proposal_id"],
+                "proposal_digest": r["proposal"]["proposal_digest"]})
+        }
+
+        fn approve(&mut self, proposal: &Value) -> Result<Value, Refused> {
+            let mut p = proposal.clone();
+            p["operation_id"] = json!(self.op());
+            self.gated("member.approve", &p)
+        }
+
+        fn end(&mut self, name: &str) {
+            let p = json!({"swarm_id": SWARM, "scope": "one", "actor": lead(SWARM),
+                "target_member_id": name, "operation_id": self.op()});
+            self.done("a", "member.terminate", &p);
+        }
+    }
+
+    fn named(policy: &mut Value, name: &str) {
+        let member = json!({"member_id": name, "role_id": "boss", "provider": "p"});
+        policy["members"].as_array_mut().unwrap().push(member);
+    }
+
+    // ------------------------------------------------------------ the upgrade
+
+    /// An older kernel gave a name to a second holder. Its ledger is sound after the upgrade:
+    /// both holders are there, the later one works and can be ended, and nobody gets the name a
+    /// third time but by the operator.
+    #[test]
+    fn a_second_holder_of_an_older_kernel_is_sound() {
+        let mut w = World::old("");
+        let holders = "SELECT quote(swarm_id) || quote(member_id) || quote(generation) ||
+             quote(parent_member_id) || quote(state) || quote(admitted_at) || quote(terminated_at)
+             || quote(terminated_reason) FROM lineage ORDER BY 1";
+        let sessions = "SELECT quote(session_id) || quote(member) || quote(epoch) ||
+             quote(ended_at) || quote(end_reason) FROM sessions ORDER BY 1";
+        let before = (w.rows(holders), w.rows(sessions));
+        assert_eq!(before.0.len(), 4);
+        w = w.restart();
+        assert!(w.served(SWARM) && w.served(OTHER));
+        assert_eq!((w.rows(holders), w.rows(sessions)), before);
+        assert_eq!(w.used(SWARM), ["bob", "kid", "late", "lead"]);
+        assert_eq!(w.used(OTHER), ["bob", "lead"]);
+        for name in ["kid", "late"] {
+            w.is_taken(SWARM, name);
+        }
+        // Another Swarm has never had the name.
+        assert_eq!(w.spawn(OTHER, "kid").unwrap()["outcome"], "admitted");
+        // The second holders work: one binds, and only the current session of the other sends.
+        let r = w.done("a", "driver.intents", &json!({"swarm_id": SWARM}));
+        let all = r["intents"].as_array().unwrap();
+        let of = |i: &&Value| i["kind"] == "create" && i["member_id"] == "late";
+        let create = all.iter().find(of).unwrap()["intent_id"].clone();
+        let p = json!({"swarm_id": SWARM, "operation_id": w.op(), "member_id": "late",
+            "intent_id": create, "binding": {"kind": "paseo", "agent_id": "agent-late"}});
+        w.done("a", "session.bind", &p);
+        for (n, sends) in [(1, false), (2, true)] {
+            let sql =
+                format!("SELECT session_id FROM sessions WHERE member = 'kid' AND epoch = {n}");
+            let from = json!({"session_id": w.rows(&sql)[0], "epoch": n});
+            let p = json!({"swarm_id": SWARM, "from": from, "to": "lead", "thread_id": "t",
+                "summary": "s", "body": "b", "idempotency_key": format!("k{n}")});
+            assert_eq!(w.call("a", "message.send", &p).is_ok(), sends, "epoch {n}");
+        }
+        for name in ["kid", "late"] {
+            w.end(name);
+            w.is_taken(SWARM, name);
+        }
+        w = w.restart();
+        assert!(w.served(SWARM) && w.served(OTHER));
+        for name in ["kid", "late"] {
+            w.is_taken(SWARM, name);
+            w.name(SWARM, name).unwrap();
+            w.is_taken(SWARM, name);
+        }
+    }
+
+    /// A row of `table` copied from one that is over, with other values in some columns.
+    fn copied(table: &str, from: &str, with: &[(&str, &str)]) -> String {
+        let w = World::old("");
+        let names = w.rows(&format!("SELECT name FROM pragma_table_info('{table}')"));
+        let all: Vec<&str> = names
+            .iter()
+            .map(|n| {
+                with.iter()
+                    .find(|(c, _)| c == n)
+                    .map_or(n.as_str(), |w| w.1)
+            })
+            .collect();
+        let sql = format!(
+            "INSERT INTO {table} SELECT {} FROM {table} WHERE {from};",
+            all.join(", ")
+        );
+        w.one(&sql);
+        sql
+    }
+
+    /// The rows in which only one place names `solo`, and nobody of them is a member.
+    fn alone() -> Vec<(&'static str, String)> {
+        let first = format!("{KID1} AND generation = 1");
+        let over = "sender = 'kid' AND state = 'expired'";
+        let mail = |with: &[(&str, &str)]| {
+            let mut all = vec![
+                ("delivery_id", "'dlv_7123456789ABCDEFGHJKMNPQRS'"),
+                ("seq", "77"),
+                ("admission_order", "77"),
+            ];
+            all.extend(with);
+            let of = "delivery_id = (SELECT delivery_id FROM deliveries WHERE sender = 'kid'
+                AND state = 'expired')";
+            copied("messages", of, &all[..2])
+                + &copied("deliveries", over, &all)
+                + "UPDATE seqs SET last = 77; UPDATE counters SET value = 77 WHERE name = 'admission_order';"
+        };
+        let lane = |recipient: &str, sender: &str| {
+            format!(
+                "INSERT OR REPLACE INTO counters VALUES ('lease_order', 1);
+                 INSERT INTO lanes VALUES ('{SWARM}', '{recipient}', '{sender}', 1);"
+            )
+        };
+        vec![
+            (
+                "lineage",
+                copied("lineage", &first, &[("member_id", "'solo'")]),
+            ),
+            (
+                "lineage parent",
+                copied(
+                    "lineage",
+                    &first,
+                    &[("member_id", "'solo2'"), ("parent_member_id", "'solo'")],
+                ),
+            ),
+            (
+                "proposal parent",
+                copied(
+                    "proposals",
+                    "member_id = 'gone'",
+                    &[
+                        ("proposal_id", "'prop_7123456789ABCDEFGHJKMNPQRS'"),
+                        ("parent_member_id", "'solo'"),
+                    ],
+                ),
+            ),
+            (
+                "spawn_history",
+                format!("INSERT INTO spawn_history VALUES ('{SWARM}', 'solo', {NOW});"),
+            ),
+            (
+                "intents",
+                copied(
+                    "intents",
+                    "kind = 'create' AND member_id = 'kid' AND generation = 1",
+                    &[
+                        ("intent_id", "'int_7123456789ABCDEFGHJKMNPQRS'"),
+                        ("seq", "77"),
+                        ("member_id", "'solo'"),
+                        ("replay_key", "'solo'"),
+                    ],
+                ),
+            ),
+            (
+                "sessions",
+                copied(
+                    "sessions",
+                    "member = 'kid' AND epoch = 1",
+                    &[
+                        ("session_id", "'sess_7123456789ABCDEFGHJKMNPQRS'"),
+                        ("member", "'solo'"),
+                    ],
+                ),
+            ),
+            ("sender", mail(&[("sender", "'solo'")])),
+            ("recipient", mail(&[("recipient", "'solo'")])),
+            ("lane sender", lane("bob", "solo")),
+            ("lane recipient", lane("solo", "bob")),
+        ]
+    }
+
+    /// Each place that can still name a member is enough for the upgrade, also a record of a
+    /// spawn that the upgrade deletes. A name that was only proposed is free.
+    #[test]
+    fn each_place_alone_tells_the_upgrade_of_a_member() {
+        for (place, change) in alone() {
+            let mut w = World::new(&change);
+            assert!(w.served(SWARM) && w.served(OTHER), "{place}");
+            let used = w.used(SWARM);
+            assert!(used.contains(&"solo".to_owned()), "{place}: {used:?}");
+            assert_eq!(
+                used.len(),
+                if place == "lineage parent" { 6 } else { 5 },
+                "{place}: {used:?}"
+            );
+            assert_eq!(w.used(OTHER), ["bob", "lead"], "{place}");
+            w.is_taken(SWARM, "solo");
+            // This one was only proposed.
+            w.spawn(SWARM, "gone").unwrap();
+            w.spawn(OTHER, "solo").unwrap();
+            w.name(SWARM, "solo").unwrap();
+        }
+    }
+
+    /// The columns that name somebody else in a row where something still waits.
+    fn waiting() -> [(&'static str, &'static str, String); 5] {
+        let open = "state = 'queued' AND sender = 'lead'";
+        [
+            (
+                "deliveries",
+                "sender",
+                format!("UPDATE deliveries SET sender = $ WHERE {open}"),
+            ),
+            (
+                "deliveries",
+                "recipient",
+                format!("UPDATE deliveries SET recipient = $ WHERE {open}"),
+            ),
+            (
+                "lineage",
+                "parent_member_id",
+                format!("UPDATE lineage SET parent_member_id = $ WHERE {KID1} AND generation = 2"),
+            ),
+            (
+                "lineage",
+                "parent_member_id",
+                "UPDATE lineage SET parent_member_id = $ WHERE member_id = 'late'
+                     AND state = 'admitted'"
+                    .to_owned(),
+            ),
+            (
+                "proposals",
+                "parent_member_id",
+                "UPDATE proposals SET parent_member_id = $ WHERE state = 'pending'".to_owned(),
+            ),
+        ]
+    }
+
+    /// The upgrade could not collect a name that it cannot read, and after its repair that name
+    /// would look like one that nobody ever had. So a ledger where something waits for such a
+    /// name is not upgraded: nothing changes, the refusal says which row it is, and after the
+    /// repair the upgrade goes through.
+    #[test]
+    fn no_upgrade_beside_an_unreadable_name_in_a_waiting_row() {
+        for (table, column, change) in waiting() {
+            for value in ["''", "'a b'", "'é'", "'-x'"] {
+                let case = format!("{table}.{column} = {value}");
+                let w = World::old("");
+                let of = change.split_once(" WHERE ").unwrap().1;
+                let was = &w.rows(&format!("SELECT {column} FROM {table} WHERE {of}"))[0];
+                let row = &w.rows(&format!("SELECT rowid || '' FROM {table} WHERE {of}"))[0];
+                w.one(&change.replace('$', value));
+                let before = w.dump();
+                let e = w.opened().unwrap_err();
+                for part in [table, SWARM, &format!("rowid {row},"), "version 18"] {
+                    assert!(e.contains(part), "{case}: {part} is not in {e:?}");
+                }
+                assert!(w.dump() == before, "{case}: the refusal changed the ledger");
+                assert_eq!(
+                    w.rows("SELECT user_version || '' FROM pragma_user_version"),
+                    ["18"],
+                    "{case}"
+                );
+                w.one(&format!(
+                    "UPDATE {table} SET {column} = '{was}' WHERE rowid = {row}"
+                ));
+                let w = w.restart();
+                assert!(w.served(SWARM) && w.served(OTHER), "{case}");
+                assert_eq!(w.used(SWARM), ["bob", "kid", "late", "lead"], "{case}");
+            }
+        }
+    }
+
+    /// An unreadable name in a row that is over stops no upgrade. The start after its repair
+    /// records it, before the first request.
+    #[test]
+    fn an_unreadable_name_that_is_over_is_recorded_after_its_repair() {
+        for (place, change) in alone() {
+            // Nobody repairs a record that the upgrade deletes.
+            if place == "spawn_history" || place == "lineage parent" {
+                continue;
+            }
+            for value in ["''", "'a b'"] {
+                let case = format!("{place} {value}");
+                let (table, column) = match place {
+                    "lineage" | "intents" => (place, "member_id"),
+                    "proposal parent" => ("proposals", "parent_member_id"),
+                    "sessions" => (place, "member"),
+                    "sender" | "recipient" => ("deliveries", place),
+                    _ => ("lanes", place.split_once(' ').unwrap().1),
+                };
+                let w = World::old(&change);
+                w.one(&format!(
+                    "UPDATE {table} SET {column} = {value} WHERE {column} = 'solo'"
+                ));
+                w.opened().unwrap_or_else(|e| panic!("{case}: {e}"));
+                assert_eq!(w.used(SWARM), ["bob", "kid", "late", "lead"], "{case}");
+                w.one(&format!(
+                    "UPDATE {table} SET {column} = 'solo' WHERE {column} = {value}"
+                ));
+                let mut w = w.restart();
+                assert!(w.served(SWARM), "{case}");
+                w.is_taken(SWARM, "solo");
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ every start
+
+    /// A start compares before it records: a name that nobody ever had, in a row where
+    /// something waits, marks the Swarm and does not become a used one by that. In a row that
+    /// is over it only counts as used.
+    #[test]
+    fn a_start_compares_before_it_records() {
+        for (table, column, change) in waiting() {
+            let case = format!("{table}.{column}");
+            let w = World::new("");
+            assert!(w.served(SWARM), "{case}");
+            w.one(&change.replace('$', "'ghost'"));
+            for _ in 0..2 {
+                w.opened().unwrap();
+                assert_eq!(w.used(SWARM), ["bob", "kid", "late", "lead"], "{case}");
+            }
+            let mut w = w.restart();
+            assert!(!w.served(SWARM) && w.served(OTHER), "{case}");
+            w.spawn(OTHER, "ghost").unwrap();
+        }
+        let sql = "UPDATE deliveries SET sender = 'ghost'
+             WHERE sender = 'kid' AND state = 'expired'";
+        let w = World::new("");
+        w.one(sql);
+        let mut w = w.restart();
+        assert!(w.served(SWARM));
+        w.is_taken(SWARM, "ghost");
+    }
+
+    /// A lost record comes back with the next start while another row names the member. Where
+    /// something waits for that member, the Swarm is marked. A start of a sound ledger writes
+    /// nothing.
+    #[test]
+    fn a_lost_record_comes_back_with_a_start() {
+        for (name, served) in [("late", true), ("bob", false), ("kid", false)] {
+            let w = World::new("");
+            w.opened().unwrap();
+            let before = w.dump();
+            w.opened().unwrap();
+            assert!(w.dump() == before, "a second start changed something");
+            w.one(&format!(
+                "DELETE FROM used_members WHERE swarm_id = '{SWARM}' AND member_id = '{name}'"
+            ));
+            let mut w = w.restart();
+            assert_eq!(w.served(SWARM), served, "{name}");
+            assert!(w.served(OTHER), "{name}");
+            if served {
+                w.is_taken(SWARM, name);
+            } else {
+                assert_eq!(w.spawn(SWARM, name), no("corrupt_store", ""), "{name}");
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ a damaged record
+
+    const RECORD: &str = "swarm_id = 'swarm_0123456789ABCDEFGHJKMNPQRS' AND member_id = 'kid'";
+
+    /// A record that cannot be read may be the one of any ID. Nobody new gets in, whether the
+    /// ID was used or not, and the operator adds nobody. What adds nobody goes on.
+    #[test]
+    fn nobody_gets_in_beside_an_unreadable_record() {
+        let mut wrong = Vec::new();
+        for value in ["''", "'a b'", "'é'"] {
+            let bad = format!("UPDATE used_members SET member_id = {value} WHERE {RECORD}");
+            for how in [
+                "used",
+                "fresh",
+                "approve",
+                "name used",
+                "name fresh",
+                "nobody",
+                "start",
+            ] {
+                let case = format!("{value} {how}");
+                let mut w = World::new("");
+                w.end("kid");
+                let proposal = w.propose(SWARM, "asked");
+                w.one(&bad);
+                let before = w.dump();
+                let r = match how {
+                    "used" => w.spawn(SWARM, "kid"),
+                    "fresh" => w.spawn(SWARM, "new"),
+                    "approve" => w.approve(&proposal),
+                    "name used" => w.name(SWARM, "kid"),
+                    "name fresh" => w.name(SWARM, "new"),
+                    "nobody" => w.commit(SWARM, |p| p["concurrency"]["expiry_minutes"] = json!(5)),
+                    _ => no("corrupt_store", ""),
+                };
+                if how == "nobody" {
+                    assert!(r.is_ok(), "{case}: {r:?}");
+                } else {
+                    if r != no("corrupt_store", "") {
+                        wrong.push(format!("{case}: {r:?}"));
+                        continue;
+                    }
+                    assert!(w.dump() == before, "{case}: the refusal changed something");
+                    assert_eq!(w.served(SWARM), how == "start", "{case}");
+                }
+                assert!(w.served(OTHER), "{case}");
+                w.spawn(OTHER, "new").unwrap();
+                w = w.restart();
+                assert!(!w.served(SWARM) && w.served(OTHER), "{case}: after a start");
+                w.one(&format!(
+                    "UPDATE used_members SET member_id = 'kid' WHERE member_id = {value}"
+                ));
+                w = w.restart();
+                assert!(w.served(SWARM), "{case}: after the repair");
+                w.is_taken(SWARM, "kid");
+                w.approve(&proposal).unwrap();
+                w.name(SWARM, "kid").unwrap();
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// A record that names no Swarm may be of every one. The ID that it carries is refused in
+    /// each, and no Swarm is marked for that; everybody else goes on. A start refuses the
+    /// ledger.
+    #[test]
+    fn a_record_without_a_swarm_refuses_its_name_everywhere() {
+        for value in ["''", "'x'", "'swarm_7123456789ABCDEFGHJKMNPQRS'"] {
+            let mut w = World::new("");
+            w.end("kid");
+            let proposals = [SWARM, OTHER].map(|s| w.propose(s, "asked"));
+            w.one(&format!(
+                "UPDATE used_members SET swarm_id = {value} WHERE {RECORD}"
+            ));
+            for swarm in [SWARM, OTHER] {
+                let before = w.dump();
+                assert_eq!(w.spawn(swarm, "kid"), no("corrupt_store", ""), "{value}");
+                assert_eq!(w.name(swarm, "kid"), no("corrupt_store", ""), "{value}");
+                assert!(w.dump() == before, "{value}: a refusal changed something");
+                assert!(w.served(SWARM) && w.served(OTHER), "{value}");
+            }
+            for (swarm, proposal) in [SWARM, OTHER].into_iter().zip(&proposals) {
+                w.spawn(swarm, "new").unwrap();
+                w.name(swarm, "newer").unwrap();
+                w.approve(proposal).unwrap();
+            }
+            assert!(w.opened().is_err(), "{value}");
+            w.one(&format!(
+                "UPDATE used_members SET swarm_id = '{SWARM}' WHERE swarm_id = {value}"
+            ));
+            w = w.restart();
+            assert!(w.served(SWARM) && w.served(OTHER), "{value}");
+            w.is_taken(SWARM, "kid");
+            w.spawn(OTHER, "kid").unwrap();
+        }
+    }
+
+    // ------------------------------------------------------------ one transaction
+
+    /// Wherever the write fails that makes a member, there is neither the member nor its
+    /// record, and the same request goes through afterwards.
+    #[test]
+    fn a_member_and_its_record_are_written_together() {
+        let mut failed = 0_usize;
+        for how in ["spawn", "approve", "name"] {
+            let tables = World::new("").rows(
+                "SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite%'",
+            );
+            let mut stopped = BTreeSet::new();
+            for table in tables {
+                for act in ["INSERT", "UPDATE"] {
+                    let case = format!("{how}: {act} {table}");
+                    let mut w = World::new("");
+                    let proposal = w.propose(SWARM, "asked");
+                    let name = if how == "approve" { "asked" } else { "new" };
+                    let mut p = w.ask(SWARM, name, "p");
+                    p["operation_id"] = json!("same");
+                    let run = |w: &mut World| match how {
+                        "spawn" => w.call("a", "member.spawn", &p),
+                        "approve" => w.approve(&proposal),
+                        _ => w.name(SWARM, name),
+                    };
+                    let trigger = format!(
+                        "CREATE TRIGGER fails BEFORE {act} ON {table}
+                         BEGIN SELECT RAISE(ABORT, 'fails'); END"
+                    );
+                    w.db().execute_batch(&trigger).unwrap();
+                    let before = w.dump();
+                    // The approval itself is a row too.
+                    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&mut w)));
+                    w.db().execute_batch("DROP TRIGGER fails").unwrap();
+                    if !matches!(r, Ok(Ok(_))) {
+                        failed = failed.wrapping_add(1);
+                        stopped.insert(table.clone());
+                        assert!(w.dump() == before, "{case}: half of it was written");
+                        assert!(!w.used(SWARM).contains(&name.to_owned()), "{case}");
+                        w = w.restart();
+                        assert!(w.served(SWARM), "{case}");
+                        run(&mut w).unwrap_or_else(|e| panic!("{case}: afterwards {e:?}"));
+                    }
+                    assert!(
+                        w.used(SWARM).contains(&name.to_owned()),
+                        "{case}: no record"
+                    );
+                }
+            }
+            assert!(stopped.contains("used_members"), "{how}: {stopped:?}");
+            assert!(stopped.len() >= 4, "{how}: {stopped:?}");
+        }
+        assert!(failed > 12, "{failed}");
+    }
+}

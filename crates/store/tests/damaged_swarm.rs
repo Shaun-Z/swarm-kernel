@@ -192,6 +192,7 @@ mod tests {
             "seqs",
             "shadow_windows",
             "shadow_attempts",
+            "used_members",
         ] {
             copy(&db, table);
         }
@@ -8747,7 +8748,9 @@ mod tests {
     /// on sound ledgers. A later holder that never bound has no session, so its end touches
     /// none and archives none: the agent may be somebody else's by now.
     mod handed_back {
-        use super::gains::{begin_switch, caller, done, number, plain, spawned, who};
+        use super::gains::{
+            begin_switch, caller, done, number, plain, spawned_as_by_an_older_kernel, who,
+        };
         use super::*;
         use std::collections::{BTreeMap, BTreeSet};
         use swarm_kernel_server::OfflineRequest;
@@ -8765,7 +8768,7 @@ mod tests {
                 "member_id": name, "grants": [], "request_digest": digest("aa"),
                 "launch_digest": digest("bb"), "prompt_digest": digest("cc"),
                 "replay_key": operation, "provider": "codex"});
-            spawned(h, &d, &p);
+            spawned_as_by_an_older_kernel(h, &d, &p);
         }
 
         fn intents(h: &mut H) -> Vec<Value> {
@@ -10090,7 +10093,7 @@ mod tests {
     /// §15.11 "After the repair"). Each case runs twice, on a sound ledger and beside damage
     /// that is repaired before the next start, and the two must agree afterwards.
     mod left_over {
-        use super::gains::{caller, done, number, plain, spawned, who};
+        use super::gains::{caller, done, number, plain, spawned_as_by_an_older_kernel, who};
         use super::handed_back::{attach, spawn};
         use super::*;
         use swarm_kernel_store::points;
@@ -11766,7 +11769,7 @@ mod tests {
                             {"capability": "swarm.spawn"}],
                         "launch_digest": digest("bb"), "prompt_digest": digest("cc"),
                         "replay_key": operation, "provider": "codex"});
-                    spawned(&mut self.h, &d, &p);
+                    spawned_as_by_an_older_kernel(&mut self.h, &d, &p);
                 }
 
                 fn bind(&mut self) {
@@ -12633,21 +12636,33 @@ mod tests {
             v["result"].clone()
         }
 
+        /// Imitates the ledger of a kernel before schema 19, which kept no record of used IDs,
+        /// so that the next spawn can give `name` to a second holder as that kernel did.
+        pub(super) fn unknown_as_to_an_older_kernel(h: &H, name: &str) {
+            let sql = "DELETE FROM used_members WHERE swarm_id = ?1 AND member_id = ?2";
+            assert_eq!(raw(h).execute(sql, [BAD, name]).unwrap(), 1, "{name}");
+        }
+
+        pub(super) fn is_used(h: &H, name: &str) -> bool {
+            let sql = "SELECT EXISTS (SELECT 1 FROM used_members
+                 WHERE swarm_id = ?1 AND member_id = ?2)";
+            raw(h).query_row(sql, [BAD, name], |r| r.get(0)).unwrap()
+        }
+
         /// Spawns the member of `p`. The name of an earlier one is refused, because it names the
         /// same member for good (MEMBER-ID). Only the ledger of an older kernel has it a second
-        /// time, so this makes one.
-        pub(super) fn spawned(h: &mut H, d: &Caller, p: &Value) {
+        /// time, so this makes one. The name is recorded again, as after the upgrade of such a
+        /// ledger.
+        pub(super) fn spawned_as_by_an_older_kernel(h: &mut H, d: &Caller, p: &Value) {
             let name = p["member_id"].as_str().unwrap();
-            let of = "WHERE swarm_id = ?1 AND member_id = ?2";
-            let sql = format!("SELECT EXISTS (SELECT 1 FROM used_members {of})");
-            if raw(h).query_row(&sql, [BAD, name], |r| r.get(0)).unwrap() {
+            if is_used(h, name) {
                 let (e, ..) = answer(h, d, "member.spawn", p);
                 assert!(e.contains("\"member_exists\""), "{e}");
-                let sql = format!("DELETE FROM used_members {of}");
-                assert_eq!(raw(h).execute(&sql, [BAD, name]).unwrap(), 1);
+                unknown_as_to_an_older_kernel(h, name);
             }
             let r = done(h, d, "member.spawn", p);
             assert_eq!(r["outcome"], "admitted", "{r}");
+            assert!(is_used(h, name), "{name} is not recorded again");
         }
 
         pub(super) fn who(n: usize, epoch: u64) -> Value {
@@ -15003,7 +15018,8 @@ mod tests {
     /// closely it compares states, times, authority and messages (verifier #644).
     mod odd_but_sound {
         use super::gains::{
-            begin_switch, caller, deliver, done, draining, returned, spawned, who, world,
+            begin_switch, caller, deliver, done, draining, returned, spawned_as_by_an_older_kernel,
+            who, world,
         };
         use super::*;
         use swarm_kernel_server::OfflineRequest;
@@ -15409,7 +15425,7 @@ mod tests {
                     "request_digest": digest("aa"), "launch_digest": digest("bb"),
                     "prompt_digest": digest("cc"), "replay_key": format!("rk-{operation}"),
                     "provider": "codex"});
-                spawned(h, &d, &p);
+                spawned_as_by_an_older_kernel(h, &d, &p);
             }
 
             fn intents(h: &mut H) -> Vec<Value> {
@@ -17342,9 +17358,7 @@ mod tests {
             assert!(String::from_utf8_lossy(&r.raw).contains("\"member_exists\""));
             assert_eq!(live(&h), before);
             // Not refused for its name, in the ledger of an older kernel.
-            let sql =
-                format!("DELETE FROM used_members WHERE member_id = 'gen' AND swarm_id = '{BAD}'");
-            assert_eq!(raw(&h).execute(&sql, []).unwrap(), 1);
+            super::gains::unknown_as_to_an_older_kernel(&h, "gen");
             let r = call(&mut h, "driver", "member.spawn", &p);
             assert_eq!(r.code(), Some("corrupt_store"));
             assert_eq!(live(&h), before);
@@ -18590,7 +18604,7 @@ mod tests {
 
         /// A second request after the first, both before the repair: the name of a member that
         /// has ended goes to somebody else, who may bind before the repair (D4 of #813).
-        const THEN: [&str; 29] = [
+        const THEN: [&str; 33] = [
             "one top, name top",
             "one top, name top bound",
             "one top, spawn top",
@@ -18620,6 +18634,12 @@ mod tests {
             "end top, one top",
             "end dora, drop dora",
             "detach, create bob bound",
+            // A live child that the policy adopts: also one whose parent has just gone, and one
+            // that has not bound yet.
+            "one runs, name top",
+            "one runs, name waits",
+            "end top, name top",
+            "end again, swap top",
         ];
 
         /// The operator's policy without `out` and with `add`, and `plan`.
@@ -18672,7 +18692,23 @@ mod tests {
             let create = json!([{"action": "create", "member_id": name, "launch_digest": digest("bb"),
                 "prompt_digest": digest("cc"), "replay_key": "then"}]);
             let done = match how {
-                "name" => commit(h, "then", "", Some(name), &create),
+                // A live child keeps its session or its `create`.
+                "name" => {
+                    let sql = "SELECT EXISTS (SELECT 1 FROM sessions WHERE swarm_id = ?1
+                             AND member = ?2 AND ended_at IS NULL AND replaced_at IS NULL)
+                         OR EXISTS (SELECT 1 FROM intents WHERE swarm_id = ?1 AND member_id = ?2
+                             AND kind = 'create'
+                             AND state IN ('pending', 'dispatching', 'uncertain'))";
+                    let has: bool = raw(h).query_row(sql, [BAD, name], |r| r.get(0)).unwrap();
+                    let plan = if has { json!([]) } else { create };
+                    commit(h, "then", "", Some(name), &plan)
+                }
+                // It takes the place of its parent in one commit.
+                "swap" => {
+                    let archive = json!([{"action": "archive", "member_id": "lead",
+                        "replay_key": "then", "expected_session": who(1, 1)}]);
+                    commit(h, "then", "lead", Some(name), &archive)
+                }
                 "create" => commit(h, "then", "", None, &create),
                 "spawn" => {
                     let mut last = Err(String::new());
@@ -18683,7 +18719,8 @@ mod tests {
                             "launch_digest": digest("bb"), "prompt_digest": digest("cc"),
                             "replay_key": "then", "provider": "codex"});
                         last = answered(&call(h, "driver", "member.spawn", &p));
-                        if last.is_ok() {
+                        let taken = |e: &String| e.contains("\"member_exists\"");
+                        if last.is_ok() || last.as_ref().is_err_and(taken) {
                             break;
                         }
                     }
@@ -19210,10 +19247,28 @@ mod tests {
                 }
             }
             let first = take(&mut h, one, &open);
+            // The end itself may have met the damage and marked the Swarm.
+            let served = h.service.is_served(&BAD.parse().unwrap());
             // The second one follows only an end that went on.
             let second = two
                 .filter(|_| first.is_ok())
                 .map(|s| then(&mut h, s, &open));
+            // A name is refused only where a start would not serve the Swarm (Lead #899).
+            let no = |r: &Result<Value, String>| {
+                r.as_ref().is_err_and(|e| e.contains("\"corrupt_store\""))
+            };
+            if names_again(what) && served && second.as_ref().is_some_and(no) {
+                let mut twin = under_way();
+                let open = known(&twin);
+                damage.put(&twin);
+                take(&mut twin, one, &open)?;
+                if twin
+                    .restart()
+                    .is_ok_and(|h| h.service.is_served(&BAD.parse().unwrap()))
+                {
+                    return Err(format!("{case}: refused, and a start finds nothing"));
+                }
+            }
             if let Err(e) = raw(&h).execute(&repair, []) {
                 // The new session took the epoch of the hidden one (S3 of #813).
                 if e.to_string()
@@ -19503,7 +19558,6 @@ mod tests {
                     }
                 }
             }
-            cases.retain(|(what, d, _)| !names_again(what) || d.table == "sessions");
             assert!(
                 std::env::var("VERIFIER_WHAT").is_ok() || cases.len() > 38_000,
                 "{}",
@@ -19522,6 +19576,16 @@ mod tests {
                 .iter()
                 .map(|w| (*w, [0, 1, 2].map(|late| sound(w, late))))
                 .collect();
+            // Nothing is in the operator's way in a sound Swarm, and no agent gets a used name.
+            for (what, after) in &sound {
+                let right = match parts(what).1 {
+                    Some(s) if s.starts_with("name ") || s.starts_with("swap ") => "ok",
+                    Some(s) if s.starts_with("spawn ") => "\"conflict\" \"member_exists\"",
+                    _ => continue,
+                };
+                let got = after.each_ref().map(|a| a.then.as_str());
+                assert_eq!(got, [right; 3], "{what}");
+            }
             let failed = sweep(cases, |(what, damage, marked)| {
                 repaired(what, damage, *marked, &sound[what])
             });
@@ -19552,13 +19616,14 @@ mod tests {
             }
         }
 
-        /// Whether the second request gives the name of a member that has ended to somebody
-        /// else. What else than a session the first holder left is hidden by that until part B
-        /// of H1-REREAD-FIX refuses such a request beside damage (Lead #820).
+        /// Whether the second request gives the name of a member that has ended, or of a live
+        /// child that the policy adopts.
         fn names_again(what: &str) -> bool {
-            parts(what)
-                .1
-                .is_some_and(|s| s.starts_with("name ") || s.starts_with("spawn "))
+            parts(what).1.is_some_and(|s| {
+                ["name ", "spawn ", "swap "]
+                    .iter()
+                    .any(|h| s.starts_with(h))
+            })
         }
 
         /// A message that may have arrived is hidden from the end of its recipient's session,
@@ -19670,7 +19735,7 @@ mod tests {
                     cases.push((what, named("sessions", column, value, &of), false));
                 }
             }
-            assert_eq!(cases.len(), 80);
+            assert_eq!(cases.len(), 92);
             settled(&cases);
         }
 

@@ -82,6 +82,11 @@ mod tests {
     }
 
     fn kit_of<S: FixtureStore>(fixture: &Value) -> Kit<S> {
+        kit_by(fixture, DRV_B)
+    }
+
+    /// With credential 4 (lead) issued by `fourth`.
+    fn kit_by<S: FixtureStore>(fixture: &Value, fourth: &str) -> Kit<S> {
         let mut k = Kit {
             h: authority_harness::<S>(fixture).unwrap(),
             grants: 0x80,
@@ -94,7 +99,7 @@ mod tests {
             (1, "alice", ALICE, DRV_A, SWARM),
             (2, "kid", KID, DRV_A, SWARM),
             (3, "alice", ALICE, OP, SWARM),
-            (4, "lead", LEAD, DRV_B, SWARM),
+            (4, "lead", LEAD, fourth, SWARM),
             (5, "carol", CAROL, DRV_A, SWARM2),
         ] {
             let issued_by = if by == OP {
@@ -409,7 +414,7 @@ mod tests {
         f["intents"] = json!([{"intent_id": "int_1123456789ABCDEFGHJKMNPQRS",
             "kind": "archive", "member_id": "alice", "origin": "apply", "replay_key": "rk-a",
             "expected_session": {"session_id": ALICE, "epoch": 1}, "exempt": true,
-            "binding": {"kind": "paseo", "agent_id": "fixture-agent"}}]);
+            "binding": {"kind": "paseo", "agent_id": "fixture-agent-alice"}}]);
         let mut k = kit_of::<S>(&f);
         k.attach();
         k.archive_done(by_evidence);
@@ -430,7 +435,9 @@ mod tests {
 
     /// A removed member that comes back under its ID starts without the credential.
     fn added_again<S: FixtureStore>() {
-        let mut k = kit::<S>();
+        // Credential 4 comes from the driver of its session here. No kernel lets another one
+        // issue it, and beside such a row a used name is not given again (MEMBER-ID).
+        let mut k = kit_by::<S>(&fixture(), DRV_A);
         k.attach();
         remove_alice(&mut k).unwrap();
         k.archive_done(false);
