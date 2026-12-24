@@ -626,6 +626,91 @@ mod tests {
         }
     }
 
+    /// Runs `sql` on the used IDs as damage in the file does it: an index of the table keeps
+    /// what it had. `PRAGMA quick_check` does not see that.
+    fn behind_the_index(w: &World, sql: &str) {
+        let step = |change: &str| {
+            let db = w.db();
+            db.execute_batch("PRAGMA writable_schema = ON").unwrap();
+            let version: i64 = db
+                .query_row("PRAGMA schema_version", [], |r| r.get(0))
+                .unwrap();
+            let next = version.saturating_add(1);
+            db.execute_batch(&format!("{change}; PRAGMA schema_version = {next}"))
+                .unwrap();
+        };
+        let of = "FROM sqlite_schema WHERE tbl_name = 'used_members' AND type =";
+        let table = w.rows(&format!("SELECT quote(sql) {of} 'table'")).remove(0);
+        let indexes = w.rows(&format!(
+            "SELECT quote(name) || ', ''used_members'', ' || rootpage || ', ' || quote(sql)
+             {of} 'index'"
+        ));
+        step(&format!(
+            "DELETE {of} 'index'; UPDATE sqlite_schema SET sql = 'CREATE TABLE used_members
+                 (swarm_id TEXT NOT NULL, member_id TEXT NOT NULL) STRICT'
+             WHERE name = 'used_members'"
+        ));
+        w.one(sql);
+        let mut back =
+            format!("UPDATE sqlite_schema SET sql = {table} WHERE name = 'used_members'");
+        for index in indexes {
+            back.push_str(&format!(
+                "; INSERT INTO sqlite_schema (type, name, tbl_name, rootpage, sql)
+                     VALUES ('index', {index})"
+            ));
+        }
+        step(&back);
+        assert_eq!(w.rows("PRAGMA quick_check"), ["ok"], "{sql}");
+    }
+
+    /// One changed row, and the index still has the old name: the start finds the name in the
+    /// other rows and adds it, or it does not serve the Swarm. Whoever is made afterwards is
+    /// recorded.
+    #[test]
+    fn a_stale_index_hides_no_lost_record() {
+        let mut wrong = Vec::new();
+        for name in ["late", "kid"] {
+            let mut w = World::new("");
+            if name == "kid" {
+                w.end("kid");
+            }
+            behind_the_index(
+                &w,
+                &format!(
+                    "UPDATE used_members SET member_id = 'elsewhere'
+                     WHERE swarm_id = '{SWARM}' AND member_id = '{name}'"
+                ),
+            );
+            w = w.restart();
+            assert!(w.served(OTHER), "{name}");
+            if w.served(SWARM) {
+                let r = w.spawn(SWARM, name);
+                if r != no("conflict", "member_exists") {
+                    wrong.push(format!("{name} after a start: {r:?}"));
+                }
+            }
+        }
+        let mut w = World::new("");
+        w.spawn(SWARM, "new").unwrap();
+        behind_the_index(
+            &w,
+            &format!(
+                "UPDATE used_members SET member_id = 'elsewhere'
+                 WHERE swarm_id = '{SWARM}' AND member_id = 'new'"
+            ),
+        );
+        w.end("new");
+        // The kernel that runs cannot know what the row said.
+        if w.spawn(SWARM, "new").is_ok() {
+            w.end("new");
+            let r = w.spawn(SWARM, "new");
+            if r != no("conflict", "member_exists") {
+                wrong.push(format!("a member without a record: {r:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
     // ------------------------------------------------------------ a damaged record
 
     const RECORD: &str = "swarm_id = 'swarm_0123456789ABCDEFGHJKMNPQRS' AND member_id = 'kid'";

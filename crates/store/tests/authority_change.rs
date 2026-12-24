@@ -1595,7 +1595,12 @@ mod tests {
             assert_eq!(r.unwrap_err().0, "corrupt_store", "{}", w.what);
             return false;
         }
-        let last = last.take().unwrap_or_else(|| w.prepare(how));
+        let set =
+            |to: &str| format!("UPDATE sessions SET swarm_id = '{to}' WHERE session_id = '{id}'");
+        let (lose, repair) = (set(to), set(SWARM));
+        let last = last
+            .take()
+            .unwrap_or_else(|| w.prepare_beside(how, &lose, &repair, false));
         if w.kernel {
             if w.is_member(name) {
                 if late > 0 {
@@ -1644,7 +1649,11 @@ mod tests {
                 if (next == 'n') != (to == "x") {
                     continue;
                 }
-                let last = w.prepare(next);
+                let last = if late == 2 {
+                    w.prepare_beside(next, &lose, &repair, false)
+                } else {
+                    w.prepare(next)
+                };
                 if late == 2 {
                     w.refused(&last);
                     w = w.repaired(id);
