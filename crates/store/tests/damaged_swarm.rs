@@ -14691,7 +14691,9 @@ mod tests {
         fn downgrade(h: &mut H) {
             let o = caller(h, "operator");
             let now = done(h, &o, "swarm.mode.get", &json!({"swarm_id": BAD}));
-            let p = json!({"swarm_id": BAD, "operation_id": "offline", "native_mode": "off",
+            // An operation of its own each time: a repeated one gives the first answer.
+            let operation = format!("offline-{}", now["record"]["mode_revision"]);
+            let p = json!({"swarm_id": BAD, "operation_id": operation, "native_mode": "off",
                 "expected_mode_revision": now["record"]["mode_revision"],
                 "expected_policy_revision": now["policy_revision"],
                 "expected_lineage_revision": now["lineage_revision"],
@@ -14948,7 +14950,9 @@ mod tests {
         /// is of an earlier holder of the name, and since the hand-back it is the native
         /// host's (SPEC §14.9): no end of the generation may touch it.
         mod unbound {
+            use super::super::handed_back::as_before;
             use super::*;
+            use swarm_kernel_core::traits::Clock as _;
 
             #[derive(Clone, Copy, Debug, PartialEq)]
             enum Past {
@@ -15046,7 +15050,8 @@ mod tests {
                     spawn(&mut h, "spawn-1", "x", &who(1, 1));
                     bind(&mut h, "x", "agent-1");
                 }
-                downgrade(&mut h);
+                // The ledger of a kernel before HANDED-BACK-SESSIONS, which left sessions open.
+                as_before(&mut h, downgrade);
                 let member = |m: &str, role: &str| json!({"member_id": m, "role_id": role, "provider": "codex"});
                 let resulting = policy(&mut h, "native-1", |p| {
                     p["spawn_policy"]["max_depth"] = json!(3);
@@ -15095,7 +15100,9 @@ mod tests {
                 let o = caller(&h, "operator");
                 let p = json!({"operation_id": "import-commit", "transition_id": t,
                     "bindings": bindings});
-                done(&mut h, &o, "swarm.mode.commit", &p);
+                as_before(&mut h, |h| {
+                    done(h, &o, "swarm.mode.commit", &p);
+                });
                 attach(&mut h, "attach-second");
                 if past != Past::Imported {
                     let par = session_of(&h, "par");
@@ -15224,8 +15231,20 @@ mod tests {
                         let on_kernel = !reason.is_empty();
                         let ended = now[0].contains("terminated") && now[0].contains(reason);
                         assert_eq!(ended, on_kernel, "{case} {now:?}");
+                        // It ends every session, whoever has it (SPEC §14.9).
+                        let expected = if on_kernel {
+                            before.clone()
+                        } else {
+                            let now: i64 = i64::try_from(h.clock.wall().0).unwrap();
+                            let ended = format!("Integer({now})|Text(\"authority_changed\")|Null");
+                            let end = |r: &String| match r.strip_suffix("Null|Null|Null") {
+                                Some(open) => format!("{open}{ended}"),
+                                None => r.clone(),
+                            };
+                            before.iter().map(end).collect()
+                        };
                         let after = text(&h, &theirs);
-                        if after != before {
+                        if after != expected {
                             wrong.push(format!("{case}: {before:#?} became {after:#?}"));
                         }
                         let more = text(&h, &natives);
@@ -19300,6 +19319,10 @@ mod tests {
         #[test]
         fn a_start_settles_nothing_in_a_native_swarm() {
             let h = super::gains::returned();
+            // As a kernel before HANDED-BACK-SESSIONS left it: with its sessions open.
+            let open = "UPDATE sessions SET ended_at = NULL, end_reason = NULL
+                 WHERE end_reason = 'authority_changed'";
+            assert!(raw(&h).execute(open, []).unwrap() > 0);
             let ended = raw(&h).execute(
                 "UPDATE lineage SET state = 'terminated', terminated_reason = 'removed',
                      terminated_at = (SELECT max(committed_at) + 1 FROM swarm_transitions),
