@@ -329,6 +329,16 @@ impl MemoryStore {
 
     // ------------------------------------------------------------ fixtures
 
+    /// Adds the lineage records of ended members with their used IDs.
+    pub fn seed_ended_lineage(&mut self, members: Vec<LineageMember>) {
+        for m in members {
+            self.t.used.insert((m.swarm, m.member_id.clone()));
+            self.t
+                .lineage
+                .insert((m.swarm, m.member_id.clone(), m.generation), m);
+        }
+    }
+
     /// Inserts a delivery and its message as a fixture, bypassing admission. Advances
     /// the (swarm, node) sequence to at least the message's `origin_seq`.
     pub fn seed_message(

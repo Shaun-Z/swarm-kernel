@@ -784,6 +784,53 @@ impl SqliteStore {
 
 #[cfg(feature = "test-fixtures")]
 impl SqliteStore {
+    /// Adds the lineage records of ended members, and their IDs as used ones in one step.
+    /// `commit_lifecycle` reads both tables for each member that ends, which takes minutes
+    /// for a history of 50,000. Test fixtures only.
+    pub fn seed_ended_lineage(&mut self, members: &[LineageMember]) -> Result<(), StoreError> {
+        let tx = self.conn.transaction().map_err(|e| sql_err(&e))?;
+        {
+            let mut insert = tx
+                .prepare(&format!(
+                    "INSERT INTO lineage ({LINEAGE_COLUMNS})
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)"
+                ))
+                .map_err(|e| sql_err(&e))?;
+            for m in members {
+                if m.state != LineageState::Terminated {
+                    return Err(StoreError::Conflict);
+                }
+                insert
+                    .execute(params![
+                        m.swarm.to_string(),
+                        m.member_id.as_str(),
+                        int(m.generation)?,
+                        m.parent.as_str(),
+                        m.pool.as_str(),
+                        list_text(m.grants_json.as_deref()),
+                        i64::from(m.depth),
+                        m.state.as_str(),
+                        m.origin_node.to_string(),
+                        int(m.admitted_at.0)?,
+                        opt_int(m.activated_at.map(|t| t.0))?,
+                        opt_int(m.activated_epoch)?,
+                        opt_int(m.terminated_at.map(|t| t.0))?,
+                        m.terminated_reason.map(TerminationReason::as_str),
+                        m.terminated_by,
+                    ])
+                    .map_err(|e| sql_err(&e))?;
+            }
+        }
+        tx.execute(
+            "INSERT INTO used_members (swarm_id, member_id)
+             SELECT swarm_id, member_id FROM lineage NOT INDEXED WHERE state = 'terminated' EXCEPT
+             SELECT swarm_id, member_id FROM used_members NOT INDEXED",
+            [],
+        )
+        .map_err(|e| sql_err(&e))?;
+        tx.commit().map_err(|e| sql_err(&e))
+    }
+
     /// Every lineage record of the Swarm, unbounded, uncounted: test assertions only.
     pub fn all_lineage(&self, swarm: &SwarmId) -> Result<Vec<LineageMember>, StoreError> {
         self.read(Of::Swarm(swarm, "lineage member"), |c| {

@@ -169,13 +169,6 @@ impl SqliteStore {
             .map_err(|e| sql_err(&e))
             .map(drop)
     }
-
-    /// Records every used ID that the seeded rows name, as the kernel that wrote them would
-    /// have. Test fixtures only.
-    #[cfg(feature = "test-fixtures")]
-    pub fn seed_used(&mut self) -> Result<(), StoreError> {
-        self.add_used()
-    }
 }
 
 #[cfg(test)]

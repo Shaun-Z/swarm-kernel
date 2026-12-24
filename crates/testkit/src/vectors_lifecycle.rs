@@ -407,6 +407,11 @@ pub(crate) fn seed<S: FixtureStore>(h: &mut Harness<S>, fixture: &Value) -> R {
             }
             None => {}
         }
+        let (ended, rest) = std::mem::take(&mut w.lineage)
+            .into_iter()
+            .partition(|m| m.state == LineageState::Terminated);
+        w.lineage = rest;
+        store.seed_ended_lineage(ended)?;
         store.commit_lifecycle(w).map_err(|e| e.to_string())?;
     }
     for l in items(fixture, "launches") {
