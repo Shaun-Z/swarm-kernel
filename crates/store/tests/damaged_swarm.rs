@@ -15732,7 +15732,24 @@ mod tests {
                 .iter()
                 .any(|code| found.answers.iter().any(|a| a.contains(code)));
             let unseen = HIDDEN.iter().any(|a| damage.contains(a));
-            if found == *expected || unseen && !refused && found.notes.is_empty() && found.served {
+            // The start settles what a write that was carried out has passed over. It says so
+            // in one line, and in one more for each session that ends without an `archive`
+            // (SPEC §15.11 "After the repair").
+            let said = match found.notes.as_slice() {
+                [] => true,
+                [settled, sessions @ ..] => {
+                    r.code().is_none()
+                        && settled.contains("settled what earlier ends had passed over")
+                        && sessions
+                            .iter()
+                            .all(|n| n.contains("ended after its member"))
+                        && found.notes.iter().all(|n| n.contains(BAD))
+                }
+            };
+            let same = found.answers == expected.answers
+                && found.live == expected.live
+                && found.served == expected.served;
+            if said && (same || unseen && !refused && found.served) {
                 Ok(())
             } else {
                 Err(format!("{write} {:?}: {damage}: {found:?}", r.code()))
