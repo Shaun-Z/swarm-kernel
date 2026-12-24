@@ -268,12 +268,21 @@ enum StopAllPolicy {
 
 /// What a termination settled, for the result and the audit trail.
 #[derive(Default)]
-struct Settled {
+pub(super) struct Settled {
     terminated: Vec<TerminatedWire>,
     intents: Vec<IntentId>,
     /// Members whose native session may still run, because no `archive` could be issued
     /// for a session whose row cannot be read or is not found.
     unarchived: Vec<MemberId>,
+}
+
+/// The open session rows that do not say readably whose they are.
+struct LostRows {
+    /// One of the Swarm names no member.
+    of_nobody: bool,
+    /// The members named by rows that name no Swarm, and whether something native may be
+    /// behind them.
+    without_swarm: BTreeMap<MemberId, bool>,
 }
 
 impl<S: Store> Service<S> {
@@ -1019,28 +1028,23 @@ impl<S: Store> Service<S> {
         Ok((terminate_result_at(caller.version, result), events))
     }
 
-    /// Settles, inside `write`, the open deliveries to and from `ended` members (SPEC
-    /// §14.6 "Deliveries of a terminated member"): `queued` → `expired` (`uncertain`
+    /// Settles, inside `write`, the open deliveries to and from the members that `ended`
+    /// names (SPEC §14.6 "Deliveries of a terminated member"): `queued` → `expired` (`uncertain`
     /// with an unknown outcome), `dispatching` → `uncertain`. Returns how many of each
     /// member were in either state.
-    fn settle_ended_deliveries(
+    pub(super) fn settle_ended_deliveries(
         &self,
         write: &mut LifecycleWrite,
-        ended: &BTreeSet<&MemberId>,
+        ended: &dyn Fn(&MemberId) -> bool,
         past_damage: bool,
     ) -> Result<BTreeMap<MemberId, (u64, u64)>, KernelError> {
         let mut counts: BTreeMap<MemberId, (u64, u64)> = BTreeMap::new();
-        if ended.is_empty() {
-            return Ok(counts);
-        }
         // One delivery can join two ended members that are settled one after the other.
         let settled: BTreeSet<DeliveryId> =
             write.deliveries.iter().map(|w| w.delivery_id).collect();
         let open = [DeliveryState::Queued, DeliveryState::Dispatching];
         for d in self.store.deliveries_in(&write.swarm, &open)? {
-            if settled.contains(&d.delivery_id)
-                || !(ended.contains(&d.sender) || ended.contains(&d.recipient))
-            {
+            if settled.contains(&d.delivery_id) || !(ended(&d.sender) || ended(&d.recipient)) {
                 continue;
             }
             let note = audit(
@@ -1052,7 +1056,7 @@ impl<S: Store> Service<S> {
                 continue;
             };
             for member in [&d.sender, &d.recipient] {
-                if ended.contains(member) {
+                if ended(member) {
                     let c = counts.entry(member.clone()).or_default();
                     if d.status.state == DeliveryState::Queued {
                         c.0 = c.0.saturating_add(1);
@@ -1081,6 +1085,63 @@ impl<S: Store> Service<S> {
         Ok(found)
     }
 
+    /// Refuses the end of `id`, which has no open session, while the row of one may be its
+    /// own. `known` keeps what the table says for the other members of a request.
+    fn not_lost(
+        &self,
+        swarm: &SwarmId,
+        id: &MemberId,
+        known: &mut Option<LostRows>,
+    ) -> Result<(), KernelError> {
+        // With an epoch that cannot be read, the open one is not the latest of the member: an
+        // older one that has ended is.
+        let own = self.store.damaged_sessions(swarm, SessionsOf::Member(id))?;
+        if !own.is_empty() {
+            return Err(self.damaged(swarm, "session"));
+        }
+        let rows = self.lost_rows(swarm, known)?;
+        if rows.of_nobody {
+            return Err(self.damaged(swarm, "session"));
+        }
+        // Nothing says that the row is of this Swarm, so it marks none.
+        if rows.without_swarm.contains_key(id) {
+            return Err(self.damaged_unnamed("session"));
+        }
+        Ok(())
+    }
+
+    /// Whether an open session row names `id` and no Swarm, and something native may be behind
+    /// it. The member ends all the same, so the Swarm is marked, also for a pull-only one: no
+    /// policy may take the name over before the repair.
+    fn without_swarm(
+        &self,
+        swarm: &SwarmId,
+        id: &MemberId,
+        known: &mut Option<LostRows>,
+    ) -> Result<bool, KernelError> {
+        let Some(native) = self.lost_rows(swarm, known)?.without_swarm.get(id).copied() else {
+            return Ok(false);
+        };
+        // Only the mark: this request goes on.
+        let _ = self.damaged(swarm, "session");
+        Ok(native)
+    }
+
+    fn lost_rows<'a>(
+        &self,
+        swarm: &SwarmId,
+        known: &'a mut Option<LostRows>,
+    ) -> Result<&'a LostRows, KernelError> {
+        if known.is_none() {
+            let of_nobody = self.store.damaged_sessions(swarm, SessionsOf::Nobody)?;
+            *known = Some(LostRows {
+                of_nobody: !of_nobody.is_empty(),
+                without_swarm: self.store.sessions_without_swarm()?,
+            });
+        }
+        known.as_ref().ok_or(KernelError::Internal)
+    }
+
     /// Whether the `active` member `m`, which ends now, had a session that no row names any more, ended or not.
     /// An `active` generation was bound, by the write that made it `active`, and no session
     /// is ever deleted. So the Swarm is marked, and the row stays as it is: nothing says
@@ -1105,7 +1166,7 @@ impl<S: Store> Service<S> {
     /// terminated parents. `expire_creates` settles a pending `create` as `failed` /
     /// `expired` (the admission deadline) instead of `cancelled` / `superseded`.
     #[allow(clippy::too_many_arguments)]
-    fn settle_terminations(
+    pub(super) fn settle_terminations(
         &mut self,
         write: &mut LifecycleWrite,
         members: &Members,
@@ -1125,7 +1186,7 @@ impl<S: Store> Service<S> {
         // An operator's `remove` or Stop All goes on past a session that it cannot read
         // (SPEC §15.11).
         let past_damage = matches!(origin, IntentOrigin::Remove | IntentOrigin::StopAll);
-        let counts = self.settle_ended_deliveries(write, &set, past_damage)?;
+        let counts = self.settle_ended_deliveries(write, &|m| set.contains(m), past_damage)?;
         // The targets' current sessions only, one point read each (P3-10b3).
         let ids = targets.iter().map(|(id, _)| id);
         let sessions: Vec<SessionRecord> = if past_damage {
@@ -1138,6 +1199,7 @@ impl<S: Store> Service<S> {
         let intents = self.store.open_intents(&swarm)?;
         let mut seq = next_seq(self.store.intent_max_seq(&swarm)?)?;
         let mut unnamed = None;
+        let mut lost = None;
         for (id, reason) in targets {
             let m = members.latest.get(id).ok_or(KernelError::Internal)?;
             let mut ended = m.clone();
@@ -1202,6 +1264,15 @@ impl<S: Store> Service<S> {
                     });
                 }
             }
+            // Any other end refuses past a lost session: after a repair it would have its power
+            // back when a policy has taken the name over (SPEC §15.11, Lead #814).
+            if !past_damage && m.state == LineageState::Active && !sessions.iter().any(|s| own(&s))
+            {
+                if self.lost_session(&swarm, m)? {
+                    return Err(self.already_met());
+                }
+                self.not_lost(&swarm, id, &mut lost)?;
+            }
             // An `admitted` generation never bound, so a damaged session under its name is that
             // of an earlier holder too: it stays, and nobody is told to end it.
             if past_damage && m.state == LineageState::Active {
@@ -1235,7 +1306,9 @@ impl<S: Store> Service<S> {
                 let none = write.damaged_ends.len() == before && !sessions.iter().any(|s| own(&s));
                 if native
                     || none
-                        && (self.lost_session(&swarm, m)? || self.unnamed(&swarm, &mut unnamed)?)
+                        && (self.lost_session(&swarm, m)?
+                            || self.unnamed(&swarm, &mut unnamed)?
+                            || self.without_swarm(&swarm, id, &mut lost)?)
                 {
                     settled.unarchived.push(id.clone());
                 }
@@ -1267,20 +1340,25 @@ impl<S: Store> Service<S> {
         // Proposals of terminated parents.
         for proposal in self.store.pending_proposals(&swarm)? {
             if proposal.state == ProposalState::Pending && set.contains(&proposal.parent) {
-                let mut closed = proposal;
-                closed.state = ProposalState::Superseded;
-                closed.decided_at = Some(now);
-                write.audit.push(audit(
-                    "member.proposal_superseded",
-                    format!(
-                        "proposal {} parent {} terminated",
-                        closed.proposal_id, closed.parent
-                    ),
-                ));
-                write.proposals.push(closed);
+                Self::supersede_proposal(write, proposal);
             }
         }
         Ok(settled)
+    }
+
+    /// Closes the pending `proposal`, whose parent has ended (SPEC §14.6).
+    pub(super) fn supersede_proposal(write: &mut LifecycleWrite, proposal: Proposal) {
+        let mut closed = proposal;
+        closed.state = ProposalState::Superseded;
+        closed.decided_at = Some(write.at);
+        write.audit.push(audit(
+            "member.proposal_superseded",
+            format!(
+                "proposal {} parent {} terminated",
+                closed.proposal_id, closed.parent
+            ),
+        ));
+        write.proposals.push(closed);
     }
 
     /// `stop_all`: the current policy with `spawn_policy.auto_approve: false` as the
@@ -1390,6 +1468,7 @@ impl<S: Store> Service<S> {
         let mut write = LifecycleWrite::new(*swarm, now, record.lineage_revision);
         let members = self.members(swarm)?;
         if let Some(members) = &members {
+            self.removed_are_known(swarm, members, next)?;
             let effective = members.effective();
             let mut targets: Vec<(u32, MemberId)> = Vec::new();
             for removed in members
@@ -1428,8 +1507,10 @@ impl<S: Store> Service<S> {
             // A later member with the ID of a removed one gets nothing that was sent to
             // it or by it (SPEC §15.4 "Removal and termination").
             let removed = members.policy.members().map(|m| &m.id);
-            let removed = removed.filter(|id| next.member(id).is_none()).collect();
-            self.settle_ended_deliveries(&mut write, &removed, false)?;
+            let removed: BTreeSet<_> = removed.filter(|id| next.member(id).is_none()).collect();
+            if !removed.is_empty() {
+                self.settle_ended_deliveries(&mut write, &|m| removed.contains(m), false)?;
+            }
         }
         self.close_refused_proposals(&mut write, next)?;
         self.apply_plan(&mut write, members.as_ref(), next, p.into())?;
@@ -1443,6 +1524,26 @@ impl<S: Store> Service<S> {
             deliveries,
             intents,
         }))
+    }
+
+    /// Refuses to remove a configured member for whom no open session is found while the
+    /// row of one does not say whose it is: after a repair that session would have its power
+    /// back as soon as a policy uses the name again (SPEC §15.11, Lead #797). A pull-only
+    /// session counts too, because it is the power that comes back and not an agent.
+    fn removed_are_known(
+        &self,
+        swarm: &SwarmId,
+        members: &Members,
+        next: &Policy,
+    ) -> Result<(), KernelError> {
+        let removed = members.policy.members().map(|m| &m.id);
+        let mut lost = None;
+        for id in removed.filter(|id| next.member(id).is_none()) {
+            if self.store.current_session(swarm, id)?.is_none() {
+                self.not_lost(swarm, id, &mut lost)?;
+            }
+        }
+        Ok(())
     }
 
     /// Ends, in the commit's write, the current session of every configured member
@@ -2064,14 +2165,7 @@ impl<S: Store> Service<S> {
         let gone: BTreeSet<&MemberId> = never.iter().map(|(id, _)| id).collect();
         let open = self.store.open_intents(swarm)?;
         // Left over where a revocation met damaged records (SPEC §15.4).
-        let mut ended: Vec<SessionRecord> = Vec::new();
-        for i in &open {
-            if let Some(s) = self.replaces_ended(i)?
-                && !ended.iter().any(|e| e.session_id == s.session_id)
-            {
-                ended.push(s);
-            }
-        }
+        let ended = self.replaced_by_nothing(&open)?;
         let intents: Vec<Intent> = open
             .into_iter()
             .filter(|i| {

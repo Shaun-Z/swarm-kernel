@@ -2415,6 +2415,35 @@ impl ControlStore for SqliteStore {
         Ok(rows)
     }
 
+    fn sessions_without_swarm(&self) -> Result<BTreeMap<MemberId, bool>, StoreError> {
+        self.read(Of::Nobody("session"), |c| {
+            let mut stmt = c
+                .prepare(
+                    "SELECT s.member, s.driver FROM sessions AS s NOT INDEXED
+                     WHERE s.ended_at IS NULL AND s.replaced_at IS NULL
+                       AND NOT EXISTS (SELECT 1 FROM swarms AS w WHERE w.swarm_id = s.swarm_id)",
+                )
+                .map_err(|e| sql_err(&e))?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((r.get::<_, String>(0).ok(), r.get::<_, String>(1).ok()))
+                })
+                .map_err(|e| sql_err(&e))?;
+            let mut found = BTreeMap::new();
+            for row in rows {
+                let (member, owner) = row.map_err(|e| sql_err(&e))?;
+                // A row that names nobody either says nothing about any member.
+                let Some(member) = member.and_then(|m| m.parse().ok()) else {
+                    continue;
+                };
+                let pull_only =
+                    owner.is_some_and(|o| o.parse::<swarm_kernel_core::ids::OperatorId>().is_ok());
+                *found.entry(member).or_insert(false) |= !pull_only;
+            }
+            Ok(found)
+        })
+    }
+
     fn look_up(&mut self, how: Lookups) {
         self.lookups = how;
     }
@@ -3127,6 +3156,18 @@ impl PrincipalStore for SqliteStore {
 
     fn principal(&self, id: &PrincipalRef) -> Result<Option<PrincipalRecord>, StoreError> {
         self.principal_found(|c| principal_in(c, id))
+    }
+
+    fn is_revoked(&self, id: &PrincipalRef) -> Result<bool, StoreError> {
+        self.read(Of::Nobody("principal"), |c| {
+            c.query_row(
+                "SELECT EXISTS (SELECT 1 FROM principals NOT INDEXED
+                     WHERE principal_id = ?1 AND revoked = 1 AND token_hash IS NULL)",
+                [principal(id)],
+                |r| r.get(0),
+            )
+            .map_err(|e| sql_err(&e))
+        })
     }
 
     fn live_principal(&self, id: &PrincipalRef) -> Result<Option<PrincipalRecord>, StoreError> {

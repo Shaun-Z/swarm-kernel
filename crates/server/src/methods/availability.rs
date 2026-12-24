@@ -537,6 +537,7 @@ impl<S: Store> Service<S> {
         // is served.
         self.check_ledger()?;
         let now = self.now();
+        self.settle_left_over(now)?;
         self.correct_waits(now);
         self.started = true;
         Ok(())

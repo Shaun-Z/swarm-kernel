@@ -823,6 +823,15 @@ pub trait ControlStore {
     ) -> Result<Vec<DamagedSession>, StoreError> {
         Ok(Vec::new())
     }
+    /// The members that a session row names which is marked neither as ended nor as replaced
+    /// and names no Swarm of the ledger, and whether something native may be behind one of
+    /// them: not behind a pull-only one. It reads the table. A store without unreadable rows
+    /// has none.
+    fn sessions_without_swarm(
+        &self,
+    ) -> Result<std::collections::BTreeMap<MemberId, bool>, StoreError> {
+        Ok(std::collections::BTreeMap::new())
+    }
     /// The current session of `member` in `swarm`: its highest-epoch session, unless
     /// that one has ended (SPEC §15.4 "A session ends").
     fn current_session(
@@ -1117,6 +1126,9 @@ pub trait PrincipalStore {
     /// Whether a write was refused by the fence since the last call; resets it.
     fn take_fence_tripped(&mut self) -> bool;
     fn principal(&self, id: &PrincipalRef) -> Result<Option<PrincipalRecord>, StoreError>;
+    /// Whether the record of `id` itself says readably that it was revoked: it is marked and
+    /// has no token. It reads nothing else of the principal, and no damage fails it.
+    fn is_revoked(&self, id: &PrincipalRef) -> Result<bool, StoreError>;
     /// The record of `id` if it may act now (SPEC §12.2): stored, not revoked and, for a
     /// driver or an observer, under an operator that is stored and not revoked. The write
     /// fence asks the same. [`Self::principal`] and [`Self::principals`] show the record
