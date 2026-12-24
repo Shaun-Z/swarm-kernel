@@ -8822,9 +8822,13 @@ mod tests {
         }
 
         fn downgrade(h: &mut H) {
+            downgrade_as(h, "offline");
+        }
+
+        pub(super) fn downgrade_as(h: &mut H, operation: &str) {
             let o = caller(h, "operator");
             let now = done(h, &o, "swarm.mode.get", &json!({"swarm_id": BAD}));
-            let p = json!({"swarm_id": BAD, "operation_id": "offline", "native_mode": "off",
+            let p = json!({"swarm_id": BAD, "operation_id": operation, "native_mode": "off",
                 "expected_mode_revision": now["record"]["mode_revision"],
                 "expected_policy_revision": now["policy_revision"],
                 "expected_lineage_revision": now["lineage_revision"],
@@ -8880,19 +8884,31 @@ mod tests {
             import: &Value,
             bindings: &Value,
         ) {
+            switch_back_as(h, ["take-over", "commit"], resulting, import, bindings);
+        }
+
+        /// The operations are the begin and the commit.
+        pub(super) fn switch_back_as(
+            h: &mut H,
+            operations: [&str; 2],
+            resulting: &PolicyWire,
+            import: &Value,
+            bindings: &Value,
+        ) {
             use swarm_kernel_proto::authority::manifest_digest;
             let o = caller(h, "operator");
             let none = manifest_digest(std::iter::empty::<(&str, SettlementKind)>()).unwrap();
             let t = begin_switch(
                 h,
-                "take-over",
+                operations[0],
                 &json!({"to": "kernel", "manifest_digest": none.as_str(), "manifest_count": 0,
                     "placement": {"project_ref": "p", "workspace_ref": "w"},
                     "import": import, "parentless_generated": [],
                     "resulting_policy_digest": resulting.digest().unwrap().as_str(),
                     "confirmed_differences": [], "drivers": [DRV], "last_native_seq": 0}),
             );
-            let p = json!({"operation_id": "commit", "transition_id": t, "bindings": bindings});
+            let p =
+                json!({"operation_id": operations[1], "transition_id": t, "bindings": bindings});
             done(h, &o, "swarm.mode.commit", &p);
         }
 
@@ -10754,9 +10770,19 @@ mod tests {
         /// Ends `n1` (scope `one` of its parent, `remove`), every generated member, or its
         /// parent.
         fn end_n1(h: &mut H, end: &str, op: &str) -> String {
+            // A switch gives `dora` a new session.
+            let sql = format!(
+                "SELECT count(*) || '' FROM sessions WHERE swarm_id = '{BAD}'
+                     AND member = 'dora' AND ended_at IS NULL AND replaced_at IS NULL"
+            );
+            let dora = if rows(h, &sql) == ["1"] {
+                session_of(h, "dora")
+            } else {
+                who(5, 1)
+            };
             if end == "policy" {
                 let plan = json!([{"action": "archive", "member_id": "dora", "replay_key": op,
-                    "expected_session": who(5, 1)}]);
+                    "expected_session": dora}]);
                 return commit(h, op, "dora", None, &plan);
             }
             let mut p = json!({"swarm_id": BAD, "scope": end, "operation_id": op});
@@ -10764,7 +10790,7 @@ mod tests {
                 p["target_member_id"] = json!("n1");
             }
             if end == "one" {
-                p["actor"] = who(5, 1);
+                p["actor"] = dora;
             }
             let c = caller(h, if end == "one" { "driver" } else { "operator" });
             answer(h, &c, "member.terminate", &p).0
@@ -11232,8 +11258,15 @@ mod tests {
             /// - `p` its session ended, and the operator opened a pull-only one;
             /// - `n` its session ended and it has a native one again. No request does that for a
             ///   generated member yet, so SQL turns a pull-only one into it;
-            /// - `c`, `g` it was removed, and somebody else has the name, of that kind.
-            const HISTORIES: [&str; 31] = [
+            /// - `c`, `g` it was removed, and somebody else has the name, of that kind;
+            /// - `a` a policy names the generated member, which keeps its session;
+            /// - `s` the Swarm was handed back and switched again, which bound the member;
+            /// - `i` the same for a generated member: the switch imported and bound it;
+            /// - `S`, `I` the same in the ledger of a kernel that ended no session then.
+            const HISTORIES: [&str; 66] = [
+                "cS", "cSe", "gaS", "gI", "gIg", "gIi", "ga", "gpa", "gna", "gra", "gac", "gag",
+                "gaga", "gpac", "gae", "gar", "gap", "cs", "ces", "crs", "cse", "csr", "csp",
+                "csc", "csg", "css", "gas", "gasg", "gi", "gri", "gip", "gia", "gic", "gig", "gii",
                 "c", "ce", "cee", "cr", "cre", "cer", "cp", "cpe", "cep", "cc", "cce", "cec", "gc",
                 "gce", "gpc", "g", "gr", "gp", "gn", "grp", "gpp", "gnn", "grn", "gg", "ggp",
                 "gpg", "cg", "cgp", "ceg", "m", "mp",
@@ -11279,7 +11312,8 @@ mod tests {
 
                 fn step(&mut self, step: char, first: bool) {
                     self.do_step(step, first);
-                    self.pull = step == 'p';
+                    // Who is named keeps the session.
+                    self.pull = step == 'p' || step == 'a' && self.pull;
                 }
 
                 fn do_step(&mut self, step: char, first: bool) {
@@ -11299,7 +11333,7 @@ mod tests {
                                 self.named();
                             } else {
                                 let name = self.op("sp");
-                                self.spawn(&name, "n1", &who(5, 1));
+                                self.spawn(&name, "n1", &session_of(&self.h, "dora"));
                             }
                             self.bind();
                         }
@@ -11333,6 +11367,53 @@ mod tests {
                                 self.n, self.who
                             );
                             assert_eq!(raw(&self.h).execute(&sql, []).unwrap(), 1);
+                        }
+                        'a' => {
+                            let new = json!({"member_id": self.who, "role_id": "boss",
+                                "provider": "codex"});
+                            let op = self.op("adopt");
+                            fine(&commit(&mut self.h, &op, "", Some(new), &json!([])));
+                            self.configured = true;
+                        }
+                        's' | 'i' | 'S' | 'I' => {
+                            use super::super::handed_back::{
+                                as_before, downgrade_as, policy, stored, switch_back_as,
+                            };
+                            // As this kernel does it, or as one before it left the ledger.
+                            let old = step.is_ascii_uppercase();
+                            let change = |h: &mut H, of: &dyn Fn(&mut H)| {
+                                if old { as_before(h, of) } else { of(h) }
+                            };
+                            let op = self.op("offline");
+                            change(&mut self.h, &|h| downgrade_as(h, &op));
+                            self.h.clock.advance(1_000);
+                            let resulting = stored(&mut self.h);
+                            let mut import = json!([]);
+                            if step.eq_ignore_ascii_case(&'i') {
+                                assert!(!self.configured);
+                                let new = json!({"member_id": self.who, "role_id": "worker",
+                                    "provider": "codex", "parent_member_id": "dora"});
+                                let op = self.op("import");
+                                policy(&mut self.h, &op, Some(new), "");
+                                import = json!([self.who]);
+                            }
+                            let [take, commit, join] =
+                                ["take", "commit", "attach"].map(|o| self.op(o));
+                            let agent = format!("agent-{}", self.n);
+                            let bound = |m: &str, a: &str| {
+                                json!({"member_id": m, "driver_id": DRV,
+                                    "binding": {"kind": "paseo", "agent_id": a}})
+                            };
+                            // `dora` and `lead` take part in every history.
+                            let bindings = json!([
+                                bound(self.who, &agent),
+                                bound("dora", "agent-dora"),
+                                bound("lead", "agent-lead")
+                            ]);
+                            change(&mut self.h, &|h| {
+                                switch_back_as(h, [&take, &commit], &resulting, &import, &bindings);
+                            });
+                            attach(&mut self.h, &join);
                         }
                         _ => unreachable!("{step}"),
                     }
@@ -18871,6 +18952,166 @@ mod tests {
                 "{case}: order {order}, start {start:?}, tick {tick:?}, goes out {out:?}, then {} for {}",
                 got.then, want.then
             ))
+        }
+
+        /// The ledger goes to the native host by `swarm downgrade`, which opens it itself: no
+        /// kernel has started since the last request. Then the first start, and the switch
+        /// back, which binds every member of the policy to a new native session.
+        fn handed_back(mut h: H, case: &str) -> Result<BTreeSet<String>, String> {
+            use super::handed_back::{stored, switch_back};
+            use std::sync::Arc;
+            use swarm_kernel_server::{OfflineRequest, Service};
+            use swarm_kernel_testkit::fakes::{Failpoints, SeededRandom};
+            let n = |sql: &str| -> i64 { raw(&h).query_row(sql, [BAD], |r| r.get(0)).unwrap() };
+            let of = |what: &str| {
+                n(&format!(
+                    "SELECT {what} FROM swarm_authority WHERE swarm_id = ?1"
+                ))
+            };
+            let p = json!({"swarm_id": BAD, "operation_id": "offline", "native_mode": "off",
+                "expected_mode_revision": of("mode_revision"),
+                "expected_policy_revision": n("SELECT revision FROM policies WHERE swarm_id = ?1"),
+                "expected_lineage_revision": of("lineage_revision"),
+                "expected_placement_revision": of("placement_revision"),
+                "expected_driver_epoch": of("driver_epoch")});
+            let request = OfflineRequest {
+                operator: OP.parse().unwrap(),
+                params: serde_json::from_value(p).unwrap(),
+                request_digest: [1; 32],
+            };
+            let faults = Arc::new(Failpoints::new());
+            let store = SqliteStore::open(h.service.store().dir().unwrap(), faults.clone());
+            let random = Arc::new(SeededRandom::new(77));
+            let config = *h.service.config();
+            let mut off =
+                Service::new(store.unwrap(), h.clock.clone(), random, faults, config).unwrap();
+            let r = off.offline_downgrade(&request, 1);
+            drop(off);
+            r.map_err(|e| format!("{case}: the hand-back is refused: {e:?}"))?;
+            let left = |h: &H, sql: &str| -> Vec<String> {
+                let db = raw(h);
+                let mut stmt = db.prepare(sql).unwrap();
+                let rows = stmt.query_map([BAD], |r| r.get(0)).unwrap();
+                rows.map(Result::unwrap).collect()
+            };
+            let open = "SELECT member || ' ' || epoch FROM sessions WHERE swarm_id = ?1
+                 AND ended_at IS NULL AND replaced_at IS NULL";
+            let bound = "SELECT recipient || ' ' || state FROM deliveries WHERE swarm = ?1
+                 AND state IN ('queued', 'dispatching', 'uncertain') AND stranded = 0
+                 AND domain_handle IS NOT NULL";
+            let live = "SELECT member FROM credentials WHERE swarm_id = ?1 AND state = 'live'";
+            let check = |h: &H, when: &str| {
+                for (what, sql) in [("session", open), ("delivery", bound), ("credential", live)] {
+                    let all = left(h, sql);
+                    if !all.is_empty() {
+                        return Err(format!("{case}: {when}: {what} left {all:?}"));
+                    }
+                }
+                Ok(())
+            };
+            check(&h, "hand-back")?;
+            h = h.restart().unwrap();
+            if !h.service.is_served(&BAD.parse().unwrap()) {
+                return Err(format!("{case}: not served after the hand-back"));
+            }
+            check(&h, "start")?;
+            let revoked = format!("SELECT revoked FROM principals WHERE principal_id = '{DRV}'");
+            if raw(&h).query_row(&revoked, [], |r| r.get(0)).unwrap() {
+                // Nobody is left to bind a session to.
+                return Ok(BTreeSet::new());
+            }
+            h.clock.advance(1_000);
+            let resulting = stored(&mut h);
+            let bindings: Vec<Value> = (resulting.members.iter())
+                .map(|m| {
+                    let id = m.member_id.0.to_string();
+                    json!({"member_id": id, "driver_id": DRV,
+                        "binding": binding(&format!("{id}-new"))})
+                })
+                .collect();
+            switch_back(&mut h, &resulting, &json!([]), &json!(bindings));
+            h = h.restart().unwrap();
+            if !h.service.is_served(&BAD.parse().unwrap()) {
+                return Err(format!("{case}: not served after the return"));
+            }
+            attach(&mut h, "tick");
+            h.tick().unwrap();
+            Ok(act(&mut h))
+        }
+
+        /// What an end passed over is over too when the ledger is repaired and handed back
+        /// before any start could settle it: every session ends, every delivery that was given
+        /// to a driver is stranded, and after the return nothing more goes out than in a
+        /// sound Swarm. One value of each column of each row for each request; for the options
+        /// see `an_end_beside_any_damage_is_settled_after_the_repair`.
+        #[test]
+        fn a_hand_back_before_the_first_start_leaves_nothing() {
+            let tables = [("sessions", "swarm_id"), ("deliveries", "swarm")];
+            let mut values = VALUES.to_vec();
+            values.extend(["-1", "0", "5", "''"]);
+            let mut places: BTreeMap<(String, String, String), Vec<Damage>> = BTreeMap::new();
+            for sql in every_damage(&under_way(), &tables, &values) {
+                let d = Damage::of(&sql);
+                let place = (d.table.clone(), d.column.clone(), d.row.clone());
+                places.entry(place).or_default().push(d);
+            }
+            let every = std::env::var("VERIFIER_ALL").is_ok();
+            let mut cases = Vec::new();
+            for (p, values) in places.values().enumerate() {
+                for (n, what) in TAKING.into_iter().enumerate() {
+                    let one = p.wrapping_add(n.wrapping_mul(3));
+                    for (v, d) in values.iter().enumerate() {
+                        let none = d.is("sessions", &["epoch"]) && ["0", "-1"].contains(&&*d.value);
+                        if every || none || v == one % values.len() {
+                            cases.push((what, d.clone()));
+                        }
+                    }
+                }
+            }
+            let all = cases.len();
+            assert!(all > 5_000, "{all}");
+            let part = std::env::var("VERIFIER_PART").unwrap_or_else(|_| "0/61".into());
+            let (first, of) = part.split_once('/').unwrap();
+            let (first, of): (usize, usize) = (first.parse().unwrap(), of.parse().unwrap());
+            let cases: Vec<_> = cases.into_iter().skip(first).step_by(of).collect();
+            let whats: BTreeSet<&str> = cases.iter().map(|c| c.0).collect();
+            let sound: BTreeMap<_, _> = whats
+                .iter()
+                .map(|what| {
+                    let mut h = under_way();
+                    let open = known(&h);
+                    take(&mut h, what, &open).unwrap();
+                    (*what, handed_back(h, what).unwrap())
+                })
+                .collect();
+            let went_on = std::sync::atomic::AtomicUsize::new(0);
+            let failed = sweep(&cases, |(what, damage)| {
+                let case = format!("{what}, {damage:?}");
+                let mut h = under_way();
+                let open = known(&h);
+                let repair = damage.put(&h);
+                if take(&mut h, what, &open).is_err() {
+                    // Nothing was passed over.
+                    return Ok(());
+                }
+                raw(&h).execute(&repair, []).unwrap();
+                went_on.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let got = handed_back(h, &case)?;
+                let more: Vec<_> = got.difference(&sound[what]).collect();
+                if more.is_empty() {
+                    return Ok(());
+                }
+                Err(format!("{case}: goes out {more:?}"))
+            });
+            let went_on = went_on.into_inner();
+            println!("{went_on} of {} went on, {all} in all", cases.len());
+            assert!(went_on > 0);
+            assert!(
+                failed.is_empty(),
+                "{} of {}: {failed:#?}",
+                failed.len(),
+                cases.len()
+            );
         }
 
         /// The column that says to which Swarm a row belongs.
