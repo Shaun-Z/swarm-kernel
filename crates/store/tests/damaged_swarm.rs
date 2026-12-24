@@ -1513,6 +1513,70 @@ mod tests {
         out
     }
 
+    /// A table, the column of its Swarm, the states of an open row, those of a row that is over,
+    /// and the time that a row which is over has besides.
+    type States = (
+        &'static str,
+        &'static str,
+        &'static [&'static str],
+        &'static [&'static str],
+        &'static str,
+    );
+    /// The words that a state can be (SPEC §14.2 to §14.7).
+    const STATES: [States; 4] = [
+        (
+            "lineage",
+            "swarm_id",
+            &["admitted", "active"],
+            &["terminated"],
+            "terminated_at",
+        ),
+        (
+            "proposals",
+            "swarm_id",
+            &["pending"],
+            &["approved", "rejected", "expired", "superseded"],
+            "decided_at",
+        ),
+        (
+            "intents",
+            "swarm_id",
+            &["pending", "dispatching", "uncertain"],
+            &["done", "failed", "cancelled"],
+            "settled_at",
+        ),
+        (
+            "deliveries",
+            "swarm",
+            &["queued", "dispatching", "uncertain"],
+            &["handed_off", "consumed", "failed", "expired"],
+            "terminal_at",
+        ),
+    ];
+
+    /// Every row of `BAD` with another word of its state, and with nothing else changed: the
+    /// table, whether the row waited for something, whether the word says that it does, and
+    /// the SQL.
+    fn other_states(h: &H) -> Vec<(&'static str, bool, bool, String)> {
+        let db = raw(h);
+        let mut out = Vec::new();
+        for (table, key, waits, over, _) in STATES {
+            let sql = format!("SELECT rowid, state FROM {table} WHERE {key} = '{BAD}'");
+            let mut stmt = db.prepare(&sql).unwrap();
+            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+            let rows: Vec<(i64, String)> = rows.map(Result::unwrap).collect();
+            for (row, state) in rows {
+                let waited = waits.contains(&&*state);
+                assert!(waited || over.contains(&&*state), "{table} {state}");
+                for word in waits.iter().chain(over).filter(|w| **w != state) {
+                    let sql = format!("UPDATE {table} SET state = '{word}' WHERE rowid = {row}");
+                    out.push((table, waited, waits.contains(word), sql));
+                }
+            }
+        }
+        out
+    }
+
     /// What clients of the healthy Swarm get after the pass: the code or `ok` of each call.
     fn clients(h: &mut H, swarm: &str) -> Vec<String> {
         let who = |m: &str| json!({"session_id": session(swarm, m), "epoch": 1});
@@ -9853,14 +9917,16 @@ mod tests {
                 "sessions" => {
                     "replaced_at >= 0 OR (ended_at >= 0 AND end_reason IN ('archived', 'exited',
                      'lost', 'terminated', 'revoked', 'detached', 'authority_changed'))"
+                        .to_owned()
                 }
-                "deliveries" => "state IN ('handed_off', 'consumed', 'failed', 'expired')",
-                "proposals" => "state IN ('approved', 'rejected', 'expired', 'superseded')",
-                "intents" => "state IN ('done', 'failed', 'cancelled')",
-                "lineage" => "state = 'terminated'",
                 // It counts for as long as it is there.
-                "used_members" => "FALSE",
-                other => panic!("{other}"),
+                "used_members" => "FALSE".to_owned(),
+                // The word alone does not say it: a row that is over has its time.
+                other => {
+                    let of = STATES.iter().find(|(table, ..)| *table == other);
+                    let (_, _, _, words, time) = of.unwrap_or_else(|| panic!("{other}"));
+                    format!("state IN ('{}') AND {time} IS NOT NULL", words.join("', '"))
+                }
             };
             let sql =
                 format!("SELECT NOT coalesce({over}, FALSE) FROM {table} WHERE rowid = {row}");
@@ -9902,7 +9968,36 @@ mod tests {
                 .enumerate()
                 .map(|(n, d)| (d, ["once", "soon"][n % 2]))
                 .collect();
-            let failed = sweep(&cases, |((damage, (world, made)), name)| {
+            by_the_start(&cases);
+        }
+
+        /// The same for every other word that the state of a row can have. A settled word
+        /// without its time is damage: the row still waits, and is there again after the
+        /// repair.
+        #[test]
+        fn beside_another_state_a_commit_goes_by_the_start() {
+            let mut cases = Vec::new();
+            for world in WORLDS {
+                let mut hidden = std::collections::BTreeSet::new();
+                for (table, waited, waits, damage) in other_states(&world.1()) {
+                    if waited && !waits {
+                        hidden.insert(table);
+                    }
+                    cases.extend(["once", "soon"].map(|name| ((damage.clone(), world), name)));
+                }
+                // The hand-back leaves no open intent and no open proposal.
+                let all: &[&str] = match world.0 {
+                    "kernel" => &["deliveries", "intents", "lineage", "proposals"],
+                    _ => &["deliveries", "lineage"],
+                };
+                assert!(hidden.iter().eq(all), "{} {hidden:?}", world.0);
+            }
+            by_the_start(&cases);
+        }
+
+        /// See `beside_damage_a_commit_goes_by_the_start`.
+        fn by_the_start(cases: &[((String, World), &str)]) {
+            let failed = sweep(cases, |((damage, (world, made)), name)| {
                 let damaged = || {
                     let h = made();
                     assert_eq!(raw(&h).execute(damage, []).unwrap(), 1);
@@ -9942,6 +10037,36 @@ mod tests {
                 failed.len(),
                 cases.len()
             );
+        }
+
+        /// Damage outside the five tables that contradicts a row that waits in them: the record of
+        /// a spawn whose member has another time or name, and a credential for another member or
+        /// from another driver than its session's. Only one check each finds it.
+        #[test]
+        fn a_commit_compares_what_waits_with_its_spawn_and_its_credentials() {
+            for damage in [
+                "UPDATE spawn_history SET at = at - 1 WHERE swarm_id = ?1 AND member_id = 'soon'",
+                "UPDATE spawn_history SET member_id = 'alice' WHERE swarm_id = ?1
+                     AND member_id = 'soon'",
+                "UPDATE credentials SET member = 'alice' WHERE swarm_id = ?1 AND member = 'gen'",
+                "UPDATE credentials SET issued_by = 'drv_7123456789ABCDEFGHJKMNPQRS'
+                     WHERE swarm_id = ?1 AND member = 'dora'",
+            ] {
+                for (name, code) in [("fresh", None), ("once", Some("corrupt_store"))] {
+                    let mut h = world();
+                    assert_eq!(raw(&h).execute(damage, [BAD]).unwrap(), 1, "{damage}");
+                    let before = whole(&h);
+                    assert_eq!(commit(&mut h, name).code(), code, "{name}: {damage}");
+                    if code.is_some() {
+                        assert!(
+                            whole(&h) == before,
+                            "{damage}: the refusal changed something"
+                        );
+                        assert!(!h.service.is_served(&BAD.parse().unwrap()), "{damage}");
+                    }
+                    assert!(!starts(h), "{name}: {damage}");
+                }
+            }
         }
 
         /// A commit that gives no used ID goes on, whatever waits for its repair.
@@ -19422,6 +19547,15 @@ mod tests {
             let Some(got) = after(h, answer) else {
                 return Err(format!("{case}: not served after the repair"));
             };
+            // `stop_all` passes over a member whose row says that it is over (N1 of #936, for
+            // DAMAGE-CONTAIN-4). It is no way to it that the name was given meanwhile.
+            if one == "stop_all"
+                && damage.is("lineage", &["state"])
+                && damage.value == "'terminated'"
+                && !second.as_ref().is_some_and(Result::is_ok)
+            {
+                return Ok(());
+            }
             let start = different(what, damage, &got.start, &want.start);
             let tick = different(what, damage, &got.tick, &want.tick);
             let out: Vec<_> = got
@@ -19622,8 +19756,8 @@ mod tests {
 
         /// Every damage of the rows that such a request may pass over, one value of each
         /// column of each row for each request. `VERIFIER_ALL` takes all values, and
-        /// `VERIFIER_PART=n/of` and `VERIFIER_WHAT` (a part of the requests' names) choose the
-        /// cases.
+        /// `VERIFIER_PART=n/of`, `VERIFIER_WHAT` (a part of the requests' names) and
+        /// `VERIFIER_DAMAGE` (a part of "table column") choose the cases.
         #[test]
         fn an_end_beside_any_damage_is_settled_after_the_repair() {
             let tables = [
@@ -19636,7 +19770,13 @@ mod tests {
             let mut values = VALUES.to_vec();
             values.extend(["-1", "0", "5", "''"]);
             let mut places: BTreeMap<(String, String, String), Vec<Damage>> = BTreeMap::new();
-            for sql in every_damage(&under_way(), &tables, &values) {
+            // Of the other words of a state, those that say that a waiting row is over.
+            let states = other_states(&under_way()).into_iter();
+            let states = states.filter(|s| s.1 && !s.2).map(|s| s.3);
+            for sql in every_damage(&under_way(), &tables, &values)
+                .into_iter()
+                .chain(states)
+            {
                 let d = Damage::of(&sql);
                 let place = (d.table.clone(), d.column.clone(), d.row.clone());
                 places.entry(place).or_default().push(d);
@@ -19664,8 +19804,15 @@ mod tests {
                     }
                 }
             }
+            if let Ok(only) = std::env::var("VERIFIER_DAMAGE") {
+                cases.retain(|(_, d, _)| format!("{} {}", d.table, d.column).contains(&only));
+            }
             assert!(
-                std::env::var("VERIFIER_WHAT").is_ok() || cases.len() > 38_000,
+                ["VERIFIER_WHAT", "VERIFIER_DAMAGE"]
+                    .map(std::env::var)
+                    .iter()
+                    .any(Result::is_ok)
+                    || cases.len() > 38_000,
                 "{}",
                 cases.len()
             );
@@ -19842,6 +19989,53 @@ mod tests {
                 }
             }
             assert_eq!(cases.len(), 92);
+            settled(&cases);
+        }
+
+        /// A row that waits looks as if it were over, because its state has another word. What it
+        /// stands for does not come back with the repair when the operator has given the name
+        /// again (#936). The standing test takes one word for each row and the requests that a
+        /// kernel failed which went by the word; `VERIFIER_ALL` takes everything, and
+        /// `VERIFIER_PART=n/of` and `VERIFIER_WHAT` choose the cases.
+        #[test]
+        fn a_row_that_only_looks_over_is_settled_after_the_repair() {
+            const FAILED: [&str; 7] = [
+                "one top, name top bound",
+                "remove top, name top",
+                "remove top, name top bound",
+                "drop lead, name top",
+                "drop lead, name lead bound",
+                "stop_all, name top bound",
+                "one runs, name waits",
+            ];
+            let every = std::env::var("VERIFIER_ALL").is_ok();
+            let mut rows: BTreeMap<(&str, String), Vec<Damage>> = BTreeMap::new();
+            for (table, waited, waits, sql) in other_states(&under_way()) {
+                if waited && !waits {
+                    let d = Damage::of(&sql);
+                    rows.entry((table, d.row.clone())).or_default().push(d);
+                }
+            }
+            let mut cases = Vec::new();
+            for (r, ((table, _), words)) in rows.iter().enumerate() {
+                let whats = THEN.into_iter().filter(|w| names_again(w));
+                for (n, what) in whats.enumerate() {
+                    for (w, d) in words.iter().enumerate() {
+                        let one = w == r.wrapping_add(n) % words.len();
+                        if every || one && FAILED.contains(&what) && *table != "deliveries" {
+                            cases.push((what, d.clone(), false));
+                        }
+                    }
+                }
+            }
+            if let Ok(w) = std::env::var("VERIFIER_WHAT") {
+                cases.retain(|(what, d, _)| format!("{what}, {}", d.table).contains(&w));
+            }
+            println!("{} cases", cases.len());
+            let part = std::env::var("VERIFIER_PART").unwrap_or_else(|_| "0/1".into());
+            let (first, of) = part.split_once('/').unwrap();
+            let (first, of): (usize, usize) = (first.parse().unwrap(), of.parse().unwrap());
+            let cases: Vec<_> = cases.into_iter().skip(first).step_by(of).collect();
             settled(&cases);
         }
 

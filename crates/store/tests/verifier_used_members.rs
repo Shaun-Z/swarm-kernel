@@ -22,6 +22,7 @@ mod tests {
     const OTHER: &str = "swarm_1123456789ABCDEFGHJKMNPQRS";
     const NOW: u64 = 1_700_000_000_000;
     const V18: &str = include_str!("fixtures/ledger-v18-second-holder.sql");
+    const TWO: &str = include_str!("fixtures/ledger-v18-two-launches.sql");
     const KID1: &str = "swarm_id = 'swarm_0123456789ABCDEFGHJKMNPQRS' AND member_id = 'kid'";
 
     /// The error code and reason of a refused request.
@@ -48,6 +49,11 @@ mod tests {
     impl World {
         /// The ledger of schema 18 with `change`, before any kernel of today has opened it.
         fn old(change: &str) -> Self {
+            Self::of(V18, change)
+        }
+
+        /// The ledger `written` of schema 18 with `change`.
+        fn of(written: &str, change: &str) -> Self {
             let f = json!({
                 "clock": {"now_utc_ms": NOW},
                 "policy": {"format": 1, "orchestrator_member_id": "lead",
@@ -77,7 +83,7 @@ mod tests {
                 }
             }
             db.execute_batch(&format!(
-                "BEGIN; {V18} PRAGMA user_version = 18; COMMIT;
+                "BEGIN; {written} PRAGMA user_version = 18; COMMIT;
                  PRAGMA ignore_check_constraints = ON; {change}"
             ))
             .unwrap_or_else(|e| panic!("{change}: {e}"));
@@ -92,8 +98,9 @@ mod tests {
         fn restart(self) -> Self {
             let h = self.h.restart().unwrap();
             let mut w = Self { h, n: self.n };
+            let there = w.rows("SELECT swarm_id FROM swarms");
             for swarm in [SWARM, OTHER] {
-                if w.served(swarm) {
+                if there.contains(&swarm.to_owned()) && w.served(swarm) {
                     let p = json!({"swarm_id": swarm, "worker_generation": 1,
                         "binding_kinds": ["paseo"], "operation_id": w.op()});
                     w.done("a", "driver.attach", &p);
@@ -248,12 +255,103 @@ mod tests {
             swarm: &str,
             change: impl FnOnce(&mut Value),
         ) -> Result<Value, Refused> {
+            self.planned(swarm, change, &json!([]))
+        }
+
+        /// The same with a plan.
+        fn planned(
+            &mut self,
+            swarm: &str,
+            change: impl FnOnce(&mut Value),
+            plan: &Value,
+        ) -> Result<Value, Refused> {
             let now = self.done("operator", "policy.get", &json!({"swarm_id": swarm}));
             let mut policy = now["policy"].clone();
             change(&mut policy);
             let p = json!({"swarm_id": swarm, "expected_revision": now["revision"],
-                "digest": digest("dd"), "policy": policy, "operation_id": self.op(), "plan": []});
+                "digest": digest("dd"), "policy": policy, "operation_id": self.op(), "plan": plan});
             self.gated("policy.commit", &p)
+        }
+
+        /// The open session of `name` in `SWARM`.
+        fn session(&self, name: &str) -> Value {
+            let sql = |what: &str| {
+                format!(
+                    "SELECT {what} FROM sessions WHERE swarm_id = '{SWARM}' AND member = '{name}'
+                     AND ended_at IS NULL AND replaced_at IS NULL"
+                )
+            };
+            let epoch: u64 = self.rows(&sql("CAST(epoch AS TEXT)"))[0].parse().unwrap();
+            json!({"session_id": self.rows(&sql("session_id"))[0], "epoch": epoch})
+        }
+
+        /// The driver does what it is asked to: it archives, and it binds each `create` and
+        /// `reset`.
+        fn work(&mut self) {
+            loop {
+                let r = self.done("a", "driver.intents", &json!({"swarm_id": SWARM}));
+                let all = r["intents"].as_array().unwrap().clone();
+                if all.is_empty() {
+                    return;
+                }
+                for i in all {
+                    if i["kind"] == "archive" {
+                        let p = json!({"intent_id": i["intent_id"],
+                            "lease_epoch": i["lease_epoch"], "outcome": {"kind": "done"}});
+                        self.done("a", "driver.intent_report", &p);
+                    } else {
+                        let op = self.op();
+                        let p = json!({"swarm_id": SWARM, "operation_id": op,
+                            "member_id": i["member_id"], "intent_id": i["intent_id"],
+                            "binding": {"kind": "paseo", "agent_id": format!("agent-{op}")}});
+                        self.done("a", "session.bind", &p);
+                    }
+                }
+            }
+        }
+
+        /// `member.reset` of `name`: the first byte of the launch that it takes. The driver
+        /// binds the new session.
+        fn reset(&mut self, name: &str) -> Result<String, Refused> {
+            let p = json!({"swarm_id": SWARM, "member_id": name, "operation_id": self.op(),
+                "expected_session": self.session(name), "replay_key": self.op()});
+            let r = self.call("operator", "member.reset", &p)?;
+            let id = r["intent_id"].as_str().unwrap();
+            let sql = format!("SELECT hex(launch_digest) FROM intents WHERE intent_id = '{id}'");
+            let launch = self.rows(&sql).remove(0);
+            assert_eq!(launch, launch[..2].repeat(32));
+            self.work();
+            assert_ne!(self.session(name), p["expected_session"], "{name}");
+            Ok(launch[..2].to_owned())
+        }
+
+        /// The operator plans `action` with the launch `byte` for the member `name`.
+        fn launch(&mut self, name: &str, action: &str, byte: &str, change: fn(&mut Value)) {
+            let mut entry = json!({"action": action, "member_id": name, "replay_key": self.op(),
+                "launch_digest": digest(byte), "prompt_digest": digest("cc")});
+            if action == "reset" {
+                entry["expected_session"] = self.session(name);
+            }
+            self.planned(SWARM, change, &json!([entry])).unwrap();
+            self.work();
+        }
+
+        /// The operator archives the session of `name`.
+        fn archive(&mut self, name: &str, change: fn(&mut Value)) {
+            let entry = json!({"action": "archive", "member_id": name, "replay_key": self.op(),
+                "expected_session": self.session(name)});
+            self.planned(SWARM, change, &json!([entry])).unwrap();
+            self.work();
+        }
+
+        /// So long that the retention removes every intent that is over.
+        fn long_after(&mut self) {
+            for _ in 0..3 {
+                self.h.clock.advance(31 * 24 * 60 * 60_000);
+                self.h.tick().unwrap();
+            }
+            let over = "SELECT intent_id FROM intents WHERE state IN ('done', 'cancelled')";
+            assert_eq!(self.rows(over), [""; 0], "not pruned");
         }
 
         fn send_to(&mut self, to: &str) {
@@ -517,15 +615,36 @@ mod tests {
     #[test]
     fn no_upgrade_beside_an_unreadable_name_in_a_waiting_row() {
         for (table, column, change) in waiting() {
-            for value in ["''", "'a b'", "'é'", "'-x'"] {
-                let case = format!("{table}.{column} = {value}");
+            // A settled word alone does not say that the row is over: it has no time.
+            let word = match table {
+                "deliveries" => "expired",
+                "lineage" => "terminated",
+                _ => "rejected",
+            };
+            for (value, word) in [
+                ("''", None),
+                ("'a b'", None),
+                ("'é'", None),
+                ("'-x'", None),
+                ("''", Some(word)),
+            ] {
+                let case = format!("{table}.{column} = {value}, state {word:?}");
                 let w = World::old("");
                 let of = change.split_once(" WHERE ").unwrap().1;
                 let was = &w.rows(&format!("SELECT {column} FROM {table} WHERE {of}"))[0];
                 let row = &w.rows(&format!("SELECT rowid || '' FROM {table} WHERE {of}"))[0];
+                let state = &w.rows(&format!("SELECT state FROM {table} WHERE {of}"))[0];
                 w.one(&change.replace('$', value));
+                let set = |word: &str| {
+                    w.one(&format!(
+                        "UPDATE {table} SET state = '{word}' WHERE rowid = {row}"
+                    ));
+                };
+                if let Some(word) = word {
+                    set(word);
+                }
                 let before = w.dump();
-                let e = w.opened().unwrap_err();
+                let e = w.opened().expect_err(&case);
                 for part in [table, SWARM, &format!("rowid {row},"), "version 18"] {
                     assert!(e.contains(part), "{case}: {part} is not in {e:?}");
                 }
@@ -538,6 +657,7 @@ mod tests {
                 w.one(&format!(
                     "UPDATE {table} SET {column} = '{was}' WHERE rowid = {row}"
                 ));
+                set(state);
                 let w = w.restart();
                 assert!(w.served(SWARM) && w.served(OTHER), "{case}");
                 assert_eq!(w.used(SWARM), ["bob", "kid", "late", "lead"], "{case}");
@@ -934,5 +1054,129 @@ mod tests {
             assert!(stopped.len() >= 4, "{how}: {stopped:?}");
         }
         assert!(failed > 12, "{failed}");
+    }
+
+    // ------------------------------------------------------------ the launch of a member
+
+    /// An older kernel kept a launch for each generation of a member and for its time in the
+    /// policy. After the upgrade `member.reset` takes the one of the last bind (SPEC §14.8), at
+    /// once and when the retention has removed the intents. When no intent said at the upgrade
+    /// which it was, an adopted member has none until the operator plans one.
+    #[test]
+    fn an_upgrade_keeps_the_launch_of_the_last_bind() {
+        let bound = "state = 'done' AND kind IN ('create', 'reset')";
+        let last = format!(
+            "DELETE FROM intents WHERE {bound} AND seq NOT IN (SELECT max(seq) FROM intents
+                 WHERE {bound} GROUP BY swarm_id, member_id)"
+        );
+        let none = "DELETE FROM intents WHERE state = 'done'".to_owned();
+        let mut wrong = Vec::new();
+        for (said, change) in [("all", String::new()), ("the last", last), ("none", none)] {
+            for late in [false, true] {
+                let mut w = World::of(TWO, &change).restart();
+                assert!(w.served(SWARM), "{said}");
+                if late {
+                    w.long_after();
+                    w = w.restart();
+                    assert!(w.served(SWARM), "{said}, late");
+                }
+                for (name, launch) in [
+                    ("own", "11"),
+                    ("plan", "13"),
+                    ("twice", "15"),
+                    ("back", "17"),
+                ] {
+                    let known = said != "none" || !["own", "plan"].contains(&name);
+                    let want = if known {
+                        Ok(launch.to_owned())
+                    } else {
+                        Err(("conflict".to_owned(), "launch_unknown".to_owned()))
+                    };
+                    let got = w.reset(name);
+                    if got != want {
+                        wrong.push(format!("{name}, {said} known, late {late}: {got:?}"));
+                        continue;
+                    }
+                    if !known {
+                        w.launch(name, "reset", "18", |_| {});
+                    }
+                    let launch = if known { launch } else { "18" };
+                    assert_eq!(w.reset(name), Ok(launch.to_owned()), "{name} again");
+                }
+                w.long_after();
+                w = w.restart();
+                assert!(w.served(SWARM), "{said}, {late}: after the resets");
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// Each way to a launch, one after the other: `member.reset` takes the last one, before and
+    /// after the retention, and after a start.
+    #[test]
+    fn a_reset_takes_the_last_launch_however_old_it_is() {
+        fn with(p: &mut Value) {
+            named(p, "z");
+        }
+        fn without(p: &mut Value) {
+            p["members"]
+                .as_array_mut()
+                .unwrap()
+                .retain(|m| m["member_id"] != "z");
+        }
+        type Step = (&'static str, fn(&mut World), &'static str);
+        let steps: [Step; 6] = [
+            (
+                "spawned",
+                |w| {
+                    w.spawn(SWARM, "z").unwrap();
+                    w.work();
+                },
+                "BB",
+            ),
+            ("adopted", |w| drop(w.commit(SWARM, with).unwrap()), "BB"),
+            (
+                "a planned reset",
+                |w| w.launch("z", "reset", "22", |_| {}),
+                "22",
+            ),
+            (
+                "a planned create",
+                |w| {
+                    w.archive("z", |_| {});
+                    w.launch("z", "create", "23", |_| {});
+                },
+                "23",
+            ),
+            ("reset", |w| assert_eq!(w.reset("z"), Ok("23".into())), "23"),
+            (
+                "came back",
+                |w| {
+                    w.archive("z", without);
+                    w.launch("z", "create", "24", with);
+                },
+                "24",
+            ),
+        ];
+        let mut wrong = Vec::new();
+        for n in 1..=steps.len() {
+            for late in [false, true] {
+                let mut w = World::new("");
+                for (_, step, _) in &steps[..n] {
+                    step(&mut w);
+                }
+                let (what, _, launch) = &steps[n.wrapping_sub(1)];
+                if late {
+                    w.long_after();
+                }
+                w = w.restart();
+                assert!(w.served(SWARM), "{what}, late {late}");
+                let got = w.reset("z");
+                if got != Ok((*launch).to_owned()) {
+                    wrong.push(format!("{what}, late {late}: {got:?}"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 }

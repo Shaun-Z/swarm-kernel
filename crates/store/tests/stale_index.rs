@@ -583,4 +583,193 @@ mod tests {
             ],
         );
     }
+
+    // ------------------------------------------------ the `archive` of an object in use
+
+    const ELSEWHERE: &str = "swarm_1123456789ABCDEFGHJKMNPQRS";
+
+    /// `kid` and another member work with the native object `shared`: `pal` of the same Swarm
+    /// or `zoe` of `ELSEWHERE`. `theirs` is the object of that other one.
+    fn sharing(swarm: &str, theirs: &str) -> H {
+        let agent = |id: &str| json!({"kind": "paseo", "agent_id": id});
+        let mut generated = vec!["kid"];
+        generated.extend((swarm == SWARM).then_some("pal"));
+        let lineage: Vec<Value> = generated
+            .iter()
+            .map(|id| {
+                json!({"member_id": id, "parent_member_id": "lead", "provider": "codex",
+                    "depth": 1, "state": "active", "activated_epoch": 1, "grants": []})
+            })
+            .collect();
+        let who = if swarm == SWARM { "pal" } else { "zoe" };
+        let kernel = json!({"authority": "kernel", "native_mode": "off", "mode_revision": 1});
+        let mut h = authority_harness::<SqliteStore>(&json!({
+            "clock": {"now_utc_ms": NOW},
+            "policy": {"format": 1, "orchestrator_member_id": "lead",
+                "roles": [{"role_id": "boss", "grants": [{"capability": "swarm.spawn"}]}],
+                "members": [{"member_id": "lead", "role_id": "boss", "provider": "claude"}],
+                "concurrency": {"per_provider": {"codex": 4}, "expiry_minutes": 30},
+                "spawn_policy": {"auto_approve": true, "max_generated_members": 6,
+                    "max_depth": 2, "allowed_providers": ["codex"]}},
+            "principals": {
+                "operator": {"kind": "operator", "id": OP, "scopes": [SWARM, ELSEWHERE]},
+                "driver_a": {"kind": "driver", "id": DRV_A, "scopes": [SWARM, ELSEWHERE],
+                    "operator": OP, "capabilities": ["lifecycle"]}},
+            "authority": {SWARM: kernel, ELSEWHERE: kernel},
+            "lineage": lineage,
+            "sessions": [
+                {"session_id": LEAD, "member_id": "lead", "driver_id": DRV_A, "epoch": 1,
+                    "binding": agent("lead")},
+                {"session_id": KID, "member_id": "kid", "driver_id": DRV_A, "epoch": 1,
+                    "binding": agent("shared")},
+                {"session_id": PAL, "member_id": who, "driver_id": DRV_A, "epoch": 1,
+                    "swarm_id": swarm, "binding": agent(theirs)}]
+        }))
+        .unwrap();
+        attach(&mut h);
+        h
+    }
+
+    fn attach(h: &mut H) {
+        let p = json!({"swarm_id": SWARM, "worker_generation": 1, "binding_kinds": ["paseo"],
+            "operation_id": format!("att-{}", texts(&raw(h),
+                "SELECT CAST(count(*) AS TEXT) FROM operations")[0])});
+        call(h, "driver_a", "driver.attach", &p).unwrap();
+    }
+
+    fn end_kid(h: &mut H) {
+        let p = json!({"swarm_id": SWARM, "scope": "remove", "target_member_id": "kid",
+            "operation_id": "stop"});
+        call(h, "operator", "member.terminate", &p).unwrap();
+    }
+
+    /// What the driver may do now, as `kind member`, and the state of the `archive` of `kid`.
+    fn leased(h: &mut H) -> (Vec<String>, String) {
+        let r = call(h, "driver_a", "driver.intents", &json!({"swarm_id": SWARM})).unwrap();
+        let of = |i: &Value| format!("{} {}", i["kind"], i["member_id"]).replace('"', "");
+        let all = r["intents"].as_array().unwrap().iter().map(of).collect();
+        let state = "SELECT state FROM intents NOT INDEXED
+            WHERE kind = 'archive' AND member_id = 'kid'";
+        (all, texts(&raw(h), state).remove(0))
+    }
+
+    /// Every index of `table`.
+    fn indexes(h: &H, table: &str) -> Vec<String> {
+        let sql = format!("SELECT name FROM pragma_index_list('{table}')");
+        texts(&raw(h), &sql)
+    }
+
+    /// No `archive` goes out for a native object that a current session uses (SPEC §14.7),
+    /// also when an index does not show that session: in the same Swarm and in another one,
+    /// lost before the `archive` was issued or after it, with and without a start.
+    #[test]
+    fn a_stale_index_hides_no_session_from_an_archive() {
+        let mut wrong = Vec::new();
+        for swarm in [SWARM, ELSEWHERE] {
+            // The control: another object is no obstacle.
+            let mut h = sharing(swarm, "other");
+            end_kid(&mut h);
+            let free = (vec!["archive kid".to_owned()], "dispatching".to_owned());
+            assert_eq!(leased(&mut h), free);
+            let all = indexes(&sharing(swarm, "shared"), "sessions");
+            assert!(all.len() > 2, "{all:?}");
+            let (mut met, mut started) = (0, 0);
+            for index in all.iter().map(Some).chain([None]) {
+                for early in [true, false] {
+                    for start in [true, false] {
+                        let mut h = sharing(swarm, "shared");
+                        if !early {
+                            end_kid(&mut h);
+                        }
+                        if let Some(index) = index {
+                            let row = format!(
+                                "SELECT CAST(rowid AS TEXT) FROM sessions WHERE session_id = '{PAL}'"
+                            );
+                            let row = texts(&raw(&h), &row)[0].parse().unwrap();
+                            lose(&h, index, "sessions", row);
+                            met += i32::from(lost(&h));
+                        }
+                        if early {
+                            end_kid(&mut h);
+                        }
+                        if start {
+                            // A start may find the index and refuse the ledger: nothing goes out then.
+                            let Ok(again) = h.restart() else {
+                                continue;
+                            };
+                            h = again;
+                            attach(&mut h);
+                            started += 1;
+                        }
+                        let got = leased(&mut h);
+                        if got != (Vec::new(), "cancelled".to_owned()) {
+                            wrong.push(format!(
+                                "{swarm}, {index:?} lost, early {early}, start {start}: {got:?}"
+                            ));
+                        }
+                    }
+                }
+            }
+            // The control starts twice; the others are the ones with a lost entry.
+            assert!(met > 4 && started > 2, "{met} {started}");
+        }
+        assert!(wrong.is_empty(), "{}: {wrong:#?}", wrong.len());
+    }
+
+    /// The bind does not see the waiting `archive` of its native object, because an index lost
+    /// it. The `archive` does not go out all the same.
+    #[test]
+    fn a_stale_index_hides_no_archive_from_a_bind() {
+        let mut wrong = Vec::new();
+        let (mut met, mut bound, mut started) = (0, 0, 0);
+        for index in indexes(&sharing(ELSEWHERE, "other"), "intents") {
+            for start in [true, false] {
+                let mut h = sharing(ELSEWHERE, "other");
+                let p = json!({"swarm_id": SWARM, "operation_id": "new", "member_id": "new",
+                    "parent": {"session_id": LEAD, "epoch": 1}, "grants": [],
+                    "provider": "codex", "replay_key": "new",
+                    "request_digest": format!("sha256:{}", "aa".repeat(32)),
+                    "launch_digest": format!("sha256:{}", "bb".repeat(32)),
+                    "prompt_digest": format!("sha256:{}", "cc".repeat(32))});
+                call(&mut h, "driver_a", "member.spawn", &p).unwrap();
+                let r = call(
+                    &mut h,
+                    "driver_a",
+                    "driver.intents",
+                    &json!({"swarm_id": SWARM}),
+                );
+                let create = r.unwrap()["intents"][0]["intent_id"].clone();
+                end_kid(&mut h);
+                let row = "SELECT CAST(rowid AS TEXT) FROM intents WHERE kind = 'archive'";
+                let row = texts(&raw(&h), row)[0].parse().unwrap();
+                lose(&h, &index, "intents", row);
+                met += i32::from(lost(&h));
+                let p = json!({"swarm_id": SWARM, "operation_id": "bind", "member_id": "new",
+                    "intent_id": create, "binding": {"kind": "paseo", "agent_id": "shared"}});
+                if call(&mut h, "driver_a", "session.bind", &p).is_err() {
+                    // Nobody uses the object then.
+                    continue;
+                }
+                bound += 1;
+                if start {
+                    // A start may find the index and refuse the ledger: nothing goes out then.
+                    let Ok(again) = h.restart() else {
+                        continue;
+                    };
+                    h = again;
+                    attach(&mut h);
+                    started += 1;
+                }
+                let (got, state) = leased(&mut h);
+                if !got.is_empty() {
+                    wrong.push(format!("{index}, start {start}: {got:?}, {state}"));
+                }
+            }
+        }
+        assert!(
+            met > 2 && bound > 2 && started > 0,
+            "{met} {bound} {started}"
+        );
+        assert!(wrong.is_empty(), "{}: {wrong:#?}", wrong.len());
+    }
 }
