@@ -1027,6 +1027,7 @@ impl<S: Store> Service<S> {
         &self,
         write: &mut LifecycleWrite,
         ended: &BTreeSet<&MemberId>,
+        past_damage: bool,
     ) -> Result<BTreeMap<MemberId, (u64, u64)>, KernelError> {
         let mut counts: BTreeMap<MemberId, (u64, u64)> = BTreeMap::new();
         if ended.is_empty() {
@@ -1046,7 +1047,8 @@ impl<S: Store> Service<S> {
                 "delivery.member_terminated",
                 format!("{} reason member_terminated", d.delivery_id),
             );
-            let Some(w) = self.plan_loss(&d, LossReason::MemberTerminated, note)? else {
+            let Some(w) = self.plan_loss(&d, LossReason::MemberTerminated, note, past_damage)?
+            else {
                 continue;
             };
             for member in [&d.sender, &d.recipient] {
@@ -1120,11 +1122,12 @@ impl<S: Store> Service<S> {
         let swarm = write.swarm;
         write.raise_lineage()?;
         let set: BTreeSet<&MemberId> = targets.iter().map(|(id, _)| id).collect();
-        let counts = self.settle_ended_deliveries(write, &set)?;
-        // The targets' current sessions only, one point read each (P3-10b3). An operator's
-        // `remove` or Stop All goes on past a row that it cannot read (SPEC §15.11).
-        let ids = targets.iter().map(|(id, _)| id);
+        // An operator's `remove` or Stop All goes on past a session that it cannot read
+        // (SPEC §15.11).
         let past_damage = matches!(origin, IntentOrigin::Remove | IntentOrigin::StopAll);
+        let counts = self.settle_ended_deliveries(write, &set, past_damage)?;
+        // The targets' current sessions only, one point read each (P3-10b3).
+        let ids = targets.iter().map(|(id, _)| id);
         let sessions: Vec<SessionRecord> = if past_damage {
             self.readable_sessions_of(&swarm, ids)?
         } else {
@@ -1414,7 +1417,7 @@ impl<S: Store> Service<S> {
             // it or by it (SPEC §15.4 "Removal and termination").
             let removed = members.policy.members().map(|m| &m.id);
             let removed = removed.filter(|id| next.member(id).is_none()).collect();
-            self.settle_ended_deliveries(&mut write, &removed)?;
+            self.settle_ended_deliveries(&mut write, &removed, false)?;
         }
         self.close_refused_proposals(&mut write, next)?;
         self.apply_plan(&mut write, members.as_ref(), next, p.into())?;

@@ -613,7 +613,7 @@ impl<S: Store> Service<S> {
                     "delivery.member_terminated",
                     format!("{} reason member_terminated", d.delivery_id),
                 );
-                if let Some(w) = self.plan_loss(&d, LossReason::MemberTerminated, note)? {
+                if let Some(w) = self.plan_loss(&d, LossReason::MemberTerminated, note, false)? {
                     let key = (
                         SettledKind::Delivery,
                         w.next.state.as_str().to_owned(),

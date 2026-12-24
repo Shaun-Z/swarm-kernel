@@ -14,7 +14,9 @@ use swarm_kernel_core::delivery::{DeliveryEvent, DeliveryState, transition};
 use swarm_kernel_core::error::KernelError;
 use swarm_kernel_core::ids::{DeliveryId, MemberId};
 use swarm_kernel_core::lineage::LifecycleWrite;
-use swarm_kernel_core::traits::{DeliveryRecord, SessionRecord, TransitionWrite, WallMs};
+use swarm_kernel_core::traits::{
+    DeliveryRecord, SessionRecord, StoreError, TransitionWrite, WallMs,
+};
 use swarm_kernel_proto::wire::DriverBinding;
 
 use crate::damage::{Unreadable, unreadable};
@@ -94,7 +96,8 @@ impl<S: Store> Service<S> {
     /// Adds to `write` the strands its session changes cause (SPEC §15.9: "in the
     /// transaction that changes the recipient's current session ... for every bound
     /// delivery of the recipient"). The recipient's session after the write is the
-    /// one it binds, or none for a session it ends (termination included). The rules
+    /// one it binds, or none for a session it ends (termination included), whether or not
+    /// the row of that session can be read. The rules
     /// run on each delivery's state as the write leaves it (Lead #224 B2): a delivery
     /// the write already settles, for example a termination's `dispatching` →
     /// `uncertain`, is stranded by merging into that settlement, keeping its
@@ -118,6 +121,23 @@ impl<S: Store> Service<S> {
                 s.member.clone(),
                 session_domain(s).map_err(|_| KernelError::Internal)?,
             );
+        }
+        // A session that ends although its row cannot be read, unless its member has a newer
+        // one that can: then that one stays current.
+        for member in write
+            .damaged_ends
+            .iter()
+            .filter_map(|e| e.session.member.as_ref())
+        {
+            if after.contains_key(member) {
+                continue;
+            }
+            let current = match self.store.current_session(&write.swarm, member) {
+                Err(StoreError::Corrupt(_)) => None,
+                read => read?,
+            };
+            let current = current.and_then(|s| session_domain(&s).ok().flatten());
+            after.insert(member.clone(), current);
         }
         if after.is_empty() {
             return Ok(Vec::new());

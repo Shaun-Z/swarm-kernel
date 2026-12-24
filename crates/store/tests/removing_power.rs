@@ -793,6 +793,98 @@ mod tests {
         assert_eq!(lease["leases"].as_array().unwrap().len(), 1);
     }
 
+    /// A delivery under way to a member whose session cannot be read, whether that member ends
+    /// or its sender does, stops no end. Nothing shows the delivery to be in its domain, so it
+    /// is stranded for good: after a repair it waits for nothing and ends at its deadline.
+    #[test]
+    fn a_delivery_to_a_damaged_session_is_stranded() {
+        for (from, to, to_session) in [(LEAD, "kid", KID), (KID, "lead", LEAD)] {
+            for end in [remove_kid(), stop_all()] {
+                for restart in [false, true] {
+                    let case = format!("to {to}, {}, restart {restart}", end["scope"]);
+                    let mut h = harness();
+                    let send = json!({"swarm_id": SWARM,
+                        "from": {"session_id": from, "epoch": 1}, "to": to, "thread_id": "t",
+                        "summary": "s", "body": "b", "idempotency_key": to});
+                    ok(&call(&mut h, "driver_a", "message.send", &send));
+                    let lease = ok(&call(
+                        &mut h,
+                        "driver_a",
+                        "driver.lease",
+                        &json!({"max": 8}),
+                    ));
+                    assert_eq!(lease["leases"].as_array().unwrap().len(), 1, "{case}");
+                    let repair = damage(&h, to_session, "binding = x'00'");
+                    if restart {
+                        h = h.restart().unwrap();
+                    }
+                    ok(&call(&mut h, "operator", "member.terminate", &end));
+                    let sql = "SELECT state || ' ' || outcome_unknown || ' ' || stranded
+                               FROM deliveries";
+                    assert_eq!(one(&h, sql).as_deref(), Some("uncertain 1 1"), "{case}");
+                    let settled = audited(&h, "delivery.member_terminated");
+                    assert!(settled[0].contains("session unreadable"), "{settled:?}");
+                    let mut h = repaired(h, &repair);
+                    h.clock.advance(1_800_000);
+                    let _ = h.tick();
+                    assert_eq!(one(&h, sql).as_deref(), Some("expired 1 1"), "{case}");
+                }
+            }
+        }
+    }
+
+    /// The end of a damaged session strands the deliveries that may have been handed off, as
+    /// the end of a readable one does: a later session of the member never gets them again.
+    /// The end of an old one changes nothing for the session that is current.
+    #[test]
+    fn the_end_of_a_damaged_session_strands_its_deliveries() {
+        let end = json!({"swarm_id": SWARM, "session": {"session_id": KID, "epoch": 1},
+            "reason": "exited", "operation_id": "end"});
+        let detach = json!({"swarm_id": SWARM, "end_sessions": true, "operation_id": "end"});
+        let sql = "SELECT state || ' ' || outcome_unknown || ' ' || stranded FROM deliveries
+                   WHERE recipient = 'kid'";
+        for state in ["uncertain", "queued"] {
+            for (method, p) in [("session.end", &end), ("driver.detach", &detach)] {
+                for set in ["ended_at = 5", "ended_at = -1", "binding = x'00'"] {
+                    for newer in [false, true] {
+                        let case = format!("{state} {method} {set} {newer}");
+                        if newer && method == "driver.detach" {
+                            continue;
+                        }
+                        let mut h = harness();
+                        with_work(&mut h);
+                        let db = raw(&h);
+                        // As a lapse of the lease leaves it.
+                        let lapsed = format!(
+                            "UPDATE deliveries SET state = '{state}', outcome_unknown = 1,
+                                 lease_open = 0 WHERE recipient = 'kid'"
+                        );
+                        assert_eq!(db.execute(&lapsed, []).unwrap(), 1);
+                        if newer {
+                            // The old row does not say that it was replaced.
+                            db.execute_batch(&format!(
+                                "CREATE TEMP TABLE t AS SELECT * FROM sessions
+                                     WHERE session_id = '{KID}';
+                                 UPDATE t SET epoch = 2,
+                                     session_id = 'sess_3123456789ABCDEFGHJKMNPQRS';
+                                 INSERT INTO sessions SELECT * FROM t"
+                            ))
+                            .unwrap();
+                        }
+                        damage(&h, KID, set);
+                        ok(&call(&mut h, "driver_a", method, p));
+                        let left = if newer {
+                            format!("{state} 1 0")
+                        } else {
+                            "uncertain 1 1".to_owned()
+                        };
+                        assert_eq!(one(&h, sql), Some(left), "{case}");
+                    }
+                }
+            }
+        }
+    }
+
     /// The damage was there before the kernel started, so the Swarm is marked and nobody is
     /// attached. What only takes power away still works, as long as the rows that it needs
     /// can be read: a delivery, an intent, a proposal or a credential of somebody is none of

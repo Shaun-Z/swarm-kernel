@@ -786,7 +786,7 @@ impl<S: Store> Service<S> {
                 note_kind,
                 format!("{} reason {}", d.delivery_id, reason.as_str()),
             );
-            if let Some(w) = self.plan_loss(d, loss, note)? {
+            if let Some(w) = self.plan_loss(d, loss, note, false)? {
                 count(SettledKind::Delivery, w.next.state.as_str());
                 abandoned.insert(d.delivery_id);
                 write.deliveries.push(w);

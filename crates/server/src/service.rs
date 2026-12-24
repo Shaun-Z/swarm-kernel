@@ -1107,6 +1107,19 @@ impl<S: Store> Service<S> {
         driver: DriverTraits,
         audit_event: AuditEvent,
     ) -> Result<Option<TransitionWrite>, KernelError> {
+        self.plan_beside(record, event, driver, audit_event, false)
+    }
+
+    /// [`Self::plan`]. With `past_damage` it goes on when the recipient's session cannot be
+    /// read: nothing shows the delivery to be in its domain then, so it is stranded.
+    fn plan_beside(
+        &self,
+        record: &DeliveryRecord,
+        event: DeliveryEvent,
+        driver: DriverTraits,
+        audit_event: AuditEvent,
+        past_damage: bool,
+    ) -> Result<Option<TransitionWrite>, KernelError> {
         let t = transition(record.status, event, driver).map_err(|_| KernelError::Internal)?;
         let mut next = t.next;
         // A retryable refusal, `not_attempted` and an idempotent lapse end the lease
@@ -1123,7 +1136,10 @@ impl<S: Store> Service<S> {
             && next.state != DeliveryState::Dispatching
             && !next.state.is_terminal()
         {
-            let current = self.recipient_domain(record)?;
+            let (current, unread) = match self.recipient_domain(record) {
+                Err(KernelError::CorruptStore(_)) if past_damage => (None, true),
+                read => (read?, false),
+            };
             match check_domain(next, &record.domain, current.as_ref()) {
                 DomainCheck::Strand => {
                     next = transition(next, DeliveryEvent::Strand, driver)
@@ -1137,6 +1153,9 @@ impl<S: Store> Service<S> {
                     audit_event
                         .detail
                         .push_str(" stranded reason owner_changed");
+                    if unread {
+                        audit_event.detail.push_str(" session unreadable");
+                    }
                 }
                 DomainCheck::Release => domain = Some(DeliveryDomain::default()),
                 DomainCheck::Keep => {}
@@ -1165,18 +1184,26 @@ impl<S: Store> Service<S> {
     /// caller uses (member termination, the switch commits, the offline downgrade):
     /// `None` when it changes nothing. An `uncertain` delivery waits for evidence and
     /// stays as it is (SPEC §14.9; verifier BUG_REPORT #1463), so it is skipped here
-    /// rather than refused by the state machine.
+    /// rather than refused by the state machine. `past_damage` is for what only removes
+    /// power: the session of the recipient need not be readable (SPEC §15.11).
     pub(crate) fn plan_loss(
         &self,
         record: &DeliveryRecord,
         reason: LossReason,
         audit_event: AuditEvent,
+        past_damage: bool,
     ) -> Result<Option<TransitionWrite>, KernelError> {
         if record.status.state == DeliveryState::Uncertain {
             return Ok(None);
         }
         let event = DeliveryEvent::AuthorizationLoss { reason };
-        self.plan(record, event, holder_traits(record), audit_event)
+        self.plan_beside(
+            record,
+            event,
+            holder_traits(record),
+            audit_event,
+            past_damage,
+        )
     }
 
     /// `message.state` for a delivery whose stored record is now `delivery`, sent to
