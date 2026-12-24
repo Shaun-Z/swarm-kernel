@@ -741,6 +741,11 @@ mod tests {
             .push(json!({"member_id": "ak",
             "parent_member_id": "alice", "provider": "codex", "depth": 1, "state": "active",
             "grants": [{"capability": "team.message", "scope": "*"}]}));
+        // An `active` member has bound a session.
+        f["sessions"].as_array_mut().unwrap().push(
+            json!({"session_id": "sess_5123456789ABCDEFGHJKMNPQRS", "member_id": "ak",
+                "driver_id": "drv_0123456789ABCDEFGHJKMNPQRS", "epoch": 1}),
+        );
         let mut removed = f["policy"].clone();
         removed["members"]
             .as_array_mut()

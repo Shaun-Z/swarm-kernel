@@ -2415,16 +2415,32 @@ impl ControlStore for SqliteStore {
         Ok(rows)
     }
 
-    fn session_without_swarm(&self, member: &MemberId) -> Result<bool, StoreError> {
+    fn sessions_without_swarm(&self) -> Result<BTreeMap<MemberId, bool>, StoreError> {
         self.read(Of::Nobody("session"), |c| {
-            c.query_row(
-                "SELECT EXISTS (SELECT 1 FROM sessions AS s NOT INDEXED
-                     WHERE s.member = ?1 AND s.ended_at IS NULL AND s.replaced_at IS NULL
-                       AND NOT EXISTS (SELECT 1 FROM swarms AS w WHERE w.swarm_id = s.swarm_id))",
-                [member.as_str()],
-                |r| r.get(0),
-            )
-            .map_err(|e| sql_err(&e))
+            let mut stmt = c
+                .prepare(
+                    "SELECT s.member, s.driver FROM sessions AS s NOT INDEXED
+                     WHERE s.ended_at IS NULL AND s.replaced_at IS NULL
+                       AND NOT EXISTS (SELECT 1 FROM swarms AS w WHERE w.swarm_id = s.swarm_id)",
+                )
+                .map_err(|e| sql_err(&e))?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((r.get::<_, String>(0).ok(), r.get::<_, String>(1).ok()))
+                })
+                .map_err(|e| sql_err(&e))?;
+            let mut found = BTreeMap::new();
+            for row in rows {
+                let (member, owner) = row.map_err(|e| sql_err(&e))?;
+                // A row that names nobody either says nothing about any member.
+                let Some(member) = member.and_then(|m| m.parse().ok()) else {
+                    continue;
+                };
+                let pull_only =
+                    owner.is_some_and(|o| o.parse::<swarm_kernel_core::ids::OperatorId>().is_ok());
+                *found.entry(member).or_insert(false) |= !pull_only;
+            }
+            Ok(found)
         })
     }
 

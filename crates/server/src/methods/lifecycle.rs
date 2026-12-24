@@ -276,6 +276,15 @@ pub(super) struct Settled {
     unarchived: Vec<MemberId>,
 }
 
+/// The open session rows that do not say readably whose they are.
+struct LostRows {
+    /// One of the Swarm names no member.
+    of_nobody: bool,
+    /// The members named by rows that name no Swarm, and whether something native may be
+    /// behind them.
+    without_swarm: BTreeMap<MemberId, bool>,
+}
+
 impl<S: Store> Service<S> {
     pub(super) fn busy(&self) -> KernelError {
         KernelError::Busy {
@@ -1076,6 +1085,57 @@ impl<S: Store> Service<S> {
         Ok(found)
     }
 
+    /// Refuses the end of `id`, which has no open session, while the row of one may be its
+    /// own. `known` keeps what the table says for the other members of a request.
+    fn not_lost(
+        &self,
+        swarm: &SwarmId,
+        id: &MemberId,
+        known: &mut Option<LostRows>,
+    ) -> Result<(), KernelError> {
+        let rows = self.lost_rows(swarm, known)?;
+        if rows.of_nobody {
+            return Err(self.damaged(swarm, "session"));
+        }
+        // Nothing says that the row is of this Swarm, so it marks none.
+        if rows.without_swarm.contains_key(id) {
+            return Err(self.damaged_unnamed("session"));
+        }
+        Ok(())
+    }
+
+    /// Whether an open session row names `id` and no Swarm, and something native may be behind
+    /// it. The member ends all the same, so the Swarm is marked, also for a pull-only one: no
+    /// policy may take the name over before the repair.
+    fn without_swarm(
+        &self,
+        swarm: &SwarmId,
+        id: &MemberId,
+        known: &mut Option<LostRows>,
+    ) -> Result<bool, KernelError> {
+        let Some(native) = self.lost_rows(swarm, known)?.without_swarm.get(id).copied() else {
+            return Ok(false);
+        };
+        // Only the mark: this request goes on.
+        let _ = self.damaged(swarm, "session");
+        Ok(native)
+    }
+
+    fn lost_rows<'a>(
+        &self,
+        swarm: &SwarmId,
+        known: &'a mut Option<LostRows>,
+    ) -> Result<&'a LostRows, KernelError> {
+        if known.is_none() {
+            let of_nobody = self.store.damaged_sessions(swarm, SessionsOf::Nobody)?;
+            *known = Some(LostRows {
+                of_nobody: !of_nobody.is_empty(),
+                without_swarm: self.store.sessions_without_swarm()?,
+            });
+        }
+        known.as_ref().ok_or(KernelError::Internal)
+    }
+
     /// Whether the `active` member `m`, which ends now, had a session that no row names any more, ended or not.
     /// An `active` generation was bound, by the write that made it `active`, and no session
     /// is ever deleted. So the Swarm is marked, and the row stays as it is: nothing says
@@ -1133,6 +1193,7 @@ impl<S: Store> Service<S> {
         let intents = self.store.open_intents(&swarm)?;
         let mut seq = next_seq(self.store.intent_max_seq(&swarm)?)?;
         let mut unnamed = None;
+        let mut lost = None;
         for (id, reason) in targets {
             let m = members.latest.get(id).ok_or(KernelError::Internal)?;
             let mut ended = m.clone();
@@ -1197,6 +1258,15 @@ impl<S: Store> Service<S> {
                     });
                 }
             }
+            // Any other end refuses past a lost session: after a repair it would have its power
+            // back when a policy has taken the name over (SPEC §15.11, Lead #814).
+            if !past_damage && m.state == LineageState::Active && !sessions.iter().any(|s| own(&s))
+            {
+                if self.lost_session(&swarm, m)? {
+                    return Err(self.already_met());
+                }
+                self.not_lost(&swarm, id, &mut lost)?;
+            }
             // An `admitted` generation never bound, so a damaged session under its name is that
             // of an earlier holder too: it stays, and nobody is told to end it.
             if past_damage && m.state == LineageState::Active {
@@ -1230,7 +1300,9 @@ impl<S: Store> Service<S> {
                 let none = write.damaged_ends.len() == before && !sessions.iter().any(|s| own(&s));
                 if native
                     || none
-                        && (self.lost_session(&swarm, m)? || self.unnamed(&swarm, &mut unnamed)?)
+                        && (self.lost_session(&swarm, m)?
+                            || self.unnamed(&swarm, &mut unnamed)?
+                            || self.without_swarm(&swarm, id, &mut lost)?)
                 {
                     settled.unarchived.push(id.clone());
                 }
@@ -1459,17 +1531,10 @@ impl<S: Store> Service<S> {
         next: &Policy,
     ) -> Result<(), KernelError> {
         let removed = members.policy.members().map(|m| &m.id);
+        let mut lost = None;
         for id in removed.filter(|id| next.member(id).is_none()) {
-            if self.store.current_session(swarm, id)?.is_some() {
-                continue;
-            }
-            // The store marks the Swarm for the first, and no Swarm for the second.
-            let unnamed = self.store.damaged_sessions(swarm, SessionsOf::Nobody)?;
-            if !unnamed.is_empty() {
-                return Err(self.damaged(swarm, "session"));
-            }
-            if self.store.session_without_swarm(id)? {
-                return Err(self.damaged_unnamed("session"));
+            if self.store.current_session(swarm, id)?.is_none() {
+                self.not_lost(swarm, id, &mut lost)?;
             }
         }
         Ok(())
