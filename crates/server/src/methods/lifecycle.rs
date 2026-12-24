@@ -1202,7 +1202,9 @@ impl<S: Store> Service<S> {
                     });
                 }
             }
-            if past_damage {
+            // An `admitted` generation never bound, so a damaged session under its name is that
+            // of an earlier holder too: it stays, and nobody is told to end it.
+            if past_damage && m.state == LineageState::Active {
                 let before = write.damaged_ends.len();
                 self.end_damaged(write, SessionsOf::Member(id), SessionEndReason::Terminated)?;
                 // Nothing native exists behind a pull-only session. An owner that cannot be
@@ -1222,7 +1224,6 @@ impl<S: Store> Service<S> {
                 let none = write.damaged_ends.len() == before && !sessions.iter().any(|s| own(&s));
                 if native
                     || none
-                        && m.state == LineageState::Active
                         && (self.lost_session(&swarm, m)? || self.unnamed(&swarm, &mut unnamed)?)
                 {
                     settled.unarchived.push(id.clone());

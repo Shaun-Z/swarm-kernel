@@ -8969,6 +8969,64 @@ mod tests {
             }
         }
 
+        /// The same when the left-over session cannot be read: it is that of an earlier holder
+        /// all the same, and nobody is told to end the agent behind it (Lead #746).
+        #[test]
+        fn a_member_that_never_bound_ends_no_damaged_session_of_its_name() {
+            type World = fn() -> H;
+            let worlds: [(&str, World); 3] = [
+                ("x", agent_of_another),
+                ("x", imported),
+                ("bob", configured),
+            ];
+            let damages = [
+                "binding = x'00'",
+                "driver = 'x'",
+                "driver = CAST(x'ff' AS TEXT)",
+                "replaced_at = 5",
+                "replaced_at = -1",
+                "epoch = -1",
+            ];
+            for (name, world) in worlds {
+                for how in ["remove", "stop_all"] {
+                    for damage in damages {
+                        let case = format!("{name} {how} {damage}");
+                        let mut h = world();
+                        let left = raw(&h)
+                            .execute(
+                                &format!(
+                                    "UPDATE sessions SET {damage} WHERE swarm_id = ?1
+                                     AND member = ?2 AND ended_at IS NULL AND replaced_at IS NULL"
+                                ),
+                                [BAD, name],
+                            )
+                            .unwrap();
+                        assert_eq!(left, 1, "{case}");
+                        let before = sessions(&h);
+                        let mut p = json!({"swarm_id": BAD, "operation_id": "end", "scope": how});
+                        if how == "remove" {
+                            p["target_member_id"] = json!(name);
+                        }
+                        let o = caller(&h, "operator");
+                        let r = done(&mut h, &o, "member.terminate", &p);
+                        let ended = r["terminated"].as_array().unwrap();
+                        assert!(ended.iter().any(|m| m["member_id"] == name), "{case}: {r}");
+                        assert!(r.get("unarchived_members").is_none(), "{case}: {r}");
+                        assert_eq!(sessions(&h), before, "{case}");
+                        let archived: i64 = raw(&h)
+                            .query_row(
+                                "SELECT count(*) FROM intents WHERE swarm_id = ?1
+                                 AND member_id = ?2 AND kind = 'archive'",
+                                [BAD, name],
+                                |r| r.get(0),
+                            )
+                            .unwrap();
+                        assert_eq!(archived, 0, "{case}");
+                    }
+                }
+            }
+        }
+
         /// Beside a left-over session, a member whose own session ended before leaves nothing
         /// behind: the left-over row says readably that it is not this member's.
         #[test]
