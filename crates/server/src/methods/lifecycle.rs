@@ -1390,6 +1390,7 @@ impl<S: Store> Service<S> {
         let mut write = LifecycleWrite::new(*swarm, now, record.lineage_revision);
         let members = self.members(swarm)?;
         if let Some(members) = &members {
+            self.removed_are_known(swarm, members, next)?;
             let effective = members.effective();
             let mut targets: Vec<(u32, MemberId)> = Vec::new();
             for removed in members
@@ -1445,6 +1446,33 @@ impl<S: Store> Service<S> {
             deliveries,
             intents,
         }))
+    }
+
+    /// Refuses to remove a configured member for whom no open session is found while the
+    /// row of one does not say whose it is: after a repair that session would have its power
+    /// back as soon as a policy uses the name again (SPEC §15.11, Lead #797). A pull-only
+    /// session counts too, because it is the power that comes back and not an agent.
+    fn removed_are_known(
+        &self,
+        swarm: &SwarmId,
+        members: &Members,
+        next: &Policy,
+    ) -> Result<(), KernelError> {
+        let removed = members.policy.members().map(|m| &m.id);
+        for id in removed.filter(|id| next.member(id).is_none()) {
+            if self.store.current_session(swarm, id)?.is_some() {
+                continue;
+            }
+            // The store marks the Swarm for the first, and no Swarm for the second.
+            let unnamed = self.store.damaged_sessions(swarm, SessionsOf::Nobody)?;
+            if !unnamed.is_empty() {
+                return Err(self.damaged(swarm, "session"));
+            }
+            if self.store.session_without_swarm(id)? {
+                return Err(self.damaged_unnamed("session"));
+            }
+        }
+        Ok(())
     }
 
     /// Ends, in the commit's write, the current session of every configured member

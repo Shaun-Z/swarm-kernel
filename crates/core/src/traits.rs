@@ -823,6 +823,12 @@ pub trait ControlStore {
     ) -> Result<Vec<DamagedSession>, StoreError> {
         Ok(Vec::new())
     }
+    /// Whether a session row that is marked neither as ended nor as replaced names `member`
+    /// and no Swarm of the ledger. It reads the table. A store without unreadable rows has
+    /// none.
+    fn session_without_swarm(&self, _member: &MemberId) -> Result<bool, StoreError> {
+        Ok(false)
+    }
     /// The current session of `member` in `swarm`: its highest-epoch session, unless
     /// that one has ended (SPEC §15.4 "A session ends").
     fn current_session(

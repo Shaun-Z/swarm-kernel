@@ -2415,6 +2415,19 @@ impl ControlStore for SqliteStore {
         Ok(rows)
     }
 
+    fn session_without_swarm(&self, member: &MemberId) -> Result<bool, StoreError> {
+        self.read(Of::Nobody("session"), |c| {
+            c.query_row(
+                "SELECT EXISTS (SELECT 1 FROM sessions AS s NOT INDEXED
+                     WHERE s.member = ?1 AND s.ended_at IS NULL AND s.replaced_at IS NULL
+                       AND NOT EXISTS (SELECT 1 FROM swarms AS w WHERE w.swarm_id = s.swarm_id))",
+                [member.as_str()],
+                |r| r.get(0),
+            )
+            .map_err(|e| sql_err(&e))
+        })
+    }
+
     fn look_up(&mut self, how: Lookups) {
         self.lookups = how;
     }

@@ -10561,6 +10561,83 @@ mod tests {
             untouched(&h, &before, "configured");
         }
 
+        /// A policy that takes `dora` out while the row of her session does not say whose it
+        /// is gets `corrupt_store`: the session would have its power back when a later policy
+        /// uses the name again (#794, #797). One that takes nobody out goes on.
+        #[test]
+        fn a_configured_member_with_a_lost_session_is_not_removed() {
+            let old = id("sess", BAD, 5);
+            let commit = |h: &mut H, name: &str, named: bool, plan: &Value| {
+                let o = caller(h, "operator");
+                let now = done(h, &o, "policy.get", &json!({"swarm_id": BAD}));
+                let mut policy = now["policy"].clone();
+                let members = policy["members"].as_array_mut().unwrap();
+                if named && !members.iter().any(|m| m["member_id"] == "dora") {
+                    let mut dora = members[0].clone();
+                    dora["member_id"] = json!("dora");
+                    members.push(dora);
+                }
+                members.retain(|m| named || m["member_id"] != "dora");
+                let p = json!({"swarm_id": BAD, "expected_revision": now["revision"],
+                    "digest": digest("dd"), "policy": policy, "plan": plan,
+                    "operation_id": name});
+                approve(h, "policy.commit", &p, number(name));
+                call(h, "operator", "policy.commit", &p)
+            };
+            let archive = json!([{"action": "archive", "member_id": "dora",
+                "replay_key": "rk-dora", "expected_session": who(5, 1)}]);
+            for (set, back, marked, native) in [
+                ("member = ''", "member = 'dora'".to_owned(), true, true),
+                ("swarm_id = 'x'", format!("swarm_id = '{BAD}'"), false, true),
+                // Nothing native is behind a pull-only one, but its power is the same.
+                ("member = ''", String::new(), true, false),
+            ] {
+                let mut h = plain();
+                attach(&mut h, "attach-a");
+                let change = |h: &H, set: &str| {
+                    let sql = format!("UPDATE sessions SET {set} WHERE session_id = '{old}'");
+                    assert_eq!(raw(h).execute(&sql, []).unwrap(), 1);
+                };
+                let sql = "DELETE FROM credentials WHERE swarm_id = ?1 AND member = 'dora'";
+                raw(&h).execute(sql, [BAD]).unwrap();
+                if !native {
+                    change(&h, &format!("driver = '{OP}'"));
+                }
+                change(&h, set);
+                ok(&commit(&mut h, "nobody", true, &json!([])));
+                let before = whole(&h);
+                for (name, plan) in [("empty", &json!([])), ("archive", &archive)] {
+                    let r = commit(&mut h, name, false, plan);
+                    assert_eq!(r.code().as_deref(), Some("corrupt_store"), "{set} {name}");
+                    if marked {
+                        break;
+                    }
+                }
+                let kept = |h: &H| -> Vec<String> {
+                    let mut all = whole(h);
+                    all.retain(|r| !r.starts_with("operator_") && !r.starts_with("audit: "));
+                    all
+                };
+                let mut before = before;
+                before.retain(|r| !r.starts_with("operator_") && !r.starts_with("audit: "));
+                same(&kept(&h), &before, set);
+                assert_eq!(h.service.is_served(&BAD.parse().unwrap()), !marked, "{set}");
+                if !native {
+                    continue;
+                }
+                change(&h, &back);
+                let mut h = h.restart().unwrap();
+                ok(&commit(&mut h, "gone", false, &archive));
+                ok(&commit(&mut h, "again", true, &json!([])));
+                attach(&mut h, "attach-b");
+                let p = json!({"swarm_id": BAD, "from": who(5, 1), "to": "lead", "thread_id": "t",
+                    "summary": "s", "body": "b", "idempotency_key": "old"});
+                let d = caller(&h, "driver");
+                let (r, ..) = answer(&mut h, &d, "message.send", &p);
+                assert!(r.contains("\"conflict\""), "{set}: {r}");
+            }
+        }
+
         /// What cannot be settled is not served, and the next start tries again. The other
         /// Swarms go on.
         #[test]
