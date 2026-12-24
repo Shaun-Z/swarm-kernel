@@ -4035,7 +4035,8 @@ impl SqliteStore {
     pub fn back_to_v11(self) -> Result<(), StoreError> {
         self.conn
             .execute_batch(
-                "DROP INDEX deliveries_inbox;
+                "DROP TABLE used_members;
+                 DROP INDEX deliveries_inbox;
                  ALTER TABLE deliveries DROP COLUMN exposed;
                  DROP TABLE credentials;
                  ALTER TABLE swarm_authority DROP COLUMN origin;
