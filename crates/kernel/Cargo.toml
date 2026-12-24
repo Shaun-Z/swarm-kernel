@@ -33,5 +33,9 @@ swarm-kernel-testkit = { path = "../testkit" }
 # The tests damage a stored ledger, as no kernel would.
 rusqlite.workspace = true
 
+[target.'cfg(unix)'.dev-dependencies]
+# A pseudo-terminal for the tests of secret input; not in the shipped binary.
+rustix = { workspace = true, features = ["fs", "pty"] }
+
 [lints]
 workspace = true
