@@ -499,6 +499,7 @@ impl SqliteStore {
         self.names_as_used(&swarms, Look::Ledger)?;
         self.message_numbers(&swarms)?;
         self.principals_and_scopes(&swarms, &mut notes)?;
+        self.passphrases_as_owned(&mut notes)?;
         self.operation_keys(&mut notes)?;
         if self.last_audit_number()? > MAX_NUMBER {
             notes.push(
@@ -1918,6 +1919,20 @@ impl SqliteStore {
         Ok(())
     }
 
+    /// A passphrase that names nobody. If it could be the one of an operator that seems to
+    /// have none, nobody knows who has to be asked for an approval, and nothing is served.
+    fn passphrases_as_owned(&self, notes: &mut Vec<String>) -> Result<(), OpenError> {
+        match crate::operator::nobodys_passphrase(&self.conn) {
+            Ok((_, true)) => Err(OpenError::Corrupt),
+            Ok((true, false)) => {
+                notes.push(row_note("passphrase"));
+                Ok(())
+            }
+            Ok((false, false)) => Ok(()),
+            Err(e) => Err(OpenError::from(crate::codec::sql_err(&e))),
+        }
+    }
+
     /// The keys of `meta` and `counters`. A row under another key is a lost one: the
     /// kernel would take a new identity, or give numbers a second time.
     fn check_keys(&self, swarms: &Swarms) -> Result<(), OpenError> {
@@ -2468,6 +2483,60 @@ mod tests {
             assert_eq!(now, version, "{name}");
             std::fs::remove_dir_all(dir).unwrap();
         }
+    }
+
+    /// A passphrase whose owner cannot be told is not "no passphrase": the operator would act
+    /// without an approval and could set another one (SPEC §15.11, defect F of #970).
+    #[cfg(unix)]
+    #[test]
+    fn a_passphrase_of_nobody_is_not_no_passphrase() {
+        use swarm_kernel_core::operator::OperatorStore as _;
+        const A: &str = "op_2123456789ABCDEFGHJKMNPQRS";
+        const B: &str = "op_3123456789ABCDEFGHJKMNPQRS";
+        let passphrase =
+            |of: &str| format!("INSERT INTO operator_passphrase VALUES ({of}, 'p', 'r', 1, 1, 1);");
+        let principals = format!(
+            "PRAGMA foreign_keys = OFF;
+             INSERT INTO principals (principal_id, kind, epoch, token_hash, revoked)
+             VALUES ('{A}', 'operator', 1, zeroblob(32), 0), ('{B}', 'operator', 1, NULL, 1);"
+        );
+        let other = |of: &str| {
+            format!("PRAGMA foreign_keys = OFF; UPDATE operator_passphrase SET principal_id = {of}")
+        };
+        let has = |s: &SqliteStore| s.has_passphrase(&A.parse().unwrap());
+        let version = crate::schema::MIGRATIONS.len();
+        let mine = format!("'{A}'");
+        let nobody = [
+            "''",
+            "'x y'",
+            "CAST(x'ff' AS TEXT)",
+            "'op_9'",
+            &format!("'{B}'"),
+        ];
+        for (n, of) in nobody.into_iter().enumerate() {
+            let fill = principals.clone() + &passphrase(&mine);
+            let dir = ledger_at(&format!("phrase-{n}"), version, &fill);
+            let store = serve(&dir).unwrap();
+            assert_eq!(has(&store), Ok(true));
+            // While the kernel runs, and at the next start.
+            store.conn.execute_batch(&other(of)).unwrap();
+            assert_eq!(has(&store), Err(StoreError::corrupt()), "{of}");
+            assert!(store.passphrase(&A.parse().unwrap()).is_err(), "{of}");
+            drop(store);
+            assert_eq!(serve(&dir).unwrap_err(), OpenError::Corrupt, "{of}");
+            std::fs::remove_dir_all(&dir).unwrap();
+
+            // It is of nobody who acts when the operator has its own.
+            let fill = principals.clone() + &passphrase(&mine) + &passphrase(of);
+            let dir = ledger_at(&format!("phrases-{n}"), version, &fill);
+            let mut store = serve(&dir).unwrap();
+            assert_eq!(has(&store), Ok(true));
+            assert_eq!(store.take_start_notes(), [row_note("passphrase")], "{of}");
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+        let dir = ledger_at("phrase-none", version, &principals);
+        assert_eq!(has(&serve(&dir).unwrap()), Ok(false));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// What an older kernel left out is written out by the upgrade and reads as before.

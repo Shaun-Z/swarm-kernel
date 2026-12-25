@@ -68,6 +68,38 @@ pub(crate) fn forget_operator(tx: &Connection, principal: &str) -> Result<(), St
     .map(drop)
 }
 
+/// SQL for a passphrase that is nobody's. A revocation deletes the passphrase with the token,
+/// so the name in this row is damaged, or the row that it named is lost.
+const NOBODYS_PASSPHRASE: &str = "SELECT 1 FROM operator_passphrase AS o NOT INDEXED
+    WHERE NOT EXISTS (SELECT 1 FROM principals AS p NOT INDEXED
+        WHERE p.principal_id = o.principal_id AND NOT (p.revoked = 1 AND p.token_hash IS NULL))";
+
+/// Whether a passphrase is stored that is nobody's, and whether it could be the one of an
+/// operator that is not revoked and has none.
+pub(crate) fn nobodys_passphrase(c: &Connection) -> rusqlite::Result<(bool, bool)> {
+    c.query_row(
+        &format!(
+            "SELECT EXISTS ({NOBODYS_PASSPHRASE}),
+                    EXISTS ({NOBODYS_PASSPHRASE}) AND EXISTS (
+                        SELECT 1 FROM principals AS p NOT INDEXED
+                        WHERE p.kind = 'operator' AND p.revoked = 0 AND NOT EXISTS (
+                            SELECT 1 FROM operator_passphrase AS o NOT INDEXED
+                            WHERE o.principal_id = p.principal_id))"
+        ),
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )
+}
+
+/// Without a passphrase an operator needs no approval on a `native` Swarm and may set one, so
+/// "none" is answered only when no stored one could be this operator's.
+fn surely_none(c: &Connection) -> Result<(), StoreError> {
+    match nobodys_passphrase(c).map_err(|e| sql_err(&e))? {
+        (false, _) => Ok(()),
+        (true, _) => Err(corrupt()),
+    }
+}
+
 const GRANT_COLUMNS: &str = "grant_id, principal_id, node_id, instance_id, kind, method, swarm_id,
     operation_id, request_digest, issued_at, expires_at, consumed_at";
 
@@ -161,14 +193,18 @@ const GRANT_SWARM: &str = "SELECT swarm_id FROM operator_grants WHERE request_di
 impl OperatorStore for SqliteStore {
     fn has_passphrase(&self, operator: &OperatorId) -> Result<bool, StoreError> {
         self.read(Of::Nobody("passphrase"), |c| {
-            c.query_row(
-                "SELECT 1 FROM operator_passphrase WHERE principal_id = ?1",
-                [operator.to_string()],
-                |_| Ok(()),
-            )
-            .optional()
-            .map(|r| r.is_some())
-            .map_err(|e| sql_err(&e))
+            let stored = c
+                .query_row(
+                    "SELECT 1 FROM operator_passphrase NOT INDEXED WHERE principal_id = ?1",
+                    [operator.to_string()],
+                    |_| Ok(()),
+                )
+                .optional()
+                .map_err(|e| sql_err(&e))?;
+            if stored.is_none() {
+                surely_none(c)?;
+            }
+            Ok(stored.is_some())
         })
     }
 
@@ -178,12 +214,15 @@ impl OperatorStore for SqliteStore {
             let row: Option<Row> = c
                 .query_row(
                     "SELECT phc, recovery_phc, format, set_at, changed_at
-                     FROM operator_passphrase WHERE principal_id = ?1",
+                     FROM operator_passphrase NOT INDEXED WHERE principal_id = ?1",
                     [operator.to_string()],
                     |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
                 )
                 .optional()
                 .map_err(|e| sql_err(&e))?;
+            if row.is_none() {
+                surely_none(c)?;
+            }
             row.map(|(phc, recovery_phc, format, set, changed)| {
                 Ok(PassphraseRecord {
                     principal: *operator,
