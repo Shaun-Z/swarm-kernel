@@ -196,14 +196,17 @@ impl<S: Store> Service<S> {
         Ok(detail)
     }
 
-    /// Everything that `begin` refuses because of the ledger: the call runs it after the grant
-    /// is consumed, and `operator approve` before it asks for the passphrase. The record and
-    /// the revisions are those the switch starts from.
+    /// The checks of `begin` that SPEC §14.9 lists, for `operator approve` before it asks for the
+    /// passphrase. The call makes them after the grant is consumed.
     pub fn check_begin(
         &self,
         operator: &OperatorId,
         p: &SwarmModeBeginParams,
     ) -> Result<(), KernelError> {
+        // The call refuses this one before the gate.
+        if self.authority_of(&p.swarm_id.0)?.is_created() {
+            return Err(refused(Reason::NotExtensionSwarm));
+        }
         let (_, _, policy) = self.check_expected(p)?;
         match p.to.0 {
             Authority::Native => self.open_rows_of(&p.swarm_id.0).map(drop),

@@ -711,6 +711,21 @@ mod tests {
         assert!(tried > 100, "{tried}");
     }
 
+    /// A created Swarm never switches, and nobody is asked for a passphrase for it.
+    #[test]
+    fn a_switch_of_a_created_swarm_is_not_approved() {
+        let mut w = World::with(json!({"policy": kernel_policy(),
+            "authority": {SWARM: {"origin": "created", "created_title": "T",
+                "authority": "kernel", "native_mode": "off", "created_placement": "w"}}}));
+        let p = json!({"swarm_id": SWARM, "operation_id": "op-1", "to": "native",
+            "native_mode": "off", "expected_mode_revision": 0, "expected_policy_revision": 1,
+            "expected_placement_revision": 0, "drain_timeout_ms": 60_000, "host": host()});
+        let e = w.shown("paseo.swarm.mode.begin", &p).unwrap_err();
+        assert!(e.contains("not_extension_swarm"), "{e}");
+        let e = w.call("operator", "paseo.swarm.mode.begin", &p);
+        assert_eq!(e.unwrap_err(), "not_extension_swarm");
+    }
+
     /// The numbers of what is open leave no session out: one that cannot be read refuses the
     /// text, in both directions.
     #[test]
