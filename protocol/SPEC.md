@@ -479,7 +479,7 @@ This section is node-local and not part of the wire protocol. It defines how pri
   - nothing readable says that it is somebody else's: neither an answer to another stored principal nor the last switch to `kernel`, which imported it;
   - its parent is missing or cannot be read.
 
-  **A member without a row.** Retention removes a member some time after its end, and damage can remove one that runs. The stored answers decide then: one to another driver spares the member when it says who the parent is, and that parent is a member of the policy or is itself spared. The policy spares a member that no stored answer calls spawned. When the policy cannot be read, it spares nobody.
+  **A member without a row.** Retention removes a member some time after its end, and damage can remove one that runs. The stored answers decide then: one to another driver spares the member when it says who the parent is, and that parent is a member of the policy or is itself spared. The policy spares a member that no stored answer calls spawned. When the policy cannot be read, it spares nobody. An answer does not name its Swarm; the member's row and its `create` do. Once retention has removed both, the answer counts for the messages in every Swarm that has the name, also for those of a policy member with the same name. For a current session it then no longer counts.
 
   Retention removes the `create` of a member that runs. That alone makes no member of another driver count.
 

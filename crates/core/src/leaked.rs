@@ -655,9 +655,10 @@ impl<'a> Named<'a> {
 /// |---|---|---|
 /// | generation without a session | itself | it is clean |
 /// | current session | the live generations of its member, but not one that readably never started | all of them are clean, or a readable policy has the member and no stored answer of this Swarm says that it was spawned |
-/// | the same, no row of the member in any state | the stored answers ([`Clean::gone`]) | they name only other principals, up to a member that is spared; or the policy, as above |
+/// | the same, no row of the member in any state | the stored answers ([`Clean::gone`]) | they name only other principals, up to a member that is spared; or the policy, as above, also when the only answer cannot be read |
 /// | message | all generations of its sender, ended ones too, because it names only the member | all of them are clean; or the policy, as above; or a readable policy lacks the sender, no answer names it and no session of it is suspended for that: the policy had it once |
-/// | the same, no row of the sender in any state | the stored answers | as for a session |
+/// | the same, no row of the sender in any state | the stored answers | as for a session, but an answer that does not say its Swarm counts for each: retention removed what did |
+/// | the same, sender or Swarm not readable | every row and every answer that can be meant | all of them are spared |
 /// | pending proposal | its parent, as a live generation | another principal asked for it too, and the parent is clean or of the policy |
 /// | open `create`, `reset`, `rebind` | who leased it, and who set its place | only another driver leased it, or nobody, and an operator or another driver set the place |
 /// | open `reset`, also | its member, as a message | as there: its launch comes from the last bind, for a generated member from the holder; that of a policy member comes from a plan |
@@ -761,7 +762,7 @@ impl<'a, K> Clean<'a, K> {
                         let mut nameless = self.nameless.iter();
                         !(self.may_be_generated(swarm, name)
                             && nameless.any(|at| self.may_be(*at, Some(swarm), Some(name))))
-                            && !self.gone(swarm, name, seen)
+                            && !self.gone(swarm, name, self.ever, seen)
                     }
                     // The policy had it once, or retention removed the row of an ended one.
                     Some(_) if self.ever && !self.may_be_generated(swarm, name) => true,
@@ -785,13 +786,23 @@ impl<'a, K> Clean<'a, K> {
 
     /// Whether a row of the member should be stored, is not, and nothing says that the member
     /// is not the driver's. One of the policy needs a row only when an answer of this Swarm
-    /// says that it was spawned.
-    fn gone(&self, swarm: SwarmId, name: &MemberId, seen: &mut BTreeSet<MemberId>) -> bool {
+    /// says that it was spawned. With `any` it is enough that the answer does not say its
+    /// Swarm: retention removed what did, and with it a member that had the name before.
+    fn gone(
+        &self,
+        swarm: SwarmId,
+        name: &MemberId,
+        any: bool,
+        seen: &mut BTreeSet<MemberId>,
+    ) -> bool {
         if self.rows.contains(&(swarm, name)) {
             return false;
         }
         let policy = self.found.policies.get(&swarm);
-        let spawned = || self.answers.of(swarm, name).any(|a| a.swarm.is_some());
+        let spawned = || {
+            let mut answers = self.answers.of(swarm, name);
+            answers.any(|a| any || a.swarm.is_some())
+        };
         (!policy.is_some_and(|p| p.contains(name)) || spawned())
             && !self.answered(swarm, name, seen)
     }
@@ -812,15 +823,28 @@ impl<'a, K> Clean<'a, K> {
             .is_some_and(|m| same(m.swarm, swarm) && same(m.member.as_ref(), name))
     }
 
+    /// Whether a member that is not settled can be this one although no row of it is stored.
+    fn theirs_without_a_row(&self, swarm: Option<SwarmId>, name: Option<&MemberId>) -> bool {
+        if let (Some(swarm), Some(name)) = (swarm, name) {
+            return !self.named.contains_key(&(swarm, name));
+        }
+        // Without a row only an answer says that somebody was spawned.
+        let swarms = match swarm {
+            Some(s) => vec![s],
+            None => self.found.authority.keys().copied().collect(),
+        };
+        let names = self.answers.by.keys().copied();
+        let mut names = names.filter(|n| name.is_none_or(|name| name == *n));
+        self.answers.any || names.any(|n| swarms.iter().any(|s| !self.settled(Some(*s), Some(n))))
+    }
+
     /// Whether what this member did or has counts as the driver's: the member can be one
     /// that does, and nothing says that it is not. With `bound` only one that had a session.
     fn theirs(&self, swarm: Option<SwarmId>, name: Option<&MemberId>, bound: bool) -> bool {
         if self.settled(swarm, name) {
             return false;
         }
-        if let (true, Some(swarm), Some(name)) = (self.ever, swarm, name)
-            && !self.named.contains_key(&(swarm, name))
-        {
+        if self.ever && self.theirs_without_a_row(swarm, name) {
             return true;
         }
         self.found.members.iter().enumerate().any(|(at, m)| {
@@ -880,7 +904,7 @@ impl<K: Clone> Planner<'_, K> {
         let found = self.found;
         for s in found.sessions.iter().filter(|s| s.current) {
             let gone = s.swarm.zip(s.member.as_ref());
-            let gone = gone.filter(|(w, m)| ever.gone(*w, m, &mut BTreeSet::new()));
+            let gone = gone.filter(|(w, m)| ever.gone(*w, m, false, &mut BTreeSet::new()));
             self.gone.extend(gone.map(|(w, m)| (w, m.clone())));
             if self.whose.others_session(s.owner)
                 && gone.is_none()
