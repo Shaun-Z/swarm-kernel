@@ -120,6 +120,10 @@ mod tests {
 
     impl World {
         fn new() -> Self {
+            Self::on(&json!({"origin": "created", "authority": "kernel", "native_mode": "off"}))
+        }
+
+        fn on(authority: &Value) -> Self {
             let session = |id: &str, name: &str| {
                 json!({"session_id": id, "member_id": name, "driver_id": DRV, "epoch": 1,
                     "binding": {"kind": "paseo", "agent_id": format!("agent-{name}")}})
@@ -133,8 +137,7 @@ mod tests {
                         "operator": OP},
                     "driver": {"kind": "driver", "id": DRV, "scopes": [SWARM], "operator": OP,
                         "capabilities": ["ack", "lifecycle"]}},
-                "authority": {SWARM: {"origin": "created", "authority": "kernel",
-                    "native_mode": "off"},
+                "authority": {SWARM: authority,
                     NATIVE: {"authority": "native", "native_mode": "off"}},
                 "sessions": [session(LEAD, "lead"), session(ALICE, "alice")],
                 "grants": []
@@ -2275,6 +2278,191 @@ mod tests {
             assert_eq!((w.ledger(), w.grants().as_str()), (before, left), "{table}");
             db.execute_batch("DROP TRIGGER t").unwrap();
             assert_eq!(w.call("operator", "policy.commit", &p).is_ok(), left == "1");
+        }
+    }
+
+    // ------------------------------------- the ordinary work of drivers and agents (#1013)
+
+    impl World {
+        /// What a driver and the agents do all the time, once. No operator does any of it.
+        fn ordinary_work(&mut self) {
+            let r = self.done("driver", "driver.intents", &json!({"swarm_id": SWARM}));
+            for i in r["intents"].as_array().unwrap() {
+                let p = json!({"intent_id": i["intent_id"], "lease_epoch": i["lease_epoch"],
+                    "outcome": {"kind": "refused", "retryable": true, "reason": "down"}});
+                self.done("driver", "driver.intent_report", &p);
+            }
+            let key = self.op();
+            self.send("bob", &key);
+            let r = self.done("driver", "driver.lease", &json!({"max": 8}));
+            for l in r["leases"].as_array().unwrap() {
+                let p = json!({"delivery_id": l["delivery_id"], "lease_epoch": l["lease_epoch"],
+                    "outcome": {"kind": "failed", "retryable": true, "reason": "down"}});
+                let _ = self.call("driver", "driver.report", &p);
+            }
+            let name = format!("temp-{}", self.op());
+            self.worker("lead", &name);
+            let p = json!({"swarm_id": SWARM, "operation_id": self.op(), "scope": "self",
+                "session": self.session("lead").unwrap(), "target_member_id": name});
+            let _ = self.call("driver", "member.terminate", &p);
+            let name = format!("asked-{}", self.op());
+            self.ask("lead", &name);
+        }
+    }
+
+    /// Nothing that a driver or an agent does all the time ends an approval, or makes the
+    /// approved call fail after it is used up. Each call here is one that works.
+    #[test]
+    fn ordinary_work_ends_no_approval() {
+        type Request = fn(&mut World) -> (&'static str, Value);
+        fn of(w: &mut World, method: &str) -> (&'static str, Value) {
+            let mut all = requests(w).into_iter();
+            all.find(|(m, _)| *m == method).unwrap()
+        }
+        let cases: [(&str, Request); 14] = [
+            ("placement", |w| {
+                *w = World::on(&json!({"authority": "kernel", "native_mode": "off",
+                    "mode_revision": 1}));
+                let alice = w.session("alice").unwrap();
+                let refs = json!({"project_ref": "p", "workspace_ref": "w"});
+                (
+                    "placement.change",
+                    json!({"swarm_id": SWARM, "expected_placement_revision": 0,
+                        "placement": refs, "operation_id": "o-1",
+                        "rebind": [{"member_id": "alice", "expected_session": alice,
+                            "replay_key": "r-1"}]}),
+                )
+            }),
+            ("credential", |w| {
+                let p = json!({"swarm_id": SWARM, "member_id": "bob", "expected_session": null,
+                    "operation_id": "o-0"});
+                w.gated("session.open", &p).unwrap();
+                (
+                    "session.credential.issue",
+                    json!({"swarm_id": SWARM, "operation_id": "o-1",
+                        "session": w.session("bob").unwrap()}),
+                )
+            }),
+            ("member.approve", |w| of(w, "member.approve")),
+            ("window.open", |w| of(w, "shadow.window.open")),
+            ("window.close", |w| of(w, "shadow.window.close")),
+            ("window.discard", |w| of(w, "shadow.window.discard")),
+            ("create", |w| of(w, "swarm.create")),
+            ("register", |w| of(w, "swarm.register")),
+            ("retry", |w| of(w, "intent.resolve")),
+            ("delivery", |w| of(w, "delivery.resolve")),
+            ("adopt and remove", |w| {
+                w.worker("alice", "kid");
+                ("policy.commit", w.commit(&["lead", "bob", "kid"]))
+            }),
+            ("plan", |w| {
+                let mut p = w.commit(&["lead", "alice", "bob", "carol"]);
+                let entry = |action: &str, name: &str, session: Option<Value>| {
+                    let mut e = json!({"action": action, "member_id": name,
+                        "replay_key": format!("rk-{name}"), "launch_digest": digest("11"),
+                        "prompt_digest": digest("22"), "binding_kind": "paseo"});
+                    if let Some(s) = session {
+                        e["expected_session"] = s;
+                    }
+                    e
+                };
+                let alice = w.session("alice");
+                p["plan"] = json!([
+                    entry("reset", "alice", alice),
+                    entry("create", "carol", None)
+                ]);
+                ("policy.commit", p)
+            }),
+            ("open", |_| {
+                (
+                    "session.open",
+                    json!({"swarm_id": SWARM, "member_id": "bob",
+                    "expected_session": null, "operation_id": "o-1"}),
+                )
+            }),
+            ("abandon", |w| {
+                w.spawn("alice", "kid");
+                let id = w.one("SELECT intent_id FROM intents WHERE kind = 'create'");
+                (
+                    "intent.resolve",
+                    json!({"intent_id": id, "action": "abandon",
+                    "operation_id": "o-1"}),
+                )
+            }),
+        ];
+        let wrong: Vec<String> = std::thread::scope(|s| {
+            let runs: Vec<_> = cases
+                .chunks(2)
+                .map(|some| {
+                    s.spawn(move || {
+                        let mut wrong = Vec::new();
+                        for (name, request) in some {
+                            let mut w = World::new();
+                            let (method, p) = request(&mut w);
+                            w.approved(method, &p);
+                            for _ in 0..3 {
+                                w.ordinary_work();
+                            }
+                            if let Err(e) = w.call("operator", method, &p) {
+                                wrong.push(format!("{name}: {e}"));
+                            }
+                        }
+                        wrong
+                    })
+                })
+                .collect();
+            runs.into_iter().flat_map(|r| r.join().unwrap()).collect()
+        });
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// The one known exception (SPEC §12.4, Lead #1017): the switch to `native` names the
+    /// lineage revision and the driver epoch, so one spawn or one attach ends its approval.
+    /// H1-6 decides whether that stays; a change there has to change this test.
+    #[test]
+    fn a_spawn_or_an_attach_ends_the_approval_of_the_switch_to_native() {
+        type Work = fn(&mut World);
+        let cases: [(&str, Work, Result<(), &str>); 5] = [
+            ("nothing", |_| {}, Ok(())),
+            ("mail", |w| drop(w.send("alice", "k-1")), Ok(())),
+            (
+                "lease",
+                |w| drop(w.done("driver", "driver.lease", &json!({"max": 1}))),
+                Ok(()),
+            ),
+            (
+                "spawn",
+                |w| drop(w.spawn("lead", "temp")),
+                Err("conflict revision_mismatch"),
+            ),
+            (
+                "attach",
+                |w| {
+                    let p = json!({"swarm_id": SWARM, "worker_generation": 1,
+                        "binding_kinds": ["paseo"], "operation_id": w.op()});
+                    w.done("driver", "driver.attach", &p);
+                },
+                Err("conflict revision_mismatch"),
+            ),
+        ];
+        for (name, work, want) in cases {
+            let mut w = World::on(&json!({"authority": "kernel", "native_mode": "off",
+                "mode_revision": 1}));
+            let now = w.done("operator", "swarm.mode.get", &json!({"swarm_id": SWARM}));
+            let p = json!({"swarm_id": SWARM, "operation_id": "o-1", "to": "native",
+                "native_mode": "off", "drain_timeout_ms": 60_000,
+                "expected_mode_revision": now["record"]["mode_revision"],
+                "expected_policy_revision": now["policy_revision"],
+                "expected_lineage_revision": now["lineage_revision"],
+                "expected_placement_revision": now["record"]["placement_revision"],
+                "expected_driver_epoch": now["record"]["driver_epoch"],
+                "host": {"control_revision": 1, "worker_ref": "worker-1",
+                    "barrier": {"closed_at_ms": 5, "workers_quiesced": true}}});
+            w.approved("swarm.mode.begin", &p);
+            work(&mut w);
+            let got = w.call("operator", "swarm.mode.begin", &p).map(drop);
+            assert_eq!(got, want.map_err(str::to_owned), "{name}");
+            assert_eq!(w.grants(), "0", "{name}");
         }
     }
 }
