@@ -57,7 +57,28 @@ struct Ends {
     unknown: bool,
 }
 
-/// Ends every credential that `id` issued and that has not ended, and every one whose issuer
+/// The state that the columns `at`, `at + 1` (`state_at`) and `at + 2` (`end_cause`) say
+/// together, or `None` when they contradict each other or one cannot be read.
+fn state(r: &rusqlite::Row<'_>, at: usize) -> Option<CredentialState> {
+    let time = |i: usize| {
+        let ms = r.get::<_, i64>(i).ok().and_then(|v| uint(v).ok());
+        ms.map(WallMs)
+    };
+    let ended = r.get::<_, Option<i64>>(at.saturating_add(1));
+    let cause = r.get::<_, Option<String>>(at.saturating_add(2));
+    match (r.get::<_, String>(at).as_deref(), ended, cause) {
+        (Ok("live"), Ok(None), Ok(None)) => Some(CredentialState::Live),
+        (Ok("revoked"), Ok(Some(_)), Ok(Some(cause))) => EndCause::parse(&cause)
+            .zip(time(at.saturating_add(1)))
+            .map(|(cause, at)| CredentialState::Revoked { at, cause }),
+        (Ok("expired"), Ok(Some(_)), Ok(None)) => {
+            time(at.saturating_add(1)).map(|at| CredentialState::Expired { at })
+        }
+        _ => None,
+    }
+}
+
+/// Ends every credential that `id` issued and that has not readably ended, and every one whose issuer
 /// nobody can name now. No damage keeps one alive: a repair must not bring back what the
 /// holder of a stolen token issued (the exception of SPEC §15.11 "ends no credential").
 pub(crate) fn end_leaked(
@@ -73,13 +94,18 @@ pub(crate) fn end_leaked(
     {
         let mut stmt = tx
             .prepare(
-                "SELECT c.rowid, c.swarm_id, c.session_id, c.expires_at, c.issued_by
-                 FROM credentials AS c NOT INDEXED
-                 WHERE COALESCE(c.state, '') NOT IN ('revoked', 'expired') ORDER BY c.rowid",
+                "SELECT c.rowid, c.swarm_id, c.session_id, c.expires_at, c.issued_by,
+                    c.state, c.state_at, c.end_cause
+                 FROM credentials AS c NOT INDEXED ORDER BY c.rowid",
             )
             .map_err(|e| sql_err(&e))?;
         let mut rows = stmt.query([]).map_err(|e| sql_err(&e))?;
         while let Some(r) = rows.next().map_err(|e| sql_err(&e))? {
+            // Only an end that reads as a whole is one: one damaged value makes a live row
+            // say `revoked`, and its repair would bring the credential back.
+            if state(r, 5).is_some_and(|s| s != CredentialState::Live) {
+                continue;
+            }
             // A time that cannot be read is no expiry.
             let expires = r.get::<_, i64>(3).ok().and_then(|e| uint(e).ok());
             let expired = expires.is_some_and(|e| at.0 >= e);
@@ -180,7 +206,8 @@ pub(crate) fn end_leaked(
     Ok(out)
 }
 
-/// The drivers and observers that are not revoked and stand under `operator`, or may: the
+/// The drivers and observers that are not readably revoked (a revocation leaves no token
+/// hash, as in `is_revoked`) and stand under `operator`, or may: the
 /// operator of theirs cannot be read or is not stored. Their tokens are not the leaked one.
 fn not_covered(
     tx: &Connection,
@@ -192,7 +219,8 @@ fn not_covered(
     let mut stmt = tx
         .prepare(
             "SELECT principal_id, operator, kind FROM principals NOT INDEXED
-             WHERE revoked IS NOT 1 ORDER BY principal_id",
+             WHERE (revoked = 1 AND token_hash IS NULL) IS NOT 1
+             ORDER BY principal_id",
         )
         .map_err(|e| sql_err(&e))?;
     let mut rows = stmt.query([]).map_err(|e| sql_err(&e))?;
@@ -347,21 +375,7 @@ fn shown(r: &rusqlite::Row<'_>, stored: &BTreeSet<String>) -> Result<ShownCreden
     {
         (c.issued_at, c.expires_at) = (None, None);
     }
-    let cause = r.get::<_, Option<String>>(11);
-    let ended = r.get::<_, Option<i64>>(10);
-    c.state = match (r.get::<_, String>(9).as_deref(), ended, cause) {
-        (Ok("live"), Ok(None), Ok(None)) => Some(CredentialState::Live),
-        (Ok("revoked"), Ok(Some(at)), Ok(Some(cause))) => EndCause::parse(&cause)
-            .zip(uint(at).ok())
-            .map(|(cause, at)| CredentialState::Revoked {
-                at: WallMs(at),
-                cause,
-            }),
-        (Ok("expired"), Ok(Some(at)), Ok(None)) => uint(at)
-            .ok()
-            .map(|at| CredentialState::Expired { at: WallMs(at) }),
-        _ => None,
-    };
+    c.state = state(r, 9);
     for (bad, field) in [
         (c.credential_id.is_none(), "credential_id"),
         (c.swarm.is_none(), "swarm_id"),
