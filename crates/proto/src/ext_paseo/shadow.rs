@@ -1415,7 +1415,7 @@ pub struct Projection {
         deserialize_with = "present",
         skip_serializing_if = "Option::is_none"
     )]
-    pub provider_counts: Option<Vec<ProviderCount>>,
+    pub pool_counts: Option<Vec<ProviderCount>>,
     pub source: ProjectionSource,
     #[serde(
         default,
@@ -1449,7 +1449,7 @@ pub struct Projection {
 impl Bounded for Projection {
     fn within_limits(&self) -> bool {
         // At most one entry per provider (SPEC §13.5; the schema cannot say it).
-        let counts_ok = self.provider_counts.as_ref().is_none_or(|v| {
+        let counts_ok = self.pool_counts.as_ref().is_none_or(|v| {
             let providers: Vec<&str> = v.iter().map(|c| c.provider.0.as_str()).collect();
             v.len() <= 32 && unique(&providers)
         });
@@ -1461,7 +1461,7 @@ impl Bounded for Projection {
     }
 }
 
-/// One entry of `Projection.provider_counts` (schema/ext-paseo.json).
+/// One entry of `Projection.pool_counts` (schema/ext-paseo.json).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProviderCount {

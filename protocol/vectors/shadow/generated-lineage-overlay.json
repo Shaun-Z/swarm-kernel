@@ -1739,7 +1739,7 @@
                 "source": "available",
                 "project_ref": "proj-ref",
                 "workspace_ref": "ws-ref",
-                "provider_counts": [
+                "pool_counts": [
                   {
                     "provider": "claude",
                     "running": 0,
@@ -1855,7 +1855,7 @@
                 "source": "available",
                 "project_ref": "proj-ref",
                 "workspace_ref": "ws-ref",
-                "provider_counts": [
+                "pool_counts": [
                   {
                     "provider": "claude",
                     "running": 0,

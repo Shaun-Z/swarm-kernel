@@ -505,7 +505,7 @@ macro_rules! shadow_tests {
             json!({"kind": "incomplete", "missing": ["scope_changed"]}));
         // Another run orders by observed_at, also across submissions.
         let other = |id: &str, at: u64| {
-            let mut s = projection(id, 1, "status", json!({"provider_counts": []}));
+            let mut s = projection(id, 1, "status", json!({"pool_counts": []}));
             s["capture"]["run_id"] = json!("run-2");
             s["observed_at"] = json!(at);
             s
@@ -520,7 +520,7 @@ macro_rules! shadow_tests {
     }
 
     #[test]
-    fn status_pairs_provider_counts_with_the_policy_and_occupancy() {
+    fn status_pairs_pool_counts_with_the_policy_and_occupancy() {
         let mut h = harness();
         commit(&mut h);
         let w = open_scoped(&mut h, "w1");
@@ -533,7 +533,7 @@ macro_rules! shadow_tests {
             if claude {
                 c.push(json!({"provider": "claude", "running": 0, "queued": 0}));
             }
-            json!({"provider_counts": c})
+            json!({"pool_counts": c})
         };
         // Missing occupancy for a member: incomplete, never a partial pairing.
         let r = submit(&mut h, "observer", &w, vec![
@@ -557,12 +557,12 @@ macro_rules! shadow_tests {
             projection("s-cap", 10, "status", counts(1, json!(3), true)),
             projection("s-set", 11, "status", counts(1, json!(8), false)),
             // A cap native reports for a provider the policy leaves uncapped.
-            projection("s-claude-cap", 14, "status", json!({"provider_counts": [
+            projection("s-claude-cap", 14, "status", json!({"pool_counts": [
                 {"provider": "codex", "running": 1, "queued": 4, "cap": 8},
                 {"provider": "claude", "running": 0, "queued": 0, "cap": 2}]})),
             projection("s-none", 12, "status", json!({})),
             projection("s-scope", 13, "status",
-                json!({"workspace_ref": "ws-2", "provider_counts": []})),
+                json!({"workspace_ref": "ws-2", "pool_counts": []})),
         ]);
         assert!(statuses(&r).iter().all(|(s, _)| s == "recorded"), "{r:?}");
         assert_eq!(classification(&mut h, &w, "s-ok").0, json!({"kind": "match"}));
@@ -575,7 +575,7 @@ macro_rules! shadow_tests {
             assert_eq!(k["outcome"], "allow", "{id}");
         }
         assert_eq!(classification(&mut h, &w, "s-none").0,
-            json!({"kind": "incomplete", "missing": ["provider_counts"]}));
+            json!({"kind": "incomplete", "missing": ["pool_counts"]}));
         // A scope deny is decided before the counts.
         let (c, k) = classification(&mut h, &w, "s-scope");
         assert_eq!(c, json!({"kind": "mismatch", "code": "scope_mismatch"}));
@@ -604,12 +604,12 @@ macro_rules! shadow_tests {
             // Only alice is live: lead (claude) and bob have no session.
             bound("b-a", 1, "alice"),
             occupied("o-a", 2, "alice", "agent-alice", "idle"),
-            projection("s-live", 3, "status", json!({"provider_counts": [codex.clone()]})),
+            projection("s-live", 3, "status", json!({"pool_counts": [codex.clone()]})),
             projection("s-extra", 4, "status",
-                json!({"provider_counts": [codex.clone(), claude]})),
+                json!({"pool_counts": [codex.clone(), claude]})),
             // A live session for a member outside the window's policy.
             bound("b-m", 5, "mallory"),
-            projection("s-stale", 6, "status", json!({"provider_counts": [codex]})),
+            projection("s-stale", 6, "status", json!({"pool_counts": [codex]})),
         ]);
         assert!(statuses(&r).iter().all(|(s, _)| s == "recorded"), "{r:?}");
         assert_eq!(classification(&mut h, &w, "s-live").0, json!({"kind": "match"}));
@@ -657,19 +657,19 @@ macro_rules! shadow_tests {
         }
         let next = 3 + 2 * 1022;
         let r = submit(&mut h, "observer", &w, vec![projection("s-1023", next, "status",
-            json!({"provider_counts": codex}))]);
+            json!({"pool_counts": codex}))]);
         assert!(statuses(&r).iter().all(|(s, _)| s == "recorded"), "{r:?}");
         assert_eq!(classification(&mut h, &w, "s-1023").0, json!({"kind": "match"}));
         // One more member reaches the bound: the set cannot be listed in full.
         let mut obs = archived_members(1022..1023, next + 1);
-        obs.push(projection("s-1024", next + 3, "status", json!({"provider_counts": codex})));
+        obs.push(projection("s-1024", next + 3, "status", json!({"pool_counts": codex})));
         let r = submit(&mut h, "observer", &w, obs);
         assert!(statuses(&r).iter().all(|(s, _)| s == "recorded"), "{r:?}");
         assert_eq!(classification(&mut h, &w, "s-1024").0,
             json!({"kind": "incomplete", "missing": ["facts_missing"]}));
         // Later, with all 1024 stored: the store listing reaches the bound itself.
         let r = submit(&mut h, "observer", &w, vec![projection("s-stored", next + 4, "status",
-            json!({"provider_counts": codex}))]);
+            json!({"pool_counts": codex}))]);
         assert!(statuses(&r).iter().all(|(s, _)| s == "recorded"), "{r:?}");
         assert_eq!(classification(&mut h, &w, "s-stored").0,
             json!({"kind": "incomplete", "missing": ["facts_missing"]}));
@@ -684,7 +684,7 @@ macro_rules! shadow_tests {
         let w = open_scoped(&mut h, "w1");
         let codex = json!({"provider": "codex", "running": 0, "queued": 0, "cap": 8});
         // Only alice (codex) is live: the expected set is {codex}.
-        let with = |extra: Value| json!({"provider_counts": [codex.clone(), extra]});
+        let with = |extra: Value| json!({"pool_counts": [codex.clone(), extra]});
         let r = submit(&mut h, "observer", &w, vec![
             bound("b-a", 1, "alice"),
             occupied("o-a", 2, "alice", "agent-alice", "idle"),
@@ -699,7 +699,7 @@ macro_rules! shadow_tests {
                 with(json!({"provider": "claude", "running": 0, "queued": 0}))),
             // codex is expected (per_provider) but missing; the extra row alone
             // does not stand in for it.
-            projection("s-missing", 7, "status", json!({"provider_counts": [
+            projection("s-missing", 7, "status", json!({"pool_counts": [
                 {"provider": "claude", "running": 0, "queued": 2}]})),
         ]);
         assert!(statuses(&r).iter().all(|(s, _)| s == "recorded"), "{r:?}");
@@ -752,7 +752,7 @@ macro_rules! shadow_tests {
         let w = open_scoped(&mut h, "w1");
         let c = json!({"provider": "codex", "running": 0, "queued": 0});
         let r = submit(&mut h, "observer", &w, vec![projection("s-1", 1, "status",
-            json!({"provider_counts": [c.clone(), c]}))]);
+            json!({"pool_counts": [c.clone(), c]}))]);
         assert_eq!(r.code(), Some("invalid_params"), "{r:?}");
     }
 
@@ -1388,7 +1388,7 @@ macro_rules! shadow_tests {
         let mut h = harness();
         lineage_commit(&mut h);
         let w = open_scoped(&mut h, "w1");
-        let counts = |gemini_running: u64| json!({"provider_counts": [
+        let counts = |gemini_running: u64| json!({"pool_counts": [
             {"provider": "codex", "running": 0, "queued": 0, "cap": 8},
             {"provider": "claude", "running": 0, "queued": 0},
             {"provider": "gemini", "running": gemini_running, "queued": 0}]});

@@ -2684,8 +2684,8 @@
         "providers": {
           "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
         },
-        "provider_counts": {
-          "description": "Per-provider counts of the native status projection (providerCounts), at most one entry per provider; `cap` is the native per-provider limit when one is configured. Compared by the status evaluator (SPEC §13.5); `queued` is an observed effect.",
+        "pool_counts": {
+          "description": "The counts of the native status projection, at most one entry per pool, which `provider` names; `cap` is the native limit of the pool when one is configured. Compared by the status evaluator (SPEC §13.5); `queued` is an observed effect.",
           "type": "array",
           "maxItems": 32,
           "items": {

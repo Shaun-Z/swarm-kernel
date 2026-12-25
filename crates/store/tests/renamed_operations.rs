@@ -113,7 +113,8 @@ mod tests {
             let p = json!({"swarm_id": SWARM, "observer": OBS, "operation_id": id,
                 "policy_revision": 1, "control_revision": 0, "mode_revision": 2,
                 "trust": {"host": "sandboxed", "operator_approved_baseline": true,
-                    "members_sandboxed": true}});
+                    "members_sandboxed": true},
+                "scope": {"project_ref": "p", "workspace_ref": "w"}});
             self.run("paseo.shadow.window.open", p)["window_id"].clone()
         }
 
@@ -314,6 +315,80 @@ mod tests {
             assert_eq!(answer(&r), d.answer, "{}", d.method);
         }
         assert_eq!(apart(&w.dump(), &before), Vec::<String>::new());
+    }
+
+    /// The code of a missing field was `provider_counts` before the field was renamed. What
+    /// is stored keeps it: the open window goes on, and each code counts for itself.
+    #[test]
+    fn a_window_from_before_goes_on_with_both_codes_of_the_missing_counts() {
+        let status = |id: &str, n: u64, more: Value| {
+            let mut data = json!({"source": "available", "rows": 3, "project_ref": "p",
+                "workspace_ref": "w", "placement": "matched"});
+            data.as_object_mut()
+                .unwrap()
+                .extend(more.as_object().unwrap().clone());
+            json!({"observation_id": id, "observed_at": NOW + 60_000, "kind": "stage",
+                "capture": {"run_id": "r", "ordinal": n}, "attempt_id": id,
+                "operation": "status", "stage": "outcome", "policy_revision": 1,
+                "native": {"outcome": "allow"}, "data": data})
+        };
+        let mut w = World::kernel();
+        let t = w.begin("b", &json!({"to": "native", "native_mode": "shadow"}));
+        w.h.clock.advance(60_000);
+        let commit = json!({"transition_id": t, "operation_id": "c"});
+        w.run("paseo.swarm.mode.commit", commit);
+        let window = w.open_window("w");
+        let submit = |w: &mut World, items: &[Value]| {
+            let c = w.h.caller("observer").unwrap();
+            let c = c.on(ConnectionId(4)).at(Version::V0_3);
+            let p = json!({"window_id": window, "observations": items});
+            let r = w.h.call(&c, "paseo.shadow.submit", &p);
+            answer(&r)["result"]["results"].clone()
+        };
+        let got = submit(&mut w, &[status("s-1", 1, json!({}))]);
+        assert_eq!(got[0]["status"], "recorded", "{got}");
+        let codes = |w: &World| {
+            w.rows(
+                "SELECT CAST(n AS TEXT) || ' ' || code FROM shadow_aggregates
+                    WHERE code GLOB '*_counts' ORDER BY code",
+            )
+        };
+        assert_eq!(codes(&w), ["1 pool_counts"]);
+        w.sql("UPDATE shadow_aggregates SET code = 'provider_counts' WHERE code = 'pool_counts';
+               UPDATE shadow_observations SET
+                   codes = replace(codes, 'pool_counts', 'provider_counts'),
+                   body = CAST(replace(CAST(body AS TEXT), 'pool_counts', 'provider_counts') AS BLOB)");
+        w.back_to_19();
+        let mut w = w.restart();
+        assert_eq!(w.notes(), Vec::<String>::new());
+        assert!(w.h.service.is_served(&SWARM.parse().unwrap()));
+        let changed = status("s-1", 1, json!({"pool_counts": []}));
+        let got = submit(
+            &mut w,
+            &[
+                changed,
+                status("s-1", 1, json!({})),
+                status("s-2", 2, json!({})),
+            ],
+        );
+        let statuses: Vec<&Value> = (0..3).map(|n| &got[n]["status"]).collect();
+        assert_eq!(statuses, ["refused", "duplicate", "recorded"], "{got}");
+        assert_eq!(got[0]["reason"], "observation_conflict", "{got}");
+        assert_eq!(codes(&w), ["1 pool_counts", "1 provider_counts"]);
+        // Reads of the shadow need no approval without a passphrase.
+        w.sql("DELETE FROM operator_passphrase");
+        for (code, want) in [("pool_counts", "s-2"), ("provider_counts", "s-1")] {
+            let p = json!({"swarm_id": SWARM, "window_id": window, "code": code});
+            let r = answer(&w.call("paseo.shadow.stages", &p));
+            let stages = r["result"]["stages"].as_array();
+            let stages = stages.unwrap_or_else(|| panic!("{code}: {r}"));
+            assert_eq!(stages.len(), 1, "{code}: {r}");
+            assert_eq!(stages[0]["attempt_id"], want);
+        }
+        let r = w.call("paseo.shadow.report", &json!({"swarm_id": SWARM}));
+        assert!(r.ok().is_some(), "{r:?}");
+        let close = json!({"window_id": window, "operation_id": "x", "reason": "r"});
+        w.run("paseo.shadow.window.close", close);
     }
 
     /// An approval names the method, and its digest covers it: one for an old name approves

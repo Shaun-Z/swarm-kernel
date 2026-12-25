@@ -500,9 +500,9 @@ fn projection(
     }
     let mut draft = Draft::decided(KernelOutcome::Allow, None);
     if operation == Operation::Status {
-        match &d.provider_counts {
-            Some(counts) => provider_counts(policy, facts, at, counts, &mut draft),
-            None => draft.missing.push("provider_counts"),
+        match &d.pool_counts {
+            Some(counts) => pool_counts(policy, facts, at, counts, &mut draft),
+            None => draft.missing.push("pool_counts"),
         }
     }
     draft
@@ -516,7 +516,7 @@ fn projection(
 /// occupancy `running` or `awaiting_permission`, the native `running` count). A
 /// live-bound member without an occupancy fact makes the whole stage `incomplete`,
 /// never a partial pairing.
-fn provider_counts(
+fn pool_counts(
     policy: &Policy,
     facts: &dyn Facts,
     at: &CapturePoint,
@@ -543,7 +543,7 @@ fn provider_counts(
         .filter(|(_, f)| f.live == Some(true))
         .collect();
     // Shadow comparison runs on format-1 policies, whose members all have a pool
-    // (their provider); `pools` is the extension's `provider_counts` key set.
+    // (their provider); `pools` is the extension's `pool_counts` key set.
     let per_provider = &policy.concurrency().pools;
     let mut expected: BTreeSet<&str> = per_provider.keys().map(|p| p.as_str()).collect();
     expected.extend(
