@@ -15994,6 +15994,134 @@ mod tests {
             out
         }
 
+        /// Key columns that no start reads, and why the loss of the row does no harm there or
+        /// is accepted (`damage-evidence.md`).
+        const UNREAD_KEYS: [(&str, &str); 17] = [
+            // Accepted: a repeat is admitted as a new message.
+            ("idempotency", "key"),
+            // Read while the delivery is open.
+            ("idempotency", "sender"),
+            ("messages", "seq"),
+            // Repeats what the delivery says.
+            ("messages", "delivery_id"),
+            // Who comes first.
+            ("lanes", "recipient"),
+            ("lanes", "sender"),
+            // Any text; a repeat is carried out as a new request (SPEC §15.11).
+            ("operations", "operation_id"),
+            // An approval counts only for the kernel it was given to: none is in force now.
+            ("operator_grants", "grant_id"),
+            // What a comparison measured; nobody gets a right from it.
+            ("shadow_aggregates", "code"),
+            ("shadow_attempts", "attempt_id"),
+            ("shadow_captures", "run_id"),
+            ("shadow_gaps", "gap_id"),
+            ("shadow_lineage", "key"),
+            ("shadow_observations", "observation_id"),
+            // Any text.
+            ("swarms", "locator"),
+            // Read while the switch is open: at the start, or when it is committed.
+            ("switch_manifest", "item_ref"),
+            ("switch_settlements", "item_ref"),
+        ];
+        /// Tables without a row in any world.
+        const NO_ROWS: [&str; 3] = ["shadow_aliases", "shadow_proposals", "shadow_scope_changes"];
+
+        /// A row whose key cannot be read is found by no request: it looks like a row that does
+        /// not exist. So the start has to find it, unless this file says why not. A new table
+        /// comes in here by itself.
+        #[test]
+        fn a_key_that_cannot_be_read_is_not_a_row_that_is_not_there() {
+            let world = |begin: World| {
+                let h = sound(begin);
+                let sql = "INSERT INTO operator_passphrase SELECT principal_id, 'p', 'r', 1, 1, 1
+                           FROM principals WHERE kind = 'operator' AND revoked = 0";
+                assert!(raw(&h).execute(sql, []).unwrap() > 0);
+                let sql = "INSERT INTO operator_attempts VALUES (1, 1, 1)";
+                assert_eq!(raw(&h).execute(sql, []).unwrap(), 1);
+                h
+            };
+            let start = |h: &H| {
+                let dir = h.service.store().dir().unwrap();
+                SqliteStore::open_to_serve(dir, Arc::new(Failpoints::new()))
+            };
+            let mut cells = Vec::new();
+            let mut empty = std::collections::BTreeSet::new();
+            let mut seen = std::collections::BTreeSet::new();
+            for (name, begin) in WORLDS {
+                let h = world(begin);
+                assert_eq!(start(&h).unwrap().take_start_notes(), [""; 0], "{name}");
+                let db = raw(&h);
+                let list = |sql: &str| -> Vec<String> {
+                    let mut s = db.prepare(sql).unwrap();
+                    let rows = s.query_map([], |r| r.get(0)).unwrap();
+                    rows.map(Result::unwrap).collect()
+                };
+                for t in list("SELECT name FROM sqlite_schema WHERE type = 'table'") {
+                    if t.starts_with("sqlite_") {
+                        continue;
+                    }
+                    let rows = list(&format!("SELECT quote(count(*)) FROM {t}"));
+                    if rows == ["0"] {
+                        empty.insert(t);
+                        continue;
+                    }
+                    // Every kind of row once with every value; the same rows elsewhere with one.
+                    let first = seen.insert(t.clone());
+                    let keys = list(&format!(
+                        "SELECT name || ' ' || type FROM pragma_table_info('{t}')
+                         WHERE pk > 0 OR name IN (SELECT c.name
+                             FROM pragma_index_list('{t}') AS i, pragma_index_info(i.name) AS c
+                             WHERE i.\"unique\" = 1)"
+                    ));
+                    for key in keys {
+                        let (column, kind) = key.split_once(' ').unwrap();
+                        let values: &[&str] = match kind {
+                            "INTEGER" => &["-1"],
+                            "BLOB" => &["x''"],
+                            _ => &["''", "'x y'", "CAST(x'61FF' AS TEXT)"],
+                        };
+                        for value in &values[..if first { values.len() } else { 1 }] {
+                            let sql = format!(
+                                "UPDATE {t} SET {column} = {value} WHERE {column} =
+                                     (SELECT {column} FROM {t} LIMIT 1)"
+                            );
+                            cells.push((name, begin, t.clone(), column.to_owned(), sql));
+                        }
+                    }
+                }
+            }
+            let empty: Vec<_> = empty.difference(&seen).cloned().collect();
+            assert_eq!(empty, NO_ROWS, "no world has a row");
+            let unread = Mutex::new(std::collections::BTreeMap::new());
+            sweep(&cells, |(name, begin, table, column, sql)| {
+                let h = world(*begin);
+                if !execute_loose(&h, table, sql) {
+                    return Ok(());
+                }
+                // Refused, or a line, or a Swarm that is not served.
+                let quiet = start(&h).is_ok_and(|mut s| s.take_start_notes().is_empty());
+                if quiet
+                    && h.restart()
+                        .is_ok_and(|h| served(&h, BAD) && served(&h, GOOD))
+                {
+                    let key = (table.clone(), column.clone());
+                    let mut unread = unread.lock().unwrap();
+                    unread
+                        .entry(key)
+                        .or_insert_with(Vec::new)
+                        .push(format!("{name}: {sql}"));
+                }
+                Ok(())
+            });
+            let mut unread = unread.into_inner().unwrap();
+            for (table, column) in UNREAD_KEYS {
+                let was = unread.remove(&(table.to_owned(), column.to_owned()));
+                assert!(was.is_some(), "{table}.{column} is read now");
+            }
+            assert!(unread.is_empty(), "{unread:#?}");
+        }
+
         /// Every sound world starts and serves both Swarms.
         #[test]
         fn a_sound_ledger_of_every_kind_starts() {
