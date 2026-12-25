@@ -48,7 +48,7 @@ mod tests {
 
     /// The `ShadowStore` methods, read from the trait (so a new one is covered).
     fn shadow_store_methods(core: &Path) -> Vec<String> {
-        let text = std::fs::read_to_string(core.join("src/shadow.rs")).unwrap();
+        let text = std::fs::read_to_string(core.join("src/ext_paseo/shadow.rs")).unwrap();
         let start = text.find("pub trait ShadowStore").unwrap();
         let body = &text[start..];
         let end = body.find("\n}\n").unwrap();
@@ -73,8 +73,8 @@ mod tests {
     }
 
     /// No authoritative decision reads shadow state (SPEC §14.12 "No shadow
-    /// input", ADR §4, ATK-042). Outside the shadow modules (`src/shadow/`,
-    /// `src/methods/shadow.rs`) the server calls a `ShadowStore` method only for
+    /// input", ADR §4, ATK-042). Outside the shadow modules (`src/ext_paseo/comparison/`,
+    /// `src/ext_paseo/shadow.rs`) the server calls a `ShadowStore` method only for
     /// these, none of them a decision input: `operation.lookup` resolving a window
     /// operation, a grant naming a window, and the switch commit closing the open
     /// window (§14.9). Any new call fails this test until it is reviewed.
@@ -90,13 +90,19 @@ mod tests {
         let mut files = Vec::new();
         rust_files(&server.join("src"), &mut files);
         let mut found: Vec<(String, String)> = Vec::new();
+        // Both shadow places have to be there, or the test looks past what moved.
+        let mut shadow = std::collections::BTreeSet::new();
         for file in files {
             let rel = file
                 .strip_prefix(server)
                 .unwrap()
                 .to_string_lossy()
                 .replace('\\', "/");
-            if rel.starts_with("src/shadow/") || rel == "src/methods/shadow.rs" {
+            if let Some(place) = ["src/ext_paseo/comparison/", "src/ext_paseo/shadow.rs"]
+                .into_iter()
+                .find(|p| rel.starts_with(p))
+            {
+                shadow.insert(place);
                 continue;
             }
             // Calls on the store, across line breaks: `store.m(` or `store().m(`
@@ -114,11 +120,12 @@ mod tests {
                 }
             }
         }
+        assert_eq!(shadow.len(), 2, "{shadow:?}");
         found.sort();
         let allowed: Vec<(String, String)> = [
+            ("src/ext_paseo/switch.rs", "open_window_of"),
             ("src/methods/authority.rs", "shadow_window"),
             ("src/methods/operator.rs", "shadow_window"),
-            ("src/methods/switch.rs", "open_window_of"),
         ]
         .iter()
         .map(|(f, m)| ((*f).to_owned(), (*m).to_owned()))
