@@ -1801,6 +1801,7 @@ mod tests {
         if fields["to"] == "native" {
             // Members and drivers change both, so the request does not name them.
             fields.remove("expected_lineage_revision");
+            fields.remove("expected_placement_revision");
             fields.remove("expected_driver_epoch");
         }
         // What `operator approve` stores.
@@ -2726,7 +2727,6 @@ mod tests {
                     &operation,
                     json!({"to": "native", "native_mode": "off", "expected_mode_revision": 1,
                         "expected_policy_revision": 1,
-                        "expected_placement_revision": 0,
                         "drain_timeout_ms": 60_000, "host": {"control_revision": 7,
                             "worker_ref": "w", "barrier": {"closed_at_ms": NOW,
                                 "workers_quiesced": true}}}),
@@ -4496,7 +4496,6 @@ mod tests {
                     json!({"swarm_id": BAD, "operation_id": "f-begin",
                 "to": "native", "native_mode": "off", "expected_mode_revision": 1,
                 "expected_policy_revision": 1,
-                "expected_placement_revision": 0,
                 "drain_timeout_ms": 60_000, "host": {"control_revision": 7, "worker_ref": "w",
                     "barrier": {"closed_at_ms": NOW, "workers_quiesced": true}}}),
                 ),
@@ -7865,8 +7864,12 @@ mod tests {
                        WHERE operation_id = 'op-begin'";
             let p: String = raw(&h).query_row(sql, [], |r| r.get(0)).unwrap();
             let mut p: Value = serde_json::from_str(&p).unwrap();
-            // The switch keeps these two beside the request, which may not name them.
-            for kept in ["expected_lineage_revision", "expected_driver_epoch"] {
+            // The switch keeps these three beside the request, which may not name them.
+            for kept in [
+                "expected_lineage_revision",
+                "expected_placement_revision",
+                "expected_driver_epoch",
+            ] {
                 assert!(p.as_object_mut().unwrap().remove(kept).is_some());
             }
             let again = |h: &mut H| call(h, "operator", "paseo.swarm.mode.begin", &p);
@@ -13115,6 +13118,7 @@ mod tests {
                 // Members and drivers change both, so the request does not name them.
                 let fields = p.as_object_mut().unwrap();
                 fields.remove("expected_lineage_revision");
+                fields.remove("expected_placement_revision");
                 fields.remove("expected_driver_epoch");
             }
             approve(
@@ -17574,7 +17578,6 @@ mod tests {
                     write,
                     remove(
                         json!({"expected_mode_revision": 1, "expected_policy_revision": 1,
-                        "expected_placement_revision": 0,
                         "drain_timeout_ms": 60_000, "to": "native",
                         "native_mode": "off",
                         "host": {"control_revision": 7, "worker_ref": "w",

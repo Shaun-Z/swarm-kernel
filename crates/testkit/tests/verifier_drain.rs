@@ -206,7 +206,6 @@ mod tests {
             let p = json!({"swarm_id": SWARM, "operation_id": self.op_id(), "to": "native",
                 "native_mode": "off", "expected_mode_revision": of["mode_revision"],
                 "expected_policy_revision": of["policy_revision"],
-                "expected_placement_revision": of["placement_revision"],
                 "drain_timeout_ms": 60_000,
                 "host": {"control_revision": 1, "worker_ref": "w",
                     "barrier": {"closed_at_ms": now, "workers_quiesced": true}}});

@@ -1541,6 +1541,7 @@ mod tests {
                 "confirmed_differences",
                 "last_native_seq",
                 "expected_lineage_revision",
+                "expected_placement_revision",
                 "expected_driver_epoch",
             ] {
                 q.remove(k);
@@ -2470,7 +2471,6 @@ mod tests {
                 "native_mode": "off", "drain_timeout_ms": 60_000,
                 "expected_mode_revision": now["record"]["mode_revision"],
                 "expected_policy_revision": now["policy_revision"],
-                "expected_placement_revision": now["record"]["placement_revision"],
                 "host": {"control_revision": 1, "worker_ref": "worker-1",
                     "barrier": {"closed_at_ms": 5, "workers_quiesced": true}}});
             w.approved("paseo.swarm.mode.begin", &p);

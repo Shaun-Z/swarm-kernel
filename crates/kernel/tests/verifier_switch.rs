@@ -311,7 +311,6 @@ mod tests {
             json!({"swarm_id": SWARM, "operation_id": self.op(), "to": to,
                 "expected_mode_revision": self.number(&of("mode_revision")),
                 "expected_policy_revision": self.number("SELECT max(revision) FROM policies"),
-                "expected_placement_revision": self.number(&of("placement_revision")),
                 "drain_timeout_ms": 60_000, "host": host})
         }
 
@@ -332,6 +331,10 @@ mod tests {
             wire.members.retain(|m| m.parent_member_id.is_none());
             let none = manifest_digest(std::iter::empty::<(&str, SettlementKind)>()).unwrap();
             for (name, v) in [
+                (
+                    "expected_placement_revision",
+                    json!(self.number(&of("placement_revision"))),
+                ),
                 (
                     "expected_lineage_revision",
                     json!(self.number(&of("lineage_revision"))),
@@ -722,8 +725,8 @@ mod tests {
         assert_eq!(ended, want);
     }
 
-    /// Toward `native` only an operator ends the approval: with another policy, another
-    /// placement, a stop of everybody, which closes the spawning, or another switch.
+    /// Toward `native` only an operator ends the approval: with another policy, a stop of
+    /// everybody, which closes the spawning, or another switch.
     #[test]
     fn what_ends_the_approval_of_a_switch_to_native() {
         let [did, ended] = sweep(World::kernel, World::away);
@@ -731,7 +734,6 @@ mod tests {
             &ended,
             &[
                 ("member.terminate", "revision_mismatch"),
-                ("paseo.placement.change", "revision_mismatch"),
                 (BEGIN, "transition_in_progress"),
                 ("policy.commit", "revision_mismatch"),
             ],

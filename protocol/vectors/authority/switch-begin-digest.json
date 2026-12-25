@@ -415,7 +415,6 @@
               "native_mode": "off",
               "expected_mode_revision": 0,
               "expected_policy_revision": 1,
-              "expected_placement_revision": 0,
               "drain_timeout_ms": 60000,
               "host": {
                 "control_revision": 7,
@@ -795,7 +794,6 @@
           "native_mode": "off",
           "expected_mode_revision": 0,
           "expected_policy_revision": 1,
-          "expected_placement_revision": 0,
           "drain_timeout_ms": 60000,
           "host": {
             "control_revision": 7,
