@@ -942,19 +942,6 @@ CREATE TABLE used_members (
 INSERT INTO used_members ",
     names_in_rows!(),
     r";
--- A member has the launch of its latest bind and no other. Earlier kernels kept one for each
--- generation; the newest `done` `create` or `reset` says which was the last, and without it
--- they stay.
-DELETE FROM member_launch WHERE EXISTS (
-    SELECT 1 FROM (
-        SELECT swarm_id, member_id, coalesce(generation, 0) AS generation, max(seq)
-        FROM intents NOT INDEXED WHERE state = 'done' AND kind IN ('create', 'reset')
-        GROUP BY swarm_id, member_id) AS last
-    WHERE last.swarm_id = member_launch.swarm_id AND last.member_id = member_launch.member_id
-        AND last.generation <> member_launch.generation
-        AND EXISTS (SELECT 1 FROM member_launch AS l
-            WHERE l.swarm_id = last.swarm_id AND l.member_id = last.member_id
-                AND l.generation = last.generation));
 
 CREATE TABLE credentials_v19 (
     credential_id TEXT PRIMARY KEY,
@@ -1013,9 +1000,20 @@ DROP TABLE lineage;
 ALTER TABLE lineage_v19 RENAME TO lineage;
 CREATE INDEX lineage_live ON lineage (swarm_id, member_id, generation)
     WHERE state != 'terminated';
--- Until V19 retention could remove a member before the record of its spawn.
-DELETE FROM spawn_history WHERE NOT EXISTS (SELECT 1 FROM lineage AS m
-    WHERE m.swarm_id = spawn_history.swarm_id AND m.member_id = spawn_history.member_id);
+-- Until V19 retention could remove a member before the record of its spawn. A record stays
+-- while its own name, or a member that may be its, cannot be read: that is damage, which the
+-- start finds.
+DELETE FROM spawn_history
+WHERE swarm_id IN (SELECT swarm_id FROM swarms NOT INDEXED)
+    AND ",
+    is_member_id!("member_id"),
+    r"
+    AND NOT EXISTS (SELECT 1 FROM lineage AS m NOT INDEXED
+        WHERE m.swarm_id = spawn_history.swarm_id AND m.member_id = spawn_history.member_id
+            OR m.swarm_id NOT IN (SELECT swarm_id FROM swarms NOT INDEXED)
+            OR m.swarm_id = spawn_history.swarm_id AND NOT ",
+    is_member_id!("m.member_id"),
+    r");
 
 -- A session also ends with a change of authority (HANDED-BACK-SESSIONS).
 CREATE TABLE sessions_v19 (

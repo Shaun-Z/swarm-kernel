@@ -2713,31 +2713,42 @@ mod tests {
         }
     }
 
-    /// Of the launches that an older kernel kept for each generation of a member, the upgrade
-    /// keeps the one that the newest `done` `create` or `reset` names. The ledger passes the
-    /// check of the start.
+    /// An `intents` row of an earlier kernel for one that is over.
+    fn launched(seq: u32, member: &str, generation: &str, kind: &str, state: &str) -> String {
+        format!(
+            "INSERT INTO intents (intent_id, swarm_id, seq, kind, member_id, generation, origin,
+                 depends_on, replay_key, state, lease_epoch, outcome_unknown, issued_at,
+                 expires_at, settled_at, exempt, launch_digest, prompt_digest, binding_kind)
+               VALUES ('int_{seq}123456789ABCDEFGHJKMNPQRS', '{S}', {seq}, '{kind}', '{member}',
+                 {generation}, 'apply', '', 'r{seq}', '{state}', 0, 0, 1, 9, 2, 0,
+                 zeroblob(32), zeroblob(32), 'paseo');"
+        )
+    }
+
+    /// The launches of `kid` for these generations.
+    fn launches(of: &[u32]) -> String {
+        let one = |g: &u32| {
+            format!(
+                "INSERT INTO member_launch VALUES ('{S}', 'kid', {g}, zeroblob(32),
+                     zeroblob(32), 'paseo');"
+            )
+        };
+        of.iter().map(one).collect()
+    }
+
+    fn launches_left(s: &SqliteStore) -> String {
+        let sql = "SELECT group_concat(generation) FROM (SELECT generation FROM member_launch
+                   ORDER BY generation)";
+        s.conn.query_row(sql, [], |r| r.get(0)).unwrap()
+    }
+
+    /// Of the launches that an older kernel kept for each generation of a member, the first
+    /// start that serves the Swarm keeps the one that the newest `done` `create` or `reset`
+    /// names. The ledger passes the check of the start.
     #[cfg(unix)]
     #[test]
     fn an_upgrade_keeps_the_launch_of_the_last_bind() {
-        let intent = |seq: u32, member: &str, generation: &str, kind: &str, state: &str| {
-            format!(
-                "INSERT INTO intents (intent_id, swarm_id, seq, kind, member_id, generation, origin,
-                     depends_on, replay_key, state, lease_epoch, outcome_unknown, issued_at,
-                     expires_at, settled_at, exempt, launch_digest, prompt_digest, binding_kind)
-                   VALUES ('int_{seq}123456789ABCDEFGHJKMNPQRS', '{S}', {seq}, '{kind}', '{member}',
-                     {generation}, 'apply', '', 'r{seq}', '{state}', 0, 0, 1, 9, 2, 0,
-                     zeroblob(32), zeroblob(32), 'paseo');"
-            )
-        };
-        let launches = |of: &[u32]| -> String {
-            let one = |g: &u32| {
-                format!(
-                    "INSERT INTO member_launch VALUES ('{S}', 'kid', {g}, zeroblob(32),
-                         zeroblob(32), 'paseo');"
-                )
-            };
-            of.iter().map(one).collect()
-        };
+        let intent = launched;
         for (n, (stored, intents, kept)) in [
             (
                 &[0, 1][..],
@@ -2769,12 +2780,105 @@ mod tests {
             let dir = ledger_at(&format!("launch-{n}"), 18, &fill);
             let s = serve(&dir).unwrap();
             assert!(s.damage.borrow().is_empty(), "{n}: {:?}", s.damage.borrow());
-            let sql = "SELECT group_concat(generation) FROM (SELECT generation FROM member_launch
-                       ORDER BY generation)";
-            let left: String = s.conn.query_row(sql, [], |r| r.get(0)).unwrap();
-            assert_eq!(left, kept, "{n}");
+            assert_eq!(launches_left(&s), kept, "{n}");
             drop(s);
             std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    fn change(dir: &std::path::Path, sql: &str) {
+        let c = Connection::open(dir.join(crate::DB_FILE)).unwrap();
+        c.execute_batch("PRAGMA ignore_check_constraints = ON")
+            .unwrap();
+        assert_eq!(c.execute(sql, []).unwrap(), 1, "{sql}");
+    }
+
+    /// While the newest intent of a member cannot be read, the older one does not speak for
+    /// it: both launches stay, and the start after the repair keeps the right one.
+    #[cfg(unix)]
+    #[test]
+    fn a_damaged_intent_keeps_the_launches_until_its_repair() {
+        for (n, (column, broken)) in [
+            ("state", "'x'"),
+            ("kind", "'x'"),
+            ("member_id", "''"),
+            ("generation", "-1"),
+            ("seq", "-1"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let sound = [
+                ("state", "'done'"),
+                ("kind", "'reset'"),
+                ("member_id", "'kid'"),
+                ("generation", "NULL"),
+                ("seq", "2"),
+            ][n];
+            let fill = one_swarm()
+                + &launches(&[0, 1])
+                + &launched(1, "kid", "1", "create", "done")
+                + &launched(2, "kid", "NULL", "reset", "done");
+            let dir = ledger_at(&format!("launch-damaged-{n}"), 18, &fill);
+            let set = |value: &str| {
+                let row = "intent_id = 'int_2123456789ABCDEFGHJKMNPQRS'";
+                change(
+                    &dir,
+                    &format!("UPDATE intents SET {column} = {value} WHERE {row}"),
+                );
+            };
+            assert_eq!(sound.0, column);
+            set(broken);
+            for _ in 0..2 {
+                let s = serve(&dir).unwrap();
+                assert!(!s.damage.borrow().is_empty(), "{column}: not marked");
+                assert_eq!(launches_left(&s), "0,1", "{column}");
+            }
+            set(sound.1);
+            let s = serve(&dir).unwrap();
+            assert!(
+                s.damage.borrow().is_empty(),
+                "{column}: {:?}",
+                s.damage.borrow()
+            );
+            assert_eq!(launches_left(&s), "0", "{column}");
+            drop(s);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    /// The upgrade removes the record of a spawn only when its member is gone, not when the
+    /// name in either of the two rows cannot be read. After the repair the spawn counts for
+    /// the rate again.
+    #[cfg(unix)]
+    #[test]
+    fn a_damaged_name_keeps_the_record_of_the_spawn() {
+        for (n, table) in ["lineage", "spawn_history"].into_iter().enumerate() {
+            for broken in ["", "no name"] {
+                let fill = one_swarm()
+                    + &generated("kid", "lead", "terminated")
+                    + &format!("INSERT INTO spawn_history VALUES ('{S}', 'kid', 1);");
+                let dir = ledger_at(&format!("spawn-{n}-{}", broken.len()), 18, &fill);
+                change(&dir, &format!("UPDATE {table} SET member_id = '{broken}'"));
+                let s = serve(&dir).unwrap();
+                assert!(
+                    !s.damage.borrow().is_empty(),
+                    "{table} {broken:?}: not marked"
+                );
+                drop(s);
+                change(&dir, &format!("UPDATE {table} SET member_id = 'kid'"));
+                let s = serve(&dir).unwrap();
+                assert!(
+                    s.damage.borrow().is_empty(),
+                    "{table}: {:?}",
+                    s.damage.borrow()
+                );
+                let sql = "SELECT count(*) FROM spawn_history WHERE member_id = 'kid'";
+                let kept: i64 = s.conn.query_row(sql, [], |r| r.get(0)).unwrap();
+                assert_eq!(kept, 1, "{table} {broken:?}");
+                drop(s);
+                std::fs::remove_dir_all(dir).unwrap();
+            }
         }
     }
 

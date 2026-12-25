@@ -143,12 +143,6 @@ impl SqliteStore {
     /// which this start found no damage. A name that could not be read at the upgrade comes
     /// in here after its repair.
     pub(crate) fn add_used(&self) -> Result<(), StoreError> {
-        let marked = self.damage.borrow();
-        let marked = marked.iter().filter_map(|d| match d.whose {
-            swarm_kernel_core::traits::Whose::Swarm(s) => Some(format!("\"{s}\"")),
-            _ => None,
-        });
-        let marked = format!("[{}]", marked.collect::<Vec<_>>().join(","));
         self.conn
             .execute(
                 concat!(
@@ -157,10 +151,51 @@ impl SqliteStore {
                     " EXCEPT SELECT swarm_id, member_id FROM used_members NOT INDEXED)
                      WHERE swarm_id NOT IN (SELECT value FROM json_each(?1))"
                 ),
-                [marked],
+                [self.marked_at_start()],
             )
             .map_err(|e| sql_err(&e))
             .map(drop)
+    }
+
+    /// Removes the launches that an earlier kernel kept for each generation of a member: the
+    /// one that its newest `done` `create` or `reset` names stays (SPEC §14.8). Without such an
+    /// intent all stay. Not in a Swarm in which this start found damage: an older intent could
+    /// speak for one that cannot be read, and the right launch would be gone for good. A start
+    /// after the repair does it. This kernel stores one launch for each member, so there is
+    /// nothing to remove later.
+    pub(crate) fn keep_last_launches(&self) -> Result<(), StoreError> {
+        self.conn
+            .execute(
+                "DELETE FROM member_launch
+                 WHERE swarm_id NOT IN (SELECT value FROM json_each(?1))
+                   AND (swarm_id, member_id) IN (
+                     SELECT swarm_id, member_id FROM member_launch NOT INDEXED
+                     GROUP BY swarm_id, member_id HAVING count(*) > 1)
+                   AND EXISTS (SELECT 1 FROM (
+                       SELECT swarm_id, member_id, coalesce(generation, 0) AS generation, max(seq)
+                       FROM intents NOT INDEXED
+                       WHERE state = 'done' AND kind IN ('create', 'reset')
+                       GROUP BY swarm_id, member_id) AS last
+                     WHERE last.swarm_id = member_launch.swarm_id
+                       AND last.member_id = member_launch.member_id
+                       AND last.generation <> member_launch.generation
+                       AND EXISTS (SELECT 1 FROM member_launch AS l NOT INDEXED
+                         WHERE l.swarm_id = last.swarm_id AND l.member_id = last.member_id
+                           AND l.generation = last.generation))",
+                [self.marked_at_start()],
+            )
+            .map_err(|e| sql_err(&e))
+            .map(drop)
+    }
+
+    /// The Swarms in which this start found damage, as a JSON list.
+    fn marked_at_start(&self) -> String {
+        let damage = self.damage.borrow();
+        let marked = damage.iter().filter_map(|d| match d.whose {
+            swarm_kernel_core::traits::Whose::Swarm(s) => Some(format!("\"{s}\"")),
+            _ => None,
+        });
+        format!("[{}]", marked.collect::<Vec<_>>().join(","))
     }
 }
 

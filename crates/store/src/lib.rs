@@ -561,6 +561,7 @@ impl SqliteStore {
         let mut store = Self::unchecked(dir, faults, true)?;
         store.check_to_serve()?;
         store.add_used().map_err(OpenError::from)?;
+        store.keep_last_launches().map_err(OpenError::from)?;
         Ok(store)
     }
 
