@@ -1,8 +1,13 @@
 //! The migration extension stays in its modules (SPEC §15.12). This reads the sources:
 //! outside the `ext_paseo` modules, no code of the kernel may use a name that an `ext_paseo`
-//! module exports, a column or field that only the extension has, or the word `paseo`. What
-//! still does is listed in [`EXCEPTIONS`] with the task that ends it, or with why it stays. The numbers there only
-//! go down: a new use fails, and so does an exception that is larger than what is left.
+//! module exports, a field, table, column or store method that only the extension has, or the
+//! word `paseo`. What still does is listed in [`EXCEPTIONS`] with the task that ends it, or
+//! with why it stays. The numbers there only go down: a new use fails, and so does an
+//! exception that is larger than what is left.
+//!
+//! Every table, every column of the two mixed tables and every method of the mixed store trait
+//! is on the list of the kernel or on that of the extension. A new one fails until somebody
+//! says whose it is.
 //!
 //! Comments and `#[cfg(test)]` modules do not count. Neither do files under `tests/`.
 
@@ -15,25 +20,66 @@ mod tests {
     /// The crates whose sources are split.
     const CRATES: [&str; 4] = ["core", "proto", "server", "store"];
 
-    /// Fields and columns that hold extension state: who owns a Swarm beside the kernel, its
-    /// switch, and the refs of the other orchestrator.
-    const FIELDS: [&str; 8] = [
+    /// Fields that hold extension state: who owns a Swarm beside the kernel, its switch, and
+    /// the refs of the other orchestrator. And the types of the extension in `core::ids`.
+    const NAMES: [&str; 13] = [
         "native_mode",
         "mode_revision",
         "placement",
         "placement_revision",
         "registration",
         "registration_revision",
+        "project_ref",
         "workspace_ref",
+        "publication_digest",
         "transition",
+        "HandbackId",
+        "TransitionId",
+        "WindowId",
     ];
+
+    /// Tables of the kernel. All `shadow_*` and those below belong to the extension.
+    const KERNEL_TABLES: &str = "audit availability counters credentials deliveries \
+        driver_attachments grants idempotency intents lanes lineage member_launch messages meta \
+        operations operator_attempts operator_grants operator_passphrase policies principals \
+        proposals seqs sessions spawn_history swarm_authority swarms used_members";
+    const TABLES: &str =
+        "handback_items handbacks swarm_transitions switch_manifest switch_settlements";
+
+    /// The tables with columns of both.
+    const MIXED: [(&str, &str, &str); 2] = [
+        (
+            "swarm_authority",
+            "swarm_id authority driver_epoch worker_generation registered_at lineage_revision \
+             origin created_title created_placement",
+            "native_mode mode_revision placement_revision placement_project placement_workspace \
+             registration_project registration_workspace registration_title \
+             registration_revision",
+        ),
+        (
+            "intents",
+            "intent_id swarm_id seq kind member_id generation origin expected_session \
+             expected_epoch binding launch_digest prompt_digest depends_on replay_key state \
+             lease_epoch outcome_unknown lease_driver_epoch lease_idempotent issued_at expires_at \
+             settled_at reason exempt binding_kind lease_driver lease_attach_epoch pin_driver \
+             pin_kind",
+            "placement_project placement_workspace project_ref publication_digest",
+        ),
+    ];
+
+    /// The methods of `AuthorityStore`: of the kernel, and of the extension.
+    const KERNEL_METHODS: &str = "authority attach attachment attachments authority_audit";
+    const METHODS: &str = "last_transition transition_detail settlements switch \
+        previous_operator manifest manifest_page settlements_page settlement_count handback \
+        handbacks_of was_switched drains_at_start handbacks_at_start handback_items \
+        consume_handback";
 
     /// Modules of the extension that are also reached by a path without its name.
     const MODULES: [&str; 2] = ["handback", "shadow"];
 
     /// Names of the extension that the kernel also has with a meaning of its own. Who takes
     /// one from the extension has to import it, and that counts.
-    const SHARED: [&str; 21] = [
+    const SHARED: [&str; 22] = [
         "ALL",
         "Apply",
         "DEFAULT_LIMIT",
@@ -55,6 +101,7 @@ mod tests {
         "from_core",
         "is_open",
         "to_core",
+        "within_limits",
     ];
 
     /// File, the task that ends it or why it stays, and the words with how often each is there. `re-export` is
@@ -87,6 +134,11 @@ mod tests {
             &[("transition", 1)],
         ),
         ("core/src/ids.rs", "H1-7", &[("paseo", 4)]),
+        (
+            "core/src/ids.rs",
+            "stays: the types of all IDs are made in one place",
+            &[("HandbackId", 1), ("TransitionId", 1), ("WindowId", 1)],
+        ),
         ("core/src/lib.rs", "H1-6 part 2", &[("re-export", 1)]),
         (
             "core/src/lib.rs",
@@ -96,7 +148,12 @@ mod tests {
         (
             "core/src/lineage.rs",
             "H1-6 part 4",
-            &[("Placement", 4), ("placement", 7)],
+            &[
+                ("Placement", 4),
+                ("placement", 7),
+                ("project_ref", 1),
+                ("publication_digest", 1),
+            ],
         ),
         (
             "core/src/operator.rs",
@@ -108,6 +165,7 @@ mod tests {
             "H1-6 part 5",
             &[
                 ("HandbackConsume", 1),
+                ("HandbackId", 3),
                 ("HandbackMeta", 2),
                 ("HandbackPart", 1),
                 ("ManifestItem", 2),
@@ -115,19 +173,37 @@ mod tests {
                 ("SettlementRecord", 2),
                 ("SwitchWrite", 1),
                 ("TransitionDetail", 1),
+                ("TransitionId", 8),
                 ("TransitionRecord", 2),
+                ("consume_handback", 1),
+                ("drains_at_start", 1),
                 ("handback", 1),
+                ("handback_items", 1),
+                ("handbacks_at_start", 1),
+                ("handbacks_of", 1),
+                ("last_transition", 1),
+                ("manifest", 1),
+                ("manifest_page", 1),
+                ("previous_operator", 1),
                 ("registration", 1),
+                ("settlement_count", 1),
+                ("settlements", 1),
+                ("settlements_page", 1),
+                ("switch", 1),
                 ("transition", 1),
+                ("transition_detail", 1),
+                ("was_switched", 1),
             ],
         ),
         (
             "proto/src/adopt.rs",
             "H1-6 part 3",
             &[
+                ("TransitionId", 2),
                 ("TransitionPhase", 2),
                 ("mode_revision", 1),
                 ("placement_revision", 1),
+                ("previous_operator", 1),
             ],
         ),
         (
@@ -182,7 +258,9 @@ mod tests {
                 ("SwarmModeManifestParams", 1),
                 ("SwarmModeSettleParams", 1),
                 ("SwarmRegisterParams", 1),
+                ("WindowId", 1),
                 ("handback", 5),
+                ("manifest", 1),
                 ("placement", 1),
                 ("registration", 1),
                 ("shadow", 18),
@@ -207,7 +285,12 @@ mod tests {
         (
             "proto/src/lifecycle.rs",
             "H1-6 part 4",
-            &[("PlacementWire", 3), ("placement", 2)],
+            &[
+                ("PlacementWire", 3),
+                ("placement", 2),
+                ("project_ref", 1),
+                ("publication_digest", 1),
+            ],
         ),
         (
             "proto/src/wire.rs",
@@ -279,6 +362,9 @@ mod tests {
                 ("handback", 3),
                 ("handback_digest", 1),
                 ("handback_place", 1),
+                ("handbacks_of", 1),
+                ("last_transition", 3),
+                ("shadow_window", 1),
                 ("transition", 1),
             ],
         ),
@@ -329,6 +415,8 @@ mod tests {
                 ("WorkspaceWire", 1),
                 ("placement", 22),
                 ("placement_revision", 6),
+                ("project_ref", 8),
+                ("publication_digest", 6),
                 ("workspace_ref", 2),
             ],
         ),
@@ -340,7 +428,12 @@ mod tests {
         (
             "server/src/methods/lifecycle.rs",
             "H1-6 part 4",
-            &[("PlacementWire", 2), ("placement", 3)],
+            &[
+                ("PlacementWire", 2),
+                ("placement", 3),
+                ("project_ref", 3),
+                ("publication_digest", 3),
+            ],
         ),
         (
             "server/src/methods/lifecycle.rs",
@@ -355,7 +448,12 @@ mod tests {
         (
             "server/src/methods/operator.rs",
             "H1-6 part 3",
-            &[("mode_revision", 2)],
+            &[("mode_revision", 2), ("was_switched", 1)],
+        ),
+        (
+            "server/src/methods/operator.rs",
+            "H1-6 part 5",
+            &[("shadow_window", 1)],
         ),
         (
             "server/src/methods/status.rs",
@@ -410,13 +508,23 @@ mod tests {
                 ("native_mode", 4),
                 ("placement_revision", 6),
                 ("registration", 3),
+                ("registration_project", 2),
                 ("registration_revision", 4),
+                ("registration_title", 2),
+                ("registration_workspace", 2),
             ],
         ),
         (
             "store/src/authority.rs",
             "H1-6 part 4",
-            &[("Placement", 2), ("placement", 5), ("workspace_ref", 6)],
+            &[
+                ("Placement", 2),
+                ("placement", 5),
+                ("placement_project", 2),
+                ("placement_workspace", 2),
+                ("project_ref", 6),
+                ("workspace_ref", 6),
+            ],
         ),
         (
             "store/src/authority.rs",
@@ -425,6 +533,7 @@ mod tests {
                 ("ADOPTED_EVENT", 2),
                 ("HANDBACK_SWARM", 3),
                 ("HandbackConsume", 2),
+                ("HandbackId", 4),
                 ("HandbackMeta", 3),
                 ("HandbackPart", 2),
                 ("ManifestItem", 3),
@@ -433,19 +542,38 @@ mod tests {
                 ("TRANSITION_COLUMNS", 2),
                 ("TRANSITION_SWARM", 7),
                 ("TransitionDetail", 2),
+                ("TransitionId", 7),
                 ("TransitionRecord", 3),
                 ("adopter_in", 2),
+                ("consume_handback", 1),
+                ("drains_at_start", 1),
                 ("handback", 7),
                 ("handback_from", 2),
                 ("handback_in", 2),
+                ("handback_items", 2),
+                ("handbacks", 4),
+                ("handbacks_at_start", 1),
+                ("handbacks_of", 1),
                 ("insert_transition", 2),
+                ("last_transition", 1),
+                ("manifest", 3),
+                ("manifest_page", 1),
                 ("manifest_rows", 3),
                 ("open_transition", 2),
                 ("paseo", 2),
+                ("previous_operator", 1),
+                ("settlement_count", 1),
                 ("settlement_rows", 3),
+                ("settlements", 1),
+                ("settlements_page", 1),
+                ("swarm_transitions", 3),
+                ("switch", 3),
                 ("switch_in", 2),
+                ("switch_settlements", 1),
                 ("transition", 9),
+                ("transition_detail", 1),
                 ("transition_row", 2),
+                ("was_switched", 1),
             ],
         ),
         (
@@ -466,31 +594,89 @@ mod tests {
             &[
                 ("CaptureRow", 1),
                 ("GapRow", 1),
+                ("WindowId", 2),
                 ("shadow", 2),
+                ("shadow_window", 2),
                 ("shadow_windows", 1),
             ],
         ),
         ("store/src/lib.rs", "H1-7", &[("paseo", 2)]),
+        (
+            "store/src/lib.rs",
+            "stays: names of failpoints of the tests",
+            &[("switch", 4)],
+        ),
+        (
+            "store/src/lib.rs",
+            "stays: test fixtures that write or print these tables",
+            &[
+                ("shadow_aggregates", 1),
+                ("shadow_aliases", 1),
+                ("shadow_attempts", 1),
+                ("shadow_captures", 2),
+                ("shadow_gaps", 2),
+                ("shadow_lineage", 1),
+                ("shadow_observations", 1),
+                ("shadow_proposals", 1),
+                ("shadow_scope_changes", 1),
+                ("swarm_transitions", 1),
+            ],
+        ),
         (
             "store/src/lifecycle.rs",
             "H1-6 part 4",
             &[
                 ("Placement", 2),
                 ("placement", 7),
+                ("placement_project", 2),
                 ("placement_revision", 2),
+                ("placement_workspace", 2),
+                ("project_ref", 7),
+                ("publication_digest", 3),
                 ("workspace_ref", 4),
             ],
+        ),
+        (
+            "store/src/lifecycle.rs",
+            "H1-6 part 5",
+            &[("swarm_transitions", 1)],
+        ),
+        (
+            "store/src/schema.rs",
+            "H1-6 part 4",
+            &[("publication_digest", 1)],
         ),
         (
             "store/src/schema.rs",
             "H1-7",
             &[
+                ("handback_items", 1),
+                ("handbacks", 3),
                 ("mode_revision", 4),
                 ("native_mode", 2),
                 ("paseo", 2),
+                ("placement_project", 2),
                 ("placement_revision", 3),
+                ("placement_workspace", 2),
+                ("project_ref", 1),
+                ("registration_project", 1),
                 ("registration_revision", 2),
+                ("registration_title", 1),
+                ("registration_workspace", 1),
+                ("shadow_aggregates", 1),
+                ("shadow_aliases", 2),
+                ("shadow_attempts", 3),
+                ("shadow_captures", 1),
+                ("shadow_gaps", 1),
+                ("shadow_lineage", 1),
+                ("shadow_observations", 6),
+                ("shadow_proposals", 4),
+                ("shadow_scope_changes", 2),
                 ("shadow_windows", 14),
+                ("swarm_transitions", 15),
+                ("switch", 1),
+                ("switch_manifest", 1),
+                ("switch_settlements", 1),
             ],
         ),
         ("store/src/start.rs", "H1-6 part 4", &[("placement", 3)]),
@@ -500,16 +686,33 @@ mod tests {
             &[
                 ("HandbackPart", 2),
                 ("NativeMode", 2),
+                ("TransitionId", 4),
                 ("TransitionPhase", 2),
                 ("WINDOW_COLUMNS", 1),
                 ("handback", 7),
                 ("handback_from", 1),
+                ("handback_items", 3),
+                ("handbacks", 4),
+                ("manifest", 2),
                 ("mode_revision", 7),
                 ("native_mode", 1),
                 ("paseo", 3),
                 ("placement_revision", 1),
                 ("shadow", 22),
+                ("shadow_aggregates", 4),
+                ("shadow_aliases", 1),
+                ("shadow_attempts", 1),
+                ("shadow_captures", 1),
+                ("shadow_gaps", 1),
+                ("shadow_lineage", 1),
+                ("shadow_observations", 7),
+                ("shadow_proposals", 1),
+                ("shadow_scope_changes", 1),
                 ("shadow_windows", 5),
+                ("swarm_transitions", 8),
+                ("switch", 1),
+                ("switch_manifest", 2),
+                ("switch_settlements", 1),
                 ("transition", 14),
                 ("window_from", 1),
             ],
@@ -594,7 +797,18 @@ mod tests {
     /// What the modules under `ext_paseo` export: types and constants, and functions and
     /// methods whose name has more than one word (one word alone is too common to tell).
     fn exported(code: &str, out: &mut BTreeSet<String>) {
+        let mut in_trait = false;
         for line in code.lines() {
+            // The methods of a public trait are as public as the trait.
+            in_trait = line.starts_with("pub trait ") || in_trait && line != "}";
+            if let (true, Some(rest)) = (in_trait, line.strip_prefix("    fn ")) {
+                out.extend(
+                    words(rest)
+                        .next()
+                        .filter(|n| n.contains('_'))
+                        .map(str::to_owned),
+                );
+            }
             let line = line.trim_start();
             let Some(rest) = ["pub ", "pub(crate) "]
                 .iter()
@@ -624,30 +838,121 @@ mod tests {
         }
     }
 
+    fn set(list: &str) -> BTreeSet<String> {
+        list.split_whitespace().map(str::to_owned).collect()
+    }
+
+    /// Fails unless `all` is exactly what the two lists name, each once.
+    fn whose(what: &str, all: &BTreeSet<String>, kernel: &str, extension: &str) {
+        let (kernel, extension) = (set(kernel), set(extension));
+        let both: Vec<_> = kernel.intersection(&extension).collect();
+        assert!(both.is_empty(), "{what} on both lists: {both:?}");
+        let listed: BTreeSet<String> = kernel.union(&extension).cloned().collect();
+        let left: Vec<_> = all.symmetric_difference(&listed).collect();
+        assert!(
+            left.is_empty(),
+            "{what}: on no list, or not there: {left:?}"
+        );
+    }
+
+    /// The tables that the schema creates and that are left at its end, with their columns.
+    fn tables(schema: &str) -> BTreeMap<String, BTreeSet<String>> {
+        let mut out: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut open: Option<String> = None;
+        for line in schema.lines() {
+            let mut w = words(line);
+            let mut next = || w.next().unwrap_or_default().to_owned();
+            if let Some(table) = &open {
+                if line.starts_with(')') {
+                    open = None;
+                } else if line.starts_with("    ") && !line.starts_with("     ") {
+                    let column = next();
+                    if column.chars().next().is_some_and(char::is_lowercase) {
+                        out.entry(table.clone()).or_default().insert(column);
+                    }
+                }
+            } else if line.starts_with("CREATE TABLE ") {
+                let table = [next(), next(), next()]
+                    .concat()
+                    .split_off("CREATETABLE".len());
+                out.insert(table.clone(), BTreeSet::new());
+                open = (!line.ends_with(';')).then_some(table);
+            } else if line.starts_with("DROP TABLE ") {
+                let (_, _, table) = (next(), next(), next());
+                out.remove(&table).unwrap();
+            } else if line.starts_with("ALTER TABLE ") {
+                let (_, _, table, _, what, name) = (next(), next(), next(), next(), next(), next());
+                if what == "TO" {
+                    let columns = out.remove(&table).unwrap();
+                    out.insert(name, columns);
+                } else {
+                    assert_eq!(what, "COLUMN", "{line}");
+                    out.get_mut(&table).unwrap().insert(name);
+                }
+            }
+        }
+        out
+    }
+
+    /// The names of the tables, columns and store methods that belong to the extension, after
+    /// a check that every one of them is on a list.
+    fn stored(files: &[(String, String)]) -> BTreeSet<String> {
+        let read = |name: &str| &files.iter().find(|(f, _)| f == name).unwrap().1;
+        let tables = tables(read("store/src/schema.rs"));
+        let shadow: Vec<&str> = tables
+            .keys()
+            .map(String::as_str)
+            .filter(|t| t.starts_with("shadow_"))
+            .collect();
+        let ours = format!("{TABLES} {}", shadow.join(" "));
+        let all = tables.keys().cloned().collect();
+        whose("table", &all, KERNEL_TABLES, &ours);
+        let mut out = set(&ours);
+        for (table, kernel, extension) in MIXED {
+            whose(table, &tables[table], kernel, extension);
+            out.extend(set(extension));
+        }
+        let traits = read("core/src/traits.rs");
+        let body = traits.split("pub trait AuthorityStore {").nth(1).unwrap();
+        let body = body.split("\n}\n").next().unwrap();
+        let methods = body
+            .lines()
+            .filter_map(|l| words(l.strip_prefix("    fn ")?).next())
+            .map(str::to_owned)
+            .collect();
+        whose("AuthorityStore", &methods, KERNEL_METHODS, METHODS);
+        out.extend(set(METHODS));
+        out
+    }
+
     fn in_extension(file: &str) -> bool {
         file.split('/')
             .any(|p| p == "ext_paseo" || p == "ext_paseo.rs")
     }
 
-    fn found() -> BTreeMap<(String, String), usize> {
+    /// All sources, without comments and tests.
+    fn files() -> Vec<(String, String)> {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
         let mut files = Vec::new();
         for c in CRATES {
             sources(&root.join(c).join("src"), &mut files);
         }
-        let files: Vec<(String, String)> = files
+        let name = |p: &Path| {
+            let parts = p.strip_prefix(root).unwrap().iter();
+            parts
+                .map(|c| c.to_str().unwrap())
+                .collect::<Vec<_>>()
+                .join("/")
+        };
+        files
             .iter()
-            .map(|p| {
-                let name: Vec<_> = p
-                    .strip_prefix(root)
-                    .unwrap()
-                    .iter()
-                    .map(|c| c.to_str().unwrap())
-                    .collect();
-                (name.join("/"), code(&fs::read_to_string(p).unwrap()))
-            })
-            .collect();
-        let mut names: BTreeSet<String> = FIELDS.iter().map(|f| (*f).to_owned()).collect();
+            .map(|p| (name(p), code(&fs::read_to_string(p).unwrap())))
+            .collect()
+    }
+
+    /// Every name that belongs to the extension.
+    fn names(files: &[(String, String)]) -> BTreeSet<String> {
+        let mut names: BTreeSet<String> = NAMES.iter().map(|f| (*f).to_owned()).collect();
         for (_, code) in files.iter().filter(|(f, _)| in_extension(f)) {
             exported(code, &mut names);
         }
@@ -655,39 +960,41 @@ mod tests {
         for shared in SHARED {
             assert!(names.remove(shared), "{shared} is no name of the extension");
         }
-        // The lists above are not empty by mistake.
-        for known in [
-            "TransitionRecord",
-            "SwarmModeBeginParams",
-            "WindowRecord",
-            "PROPOSE",
-        ] {
-            assert!(names.contains(known), "{known}: {names:?}");
+        names.extend(stored(files));
+        names
+    }
+
+    /// What `code` uses of the extension, and how often.
+    fn uses(code: &str, names: &BTreeSet<String>) -> BTreeMap<String, usize> {
+        let (code, reexports) = without_reexports(code);
+        let mut out = BTreeMap::new();
+        if reexports > 0 {
+            out.insert("re-export".to_owned(), reexports);
         }
-        let mut out: BTreeMap<(String, String), usize> = BTreeMap::new();
-        for (file, code) in files.iter().filter(|(f, _)| !in_extension(f)) {
-            let (code, reexports) = without_reexports(code);
-            if reexports > 0 {
-                out.insert((file.clone(), "re-export".to_owned()), reexports);
-            }
-            for word in words(&code) {
-                let word = if word.to_lowercase().contains("paseo") {
-                    "paseo"
-                } else if names.contains(word) {
-                    word
-                } else {
-                    continue;
-                };
-                let n = out.entry((file.clone(), word.to_owned())).or_default();
-                *n = n.saturating_add(1);
-            }
+        for word in words(&code) {
+            let word = if word.to_lowercase().contains("paseo") {
+                "paseo"
+            } else if names.contains(word) {
+                word
+            } else {
+                continue;
+            };
+            let n = out.entry(word.to_owned()).or_default();
+            *n = n.saturating_add(1);
         }
         out
     }
 
     #[test]
     fn the_kernel_uses_nothing_of_the_extension_beside_the_named_exceptions() {
-        let mut found = found();
+        let files = files();
+        let names = names(&files);
+        let mut found = BTreeMap::new();
+        for (file, code) in files.iter().filter(|(f, _)| !in_extension(f)) {
+            for (word, times) in uses(code, &names) {
+                found.insert((file.clone(), word), times);
+            }
+        }
         let mut wrong = Vec::new();
         for (file, until, words) in EXCEPTIONS {
             assert!(
@@ -708,6 +1015,87 @@ mod tests {
             wrong.push(format!("{file}: `{word}` {times} times, no exception"));
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// One of each kind has to be found, so that no list can be empty or wrong unseen.
+    #[test]
+    fn every_kind_of_name_is_found() {
+        let names = names(&files());
+        for (kind, code, want) in [
+            ("a type", "let t: TransitionRecord;", "TransitionRecord"),
+            (
+                "a wire type",
+                "SwarmModeBeginParams {}",
+                "SwarmModeBeginParams",
+            ),
+            ("a type of the shadow", "WindowRecord", "WindowRecord"),
+            ("an ID", "id: &TransitionId", "TransitionId"),
+            ("a constant", "PROPOSE", "PROPOSE"),
+            ("a handler", "self.swarm_mode_begin(p)", "swarm_mode_begin"),
+            ("a field", "record.mode_revision", "mode_revision"),
+            (
+                "a table",
+                "\"SELECT 1 FROM swarm_transitions\"",
+                "swarm_transitions",
+            ),
+            (
+                "a hand-back table",
+                "\"FROM handback_items AS h\"",
+                "handback_items",
+            ),
+            (
+                "a shadow table",
+                "\"DELETE FROM shadow_attempts\"",
+                "shadow_attempts",
+            ),
+            (
+                "a column",
+                "\"SELECT placement_project\"",
+                "placement_project",
+            ),
+            (
+                "a column",
+                "\"registration_title = ?1\"",
+                "registration_title",
+            ),
+            (
+                "a store method",
+                "self.store.was_switched(s)",
+                "was_switched",
+            ),
+            (
+                "a short store method",
+                "self.store.manifest(id)",
+                "manifest",
+            ),
+            (
+                "a shadow method",
+                "self.store.shadow_window(w)",
+                "shadow_window",
+            ),
+            ("the module", "crate::ext_paseo::x", "paseo"),
+            ("the word", "\"Paseo\"", "paseo"),
+            (
+                "an old path",
+                "pub use crate::ext_paseo::{\n    a,\n};",
+                "re-export",
+            ),
+        ] {
+            let found = uses(code, &names);
+            assert_eq!(found, [(want.to_owned(), 1)].into(), "{kind}: {code}");
+        }
+        let own = "store.attach(w); \"SELECT created_placement FROM swarm_authority, sessions\"";
+        assert_eq!(uses(own, &names), BTreeMap::new());
+    }
+
+    /// The reader of the schema: what is created, renamed and dropped.
+    #[test]
+    fn the_schema_is_read_to_its_end() {
+        let schema = "CREATE TABLE a (\n    x TEXT,\n    y INTEGER CHECK (\n        z IS y),\n    \
+                      CHECK (x > 1)\n) STRICT;\nALTER TABLE a ADD COLUMN w TEXT;\n\
+                      CREATE TABLE b (\n    v TEXT\n);\nDROP TABLE b;\nALTER TABLE a RENAME TO c;";
+        let want = [("c".to_owned(), set("x y w"))].into();
+        assert_eq!(tables(schema), want);
     }
 
     /// The reader itself: what it counts and what it leaves out.
