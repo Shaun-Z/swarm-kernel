@@ -1207,6 +1207,14 @@ pub trait PrincipalStore {
         token_hash: [u8; 32],
         at: WallMs,
     ) -> Result<Option<u64>, StoreError>;
+    /// [`Self::rotate_principal`] for a principal whose token was stolen, and in the same
+    /// transaction the end of every credential that it issued (SPEC §12.2 "A leaked token").
+    fn rotate_leaked(
+        &mut self,
+        id: &PrincipalRef,
+        token_hash: [u8; 32],
+        at: WallMs,
+    ) -> Result<Option<crate::credential::Leaked>, StoreError>;
     /// Revokes: the token stops working, the scopes are emptied and the epoch rises.
     /// Revoking an operator also revokes every driver and observer under it. `None` if
     /// unknown.

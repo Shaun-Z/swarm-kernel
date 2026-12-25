@@ -147,6 +147,57 @@ impl Credential {
     }
 }
 
+/// Whether a credential issued at `from` may last until `to` (SPEC §15.3).
+pub fn lasts(from: WallMs, to: WallMs) -> bool {
+    (1..=TTL_MAX_MS).contains(&to.0.saturating_sub(from.0))
+}
+
+/// How many Swarms, and how many principals, [`Leaked`] names.
+pub const LEAKED_LISTED: usize = 100;
+
+/// What `principal rotate --leaked` ended and what it left (SPEC §12.2 "A leaked token"),
+/// read in the transaction of the rotation. One whose time had passed is recorded as
+/// expired and counted nowhere: it worked for nobody.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Leaked {
+    /// Credentials that the principal issued.
+    pub issued: u64,
+    /// Credentials whose issuer cannot be read or is no stored principal: refused already,
+    /// but a repair could have brought back one of the thief's.
+    pub unknown_issuer: u64,
+    /// The first [`LEAKED_LISTED`] Swarms with an ended credential, by ID.
+    pub swarms: Vec<LeakedSwarm>,
+    pub swarm_count: u64,
+    /// Some of them name a Swarm that cannot be read.
+    pub unreadable_swarm: bool,
+    /// For an operator: the first [`LEAKED_LISTED`] drivers and observers, by ID, that are
+    /// not revoked and stand under it, or whose operator nobody can name.
+    pub not_covered: Vec<NotCovered>,
+    pub not_covered_count: u64,
+    /// One of them cannot be read: its own ID, or its operator.
+    pub unreadable_principals: bool,
+}
+
+/// The ended credentials of one Swarm (`None`: its ID cannot be read) and how many sessions
+/// they were for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LeakedSwarm {
+    pub swarm: Option<SwarmId>,
+    pub ended: u64,
+    pub sessions: u64,
+}
+
+/// A principal whose own token is not the leaked one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NotCovered {
+    /// `None`: its ID cannot be read, and then neither can what it issued.
+    pub principal: Option<PrincipalRef>,
+    /// Whether it is stored under this operator. Else its operator cannot be read or is not
+    /// stored.
+    pub operator_known: bool,
+    pub live_credentials: Option<u64>,
+}
+
 /// A credential to create, with the SHA-256 of its token. The store refuses it when the
 /// session already holds [`PER_SESSION`] live credentials or the Swarm [`PER_SWARM`]
 /// (counted in the write's transaction: live rows of current sessions, not expired at

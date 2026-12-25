@@ -7,6 +7,7 @@ pub mod cli;
 pub mod config;
 pub mod downgrade;
 pub mod home;
+pub mod leaked;
 pub mod log;
 pub mod operator;
 pub mod os;

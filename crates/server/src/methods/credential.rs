@@ -617,6 +617,13 @@ impl<S: Store> Service<S> {
             .is_some_and(|m| m.owns_epoch(c.epoch.get())))
     }
 
+    /// Whether a kernel would take credential `id` of `swarm` now, as far as the ledger says
+    /// (`credential list`, SPEC §12.3): it is live by the rule of every request, and the Swarm
+    /// is served. What cannot be read is not usable. Call [`Self::mark_damaged`] first.
+    pub fn credential_usable(&self, swarm: &SwarmId, id: &CredentialId) -> bool {
+        !self.is_damaged(swarm) && matches!(self.session_live(id, None), Ok(true))
+    }
+
     /// Records the first observation of `id`'s expiry at `now` (SPEC §15.3): from
     /// then on it stays dead whatever the clock does. A failed write is left to the
     /// timer; the credential is refused either way.

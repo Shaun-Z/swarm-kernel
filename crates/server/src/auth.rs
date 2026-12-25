@@ -316,6 +316,19 @@ pub fn commit_rotation(
     }
 }
 
+/// As [`commit_rotation`] after a token was stolen: with it ends every credential that `id`
+/// issued (SPEC §12.2 "A leaked token").
+pub fn commit_leaked(
+    store: &mut impl PrincipalStore,
+    id: &PrincipalRef,
+    token: &[u8; 32],
+    at: WallMs,
+) -> Result<swarm_kernel_core::credential::Leaked, AdminError> {
+    store
+        .rotate_leaked(id, token_hash(token), at)?
+        .ok_or(AdminError::NotFound)
+}
+
 /// The text form of a token (canonical base64url).
 pub fn token_text(token: &[u8; 32]) -> String {
     b64::encode(token)

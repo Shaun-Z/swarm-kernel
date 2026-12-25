@@ -9,17 +9,17 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 use swarm_kernel_core::traits::{
-    DamageStore as _, FaultInjector, NoFaults, PrincipalRef, Revocation,
+    DamageStore as _, FaultInjector, NoFaults, PrincipalRef, Revocation, StoreError,
 };
 use swarm_kernel_server::auth::{self, AdminError};
 use swarm_kernel_server::{Config, Service};
-use swarm_kernel_store::{Holder, NobodysLeft, OpenError, SqliteStore};
+use swarm_kernel_store::{Holder, NobodysLeft, OpenError, Shown, SqliteStore};
 
 use swarm_kernel::cli::{self, Command, Invocation, PassphraseAction};
 use swarm_kernel::home::{self, LockState};
 #[cfg(unix)]
 use swarm_kernel::{config, log};
-use swarm_kernel::{operator, terminal};
+use swarm_kernel::{leaked, operator, terminal};
 use swarm_kernel::{os, reading};
 use swarm_kernel_core::error::KernelError;
 use swarm_kernel_core::ids::{NodeId, OperatorId};
@@ -196,7 +196,8 @@ fn run(inv: Invocation) -> Result<(), String> {
             let (mut store, _lock) = open_store(&home)?;
             let (id, token) = auth::new_principal(&os::OsRandom, kind).map_err(admin)?;
             deliver(token_file.as_deref(), &id, &token, |t| {
-                auth::commit_principal(&mut store, id, operator, t, os::now())
+                auth::commit_principal(&mut store, id, operator, t, os::now())?;
+                Ok(serde_json::Map::new())
             })
             .map_err(|e| {
                 // stdout failed after the commit: the principal must not stay usable.
@@ -308,7 +309,14 @@ fn run(inv: Invocation) -> Result<(), String> {
                 .map_err(|e| swarm_kernel::downgrade::kernel_err(&e))?;
             emit(&serde_json::to_value(record).map_err(|_| "cannot encode the record")?)
         }
-        Command::Rotate { id, token_file } => {
+        Command::Credentials { swarm, issuer, all } => {
+            credentials(&home::resolve(inv.home.as_deref())?, swarm, issuer, all)
+        }
+        Command::Rotate {
+            id,
+            token_file,
+            leaked,
+        } => {
             let home = home::resolve(inv.home.as_deref())?;
             home::ensure_dir(&home)?;
             home::check_home(&home)?;
@@ -317,17 +325,54 @@ fn run(inv: Invocation) -> Result<(), String> {
                 PrincipalRef::Operator(_) => SqliteStore::open_to_rotate,
                 _ => SqliteStore::open_beside_damage,
             };
-            let (mut store, _lock) = open_ledger(&home, open)?.map_err(opening)?;
+            let (mut store, _lock) = open_ledger(&home, open)?.map_err(|e| {
+                let nobodys = matches!(e, OpenError::NobodysPassphrase);
+                let mut text = opening(e);
+                if leaked && nobodys {
+                    text.push_str(&format!(
+                        ". To take everything away from {0} before that: swarm-kernel principal \
+                         revoke --id {0}",
+                        name(&id)
+                    ));
+                }
+                text
+            })?;
             store.take_damage();
             // Before a token file is written; the rotation reads the row again.
             store.principal(&id).map_err(|e| needed(&store, e.into()))?;
             let token = auth::fresh_token(&os::OsRandom).map_err(admin)?;
             let mut rotated = false;
+            let mut ended = None;
             let done = deliver(token_file.as_deref(), &id, &token, |t| {
-                auth::commit_rotation(&mut store, &id, t, os::now())?;
+                let more = if leaked {
+                    let l = auth::commit_leaked(&mut store, &id, t, os::now())?;
+                    let fields = leaked::fields(&id, &l);
+                    ended = Some(l);
+                    fields
+                } else {
+                    auth::commit_rotation(&mut store, &id, t, os::now())?;
+                    serde_json::Map::new()
+                };
                 rotated = true;
-                Ok(())
+                Ok(more)
             });
+            if let Some(ended) = &ended {
+                for line in leaked::advice(&id, ended) {
+                    complain(&line);
+                }
+                // The change is committed, whatever became of the output.
+                match &done {
+                    Err(e) if e == STDOUT_FAILED => complain(
+                        "The credentials ARE ended and the old token is dead. Only the new token \
+                         is lost: rotate again",
+                    ),
+                    Err(_) => complain(
+                        "The credentials ARE ended and the old token is dead. The new token is in \
+                         the token file",
+                    ),
+                    Ok(()) => {}
+                }
+            }
             if let (true, PrincipalRef::Operator(op)) = (rotated, &id) {
                 let _ = writeln!(
                     std::io::stderr(),
@@ -647,6 +692,46 @@ fn downgrade(home: &Path, request_path: &Path, receipt: &Path) -> Result<(), Str
 
 const STDOUT_FAILED: &str = "cannot write the token to stdout";
 
+/// `credential list` (SPEC §12.3): every credential, of a ledger that a kernel would serve,
+/// from one commit. It changes nothing, and no damaged row hides one.
+fn credentials(
+    home: &Path,
+    swarm: Option<String>,
+    issuer: Option<String>,
+    all: bool,
+) -> Result<(), String> {
+    home::check_home(home)?;
+    let swarm = swarm.map(|s| {
+        s.parse()
+            .map_err(|_| "--swarm is not a Swarm ID".to_owned())
+    });
+    let issuer = issuer.map(|i| match parse_principal(&i) {
+        Ok(p @ (PrincipalRef::Operator(_) | PrincipalRef::Driver(_))) => Ok(p),
+        _ => Err("--issuer is not the ID of an operator or a driver".to_owned()),
+    });
+    let which = Shown {
+        swarm: swarm.transpose()?,
+        issuer: issuer.transpose()?,
+        all,
+        now: os::now(),
+    };
+    let (store, _lock) = open_beside_damage(home)?.map_err(opening)?;
+    let mut service = local_service(store);
+    service
+        .mark_damaged()
+        .map_err(|e| format!("the ledger cannot be read ({})", e.code().as_str()))?;
+    let store = service.store();
+    let shown = store.at_one_commit(|| {
+        let rows = store.show_credentials(&which)?;
+        let entries = rows.into_iter().map(|c| leaked::entry(&service, c));
+        Ok::<Vec<Value>, StoreError>(entries.collect())
+    });
+    let shown = shown
+        .and_then(|r| r)
+        .map_err(|_| "the ledger cannot be read".to_owned())?;
+    emit(&json!({ "credentials": shown }))
+}
+
 /// SPEC §12.2 token delivery. With a token file: create it exclusively, write and
 /// sync the token, then commit; remove the file if the commit fails. Without: commit,
 /// then print; a token is never printed on an error path.
@@ -654,25 +739,26 @@ fn deliver(
     token_file: Option<&Path>,
     id: &PrincipalRef,
     token: &[u8; 32],
-    commit: impl FnOnce(&[u8; 32]) -> Result<(), AdminError>,
+    commit: impl FnOnce(&[u8; 32]) -> Result<serde_json::Map<String, Value>, AdminError>,
 ) -> Result<(), String> {
     let text = auth::token_text(token);
     match token_file {
         Some(path) => {
             let written = home::write_token_file(path, &text)?;
-            if let Err(e) = commit(token) {
+            let mut out = commit(token).map_err(|e| {
                 let _ = std::fs::remove_file(&written);
-                return Err(admin(e));
-            }
-            emit(&json!({
-                "principal_id": name(id),
-                "token_file": written.display().to_string(),
-            }))
+                admin(e)
+            })?;
+            out.insert("principal_id".into(), json!(name(id)));
+            let file = written.display().to_string();
+            out.insert("token_file".into(), json!(file));
+            emit(&Value::Object(out))
         }
         None => {
-            commit(token).map_err(admin)?;
-            emit(&json!({ "principal_id": name(id), "token": text }))
-                .map_err(|_| STDOUT_FAILED.to_owned())
+            let mut out = commit(token).map_err(admin)?;
+            out.insert("principal_id".into(), json!(name(id)));
+            out.insert("token".into(), json!(text));
+            emit(&Value::Object(out)).map_err(|_| STDOUT_FAILED.to_owned())
         }
     }
 }

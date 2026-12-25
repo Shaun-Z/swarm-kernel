@@ -1,0 +1,174 @@
+//! What the commands for a stolen token print (SPEC §12.2 "A leaked token", §12.3):
+//! `principal rotate --leaked` and `credential list`. No token and no hash of one is here,
+//! and no stored value that does not read as what it should be.
+
+use serde_json::{Map, Value, json};
+use swarm_kernel_core::credential::{CredentialState, Leaked};
+use swarm_kernel_core::traits::PrincipalRef;
+use swarm_kernel_proto::wire::GrantWire;
+use swarm_kernel_store::{ShownCredential, SqliteStore};
+
+use swarm_kernel_server::Service;
+
+/// The fields that `--leaked` adds to the output of the rotation.
+pub fn fields(id: &PrincipalRef, done: &Leaked) -> Map<String, Value> {
+    let mut out = Map::new();
+    let swarms: Vec<Value> = done
+        .swarms
+        .iter()
+        .map(|s| {
+            json!({"swarm_id": s.swarm.map(|s| s.to_string()), "ended": s.ended,
+                "sessions": s.sessions})
+        })
+        .collect();
+    out.insert("credentials_ended".into(), json!(done.issued));
+    out.insert("unreadable_issuer_ended".into(), json!(done.unknown_issuer));
+    out.insert("swarm_count".into(), json!(done.swarm_count));
+    out.insert("swarms".into(), json!(swarms));
+    if let PrincipalRef::Operator(_) = id {
+        let others: Vec<Value> = done
+            .not_covered
+            .iter()
+            .map(|p| {
+                json!({"principal_id": p.principal.map(|p| p.to_string()),
+                    "kind": p.principal.as_ref().map(PrincipalRef::kind),
+                    "operator_known": p.operator_known,
+                    "live_credentials": p.live_credentials})
+            })
+            .collect();
+        out.insert("not_covered_count".into(), json!(done.not_covered_count));
+        out.insert("not_covered".into(), json!(others));
+    }
+    out
+}
+
+/// What the human has to know and to do next, one line each.
+pub fn advice(id: &PrincipalRef, done: &Leaked) -> Vec<String> {
+    let mut out = vec![format!(
+        "{} credential(s) that {id} issued are ended, in {} Swarm(s).",
+        done.issued, done.swarm_count
+    )];
+    if done.unknown_issuer > 0 {
+        out.push(format!(
+            "{} more are ended because nobody can say who issued them. The kernel refused them \
+             already.",
+            done.unknown_issuer
+        ));
+    }
+    if done.unreadable_swarm {
+        out.push(
+            "Some of them name a Swarm that cannot be read (\"swarm_id\": null). They are ended \
+             too."
+                .to_owned(),
+        );
+    }
+    if done.issued.saturating_add(done.unknown_issuer) > 0 {
+        out.push(
+            "Their sessions go on, but need a new credential: a driver issues it with its new \
+             token, and for a pull-only session its operator does (session.credential.issue, \
+             approved)."
+                .to_owned(),
+        );
+    }
+    if done.not_covered_count > 0 {
+        let mut names: Vec<String> = done
+            .not_covered
+            .iter()
+            .filter_map(|p| p.principal)
+            .map(|p| p.to_string())
+            .collect();
+        let named = u64::try_from(names.len()).unwrap_or(u64::MAX);
+        let more = done.not_covered_count.saturating_sub(named);
+        if more > 0 {
+            names.push(format!(
+                "{more} more that the output lists without an ID or not at all"
+            ));
+        }
+        out.push(format!(
+            "NOT covered: the drivers and observers under {id}, and what they issued: {}. If the \
+             token of one may have leaked too, run for it: swarm-kernel principal rotate --leaked \
+             --id <principal_id>",
+            names.join(", ")
+        ));
+    }
+    if done.unreadable_principals {
+        out.push(
+            "The ID or the operator of at least one of them cannot be read or is not stored \
+             (\"principal_id\": null or \"operator_known\": false), so the list may name too many. \
+             Repair the table principals while the kernel is stopped."
+                .to_owned(),
+        );
+    }
+    let (theirs, spawned) = match id {
+        PrincipalRef::Driver(_) => (
+            "bound",
+            " A generated member that it spawned (lineage.get) goes on too, and an honest driver \
+             gives it a credential: end it with member.terminate, scope remove.",
+        ),
+        _ => ("opened", ""),
+    };
+    out.push(format!(
+        "Any session that the holder of the old token {theirs} is still there. Look at swarm.status \
+         and end what you do not know.{spawned} SPEC 12.2 \"A leaked token\" says what else to look at. \
+         What is left: swarm-kernel credential list"
+    ));
+    out
+}
+
+/// One entry of `credential list`.
+pub fn entry(service: &Service<SqliteStore>, c: ShownCredential) -> Value {
+    let mut damaged = c.damaged;
+    let mut out = Map::new();
+    let mut put = |name: &str, value: Option<Value>| {
+        if let Some(v) = value {
+            out.insert(name.to_owned(), v);
+        }
+    };
+    let text = |v: Option<String>| v.map(Value::String);
+    put(
+        "credential_id",
+        text(c.credential_id.map(|v| v.to_string())),
+    );
+    put("swarm_id", text(c.swarm.map(|v| v.to_string())));
+    put("member_id", text(c.member.map(|v| v.to_string())));
+    let mut session = Map::new();
+    if let Some(s) = c.session {
+        session.insert("session_id".into(), json!(s.to_string()));
+    }
+    if let Some(e) = c.epoch {
+        session.insert("epoch".into(), json!(e.get()));
+    }
+    put("session", Some(Value::Object(session)));
+    put("issued_by", text(c.issued_by.map(|v| v.to_string())));
+    if c.issuer_unknown {
+        put("issuer_stored", Some(json!(false)));
+    }
+    if let Some(stored) = &c.ceiling {
+        match serde_json::from_slice::<Vec<GrantWire>>(stored) {
+            Ok(list) => put("ceiling", serde_json::to_value(list).ok()),
+            Err(_) => damaged.push("ceiling"),
+        }
+    }
+    put("issued_at_ms", c.issued_at.map(|v| json!(v.0)));
+    put("expires_at_ms", c.expires_at.map(|v| json!(v.0)));
+    if let Some(state) = c.state {
+        put("state", Some(json!(state.as_str())));
+        match state {
+            CredentialState::Live => {}
+            CredentialState::Revoked { at, cause } => {
+                put("ended_at_ms", Some(json!(at.0)));
+                put("cause", Some(json!(cause.as_str())));
+            }
+            CredentialState::Expired { at } => put("ended_at_ms", Some(json!(at.0))),
+        }
+    }
+    let usable = match (c.swarm, c.credential_id) {
+        (Some(swarm), Some(id)) if damaged.is_empty() => service.credential_usable(&swarm, &id),
+        _ => false,
+    };
+    put("usable", Some(json!(usable)));
+    if !damaged.is_empty() {
+        put("damaged", Some(json!(damaged)));
+    }
+    Value::Object(out)
+}

@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use rusqlite::{Connection, OptionalExtension, params};
 use swarm_kernel_core::credential::{
     Credential, CredentialState, CredentialStore, DEAD_PER_SWARM, EndCause, NewCredential,
-    PER_SESSION, PER_SWARM, Revoke, TTL_MAX_MS, ended_event,
+    PER_SESSION, PER_SWARM, Revoke, ended_event, lasts,
 };
 use swarm_kernel_core::ids::{CredentialId, Epoch, SessionId, SwarmId};
 use swarm_kernel_core::lineage::{LineageMember, LineageState};
@@ -63,7 +63,7 @@ pub(crate) fn decode(r: &rusqlite::Row<'_>) -> Result<Credential, StoreError> {
     let issued_at = WallMs(num(7)?);
     let expires_at = WallMs(num(8)?);
     // No credential lasts longer than the protocol allows (SPEC §15.3).
-    if !(1..=TTL_MAX_MS).contains(&expires_at.0.saturating_sub(issued_at.0)) {
+    if !lasts(issued_at, expires_at) {
         return Err(corrupt());
     }
     Ok(Credential {

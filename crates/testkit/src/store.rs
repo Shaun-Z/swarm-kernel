@@ -18,8 +18,8 @@ use swarm_kernel_core::availability::{
 };
 use swarm_kernel_core::binding::{DeliveryDomain, SessionOwner, owner_fits_bytes};
 use swarm_kernel_core::credential::{
-    Credential, CredentialState, CredentialStore, DEAD_PER_SWARM, EndCause, NewCredential,
-    PER_SESSION, PER_SWARM, Revoke, ended_event,
+    Credential, CredentialState, CredentialStore, DEAD_PER_SWARM, EndCause, LEAKED_LISTED, Leaked,
+    LeakedSwarm, NewCredential, NotCovered, PER_SESSION, PER_SWARM, Revoke, ended_event,
 };
 use swarm_kernel_core::delivery::{DeliveryState, DeliveryStatus, lease_open_after};
 use swarm_kernel_core::fingerprint::Fingerprint;
@@ -1969,17 +1969,17 @@ impl PrincipalStore for MemoryStore {
         token_hash: [u8; 32],
         at: WallMs,
     ) -> Result<Option<u64>, StoreError> {
+        self.write(points::PRINCIPAL, |t| rotate(t, id, token_hash, at))
+    }
+
+    fn rotate_leaked(
+        &mut self,
+        id: &PrincipalRef,
+        token_hash: [u8; 32],
+        at: WallMs,
+    ) -> Result<Option<Leaked>, StoreError> {
         self.write(points::PRINCIPAL, |t| {
-            let Some(p) = t.principals.get_mut(id).filter(|p| !p.revoked) else {
-                return Ok(None);
-            };
-            p.epoch = p.epoch.checked_add(1).ok_or(StoreError::Exhausted)?;
-            p.token_hash = Some(token_hash);
-            let epoch = p.epoch;
-            forget_operator(t, id);
-            t.audit
-                .push(row(at, None, None, "principal.rotated", principal_name(id)));
-            Ok(Some(epoch))
+            Ok(rotate(t, id, token_hash, at)?.map(|_| end_leaked(t, id, at)))
         })
     }
 
@@ -3150,6 +3150,89 @@ fn settle_by(
     if let Some(event) = ended_event(&counts) {
         credential_audit(t, at, *swarm, event);
     }
+}
+
+fn rotate(
+    t: &mut Tables,
+    id: &PrincipalRef,
+    token_hash: [u8; 32],
+    at: WallMs,
+) -> Result<Option<u64>, StoreError> {
+    let Some(p) = t.principals.get_mut(id).filter(|p| !p.revoked) else {
+        return Ok(None);
+    };
+    p.epoch = p.epoch.checked_add(1).ok_or(StoreError::Exhausted)?;
+    p.token_hash = Some(token_hash);
+    let epoch = p.epoch;
+    forget_operator(t, id);
+    t.audit
+        .push(row(at, None, None, "principal.rotated", principal_name(id)));
+    Ok(Some(epoch))
+}
+
+/// The memory twin of the SQLite `leaked::end_leaked`. Its rows have no damage; only a
+/// principal without a record can be missing.
+fn end_leaked(t: &mut Tables, id: &PrincipalRef, at: WallMs) -> Leaked {
+    let unknown = |t: &Tables, c: &Credential| !t.principals.contains_key(&c.issued_by);
+    let mut out = Leaked::default();
+    let swarms: BTreeSet<SwarmId> = t.credentials.values().map(|(c, _)| c.swarm).collect();
+    for swarm in swarms {
+        let works: Vec<Credential> = live_credentials(t, &swarm)
+            .into_iter()
+            .filter(|c| !c.expired_at(at) && (c.issued_by == *id || unknown(t, c)))
+            .collect();
+        settle_by(t, &swarm, at, |t, c| {
+            (c.issued_by == *id || unknown(t, c)).then_some(EndCause::Revoked)
+        });
+        if works.is_empty() {
+            continue;
+        }
+        let count = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
+        let nobodys = count(works.iter().filter(|c| unknown(t, c)).count());
+        let ended = count(works.len());
+        out.unknown_issuer = out.unknown_issuer.saturating_add(nobodys);
+        out.issued = out.issued.saturating_add(ended.saturating_sub(nobodys));
+        out.swarm_count = out.swarm_count.saturating_add(1);
+        if out.swarms.len() < LEAKED_LISTED {
+            let sessions: BTreeSet<_> = works.iter().map(|c| c.session).collect();
+            out.swarms.push(LeakedSwarm {
+                swarm: Some(swarm),
+                ended,
+                sessions: count(sessions.len()),
+            });
+        }
+    }
+    if let PrincipalRef::Operator(op) = id {
+        for (who, p) in &t.principals {
+            if p.revoked || p.operator != Some(*op) {
+                continue;
+            }
+            out.not_covered_count = out.not_covered_count.saturating_add(1);
+            if out.not_covered.len() < LEAKED_LISTED {
+                let mut live = t.credentials.values();
+                let live = live.try_fold(0u64, |n, (c, _)| {
+                    let counts = c.issued_by == *who
+                        && c.state == CredentialState::Live
+                        && !c.expired_at(at);
+                    n.checked_add(u64::from(counts))
+                });
+                out.not_covered.push(NotCovered {
+                    principal: Some(*who),
+                    operator_known: true,
+                    live_credentials: live,
+                });
+            }
+        }
+    }
+    let detail = format!(
+        "{} credentials {} unknown_issuer {}",
+        principal_name(id),
+        out.issued,
+        out.unknown_issuer
+    );
+    t.audit
+        .push(row(at, None, None, "principal.leaked", detail));
+    out
 }
 
 fn credential_usable(t: &Tables, id: &CredentialId) -> bool {

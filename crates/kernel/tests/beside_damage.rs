@@ -762,4 +762,225 @@ mod tests {
             assert_eq!(phrases(&home), ["x y"], "{sql}");
         }
     }
+
+    // ------------------------------------------------ `--leaked` and `credential list`
+
+    const PASTED: &str = "S3cretS3cretS3cretS3cretS3cretS3cretS3cret0";
+    const HASH: &str = "abababababababababababababababababababababababababababababababab";
+
+    /// `n` credentials of `issuer` in `swarm`, live for a day.
+    fn credentials(swarm: &str, issuer: &str, numbers: std::ops::Range<u8>) -> String {
+        let now = std::time::SystemTime::now();
+        let now = now.duration_since(std::time::UNIX_EPOCH).unwrap();
+        let now = u64::try_from(now.as_millis()).unwrap();
+        let mut sql = String::new();
+        for n in numbers {
+            sql.push_str(&format!(
+                "INSERT INTO credentials (credential_id, swarm_id, member, session_id, epoch,
+                    ceiling, issued_by, issued_at, expires_at, token_hash, state)
+                 VALUES ('cred_0{n}23456789ABCDEFGHJKMNPQRS', '{swarm}', 'lead',
+                    'sess_0{n}23456789ABCDEFGHJKMNPQRS', 1, CAST('null' AS BLOB), '{issuer}',
+                    {now}, {now} + 86400000, x'{}{n:02x}', 'live');",
+                &HASH[2..]
+            ));
+        }
+        sql
+    }
+
+    fn json_of(text: &str) -> Value {
+        serde_json::from_str(text).unwrap_or_else(|e| panic!("{e}: {text}"))
+    }
+
+    fn list(home: &Home, more: &[&str]) -> Vec<Value> {
+        let (done, out, err) = home.run(&[&["credential", "list"], more].concat());
+        assert!(done, "{err}");
+        for secret in [PASTED, &HASH[2..]] {
+            assert!(!out.contains(secret) && !err.contains(secret), "{out}{err}");
+        }
+        json_of(&out)["credentials"].as_array().unwrap().clone()
+    }
+
+    /// Every credential of the driver ends, in the damaged Swarm too, whether a kernel runs or
+    /// not. The words name what the numbers mean, and nothing shows a stored secret.
+    #[test]
+    fn a_leaked_token_is_replaced_beside_damage() {
+        let one = "cred_0123456789ABCDEFGHJKMNPQRS";
+        for run in [false, true] {
+            let home = damaged(&format!(
+                "{} {} {}
+                 UPDATE credentials SET ceiling = CAST('{PASTED}' AS BLOB)
+                     WHERE credential_id = '{one}';
+                 UPDATE credentials SET issued_by = '{PASTED}'
+                     WHERE credential_id = 'cred_0223456789ABCDEFGHJKMNPQRS'",
+                credentials(SWARM, DRV, 1..4),
+                credentials(OTHER, DRV, 4..5),
+                credentials(SWARM, OP, 5..6)
+            ));
+            let work = || {
+                let before = list(&home, &[]);
+                assert_eq!(before.len(), 5, "{before:?}");
+                let bad = |field: &str| {
+                    let has = |c: &&Value| c["damaged"] == json!([field]);
+                    before.iter().filter(has).count()
+                };
+                assert_eq!((bad("ceiling"), bad("issued_by")), (1, 1), "{before:?}");
+                assert_eq!(list(&home, &["--issuer", OP]).len(), 2);
+                assert_eq!(list(&home, &["--swarm", OTHER]).len(), 1);
+
+                let rotate = ["principal", "rotate", "--leaked", "--id", DRV];
+                let (done, out, err) = home.run(&rotate);
+                assert!(done, "{err}");
+                let out = json_of(&out);
+                assert_eq!(out["principal_id"], DRV);
+                assert_eq!(
+                    (
+                        &out["credentials_ended"],
+                        &out["unreadable_issuer_ended"],
+                        &out["swarm_count"]
+                    ),
+                    (&json!(3), &json!(1), &json!(2)),
+                    "{out}"
+                );
+                assert_eq!(
+                    out["swarms"],
+                    json!([{"swarm_id": SWARM, "ended": 3, "sessions": 3},
+                        {"swarm_id": OTHER, "ended": 1, "sessions": 1}])
+                );
+                assert_eq!(out.get("not_covered"), None, "{out}");
+                for words in [
+                    "3 credential(s)",
+                    "1 more are ended because nobody can say who issued them",
+                    "session.credential.issue",
+                    "swarm.status",
+                    "member.terminate, scope remove",
+                    "credential list",
+                ] {
+                    assert!(err.contains(words), "{words}: {err}");
+                }
+                let token = out["token"].as_str().unwrap();
+                assert!(!err.contains(token) && !err.contains(PASTED), "{err}");
+
+                assert_eq!(list(&home, &[]).len(), 1);
+                let all = list(&home, &["--all"]);
+                let ended = |c: &&Value| c["state"] == "revoked" && c["cause"] == "revoked";
+                assert_eq!((all.len(), all.iter().filter(ended).count()), (5, 4));
+
+                // The operator: who is not covered is in the output and in the words.
+                let (done, out, err) = home.run(&["principal", "rotate", "--leaked", "--id", OP]);
+                assert!(done, "{err}");
+                let out = json_of(&out);
+                assert_eq!(out["credentials_ended"], 1);
+                assert_eq!(
+                    out["not_covered"],
+                    json!([{"principal_id": DRV, "kind": "driver", "operator_known": true,
+                        "live_credentials": 0}])
+                );
+                assert!(err.contains("NOT covered") && err.contains(DRV), "{err}");
+                assert!(!err.contains("cannot be read"), "{err}");
+                assert_eq!(list(&home, &[]).len(), 0);
+            };
+            if run { serving(&home, work) } else { work() }
+        }
+    }
+
+    /// Condition 1 of the design: what could not be read is in the words too.
+    #[test]
+    fn what_a_leaked_rotation_cannot_read_is_said() {
+        let home = damaged(&format!(
+            "{}
+             DELETE FROM grants WHERE principal = '{DRV}';
+             UPDATE principals SET principal_id = 'x' WHERE principal_id = '{DRV}'",
+            credentials(SWARM, OP, 1..2)
+        ));
+        let (done, out, err) = home.run(&["principal", "rotate", "--leaked", "--id", OP]);
+        assert!(done, "{err}");
+        let out = json_of(&out);
+        assert_eq!(out["not_covered"][0]["principal_id"], Value::Null, "{out}");
+        for words in ["1 more that the output", "table principals"] {
+            assert!(err.contains(words), "{words}: {err}");
+        }
+        // Nobody can say whose a credential without a readable Swarm is: no kernel starts, and
+        // the command refuses like every other but the revocation.
+        let home = damaged(&format!(
+            "{} UPDATE credentials SET swarm_id = 'x'",
+            credentials(SWARM, DRV, 1..2)
+        ));
+        for args in [
+            &["principal", "rotate", "--leaked", "--id", DRV][..],
+            &["principal", "rotate", "--id", DRV],
+            &["credential", "list"],
+        ] {
+            let (done, _, err) = home.run(args);
+            assert!(!done && err.contains("integrity check"), "{args:?}: {err}");
+        }
+        assert!(home.run(&["principal", "revoke", "--id", DRV]).0);
+    }
+
+    /// The flag opens no ledger that the rotation without it does not (D2): beside a passphrase
+    /// of nobody the operator passes and the driver does not, and the words name both ways on.
+    #[test]
+    fn a_leaked_token_beside_a_passphrase_of_nobody() {
+        let home = operators(&[], &[DRV]);
+        let before = texts(&home, "SELECT hex(token_hash) FROM principals ORDER BY 1");
+        let (done, out, err) = home.run(&["principal", "rotate", "--leaked", "--id", DRV]);
+        assert!(!done && out.is_empty(), "{out}");
+        assert!(err.contains("principal rotate --id <op_id>"), "{err}");
+        assert!(
+            err.contains(&format!("principal revoke --id {DRV}")),
+            "{err}"
+        );
+        let after = texts(&home, "SELECT hex(token_hash) FROM principals ORDER BY 1");
+        assert_eq!(before, after);
+        let (done, _, err) = home.run(&["principal", "rotate", "--leaked", "--id", OP]);
+        assert!(done, "{err}");
+        starts(&home).unwrap();
+        assert!(
+            home.run(&["principal", "rotate", "--leaked", "--id", DRV])
+                .0
+        );
+    }
+
+    /// The end is committed before the output: without a stdout the words say so.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_leaked_token_is_ended_when_the_new_one_cannot_be_written() {
+        let home = damaged(&credentials(SWARM, DRV, 1..3));
+        let file = home.0.join("token");
+        for to_file in [false, true] {
+            let mut args = vec!["principal", "rotate", "--leaked", "--id", DRV];
+            if to_file {
+                args.extend(["--token-file", file.to_str().unwrap()]);
+            }
+            let full = std::fs::OpenOptions::new().write(true).open("/dev/full");
+            let out = Command::new(BIN)
+                .arg("--home")
+                .arg(&home.0)
+                .args(&args)
+                .env("XDG_RUNTIME_DIR", &home.0)
+                .stdout(full.unwrap())
+                .output()
+                .unwrap();
+            assert!(!out.status.success());
+            let err = String::from_utf8_lossy(&out.stderr).into_owned();
+            assert!(err.contains("credentials ARE ended"), "{err}");
+            assert_eq!(err.contains("rotate again"), !to_file, "{err}");
+            assert_eq!(err.contains("in the token file"), to_file, "{err}");
+            assert_eq!(list(&home, &[]).len(), 0);
+        }
+        assert_eq!(std::fs::read_to_string(&file).unwrap().trim().len(), 43);
+        // A file that is there already stops everything before the commit.
+        home.sql(&credentials(SWARM, DRV, 3..4));
+        let taken = file.to_str().unwrap();
+        let (done, _, _) = home.run(&[
+            "principal",
+            "rotate",
+            "--leaked",
+            "--token-file",
+            taken,
+            "--id",
+            DRV,
+        ]);
+        assert!(!done);
+        assert_eq!(list(&home, &[]).len(), 1);
+    }
 }

@@ -48,6 +48,7 @@ mod availability;
 mod codec;
 mod credential;
 mod damage;
+mod leaked;
 mod lifecycle;
 mod operator;
 mod schema;
@@ -67,6 +68,7 @@ use swarm_kernel_core::availability::AvailabilityWrite;
 use swarm_kernel_core::binding::{
     DeliveryDomain, SessionEndReason, SessionOwner, owner_fits_bytes,
 };
+use swarm_kernel_core::credential::Leaked;
 use swarm_kernel_core::delivery::{DeliveryState, DeliveryStatus, lease_open_after};
 use swarm_kernel_core::ids::{
     BindingKind, DeliveryId, DriverId, Handle, MemberId, MessageId, NodeId, ProjectId, Seq,
@@ -85,6 +87,7 @@ use swarm_kernel_core::traits::{
 
 use codec::{Row, corrupt, int, missing, parse, principal, sql_err, uint};
 
+pub use leaked::{Shown, ShownCredential};
 pub use operator::{Holder, NobodysLeft};
 pub use schema::VERSION as SCHEMA_VERSION;
 
@@ -3195,6 +3198,41 @@ pub(crate) fn principal_in(
     .transpose()
 }
 
+/// The rotation of `id` in its transaction: its new epoch, or `None` if it is unknown or
+/// revoked.
+fn rotate_in(
+    tx: &Connection,
+    id: &PrincipalRef,
+    token_hash: [u8; 32],
+    at: WallMs,
+) -> Result<Option<u64>, StoreError> {
+    // A new token would bring a revoked principal back whose mark is damaged.
+    principal_in(tx, id)?;
+    let changed = tx
+        .execute(
+            "UPDATE principals SET epoch = epoch + 1, token_hash = ?2
+             WHERE principal_id = ?1 AND revoked = 0",
+            params![principal(id), &token_hash[..]],
+        )
+        .map_err(|e| sql_err(&e))?;
+    if changed != 1 {
+        return Ok(None);
+    }
+    // A rotated operator must set its passphrase again (SPEC §12.4).
+    if let PrincipalRef::Operator(op) = id {
+        operator::forget_operator(tx, op, at)?;
+    }
+    let epoch: i64 = tx
+        .query_row(
+            "SELECT epoch FROM principals WHERE principal_id = ?1",
+            [principal(id)],
+            |r| r.get(0),
+        )
+        .map_err(|e| sql_err(&e))?;
+    principal_audit(tx, "principal.rotated", id, at)?;
+    Ok(Some(uint(epoch)?))
+}
+
 fn principal_audit(
     tx: &Connection,
     kind: &'static str,
@@ -3418,32 +3456,25 @@ impl PrincipalStore for SqliteStore {
             points::PRINCIPAL,
             points::PRINCIPAL_COMMIT,
             Of::Nobody("principal"),
-            |tx, _| {
-                // A new token would bring a revoked principal back whose mark is damaged.
-                principal_in(tx, id)?;
-                let changed = tx
-                    .execute(
-                        "UPDATE principals SET epoch = epoch + 1, token_hash = ?2
-                     WHERE principal_id = ?1 AND revoked = 0",
-                        params![principal(id), &token_hash[..]],
-                    )
-                    .map_err(|e| sql_err(&e))?;
-                if changed != 1 {
+            |tx, _| rotate_in(tx, id, token_hash, at),
+        )
+    }
+
+    fn rotate_leaked(
+        &mut self,
+        id: &PrincipalRef,
+        token_hash: [u8; 32],
+        at: WallMs,
+    ) -> Result<Option<Leaked>, StoreError> {
+        self.write(
+            points::PRINCIPAL,
+            points::PRINCIPAL_COMMIT,
+            Of::Nobody("principal"),
+            |tx, faults| {
+                if rotate_in(tx, id, token_hash, at)?.is_none() {
                     return Ok(None);
                 }
-                // A rotated operator must set its passphrase again (SPEC §12.4).
-                if let PrincipalRef::Operator(op) = id {
-                    operator::forget_operator(tx, op, at)?;
-                }
-                let epoch: i64 = tx
-                    .query_row(
-                        "SELECT epoch FROM principals WHERE principal_id = ?1",
-                        [principal(id)],
-                        |r| r.get(0),
-                    )
-                    .map_err(|e| sql_err(&e))?;
-                principal_audit(tx, "principal.rotated", id, at)?;
-                Ok(Some(uint(epoch)?))
+                leaked::end_leaked(tx, faults, id, at).map(Some)
             },
         )
     }

@@ -884,6 +884,151 @@ mod tests {
         assert_eq!(s.op.end(), "closed");
     }
 
+    /// The token of the driver is stolen beside a running kernel (SPEC §12.2 "A leaked token"):
+    /// from the commit of `principal rotate --leaked` on, no credential that it issued does
+    /// anything, on a connection that asks, that only waits for events, or on a new one. What
+    /// the operator issued works on, and the driver goes on with its new token.
+    #[test]
+    fn a_leaked_token_ends_what_was_issued_beside_a_running_kernel() {
+        let home = Home::new(None);
+        let kernel = home.serve();
+        let (op_id, op_token) = home.principal("operator", None);
+        let (driver_id, driver_token) = home.principal("driver", Some(&op_id));
+        operator::set(
+            &mut SqliteStore::open(&home.path, Arc::new(NoFaults)).unwrap(),
+            &mut Human(String::new()),
+            &OsRandom,
+            &op_id.parse().unwrap(),
+            os::now(),
+        )
+        .unwrap();
+        let mut op = Client::connect_at(&home, "operator", &op_token, "0.3").unwrap();
+        let member = |id: &str| json!({"member_id": id, "role_id": "worker"});
+        let create = json!({"operation_id": "create",
+            "registration": {"locator": "loc", "team_id": "t"},
+            "policy": {"format": 2, "roles": [{"role_id": "worker"}],
+                "members": [member("alice"), member("bob"), member("carol")],
+                "concurrency": {"pools": {}, "expiry_minutes": 30}},
+            "plan": [{"action": "create", "member_id": "alice", "binding_kind": "acme.chat",
+                "launch_digest": format!("sha256:{}", "b".repeat(64)),
+                "prompt_digest": format!("sha256:{}", "c".repeat(64)), "replay_key": "rk"}]});
+        let (created, _) = approved(&home, &mut op, &op_id, "swarm.create", &create);
+        let swarm = created["swarm_id"].clone();
+        let attach = json!({"swarm_id": swarm, "worker_generation": 1,
+            "binding_kinds": ["acme.chat"], "operation_id": "attach"});
+        let mut drv = Client::connect_at(&home, "driver", &driver_token, "0.3").unwrap();
+        drv.call("driver.attach", attach.clone()).unwrap();
+        let intents = drv
+            .call("driver.intents", json!({"swarm_id": swarm}))
+            .unwrap();
+        let bound = drv
+            .call(
+                "session.bind",
+                json!({"swarm_id": swarm, "member_id": "alice", "operation_id": "bind",
+                    "binding": {"kind": "acme.chat", "handle": "alice"},
+                    "intent_id": intents["intents"][0]["intent_id"]}),
+            )
+            .unwrap();
+        // Two of the thief's, and one that the operator gave carol.
+        let issue = json!({"swarm_id": swarm, "session": bound["session"]});
+        let mut stolen = || {
+            let issued = drv.call("session.credential.issue", issue.clone()).unwrap();
+            text(&issued["token"]).to_owned()
+        };
+        let tokens = [stolen(), stolen()];
+        let open = json!({"swarm_id": swarm, "member_id": "carol", "expected_session": null,
+            "credential": {}, "operation_id": "open"});
+        let (opened, _) = approved(&home, &mut op, &op_id, "session.open", &open);
+        let session = |token: &str| Client::connect_at(&home, "session", token, "0.3");
+        let mut asks = session(&tokens[0]).unwrap();
+        let mut waits = session(&tokens[1]).unwrap();
+        let mut carol = session(text(&opened["token"])).unwrap();
+        asks.call("message.list", json!({"swarm_id": swarm}))
+            .unwrap();
+
+        let list = |more: &[&str]| {
+            let (ok, v) = home.cli(&[&["credential", "list"], more].concat());
+            assert!(ok, "{v}");
+            v["credentials"].as_array().unwrap().clone()
+        };
+        let live = list(&[]);
+        assert_eq!(live.len(), 3, "{live:?}");
+        assert!(live.iter().all(|c| c["usable"] == true), "{live:?}");
+        let his = list(&["--issuer", &driver_id]);
+        assert_eq!(his.len(), 2, "{his:?}");
+        assert_eq!(
+            (&his[0]["member_id"], &his[0]["session"], &his[0]["state"]),
+            (&json!("alice"), &bound["session"], &json!("live"))
+        );
+
+        let (ok, out) = home.cli(&["principal", "rotate", "--leaked", "--id", &driver_id]);
+        assert!(ok, "{out}");
+        assert_eq!(
+            (&out["credentials_ended"], &out["swarms"]),
+            (
+                &json!(2),
+                &json!([{"swarm_id": swarm, "ended": 2, "sessions": 1}])
+            )
+        );
+        // The commit was before the exit of the command: the next request is refused, whether
+        // the timer has closed the connection by then or not.
+        let send = |to: &str| {
+            json!({"to": to, "thread_id": "t", "summary": "s", "body": "b",
+                "idempotency_key": to})
+        };
+        let refused = asks.call("message.send", send("bob")).unwrap_err();
+        assert!(
+            matches!(code(&refused), "unauthenticated" | "closed"),
+            "{refused}"
+        );
+        // A message for alice makes no event for a credential that has ended.
+        carol.call("message.send", send("alice")).unwrap();
+        assert_eq!(waits.read_frame(), Err("closed"));
+        for token in &tokens {
+            let again = session(token).err().unwrap();
+            assert_eq!(code(&again), "unauthenticated");
+        }
+        assert_eq!(list(&["--issuer", &driver_id]).len(), 0);
+        let all = list(&["--issuer", &driver_id, "--all"]);
+        assert!(all.iter().all(|c| c["usable"] == false), "{all:?}");
+
+        // The session is still there, and what came for it. The driver gives it a new credential.
+        assert_eq!(drv.end(), "closed");
+        let mut drv = Client::connect_at(&home, "driver", text(&out["token"]), "0.3").unwrap();
+        let mut attach = attach;
+        attach["worker_generation"] = json!(2);
+        attach["operation_id"] = json!("attach-2");
+        drv.call("driver.attach", attach).unwrap();
+        let issued = drv.call("session.credential.issue", issue).unwrap();
+        let mut alice = session(text(&issued["token"])).unwrap();
+        let inbox = alice.call("message.inbox", json!({})).unwrap();
+        let message = &inbox["items"][0]["message"];
+        assert_eq!(message["from_member_id"], "carol");
+        let ack = json!({"message_ids": [message["message_id"]]});
+        alice.call("message.ack", ack).unwrap();
+        // What SPEC §12.2 sends the operator to: who has which session, and what was
+        // acknowledged.
+        let status = op.call("swarm.status", json!({"swarm_id": swarm})).unwrap();
+        let members = status["members"].as_array().unwrap();
+        let row = members.iter().find(|m| m["member_id"] == "alice").unwrap();
+        assert_eq!(row["session"], bound["session"], "{row}");
+        let sent = op.call("message.list", json!({"swarm_id": swarm})).unwrap();
+        assert_eq!(sent["messages"][0]["delivery"]["state"], "consumed");
+
+        // No secret in the log: neither a token nor a hash.
+        kernel.signal("TERM");
+        let (ok, stderr) = kernel.wait();
+        assert!(ok, "{stderr}");
+        let log = std::fs::read_to_string(home.path.join("logs/kernel.log")).unwrap();
+        for token in tokens
+            .iter()
+            .map(String::as_str)
+            .chain([text(&out["token"])])
+        {
+            assert!(!log.contains(token) && !stderr.contains(token));
+        }
+    }
+
     #[test]
     fn a_client_that_does_not_read_is_disconnected() {
         let home = Home::new(Some(json!({"format": 1, "max_frame": 16384,

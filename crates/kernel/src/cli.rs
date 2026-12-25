@@ -19,11 +19,20 @@ pub enum Command {
     Rotate {
         id: String,
         token_file: Option<PathBuf>,
+        /// Its token was stolen: end what it issued too (SPEC §12.2).
+        leaked: bool,
     },
     Revoke {
         id: String,
     },
     List,
+    /// `credential list` (SPEC §12.3).
+    Credentials {
+        swarm: Option<String>,
+        issuer: Option<String>,
+        /// Also those that have ended.
+        all: bool,
+    },
     Status,
     Version,
     /// `operator passphrase set|change|recover|status` (SPEC §12.4).
@@ -101,6 +110,10 @@ pub fn parse(args: &[String]) -> Result<Invocation, String> {
             let (sub, opts) = words.split_first().ok_or("missing principal subcommand")?;
             (Some(*sub), opts)
         }
+        "credential" => {
+            let (sub, opts) = words.split_first().ok_or("missing credential subcommand")?;
+            (Some(*sub), opts)
+        }
         "operator" => match words.split_first() {
             Some((&"passphrase", rest)) => {
                 let (action, opts) = rest.split_first().ok_or("missing passphrase subcommand")?;
@@ -128,21 +141,30 @@ pub fn parse(args: &[String]) -> Result<Invocation, String> {
         },
         _ => (None, words.as_slice()),
     };
-    // The one option that takes no value (SPEC §12.3 `--new-recovery-code`).
+    // The options that take no value (SPEC §12.3).
+    let is_flag = |w: &str| {
+        matches!(
+            (command, sub, w),
+            ("operator", _, "--new-recovery-code")
+                | ("principal", Some("rotate"), "--leaked")
+                | ("credential", Some("list"), "--all")
+        )
+    };
     let mut flags = Vec::new();
     let opts: Vec<&str> = opts
         .iter()
         .copied()
         .filter(|w| {
-            let flag = *w == "--new-recovery-code" && command == "operator";
+            let flag = is_flag(w);
             if flag {
                 flags.push(*w);
             }
             !flag
         })
         .collect();
-    if flags.len() > 1 {
-        return Err("--new-recovery-code is repeated".into());
+    // No command has two of them.
+    if let [flag, _, ..] = flags[..] {
+        return Err(format!("{flag} is repeated"));
     }
     let options = options(&opts)?;
     let allow = |names: &[&str]| -> Result<(), String> {
@@ -192,6 +214,7 @@ pub fn parse(args: &[String]) -> Result<Invocation, String> {
             Command::Rotate {
                 id: get("--id").ok_or("--id is required")?,
                 token_file: get("--token-file").map(PathBuf::from),
+                leaked: !flags.is_empty(),
             }
         }
         ("principal", Some("revoke")) => {
@@ -205,6 +228,17 @@ pub fn parse(args: &[String]) -> Result<Invocation, String> {
             Command::List
         }
         ("principal", Some(other)) => return Err(format!("unknown principal subcommand {other}")),
+        ("credential", Some("list")) => {
+            allow(&["--swarm", "--issuer"])?;
+            Command::Credentials {
+                swarm: get("--swarm"),
+                issuer: get("--issuer"),
+                all: !flags.is_empty(),
+            }
+        }
+        ("credential", Some(other)) => {
+            return Err(format!("unknown credential subcommand {other}"));
+        }
         ("operator", Some(action @ ("set" | "change" | "recover" | "status"))) => {
             allow(&["--id"])?;
             if !flags.is_empty() && action != "change" {
@@ -340,6 +374,47 @@ mod tests {
             p(&["principal", "list"]).unwrap().command,
             Command::List
         ));
+        for (args, leaked) in [
+            (&["principal", "rotate", "--id", "op_x"][..], false),
+            (&["principal", "rotate", "--leaked", "--id", "op_x"], true),
+            (&["principal", "rotate", "--id", "op_x", "--leaked"], true),
+        ] {
+            let want = Command::Rotate {
+                id: "op_x".into(),
+                token_file: None,
+                leaked,
+            };
+            assert_eq!(p(args).unwrap().command, want);
+        }
+        assert_eq!(
+            p(&["credential", "list", "--all", "--issuer", "drv_x"])
+                .unwrap()
+                .command,
+            Command::Credentials {
+                swarm: None,
+                issuer: Some("drv_x".into()),
+                all: true
+            }
+        );
+        for wrong in [
+            &[
+                "principal",
+                "rotate",
+                "--id",
+                "op_x",
+                "--leaked",
+                "--leaked",
+            ][..],
+            &["principal", "revoke", "--id", "op_x", "--leaked"],
+            &["principal", "rotate", "--id", "op_x", "--all"],
+            &["principal", "list", "--all"],
+            &["credential", "list", "--all", "--all"],
+            &["credential", "list", "--id", "x"],
+            &["credential", "end"],
+            &["credential"],
+        ] {
+            assert!(p(wrong).is_err(), "{wrong:?}");
+        }
         assert_eq!(
             p(&[
                 "operator",
