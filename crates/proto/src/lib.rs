@@ -9,16 +9,17 @@ pub mod b64;
 pub mod canonical;
 pub mod credential;
 pub mod envelope;
+pub mod ext_paseo;
 pub mod frame;
-pub mod handback;
 pub mod handshake;
 pub mod inbox;
 pub mod lifecycle;
 pub mod preauth;
-pub mod shadow;
 pub mod strict;
 pub mod text;
 pub mod wire;
+
+pub use ext_paseo::{handback, shadow};
 
 /// Protocol versions this implementation supports.
 pub const SUPPORTED_VERSIONS: [handshake::Version; 3] = [

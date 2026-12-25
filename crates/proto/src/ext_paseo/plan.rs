@@ -1,0 +1,56 @@
+//! The parts of the Apply plan that only the plugin has, and `placement.change`
+//! (SPEC §14.6, `schema/lifecycle.json`).
+
+use serde::{Deserialize, Serialize};
+use swarm_kernel_core::ids::{MemberId, OperationId, ReplayKey, SwarmId};
+
+use crate::authority::PlacementWire;
+use crate::lifecycle::{MAX_PLAN_ENTRIES, MemberIntentWire};
+use crate::shadow::OpaqueRef;
+use crate::text::{Digest, Str, Uint53};
+use crate::wire::{Limits, SessionRef};
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PublicationWire {
+    pub publication_digest: Digest,
+    pub replay_key: Str<ReplayKey>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkspaceWire {
+    pub project_ref: OpaqueRef,
+    pub replay_key: Str<ReplayKey>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RebindEntryWire {
+    pub member_id: Str<MemberId>,
+    pub expected_session: SessionRef,
+    pub replay_key: Str<ReplayKey>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlacementChangeParams {
+    pub swarm_id: Str<SwarmId>,
+    pub expected_placement_revision: Uint53,
+    pub placement: PlacementWire,
+    pub rebind: Vec<RebindEntryWire>,
+    pub operation_id: Str<OperationId>,
+}
+
+impl Limits for PlacementChangeParams {
+    fn within_limits(&self) -> bool {
+        self.rebind.len() <= MAX_PLAN_ENTRIES
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlacementChangeResult {
+    pub placement_revision: Uint53,
+    pub intents: Vec<MemberIntentWire>,
+}

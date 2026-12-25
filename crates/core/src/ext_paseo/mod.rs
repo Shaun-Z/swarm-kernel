@@ -7,6 +7,9 @@
 //! the Orchestrator's default rules include guide access, and `paseo.read` or
 //! `swarm.propose` grant guide reading.
 
+pub mod shadow;
+pub mod switch;
+
 use crate::authz::{Decision, DenyReason, Liveness, Membership, actor_chain, holds};
 use crate::ids::MemberId;
 use crate::policy::{Grant, PolicyFormat};

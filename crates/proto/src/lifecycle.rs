@@ -17,6 +17,9 @@ use swarm_kernel_core::lineage::{
 };
 
 use crate::authority::PlacementWire;
+pub use crate::ext_paseo::plan::{
+    PlacementChangeParams, PlacementChangeResult, PublicationWire, RebindEntryWire, WorkspaceWire,
+};
 use crate::shadow::OpaqueRef;
 use crate::text::{Cursor, Digest, Positive, Reason, Str, Uint53, present};
 use crate::wire::{DriverBinding, GrantWire, Limits, SessionRef};
@@ -638,20 +641,6 @@ impl PlanEntryWire {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct PublicationWire {
-    pub publication_digest: Digest,
-    pub replay_key: Str<ReplayKey>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct WorkspaceWire {
-    pub project_ref: OpaqueRef,
-    pub replay_key: Str<ReplayKey>,
-}
-
 /// `{member_id, intent_id}` of the `policy.commit` and `placement.change` results.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -679,37 +668,6 @@ pub struct MemberResetResult {
 }
 
 // ------------------------------------------------------------------ placement.change
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct RebindEntryWire {
-    pub member_id: Str<MemberId>,
-    pub expected_session: SessionRef,
-    pub replay_key: Str<ReplayKey>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct PlacementChangeParams {
-    pub swarm_id: Str<SwarmId>,
-    pub expected_placement_revision: Uint53,
-    pub placement: PlacementWire,
-    pub rebind: Vec<RebindEntryWire>,
-    pub operation_id: Str<OperationId>,
-}
-
-impl Limits for PlacementChangeParams {
-    fn within_limits(&self) -> bool {
-        self.rebind.len() <= MAX_PLAN_ENTRIES
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct PlacementChangeResult {
-    pub placement_revision: Uint53,
-    pub intents: Vec<MemberIntentWire>,
-}
 
 /// A session reference from a stored pin.
 /// `proposal_digest` (SPEC §14.6): SHA-256 of `C(o)` (§12.4) with `o` the object of

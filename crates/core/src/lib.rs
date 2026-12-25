@@ -19,7 +19,7 @@ pub mod ids;
 pub mod lineage;
 pub mod operator;
 pub mod policy;
-pub mod shadow;
 pub mod traits;
 
 pub use error::{ErrorCode, KernelError};
+pub use ext_paseo::shadow;
