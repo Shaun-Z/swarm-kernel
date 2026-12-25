@@ -1537,6 +1537,37 @@ mod tests {
         }
     }
 
+    /// `member.terminate` lists the intents that it issued. The ID of a hidden one is not
+    /// among them, in the answer, its repeat and the lookup, also when it is long gone.
+    fn terminated<S: FixtureStore>() {
+        let ran = json!({"state": "uncertain", "lease_epoch": 2, "driver_id": DRV,
+            "generation": 1, "member_id": "kid"});
+        for (hidden, echo) in [(true, false), (true, true), (false, false)] {
+            let kind = if hidden { "rebind" } else { "reset" };
+            let sessions = json!([{"session_id": session_id("lead"), "member_id": "lead",
+                    "driver_id": DRV, "epoch": 1}]);
+            let mut w = World::<S>::seeded_with(
+                &[invisible("move", kind, ran.clone())],
+                &json!({"sessions": sessions, "lineage": [{"member_id": "kid",
+                    "parent_member_id": "lead", "provider": "p2", "state": "admitted"}]}),
+            );
+            w.attach(1);
+            w.echo = echo;
+            let p = json!({"swarm_id": ON, "target_member_id": "kid", "operation_id": "op-end",
+                "scope": "one", "actor": w.session("lead")});
+            let first = w.done("driver", "member.terminate", &p);
+            let want = usize::from(!hidden || echo);
+            assert_eq!(first["intents"].as_array().unwrap().len(), want, "{first}");
+            assert_eq!(w.done("driver", "member.terminate", &p), first);
+            let ask = json!({"method": "member.terminate", "operation_id": "op-end"});
+            assert_eq!(w.done("driver", "operation.lookup", &ask)["result"], first);
+            w.echo = true;
+            let whole = w.done("driver", "operation.lookup", &ask)["result"].clone();
+            assert_eq!(whole["intents"].as_array().unwrap().len(), 1, "{whole}");
+            assert!(whole.get("ext_paseo").is_none(), "{whole}");
+        }
+    }
+
     /// `intent.list` in pages: hidden intents take no place, a position is one visible ID,
     /// and every ID that the caller cannot see is the same `invalid_params`.
     fn cursors<S: FixtureStore>() {
@@ -1846,5 +1877,5 @@ mod tests {
     }
 
     on_both_stores!(twins leases cleanups lookups hidden_ids origins cursors stored_results extension_data
-        generated_in_format_2 after_an_abort);
+        generated_in_format_2 after_an_abort terminated);
 }

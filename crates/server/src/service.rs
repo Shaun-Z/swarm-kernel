@@ -890,9 +890,8 @@ impl<S: Store> Service<S> {
         result: &[u8],
     ) -> Result<Option<Map<String, Value>>, KernelError> {
         match serde_json::from_slice(result) {
-            Ok(Value::Object(mut map)) if !map.is_empty() => {
-                let shown = shown_of_stored(method, &mut map, caller.extension);
-                Ok(shown.then_some(map))
+            Ok(Value::Object(map)) if !map.is_empty() => {
+                Ok(shown_of_stored(method, map, caller.extension))
             }
             _ => Err(self.damaged_unnamed("operation")),
         }

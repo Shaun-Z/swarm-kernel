@@ -569,7 +569,7 @@ mod tests {
             "H1-6 part 4",
             &[
                 ("PlacementWire", 2),
-                ("paseo", 2),
+                ("paseo", 3),
                 ("placement", 3),
                 ("project_ref", 3),
                 ("publication_digest", 3),
@@ -589,7 +589,13 @@ mod tests {
         (
             "server/src/methods/lifecycle.rs",
             "stays: the kernel asks the extension what a connection may see (SPEC §15.12)",
-            &[("KnownSeen", 2), ("intent_for", 1), ("intent_shown", 1)],
+            &[
+                ("KnownSeen", 2),
+                ("intent_for", 1),
+                ("intent_shown", 1),
+                ("mark_hidden_intents", 2),
+                ("shown_of_stored", 2),
+            ],
         ),
         (
             "server/src/methods/lifecycle.rs",

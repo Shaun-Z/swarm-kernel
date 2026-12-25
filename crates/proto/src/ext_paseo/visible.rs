@@ -3,6 +3,7 @@
 //! these are; the server decides who has the echo.
 
 use serde_json::{Map, Value};
+use swarm_kernel_core::ids::IntentId;
 use swarm_kernel_core::lineage::IntentOrigin;
 
 use crate::authority::{AuthorityRecordWire, DriverAttachResult, SwarmListEntry};
@@ -60,7 +61,9 @@ impl Hides for IntentWire {
     }
 }
 
-/// In a stored result, and in no answer: the operation was about work of the extension.
+/// In a stored result, and in no answer: `true` when the operation was about work of the
+/// extension, or the IDs in its `intents` that are such work. The intents themselves can be
+/// gone when somebody asks again.
 const MARK: &str = "ext_paseo";
 
 /// Marks a result that is stored for an operation on work of the extension.
@@ -68,16 +71,38 @@ pub fn mark_extension(stored: &mut Map<String, Value>) {
     stored.insert(MARK.to_owned(), Value::Bool(true));
 }
 
-/// Makes of the stored result of `method` what a connection with or without the echo gets,
-/// or says that it gets nothing. The result is stored whole, and who asks for it again need
-/// not be who made it.
-#[must_use]
-pub fn shown_of_stored(method: Method, result: &mut Map<String, Value>, echo: bool) -> bool {
-    let of_extension = result.remove(MARK).is_some();
-    if !echo && method == Method::DriverAttach {
+/// Marks the intents of the extension among the `intents` of a result that is stored.
+pub fn mark_hidden_intents(stored: &mut Map<String, Value>, hidden: &[IntentId]) {
+    if !hidden.is_empty() {
+        let ids = hidden.iter().map(|id| Value::String(id.to_string()));
+        stored.insert(MARK.to_owned(), Value::Array(ids.collect()));
+    }
+}
+
+/// What a connection with or without the echo gets of the stored result of `method`, if
+/// anything. The result is stored whole, and who asks for it again need not be who made it.
+pub fn shown_of_stored(
+    method: Method,
+    mut result: Map<String, Value>,
+    echo: bool,
+) -> Option<Map<String, Value>> {
+    let mark = result.remove(MARK);
+    if echo {
+        return Some(result);
+    }
+    if method == Method::DriverAttach {
         result.remove("mode_revision");
     }
-    echo || !of_extension
+    match mark {
+        None => Some(result),
+        Some(Value::Array(hidden)) => {
+            if let Some(Value::Array(intents)) = result.get_mut("intents") {
+                intents.retain(|id| !hidden.contains(id));
+            }
+            Some(result)
+        }
+        Some(_) => None,
+    }
 }
 
 /// Whether the params of a method of the kernel carry data of the extension.

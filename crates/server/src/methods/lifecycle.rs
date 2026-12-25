@@ -36,6 +36,7 @@ use swarm_kernel_core::traits::{
 use swarm_kernel_proto::canonical;
 use swarm_kernel_proto::envelope::Method;
 use swarm_kernel_proto::ext_paseo::switch::PlacementWire;
+use swarm_kernel_proto::ext_paseo::visible::{mark_hidden_intents, shown_of_stored};
 use swarm_kernel_proto::lifecycle::{
     AsOf, DriverIntentsParams, DriverIntentsResult, IntentWire, LineageGetParams, LineageGetResult,
     LineageMemberWire, MemberApproveParams, MemberApproveResult, MemberProposalsParams,
@@ -275,6 +276,8 @@ enum StopAllPolicy {
 pub(super) struct Settled {
     terminated: Vec<TerminatedWire>,
     intents: Vec<IntentId>,
+    /// Those of `intents` that are work of the extension.
+    hidden: Vec<IntentId>,
     /// Members whose native session may still run, because no `archive` could be issued
     /// for a session whose row cannot be read or is not found.
     unarchived: Vec<MemberId>,
@@ -1033,7 +1036,7 @@ impl<S: Store> Service<S> {
                 }
             }
         }
-        let result = to_object(&MemberTerminateResult {
+        let mut result = to_object(&MemberTerminateResult {
             terminated: settled.terminated,
             intents: settled.intents.iter().map(|i| Str(*i)).collect(),
             lineage_revision: uint(write.lineage_revision)?,
@@ -1064,7 +1067,11 @@ impl<S: Store> Service<S> {
                 write.lineage_revision
             ),
         ));
+        mark_hidden_intents(&mut result, &settled.hidden);
         write.operation = Some(self.operation(key, digest, &result)?);
+        // The first answer is what the caller gets for a repeat.
+        let result = shown_of_stored(Method::MemberTerminate, result, caller.extension)
+            .ok_or(KernelError::Internal)?;
         let deliveries = write.deliveries.clone();
         self.commit_lifecycle_write(write)?;
         let events = self.committed_events(&deliveries);
@@ -1270,6 +1277,9 @@ impl<S: Store> Service<S> {
                 };
                 if let Some(id) = self.end_with_cleanup(write, i, reason, origin, &mut seq)? {
                     settled.intents.push(id);
+                    if i.is_extension() {
+                        settled.hidden.push(id);
+                    }
                     continue;
                 }
                 let state = if expired {
