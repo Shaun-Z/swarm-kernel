@@ -8,7 +8,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use swarm_kernel_core::authority::AuthorityRecord;
+use swarm_kernel_core::authority::{AuthorityRecord, PlacementRecord};
 use swarm_kernel_core::authz::{Action, Decision, DenyReason, authorize};
 use swarm_kernel_core::availability::AvailableCause;
 use swarm_kernel_core::binding::{
@@ -35,7 +35,7 @@ use swarm_kernel_core::traits::{
 };
 use swarm_kernel_proto::canonical;
 use swarm_kernel_proto::envelope::Method;
-use swarm_kernel_proto::ext_paseo::switch::PlacementWire;
+use swarm_kernel_proto::ext_paseo::switch::placement_shown;
 use swarm_kernel_proto::lifecycle::{
     AsOf, DriverIntentsParams, DriverIntentsResult, IntentWire, LineageGetParams, LineageGetResult,
     LineageMemberWire, MemberApproveParams, MemberApproveResult, MemberProposalsParams,
@@ -207,6 +207,7 @@ pub(crate) fn proposal_wire(p: &Proposal) -> Result<ProposalWire, Unreadable> {
 }
 
 pub(crate) fn intent_wire(i: &Intent) -> Result<IntentWire, Unreadable> {
+    let (placement, paseo_placement) = placement_shown(i.placement.as_ref()).map_err(unreadable)?;
     Ok(IntentWire {
         intent_id: Str(i.intent_id),
         swarm_id: Str(i.swarm),
@@ -225,11 +226,8 @@ pub(crate) fn intent_wire(i: &Intent) -> Result<IntentWire, Unreadable> {
             .transpose()?,
         launch_digest: i.launch.map(|l| Digest::sha256(&l.launch)),
         prompt_digest: i.launch.map(|l| Digest::sha256(&l.prompt)),
-        placement: i
-            .placement
-            .as_ref()
-            .map(|p| PlacementWire::from_core(p).map_err(unreadable))
-            .transpose()?,
+        placement,
+        paseo_placement,
         project_ref: i
             .project_ref
             .clone()
@@ -461,6 +459,7 @@ impl<S: Store> Service<S> {
         m: &LineageMember,
         origin: IntentOrigin,
         launch: LaunchDigests,
+        placement: Option<PlacementRecord>,
         replay_key: ReplayKey,
         seq: u64,
     ) -> Result<Intent, KernelError> {
@@ -475,7 +474,7 @@ impl<S: Store> Service<S> {
             expected_session: None,
             binding: None,
             launch: Some(launch),
-            placement: None,
+            placement,
             project_ref: None,
             publication_digest: None,
             depends_on: Vec::new(),
@@ -652,6 +651,7 @@ impl<S: Store> Service<S> {
                 &member,
                 IntentOrigin::Spawn,
                 launch,
+                record.placement(),
                 replay_key,
                 next_seq(self.store.intent_max_seq(&swarm)?)?,
             )?;
@@ -846,6 +846,7 @@ impl<S: Store> Service<S> {
             &member,
             IntentOrigin::Approve,
             proposal.launch,
+            record.placement(),
             proposal.replay_key.clone(),
             next_seq(self.store.intent_max_seq(&swarm)?)?,
         )?;

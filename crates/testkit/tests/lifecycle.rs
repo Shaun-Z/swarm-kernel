@@ -1116,7 +1116,7 @@ mod tests {
                 "policy": next, "operation_id": op});
             if let Some(plan) = plan {
                 c["plan"] = plan;
-                c["publication"] = json!({"publication_digest": d("ee"), "replay_key": "rk-pub"});
+                c["publication"] = json!({"publication_digest": d("ee"), "binding_kind": "paseo", "replay_key": "rk-pub"});
             }
             c
         };
@@ -1287,7 +1287,7 @@ mod tests {
                 },
                 "approved_launch": {"alice": {"generation": 0, "launch_digest": d("bb"), "prompt_digest": d("cc")}},
                 "authority": {SWARM: {"placement_revision": 1,
-                    "placement": {"project_ref": "proj-2", "workspace_ref": "ws-2"}}},
+                    "paseo_placement": {"project_ref": "proj-2", "workspace_ref": "ws-2"}}},
                 "audit_counts": {"member.reset": 1, "placement.change": 1}
             }),
         );
@@ -1780,7 +1780,7 @@ mod tests {
             "policy": full, "operation_id": "op-readd",
             "plan": [{"action": "create", "member_id": "alice", "launch_digest": d("bb"),
                 "prompt_digest": d("cc"), "replay_key": "rk-c-alice"}],
-            "publication": {"publication_digest": d("ee"), "replay_key": "rk-pub"}});
+            "publication": {"publication_digest": d("ee"), "binding_kind": "paseo", "replay_key": "rk-pub"}});
         let mut readd_busy = readd.clone();
         readd_busy["operation_id"] = json!("op-readd-busy");
         let old_send = json!({"name": "old_epoch", "connection": "w", "caller": "driver_a",

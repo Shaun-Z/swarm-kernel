@@ -243,11 +243,11 @@ mod tests {
             self.rows("SELECT DISTINCT method FROM operations ORDER BY 1")
         }
 
-        /// What schema 19 kept: it differs in these names alone.
+        /// What schema 19 kept: it differs in these names and in the column of schema 21.
         fn back_to_19(&self) {
             self.sql(
                 "BEGIN; UPDATE operations SET method = substr(method, 7) WHERE method GLOB 'paseo.*';
-                 PRAGMA user_version = 19; COMMIT",
+                 ALTER TABLE intents DROP COLUMN placement; PRAGMA user_version = 19; COMMIT",
             );
         }
 
@@ -277,7 +277,8 @@ mod tests {
         assert_eq!(w.methods(), OLD);
         let old = w.dump();
         let changed = old.iter().filter(|r| !new.contains(r)).count();
-        assert_eq!(changed, w.done.len());
+        // And the table `intents`, which schema 21 gives a column.
+        assert_eq!(changed, w.done.len().saturating_add(1));
         let mut w = w.restart();
         assert_eq!(w.notes(), Vec::<String>::new());
         assert!(w.h.service.is_served(&SWARM.parse().unwrap()));

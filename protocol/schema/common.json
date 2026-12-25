@@ -90,8 +90,8 @@
       "pattern": "^cred_[0-9A-HJKMNP-TV-Z]{26}$"
     },
     "placement_ref": {
-      "x-since": "0.4",
-      "description": "Opaque placement of a kernel-authority Swarm, recorded and passed to create/reset intents, never interpreted (SPEC §15.8).",
+      "x-since": "0.3",
+      "description": "Opaque placement of a kernel-authority Swarm, recorded and passed to create/reset intents, never interpreted (SPEC §15.8). For a registered Swarm it is the digest of the pair (SPEC §15.12).",
       "$ref": "#/$defs/opaque_ref"
     },
     "delivery_state_v0_4": {

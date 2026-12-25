@@ -144,8 +144,8 @@ mod tests {
     fn commit() -> Value {
         json!({"swarm_id": SWARM, "expected_revision": 1, "digest": digest("dd"),
             "operation_id": "o", "plan": plan(),
-            "publication": {"publication_digest": digest("15"), "replay_key": "rk-4"},
-            "workspace": {"project_ref": "p-new", "replay_key": "rk-5"},
+            "publication": {"publication_digest": digest("15"), "binding_kind": "paseo", "replay_key": "rk-4"},
+            "workspace": {"project_ref": "p-new", "binding_kind": "paseo", "replay_key": "rk-5"},
             "policy": {"format": 2, "orchestrator_member_id": "bob", "contact_members": ["bob"],
                 "roles": [role("plain", json!([{"capability": "team.message", "scope": ["bob"]},
                         {"capability": "acme:tools", "scope": ["grep", "ls"]}])),

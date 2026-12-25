@@ -12,13 +12,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Map, Value, json};
-use swarm_kernel_core::authority::{AuthorityRecord, SwarmOrigin};
+use swarm_kernel_core::authority::{AuthorityRecord, PlacementRecord, SwarmOrigin};
 use swarm_kernel_core::binding::intent_may_have_run;
 use swarm_kernel_core::credential::TTL_DEFAULT_MS;
 use swarm_kernel_core::delivery::DeliveryState;
 use swarm_kernel_core::ext_paseo::READ_METHODS;
 use swarm_kernel_core::ext_paseo::shadow::{WindowRecord, WindowState};
-use swarm_kernel_core::ext_paseo::switch::Placement;
 use swarm_kernel_core::ids::{MemberId, SwarmId, WindowId};
 use swarm_kernel_core::lineage::{
     Intent, IntentKind, IntentState, LaunchDigests, Proposal, ProposalState, SpawnPolicy,
@@ -949,12 +948,14 @@ fn commit_lines<S: Store>(
         None => field("publication", "(none)"),
         Some(PublicationWire {
             publication_digest,
+            binding_kind,
             replay_key,
         }) => field(
             "publication",
             format!(
-                "digest {} replay_key {}",
+                "digest {} binding_kind {} replay_key {}",
                 publication_digest.as_str(),
+                quoted(binding_kind.0.as_str()),
                 quoted(replay_key.0.as_str())
             ),
         ),
@@ -963,12 +964,14 @@ fn commit_lines<S: Store>(
         None => field("workspace", "(none)"),
         Some(WorkspaceWire {
             project_ref,
+            binding_kind,
             replay_key,
         }) => field(
             "workspace",
             format!(
-                "a new one for project_ref {} replay_key {}",
+                "a new one for project_ref {} binding_kind {} replay_key {}",
                 quoted(project_ref.as_str()),
+                quoted(binding_kind.0.as_str()),
                 quoted(replay_key.0.as_str())
             ),
         ),
@@ -1265,12 +1268,12 @@ fn intent_lines<S: Store>(service: &Service<S>, p: IntentResolveParams) -> Resul
     if let Some(l) = &i.launch {
         lines.push(field("launch", launch_text(l)));
     }
-    if let Some(Placement {
-        project_ref,
-        workspace_ref,
-    }) = &i.placement
-    {
-        lines.push(field("placement", refs_text(project_ref, workspace_ref)));
+    if let Some(p) = &i.placement {
+        let text = match p {
+            PlacementRecord::Opaque(text) => quoted(text),
+            PlacementRecord::Paseo(p) => refs_text(&p.project_ref, &p.workspace_ref),
+        };
+        lines.push(field("placement", text));
     }
     if let Some(r) = &i.project_ref {
         lines.push(field("project_ref", quoted(r)));

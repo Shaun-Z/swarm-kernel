@@ -17,6 +17,7 @@ mod tests {
     use swarm_kernel_core::operator::gate_kind;
     use swarm_kernel_core::traits::{AuthorityStore, Clock};
     use swarm_kernel_proto::canonical::request_digest_bytes;
+    use swarm_kernel_proto::ext_paseo::switch::PlacementWire;
     use swarm_kernel_proto::ext_paseo::switch::manifest_digest;
     use swarm_kernel_proto::handshake::Version;
     use swarm_kernel_proto::wire::PolicyWire;
@@ -202,7 +203,8 @@ mod tests {
         for word in [
             "\"mode_revision\"",
             "\"native_mode\"",
-            "\"placement\"",
+            "\"paseo_placement\"",
+            "\"workspace_ref\"",
             "\"transition\"",
             "\"registration",
             "\"publication_digest\"",
@@ -299,9 +301,8 @@ mod tests {
             // The same commit, in one Swarm with the plan fields of the extension.
             let mut p = w.commit(&MEMBERS);
             if history {
-                p["workspace"] = json!({"project_ref": "p", "replay_key": "rk-hidden-w"});
-                p["publication"] =
-                    json!({"publication_digest": digest("cc"), "replay_key": "rk-hidden-p"});
+                p["workspace"] = json!({"project_ref": "p", "binding_kind": "paseo", "replay_key": "rk-hidden-w"});
+                p["publication"] = json!({"publication_digest": digest("cc"), "binding_kind": "paseo", "replay_key": "rk-hidden-p"});
             }
             w.ext("policy.commit", &p);
             if history {
@@ -907,6 +908,13 @@ mod tests {
         epoch.parse::<u64>().ok().map(|_| session)
     }
 
+    /// The core `placement` of a pair with the Workspace `w`.
+    fn pair_digest(project: &str) -> Value {
+        let pair = json!({"project_ref": project, "workspace_ref": "w"});
+        let pair: PlacementWire = serde_json::from_value(pair).unwrap();
+        json!(pair.digest().unwrap().as_str())
+    }
+
     /// The fields in which two logs differ. Each has to be a named exception.
     fn compare<S: FixtureStore>(a: &World<S>, b: &World<S>, named: &Used) -> Used {
         assert_eq!(a.log.len(), b.log.len());
@@ -921,11 +929,18 @@ mod tests {
             let mut d = Vec::new();
             differences(("answer", method), x, y, &mut d);
             for d in d {
-                // A counter may have another value and nothing else.
-                let numbers = d.values.0.is_u64() && d.values.1.is_u64();
-                let keys = (archive_key(&d.values.0), archive_key(&d.values.1));
-                let keys = d.field == "replay_key" && keys.0.is_some() && keys.0 == keys.1;
-                assert!(numbers || keys, "{name} {d:?}");
+                // A placement is the digest of the pair of its world. A counter may have
+                // another value, also as the end of a key. Nothing else differs.
+                if d.field == "placement" {
+                    assert_eq!(d.values.0, pair_digest("p"), "{name}");
+                    let moved = ["proj-2", "proj-3"].map(pair_digest);
+                    assert!(moved.contains(&d.values.1), "{name} {d:?}");
+                } else {
+                    let numbers = d.values.0.is_u64() && d.values.1.is_u64();
+                    let keys = (archive_key(&d.values.0), archive_key(&d.values.1));
+                    let keys = d.field == "replay_key" && keys.0.is_some() && keys.0 == keys.1;
+                    assert!(numbers || keys, "{name} {d:?}");
+                }
                 let at = (d.field.clone(), d.place.clone());
                 if !named.contains(&at) {
                     found.insert(format!("{at:?} {:?}", d.values));
@@ -1120,8 +1135,7 @@ mod tests {
             let mut w = World::<S>::new(false);
             w.attach(1);
             let mut p = w.plan(Value::Null);
-            p["publication"] =
-                json!({"publication_digest": digest("ee"), "replay_key": "rk-hidden"});
+            p["publication"] = json!({"publication_digest": digest("ee"), "binding_kind": "paseo", "replay_key": "rk-hidden"});
             w.ext("policy.commit", &p);
             let swarm = json!({"swarm_id": ON});
             assert_eq!(
@@ -1500,7 +1514,8 @@ mod tests {
         let mut w = World::<S>::new(false);
         w.attach(1);
         let mut p = w.plan(Value::Null);
-        p["workspace"] = json!({"project_ref": "p", "replay_key": "rk-hidden"});
+        p["workspace"] =
+            json!({"project_ref": "p", "binding_kind": "paseo", "replay_key": "rk-hidden"});
         w.ext("policy.commit", &p);
         let swarm = json!({"swarm_id": ON});
         let of = |all: &Value| {
@@ -2148,8 +2163,12 @@ mod tests {
                 let mut p = w.commit(&MEMBERS);
                 p["swarm_id"] = swarm;
                 p[field] = match field {
-                    "workspace" => json!({"project_ref": "p", "replay_key": "rk-hidden-n"}),
-                    _ => json!({"publication_digest": digest("cc"), "replay_key": "rk-hidden-n"}),
+                    "workspace" => {
+                        json!({"project_ref": "p", "binding_kind": "paseo", "replay_key": "rk-hidden-n"})
+                    }
+                    _ => {
+                        json!({"publication_digest": digest("cc"), "binding_kind": "paseo", "replay_key": "rk-hidden-n"})
+                    }
                 };
                 w.echo = echo;
                 let r = w.call("operator", "policy.commit", &p);

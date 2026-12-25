@@ -696,9 +696,14 @@
           "type": "object",
           "properties": {
             "publication_digest": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/digest" },
+            "binding_kind": {
+              "description": "Leased only to attachments that declared it; not none (SPEC §15.8).",
+              "$ref": "urn:swarm-kernel:0.1:common#/$defs/binding_kind",
+              "not": { "const": "none" }
+            },
             "replay_key": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/replay_key" }
           },
-          "required": ["publication_digest", "replay_key"],
+          "required": ["publication_digest", "binding_kind", "replay_key"],
           "additionalProperties": false
         },
         "workspace": {
@@ -707,9 +712,14 @@
           "type": "object",
           "properties": {
             "project_ref": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/opaque_ref" },
+            "binding_kind": {
+              "description": "Leased only to attachments that declared it; not none (SPEC §15.8).",
+              "$ref": "urn:swarm-kernel:0.1:common#/$defs/binding_kind",
+              "not": { "const": "none" }
+            },
             "replay_key": { "$ref": "urn:swarm-kernel:0.1:common#/$defs/replay_key" }
           },
-          "required": ["project_ref", "replay_key"],
+          "required": ["project_ref", "binding_kind", "replay_key"],
           "additionalProperties": false
         }
       },

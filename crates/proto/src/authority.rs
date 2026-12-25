@@ -2,7 +2,7 @@
 //! `schema/authority.json`): `paseo.swarm.mode.get`, `swarm.list`, `operation.lookup` and
 //! `driver.attach`, plus the `registration` refs of `paseo.swarm.register`.
 
-use crate::ext_paseo::switch::{PlacementWire, RegistrationWire, TransitionView};
+use crate::ext_paseo::switch::{PlacementWire, RegistrationWire, TransitionView, placement_shown};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use swarm_kernel_core::authority::{Authority, AuthorityRecord};
@@ -51,7 +51,13 @@ pub struct AuthorityRecordWire {
         deserialize_with = "present",
         skip_serializing_if = "Option::is_none"
     )]
-    pub placement: Option<PlacementWire>,
+    pub placement: Option<OpaqueRef>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub paseo_placement: Option<PlacementWire>,
     #[serde(
         default,
         deserialize_with = "present",
@@ -62,6 +68,7 @@ pub struct AuthorityRecordWire {
 
 impl AuthorityRecordWire {
     pub fn from_core(r: &AuthorityRecord) -> Result<Self, StoredMismatch> {
+        let (placement, paseo_placement) = placement_shown(r.placement().as_ref())?;
         Ok(Self {
             authority: Str(r.authority),
             native_mode: Some(Str(r.ext.native_mode)),
@@ -69,12 +76,8 @@ impl AuthorityRecordWire {
             driver_epoch: uint(r.driver_epoch)?,
             worker_generation: uint(r.worker_generation)?,
             placement_revision: uint(r.placement_revision)?,
-            placement: r
-                .ext
-                .placement
-                .as_ref()
-                .map(PlacementWire::from_core)
-                .transpose()?,
+            placement,
+            paseo_placement,
             transition: r
                 .ext
                 .transition

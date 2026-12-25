@@ -5,13 +5,13 @@
 
 /// The schema version this build writes. A database with a higher version was
 /// written by a newer kernel and is refused (no downgrade).
-pub const VERSION: u32 = 20;
+pub const VERSION: u32 = 21;
 /// The first version with the table `used_members`.
 pub const USED_MEMBERS: u32 = 19;
 
 /// Migration `n` (index `n - 1`) moves the schema from version `n - 1` to `n`.
-pub const MIGRATIONS: [&str; 20] = [
-    V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14, V15, V16, V17, V18, V19, V20,
+pub const MIGRATIONS: [&str; 21] = [
+    V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14, V15, V16, V17, V18, V19, V20, V21,
 ];
 
 const V1: &str = r"
@@ -1070,4 +1070,35 @@ UPDATE OR IGNORE operations NOT INDEXED SET method = 'paseo.' || method
 WHERE method IN ('swarm.register', 'swarm.mode.begin', 'swarm.mode.settle', 'swarm.mode.commit',
     'swarm.mode.abort', 'shadow.window.open', 'shadow.window.close', 'shadow.window.discard',
     'placement.change');
+";
+
+/// H1-6: the `placement` that a `create` or `reset` was issued with (SPEC §15.8); an earlier
+/// intent has none. And the `cleanup` of an intent of the extension has the origin
+/// `placement` (§15.12). An older one is told by the `replay_key` that it took over. When the
+/// intent that had it is gone, nobody can say whose it was: in a registered Swarm the
+/// `cleanup` counts as the extension's, and the ledger says how many of them there are.
+const V21: &str = r"
+ALTER TABLE intents ADD COLUMN placement TEXT;
+
+CREATE TEMP TABLE cleanup_origin AS
+SELECT c.rowid AS of, c.swarm_id AS swarm_id,
+    (c.swarm_id, c.replay_key) IN
+        (SELECT swarm_id, replay_key FROM intents NOT INDEXED
+         WHERE kind IN ('publish', 'workspace', 'rebind')) AS moved,
+    (c.swarm_id, c.replay_key) IN
+        (SELECT swarm_id, replay_key FROM intents NOT INDEXED
+         WHERE kind IN ('create', 'reset')) AS made
+FROM intents AS c NOT INDEXED
+WHERE c.kind = 'cleanup' AND c.swarm_id NOT IN
+    (SELECT swarm_id FROM swarm_authority NOT INDEXED WHERE origin = 'created');
+
+UPDATE intents NOT INDEXED SET origin = 'placement'
+WHERE rowid IN (SELECT of FROM cleanup_origin WHERE moved OR NOT made);
+
+INSERT INTO audit (at, swarm, kind, detail)
+SELECT unixepoch() * 1000, swarm_id, 'intent.cleanup.hidden',
+    'cleanups ' || count(*) || ' of unknown origin, shown only with ext.paseo'
+FROM cleanup_origin WHERE NOT moved AND NOT made GROUP BY swarm_id;
+
+DROP TABLE cleanup_origin;
 ";

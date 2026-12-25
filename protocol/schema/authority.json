@@ -94,6 +94,9 @@
         },
         "placement_revision": {
           "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
+        },
+        "placement": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/placement_ref"
         }
       },
       "required": [

@@ -305,7 +305,7 @@ mod tests {
             "generation": max, "origin": longest(IntentOrigin::ALL, IntentOrigin::as_str),
             "expected_session": {"session_id": id("sess_"), "epoch": max},
             "binding": {"kind": "paseo", "agent_id": key}, "launch_digest": digest,
-            "prompt_digest": digest, "placement": place, "project_ref": opaque,
+            "prompt_digest": digest, "placement": digest, "paseo_placement": place, "project_ref": opaque,
             "publication_digest": digest, "depends_on": [id("int_"), id("int_")],
             "replay_key": key, "state": longest(IntentState::ALL, IntentState::as_str),
             "lease_epoch": max, "outcome_unknown": false, "issued_at_ms": max,

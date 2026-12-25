@@ -114,6 +114,9 @@
           "$ref": "urn:swarm-kernel:0.1:common#/$defs/uint53"
         },
         "placement": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/placement_ref"
+        },
+        "paseo_placement": {
           "$ref": "urn:swarm-kernel:0.1:common#/$defs/placement"
         },
         "transition": {
@@ -249,6 +252,9 @@
           "$ref": "urn:swarm-kernel:0.1:common#/$defs/digest"
         },
         "placement": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/placement_ref"
+        },
+        "paseo_placement": {
           "$ref": "urn:swarm-kernel:0.1:common#/$defs/placement"
         },
         "project_ref": {
@@ -386,12 +392,20 @@
             "publication_digest": {
               "$ref": "urn:swarm-kernel:0.1:common#/$defs/digest"
             },
+            "binding_kind": {
+              "description": "Leased only to attachments that declared it; not none (SPEC §15.8).",
+              "$ref": "urn:swarm-kernel:0.1:common#/$defs/binding_kind",
+              "not": {
+                "const": "none"
+              }
+            },
             "replay_key": {
               "$ref": "urn:swarm-kernel:0.1:common#/$defs/replay_key"
             }
           },
           "required": [
             "publication_digest",
+            "binding_kind",
             "replay_key"
           ],
           "additionalProperties": false
@@ -402,12 +416,20 @@
             "project_ref": {
               "$ref": "urn:swarm-kernel:0.1:common#/$defs/opaque_ref"
             },
+            "binding_kind": {
+              "description": "Leased only to attachments that declared it; not none (SPEC §15.8).",
+              "$ref": "urn:swarm-kernel:0.1:common#/$defs/binding_kind",
+              "not": {
+                "const": "none"
+              }
+            },
             "replay_key": {
               "$ref": "urn:swarm-kernel:0.1:common#/$defs/replay_key"
             }
           },
           "required": [
             "project_ref",
+            "binding_kind",
             "replay_key"
           ],
           "additionalProperties": false

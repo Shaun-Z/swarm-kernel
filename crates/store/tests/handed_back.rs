@@ -1411,7 +1411,7 @@ mod tests {
         db.execute_batch(&format!(
             "BEGIN; ALTER TABLE sessions RENAME TO kept; DROP INDEX sessions_open_by_driver;
              {old}; INSERT INTO sessions SELECT * FROM kept; DROP TABLE kept; {};
-             DROP TABLE used_members; PRAGMA user_version = 18; COMMIT",
+             DROP TABLE used_members; ALTER TABLE intents DROP COLUMN placement; PRAGMA user_version = 18; COMMIT",
             index[0]
         ))
         .unwrap();

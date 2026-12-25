@@ -876,8 +876,16 @@ impl PolicyCommitParams {
 
 impl Limits for PolicyCommitParams {
     /// `plan` at most 512 entries, each following the `plan_entry` `allOf`;
-    /// `publication` and `workspace` require `plan` (`dependentRequired`).
+    /// `publication` and `workspace` require `plan` (`dependentRequired`), and no
+    /// attachment declares the kind `none`.
     fn within_limits(&self) -> bool {
+        let kinds = [
+            self.publication.as_ref().map(|p| &p.binding_kind.0),
+            self.workspace.as_ref().map(|w| &w.binding_kind.0),
+        ];
+        if kinds.into_iter().flatten().any(BindingKind::is_none) {
+            return false;
+        }
         match &self.plan {
             None => self.publication.is_none() && self.workspace.is_none(),
             Some(plan) => {

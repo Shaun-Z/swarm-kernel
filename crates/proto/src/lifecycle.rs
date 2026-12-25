@@ -174,7 +174,13 @@ pub struct IntentWire {
         deserialize_with = "present",
         skip_serializing_if = "Option::is_none"
     )]
-    pub placement: Option<PlacementWire>,
+    pub placement: Option<OpaqueRef>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub paseo_placement: Option<PlacementWire>,
     #[serde(
         default,
         deserialize_with = "present",

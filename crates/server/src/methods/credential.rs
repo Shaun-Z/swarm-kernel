@@ -95,9 +95,9 @@ impl<S: Store> Service<S> {
             // `session.open` is gated in the same order (SPEC §15.3, R2 item 7).
             Params::SessionOpen(p) => {
                 self.in_scope(caller, &p.swarm_id.0)?;
-                // A registered Swarm needs the `ext.paseo` echo, which no connection has
-                // before H1-6. Refused here, so that no grant is spent on it (Lead #395).
-                return if self.authority_of(&p.swarm_id.0)?.is_created() {
+                // A registered Swarm needs the `ext.paseo` echo. Refused here, so that
+                // no grant is spent on it (Lead #395).
+                return if caller.extension || self.authority_of(&p.swarm_id.0)?.is_created() {
                     Ok(())
                 } else {
                     Err(KernelError::Forbidden)

@@ -4,7 +4,7 @@
 //! attached connection per Swarm, and [`decide_attach`] / [`admission`] decide.
 
 use crate::error::Reason;
-use crate::ext_paseo::switch::{Registration, SwitchState, TransitionPhase};
+use crate::ext_paseo::switch::{Placement, Registration, SwitchState, TransitionPhase};
 use crate::ids::{BindingKind, MAX_SAFE_INTEGER, SwarmId};
 use crate::traits::WallMs;
 
@@ -128,6 +128,16 @@ pub struct CreatedRegistration {
     pub placement: Option<String>,
 }
 
+/// The Project location of a Swarm, or the one that was current when an intent was issued
+/// (SPEC §15.8). For the kernel it is one opaque string; a registered Swarm holds the
+/// extension's pair, and the string is its digest, computed where the value is shown
+/// (SPEC §15.12) and never stored beside it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PlacementRecord {
+    Opaque(String),
+    Paseo(Placement),
+}
+
 impl AuthorityRecord {
     /// The record of a newly registered Swarm, and of every Swarm registered before
     /// protocol 0.3: `native`, `off`, revision 0 (SPEC §14.2). Registration refs, when
@@ -165,6 +175,14 @@ impl AuthorityRecord {
             registered_at: created_at,
             lineage_revision: 0,
             ext: SwitchState::default(),
+        }
+    }
+
+    /// The current placement, if any.
+    pub fn placement(&self) -> Option<PlacementRecord> {
+        match &self.origin {
+            SwarmOrigin::Created(c) => c.placement.clone().map(PlacementRecord::Opaque),
+            SwarmOrigin::Registered => self.ext.placement.clone().map(PlacementRecord::Paseo),
         }
     }
 

@@ -147,6 +147,7 @@ fn is_kernel_only(method: Method) -> bool {
             // SPEC §15.4. `driver.detach` checks its attachment after its repeat.
             | Method::DriverDetach
             | Method::SessionEnd
+            | Method::SessionOpen
     ) || matches!(method, Method::Extension(m) if ext_paseo::kernel_only(m))
 }
 

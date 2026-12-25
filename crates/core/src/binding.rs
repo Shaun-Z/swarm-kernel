@@ -73,7 +73,7 @@ pub fn binding_bytes_pull_only(bytes: &[u8]) -> bool {
 
 /// The `binding_kind` of a `create` or `reset` built from 0.3 input that names no
 /// kind: a 0.3 `member.spawn` or `member.approve`, a plan `create` entry without
-/// `binding_kind`, the extension's intents, and a 0.3 `driver.attach`. 0.3 has only
+/// `binding_kind`, and a 0.3 `driver.attach`. 0.3 has only
 /// Paseo bindings (`{kind: "paseo", agent_id}`, Lead #119 Q1), so this is a fact
 /// about 0.3 input, not a default: no other place in the kernel names `paseo` as a
 /// kind. H1-7 removes it with the rest of the 0.3 input; a 0.4 create entry and a

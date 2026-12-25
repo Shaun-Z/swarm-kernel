@@ -2,7 +2,7 @@
 //! (SPEC §14.6, `schema/lifecycle.json`).
 
 use serde::{Deserialize, Serialize};
-use swarm_kernel_core::ids::{MemberId, OperationId, ReplayKey, SwarmId};
+use swarm_kernel_core::ids::{BindingKind, MemberId, OperationId, ReplayKey, SwarmId};
 
 use crate::ext_paseo::switch::PlacementWire;
 use crate::lifecycle::{MAX_PLAN_ENTRIES, MemberIntentWire};
@@ -14,6 +14,8 @@ use crate::wire::{Limits, SessionRef};
 #[serde(deny_unknown_fields)]
 pub struct PublicationWire {
     pub publication_digest: Digest,
+    /// Which attachments may lease the intent (SPEC §15.8), never the pull-only `none`.
+    pub binding_kind: Str<BindingKind>,
     pub replay_key: Str<ReplayKey>,
 }
 
@@ -21,6 +23,8 @@ pub struct PublicationWire {
 #[serde(deny_unknown_fields)]
 pub struct WorkspaceWire {
     pub project_ref: OpaqueRef,
+    /// As in [`PublicationWire`].
+    pub binding_kind: Str<BindingKind>,
     pub replay_key: Str<ReplayKey>,
 }
 

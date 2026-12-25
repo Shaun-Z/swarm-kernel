@@ -10,12 +10,11 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use swarm_kernel_core::authority::AuthorityRecord;
+use swarm_kernel_core::authority::{AuthorityRecord, PlacementRecord};
 use swarm_kernel_core::binding::{
     EffectDomain, intent_may_have_run, kind_from_0_3_input, may_abandon_intent, may_act_on_intent,
 };
 use swarm_kernel_core::error::{KernelError, Reason};
-use swarm_kernel_core::ext_paseo::switch::Placement;
 use swarm_kernel_core::ids::{BindingKind, DriverId, IntentId, MemberId, ReplayKey, SwarmId};
 use swarm_kernel_core::lineage::{
     ApprovedLaunch, Intent, IntentFilter, IntentKind, IntentOrigin, IntentState, IntentUpsert,
@@ -27,7 +26,6 @@ use swarm_kernel_core::traits::{MonoMs, SessionRecord, StoreError, TransitionWri
 use swarm_kernel_proto::envelope::Method;
 use swarm_kernel_proto::ext_paseo::ExtMethod;
 use swarm_kernel_proto::ext_paseo::plan::{PlacementChangeParams, PlacementChangeResult};
-use swarm_kernel_proto::ext_paseo::switch::PlacementWire;
 use swarm_kernel_proto::ext_paseo::visible::mark_extension;
 use swarm_kernel_proto::lifecycle::{
     DriverIntentReportParams, IntentEvidence, IntentEvidenceWire, IntentListParams,
@@ -66,7 +64,7 @@ pub(super) struct Spec {
     pub expected_session: Option<SessionPin>,
     pub binding: Option<Vec<u8>>,
     pub launch: Option<LaunchDigests>,
-    pub placement: Option<Placement>,
+    pub placement: Option<PlacementRecord>,
     pub project_ref: Option<String>,
     pub publication_digest: Option<[u8; 32]>,
     pub depends_on: Vec<IntentId>,
@@ -130,13 +128,6 @@ pub(super) fn pin_of(r: &SessionRef) -> SessionPin {
     SessionPin {
         session_id: r.session_id.0,
         epoch: r.epoch.get(),
-    }
-}
-
-fn placement_core(p: &PlacementWire) -> Placement {
-    Placement {
-        project_ref: p.project_ref.as_str().to_owned(),
-        workspace_ref: p.workspace_ref.as_str().to_owned(),
     }
 }
 
@@ -806,14 +797,14 @@ impl<S: Store> Service<S> {
                 }
                 match (i.kind, placement) {
                     (IntentKind::Workspace, Some(placement)) => {
-                        let placement = placement_core(placement);
+                        let placement = placement.to_core();
                         // Dependents carry the new placement (§14.7).
                         for d in self.store.open_intents(&i.swarm)? {
                             if d.state == IntentState::Pending
                                 && d.depends_on.contains(&i.intent_id)
                             {
                                 let mut carried = d.clone();
-                                carried.placement = Some(placement.clone());
+                                carried.placement = Some(PlacementRecord::Paseo(placement.clone()));
                                 write.intents.push(upsert(carried, &d));
                             }
                         }
@@ -1328,6 +1319,7 @@ impl<S: Store> Service<S> {
         spec.generation = generation;
         spec.expected_session = Some(pin(&session));
         spec.launch = Some(launch.launch);
+        spec.placement = record.placement();
         spec.binding_kind = Some(launch.binding_kind);
         let seq = next_seq(self.store.intent_max_seq(&swarm)?)?;
         let intent = self.issue(spec, swarm, seq, now)?;
@@ -1404,7 +1396,7 @@ impl<S: Store> Service<S> {
         }
         let members = self.members(&swarm)?.ok_or_else(not_found)?;
         let intents = self.store.open_intents(&swarm)?;
-        let placement = placement_core(&p.placement);
+        let placement = p.placement.to_core();
         let mut seen_members = BTreeSet::new();
         let mut seen_keys = BTreeSet::new();
         let mut planned = Vec::with_capacity(p.rebind.len());
@@ -1437,7 +1429,7 @@ impl<S: Store> Service<S> {
             spec.member = Some(member);
             spec.generation = generation;
             spec.expected_session = Some(pin(&session));
-            spec.placement = Some(placement.clone());
+            spec.placement = Some(PlacementRecord::Paseo(placement.clone()));
             // A rebind moves the session's own native object.
             spec.binding_kind = Some(self.decoded(&swarm, "session", session_kind(&session))?);
             let intent = self.issue(spec, swarm, seq, now)?;
@@ -1651,6 +1643,12 @@ impl<S: Store> Service<S> {
         } else {
             IntentOrigin::Apply
         };
+        // The placement at issue (SPEC §15.8); a Swarm that this write creates has no
+        // stored record yet.
+        let placement = match &write.create {
+            Some(new) => new.authority.placement(),
+            None => self.authority_of(&swarm)?.placement(),
+        };
         let mut roots: Vec<IntentId> = Vec::new();
         if let Some(w) = &p.workspace {
             let mut spec = Spec::new(
@@ -1659,8 +1657,7 @@ impl<S: Store> Service<S> {
                 w.replay_key.0.clone(),
             );
             spec.project_ref = Some(w.project_ref.as_str().to_owned());
-            // The extension's kinds come with H1-6 (Lead #201).
-            spec.binding_kind = Some(kind_from_0_3_input());
+            spec.binding_kind = Some(w.binding_kind.0.clone());
             let intent = self.issue(spec, swarm, bump(&mut seq)?, now)?;
             roots.push(intent.intent_id);
             write.intents.push(IntentUpsert {
@@ -1671,7 +1668,7 @@ impl<S: Store> Service<S> {
         if let Some(pb) = &p.publication {
             let mut spec = Spec::new(IntentKind::Publish, origin, pb.replay_key.0.clone());
             spec.publication_digest = Some(digest_bytes(&pb.publication_digest)?);
-            spec.binding_kind = Some(kind_from_0_3_input());
+            spec.binding_kind = Some(pb.binding_kind.0.clone());
             spec.depends_on = roots.clone();
             let intent = self.issue(spec, swarm, bump(&mut seq)?, now)?;
             roots.push(intent.intent_id);
@@ -1686,6 +1683,7 @@ impl<S: Store> Service<S> {
                     e,
                     &sessions,
                     &roots,
+                    &placement,
                     origin,
                     swarm,
                     bump(&mut seq)?,
@@ -1712,6 +1710,7 @@ impl<S: Store> Service<S> {
         e: &PlanEntryWire,
         sessions: &BTreeMap<MemberId, SessionRecord>,
         roots: &[IntentId],
+        placement: &Option<PlacementRecord>,
         origin: IntentOrigin,
         swarm: SwarmId,
         seq: u64,
@@ -1734,7 +1733,10 @@ impl<S: Store> Service<S> {
         let named = e.binding_kind.as_ref().map(|k| k.0.clone());
         match e.action {
             // Every create and reset waits for the publication (and the Workspace).
-            PlanAction::Create | PlanAction::Reset => spec.depends_on = roots.to_vec(),
+            PlanAction::Create | PlanAction::Reset => {
+                spec.depends_on = roots.to_vec();
+                spec.placement.clone_from(placement);
+            }
             PlanAction::Archive => spec.binding = session.map(|s| s.binding.clone()),
         }
         // The kind of the new session (SPEC §15.8, Lead #201): the entry's; absent,

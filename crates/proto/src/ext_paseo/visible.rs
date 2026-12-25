@@ -32,7 +32,7 @@ impl Hides for AuthorityRecordWire {
     fn hide(&mut self) {
         self.native_mode = None;
         self.mode_revision = None;
-        self.placement = None;
+        self.paseo_placement = None;
         self.transition = None;
     }
 }
@@ -56,7 +56,7 @@ impl Hides for DriverAttachResult {
 /// can say, so the server takes those out.
 impl Hides for IntentWire {
     fn hide(&mut self) {
-        self.placement = None;
+        self.paseo_placement = None;
         self.project_ref = None;
         self.publication_digest = None;
         // Only a plan with `workspace` gives `restore`. For the kernel it is an Apply plan.

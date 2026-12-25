@@ -3,7 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use swarm_kernel_core::authority::{AuthMethod, Authority};
+use swarm_kernel_core::authority::{AuthMethod, Authority, PlacementRecord};
 use swarm_kernel_core::ext_paseo::switch::{
     ConfirmedDifference, Disposition, NativeMode, Placement, Registration, SettlementKind,
     TransitionPhase, TransitionRecord,
@@ -64,6 +64,29 @@ impl PlacementWire {
             workspace_ref: opaque(&p.workspace_ref)?,
         })
     }
+
+    /// The core's opaque `placement` for this pair (SPEC §15.12): `sha256:` and the hex
+    /// digest of its canonical JSON.
+    pub fn digest(&self) -> Result<OpaqueRef, StoredMismatch> {
+        use sha2::{Digest as _, Sha256};
+        let pair = serde_json::to_value(self).map_err(|_| StoredMismatch)?;
+        let bytes = crate::canonical::to_vec(&pair).map_err(|_| StoredMismatch)?;
+        opaque(Digest::sha256(&Sha256::digest(&bytes).into()).as_str())
+    }
+}
+
+/// How a placement is shown: `placement` of the core, and `paseo_placement` with the echo.
+pub fn placement_shown(
+    p: Option<&PlacementRecord>,
+) -> Result<(Option<OpaqueRef>, Option<PlacementWire>), StoredMismatch> {
+    Ok(match p {
+        None => (None, None),
+        Some(PlacementRecord::Opaque(text)) => (Some(opaque(text)?), None),
+        Some(PlacementRecord::Paseo(pair)) => {
+            let pair = PlacementWire::from_core(pair)?;
+            (Some(pair.digest()?), Some(pair))
+        }
+    })
 }
 
 /// `transition_view`.

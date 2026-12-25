@@ -9,8 +9,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-use crate::authority::AuthMethod;
+use crate::authority::{AuthMethod, PlacementRecord};
 use crate::authz::{Entry, Membership};
+
 use crate::ext_paseo::switch::Placement;
 use crate::ids::{
     BindingKind, DriverId, IntentId, MemberId, NodeId, OperatorId, PoolId, ProposalId, ReplayKey,
@@ -408,7 +409,9 @@ pub struct Intent {
     /// `archive`/`cleanup`: the native handle, canonical JSON of the driver binding.
     pub binding: Option<Vec<u8>>,
     pub launch: Option<LaunchDigests>,
-    pub placement: Option<Placement>,
+    /// The Swarm's placement at issue (SPEC §15.8). `None` also for one from a ledger
+    /// that did not keep it.
+    pub placement: Option<PlacementRecord>,
     pub project_ref: Option<String>,
     pub publication_digest: Option<[u8; 32]>,
     pub depends_on: Vec<IntentId>,

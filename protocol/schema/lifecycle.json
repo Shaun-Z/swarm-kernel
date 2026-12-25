@@ -492,6 +492,9 @@
         "prompt_digest": {
           "$ref": "urn:swarm-kernel:0.1:common#/$defs/digest"
         },
+        "placement": {
+          "$ref": "urn:swarm-kernel:0.1:common#/$defs/placement_ref"
+        },
         "depends_on": {
           "type": "array",
           "items": {

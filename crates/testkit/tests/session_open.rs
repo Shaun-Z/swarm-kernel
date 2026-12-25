@@ -699,7 +699,7 @@ mod tests {
             assert_eq!(audits(&h, "operator.grant.consumed").len(), 1);
         }
 
-        /// Until the extension echo exists, a registered Swarm has no pull-only session.
+        /// Without the `ext.paseo` echo, a registered Swarm gets no pull-only session.
         pub fn a_registered_swarm_refuses<S: FixtureStore>() {
             let mut h = harness::<S>(json!([]));
             let p = with(
@@ -710,6 +710,46 @@ mod tests {
             let r = open(&mut h, &p, 1);
             assert_eq!(error(&r), ("forbidden".to_owned(), None));
             assert_eq!(audits(&h, "operator.grant.consumed").len(), 0);
+        }
+
+        /// With the echo it does (SPEC §15.12). The refusal before spent no approval, and a
+        /// repeat never shows the token again. A created Swarm makes no difference.
+        pub fn the_echo_opens_on_a_registered_swarm<S: FixtureStore>() {
+            for registered in [true, false] {
+                let mut f = fixture();
+                if registered {
+                    f["authority"][SWARM] = f["authority"][REGISTERED].clone();
+                }
+                let mut h = authority_harness::<S>(&f).expect("harness");
+                let bare = h.caller("operator").expect("caller").on(ConnectionId(1));
+                let echo = bare
+                    .clone()
+                    .on(ConnectionId(2))
+                    .at(Version::V0_3)
+                    .with_extension(true);
+                let p = with(params("bob", &Value::Null, 1), "credential", json!({}));
+                approve(&mut h, "operator", OPEN, &p, 1);
+                if registered {
+                    let r = act(&mut h, &bare, OPEN, &p);
+                    assert_eq!(error(&r), ("forbidden".to_owned(), None));
+                    assert!(audits(&h, "operator.grant.consumed").is_empty());
+                    assert!(current(&h, "bob").is_none());
+                }
+                let first = ok(&act(&mut h, &echo, OPEN, &p));
+                assert!(first["token"].is_string(), "{first}");
+                assert_eq!(audits(&h, "operator.grant.consumed").len(), 1);
+                assert!(current(&h, "bob").is_some());
+                let again = ok(&act(&mut h, &echo, OPEN, &p));
+                assert_eq!(again["credential_withheld"], true);
+                assert!(again.get("token").is_none(), "{again}");
+                assert_eq!(again["session"], first["session"]);
+                if registered {
+                    let r = act(&mut h, &bare, OPEN, &p);
+                    assert_eq!(error(&r), ("forbidden".to_owned(), None));
+                } else {
+                    assert_eq!(ok(&act(&mut h, &bare, OPEN, &p)), again);
+                }
+            }
         }
 
         /// No driver leases for it, and it takes no slot of its pool.
@@ -943,6 +983,7 @@ mod tests {
         the_credential_limit_opens_nothing,
         a_result_above_the_frame_limit_opens_nothing,
         a_registered_swarm_refuses,
+        the_echo_opens_on_a_registered_swarm,
         nothing_is_leased_for_it,
         a_driver_has_no_part_in_it,
         a_reset_is_gated,

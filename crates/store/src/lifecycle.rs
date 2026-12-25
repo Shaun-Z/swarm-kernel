@@ -7,7 +7,7 @@
 use std::collections::BTreeSet;
 
 use rusqlite::{Connection, OptionalExtension, Row, params};
-use swarm_kernel_core::authority::AuthMethod;
+use swarm_kernel_core::authority::{AuthMethod, PlacementRecord};
 use swarm_kernel_core::binding::EffectDomain;
 use swarm_kernel_core::ext_paseo::switch::Placement;
 use swarm_kernel_core::ids::{
@@ -382,7 +382,7 @@ pub(crate) const INTENT_COLUMNS: &str = "intent_id, swarm_id, seq, kind, member_
     placement_project, placement_workspace, project_ref, publication_digest, depends_on, \
     replay_key, state, lease_epoch, outcome_unknown, lease_driver_epoch, lease_idempotent, \
     issued_at, expires_at, settled_at, reason, exempt, binding_kind, lease_driver, \
-    lease_attach_epoch, pin_driver, pin_kind";
+    lease_attach_epoch, pin_driver, pin_kind, placement";
 
 #[allow(clippy::type_complexity)]
 pub(crate) fn intent_from(r: &Row<'_>) -> rusqlite::Result<Result<Intent, StoreError>> {
@@ -426,6 +426,7 @@ pub(crate) fn intent_from(r: &Row<'_>) -> rusqlite::Result<Result<Intent, StoreE
         r.get::<_, Option<i64>>(30)?,
         r.get::<_, Option<String>>(31)?,
         r.get::<_, Option<String>>(32)?,
+        r.get::<_, Option<String>>(33)?,
     );
     Ok((|| {
         let expected_session = match (a.7, a.8) {
@@ -444,12 +445,14 @@ pub(crate) fn intent_from(r: &Row<'_>) -> rusqlite::Result<Result<Intent, StoreE
             (None, None) => None,
             _ => return Err(corrupt()),
         };
-        let placement = match (b.2, b.3) {
-            (Some(project_ref), Some(workspace_ref)) => Some(Placement {
-                project_ref,
-                workspace_ref,
-            }),
-            (None, None) => None,
+        let placement = match (b.2, b.3, d.5) {
+            (Some(project_ref), Some(workspace_ref), None) => {
+                Some(PlacementRecord::Paseo(Placement {
+                    project_ref,
+                    workspace_ref,
+                }))
+            }
+            (None, None, opaque) => opaque.map(PlacementRecord::Opaque),
             _ => return Err(corrupt()),
         };
         // The leasing principal and its `attach_epoch` come together (both absent on
@@ -554,12 +557,17 @@ fn upsert_intent(tx: &Connection, u: &IntentUpsert) -> Result<(), StoreError> {
             if IntentState::parse(&s) == Some(*state) && uint(e)? == *epoch => {}
         _ => return Err(StoreError::Conflict),
     }
+    let (pair, opaque) = match &i.placement {
+        None => (None, None),
+        Some(PlacementRecord::Paseo(pair)) => (Some(pair), None),
+        Some(PlacementRecord::Opaque(text)) => (None, Some(text.as_str())),
+    };
     tx.execute(
         &format!(
             "INSERT INTO intents ({INTENT_COLUMNS})
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16,
                      ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31,
-                     ?32, ?33)
+                     ?32, ?33, ?34)
              ON CONFLICT (intent_id) DO UPDATE SET state = excluded.state,
                lease_epoch = excluded.lease_epoch, outcome_unknown = excluded.outcome_unknown,
                lease_driver_epoch = excluded.lease_driver_epoch,
@@ -567,7 +575,9 @@ fn upsert_intent(tx: &Connection, u: &IntentUpsert) -> Result<(), StoreError> {
                expires_at = excluded.expires_at, settled_at = excluded.settled_at,
                reason = excluded.reason, lease_driver = excluded.lease_driver,
                lease_attach_epoch = excluded.lease_attach_epoch,
-               pin_driver = excluded.pin_driver, pin_kind = excluded.pin_kind"
+               pin_driver = excluded.pin_driver, pin_kind = excluded.pin_kind,
+               placement_project = excluded.placement_project,
+               placement_workspace = excluded.placement_workspace"
         ),
         params![
             i.intent_id.to_string(),
@@ -582,8 +592,8 @@ fn upsert_intent(tx: &Connection, u: &IntentUpsert) -> Result<(), StoreError> {
             i.binding,
             i.launch.map(|l| l.launch.to_vec()),
             i.launch.map(|l| l.prompt.to_vec()),
-            i.placement.as_ref().map(|p| p.project_ref.clone()),
-            i.placement.as_ref().map(|p| p.workspace_ref.clone()),
+            pair.map(|p| p.project_ref.as_str()),
+            pair.map(|p| p.workspace_ref.as_str()),
             i.project_ref,
             i.publication_digest.map(|d| d.to_vec()),
             join(&i.depends_on),
@@ -603,6 +613,7 @@ fn upsert_intent(tx: &Connection, u: &IntentUpsert) -> Result<(), StoreError> {
             opt_int(i.lease.and_then(|l| l.attach_epoch))?,
             i.pin.as_ref().map(|p| p.principal.to_string()),
             i.pin.as_ref().map(|p| p.kind.as_str()),
+            opaque,
         ],
     )
     .map_err(|e| sql_err(&e))
