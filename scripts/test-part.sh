@@ -19,6 +19,11 @@
 # there are in all, the SHA-256 of their list, and a checksum of the whole list and of its own
 # tests. `check` wants the same list from every part, and that the numbers and the checksums of
 # the parts add up to the whole: they do not when a test is left out and another one runs twice.
+#
+# `check` does not see every fault of this script itself: that it drops the exit code of the
+# tests, starts another test than the chosen one, or skips the same binary in every part. So
+# whoever changes this script runs all parts and a full `cargo test --workspace --locked`, and
+# compares them by test binary and test name: each test once, with the same result.
 set -euo pipefail
 
 die() {
