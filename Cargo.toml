@@ -46,9 +46,15 @@ indexing_slicing = "deny"
 arithmetic_side_effects = "deny"
 
 # Argon2id at m = 128 MiB, t = 3 (SPEC §12.4) takes seconds per hash unoptimized;
-# tests and debug builds optimize only the hashing crates.
+# tests and debug builds optimize the hashing crates.
 [profile.dev.package.argon2]
 opt-level = 3
 
 [profile.dev.package.blake2]
+opt-level = 3
+
+# SQLite does much of the work of the store tests: at level 0 the slowest suite needs 1.7 times
+# the CPU time, which was too long for the CI jobs. Our own crates stay at 0, so their overflow
+# checks and debug assertions do not change.
+[profile.dev.package.libsqlite3-sys]
 opt-level = 3
