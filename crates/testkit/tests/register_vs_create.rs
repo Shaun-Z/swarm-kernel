@@ -131,7 +131,7 @@ mod tests {
             record.is_created() && record.is_kernel(),
             "{case}: {record:?}"
         );
-        assert_eq!(record.mode_revision, 0, "{case}");
+        assert_eq!(record.ext.mode_revision, 0, "{case}");
     }
 
     const NOT_EXT: Option<&str> = Some("not_extension_swarm");

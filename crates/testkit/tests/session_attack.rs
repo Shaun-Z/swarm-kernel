@@ -581,7 +581,7 @@ mod tests {
                 }
                 let record = s.store().authority(&swarm).unwrap().unwrap();
                 let params = json!({"swarm_id": SWARM, "operation_id": "down",
-                    "native_mode": "off", "expected_mode_revision": record.mode_revision,
+                    "native_mode": "off", "expected_mode_revision": record.ext.mode_revision,
                     "expected_policy_revision": 1,
                     "expected_lineage_revision": record.lineage_revision,
                     "expected_placement_revision": record.placement_revision,
