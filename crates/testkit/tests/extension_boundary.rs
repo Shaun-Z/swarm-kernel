@@ -12,8 +12,8 @@ mod tests {
     use std::fs;
     use std::path::{Path, PathBuf};
 
-    /// The crates whose sources are split. `store` and `server` follow in this part.
-    const CRATES: [&str; 2] = ["core", "proto"];
+    /// The crates whose sources are split.
+    const CRATES: [&str; 4] = ["core", "proto", "server", "store"];
 
     /// Fields and columns that hold extension state: who owns a Swarm beside the kernel, its
     /// switch, and the refs of the other orchestrator.
@@ -31,16 +31,30 @@ mod tests {
     /// Modules of the extension that are also reached by a path without its name.
     const MODULES: [&str; 2] = ["handback", "shadow"];
 
-    /// Exported names that the kernel also has with a meaning of its own (variants of its
-    /// enums and `lineage::TerminateScope`). Who takes one from the extension has to import
-    /// it, and that counts.
-    const SHARED: [&str; 6] = [
+    /// Names of the extension that the kernel also has with a meaning of its own. Who takes
+    /// one from the extension has to import it, and that counts.
+    const SHARED: [&str; 21] = [
+        "ALL",
         "Apply",
+        "DEFAULT_LIMIT",
+        "Decision",
+        "Entry",
+        "Facts",
+        "LIMIT",
+        "LineageRow",
+        "MAX_LIMIT",
         "Native",
         "Operation",
+        "Pending",
+        "READ",
+        "Recorded",
         "Spawn",
         "Terminate",
         "TerminateScope",
+        "as_str",
+        "from_core",
+        "is_open",
+        "to_core",
     ];
 
     /// File, the task that ends it or why it stays, and the words with how often each is there. `re-export` is
@@ -208,7 +222,7 @@ mod tests {
         (
             "proto/src/wire.rs",
             "H1-7",
-            &[("PROPOSE", 1), ("READ", 2), ("paseo", 19)],
+            &[("PROPOSE", 1), ("paseo", 19)],
         ),
         (
             "proto/src/wire.rs",
@@ -219,6 +233,286 @@ mod tests {
             "proto/src/wire.rs",
             "stays: `registration` of `swarm.create`",
             &[("registration", 1)],
+        ),
+        (
+            "server/src/config.rs",
+            "stays: the limits of shadow comparison are configuration",
+            &[("shadow", 2)],
+        ),
+        (
+            "server/src/lib.rs",
+            "stays: adoption and the offline downgrade are commands of the CLI (the old path of the comparison ends with H1-6 part 2)",
+            &[("re-export", 3)],
+        ),
+        (
+            "server/src/lib.rs",
+            "stays: the module of the extension is declared here",
+            &[("paseo", 1)],
+        ),
+        (
+            "server/src/methods/authority.rs",
+            "H1-6 part 2",
+            &[
+                ("PlacementChange", 3),
+                ("SwarmModeGetParams", 2),
+                ("SwarmModeGetResult", 3),
+                ("SwarmRegisterParams", 1),
+            ],
+        ),
+        (
+            "server/src/methods/authority.rs",
+            "H1-6 part 3",
+            &[
+                ("RegistrationWire", 2),
+                ("mode_revision", 8),
+                ("native_mode", 2),
+                ("registration", 2),
+                ("registration_revision", 2),
+            ],
+        ),
+        (
+            "server/src/methods/authority.rs",
+            "H1-6 part 5",
+            &[
+                ("HandbackRefWire", 3),
+                ("TransitionView", 2),
+                ("handback", 3),
+                ("handback_digest", 1),
+                ("handback_place", 1),
+                ("transition", 1),
+            ],
+        ),
+        (
+            "server/src/methods/availability.rs",
+            "H1-6 part 5",
+            &[("check_handbacks", 1), ("check_manifests", 1)],
+        ),
+        (
+            "server/src/methods/control.rs",
+            "H1-6 part 2",
+            &[
+                ("RegistrationWire", 1),
+                ("SwarmRegisterParams", 3),
+                ("SwarmRegisterResult", 3),
+            ],
+        ),
+        (
+            "server/src/methods/control.rs",
+            "stays: `swarm.create` has fields of these names (`swarm.register` beside it ends with H1-6 part 2)",
+            &[("placement", 2), ("registration", 7)],
+        ),
+        (
+            "server/src/methods/domain.rs",
+            "stays: the state machine of a delivery has a function of this name",
+            &[("transition", 2)],
+        ),
+        (
+            "server/src/methods/driver.rs",
+            "H1-6 part 5",
+            &[("drain_manifest", 1)],
+        ),
+        (
+            "server/src/methods/driver.rs",
+            "stays: the state machine of a delivery has a function of this name",
+            &[("transition", 3)],
+        ),
+        (
+            "server/src/methods/intents.rs",
+            "H1-6 part 4",
+            &[
+                ("Placement", 5),
+                ("PlacementChange", 1),
+                ("PlacementChangeParams", 2),
+                ("PlacementChangeResult", 2),
+                ("PlacementWire", 2),
+                ("PublicationWire", 1),
+                ("WorkspaceWire", 1),
+                ("placement", 22),
+                ("placement_revision", 6),
+                ("workspace_ref", 2),
+            ],
+        ),
+        (
+            "server/src/methods/lifecycle.rs",
+            "H1-6 part 3",
+            &[("mode_revision", 2), ("placement_revision", 2)],
+        ),
+        (
+            "server/src/methods/lifecycle.rs",
+            "H1-6 part 4",
+            &[("PlacementWire", 2), ("placement", 3)],
+        ),
+        (
+            "server/src/methods/lifecycle.rs",
+            "H1-6 part 5",
+            &[("drain_manifest", 2)],
+        ),
+        (
+            "server/src/methods/operator.rs",
+            "H1-6 part 2",
+            &[("PlacementChange", 1)],
+        ),
+        (
+            "server/src/methods/operator.rs",
+            "H1-6 part 3",
+            &[("mode_revision", 2)],
+        ),
+        (
+            "server/src/methods/status.rs",
+            "H1-7",
+            &[("GuideAction", 3), ("authorize_guide", 3), ("paseo", 2)],
+        ),
+        (
+            "server/src/service.rs",
+            "H1-6 part 2",
+            &[
+                ("PlacementChange", 3),
+                ("shadow_gap", 1),
+                ("shadow_report", 1),
+                ("shadow_stages", 1),
+                ("shadow_submit", 1),
+                ("shadow_window_close", 1),
+                ("shadow_window_discard", 1),
+                ("shadow_window_open", 1),
+                ("shadow_windows", 1),
+                ("swarm_handback_consume", 1),
+                ("swarm_handback_get", 1),
+                ("swarm_mode_abort", 1),
+                ("swarm_mode_begin", 1),
+                ("swarm_mode_commit", 1),
+                ("swarm_mode_manifest", 1),
+                ("swarm_mode_settle", 1),
+            ],
+        ),
+        (
+            "server/src/service.rs",
+            "H1-6 part 5",
+            &[
+                ("ShadowState", 1),
+                ("ShadowStore", 3),
+                ("paseo", 1),
+                ("shadow", 4),
+                ("shadow_tick", 1),
+            ],
+        ),
+        (
+            "server/src/service.rs",
+            "stays: the state machine of a delivery has a function of this name",
+            &[("transition", 3)],
+        ),
+        (
+            "store/src/authority.rs",
+            "H1-6 part 3",
+            &[
+                ("NativeMode", 2),
+                ("Registration", 2),
+                ("mode_revision", 6),
+                ("native_mode", 4),
+                ("placement_revision", 6),
+                ("registration", 3),
+                ("registration_revision", 4),
+            ],
+        ),
+        (
+            "store/src/authority.rs",
+            "H1-6 part 4",
+            &[("Placement", 2), ("placement", 5), ("workspace_ref", 6)],
+        ),
+        (
+            "store/src/authority.rs",
+            "H1-6 part 5",
+            &[
+                ("ADOPTED_EVENT", 2),
+                ("HANDBACK_SWARM", 3),
+                ("HandbackConsume", 2),
+                ("HandbackMeta", 3),
+                ("HandbackPart", 2),
+                ("ManifestItem", 3),
+                ("SettlementRecord", 3),
+                ("SwitchWrite", 2),
+                ("TRANSITION_COLUMNS", 2),
+                ("TRANSITION_SWARM", 7),
+                ("TransitionDetail", 2),
+                ("TransitionRecord", 3),
+                ("adopter_in", 2),
+                ("handback", 7),
+                ("handback_from", 2),
+                ("handback_in", 2),
+                ("insert_transition", 2),
+                ("manifest_rows", 3),
+                ("open_transition", 2),
+                ("paseo", 2),
+                ("settlement_rows", 3),
+                ("switch_in", 2),
+                ("transition", 9),
+                ("transition_row", 2),
+            ],
+        ),
+        (
+            "store/src/lib.rs",
+            "H1-6 part 3",
+            &[
+                ("Registration", 2),
+                ("mode_revision", 1),
+                ("native_mode", 1),
+                ("placement_revision", 1),
+                ("registration", 2),
+                ("registration_revision", 1),
+            ],
+        ),
+        (
+            "store/src/lib.rs",
+            "H1-6 part 5",
+            &[
+                ("CaptureRow", 1),
+                ("GapRow", 1),
+                ("shadow", 2),
+                ("shadow_windows", 1),
+            ],
+        ),
+        ("store/src/lib.rs", "H1-7", &[("paseo", 2)]),
+        (
+            "store/src/lifecycle.rs",
+            "H1-6 part 4",
+            &[
+                ("Placement", 2),
+                ("placement", 7),
+                ("placement_revision", 2),
+                ("workspace_ref", 4),
+            ],
+        ),
+        (
+            "store/src/schema.rs",
+            "H1-7",
+            &[
+                ("mode_revision", 4),
+                ("native_mode", 2),
+                ("paseo", 2),
+                ("placement_revision", 3),
+                ("registration_revision", 2),
+                ("shadow_windows", 14),
+            ],
+        ),
+        ("store/src/start.rs", "H1-6 part 4", &[("placement", 3)]),
+        (
+            "store/src/start.rs",
+            "H1-6 part 5",
+            &[
+                ("HandbackPart", 2),
+                ("NativeMode", 2),
+                ("TransitionPhase", 2),
+                ("WINDOW_COLUMNS", 1),
+                ("handback", 7),
+                ("handback_from", 1),
+                ("mode_revision", 7),
+                ("native_mode", 1),
+                ("paseo", 3),
+                ("placement_revision", 1),
+                ("shadow", 22),
+                ("shadow_windows", 5),
+                ("transition", 14),
+                ("window_from", 1),
+            ],
         ),
     ];
 
@@ -297,22 +591,34 @@ mod tests {
         (out, n)
     }
 
-    /// What the modules under `ext_paseo` export.
+    /// What the modules under `ext_paseo` export: types and constants, and functions and
+    /// methods whose name has more than one word (one word alone is too common to tell).
     fn exported(code: &str, out: &mut BTreeSet<String>) {
         for line in code.lines() {
-            let Some(rest) = line.strip_prefix("pub ") else {
+            let line = line.trim_start();
+            let Some(rest) = ["pub ", "pub(crate) "]
+                .iter()
+                .find_map(|p| line.strip_prefix(p))
+            else {
                 continue;
             };
-            let mut w = words(rest).skip_while(|w| ["async", "unsafe"].contains(w));
+            if rest.contains('$') {
+                // The name in a macro, given where the macro is used.
+                continue;
+            }
+            let mut w = words(rest);
             let mut kind = w.next();
             let mut name = w.next();
             if kind == Some("const") && name == Some("fn") {
                 kind = name;
                 name = w.next();
             }
-            if let (Some("struct" | "enum" | "const" | "fn" | "trait" | "type"), Some(name)) =
-                (kind, name)
-            {
+            let counts = match (kind, name) {
+                (Some("struct" | "enum" | "const" | "trait" | "type"), Some(_)) => true,
+                (Some("fn"), Some(name)) => name.contains('_'),
+                _ => false,
+            };
+            if let (true, Some(name)) = (counts, name) {
                 out.insert(name.to_owned());
             }
         }
@@ -354,7 +660,7 @@ mod tests {
             "TransitionRecord",
             "SwarmModeBeginParams",
             "WindowRecord",
-            "READ",
+            "PROPOSE",
         ] {
             assert!(names.contains(known), "{known}: {names:?}");
         }
@@ -415,9 +721,9 @@ mod tests {
         );
         let mut names = BTreeSet::new();
         exported(
-            "pub const fn a() {\npub struct B;\npub const C: u8\nfn d()\npub use x::E;",
+            "pub const fn a_b() {\n    pub(crate) fn a_c()\npub fn next()\npub struct B;\npub const C: u8\nfn d_e()\npub use x::E;",
             &mut names,
         );
-        assert_eq!(names, ["a", "B", "C"].map(str::to_owned).into());
+        assert_eq!(names, ["a_b", "a_c", "B", "C"].map(str::to_owned).into());
     }
 }

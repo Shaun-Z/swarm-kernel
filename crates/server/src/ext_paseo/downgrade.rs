@@ -44,12 +44,12 @@ use swarm_kernel_proto::handback::{
 use swarm_kernel_proto::text::{Cursor, Digest, Str, Uint53};
 use swarm_kernel_proto::wire::{MessageIdWire, PolicyWire, SessionRef, StateWire};
 
-use super::Outcome;
-use super::lifecycle::{grants_wire, stored_positive, stored_uint};
-use super::page::PageBudget;
 use crate::caller::Caller;
 use crate::cursor;
 use crate::damage::{Unreadable, unreadable};
+use crate::methods::Outcome;
+use crate::methods::lifecycle::{grants_wire, stored_positive, stored_uint};
+use crate::methods::page::PageBudget;
 use crate::service::{Service, Store, audit, invalid, not_found, to_object};
 
 /// The most items a `to: native` manifest may hold: the open deliveries (at most the
@@ -1124,7 +1124,7 @@ impl<S: Store> Service<S> {
         let size = serde_json::to_vec(&result)
             .map_err(|_| KernelError::Internal)?
             .len();
-        if size.saturating_add(super::driver::RESPONSE_OVERHEAD) > self.config.max_frame {
+        if size.saturating_add(crate::methods::driver::RESPONSE_OVERHEAD) > self.config.max_frame {
             self.notes.push(format!(
                 "handback {id} part {} encodes to {size} bytes, above max_frame {}",
                 p.part.to_core().as_str(),

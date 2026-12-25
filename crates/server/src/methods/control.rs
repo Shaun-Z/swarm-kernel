@@ -382,7 +382,7 @@ fn new_view(record: &PolicyRecord) -> Result<PolicyGetResult, KernelError> {
 }
 
 /// The `policy.get` result for `record`.
-pub(super) fn policy_view(record: PolicyRecord) -> Result<PolicyGetResult, Unreadable> {
+pub(crate) fn policy_view(record: PolicyRecord) -> Result<PolicyGetResult, Unreadable> {
     let policy: PolicyWire = serde_json::from_slice(&record.policy).map_err(unreadable)?;
     Ok(PolicyGetResult {
         revision: Positive::try_from(record.revision).map_err(unreadable)?,

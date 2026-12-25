@@ -474,7 +474,7 @@ impl<S: Store> Service<S> {
     }
 
     /// The end of every record of `swarm`.
-    pub(super) fn availability_end_all(
+    pub(crate) fn availability_end_all(
         &self,
         swarm: &SwarmId,
         cause: AvailableCause,

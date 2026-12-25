@@ -953,10 +953,10 @@ impl SqliteStore {
             ),
             (
                 "shadow_windows AS t",
-                crate::shadow::WINDOW_COLUMNS,
+                crate::ext_paseo::shadow::WINDOW_COLUMNS,
                 "shadow window",
                 1,
-                |r| read(crate::shadow::window_from(r)),
+                |r| read(crate::ext_paseo::shadow::window_from(r)),
             ),
             (
                 "availability AS t",
@@ -970,7 +970,7 @@ impl SqliteStore {
                 crate::authority::HANDBACK_COLUMNS,
                 "handback",
                 1,
-                |r| crate::authority::handback_from(r).is_ok(),
+                |r| crate::ext_paseo::switch::handback_from(r).is_ok(),
             ),
             (
                 "swarm_authority AS t",

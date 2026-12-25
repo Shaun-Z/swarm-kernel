@@ -34,11 +34,11 @@ use swarm_kernel_proto::envelope::Method;
 use swarm_kernel_proto::text::{Str, Uint53};
 use swarm_kernel_proto::wire::{DriverBinding, MemberWire, PolicyWire};
 
-use super::Outcome;
-use super::intents::{settle, upsert};
-use super::lifecycle::session_wire;
 use crate::caller::Caller;
 use crate::damage::{Unreadable, unreadable};
+use crate::methods::Outcome;
+use crate::methods::intents::{settle, upsert};
+use crate::methods::lifecycle::session_wire;
 use crate::service::{Service, Store, audit, invalid, not_found, to_object};
 
 /// The most settlement rows one transition may hold (SPEC §14.9; `busy` beyond).

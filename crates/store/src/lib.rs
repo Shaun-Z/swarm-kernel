@@ -48,11 +48,11 @@ mod availability;
 mod codec;
 mod credential;
 mod damage;
+mod ext_paseo;
 mod leaked;
 mod lifecycle;
 mod operator;
 mod schema;
-mod shadow;
 mod start;
 mod used;
 

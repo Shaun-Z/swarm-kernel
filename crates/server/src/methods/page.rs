@@ -31,7 +31,7 @@ pub(crate) fn encoded_len<T: Serialize>(value: &T) -> Result<usize, KernelError>
 
 /// The room left for items on one page.
 #[derive(Debug)]
-pub(super) struct PageBudget {
+pub(crate) struct PageBudget {
     around: usize,
     used: usize,
     max_frame: usize,
@@ -223,7 +223,7 @@ mod tests {
     fn shadow_reports_stay_under_the_documented_bounds() {
         use swarm_kernel_proto::shadow::{Operation, ShadowReportResult};
 
-        use super::super::shadow::{REPORT_CAPTURES, REPORT_CODES, REPORT_GAPS};
+        use crate::ext_paseo::shadow::{REPORT_CAPTURES, REPORT_CODES, REPORT_GAPS};
 
         let max = swarm_kernel_core::ids::MAX_SAFE_INTEGER;
         let report = |count: u64, codes: usize, gaps: usize, captures: usize| {
@@ -311,7 +311,7 @@ mod tests {
         let swarm: SwarmListEntry = serde_json::from_value(swarm).unwrap();
         let proposal: ProposalWire = serde_json::from_value(proposal).unwrap();
         let intent: IntentWire = serde_json::from_value(intent).unwrap();
-        let window = largest_window(super::super::shadow::REPORT_CAPTURES);
+        let window = largest_window(crate::ext_paseo::shadow::REPORT_CAPTURES);
         for (read, len) in [
             ("swarm.list", encoded_len(&swarm)),
             (

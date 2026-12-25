@@ -18,10 +18,10 @@ use swarm_kernel_proto::shadow::OpaqueRef;
 use swarm_kernel_proto::text::{Str, Uint53};
 use swarm_kernel_proto::wire::StateWire;
 
-use super::Outcome;
 use crate::caller::Caller;
 use crate::cursor;
 use crate::damage::{Unreadable, unreadable};
+use crate::methods::Outcome;
 use crate::service::{Service, Store, invalid, not_found, to_object};
 use swarm_kernel_core::ids::SwarmId;
 
@@ -149,7 +149,7 @@ impl<S: Store> Service<S> {
         let mut used = serde_json::to_vec(&result)
             .map_err(|_| KernelError::Internal)?
             .len()
-            .saturating_add(super::driver::RESPONSE_OVERHEAD)
+            .saturating_add(crate::methods::driver::RESPONSE_OVERHEAD)
             .saturating_add(CURSOR_RESERVE);
         let max_frame = self.config.max_frame;
         let fits =

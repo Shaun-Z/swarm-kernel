@@ -33,19 +33,19 @@ use swarm_kernel_proto::shadow::{
 use swarm_kernel_proto::text::{Str, Uint53};
 use swarm_kernel_proto::wire::{OccupancyState, PolicyWire};
 
-use super::Outcome;
-use super::page::{PageBudget, encoded_len};
 use crate::caller::Caller;
 use crate::cursor;
+use crate::ext_paseo::comparison::compare::{self, COMPARATOR_VERSION, Facts, MemberFacts};
+use crate::ext_paseo::comparison::flow::{self, Attempt, FlowRefusal, Recorded};
+use crate::methods::Outcome;
+use crate::methods::page::{PageBudget, encoded_len};
 use crate::service::{Service, Store, audit, invalid, not_found, to_object};
-use crate::shadow::compare::{self, COMPARATOR_VERSION, Facts, MemberFacts};
-use crate::shadow::flow::{self, Attempt, FlowRefusal, Recorded};
 
 /// Capture runs listed per window in reports (schema: `captures` ≤ 16).
-pub(super) const REPORT_CAPTURES: usize = 16;
+pub(crate) const REPORT_CAPTURES: usize = 16;
 /// Gaps and codes listed per report (SPEC §13.6).
-pub(super) const REPORT_GAPS: usize = 256;
-pub(super) const REPORT_CODES: usize = 256;
+pub(crate) const REPORT_GAPS: usize = 256;
+pub(crate) const REPORT_CODES: usize = 256;
 /// The counts of a report row.
 const REPORT_COUNTERS: [&str; 9] = [
     "match",
@@ -142,7 +142,7 @@ fn codes_of(c: &Classification) -> Vec<String> {
     }
 }
 
-use crate::shadow::lineage::{self, Overlay, precedes};
+use crate::ext_paseo::comparison::lineage::{self, Overlay, precedes};
 
 fn point(head: &swarm_kernel_proto::shadow::ObservationHead) -> CapturePoint {
     CapturePoint {
@@ -1506,7 +1506,7 @@ impl<S: Store> Service<S> {
             .shadow_stages(&windows, &filter, after, limit.saturating_add(1))?;
         let more = rows.len() > limit;
         let mut stages = Vec::new();
-        let mut used = super::driver::RESPONSE_OVERHEAD;
+        let mut used = crate::methods::driver::RESPONSE_OVERHEAD;
         let mut last = None;
         for row in rows.iter().take(limit) {
             let size = row.record.len().saturating_add(1);

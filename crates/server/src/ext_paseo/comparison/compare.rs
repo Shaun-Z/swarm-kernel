@@ -17,7 +17,7 @@ use swarm_kernel_proto::shadow::{
 };
 use swarm_kernel_proto::wire::{PolicyWire, grant_to_core};
 
-use crate::shadow::lineage::Overlay;
+use crate::ext_paseo::comparison::lineage::Overlay;
 
 /// Identifies the evaluation code; stored with every comparison so a later
 /// comparator can re-classify without new input (SPEC §13.5).

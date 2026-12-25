@@ -15,17 +15,18 @@ mod content;
 mod cursor;
 mod damage;
 pub mod event;
+pub(crate) mod ext_paseo;
 mod members;
 mod methods;
 pub mod rate;
 pub mod service;
-pub mod shadow;
 
 pub use caller::Caller;
 pub use config::Config;
 pub use event::{Event, Reply};
-pub use methods::adopt::{AdoptCheck, AdoptView};
-pub use methods::offline::{
+pub use ext_paseo::adopt::{AdoptCheck, AdoptView};
+pub use ext_paseo::comparison as shadow;
+pub use ext_paseo::offline::{
     LOCAL_CLI_CONSUMER, OfflineCheck, OfflineRequest, OfflineState, OfflineView,
 };
 pub use methods::open::Openable;

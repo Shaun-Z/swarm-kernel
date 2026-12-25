@@ -432,7 +432,7 @@ impl<S: Store> Service<S> {
     /// with it the push of every delivery that may have been handed over. `open` holds the
     /// Swarm's open deliveries. No intent is issued: the native sessions are the host's. The
     /// change is refused when a session row cannot be read, so that none stays open unseen.
-    pub(super) fn end_period(
+    pub(crate) fn end_period(
         &mut self,
         write: &mut LifecycleWrite,
         to: Authority,

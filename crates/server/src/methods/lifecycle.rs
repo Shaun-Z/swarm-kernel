@@ -80,12 +80,12 @@ pub(super) fn uint(value: u64) -> Result<Uint53, KernelError> {
 }
 
 /// A number of a stored row on its way to the wire.
-pub(super) fn stored_uint(value: u64) -> Result<Uint53, Unreadable> {
+pub(crate) fn stored_uint(value: u64) -> Result<Uint53, Unreadable> {
     Uint53::try_from(value).map_err(unreadable)
 }
 
 /// As [`stored_uint`], for a number that starts at 1.
-pub(super) fn stored_positive(value: u64) -> Result<Positive, Unreadable> {
+pub(crate) fn stored_positive(value: u64) -> Result<Positive, Unreadable> {
     Positive::try_from(value).map_err(unreadable)
 }
 
@@ -122,7 +122,7 @@ fn grants_json(grants: &[GrantWire]) -> Result<Vec<u8>, KernelError> {
     canonical::to_vec(&value).map_err(internal)
 }
 
-pub(super) fn grants_wire(json: &[u8]) -> Result<Vec<GrantWire>, Unreadable> {
+pub(crate) fn grants_wire(json: &[u8]) -> Result<Vec<GrantWire>, Unreadable> {
     serde_json::from_slice(json).map_err(unreadable)
 }
 
@@ -156,7 +156,7 @@ pub(super) fn after(now: WallMs, ms: u64) -> WallMs {
     WallMs(now.0.saturating_add(ms))
 }
 
-pub(super) fn session_wire(id: SessionId, epoch: u64) -> Result<SessionRef, KernelError> {
+pub(crate) fn session_wire(id: SessionId, epoch: u64) -> Result<SessionRef, KernelError> {
     session_ref(id, epoch).ok_or(KernelError::Internal)
 }
 
@@ -315,7 +315,7 @@ pub(crate) fn below_removed(members: &Members, next: &Policy) -> Vec<MemberId> {
 }
 
 impl<S: Store> Service<S> {
-    pub(super) fn busy(&self) -> KernelError {
+    pub(crate) fn busy(&self) -> KernelError {
         KernelError::Busy {
             retry_after_ms: self.config.busy_retry_after_ms,
         }
@@ -1717,7 +1717,7 @@ impl<S: Store> Service<S> {
 
     /// `as_of` for a read on any Swarm (SPEC §14.11), only for 0.3 sessions; lower
     /// sessions get none, so their results keep the 0.1/0.2 shape byte for byte.
-    pub(super) fn as_of_for(
+    pub(crate) fn as_of_for(
         &self,
         caller: &Caller,
         swarm: &SwarmId,

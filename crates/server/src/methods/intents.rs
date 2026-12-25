@@ -175,7 +175,7 @@ fn earlier_lease_may_have_run(i: &Intent) -> bool {
         }
 }
 
-pub(super) fn settle(
+pub(crate) fn settle(
     i: &Intent,
     state: IntentState,
     reason: Option<SettlementReason>,
@@ -188,7 +188,7 @@ pub(super) fn settle(
     next
 }
 
-pub(super) fn upsert(next: Intent, stored: &Intent) -> IntentUpsert {
+pub(crate) fn upsert(next: Intent, stored: &Intent) -> IntentUpsert {
     IntentUpsert {
         intent: next,
         expected: Some((stored.state, stored.lease_epoch)),

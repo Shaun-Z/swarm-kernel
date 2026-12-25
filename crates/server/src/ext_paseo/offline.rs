@@ -32,12 +32,12 @@ use swarm_kernel_proto::handback::{
 use swarm_kernel_proto::text::{Digest, Str};
 use swarm_kernel_proto::wire::PolicyWire;
 
-use super::control::policy_view;
 use super::downgrade::{
     KERNEL_VERSION, OPEN_DELIVERY, Place, Settled, before_after, canon, complete, count_of,
     refused, stored_header, stored_place, uint,
 };
 use crate::damage::{Unreadable, unreadable};
+use crate::methods::control::policy_view;
 use crate::service::{Service, Store, audit, not_found};
 
 /// The consumer principal `swarm receipt consume` records (Lead ruling #1504 item
@@ -572,7 +572,7 @@ impl<S: Store> Service<S> {
 
     /// The revisions and the metadata of record `id` of `swarm`, also of one an earlier
     /// kernel wrote without `last_origin_seq`; `None` without a header.
-    pub(super) fn handback_place(
+    pub(crate) fn handback_place(
         &self,
         swarm: &SwarmId,
         id: &HandbackId,

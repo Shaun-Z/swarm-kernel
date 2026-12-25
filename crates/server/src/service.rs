@@ -251,7 +251,7 @@ pub struct Service<S: Store> {
     /// Diagnostics gathered while handling the current request.
     pub(crate) notes: Vec<String>,
     /// Shadow comparison rate buckets and pending counters (SPEC §13.7).
-    pub(crate) shadow: crate::methods::shadow::ShadowState,
+    pub(crate) shadow: crate::ext_paseo::shadow::ShadowState,
     /// Attached Driver connections per `kernel` Swarm (SPEC §14.2).
     pub(crate) attachments: crate::methods::authority::Attachments,
     /// The SPEC §12.4 request digest of the request being handled, recorded with its
