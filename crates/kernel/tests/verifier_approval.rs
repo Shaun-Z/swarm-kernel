@@ -214,7 +214,7 @@ mod tests {
                 node: self.h.node,
                 instance: self.h.service.config().kernel_instance.unwrap(),
             };
-            let (at, random) = (self.h.clock.wall(), self.random.clone());
+            let (clock, random) = (self.h.clock.clone(), self.random.clone());
             let beside = SqliteStore::open_beside_damage(&dir, Arc::new(NoFaults), false).unwrap();
             // As `main` does it: the summary and the digest of its facts come from one read.
             let mut service = Service::without_leases(
@@ -249,7 +249,7 @@ mod tests {
                 Path::new("/receipt"),
                 300_000,
                 kernel,
-                &|| at,
+                &|| clock.wall(),
                 &mut |_, _| Ok(()),
             );
             assert_eq!(human.asked, done.is_ok(), "{done:?}");
@@ -2463,6 +2463,300 @@ mod tests {
             let got = w.call("operator", "swarm.mode.begin", &p).map(drop);
             assert_eq!(got, want.map_err(str::to_owned), "{name}");
             assert_eq!(w.grants(), "0", "{name}");
+        }
+    }
+
+    // ------------------------------------------- V1 to V5 of the second check, the other cases
+
+    /// How far a driver has got with an intent.
+    const PROGRESS: [&str; 5] = ["new", "given back", "leased", "lost", "tried again"];
+
+    impl World {
+        /// Brings an open intent there, as a driver and an operator do it.
+        fn progress(&mut self, id: &str, how: &str) {
+            if how == "new" {
+                return;
+            }
+            if how == "given back" {
+                return self.give_back(id);
+            }
+            let r = self.done("driver", "driver.intents", &json!({"swarm_id": SWARM}));
+            let all = r["intents"].as_array().unwrap();
+            let i = all.iter().find(|i| i["intent_id"] == id).unwrap();
+            if how == "leased" {
+                return;
+            }
+            let p = json!({"intent_id": id, "lease_epoch": i["lease_epoch"],
+                "outcome": {"kind": "uncertain"}});
+            self.done("driver", "driver.intent_report", &p);
+            if how == "tried again" {
+                let p = json!({"intent_id": id, "action": "retry", "accept_duplicate": true,
+                    "operation_id": self.op()});
+                self.gated("intent.resolve", &p).unwrap();
+            }
+        }
+
+        fn intents(&self, wanted: &str) -> Vec<String> {
+            let dir = self.h.service.store().temp_dir().unwrap();
+            let db = rusqlite::Connection::open(dir.join(swarm_kernel_store::DB_FILE)).unwrap();
+            let sql = format!("SELECT intent_id FROM intents WHERE {wanted} ORDER BY seq");
+            let mut s = db.prepare(&sql).unwrap();
+            let rows = s.query_map([], |r| r.get(0)).unwrap();
+            rows.map(Result::unwrap).collect()
+        }
+    }
+
+    /// A Swarm with an open intent of each kind that waits for no other one: its `kind`.
+    fn open_intent(kind: &str) -> (World, String) {
+        let mut w = World::new();
+        let mut p = match kind {
+            "create" => {
+                w.spawn("alice", "kid");
+                Value::Null
+            }
+            "archive" => w.commit(&["lead", "bob"]),
+            _ => {
+                let mut p = w.commit(&["lead", "alice", "bob", "carol"]);
+                let mut reset = w.create_of("alice");
+                reset["action"] = json!("reset");
+                reset["expected_session"] = w.session("alice").unwrap();
+                p["plan"] = json!([reset, w.create_of("carol")]);
+                p
+            }
+        };
+        if kind == "publish" {
+            p["publication"] = json!({"publication_digest": digest("cc"), "replay_key": "rk-p"});
+        }
+        if !p.is_null() {
+            w.gated("policy.commit", &p).unwrap();
+        }
+        let id = w.intent_of(kind);
+        (w, id)
+    }
+
+    /// V1: an `abandon` works from every open state into every open state, and ends exactly the
+    /// intents that its summary named.
+    #[test]
+    fn an_abandon_works_however_far_the_intent_got() {
+        std::thread::scope(|s| {
+            for kind in ["create", "archive", "reset", "publish"] {
+                s.spawn(move || {
+                    for before in PROGRESS {
+                        for after in PROGRESS {
+                            let case = format!("{kind}: {before}, then {after}");
+                            let (mut w, id) = open_intent(kind);
+                            w.progress(&id, before);
+                            // Nobody leases an intent that is leased or uncertain.
+                            let busy = before == "leased" || before == "lost";
+                            if !busy || after == "new" {
+                                abandons(&mut w, &id, after, &case);
+                            }
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+    fn abandons(w: &mut World, id: &str, after: &str, case: &str) {
+        let p = json!({"intent_id": id, "action": "abandon", "operation_id": w.op()});
+        let seen = w.approved("intent.resolve", &p);
+        w.progress(id, after);
+        let open = "state NOT IN ('done', 'failed', 'cancelled')";
+        let before = w.intents(open);
+        w.done("operator", "intent.resolve", &p);
+        let left = w.intents(open);
+        let ended = before.iter().filter(|i| !left.contains(i)).count();
+        let named = parts(&seen);
+        // The intent itself is one of them.
+        assert_eq!(
+            named.numbers["ends with it"].checked_add(1),
+            Some(ended),
+            "{case}: {seen}"
+        );
+        assert_eq!(
+            w.intents(&format!("intent_id = '{id}' AND state = 'failed'")),
+            [id],
+            "{case}"
+        );
+        assert!(seen.contains("until the call"), "{case}: {seen}");
+        assert_eq!(w.grants(), "0", "{case}");
+    }
+
+    /// V1: an intent that a driver completed meanwhile is over. The approval ends as well.
+    #[test]
+    fn an_abandon_that_comes_too_late_says_so() {
+        let (mut w, id) = open_intent("create");
+        let p = json!({"intent_id": id, "action": "abandon", "operation_id": w.op()});
+        w.approved("intent.resolve", &p);
+        w.bind("kid");
+        let before = w.ledger();
+        for want in ["conflict intent_closed", REQUIRED] {
+            assert_eq!(w.call("operator", "intent.resolve", &p).unwrap_err(), want);
+            assert_eq!(w.ledger(), before);
+        }
+        assert_eq!(w.grants(), "0");
+        // Without an approval nobody learns that it is over.
+        let p = json!({"intent_id": id, "action": "abandon", "operation_id": w.op()});
+        assert_eq!(
+            w.call("operator", "intent.resolve", &p).unwrap_err(),
+            REQUIRED
+        );
+    }
+
+    /// V2: no plan starts a second agent, for whatever reason the member has a session. The
+    /// refused commit changes nothing.
+    #[test]
+    fn no_plan_starts_an_agent_for_a_member_with_a_session() {
+        for (case, name, driver) in [
+            ("configured", "alice", true),
+            ("adopted", "kid", true),
+            ("adopted, pull-only", "kid", false),
+            ("configured, pull-only", "bob", false),
+        ] {
+            let mut w = World::new();
+            if name == "kid" {
+                w.spawn("alice", "kid");
+            }
+            if driver && name == "kid" {
+                w.bind("kid");
+            }
+            if !driver {
+                let p = json!({"swarm_id": SWARM, "member_id": name, "expected_session": null,
+                    "operation_id": w.op()});
+                w.gated("session.open", &p).unwrap();
+            }
+            let mut p = w.commit(&["lead", "alice", "bob", name]);
+            if name != "kid" {
+                p = w.commit(&ALL);
+            }
+            p["plan"] = json!([w.create_of(name)]);
+            let session = w.session(name).unwrap();
+            w.approved("policy.commit", &p);
+            let before = w.ledger();
+            let got = w.call("operator", "policy.commit", &p).unwrap_err();
+            assert_eq!(got, "invalid_params plan_invalid", "{case}");
+            assert_eq!(w.ledger(), before, "{case}");
+            assert_eq!(w.session(name), Some(session), "{case}");
+            assert_eq!(w.grants(), "0", "{case}");
+            // Without that entry the same commit works.
+            let mut p = w.commit(&["lead", "alice", "bob", name]);
+            if name != "kid" {
+                p = w.commit(&ALL);
+            }
+            w.gated("policy.commit", &p).unwrap();
+        }
+    }
+
+    /// V3: what `session.open` does with the open work of the member is what its summary said.
+    #[test]
+    fn an_open_does_with_the_work_of_the_member_what_it_said() {
+        for kind in ["create", "reset"] {
+            for how in PROGRESS {
+                let case = format!("{kind} {how}");
+                let (mut w, id) = open_intent(kind);
+                w.progress(&id, how);
+                let name = if kind == "create" { "kid" } else { "alice" };
+                let p = json!({"swarm_id": SWARM, "member_id": name, "operation_id": w.op(),
+                    "expected_session": w.session(name)});
+                let seen = w.approved("session.open", &p);
+                let work: Vec<&str> = seen.lines().filter(|l| l.contains("open work")).collect();
+                let row = seen.replace("\n\u{21b3} ", "");
+                assert_eq!(work.len(), 1, "{case}: {seen}");
+                assert!(row.contains(&id), "{case}: {seen}");
+                let got = w.call("operator", "session.open", &p).map(drop);
+                let cancelled = format!("intent_id = '{id}' AND state = 'cancelled'");
+                if row.contains("the call is refused until it is settled") {
+                    assert_eq!(got.unwrap_err(), "conflict member_busy", "{case}");
+                    assert!(w.intents(&cancelled).is_empty(), "{case}");
+                } else {
+                    assert!(
+                        row.contains("it ends without being carried out"),
+                        "{case}: {seen}"
+                    );
+                    got.unwrap_or_else(|e| panic!("{case}: {e}"));
+                    assert_eq!(w.intents(&cancelled), [id], "{case}");
+                }
+            }
+        }
+        // No open work, no word of it.
+        let mut w = World::new();
+        let p = json!({"swarm_id": SWARM, "member_id": "bob", "operation_id": w.op(),
+            "expected_session": null});
+        assert!(!w.approved("session.open", &p).contains("open work"));
+    }
+
+    /// V3: who stays below an adopted member, by the lineage after the commit. A member that the
+    /// same commit adopts has its own entry, and so has what is below that one.
+    #[test]
+    fn who_stays_below_an_adopted_member_is_named() {
+        for (members, want) in [
+            (
+                &["lead", "alice", "bob", "kid"][..],
+                &[("kid", &["grandkid", "third"][..])][..],
+            ),
+            (
+                &["lead", "alice", "bob", "grandkid"],
+                &[("grandkid", &["third"])],
+            ),
+            (
+                &["lead", "alice", "bob", "kid", "grandkid"],
+                &[("kid", &[]), ("grandkid", &["third"])],
+            ),
+            (&["lead", "bob", "kid"], &[("kid", &["grandkid", "third"])]),
+            (&["lead", "alice", "bob", "third"], &[("third", &[])]),
+            (&["lead", "alice", "bob", "waits"], &[("waits", &[])]),
+        ] {
+            let mut w = World::new();
+            for (parent, name) in [("lead", "kid"), ("kid", "grandkid"), ("grandkid", "third")] {
+                w.worker(parent, name);
+            }
+            w.worker("grandkid", "gone");
+            w.end("gone");
+            w.spawn("lead", "waits");
+            let p = w.commit(members);
+            let seen = w.gated_text("policy.commit", &p).replace("\n\u{21b3} ", "");
+            for (name, below) in want {
+                let entry = seen.split_once(&format!("    \"{name}\"")).unwrap().1;
+                let entry = entry.split("\n    \"").next().unwrap();
+                let line = entry.lines().find(|l| l.contains("stay below it"));
+                let listed: Vec<&str> = line
+                    .iter()
+                    .flat_map(|l| l.rsplit(": ").next().unwrap().split(", "))
+                    .map(|n| n.trim_matches('"'))
+                    .collect();
+                assert_eq!(listed, *below, "{members:?}: {seen}");
+                for b in *below {
+                    assert!(w.live(b), "{members:?} {b}");
+                }
+            }
+        }
+    }
+
+    /// V5: reading takes nothing from the approval, and it ends its time after the passphrase.
+    #[test]
+    fn the_time_to_read_is_not_taken_from_an_approval() {
+        for (read, wait, works) in [
+            (0, 299_999, true),
+            (0, 300_000, false),
+            (3_600_000, 0, true),
+            (3_600_000, 299_999, true),
+            (3_600_000, 300_000, false),
+        ] {
+            let mut w = World::new();
+            let p = w.commit(&["lead", "alice", "bob", "carol"]);
+            let (_, done) = w.approve("policy.commit", &p, &mut |w| w.h.clock.advance(read));
+            let until = done.unwrap()["expires_at_ms"].as_u64().unwrap();
+            let now = w.h.clock.wall().0;
+            assert_eq!(until.checked_sub(now), Some(300_000), "{read}");
+            w.h.clock.advance(wait);
+            let got = w.call("operator", "policy.commit", &p).map(drop);
+            let want = if works {
+                Ok(())
+            } else {
+                Err(REQUIRED.to_owned())
+            };
+            assert_eq!(got, want, "{read} {wait}");
         }
     }
 }
