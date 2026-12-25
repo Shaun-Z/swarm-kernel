@@ -106,6 +106,12 @@ mod tests {
         found: Found<String>,
         /// The rows that are the holder's, by key.
         theirs: BTreeSet<String>,
+        /// Who has to remove what the work with this `replay_key` may have left.
+        removes: BTreeMap<String, DriverId>,
+        /// The Swarms whose placement a human has to check.
+        places: BTreeSet<SwarmId>,
+        /// The names whose row is gone in one Swarm.
+        old: BTreeSet<MemberId>,
         next: u128,
     }
 
@@ -126,8 +132,8 @@ mod tests {
         if theirs { A } else { B }
     }
 
-    /// One honest ledger. The names of both Swarms are the same when `shared`; then no row is
-    /// gone, because an answer does not say its Swarm.
+    /// One honest ledger. The names of both Swarms are the same when `shared`; then at most
+    /// one of both rows is gone, because an answer does not say its Swarm.
     fn world(dice: &mut Dice) -> World {
         let mut w = World::default();
         w.found.principals = [
@@ -162,7 +168,7 @@ mod tests {
         let mut policy: BTreeSet<MemberId> = who.iter().map(|m| m.name.clone()).collect();
         let mut imports = BTreeSet::new();
         for i in 0..dice.below(8) {
-            let m = member(dice, w, swarm, name("kid", i), &who, shared);
+            let m = member(dice, w, swarm, name("kid", i), &who);
             if m.import {
                 imports.insert(m.name.clone());
             }
@@ -172,6 +178,15 @@ mod tests {
             }
             who.push(m);
         }
+        // The policy had it once.
+        who.push(Truth {
+            name: name("was", 0),
+            life: Life::Old,
+            policy: true,
+            theirs: false,
+            generation: None,
+            import: false,
+        });
         w.found.imports.insert(
             swarm,
             ImportRow {
@@ -186,6 +201,20 @@ mod tests {
             Authority::Kernel
         };
         w.found.authority.insert(swarm, authority);
+        let some = IntentId::from_u128(7);
+        let by = dice.of(&[
+            Some(PlacementOrigin::Operator),
+            Some(PlacementOrigin::Import),
+            Some(PlacementOrigin::Driver(A, some)),
+            Some(PlacementOrigin::Driver(B, some)),
+            None,
+        ]);
+        w.found.placed.insert(swarm, by);
+        if authority == Authority::Kernel
+            && matches!(by, None | Some(PlacementOrigin::Driver(A, _)))
+        {
+            w.places.insert(swarm);
+        }
         let sessions = sessions(dice, w, swarm, &who);
         messages(dice, w, swarm, &who, &sessions);
         proposals(dice, w, swarm, &who);
@@ -205,7 +234,6 @@ mod tests {
         swarm: SwarmId,
         name: MemberId,
         who: &[Truth],
-        shared: bool,
     ) -> Truth {
         let import = dice.one_in(5);
         // Only one with a session can have asked. A switch brings whole trees.
@@ -217,17 +245,25 @@ mod tests {
         let parent = dice.of(&above);
         let by_a = !import && dice.one_in(3);
         // Whoever ends takes along all below it.
-        let life = match (parent.life, shared) {
-            (Life::Ended | Life::Old, true) => Life::Ended,
-            (Life::Ended | Life::Old, false) => dice.of(&[Life::Ended, Life::Old]),
-            (_, true) => dice.of(&[Life::Admitted, Life::Active, Life::Active, Life::Ended]),
-            (_, false) => dice.of(&[Life::Admitted, Life::Active, Life::Ended, Life::Old]),
+        let over = matches!(parent.life, Life::Ended | Life::Old);
+        let life = if over {
+            dice.of(&[Life::Ended, Life::Old])
+        } else {
+            dice.of(&[Life::Admitted, Life::Active, Life::Ended, Life::Old])
         };
         let life = match (import, life) {
             (true, Life::Admitted) => Life::Active,
             (true, Life::Old) => Life::Ended,
+            (_, Life::Old) if !w.old.insert(name.clone()) => Life::Ended,
             _ => life,
         };
+        // A switch retired it, or it retired one that an earlier switch had imported, of
+        // which nothing is kept. An answer about a member of the same name whose Swarm nobody
+        // can say may count for it, so it has a name of its own.
+        let own_name = !name.as_str().ends_with("-9");
+        let retired = life == Life::Ended && !over && own_name && dice.one_in(3);
+        let silent = retired && !parent.theirs && dice.one_in(2);
+        let by_a = by_a && !silent;
         let theirs = by_a || parent.theirs;
         let generation = 1;
         let admitted_at = if import {
@@ -236,7 +272,7 @@ mod tests {
             WallMs(u64::try_from(w.id()).expect("small"))
         };
         let create = IntentId::from_u128(w.id());
-        if !import {
+        if !import && !silent {
             let (member, up) = (name.clone(), parent.name.clone());
             if dice.one_in(3) {
                 let id = ProposalId::from_u128(w.id());
@@ -252,7 +288,12 @@ mod tests {
                     });
                 }
                 let parent = up;
-                answer(w, by_a, Asked::Proposal { id, member, parent });
+                let asked = Asked::Proposal { id, member, parent };
+                // The other one used the operation of the holder too. That spares nobody.
+                if by_a && dice.one_in(3) {
+                    answer(w, false, asked.clone());
+                }
+                answer(w, by_a, asked);
             } else {
                 let asked = Asked::Member {
                     member,
@@ -286,7 +327,7 @@ mod tests {
                 }),
                 admitted_at: Some(admitted_at),
                 bound: Some(life != Life::Admitted),
-                retired: false,
+                retired,
             });
         }
         if life == Life::Admitted {
@@ -487,6 +528,13 @@ mod tests {
         let ends = (binds && (leased || there || i.ends)) || waits;
         let key = format!("work {} {} in {swarm}", i.kind, i.id);
         w.mark(&key, ends);
+        let replay_key = format!("key-{}", i.id.as_u128());
+        // Something may be there when anybody but the holder says that it began, and when
+        // the holder had it at all.
+        if ends && binds && (leased || state != IntentState::Pending) {
+            let who = if let LastLease::By(d) = lease { d } else { A };
+            w.removes.insert(replay_key.clone(), who);
+        }
         let depends_on: Vec<IntentId> = on.iter().map(|(id, _)| *id).collect();
         w.found.work.insert(
             i.id,
@@ -511,7 +559,7 @@ mod tests {
             pin: None,
             member,
             generation: Some(generation),
-            replay_key: ReplayKey::parse(&format!("key-{}", i.id.as_u128())).ok(),
+            replay_key: ReplayKey::parse(&replay_key).ok(),
             binding_kind: Some(BindingKind::paseo()),
             session: None,
             depends_on: Some(depends_on),
@@ -565,7 +613,7 @@ mod tests {
             let member = Some((of.name.clone(), of.generation));
             let i = match kind {
                 // A plan creates members of the policy.
-                IntentKind::Create if !of.policy => continue,
+                IntentKind::Create if !of.policy || of.life != Life::Active => continue,
                 IntentKind::Reset | IntentKind::Rebind if of.life != Life::Active => continue,
                 IntentKind::Workspace | IntentKind::Publish => Work {
                     kind,
@@ -593,9 +641,21 @@ mod tests {
         }
     }
 
-    /// The rows that the plan ends, with how often it names each.
-    fn ended(found: &Found<String>) -> BTreeMap<String, usize> {
-        let mut out: BTreeMap<String, usize> = BTreeMap::new();
+    /// What the plan does.
+    struct Done {
+        /// The rows that it ends, with how often it names each.
+        rows: BTreeMap<String, usize>,
+        /// The `replay_key` of each `cleanup`, and the driver that gets it.
+        removes: BTreeMap<String, DriverId>,
+        places: BTreeSet<SwarmId>,
+    }
+
+    fn ended(found: &Found<String>) -> Done {
+        let mut out = Done {
+            rows: BTreeMap::new(),
+            removes: BTreeMap::new(),
+            places: BTreeSet::new(),
+        };
         let forms = Forms(std::cell::Cell::new(1 << 100));
         let mut told = Leaked::default();
         let (plan, _) = plan(A, WallMs(1 << 40), found, &forms, &mut told).expect("a plan");
@@ -608,11 +668,19 @@ mod tests {
                 | Change::SettleIntent(k, _, _)
                 | Change::Terminate(k, _)
                 | Change::Reject(k) => k,
-                Change::Strand(_) | Change::IssueIntent(_) => continue,
+                Change::IssueIntent(i) => {
+                    assert_eq!(i.kind, IntentKind::Cleanup);
+                    let who = i.pin.expect("a driver").principal;
+                    let again = out.removes.insert(i.replay_key.to_string(), who);
+                    assert_eq!(again, None, "{} twice", i.replay_key);
+                    continue;
+                }
+                Change::Strand(_) => continue,
             };
-            let n = out.entry(key).or_default();
+            let n = out.rows.entry(key).or_default();
             *n = n.saturating_add(1);
         }
+        out.places.extend(told.placements);
         out
     }
 
@@ -622,7 +690,10 @@ mod tests {
         let mut seen: BTreeMap<(String, bool), usize> = BTreeMap::new();
         for seed in 1..=20_000 {
             let w = world(&mut Dice::new(seed));
-            let ended = ended(&w.found);
+            let done = ended(&w.found);
+            assert_eq!(done.removes, w.removes, "seed {seed}");
+            assert_eq!(done.places, w.places, "seed {seed}");
+            let ended = done.rows;
             let once: BTreeSet<String> = ended.keys().cloned().collect();
             let spared: Vec<_> = w.theirs.difference(&once).collect();
             let honest: Vec<_> = once.difference(&w.theirs).collect();
@@ -827,7 +898,7 @@ mod tests {
         Some(done)
     }
 
-    /// Gives each adopted member that an answer names its `create` back.
+    /// Gives each member that the policy adopted its `create` back.
     fn keep_creates(f: &mut Found<String>) {
         for s in &f.spawns {
             let Some(Asked::Member {
@@ -846,6 +917,7 @@ mod tests {
                     && m.state != Some(LineageState::Terminated)
             });
             if let Some(swarm) = live.and_then(|m| m.swarm)
+                && f.policies.get(&swarm).is_some_and(|p| p.contains(member))
                 && !f.creates.contains_key(intent)
             {
                 let of = (swarm, member.clone(), Some(*generation));
@@ -866,12 +938,38 @@ mod tests {
         }
     }
 
-    /// Every damaged value, and one missing row beside them. Three things are left out:
+    /// Leaves only the answer to the holder where both got the same approved proposal.
+    fn one_answer(f: &mut Found<String>) {
+        let proposal = |s: &SpawnRow| match &s.answer {
+            Some(Asked::Proposal { id, .. }) => Some(*id),
+            _ => None,
+        };
+        let is_a = |s: &SpawnRow| s.by == Some(PrincipalRef::Driver(A));
+        let of_a: BTreeSet<ProposalId> = f
+            .spawns
+            .iter()
+            .filter(|s| is_a(s))
+            .filter_map(proposal)
+            .collect();
+        let open: BTreeSet<ProposalId> = f
+            .proposals
+            .iter()
+            .filter(|p| p.state == Some(ProposalState::Pending))
+            .filter_map(|p| p.id)
+            .collect();
+        f.spawns.retain(|s| {
+            is_a(s) || proposal(s).is_none_or(|id| open.contains(&id) || !of_a.contains(&id))
+        });
+    }
+
+    /// Every damaged value, and one missing row beside them. Four things are left out:
     ///
     /// - the `create` of a generated member stays open when it or the member cannot be read;
     ///   the start closes it before anybody is offered it, see `verifier_leaked_two_damage.rs`;
     /// - a member of the policy without a row, when the answer that calls it spawned cannot be
     ///   read: if that counted, one damaged answer would end the mail of the whole policy;
+    /// - a member that both drivers asked for, when the answer to the holder cannot be read:
+    ///   for the same reason;
     /// - an adopted member without its row and without its `create`: no answer says then that
     ///   it was spawned in this Swarm. This is the one known limit, so a row is missing only
     ///   beside sound ones, and retention took no `create` of a member that runs here.
@@ -884,6 +982,7 @@ mod tests {
             let mut w = world(&mut dice);
             keep_creates(&mut w.found);
             forget_names(&mut w.found);
+            one_answer(&mut w.found);
             let of_a_member = |k: &String| {
                 k.starts_with("work create")
                     && w.found
@@ -903,7 +1002,8 @@ mod tests {
                 let Some((what, gone)) = damage(&mut dice, &mut w.found) else {
                     continue;
                 };
-                let missing = what.starts_with("no ");
+                // Without a readable policy more ends, never less.
+                let missing = what.starts_with("no ") && !what.starts_with("no policy");
                 if missing && n > 1 {
                     w.found = before;
                     continue;
@@ -912,7 +1012,7 @@ mod tests {
                     w.theirs.remove(&gone);
                 }
                 done = done.saturating_add(1);
-                let ended = ended(&w.found);
+                let ended = ended(&w.found).rows;
                 for key in w.theirs.iter().filter(|k| !ended.contains_key(*k)) {
                     let kind = key.split(' ').next().unwrap_or_default();
                     let e = spared
@@ -927,5 +1027,203 @@ mod tests {
         }
         assert!(done > 50_000, "{done}");
         assert!(spared.is_empty(), "{done} damages: {spared:#?}");
+    }
+
+    /// Two drivers got the same approved proposal. That spares its member only while the
+    /// principal of the other answer can be read as somebody else than the holder.
+    #[test]
+    fn an_answer_to_nobody_can_be_the_holders() {
+        let swarm = SwarmId::from_u128(1);
+        let name = |text: &str| MemberId::parse(text).expect("a name");
+        let (kid, lead) = (name("kid"), name("lead"));
+        let id = ProposalId::from_u128(9);
+        for (by, ends) in [
+            (Some(PrincipalRef::Driver(B)), false),
+            (Some(PrincipalRef::Driver(A)), true),
+            (Some(PrincipalRef::Driver(DriverId::from_u128(8))), true),
+            (None, true),
+        ] {
+            let mut f: Found<String> = Found {
+                principals: [PrincipalRef::Driver(A), PrincipalRef::Driver(B)].into(),
+                ..Found::default()
+            };
+            f.policies.insert(swarm, [lead.clone()].into());
+            f.members.push(MemberRow {
+                key: "kid".to_owned(),
+                swarm: Some(swarm),
+                member: Some(kid.clone()),
+                generation: Some(1),
+                parent: Some(lead.clone()),
+                state: Some(LineageState::Admitted),
+                admitted_at: Some(WallMs(5)),
+                bound: Some(false),
+                retired: false,
+            });
+            f.proposals.push(ProposalRow {
+                key: "approved".to_owned(),
+                id: Some(id),
+                swarm: Some(swarm),
+                member: Some(kid.clone()),
+                parent: Some(lead.clone()),
+                state: Some(ProposalState::Approved),
+                decided_at: Some(WallMs(5)),
+            });
+            for by in [Some(PrincipalRef::Driver(B)), by] {
+                let answer = Some(Asked::Proposal {
+                    id,
+                    member: kid.clone(),
+                    parent: lead.clone(),
+                });
+                f.spawns.push(SpawnRow { by, answer });
+            }
+            assert_eq!(ended(&f).rows.contains_key("kid"), ends, "{by:?}");
+        }
+    }
+
+    /// A Swarm with `lead` in its policy, and a session of `kid` and a message from it at
+    /// driver B. What `kid` is depends on what each case adds.
+    fn of_kid() -> Found<String> {
+        let swarm = SwarmId::from_u128(1);
+        let name = |text: &str| MemberId::parse(text).expect("a name");
+        let mut f: Found<String> = Found {
+            principals: [PrincipalRef::Driver(A), PrincipalRef::Driver(B)].into(),
+            ..Found::default()
+        };
+        f.authority.insert(swarm, Authority::Kernel);
+        f.policies.insert(swarm, [name("lead")].into());
+        f.sessions.push(SessionRow {
+            key: "session".to_owned(),
+            id: Some(SessionId::from_u128(1)),
+            swarm: Some(swarm),
+            member: Some(name("kid")),
+            epoch: Some(Epoch::FIRST),
+            owner: Some(SessionOwner::Driver(B)),
+            current: true,
+        });
+        f.deliveries.push(DeliveryRow {
+            key: "message".to_owned(),
+            id: Some(DeliveryId::from_u128(1)),
+            swarm: Some(swarm),
+            from: Some(name("kid")),
+            recipient: Some(name("lead")),
+            state: Some(DeliveryState::Queued),
+            outcome_unknown: Some(false),
+            stranded: Some(false),
+            sender: Some(Vouched::Driver(B)),
+        });
+        f
+    }
+
+    /// The answer to `by` that `parent` got the member `name`.
+    fn told(by: DriverId, name: &str, parent: &str) -> SpawnRow {
+        SpawnRow {
+            by: Some(PrincipalRef::Driver(by)),
+            answer: Some(Asked::Member {
+                member: MemberId::parse(name).expect("a name"),
+                parent: MemberId::parse(parent).expect("a name"),
+                generation: 1,
+                admitted_at: WallMs(5),
+                intent: IntentId::from_u128(5),
+            }),
+        }
+    }
+
+    fn live(name: &str, parent: &str, started: bool) -> MemberRow<String> {
+        MemberRow {
+            key: name.to_owned(),
+            swarm: Some(SwarmId::from_u128(1)),
+            member: MemberId::parse(name).ok(),
+            generation: Some(1),
+            parent: MemberId::parse(parent).ok(),
+            state: Some(if started {
+                LineageState::Active
+            } else {
+                LineageState::Admitted
+            }),
+            admitted_at: Some(WallMs(5)),
+            bound: Some(started),
+            retired: false,
+        }
+    }
+
+    /// Whether the session and the message of `kid` end.
+    fn both(f: &Found<String>) -> [bool; 2] {
+        let rows = ended(f).rows;
+        ["session", "message"].map(|key| rows.contains_key(key))
+    }
+
+    #[test]
+    fn a_member_without_a_row_is_judged_by_all_answers_and_the_policy() {
+        let unread = || SpawnRow {
+            by: Some(PrincipalRef::Driver(B)),
+            answer: None,
+        };
+        for (answers, policy, ends) in [
+            // Driver B asked for it, below a member of the policy.
+            (vec![told(B, "kid", "lead")], true, false),
+            (vec![told(A, "kid", "lead")], true, true),
+            (
+                vec![told(B, "kid", "lead"), told(A, "kid", "lead")],
+                true,
+                true,
+            ),
+            // One that cannot be read can name it too.
+            (vec![told(B, "kid", "lead"), unread()], true, true),
+            (
+                vec![told(B, "kid", "mid"), told(B, "mid", "lead")],
+                true,
+                false,
+            ),
+            (
+                vec![told(B, "kid", "mid"), told(A, "mid", "lead")],
+                true,
+                true,
+            ),
+            // Nobody can say whether lead or kid is of the policy.
+            (vec![told(B, "kid", "lead")], false, true),
+            (vec![], false, true),
+        ] {
+            let mut f = of_kid();
+            f.spawns = answers;
+            if !policy {
+                f.policies.clear();
+            }
+            assert_eq!(both(&f), [ends; 2], "{policy} {:?}", f.spawns);
+        }
+        // The policy had it once: its mail stays. Its session has no reason to be there.
+        assert_eq!(both(&of_kid()), [true, true]);
+        let mut f = of_kid();
+        f.sessions.clear();
+        assert_eq!(both(&f), [false, false]);
+    }
+
+    #[test]
+    fn a_live_member_below_one_without_a_row_counts() {
+        for there in [true, false] {
+            let mut f = of_kid();
+            f.members.push(live("kid", "mid", true));
+            if there {
+                f.members.push(live("mid", "lead", true));
+            }
+            f.spawns = vec![told(B, "kid", "mid"), told(B, "mid", "lead")];
+            assert_eq!(both(&f)[0], !there);
+        }
+    }
+
+    /// A session is not that of a generation that readably never started.
+    #[test]
+    fn a_generation_that_never_started_has_no_session() {
+        for (bound, ends) in [(Some(false), false), (None, true), (Some(true), true)] {
+            let mut f = of_kid();
+            let kid = MemberId::parse("kid").expect("a name");
+            let policy = f.policies.values_mut().next().expect("a policy");
+            policy.insert(kid);
+            let mut row = live("kid", "lead", false);
+            row.bound = bound;
+            row.state = row.state.filter(|_| bound.is_some());
+            f.members.push(row);
+            f.spawns = vec![told(A, "kid", "lead")];
+            assert_eq!(both(&f), [ends, true], "{bound:?}");
+        }
     }
 }

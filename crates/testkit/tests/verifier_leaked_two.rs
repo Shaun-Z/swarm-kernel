@@ -1093,6 +1093,35 @@ mod tests {
         assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
+    /// A switch to `kernel` retired `kid`. An earlier one may have brought it, of which nothing
+    /// is kept: without an answer that names it, its mail stays. An answer to `driver_a` ends
+    /// it all the same, and so does any other end without an answer.
+    #[test]
+    fn a_retired_member_that_nobody_asked_for_keeps_its_mail() {
+        for (by_a, answered, reason, ends) in [
+            (false, false, "switch_retired", false),
+            (false, false, "stop_all", true),
+            (false, true, "switch_retired", false),
+            (true, true, "switch_retired", true),
+        ] {
+            let mut h = harness::<SqliteStore>();
+            let mut a = Driver::attached(&mut h, "driver_a", 1);
+            let mut b = Driver::attached(&mut h, "driver_b", 2);
+            let sent = stopped(&mut h, &mut b, by_a.then_some(&mut a));
+            let file = h.service.store().dir().expect("dir").join("ledger.sqlite3");
+            let db = rusqlite::Connection::open(file).expect("open");
+            let sql = "UPDATE lineage SET terminated_reason = ?1";
+            assert_eq!(db.execute(sql, [reason]), Ok(2));
+            if !answered {
+                let sql = "DELETE FROM operations WHERE method = 'member.spawn'";
+                assert_eq!(db.execute(sql, []), Ok(2));
+            }
+            rotate(&mut h, "driver_a");
+            let gone = sent.map(|id| withdrawn(&h, &id));
+            assert_eq!(gone, [ends; 2], "{by_a} {answered} {reason}");
+        }
+    }
+
     /// Mail of a member that `driver_a` asked for and that ended long ago is still in an inbox,
     /// and its sender or its Swarm cannot be read. Nobody can say that it is not from that
     /// member, so it leaves the inbox: a repair brings it back to nobody.

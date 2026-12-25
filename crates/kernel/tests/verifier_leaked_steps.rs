@@ -720,6 +720,12 @@ mod tests {
         let rebind = json!([{"member_id": "bob", "replay_key": "rk-bob",
             "expected_session": w.session_of("bob")}]);
         w.place_is("HOLDER-place", &rebind);
+        let file = w.h.service.store().dir().unwrap().join("ledger.sqlite3");
+        let sql = "SELECT placed_by FROM swarm_authority";
+        let by = rusqlite::Connection::open(file)
+            .unwrap()
+            .query_row(sql, [], |r| r.get::<_, String>(0));
+        assert_eq!(by.unwrap(), "operator");
         grace(&mut w);
         w.rotate();
         assert_eq!(last(&w, "create", "grace"), "pending");
@@ -727,6 +733,46 @@ mod tests {
         assert!(!w.suspended().contains("bob"));
         let open = w.open_work("cleanup");
         assert!(open.iter().all(|(_, m)| m != "bob"), "{open:?}");
+    }
+
+    /// The place of the work or who set it cannot be read as a whole. A repair could show the
+    /// place of the holder, so the work ends.
+    #[test]
+    fn work_whose_place_cannot_be_read_ends() {
+        for (set, state) in [
+            "placement_project = NULL",
+            "placement_workspace = NULL",
+            "placement = 'x'",
+            "placed_by = NULL",
+            "placed_by = ''",
+            "placed_by = 'operator '",
+            "placement_project = NULL, placement_workspace = NULL",
+        ]
+        .map(|set| (set, "cancelled"))
+        .into_iter()
+        .chain([
+            // The whole form of a created Swarm, whose place only an operator sets.
+            (
+                "placement_project = NULL, placement_workspace = NULL, placed_by = NULL,
+                 placement = 'x'",
+                "pending",
+            ),
+        ]) {
+            let mut w = World::new();
+            grace(&mut w);
+            let file = w.h.service.store().dir().unwrap().join("ledger.sqlite3");
+            let db = rusqlite::Connection::open(file).unwrap();
+            db.execute_batch("PRAGMA ignore_check_constraints = 1; PRAGMA foreign_keys = 0")
+                .unwrap();
+            let sql = |set: &str| {
+                format!("UPDATE intents SET {set} WHERE member_id = 'grace' AND kind = 'create'")
+            };
+            assert_eq!(db.execute(&sql(set), []), Ok(1), "{set}");
+            w.rotate();
+            let query = "SELECT state FROM intents WHERE member_id = 'grace' AND kind = 'create'";
+            let now: String = db.query_row(query, [], |r| r.get(0)).unwrap();
+            assert_eq!(now, state, "{set}");
+        }
     }
 
     /// Also when retention has removed the work that set the place.
