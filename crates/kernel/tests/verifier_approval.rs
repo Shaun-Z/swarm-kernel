@@ -246,7 +246,7 @@ mod tests {
                 Path::new("/receipt"),
                 300_000,
                 kernel,
-                at,
+                &|| at,
                 &mut |_, _| Ok(()),
             );
             assert_eq!(human.asked, done.is_ok(), "{done:?}");
@@ -637,6 +637,8 @@ mod tests {
         [("intent.resolve", "retry"), ("delivery.resolve", "requeue")];
 
     /// Somebody settles the intent or the delivery first: the approval was for another state.
+    /// An `abandon` of an intent is for every open one (SPEC §15.8): the call itself says that
+    /// this one is over, and the approval is used up as well.
     #[test]
     fn no_resolve_goes_past_a_state_that_changed() {
         for (method, again) in RESOLVES {
@@ -660,6 +662,10 @@ mod tests {
                     if !during {
                         done.unwrap_or_else(|e| panic!("{case}: {e}"));
                         settle(&mut w);
+                    }
+                    if (method, action) == ("intent.resolve", "abandon") {
+                        let e = w.call("operator", method, &p).unwrap_err();
+                        assert_eq!(e, "conflict intent_closed", "{case}");
                     }
                     w.refused(&case, method, &p);
                 }
@@ -865,6 +871,11 @@ mod tests {
                     assert_eq!(w.lose_intent("kid"), id);
                 } else {
                     w.lose_delivery(&id);
+                }
+                if (method, action) == ("intent.resolve", "abandon") {
+                    // Whatever the attempts did, it ends the intent (SPEC §15.8).
+                    w.done("operator", method, &old);
+                    continue;
                 }
                 w.refused(&case, method, &old);
                 let new = w.resolve(method, &id, action);
@@ -2091,5 +2102,179 @@ mod tests {
             assert!(at(first) < at("added"), "{first}");
         }
         w.done("operator", "policy.commit", &p);
+    }
+
+    // Second check of APPROVAL-SUMMARY (verifier-critical).
+
+    impl World {
+        /// A driver whose harness is not there takes the intent and gives it back, as the
+        /// Paseo driver does every 1 to 30 s.
+        fn give_back(&mut self, id: &str) {
+            let r = self.done("driver", "driver.intents", &json!({"swarm_id": SWARM}));
+            let all = r["intents"].as_array().unwrap();
+            let i = all.iter().find(|i| i["intent_id"] == id);
+            let i = i.unwrap_or_else(|| panic!("{r}"));
+            let p = json!({"intent_id": id, "lease_epoch": i["lease_epoch"],
+                "outcome": {"kind": "refused", "retryable": true, "reason": "down"}});
+            self.done("driver", "driver.intent_report", &p);
+        }
+
+        fn intent_of(&self, kind: &str) -> String {
+            self.one(&format!(
+                "SELECT intent_id FROM intents WHERE kind = '{kind}'"
+            ))
+        }
+
+        fn create_of(&mut self, name: &str) -> Value {
+            json!({"action": "create", "member_id": name, "replay_key": self.op(),
+                "launch_digest": digest("11"), "prompt_digest": digest("22"),
+                "binding_kind": "paseo"})
+        }
+    }
+
+    /// V1: SPEC §15.8, `abandon` takes every open intent. A driver that only does its work
+    /// must not end each approval of it.
+    #[test]
+    fn vc_no_driver_keeps_an_intent_from_being_abandoned() {
+        for kind in ["create", "archive"] {
+            let mut w = World::new();
+            if kind == "create" {
+                w.spawn("alice", "kid");
+            } else {
+                let p = w.commit(&["lead", "bob"]);
+                w.gated("policy.commit", &p).unwrap();
+            }
+            let id = w.intent_of(kind);
+            let mut refused = 0;
+            for _ in 0..10 {
+                let p = json!({"intent_id": id, "action": "abandon", "operation_id": w.op()});
+                w.approved("intent.resolve", &p);
+                w.give_back(&id);
+                match w.call("operator", "intent.resolve", &p) {
+                    Ok(_) => break,
+                    Err(e) => assert_eq!(e, REQUIRED),
+                }
+                refused += 1;
+            }
+            assert_eq!(refused, 0, "{kind}: approvals that ended without an effect");
+        }
+    }
+
+    /// V2: the human saw a member without a session. It has one when the call comes, and the
+    /// plan starts a second agent for it.
+    #[test]
+    fn vc_no_plan_starts_a_second_agent_for_an_adopted_member() {
+        for bound_before in [true, false] {
+            let mut w = World::new();
+            w.spawn("alice", "kid");
+            if bound_before {
+                w.bind("kid");
+            }
+            let mut p = w.commit(&KID);
+            p["plan"] = json!([w.create_of("kid")]);
+            let (_, done) = w.approve("policy.commit", &p, &mut |_| {});
+            if !bound_before {
+                w.bind("kid");
+            }
+            let r = done.and_then(|_| w.call("operator", "policy.commit", &p));
+            let leased = w.done("driver", "driver.intents", &json!({"swarm_id": SWARM}));
+            assert_eq!(leased["intents"], json!([]), "{bound_before}: {r:?}");
+        }
+    }
+
+    /// V3: what else the call ends is in the summary.
+    #[test]
+    fn vc_the_summary_names_the_work_that_ends_with_it() {
+        let mut w = World::new();
+        let mut p = w.commit(&["lead", "alice", "bob", "carol"]);
+        p["plan"] = json!([w.create_of("bob"), w.create_of("carol")]);
+        p["publication"] = json!({"publication_digest": digest("cc"), "replay_key": "rk-p"});
+        w.gated("policy.commit", &p).unwrap();
+        let id = w.intent_of("publish");
+        let p = json!({"intent_id": id, "action": "abandon", "operation_id": w.op()});
+        let publish = w.gated_text("intent.resolve", &p);
+        let ended = "SELECT count(*) FROM intents WHERE reason = 'dependency_failed'";
+        assert_eq!(w.one(ended), "2");
+
+        w.spawn("alice", "kid");
+        let p = json!({"swarm_id": SWARM, "member_id": "kid", "expected_session": null,
+            "operation_id": w.op()});
+        let open = w.gated_text("session.open", &p);
+        let ended = "SELECT state FROM intents WHERE member_id = 'kid' AND kind = 'create'";
+        assert_eq!(w.one(ended), "cancelled");
+        assert!(
+            publish.contains("bob") || publish.contains("2 "),
+            "{publish}"
+        );
+        assert!(open.contains("create"), "{open}");
+    }
+
+    impl World {
+        fn gated_text(&mut self, method: &str, p: &Value) -> String {
+            let seen = self.approved(method, p);
+            self.done("operator", method, p);
+            seen
+        }
+    }
+
+    /// V4: on a `native` Swarm a removal ends no session, so an agent that still runs has the
+    /// rights of its Role again with the commit that brings it back.
+    #[test]
+    fn vc_a_member_that_comes_back_with_a_session_is_shown_with_it() {
+        let session = |id: &str, name: &str| {
+            json!({"session_id": id, "member_id": name, "driver_id": DRV, "epoch": 1,
+                "binding": {"kind": "paseo", "agent_id": format!("agent-{name}")}})
+        };
+        let mut h = authority_harness::<SqliteStore>(&json!({
+            "clock": {"now_utc_ms": NOW},
+            "policy": policy(&ALL, &["codex"]),
+            "principals": {
+                "operator": {"kind": "operator", "id": OP, "scopes": [SWARM]},
+                "driver": {"kind": "driver", "id": DRV, "scopes": [SWARM], "operator": OP,
+                    "capabilities": ["ack", "lifecycle"]}},
+            "authority": {SWARM: {"authority": "native", "native_mode": "off",
+                "mode_revision": 2}},
+            "sessions": [session(LEAD, "lead"), session(ALICE, "alice")], "grants": []
+        }))
+        .unwrap();
+        let random = Arc::new(Seq(AtomicU8::new(1)));
+        let (op, at) = (OP.parse().unwrap(), h.clock.wall());
+        operator::set(h.service.store_mut(), &mut Typed, &*random, &op, at).unwrap();
+        let mut w = World {
+            h,
+            random,
+            n: 0,
+            columns: None,
+        };
+        let mut seen = String::new();
+        for members in [&["lead", "bob"][..], &ALL] {
+            let mut p = w.commit(members);
+            p.as_object_mut().unwrap().remove("plan");
+            seen = w.gated_text("policy.commit", &p);
+        }
+        assert!(w.session("alice").is_some());
+        assert!(seen.contains("coming back:    1"), "{seen}");
+        assert!(seen.contains(ALICE), "{seen}");
+    }
+
+    /// Passes: the use of an approval and the effect never come apart in the wrong direction.
+    #[test]
+    fn vc_a_failed_write_never_leaves_effect_and_approval() {
+        for (table, left) in [("policies", "0"), ("operator_grants", "1")] {
+            let mut w = World::new();
+            let p = w.commit(&["lead", "alice", "bob", "carol"]);
+            w.approved("policy.commit", &p);
+            let before = w.ledger();
+            let dir = w.h.service.store().temp_dir().unwrap();
+            let db = rusqlite::Connection::open(dir.join(swarm_kernel_store::DB_FILE)).unwrap();
+            db.execute_batch(&format!(
+                "CREATE TRIGGER t BEFORE UPDATE ON {table} BEGIN SELECT RAISE(ABORT, 'x'); END"
+            ))
+            .unwrap();
+            w.call("operator", "policy.commit", &p).unwrap_err();
+            assert_eq!((w.ledger(), w.grants().as_str()), (before, left), "{table}");
+            db.execute_batch("DROP TRIGGER t").unwrap();
+            assert_eq!(w.call("operator", "policy.commit", &p).is_ok(), left == "1");
+        }
     }
 }
