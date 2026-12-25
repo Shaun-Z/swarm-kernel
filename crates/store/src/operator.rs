@@ -52,20 +52,26 @@ pub(crate) fn reset_attempts(tx: &Connection) -> Result<(), StoreError> {
         .map(drop)
 }
 
-/// Deletes the passphrase and every grant of `principal` (rotation and revocation,
-/// inside their transaction).
-pub(crate) fn forget_operator(tx: &Connection, principal: &str) -> Result<(), StoreError> {
+/// Deletes the passphrase and every grant of `operator`, and every passphrase of nobody that
+/// could be of nobody else (rotation and revocation, inside their transaction). Not for a
+/// driver or an observer: a passphrase that bears its ID is an operator's with a damaged name.
+pub(crate) fn forget_operator(
+    tx: &Connection,
+    operator: &OperatorId,
+    at: WallMs,
+) -> Result<(), StoreError> {
+    let principal = operator.to_string();
     tx.execute(
         "DELETE FROM operator_passphrase NOT INDEXED WHERE principal_id = ?1",
-        [principal],
+        [&principal],
     )
     .map_err(|e| sql_err(&e))?;
     tx.execute(
         "DELETE FROM operator_grants NOT INDEXED WHERE principal_id = ?1",
-        [principal],
+        [&principal],
     )
-    .map_err(|e| sql_err(&e))
-    .map(drop)
+    .map_err(|e| sql_err(&e))?;
+    forget_nobodys(tx, operator, at)
 }
 
 /// SQL for a passphrase that is nobody's: only operators have one, and the ID says who is one
@@ -163,11 +169,7 @@ fn nobodys_and_holders(
 
 /// Deletes every passphrase that is nobody's when `operator` has just lost its own by a
 /// rotation or a revocation, unless it could be the one of another principal.
-pub(crate) fn forget_nobodys(
-    tx: &Connection,
-    operator: &OperatorId,
-    at: WallMs,
-) -> Result<(), StoreError> {
+fn forget_nobodys(tx: &Connection, operator: &OperatorId, at: WallMs) -> Result<(), StoreError> {
     let (nobodys, holders) = nobodys_and_holders(tx, operator)?;
     if !holders.is_empty() {
         return Ok(());

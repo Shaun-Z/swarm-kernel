@@ -498,6 +498,42 @@ mod tests {
         assert!(e.contains("the intent is over: done"), "{e}");
     }
 
+    /// The commit that adopts a member does not also stop or replace its agent. The next one
+    /// does (SPEC §14.8).
+    #[test]
+    fn an_adoption_neither_resets_nor_archives() {
+        const KID: &str = "sess_1123456789ABCDEFGHJKMNPQRS";
+        let session = |id: &str, member: &str| {
+            json!({"session_id": id, "member_id": member, "driver_id": DRV, "epoch": 1,
+                "binding": {"kind": "acme.chat", "handle": member}})
+        };
+        for action in ["reset", "archive"] {
+            let mut w = World::with(json!({
+                "sessions": [session(LEAD, "lead"), session(KID, "kid")],
+                "lineage": [{"member_id": "kid", "parent_member_id": "lead", "generation": 1,
+                    "state": "active", "depth": 1, "provider": "codex", "grants": [],
+                    "activated_epoch": 1}]}));
+            let mut entry = json!({"action": action, "member_id": "kid", "replay_key": "rk",
+                "expected_session": {"session_id": KID, "epoch": 1}});
+            if action == "reset" {
+                entry["launch_digest"] = json!(digest("11"));
+                entry["prompt_digest"] = json!(digest("22"));
+            }
+            let members = ["lead", "bob", "kid"];
+            for (n, plan, want) in [
+                (1, json!([entry]), Some("plan_invalid")),
+                (1, json!([]), None),
+                (2, json!([entry]), None),
+            ] {
+                let mut p = w.commit(&members, plan);
+                p["expected_revision"] = json!(n);
+                w.approve("policy.commit", &p).unwrap();
+                let told = w.call("operator", "policy.commit", &p).err();
+                assert_eq!(told.as_deref(), want, "{action} {n}");
+            }
+        }
+    }
+
     /// A member that the policy adopts may be running, or start before the call. Its plan
     /// cannot start a second agent for it (SPEC §14.8).
     #[test]

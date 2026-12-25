@@ -3432,9 +3432,8 @@ impl PrincipalStore for SqliteStore {
                     return Ok(None);
                 }
                 // A rotated operator must set its passphrase again (SPEC §12.4).
-                operator::forget_operator(tx, &principal(id))?;
                 if let PrincipalRef::Operator(op) = id {
-                    operator::forget_nobodys(tx, op, at)?;
+                    operator::forget_operator(tx, op, at)?;
                 }
                 let epoch: i64 = tx
                     .query_row(
@@ -3512,9 +3511,8 @@ impl PrincipalStore for SqliteStore {
                         [&text],
                     )
                     .map_err(|e| sql_err(&e))?;
-                    operator::forget_operator(tx, &text)?;
                     if let PrincipalRef::Operator(op) = target {
-                        operator::forget_nobodys(tx, op, at)?;
+                        operator::forget_operator(tx, op, at)?;
                     }
                     principal_audit(tx, "principal.revoked", target, at)?;
                 }

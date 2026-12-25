@@ -600,6 +600,34 @@ mod tests {
         }
     }
 
+    /// A passphrase whose name was damaged into the ID of a driver is still an operator's: no
+    /// change of the driver deletes it, but the one of the operator does (verifier #1019).
+    #[test]
+    fn a_driver_takes_no_passphrase_with_it() {
+        for change in ["rotate", "revoke"] {
+            // `OP` lost the name of its row. The check before a rotation refuses.
+            let home = operators(&[], &[DRV]);
+            let (done, _, err) = home.run(&["principal", change, "--id", DRV]);
+            assert_eq!(done, change == "revoke", "{err}");
+            assert_eq!(phrases(&home), [DRV], "{change}");
+            assert!(starts(&home).unwrap_err().contains(NOBODYS), "{change}");
+
+            // Beside an operator with a passphrase a kernel starts, and every change works.
+            let home = operators(&[], &[DRV, OP]);
+            starts(&home).unwrap();
+            let (done, _, err) = home.run(&["principal", change, "--id", DRV]);
+            assert!(done, "{change}: {err}");
+            assert_eq!(phrases(&home), [DRV, OP], "{change}");
+            let (done, _, err) = home.run(&["principal", change, "--id", OP]);
+            assert!(done, "{change}: {err}");
+            assert_eq!(phrases(&home), [""; 0], "{change}");
+            let told = "SELECT detail FROM audit
+                        WHERE kind = 'operator.passphrase.nobodys_deleted'";
+            let want = format!("rowid 1 stored principal_id {DRV} with {OP}");
+            assert_eq!(texts(&home, told), [want], "{change}");
+        }
+    }
+
     /// The row may be the one of another operator that has none: it stays, and the command
     /// says why and who that is. The way on that it names works.
     #[test]
