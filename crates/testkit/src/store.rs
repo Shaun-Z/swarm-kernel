@@ -3224,8 +3224,15 @@ fn end_leaked(t: &mut Tables, id: &PrincipalRef, at: WallMs) -> Leaked {
             }
         }
     }
+    let mut attachments = 0usize;
+    for ((_, driver), a) in &mut t.attachments {
+        if PrincipalRef::Driver(*driver) == *id {
+            a.worker_generation = 0;
+            attachments = attachments.saturating_add(1);
+        }
+    }
     let detail = format!(
-        "{} credentials {} unknown_issuer {}",
+        "{} credentials {} unknown_issuer {} attachments {attachments}",
         principal_name(id),
         out.issued,
         out.unknown_issuer

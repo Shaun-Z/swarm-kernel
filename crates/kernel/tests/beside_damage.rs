@@ -852,7 +852,10 @@ mod tests {
                     "1 more are ended because nobody can say who issued them",
                     "session.credential.issue",
                     "swarm.status",
+                    "new token LAST",
                     "member.terminate, scope remove",
+                    "member.reject",
+                    "session.open",
                     "credential list",
                 ] {
                     assert!(err.contains(words), "{words}: {err}");
@@ -880,6 +883,28 @@ mod tests {
                 assert_eq!(list(&home, &[]).len(), 0);
             };
             if run { serving(&home, work) } else { work() }
+        }
+    }
+
+    /// An observer leaves nothing behind that somebody could end.
+    #[test]
+    fn the_words_for_an_observer_name_nothing_to_end() {
+        let home = damaged("");
+        let (done, out, err) = home.run(&[
+            "principal",
+            "create",
+            "--kind",
+            "observer",
+            "--operator",
+            OP,
+        ]);
+        assert!(done, "{err}");
+        let id = json_of(&out)["principal_id"].as_str().unwrap().to_owned();
+        let (done, _, err) = home.run(&["principal", "rotate", "--leaked", "--id", &id]);
+        assert!(done, "{err}");
+        assert!(err.contains("nothing else to end"), "{err}");
+        for words in ["still there", "session.end", "member.", "LAST"] {
+            assert!(!err.contains(words), "{words}: {err}");
         }
     }
 

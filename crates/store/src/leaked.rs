@@ -81,6 +81,7 @@ fn state(r: &rusqlite::Row<'_>, at: usize) -> Option<CredentialState> {
 /// Ends every credential that `id` issued and that has not readably ended, and every one whose issuer
 /// nobody can name now. No damage keeps one alive: a repair must not bring back what the
 /// holder of a stolen token issued (the exception of SPEC §15.11 "ends no credential").
+/// A driver's stored worker generations go back to 0 in every Swarm.
 pub(crate) fn end_leaked(
     tx: &Connection,
     faults: &dyn FaultInjector,
@@ -190,8 +191,17 @@ pub(crate) fn end_leaked(
     if let PrincipalRef::Operator(_) = id {
         not_covered(tx, id, &stored, &others, &mut out)?;
     }
+    // The number only keeps an older worker with the same token out, and that token is dead.
+    // The holder may have attached with the largest one, which nobody could go above
+    // (SPEC §15.4). Leases and reports are held to `attach_epoch`, which stays.
+    let attachments = tx
+        .execute(
+            "UPDATE driver_attachments NOT INDEXED SET worker_generation = 0 WHERE driver = ?1",
+            [principal(id)],
+        )
+        .map_err(|e| sql_err(&e))?;
     let detail = format!(
-        "{} credentials {} unknown_issuer {}",
+        "{} credentials {} unknown_issuer {} attachments {attachments}",
         principal(id),
         out.issued,
         out.unknown_issuer

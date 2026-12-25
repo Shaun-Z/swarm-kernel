@@ -62,14 +62,6 @@ pub fn advice(id: &PrincipalRef, done: &Leaked) -> Vec<String> {
                 .to_owned(),
         );
     }
-    if done.issued.saturating_add(done.unknown_issuer) > 0 {
-        out.push(
-            "Their sessions go on, but need a new credential: a driver issues it with its new \
-             token, and for a pull-only session its operator does (session.credential.issue, \
-             approved)."
-                .to_owned(),
-        );
-    }
     if done.not_covered_count > 0 {
         let mut names: Vec<String> = done
             .not_covered
@@ -99,19 +91,43 @@ pub fn advice(id: &PrincipalRef, done: &Leaked) -> Vec<String> {
                 .to_owned(),
         );
     }
-    let (theirs, spawned) = match id {
-        PrincipalRef::Driver(_) => (
-            "bound",
-            " A generated member that it spawned (lineage.get) goes on too, and an honest driver \
-             gives it a credential: end it with member.terminate, scope remove.",
+    match id {
+        PrincipalRef::Driver(_) => out.push(
+            "Give the driver its new token LAST: it attaches by itself, starts the members and \
+             serves the sessions that the holder of the old token left. First, in every Swarm of \
+             this driver, its operator ends what you do not know: 1. generated members \
+             (lineage.get): member.terminate, scope remove; 2. proposals (member.proposals): \
+             member.reject; 3. sessions of other members (swarm.status): session.open, approved, \
+             replaces one at once."
+                .to_owned(),
         ),
-        _ => ("opened", ""),
-    };
-    out.push(format!(
-        "Any session that the holder of the old token {theirs} is still there. Look at swarm.status \
-         and end what you do not know.{spawned} SPEC 12.2 \"A leaked token\" says what else to look at. \
-         What is left: swarm-kernel credential list"
-    ));
+        PrincipalRef::Operator(_) => out.push(
+            "Any session that the holder of the old token opened is still there. Look at \
+             swarm.status and end what you do not know: session.end."
+                .to_owned(),
+        ),
+        // A session is no principal of the command.
+        PrincipalRef::Observer(_) | PrincipalRef::Session(_) => out.push(
+            "An observer issues no credentials, opens no sessions and spawns nobody: there is \
+             nothing else to end."
+                .to_owned(),
+        ),
+    }
+    if done.issued.saturating_add(done.unknown_issuer) > 0 {
+        out.push(
+            "Then the sessions whose credentials ended need new ones: a driver issues them with \
+             its new token, and for a pull-only session its operator does \
+             (session.credential.issue, approved)."
+                .to_owned(),
+        );
+    }
+    if matches!(id, PrincipalRef::Driver(_) | PrincipalRef::Operator(_)) {
+        out.push(
+            "SPEC 12.2 \"A leaked token\" says what else the holder can have done. What is left: \
+             swarm-kernel credential list"
+                .to_owned(),
+        );
+    }
     out
 }
 

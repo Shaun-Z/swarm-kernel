@@ -112,9 +112,11 @@ Do not revoke an operator to remove its passphrase. `principal revoke` leaves ev
 
 #### A leaked token
 
-1. Rotate the operator with `principal rotate`. The old token stops working at once.
+SPEC §12.2 "A leaked token" has all steps, in order, and what a thief leaves behind. For an operator:
+
+1. Rotate it with `principal rotate --leaked`. The old token stops working at once, and the credentials that it issued end.
 2. Set a passphrase again with `operator passphrase set`, if the operator had one.
-3. Rotate each driver and observer under that operator whose token may also have leaked. Rotating the operator does not rotate them.
+3. Do the same for each driver and observer under that operator whose token may also have leaked, and give a driver its new token last. Rotating the operator does not rotate them.
 4. If the passphrase may have been exposed too, apply the evidence rule above.
 
 #### Recovery and its threat

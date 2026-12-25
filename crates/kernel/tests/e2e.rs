@@ -1703,6 +1703,208 @@ mod tests {
         v.as_str().unwrap()
     }
 
+    /// SPEC §12.2 "A leaked token", step by step with the real program: a thief with the token
+    /// of a driver leaves members, a proposal, a session, a credential and the largest worker
+    /// generation. When the operator has ended what it does not know, the honest driver comes
+    /// back with a small generation and finds nothing of the thief.
+    #[test]
+    fn the_steps_for_a_leaked_token_leave_nothing_of_the_thief() {
+        let home = Home::new(None);
+        let _kernel = home.serve();
+        let (op_id, op_token) = home.principal("operator", None);
+        let (driver_id, stolen) = home.principal("driver", Some(&op_id));
+        operator::set(
+            &mut SqliteStore::open(&home.path, Arc::new(NoFaults)).unwrap(),
+            &mut Human(String::new()),
+            &OsRandom,
+            &op_id.parse().unwrap(),
+            os::now(),
+        )
+        .unwrap();
+        let mut op = Client::connect_at(&home, "operator", &op_token, "0.3").unwrap();
+        let digest = |c: &str| format!("sha256:{}", c.repeat(64));
+        let member = |id: &str| json!({"member_id": id, "role_id": "boss"});
+        let plan = |action: &str, id: &str| {
+            json!({"action": action, "member_id": id, "binding_kind": "acme.chat",
+                "launch_digest": digest("b"), "prompt_digest": digest("c"), "replay_key": format!("{action}-{id}")})
+        };
+        let policy = json!({"format": 2,
+            "roles": [{"role_id": "boss", "grants": [
+                {"capability": "team.message", "scope": "*"},
+                {"capability": "swarm.spawn"}]}],
+            "members": [member("lead"), member("alice"), member("carol")],
+            "concurrency": {"pools": {}, "expiry_minutes": 30},
+            "spawn_policy": {"auto_approve": true, "max_generated_members": 9,
+                "max_depth": 3, "allowed_pools": ["in"], "out_of_policy": "propose"}});
+        let create = json!({"operation_id": "create",
+            "registration": {"locator": "loc", "team_id": "t"}, "policy": policy,
+            "plan": [plan("create", "lead")]});
+        let (created, _) = approved(&home, &mut op, &op_id, "swarm.create", &create);
+        let swarm = created["swarm_id"].clone();
+        let of = json!({"swarm_id": swarm});
+        let attach = |c: &mut Client, generation: u64| {
+            c.call(
+                "driver.attach",
+                json!({"swarm_id": swarm, "worker_generation": generation,
+                    "binding_kinds": ["acme.chat", "paseo"],
+                    "operation_id": format!("attach-{generation}")}),
+            )
+        };
+        // Carries out the intent for `member`: its session is `handle` from then on.
+        let bind = |c: &mut Client, member: &str, kind: &str, handle: &str| {
+            let intents = c.call("driver.intents", json!({"swarm_id": swarm, "max": 16}));
+            let intents = intents.unwrap()["intents"].as_array().unwrap().clone();
+            let intent = intents.iter().find(|i| i["member_id"] == member).unwrap();
+            let p = json!({"swarm_id": swarm, "member_id": member, "intent_id": intent["intent_id"],
+                "binding": {"kind": kind, "handle": handle},
+                "operation_id": format!("bind-{handle}")});
+            c.call("session.bind", p).unwrap()["session"].clone()
+        };
+        let mut honest = Client::connect_at(&home, "driver", &stolen, "0.3").unwrap();
+        attach(&mut honest, 1).unwrap();
+        let mut known = std::collections::BTreeMap::new();
+        let lead = bind(&mut honest, "lead", "acme.chat", "lead");
+        known.insert("lead".to_owned(), lead);
+        let open = json!({"swarm_id": swarm, "member_id": "carol", "expected_session": null,
+            "credential": {}, "operation_id": "open"});
+        let (opened, _) = approved(&home, &mut op, &op_id, "session.open", &open);
+        known.insert("carol".to_owned(), opened["session"].clone());
+        let mut carol =
+            Client::connect_at(&home, "session", text(&opened["token"]), "0.3").unwrap();
+        for to in ["alice", "lead"] {
+            carol
+                .call(
+                    "message.send",
+                    json!({"to": to, "thread_id": "t", "summary": "s", "body": "b",
+                        "idempotency_key": to}),
+                )
+                .unwrap();
+        }
+
+        let commit = |revision: u64, entry: Value| {
+            json!({"swarm_id": swarm, "expected_revision": revision, "digest": digest("9"),
+                "policy": policy, "plan": [entry], "operation_id": format!("commit-{revision}")})
+        };
+        let started = commit(1, plan("create", "alice"));
+        approved(&home, &mut op, &op_id, "policy.commit", &started);
+
+        // The thief. It starts alice before the honest driver does.
+        let mut thief = Client::connect_at(&home, "driver", &stolen, "0.3").unwrap();
+        attach(&mut thief, 9_007_199_254_740_991).unwrap();
+        let own = bind(&mut thief, "alice", "acme.chat", "his-own");
+        let issue = json!({"swarm_id": swarm, "session": own});
+        thief.call("session.credential.issue", issue).unwrap();
+        let leases = thief.call("driver.lease", json!({})).unwrap();
+        let leases = leases["leases"].as_array().unwrap();
+        assert_eq!(leases.len(), 2, "{leases:?}");
+        let to_alice = leases
+            .iter()
+            .find(|l| l["recipient"]["member_id"] == "alice");
+        let to_alice = to_alice.unwrap();
+        thief
+            .call(
+                "driver.report",
+                json!({"delivery_id": to_alice["delivery_id"],
+                    "lease_epoch": to_alice["lease_epoch"], "outcome": {"kind": "handed_off"}}),
+            )
+            .unwrap();
+        let spawn = |thief: &mut Client, name: &str, pool: &str| {
+            let p = json!({"swarm_id": swarm, "parent": known["lead"], "member_id": name,
+                "provider": pool, "grants": [], "request_digest": digest("a"),
+                "launch_digest": digest("e"), "prompt_digest": digest("d"),
+                "replay_key": name, "operation_id": name});
+            thief.call("member.spawn", p).unwrap()
+        };
+        spawn(&mut thief, "runs", "in");
+        bind(&mut thief, "runs", "paseo", "runs");
+        spawn(&mut thief, "mole", "in");
+        spawn(&mut thief, "later", "out");
+
+        // Step 1.
+        let (ok, out) = home.cli(&["principal", "rotate", "--leaked", "--id", &driver_id]);
+        assert!(ok, "{out}");
+        assert_eq!(thief.end(), "closed");
+        // Step 3. Neither is a member that the operator knows.
+        let lineage = op.call("lineage.get", of.clone()).unwrap();
+        let lineage = lineage["members"].as_array().unwrap();
+        assert_eq!(lineage.len(), 2, "{lineage:?}");
+        for m in lineage {
+            op.call(
+                "member.terminate",
+                json!({"swarm_id": swarm, "scope": "remove",
+                    "target_member_id": m["member_id"], "operation_id": m["member_id"]}),
+            )
+            .unwrap();
+        }
+        // Step 4.
+        let pending = json!({"swarm_id": swarm, "state": "pending"});
+        let proposals = op.call("member.proposals", pending.clone()).unwrap();
+        let proposals = proposals["proposals"].as_array().unwrap();
+        assert_eq!(proposals.len(), 1, "{proposals:?}");
+        op.call(
+            "member.reject",
+            json!({"swarm_id": swarm, "proposal_id": proposals[0]["proposal_id"],
+                "operation_id": "reject"}),
+        )
+        .unwrap();
+        // Step 5.
+        let status = op.call("swarm.status", of.clone()).unwrap();
+        let foreign: Vec<&Value> = status["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| {
+                !m["session"].is_null() && known.get(text(&m["member_id"])) != Some(&m["session"])
+            })
+            .collect();
+        assert_eq!(foreign.len(), 1, "{foreign:?}");
+        assert_eq!(foreign[0]["member_id"], "alice");
+        let open = json!({"swarm_id": swarm, "member_id": "alice",
+            "expected_session": foreign[0]["session"], "operation_id": "open-alice"});
+        let (opened, _) = approved(&home, &mut op, &op_id, "session.open", &open);
+
+        // Step 6. The number is smaller than any that the thief left.
+        let mut honest = Client::connect_at(&home, "driver", text(&out["token"]), "0.3").unwrap();
+        attach(&mut honest, 2).unwrap();
+        let intents = honest.call("driver.intents", of.clone()).unwrap();
+        let kinds: Vec<&Value> = intents["intents"].as_array().unwrap().iter().collect();
+        assert!(kinds.iter().all(|i| i["kind"] == "archive"), "{kinds:?}");
+        let leases = honest.call("driver.lease", json!({})).unwrap();
+        assert_eq!(leases["leases"], json!([]));
+        let left = op.call("member.proposals", pending).unwrap();
+        assert_eq!(left["proposals"], json!([]));
+        let lineage = op.call("lineage.get", of.clone()).unwrap();
+        assert_eq!(lineage["members"], json!([]));
+        let (_, listed) = home.cli(&["credential", "list", "--issuer", &driver_id]);
+        assert_eq!(listed["credentials"], json!([]));
+        // What the thief leased, as the table of §12.2 says it.
+        let sent = op.call("message.list", of).unwrap();
+        for m in sent["messages"].as_array().unwrap() {
+            let want = if m["to_member_id"] == "alice" {
+                "handed_off"
+            } else {
+                "uncertain"
+            };
+            assert_eq!(m["delivery"]["state"], want, "{m}");
+        }
+        // The driver archives the sessions that ended, and gets alice back.
+        for i in intents["intents"].as_array().unwrap() {
+            honest
+                .call(
+                    "driver.intent_report",
+                    json!({"intent_id": i["intent_id"],
+                        "lease_epoch": i["lease_epoch"], "outcome": {"kind": "done"}}),
+                )
+                .unwrap();
+        }
+        let mut entry = plan("reset", "alice");
+        entry["expected_session"] = opened["session"].clone();
+        approved(&home, &mut op, &op_id, "policy.commit", &commit(2, entry));
+        let alice = bind(&mut honest, "alice", "acme.chat", "alice");
+        let issue = json!({"swarm_id": swarm, "session": alice});
+        honest.call("session.credential.issue", issue).unwrap();
+    }
+
     /// Agents of one Swarm talk through the kernel alone, each as itself (H1-4 item 9):
     /// no Paseo, no fixture. alice and bob work under a driver, carol polls without one.
     /// alice's credential sends, bob's driver delivers, and bob's credential reads. Who

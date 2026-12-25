@@ -5,7 +5,7 @@
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
+    use serde_json::{Value, json};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU8, Ordering};
     use swarm_kernel_core::credential::{
@@ -198,7 +198,7 @@ mod tests {
             [
                 format!("principal.rotated {DRV_A}"),
                 "credential.ended expired 1 revoked 2".to_owned(),
-                format!("principal.leaked {DRV_A} credentials 2 unknown_issuer 0"),
+                format!("principal.leaked {DRV_A} credentials 2 unknown_issuer 0 attachments 0"),
             ]
         );
         // Again, after a rotation without the flag and new credentials: D3.
@@ -233,6 +233,102 @@ mod tests {
     #[test]
     fn a_leaked_token_ends_what_its_principal_issued() {
         both!(ends_what_it_issued);
+    }
+
+    /// The answer to `who`, whose token has the epoch that is stored now.
+    fn call<S: FixtureStore>(h: &mut Harness<S>, name: &str, method: &str, p: &Value) -> Value {
+        let mut c = h.caller(name).expect("caller").on(ConnectionId(1));
+        let id = who(if name == "driver_a" { DRV_A } else { DRV_B });
+        let stored = h.service.store().principal(&id).expect("read");
+        c.credential_epoch = Some(stored.expect("row").epoch);
+        let r = h.call_at(&c, Version::V0_3, method, p);
+        serde_json::from_slice(&r.raw).expect("answer")
+    }
+
+    fn attach<S: FixtureStore>(h: &mut Harness<S>, name: &str, generation: u64) -> Value {
+        static N: AtomicU8 = AtomicU8::new(0);
+        let op = format!("attach-{}", N.fetch_add(1, Ordering::Relaxed));
+        let p = json!({"swarm_id": SWARM, "worker_generation": generation,
+            "binding_kinds": ["paseo"], "operation_id": op});
+        call(h, name, "driver.attach", &p)
+    }
+
+    fn attachment<S: FixtureStore>(h: &Harness<S>, driver: &str) -> (u64, u64) {
+        let driver = driver.parse().expect("driver");
+        let a = h.service.store().attachment(&swarm(), &driver);
+        let a = a.expect("read").expect("row");
+        (a.attach_epoch, a.worker_generation)
+    }
+
+    const LARGEST: u64 = 9_007_199_254_740_991;
+
+    /// The holder of a stolen token attached with the largest worker generation. A rotation
+    /// alone leaves the honest driver out; `--leaked` lets it in with any number, and touches
+    /// neither another driver nor the attach epoch that leases are held to.
+    fn lets_the_honest_driver_in<S: FixtureStore>() {
+        let mut h = issued::<S>();
+        for (name, generation) in [("driver_a", LARGEST), ("driver_b", 5)] {
+            let r = attach(&mut h, name, generation);
+            assert!(r.get("error").is_none(), "{r}");
+        }
+        let plain = h
+            .service
+            .store_mut()
+            .rotate_principal(&who(DRV_A), [8; 32], WallMs(NOW + 1));
+        plain.expect("rotate").expect("stored");
+        assert_eq!(attachment(&h, DRV_A), (1, LARGEST));
+        for generation in [0, 2, LARGEST - 1] {
+            let r = attach(&mut h, "driver_a", generation);
+            assert_eq!(r["error"]["data"]["reason"], "stale_worker", "{r}");
+        }
+
+        leaked(&mut h, DRV_A);
+        assert_eq!(attachment(&h, DRV_A), (1, 0));
+        assert_eq!(attachment(&h, DRV_B), (1, 5));
+        let record = h.service.store().authority(&swarm());
+        let record = record.expect("read").expect("row");
+        assert_eq!(record.worker_generation, LARGEST);
+        let last = audit(&h).pop().expect("audit");
+        assert!(last.ends_with(" attachments 1"), "{last}");
+
+        let r = attach(&mut h, "driver_a", 2);
+        assert!(r.get("error").is_none(), "{r}");
+        assert_eq!(attachment(&h, DRV_A), (2, 2));
+        // From here on the rule holds as before, and for the other driver it always did.
+        for (name, generation) in [("driver_a", 1), ("driver_b", 4)] {
+            let r = attach(&mut h, name, generation);
+            assert_eq!(r["error"]["data"]["reason"], "stale_worker", "{r}");
+        }
+        // The rotation of its operator is not one of the driver.
+        leaked(&mut h, OP);
+        assert_eq!(attachment(&h, DRV_A), (2, 2));
+    }
+
+    #[test]
+    fn a_leaked_token_locks_no_honest_driver_out() {
+        both!(lets_the_honest_driver_in);
+    }
+
+    /// In every Swarm, also in one whose other values cannot be read.
+    #[test]
+    fn the_worker_generation_goes_back_in_every_swarm() {
+        let mut h = issued::<SqliteStore>();
+        sql(
+            &h,
+            &format!(
+                "INSERT INTO driver_attachments
+                    (swarm_id, driver, attach_epoch, worker_generation, kinds)
+                 VALUES ('{SWARM}', '{DRV_A}', 3, {LARGEST}, 'paseo'),
+                    ('{OTHER}', '{DRV_A}', 4, 9, '{PASTED}, x'),
+                    ('{OTHER}', '{DRV_B}', 5, 7, 'paseo')"
+            ),
+        );
+        leaked(&mut h, DRV_A);
+        let all = "SELECT group_concat(attach_epoch || ':' || worker_generation, ' ')
+            FROM (SELECT * FROM driver_attachments ORDER BY attach_epoch)";
+        assert_eq!(cell(&h, all), "3:0 4:0 5:7");
+        let last = audit(&h).pop().expect("audit");
+        assert!(last.ends_with(" attachments 2"), "{last}");
     }
 
     fn refuses_who_is_gone<S: FixtureStore>() {

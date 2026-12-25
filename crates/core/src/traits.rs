@@ -1209,6 +1209,7 @@ pub trait PrincipalStore {
     ) -> Result<Option<u64>, StoreError>;
     /// [`Self::rotate_principal`] for a principal whose token was stolen, and in the same
     /// transaction the end of every credential that it issued (SPEC §12.2 "A leaked token").
+    /// The `worker_generation` in each of a driver's attachment records goes back to 0.
     fn rotate_leaked(
         &mut self,
         id: &PrincipalRef,
