@@ -2542,6 +2542,19 @@ mod tests {
             assert_eq!(store.take_start_notes(), [row_note("passphrase")], "{of}");
             std::fs::remove_dir_all(dir).unwrap();
         }
+        // An operator whose own row is damaged does not log in, and its passphrase stays its
+        // own: the damage stops no other operator, who has none.
+        let damaged = principals.clone()
+            + &passphrase(&mine)
+            + "PRAGMA ignore_check_constraints = ON;"
+            + &format!("UPDATE principals SET kind = 'x' WHERE principal_id = '{A}';")
+            + "INSERT INTO principals (principal_id, kind, epoch, token_hash, revoked)
+               VALUES ('op_4123456789ABCDEFGHJKMNPQRS', 'operator', 1, randomblob(32), 0)";
+        let dir = ledger_at("phrase-kind", version, &damaged);
+        let store = serve(&dir).unwrap();
+        let other = "op_4123456789ABCDEFGHJKMNPQRS".parse().unwrap();
+        assert_eq!(store.has_passphrase(&other), Ok(false));
+        std::fs::remove_dir_all(dir).unwrap();
         let dir = ledger_at("phrase-none", version, &principals);
         assert_eq!(has(&serve(&dir).unwrap()), Ok(false));
         std::fs::remove_dir_all(dir).unwrap();
