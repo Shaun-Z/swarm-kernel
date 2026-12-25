@@ -1311,7 +1311,7 @@ Interfaces reserved now (under `R1`–`R4`) so `v1` does not become multi-device
 - **Affected Asset(s)**: Availability of the IPC connection; operation semantics
   and dedupe.
 - **Description**: `swarm.list`, `lineage.get`, `member.proposals`,
-  `intent.list` and `shadow.windows` never compared their result with
+  `intent.list` and `paseo.shadow.windows` never compared their result with
   `max_frame`; `transport/src/unix.rs` closes the connection for an oversized
   response. A committed `member.terminate` or `policy.commit` with a plan can
   exceed the frame when `max_frame` is below about 66 KB. A client that reads
@@ -1844,7 +1844,7 @@ Interfaces reserved now (under `R1`–`R4`) so `v1` does not become multi-device
   `per_provider`/`allowed_providers`, closed `paseo` binding/`agent_id`,
   mandatory orchestrator, core `paseo.read`/guide purposes, driver `consumed`
   capability/outcome, core `publish`/`workspace`/`rebind` intents,
-  `{project_ref, workspace_ref}` core placement, `swarm.register` core method);
+  `{project_ref, workspace_ref}` core placement, the old core method `swarm.register`);
   old vectors are retired, not kept as an alternative mode; R2 adds that
   grants migrated from a 0.3 ledger never authorize a 0.4 operation, the
   populated-ledger refusal happens before WAL/schema/discovery writes, an
