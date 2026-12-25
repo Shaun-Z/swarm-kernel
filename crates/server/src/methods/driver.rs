@@ -78,7 +78,7 @@ pub(crate) struct StatusView {
 struct SwarmView {
     members: Members,
     /// Every current session, including a terminated lineage member's that still
-    /// occupies its pool until archived; only owned ones are lease targets.
+    /// occupies its pool until archived; only owned ones in force are lease targets.
     sessions: Vec<SessionRecord>,
     live: Live,
     /// `queued` and `dispatching` deliveries in local admission order.
@@ -135,10 +135,11 @@ impl SwarmView {
         out
     }
 
+    /// The session that a lease for `member` goes to.
     fn session_of(&self, member: &MemberId) -> Option<&SessionRecord> {
         self.sessions
             .iter()
-            .find(|s| s.member == *member && self.members.owns(s))
+            .find(|s| s.member == *member && s.in_force() && self.members.owns(s))
     }
 
     fn pool_of(&self, s: &SessionRecord) -> Option<swarm_kernel_core::ids::PoolId> {
@@ -311,7 +312,7 @@ impl<S: Store> Service<S> {
                     let before = left_out.len();
                     let mut kept = Vec::with_capacity(leases.len());
                     for l in leases {
-                        if self.all_current(&l.relied)? {
+                        if self.all_in_force(&l.relied)? {
                             kept.push(l);
                         } else {
                             left_out.push(l.record);

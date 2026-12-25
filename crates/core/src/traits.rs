@@ -720,6 +720,16 @@ pub struct SessionRecord {
     pub ended: Option<SessionEnded>,
 }
 
+impl SessionRecord {
+    /// Whether this session, while it is its member's current one, gives the member power
+    /// and gets its messages. The one place that decides it: whoever asks whether a member
+    /// may act or receive asks this, and whoever only asks which session a member has
+    /// (binding, ending, occupancy, status) does not.
+    pub fn in_force(&self) -> bool {
+        self.ended.is_none()
+    }
+}
+
 /// When and why a session ended (SPEC §15.4).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SessionEnded {

@@ -991,7 +991,7 @@ fn check_fence(
 ) -> Result<(), StoreError> {
     check_principal(tx, fence)?;
     for s in relied {
-        if !credential::session_current_in(tx, &s.swarm, &s.session_id, s.epoch)? {
+        if !credential::session_in_force_in(tx, &s.swarm, &s.session_id, s.epoch)? {
             return Err(StoreError::NotLive);
         }
     }

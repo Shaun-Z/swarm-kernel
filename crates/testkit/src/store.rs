@@ -3043,12 +3043,12 @@ fn page_after<T: Clone>(
 
 // ---------------------------------------------------------------- credentials
 
-/// As `SqliteStore`: the member's latest session, at `epoch`, not ended.
+/// As `SqliteStore`: the member's latest session, at `epoch`, in force.
 fn session_current_t(t: &Tables, swarm: &SwarmId, session: &SessionId, epoch: Epoch) -> bool {
     t.sessions.get(session).is_some_and(|s| {
         s.swarm == *swarm
             && s.epoch == epoch
-            && s.ended.is_none()
+            && s.in_force()
             && t.current.get(&(s.swarm, s.member.clone())) == Some(session)
     })
 }

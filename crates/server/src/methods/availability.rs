@@ -116,7 +116,7 @@ impl<S: Store> Service<S> {
         if !caller.availability {
             return Err(KernelError::Forbidden);
         }
-        let session = self.attested_session(caller, &swarm, &p.session)?;
+        let session = self.owned_session(caller, &swarm, &p.session)?;
         let previous = self.store.availability(&swarm, &session.member)?;
         let digest = Self::params_digest(&p)?;
         if let Some(r) = &previous

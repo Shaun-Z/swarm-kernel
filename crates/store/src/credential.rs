@@ -92,9 +92,10 @@ fn by_id(c: &Connection, by: &str, id: &CredentialId) -> Result<Option<Credentia
 }
 
 /// The session `session` at `epoch` in `swarm`, if it is current ([`SESSION_CURRENT`],
-/// SPEC §15.4). A removed member's rows are gone, so it is not current; neither is a row
+/// SPEC §15.4) and in force ([`SessionRecord::in_force`]): the write fence, the credentials
+/// and their issue ask this. A removed member's rows are gone, so it is not current; neither is a row
 /// that cannot be read: nothing rests on it.
-fn current_in(
+fn in_force_in(
     c: &Connection,
     swarm: &SwarmId,
     session: &SessionId,
@@ -112,6 +113,7 @@ fn current_in(
     .optional()
     .map_err(|e| sql_err(&e))
     .and_then(Option::transpose)
+    .map(|s| s.filter(SessionRecord::in_force))
 }
 
 /// What cannot be read does not hold: a damaged record refuses instead of failing.
@@ -122,18 +124,18 @@ fn uncertain_is_none<T>(row: Result<Option<T>, StoreError>) -> Result<Option<T>,
     }
 }
 
-pub(crate) fn session_current_in(
+pub(crate) fn session_in_force_in(
     c: &Connection,
     swarm: &SwarmId,
     session: &SessionId,
     epoch: Epoch,
 ) -> Result<bool, StoreError> {
-    Ok(uncertain_is_none(current_in(c, swarm, session, epoch))?.is_some())
+    Ok(uncertain_is_none(in_force_in(c, swarm, session, epoch))?.is_some())
 }
 
 /// Whether the session of `cred` is current and is its member's.
 fn session_holds_in(c: &Connection, cred: &Credential) -> Result<bool, StoreError> {
-    let session = current_in(c, &cred.swarm, &cred.session, cred.epoch)?;
+    let session = in_force_in(c, &cred.swarm, &cred.session, cred.epoch)?;
     Ok(session.is_some_and(|s| s.member == cred.member))
 }
 
@@ -679,7 +681,7 @@ pub(crate) fn issue_in(
     if principal_live_in(tx, &c.issued_by)? != Some(true) {
         return Err(StoreError::Revoked);
     }
-    if !session_current_in(tx, &c.swarm, &c.session, c.epoch)? {
+    if !session_in_force_in(tx, &c.swarm, &c.session, c.epoch)? {
         return Err(StoreError::Conflict);
     }
     if count(tx, "c.session_id", &c.session.to_string(), now)? >= PER_SESSION
@@ -761,7 +763,7 @@ impl CredentialStore for SqliteStore {
     ) -> Result<bool, StoreError> {
         // Damage is recorded, then refuses as in a write.
         let current = self.read_for(swarm, "session", |c| {
-            Ok(current_in(c, swarm, session, epoch)?.is_some())
+            Ok(in_force_in(c, swarm, session, epoch)?.is_some())
         });
         Ok(uncertain_is_none(current.map(Some))? == Some(true))
     }

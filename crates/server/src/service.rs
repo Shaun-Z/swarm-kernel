@@ -970,7 +970,19 @@ impl<S: Store> Service<S> {
         self.decoded(swarm, "policy", wire.to_core()).map(Some)
     }
 
-    /// Members with a current session; on a `kernel` Swarm only sessions of an
+    /// The current session of `member`, if it is in force ([`SessionRecord::in_force`]):
+    /// the member may act and receive through it. `current_session` of the store answers
+    /// the other question, which session the member has.
+    pub(crate) fn acting_session(
+        &self,
+        swarm: &SwarmId,
+        member: &MemberId,
+    ) -> Result<Option<SessionRecord>, KernelError> {
+        let current = self.store.current_session(swarm, member)?;
+        Ok(current.filter(SessionRecord::in_force))
+    }
+
+    /// Members with a current session in force; on a `kernel` Swarm only sessions of an
     /// `active` lineage generation count (SPEC §14.3).
     ///
     /// Only policy members and live lineage members are read, one indexed point
@@ -994,7 +1006,7 @@ impl<S: Store> Service<S> {
             .collect();
         let mut sessions = BTreeMap::new();
         for id in ids {
-            if let Some(s) = self.store.current_session(swarm, &id)?
+            if let Some(s) = self.acting_session(swarm, &id)?
                 && members.owns(&s)
             {
                 let relied = ReliedSession {
@@ -1019,9 +1031,9 @@ impl<S: Store> Service<S> {
         self.store.rely_on_sessions(live.relied());
     }
 
-    /// Whether every one of `sessions` is current at this read. Only to find out which
+    /// Whether every one of `sessions` is in force at this read. Only to find out which
     /// one a refused write relied on: the write itself asks inside its transaction.
-    pub(crate) fn all_current(&self, sessions: &[ReliedSession]) -> Result<bool, KernelError> {
+    pub(crate) fn all_in_force(&self, sessions: &[ReliedSession]) -> Result<bool, KernelError> {
         for s in sessions {
             if !self
                 .store
@@ -1069,10 +1081,26 @@ impl<S: Store> Service<S> {
         Ok(out)
     }
 
-    /// Resolves a session reference attested by a driver (SPEC §7.1): unknown, in
+    /// A session reference by which a driver acts for a member ([`Self::owned_session`]).
+    /// One that is current but not in force is `forbidden` / `not_live`.
+    pub(crate) fn attested_session(
+        &mut self,
+        caller: &Caller,
+        swarm: &SwarmId,
+        reference: &SessionRef,
+    ) -> Result<SessionRecord, KernelError> {
+        let session = self.owned_session(caller, swarm, reference)?;
+        if session.in_force() {
+            Ok(session)
+        } else {
+            Err(KernelError::Refused(Reason::NotLive))
+        }
+    }
+
+    /// Resolves a session reference that a driver names (SPEC §7.1): unknown, in
     /// another swarm, bound by another driver, or of a kind the caller's attachment
     /// does not declare (§15.4) → `not_found`; known but not current → `conflict`.
-    pub(crate) fn attested_session(
+    pub(crate) fn owned_session(
         &mut self,
         caller: &Caller,
         swarm: &SwarmId,
@@ -1406,8 +1434,7 @@ impl<S: Store> Service<S> {
             return Ok(());
         }
         if let Some(driver) = self
-            .store
-            .current_session(swarm, member)?
+            .acting_session(swarm, member)?
             .and_then(|s| s.owner.driver())
         {
             self.mark_available_for(driver, swarm);

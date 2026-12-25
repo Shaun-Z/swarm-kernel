@@ -296,6 +296,9 @@ impl<S: Store> Service<S> {
             }
             return Err(KernelError::Conflict("the session epoch is not current"));
         }
+        if !session.in_force() {
+            return Err(refused(Reason::NotLive));
+        }
         Ok(session)
     }
 

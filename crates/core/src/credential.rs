@@ -231,8 +231,9 @@ pub trait CredentialStore {
         &self,
         token_hash: &[u8; 32],
     ) -> Result<Option<(Credential, [u8; 32])>, StoreError>;
-    /// Whether the session is the member's current session and has not ended. A row
-    /// that cannot be read or contradicts itself is not current.
+    /// Whether the session is the member's current session and in force
+    /// ([`SessionRecord::in_force`](crate::traits::SessionRecord::in_force)). A row that
+    /// cannot be read or contradicts itself is not.
     fn session_current(
         &self,
         swarm: &SwarmId,
