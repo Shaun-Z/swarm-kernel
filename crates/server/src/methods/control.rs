@@ -154,7 +154,7 @@ impl<S: Store> Service<S> {
             intents: super::intents::member_intents(&write),
         })?;
         write.policy = Some(record);
-        write.operation = Some(self.operation(key, digest, &result)?);
+        let result = self.store_result(caller, key, digest, &mut write, result)?;
         self.commit_lifecycle_write(write)?;
         Ok((result, Vec::new()))
     }
@@ -211,15 +211,15 @@ impl<S: Store> Service<S> {
             ));
         }
         self.given_again(&swarm, &next)?;
-        let op = self.operation(key, digest, &result)?;
         if let Some(kernel) = lifecycle {
             let mut write = kernel.write;
             write.policy = Some(record);
-            write.operation = Some(op);
+            let result = self.store_result(caller, key, digest, &mut write, result)?;
             self.commit_lifecycle_write(write)?;
             let events = self.committed_events(&kernel.deliveries);
             return Ok((result, events));
         }
+        let op = self.operation(key, digest, &result)?;
         self.store.commit_policy(record, op)?;
         self.committed()?;
         Ok((result, Vec::new()))

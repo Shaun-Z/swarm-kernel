@@ -3,6 +3,7 @@
 //! these are; the server decides who has the echo.
 
 use serde::Deserialize;
+use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
 use swarm_kernel_core::ids::IntentId;
 use swarm_kernel_core::lineage::IntentOrigin;
@@ -10,9 +11,10 @@ use swarm_kernel_core::lineage::IntentOrigin;
 use crate::authority::{AuthorityRecordWire, DriverAttachResult, SwarmListEntry};
 use crate::envelope::{Method, Params};
 use crate::lifecycle::{
-    AsOf, IntentOutcomeWire, IntentStateResult, IntentWire, MemberTerminateResult,
+    AsOf, IntentOutcomeWire, IntentStateResult, IntentWire, MemberIntentWire, MemberTerminateResult,
 };
 use crate::text::Str;
+use crate::wire::{PolicyCommitResult, SwarmCreateResult};
 
 /// A value of the wire that can hold data of the extension.
 pub trait Hides {
@@ -74,18 +76,60 @@ pub fn mark_extension(stored: &mut Map<String, Value>) {
     stored.insert(MARK.to_owned(), Value::Bool(true));
 }
 
-/// Marks the intents of the extension among the `intents` of a result that is stored.
+/// Marks the intents of the extension among the `intents` of a result that is stored. `hidden`
+/// may hold others, which the result does not name.
 pub fn mark_hidden_intents(stored: &mut Map<String, Value>, hidden: &[IntentId]) {
-    if !hidden.is_empty() {
-        let ids = hidden.iter().map(|id| Value::String(id.to_string()));
-        stored.insert(MARK.to_owned(), Value::Array(ids.collect()));
+    let named = stored.get("intents").and_then(Value::as_array);
+    let named: Vec<&str> = named.into_iter().flatten().filter_map(entry_id).collect();
+    let ids = hidden.iter().map(ToString::to_string);
+    let ids: Vec<Value> = ids
+        .filter(|id| named.contains(&id.as_str()))
+        .map(Value::String)
+        .collect();
+    if !ids.is_empty() {
+        stored.insert(MARK.to_owned(), Value::Array(ids));
     }
+}
+
+/// The ID in an entry of the `intents` of a result: the entry itself, or its `intent_id`.
+fn entry_id(entry: &Value) -> Option<&str> {
+    entry
+        .as_str()
+        .or_else(|| entry.get("intent_id").and_then(Value::as_str))
 }
 
 /// A stored result whose record of hidden work cannot be read, or that has a field its method
 /// does not have, which can be that record under a damaged name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct UnreadableRecord;
+
+/// The IDs in the `intents` of a stored result of `method`, read strictly. A method of the
+/// kernel that gives `intents` and is not here has no readable result, so nobody can forget it.
+fn intents_of(
+    method: Method,
+    result: &Map<String, Value>,
+) -> Result<Vec<Str<IntentId>>, UnreadableRecord> {
+    fn read<T: DeserializeOwned>(result: &Map<String, Value>) -> Result<T, UnreadableRecord> {
+        T::deserialize(Value::Object(result.clone())).map_err(|_| UnreadableRecord)
+    }
+    let of_members = |all: Vec<MemberIntentWire>| all.into_iter().map(|i| i.intent_id).collect();
+    Ok(match method {
+        Method::MemberTerminate => read::<MemberTerminateResult>(result)?.intents,
+        Method::PolicyCommit => {
+            let intents = read::<PolicyCommitResult>(result)?.intents;
+            of_members(intents.unwrap_or_default())
+        }
+        Method::SwarmCreate => of_members(read::<SwarmCreateResult>(result)?.intents),
+        Method::IntentResolve => {
+            read::<IntentStateResult>(result)?;
+            Vec::new()
+        }
+        // Only a connection with the echo asks for one of these.
+        Method::Extension(_) => Vec::new(),
+        _ if result.contains_key("intents") => return Err(UnreadableRecord),
+        _ => Vec::new(),
+    })
+}
 
 /// What a connection with or without the echo gets of the stored result of `method`, if
 /// anything. The result is stored whole, and who asks for it again need not be who made it.
@@ -95,25 +139,18 @@ pub fn shown_of_stored(
     echo: bool,
 ) -> Result<Option<Map<String, Value>>, UnreadableRecord> {
     let mark = result.remove(MARK);
-    let whole = Value::Object(result.clone());
-    let mut hidden = Vec::new();
-    match (method, &mark) {
-        (Method::IntentResolve, None | Some(Value::Bool(true))) => {
-            IntentStateResult::deserialize(whole).map_err(|_| UnreadableRecord)?;
-        }
-        (Method::MemberTerminate, None) => {
-            MemberTerminateResult::deserialize(whole).map_err(|_| UnreadableRecord)?;
-        }
-        (Method::MemberTerminate, Some(ids)) => {
-            let known = MemberTerminateResult::deserialize(whole).map_err(|_| UnreadableRecord)?;
-            hidden = Vec::<Str<IntentId>>::deserialize(ids).map_err(|_| UnreadableRecord)?;
-            if hidden.is_empty() || !hidden.iter().all(|id| known.intents.contains(id)) {
+    let named = intents_of(method, &result)?;
+    let hidden = match &mark {
+        None => Vec::new(),
+        Some(Value::Bool(true)) if method == Method::IntentResolve => Vec::new(),
+        Some(ids) => {
+            let ids = Vec::<Str<IntentId>>::deserialize(ids).map_err(|_| UnreadableRecord)?;
+            if ids.is_empty() || !ids.iter().all(|id| named.contains(id)) {
                 return Err(UnreadableRecord);
             }
+            ids
         }
-        (_, None) => {}
-        _ => return Err(UnreadableRecord),
-    }
+    };
     if echo {
         return Ok(Some(result));
     }
@@ -123,8 +160,9 @@ pub fn shown_of_stored(
     if hidden.is_empty() {
         return Ok(mark.is_none().then_some(result));
     }
+    let hidden: Vec<String> = hidden.iter().map(|id| id.0.to_string()).collect();
     if let Some(Value::Array(intents)) = result.get_mut("intents") {
-        intents.retain(|id| !hidden.iter().any(|h| *id == Value::String(h.0.to_string())));
+        intents.retain(|i| !entry_id(i).is_some_and(|id| hidden.iter().any(|h| h == id)));
     }
     Ok(Some(result))
 }
@@ -142,5 +180,24 @@ impl IntentOutcomeWire {
     /// Only a `workspace` intent has a `placement` to report.
     pub fn carries_extension(&self) -> bool {
         matches!(self, Self::Done { placement: Some(_) })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// A method that gives `intents` has to be in `intents_of`. Until then its stored result
+    /// is damage, and not an answer that can hold a hidden ID.
+    #[test]
+    fn a_method_with_intents_is_not_forgotten() {
+        let result = json!({"intents": []}).as_object().cloned().unwrap();
+        for method in [Method::MemberReset, Method::MemberTerminate] {
+            for echo in [false, true] {
+                let shown = shown_of_stored(method, result.clone(), echo);
+                assert_eq!(shown, Err(UnreadableRecord), "{method:?}");
+            }
+        }
     }
 }

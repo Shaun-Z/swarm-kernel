@@ -1348,7 +1348,7 @@ impl<S: Store> Service<S> {
             intent,
             expected: None,
         });
-        write.operation = Some(self.operation(key, digest, &result)?);
+        let result = self.store_result(caller, key, digest, &mut write, result)?;
         self.commit_lifecycle_write(write)?;
         Ok((result, Vec::new()))
     }

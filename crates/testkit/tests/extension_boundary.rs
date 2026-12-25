@@ -510,6 +510,11 @@ mod tests {
             &[("placement", 2), ("registration", 4)],
         ),
         (
+            "server/src/methods/control.rs",
+            "stays: the kernel asks the extension what a connection may see (SPEC §15.12)",
+            &[("store_result", 2)],
+        ),
+        (
             "server/src/methods/domain.rs",
             "stays: the state machine of a delivery has a function of this name",
             &[("transition", 2)],
@@ -552,6 +557,7 @@ mod tests {
                 ("intent_for", 3),
                 ("intent_shown", 1),
                 ("mark_extension", 2),
+                ("store_result", 1),
             ],
         ),
         (
@@ -569,7 +575,7 @@ mod tests {
             "H1-6 part 4",
             &[
                 ("PlacementWire", 2),
-                ("paseo", 3),
+                ("paseo", 2),
                 ("placement", 3),
                 ("project_ref", 3),
                 ("publication_digest", 3),
@@ -593,8 +599,7 @@ mod tests {
                 ("KnownSeen", 2),
                 ("intent_for", 1),
                 ("intent_shown", 1),
-                ("mark_hidden_intents", 2),
-                ("shown_of_stored", 2),
+                ("store_result", 4),
             ],
         ),
         (

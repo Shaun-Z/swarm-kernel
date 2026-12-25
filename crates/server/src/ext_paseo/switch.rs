@@ -499,10 +499,9 @@ impl<S: Store> Service<S> {
             audit: vec![event],
             operation: Some(op),
         })?;
-        // What was issued during the drain can be leased now. A driver without the echo got
-        // no hint of it then (SPEC §15.12).
+        // What was issued during the drain can be leased now, and not when its hint came.
         let freed = Freed {
-            any: false,
+            any: true,
             kernel: true,
         };
         self.mark_lifecycle_available(detail.swarm, freed);

@@ -1136,6 +1136,11 @@ mod tests {
                 "{all:?}"
             );
             used(set, "pending", "intent.list");
+            // The driver asked for work, and `swarm.status` still counts it as waiting.
+            let status = w.done("operator", "swarm.status", &swarm);
+            let counts = json!({"pending": 1, "dispatching": 0, "uncertain": 0});
+            assert_eq!(status["intents"], counts);
+            used(set, "pending", "swarm.status");
 
             w.heard.clear();
             let publish = w.ext("driver.intents", &swarm)["intents"][0].clone();
@@ -1202,6 +1207,30 @@ mod tests {
         assert_eq!(answers[0][..2], [json!("pending"), Value::Null]);
         assert_ne!(answers[0][2], "revision_mismatch");
         assert_eq!(answers[1], ["cancelled", "superseded", "revision_mismatch"]);
+        // The `archive` of a removed member ends when the move takes over its agent.
+        let mut w = World::<S>::seeded(&[invisible("move", "rebind", json!({}))]);
+        w.echo = true;
+        w.attach(1);
+        w.echo = false;
+        let moved = w.ext("driver.intents", &json!({"swarm_id": ON}));
+        let moved = moved["intents"][0]["intent_id"].clone();
+        let mut p = w.commit(&["lead", "alice", "rob"]);
+        p["plan"] = json!([{"action": "archive", "member_id": "bob", "replay_key": "rk-bob",
+            "expected_session": w.session("bob")}]);
+        w.done("operator", "policy.commit", &p);
+        let state = |w: &mut World<S>| {
+            let all = w.intents();
+            assert_eq!((all.len(), &all[0]["kind"]), (1, &json!("archive")));
+            (all[0]["state"].clone(), all[0].get("reason").cloned())
+        };
+        assert_eq!(state(&mut w), (json!("pending"), None));
+        let p = json!({"swarm_id": ON, "member_id": "rob", "operation_id": "op-bind",
+            "intent_id": moved, "binding": {"kind": "paseo", "agent_id": "fixture-agent-bob"}});
+        w.echo = true;
+        w.done("driver", "session.bind", &p);
+        w.echo = false;
+        let superseded = Some(json!("superseded"));
+        assert_eq!(state(&mut w), (json!("cancelled"), superseded));
         used(set, "superseded", "intent.list");
     }
 
@@ -1731,8 +1760,17 @@ mod tests {
     #[test]
     fn a_damaged_record_answers_nothing() {
         let other = intent_id("other");
-        for (method, of_the_other) in [("member.terminate", "true"), ("intent.resolve", "[7]")] {
+        for (method, of_the_other) in [
+            ("member.terminate", "true"),
+            ("intent.resolve", "[7]"),
+            ("policy.commit", "true"),
+        ] {
             let mut said = BTreeSet::new();
+            let parent = if method == "policy.commit" {
+                "rob"
+            } else {
+                "lead"
+            };
             for damage in [
                 "json_set(result, '$.ext_paseo', json('false'))".to_owned(),
                 "json_set(result, '$.ext_paseo', json('[]'))".to_owned(),
@@ -1753,13 +1791,17 @@ mod tests {
                         )],
                         &json!({"sessions": [{"session_id": session_id("lead"),
                                 "member_id": "lead", "driver_id": DRV, "epoch": 1}],
-                            "lineage": [{"member_id": "kid", "parent_member_id": "lead",
+                            "lineage": [{"member_id": "kid", "parent_member_id": parent,
                                 "provider": "p2", "state": "admitted"}]}),
                     );
                     w.attach(1);
                     let p = if method == "intent.resolve" {
                         json!({"intent_id": intent_id("move"), "action": "abandon",
                             "operation_id": "op-end"})
+                    } else if method == "policy.commit" {
+                        let mut p = w.commit(&["lead", "alice", "bob"]);
+                        p["operation_id"] = json!("op-end");
+                        p
                     } else {
                         json!({"swarm_id": ON, "target_member_id": "kid",
                             "operation_id": "op-end", "scope": "remove"})
@@ -1781,7 +1823,7 @@ mod tests {
                     assert!(r.get("result").is_none(), "{damage}: {r}");
                     said.insert(r.to_string());
                     // Without the echo the hidden intent is refused before the repeat.
-                    if echo || method == "member.terminate" {
+                    if echo || method != "intent.resolve" {
                         let r = w.call("operator", method, &p);
                         assert!(r.get("result").is_none(), "{damage}: {r}");
                         said.insert(r.to_string());
@@ -1789,6 +1831,50 @@ mod tests {
                 }
             }
             assert_eq!(said.len(), 1, "{method}: {said:#?}");
+        }
+    }
+
+    /// A commit that removes a member, or the parent of one, whose hidden move may have run
+    /// issues a hidden `cleanup`. Its ID is in no answer without the echo.
+    fn committed<S: FixtureStore>() {
+        for (whom, echo) in [("rob", false), ("rob", true), ("kid", false), ("kid", true)] {
+            for hidden in [true, false] {
+                let mut ran = json!({"state": "uncertain", "lease_epoch": 2, "driver_id": DRV,
+                    "member_id": whom});
+                if whom == "kid" {
+                    ran["generation"] = json!(1);
+                }
+                let kind = if hidden { "rebind" } else { "reset" };
+                let mut w = World::<S>::seeded_with(
+                    &[invisible("move", kind, ran)],
+                    &json!({"sessions": [{"session_id": session_id("lead"), "member_id": "lead",
+                            "driver_id": DRV, "epoch": 1}],
+                        "lineage": [{"member_id": "kid", "parent_member_id": "rob",
+                            "provider": "p2", "state": "admitted"}]}),
+                );
+                w.attach(1);
+                w.echo = echo;
+                let p = w.commit(&["lead", "alice", "bob"]);
+                let first = w.done("operator", "policy.commit", &p);
+                let want = usize::from(!hidden || echo);
+                assert_eq!(first["intents"].as_array().unwrap().len(), want, "{first}");
+                assert_eq!(w.done("operator", "policy.commit", &p), first);
+                let ask = json!({"method": "policy.commit", "operation_id": p["operation_id"]});
+                let looked = w.done("operator", "operation.lookup", &ask);
+                assert_eq!(looked["result"], first);
+                // The answer names nothing that the same connection cannot list.
+                let list = listed(&mut w, echo);
+                for i in first["intents"].as_array().unwrap() {
+                    assert!(list.iter().any(|l| l["intent_id"] == i["intent_id"]), "{i}");
+                }
+                // The other kind of connection gets its own answer to the same request.
+                w.echo = !echo;
+                let other = w.done("operator", "policy.commit", &p);
+                let want = usize::from(!hidden || !echo);
+                assert_eq!(other["intents"].as_array().unwrap().len(), want, "{other}");
+                let looked = w.done("operator", "operation.lookup", &ask);
+                assert_eq!(looked["result"], other);
+            }
         }
     }
 
@@ -2159,10 +2245,12 @@ mod tests {
         assert_eq!(lineage["members"][0]["parent_member_id"], "lead");
     }
 
-    /// Work that a drain held back: the driver without the echo hears of it after an abort.
+    /// Work that a drain held back: the driver hears of it after an abort, with and
+    /// without the echo.
     fn after_an_abort<S: FixtureStore>() {
-        for work in [false, true] {
+        for (work, echo) in [(false, false), (true, false), (true, true)] {
             let mut w = World::<S>::new(false);
+            w.echo = echo;
             w.attach(1);
             let id = w.begin(json!({"to": "native", "native_mode": "off"}));
             if work {
@@ -2182,7 +2270,7 @@ mod tests {
             let mut events = std::mem::take(&mut w.heard);
             events.extend(w.h.tick().unwrap());
             let hint = |e: &Event| matches!(e, Event::LifecycleAvailable { .. });
-            assert_eq!(events.iter().any(hint), work, "{events:?}");
+            assert_eq!(events.iter().any(hint), work, "{echo} {events:?}");
         }
     }
 
@@ -2652,6 +2740,6 @@ mod tests {
         generated_in_format_2 after_an_abort hints_of_a_cleanup terminated
         cleanup_of_the_hidden hidden_bind_in_a_drain cursor_of_another_swarm
         placement_on_a_created_swarm lookup_of_a_hidden_resolve dependency_that_is_gone
-        no_hint_for_the_hidden cleanup_in_other_ways finished_move handed_back
+        no_hint_for_the_hidden cleanup_in_other_ways finished_move handed_back committed
         no_answer_names_the_hidden);
 }

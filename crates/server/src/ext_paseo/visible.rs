@@ -5,10 +5,13 @@
 
 use std::collections::BTreeMap;
 
+use serde_json::{Map, Value};
 use swarm_kernel_core::error::KernelError;
 use swarm_kernel_core::ids::IntentId;
-use swarm_kernel_core::lineage::Intent;
-use swarm_kernel_proto::ext_paseo::visible::Hides;
+use swarm_kernel_core::lineage::{Intent, LifecycleWrite};
+use swarm_kernel_core::traits::OperationKey;
+use swarm_kernel_proto::envelope::Method;
+use swarm_kernel_proto::ext_paseo::visible::{Hides, mark_hidden_intents, shown_of_stored};
 use swarm_kernel_proto::lifecycle::IntentWire;
 
 use crate::caller::Caller;
@@ -34,6 +37,29 @@ impl Caller {
 pub(crate) type KnownSeen = BTreeMap<IntentId, bool>;
 
 impl<S: Store> Service<S> {
+    /// Makes `result` the stored result of `write`, whole and with the record of what in it is
+    /// hidden, and returns what `caller` gets: now, and for a repeat. The record comes from
+    /// the new intents of `write` itself, so a method that names them has nothing to mark.
+    pub(crate) fn store_result(
+        &self,
+        caller: &Caller,
+        key: OperationKey,
+        digest: [u8; 32],
+        write: &mut LifecycleWrite,
+        mut result: Map<String, Value>,
+    ) -> Result<Map<String, Value>, KernelError> {
+        let method = Method::parse(key.method).ok_or(KernelError::Internal)?;
+        let new = write.intents.iter().filter(|u| u.expected.is_none());
+        let hidden = new.map(|u| &u.intent).filter(|i| i.is_extension());
+        let hidden: Vec<IntentId> = hidden.map(|i| i.intent_id).collect();
+        mark_hidden_intents(&mut result, &hidden);
+        write.operation = Some(self.operation(key, digest, &result)?);
+        shown_of_stored(method, result, caller.extension)
+            .ok()
+            .flatten()
+            .ok_or(KernelError::Internal)
+    }
+
     /// The stored intent that `caller` names. A hidden one is not found.
     pub(crate) fn intent_for(
         &self,
