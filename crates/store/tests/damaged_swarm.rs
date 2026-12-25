@@ -3912,9 +3912,10 @@ mod tests {
             assert!(notes.iter().all(|n| n.starts_with(&line)), "{notes:?}");
         }
 
-        /// An approval that names a readable Swarm marks it, as other rows do.
+        /// No approval is in force at a start, which deletes them. So a broken one stops no
+        /// Swarm, also when it names one, and gives one line.
         #[test]
-        fn a_broken_approval_of_a_swarm_marks_it() {
+        fn a_broken_approval_of_a_swarm_marks_none() {
             let h = begin();
             let sql = format!(
                 "INSERT INTO operator_grants (grant_id, principal_id, node_id, instance_id, kind,
@@ -3922,9 +3923,12 @@ mod tests {
                  VALUES (x'01', '{OP}', 'n', 'i', NULL, 'm', '{BAD}', 1, 2)"
             );
             assert!(execute_loose(&h, "operator_grants", &sql));
+            let line = "a stored approval row is damaged; it marks no swarm and is passed over";
+            assert_eq!(notes(&h).unwrap(), [line]);
             let h = h.restart().unwrap();
-            assert!(!h.service.is_served(&BAD.parse().unwrap()));
-            assert!(h.service.is_served(&GOOD.parse().unwrap()));
+            for swarm in [BAD, GOOD] {
+                assert!(h.service.is_served(&swarm.parse().unwrap()), "{swarm}");
+            }
         }
 
         /// Nobody knows what rests on these: the kernel does not start.

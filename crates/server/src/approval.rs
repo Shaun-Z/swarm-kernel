@@ -12,14 +12,15 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
+use swarm_kernel_core::authz::{Liveness, effective_grants};
 use swarm_kernel_core::error::KernelError;
-use swarm_kernel_core::ids::{MemberId, SwarmId};
-use swarm_kernel_core::lineage::LineageMember;
-use swarm_kernel_core::policy::Policy;
+use swarm_kernel_core::ids::{MemberId, PoolId, SwarmId};
+use swarm_kernel_core::lineage::{LineageMember, ProposalState};
+use swarm_kernel_core::policy::{Grant, Policy, PolicyFormat};
 use swarm_kernel_core::traits::UsedId;
 use swarm_kernel_proto::envelope::{Method, Params};
 
-use crate::methods::lifecycle::below_removed;
+use crate::methods::lifecycle::{below_removed, refuses_proposals};
 use crate::service::{Service, Store};
 
 /// Changes with every change of what [`Facts::digest`] covers, so that a kernel refuses a
@@ -32,6 +33,24 @@ pub struct Adopted {
     pub member: MemberId,
     pub generation: u64,
     pub parent: MemberId,
+}
+
+/// What a generated member may do before a new policy takes it over.
+#[derive(Clone, Debug)]
+pub struct RightsBefore {
+    pub pool: PoolId,
+    /// What it and everybody above it hold; `None` stands for the default rules of `format`.
+    pub grants: Option<Vec<Grant>>,
+    pub format: PolicyFormat,
+}
+
+/// A member keeps its rights while it or a member above it has no session.
+struct Everybody;
+
+impl Liveness for Everybody {
+    fn is_live(&self, _: &MemberId) -> bool {
+        true
+    }
 }
 
 /// The facts that a grant of a request is bound to.
@@ -139,6 +158,56 @@ impl<S: Store> Service<S> {
             ended.extend(self.adopted(swarm, &id)?);
         }
         Ok(ended)
+    }
+
+    /// How many pending proposals a commit of `next` on a `kernel` Swarm closes when it ends
+    /// the generated members `ended`: theirs, or all of them when `next` takes no proposals.
+    pub fn proposals_closed_by(
+        &self,
+        swarm: &SwarmId,
+        next: &Policy,
+        ended: &[LineageMember],
+    ) -> Result<usize, KernelError> {
+        let all = refuses_proposals(next);
+        let closed = self
+            .store
+            .pending_proposals(swarm)?
+            .into_iter()
+            .filter(|p| {
+                p.state == ProposalState::Pending
+                    && (all || ended.iter().any(|m| m.member_id == p.parent))
+            });
+        Ok(closed.count())
+    }
+
+    /// The rights of each of `adopted` under the committed policy, for the summary of
+    /// `operator approve`. A member whose chain is broken holds nothing. They are not bound:
+    /// the policy to approve replaces them.
+    pub fn rights_before(
+        &self,
+        swarm: &SwarmId,
+        adopted: &[Adopted],
+    ) -> Result<Vec<RightsBefore>, KernelError> {
+        let policy = match self.committed_policy(swarm)? {
+            Some(policy) if !adopted.is_empty() => Arc::new(policy),
+            _ => return Ok(Vec::new()),
+        };
+        let format = policy.format();
+        let members = self.members_under(swarm, policy)?;
+        let effective = members.effective();
+        let mut rights = Vec::new();
+        for a in adopted {
+            let Some(live) = self.adopted(swarm, &a.member)? else {
+                return Err(self.missing("lineage member"));
+            };
+            rights.push(RightsBefore {
+                pool: live.pool,
+                grants: effective_grants(&effective, &Everybody, &a.member, None)
+                    .unwrap_or_else(|_| Some(Vec::new())),
+                format,
+            });
+        }
+        Ok(rights)
     }
 
     /// The members of `next` that the committed policy does not have and whose ID was used

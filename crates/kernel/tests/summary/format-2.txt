@@ -29,4 +29,4 @@ Approve this kernel request?
   publication:    (none)
   workspace:      (none)
   digest:         sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd (given by the caller, not checked by the kernel)
-  in short:       removed 1, changed 1, coming back 0, adopted 0, added 0, plan entries 0
+  in short:       removed 1, ended with them now 0, changed 1, coming back 0, adopted 0, added 0, plan entries 0

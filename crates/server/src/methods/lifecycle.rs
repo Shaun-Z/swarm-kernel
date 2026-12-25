@@ -288,8 +288,16 @@ struct LostRows {
     without_swarm: BTreeMap<MemberId, bool>,
 }
 
-/// The live generated members below the configured ones that `next` removes, deepest first. The operator named an adopted member in the policy: it stays, and
-/// the cascade does not go through it (SPEC §14.8).
+/// Whether no proposal stays pending under `policy` (SPEC §14.6).
+pub(crate) fn refuses_proposals(policy: &Policy) -> bool {
+    policy
+        .spawn_policy()
+        .is_none_or(|p| p.out_of_policy == OutOfPolicy::Refuse)
+}
+
+/// The live generated members below the configured ones that `next` removes, deepest first.
+/// The operator named an adopted member in the policy: it stays, and the cascade does not go
+/// through it (SPEC §14.8).
 pub(crate) fn below_removed(members: &Members, next: &Policy) -> Vec<MemberId> {
     let effective = members.effective();
     let adopted = |id: &MemberId| next.member(id).is_some();
@@ -1429,10 +1437,7 @@ impl<S: Store> Service<S> {
         write: &mut LifecycleWrite,
         next: &Policy,
     ) -> Result<(), KernelError> {
-        let out_of_policy = next
-            .spawn_policy()
-            .map_or(OutOfPolicy::Refuse, |p| p.out_of_policy);
-        if out_of_policy == OutOfPolicy::Propose {
+        if !refuses_proposals(next) {
             return Ok(());
         }
         // Those of terminated parents are already closed in this write.

@@ -107,12 +107,9 @@ const TABLES: &[Table] = &[
     of("meta", "meta", Other::Refuse),
     of("operations", "operation", Other::Row),
     of("operator_attempts", "attempt counter", Other::Refuse),
-    Table {
-        name: "operator_grants",
-        kind: "approval",
-        owner: SWARM_ID,
-        other: Other::Row,
-    },
+    // An approval counts only for the kernel that it was given to, and every start deletes the
+    // earlier ones. So a damaged one stops no Swarm, whatever Swarm it names.
+    of("operator_grants", "approval", Other::Row),
     of("operator_passphrase", "passphrase", Other::Row),
     of_swarm("policies", "policy", SWARM_ID),
     of("principals", "principal", Other::Principal("principal_id")),
@@ -829,9 +826,7 @@ impl SqliteStore {
         notes: &mut Vec<String>,
     ) -> Result<(), OpenError> {
         let words: Vec<&Word> = WORDS.iter().filter(|w| w.table == table.name).collect();
-        // An approval names the Swarm of its request, which nobody has looked up. It
-        // counts only for the kernel it was given to, so none is left in force here.
-        if matches!(table.owner, Owner::None) || table.name == "operator_grants" {
+        if matches!(table.owner, Owner::None) {
             return Ok(());
         }
         let (owner, principal) = table.columns();

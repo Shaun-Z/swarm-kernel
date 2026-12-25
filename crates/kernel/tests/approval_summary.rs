@@ -39,7 +39,8 @@ mod tests {
     fn committed() -> Value {
         json!({"format": 2,
             "roles": [{"role_id": "plain"}, role("mute", json!([])),
-                role("spawner", json!([{"capability": "swarm.spawn"}])),
+                role("spawner", json!([{"capability": "swarm.spawn"},
+                    {"capability": "web.search"}])),
                 role("spare", json!([{"capability": "shell"}]))],
             "members": [member("lead", "spawner"), member("bob", "mute"), member("carol", "plain"),
                 member("dave", "mute")],
@@ -47,12 +48,19 @@ mod tests {
     }
 
     /// `lead` spawned `kid`, which has a session and a credential without a ceiling, `wait`,
-    /// which has none yet, and `old`, which has ended and still has a message; `asked` waits
-    /// for an approval. Below `kid` is `grandkid`.
+    /// which has none yet, and `old`, which has ended and still has two messages; `asked` waits
+    /// for an approval. Below `kid` is `grandkid`. The spawned members were given `shell`, but
+    /// `lead` does not have it any more, so they do not have it either.
     fn world() -> Harness<SqliteStore> {
+        asked_by("lead")
+    }
+
+    /// The same, where `parent` asked for `asked`.
+    fn asked_by(parent: &str) -> Harness<SqliteStore> {
         let spawned = |id: &str, parent: &str, state: &str, depth: u8| {
             json!({"member_id": id, "parent_member_id": parent, "state": state, "depth": depth,
-                "provider": "fast", "grants": [{"capability": "web.search"}], "generation": 1,
+                "provider": "fast", "grants": [{"capability": "web.search"}, {"capability": "shell"}],
+                "generation": 1,
                 "activated_epoch": if state == "admitted" {Value::Null} else {json!(1)}})
         };
         let message = |seq: u64, to: &str| {
@@ -83,14 +91,15 @@ mod tests {
                 {"session_id": KID, "member_id": "kid", "driver_id": DRV, "epoch": 1}],
             "lineage": [spawned("kid", "lead", "active", 1), spawned("wait", "lead", "admitted", 1),
                 spawned("grandkid", "kid", "active", 2), spawned("old", "lead", "terminated", 1)],
-            "proposals": [{"proposal_id": PROPOSAL, "parent_member_id": "lead",
+            "proposals": [{"proposal_id": PROPOSAL, "parent_member_id": parent,
                 "member_id": "asked", "provider": "slow", "replay_key": "rk-asked",
                 "grants": [{"capability": "files.read", "scope": ["src/**"]}],
                 "request_digest": digest("aa"), "launch_digest": digest("bb"),
                 "prompt_digest": digest("cc"), "reasons": ["disabled", "provider"]}],
-            "messages": [message(1, "bob"), message(2, "old")],
+            "messages": [message(1, "bob"), message(2, "old"), message(3, "old")],
             "deliveries": [delivery(DELIVERY, 1, "uncertain"),
-                delivery("dlv_1123456789ABCDEFGHJKMNPQRS", 2, "uncertain")],
+                delivery("dlv_1123456789ABCDEFGHJKMNPQRS", 2, "uncertain"),
+                delivery("dlv_2123456789ABCDEFGHJKMNPQRS", 3, "handed_off")],
             "intents": [{"intent_id": INTENT, "kind": "create", "member_id": "wait",
                 "generation": 1, "origin": "spawn", "replay_key": "rk-wait",
                 "launch_digest": digest("dd"), "prompt_digest": digest("ee"),
@@ -420,13 +429,19 @@ mod tests {
     /// A commit closes the pending proposals when its policy no longer asks the human.
     #[test]
     fn a_commit_says_how_many_proposals_it_closes() {
-        let h = world();
-        for (rule, closes) in [("propose", false), ("refuse", true)] {
+        // The one proposal is of `lead`, or of `wait`, which ends with `lead`.
+        for (parent, rule, closes) in [
+            ("lead", "propose", 0),
+            ("lead", "refuse", 1),
+            ("wait", "propose", 1),
+            ("wait", "refuse", 1),
+        ] {
+            let h = asked_by(parent);
             let mut p = commit();
             p["policy"]["spawn_policy"]["out_of_policy"] = json!(rule);
             let shown = text(&h, "policy.commit", &p).unwrap();
-            let line = "\n  closes:         1 pending proposals (out_of_policy refuse)\n";
-            assert_eq!(shown.contains(line), closes, "{shown}");
+            let line = format!("\n  closes:         {closes} pending proposals\n");
+            assert!(shown.contains(&line), "{parent} {rule}: {shown}");
         }
     }
 
