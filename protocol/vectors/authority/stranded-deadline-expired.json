@@ -67,41 +67,7 @@
       "passphrases": [
         "operator"
       ],
-      "grants": [
-        {
-          "operator": "operator",
-          "kind": "operation",
-          "method": "delivery.resolve",
-          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
-          "operation_id": "op-requeue",
-          "request": {
-            "method": "delivery.resolve",
-            "params": {
-              "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
-              "delivery_id": "dlv_0123456789ABCDEFGHJKMNPQRS",
-              "operation_id": "op-requeue",
-              "action": "requeue",
-              "accept_duplicate": true
-            }
-          }
-        },
-        {
-          "operator": "operator",
-          "kind": "operation",
-          "method": "delivery.resolve",
-          "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
-          "operation_id": "op-abandon",
-          "request": {
-            "method": "delivery.resolve",
-            "params": {
-              "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
-              "delivery_id": "dlv_0123456789ABCDEFGHJKMNPQRS",
-              "operation_id": "op-abandon",
-              "action": "abandon"
-            }
-          }
-        }
-      ],
+      "grants": [],
       "authority": {
         "swarm_0123456789ABCDEFGHJKMNPQRS": {
           "authority": "kernel",
@@ -210,6 +176,7 @@
           {
             "name": "requeue",
             "caller": "operator",
+            "approve": "operator",
             "method": "delivery.resolve",
             "params": {
               "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
@@ -269,6 +236,7 @@
           {
             "name": "abandon",
             "caller": "operator",
+            "approve": "operator",
             "method": "delivery.resolve",
             "params": {
               "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",
@@ -694,6 +662,7 @@
           {
             "name": "abandon",
             "caller": "operator",
+            "approve": "operator",
             "method": "delivery.resolve",
             "params": {
               "swarm_id": "swarm_0123456789ABCDEFGHJKMNPQRS",

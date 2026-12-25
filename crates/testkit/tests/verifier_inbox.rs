@@ -599,6 +599,7 @@ mod tests {
                             swarm: Some(h.swarm),
                             operation_id: Some(format!("p{step}").parse().unwrap()),
                             request_digest: Some(digest),
+                            facts_digest: Some(h.facts_digest("policy.commit", &p)),
                             issued_at: at,
                             expires_at: WallMs(at.0.wrapping_add(300_000)),
                             consumed_at: None,

@@ -198,17 +198,14 @@ mod tests {
     #[test]
     fn abandon_and_reconcile_interleavings_do_not_overwrite() {
         let abandon = json!({"intent_id": I1, "action": "abandon", "operation_id": "op-ab"});
-        let mut f = fixture(json!([leased(I1, "archive", "uncertain")]));
-        f["grants"] = json!([{"operator": "operator", "kind": "operation",
-            "method": "intent.resolve", "operation_id": "op-ab",
-            "request": {"method": "intent.resolve", "params": abandon}}]);
+        let f = fixture(json!([leased(I1, "archive", "uncertain")]));
         // Order 1: abandon -> reconcile(done) ignored, stays failed.
         run(
             "abandon then reconcile",
             &f,
             &json!([
                 attach("a", "w", "driver_a", SWARM, 1),
-                {"name": "ab", "caller": "operator", "method": "intent.resolve", "params": abandon},
+                {"name": "ab", "caller": "operator", "approve": "operator", "method": "intent.resolve", "params": abandon},
                 evidence("rec", "w", "driver_a", &[], &[(I1, 1, "done")])
             ]),
             &json!({
@@ -226,7 +223,7 @@ mod tests {
             &json!([
                 attach("a", "w", "driver_a", SWARM, 1),
                 evidence("rec", "w", "driver_a", &[], &[(I1, 1, "done")]),
-                {"name": "ab", "caller": "operator", "method": "intent.resolve", "params": abandon}
+                {"name": "ab", "caller": "operator", "approve": "operator", "method": "intent.resolve", "params": abandon}
             ]),
             &json!({
                 "step_expectations": [

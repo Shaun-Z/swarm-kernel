@@ -216,6 +216,7 @@ mod tests {
         fn resolve<S: FixtureStore>(mut h: Harness<S>, n: usize) -> Harness<S> {
             let (method, p) = gated().remove(n);
             let consumed = stored(&h).status.state == DeliveryState::Consumed;
+            h.approve("operator", method, &p).unwrap();
             let r = call(&mut h, "operator", method, &p);
             if consumed {
                 // SPEC §15.9: "`delivery.resolve` on `consumed` gets `conflict`."

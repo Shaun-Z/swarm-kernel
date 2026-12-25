@@ -193,6 +193,7 @@ mod tests {
                 request_digest: Some(
                     request_digest_bytes(method, params.as_object().unwrap()).unwrap(),
                 ),
+                facts_digest: Some(self.h.facts_digest(method, params)),
                 issued_at: WallMs(NOW),
                 expires_at: WallMs(NOW + 300_000),
                 consumed_at: None,

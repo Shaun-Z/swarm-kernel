@@ -145,6 +145,7 @@ mod tests {
                 swarm_kernel_proto::canonical::request_digest_bytes(method, params)
                     .expect("digest"),
             ),
+            facts_digest: Some(h.facts_digest(method, p)),
             issued_at: WallMs(h.wall()),
             expires_at: WallMs(h.wall().saturating_add(300_000)),
             consumed_at: None,

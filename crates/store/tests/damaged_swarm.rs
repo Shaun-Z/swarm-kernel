@@ -1807,6 +1807,7 @@ mod tests {
             swarm: Some(h.swarm),
             operation_id: Some("op-begin".parse().unwrap()),
             request_digest: Some(digest),
+            facts_digest: Some(h.facts_digest("swarm.mode.begin", &json!(params))),
             issued_at: WallMs(NOW),
             expires_at: WallMs(NOW + 300_000),
             consumed_at: None,
@@ -2880,6 +2881,7 @@ mod tests {
             swarm: swarm.map(|s| s.parse().unwrap()),
             operation_id: operation.map(|o| o.parse().unwrap()),
             request_digest: Some(request_digest_bytes(method, p.as_object().unwrap()).unwrap()),
+            facts_digest: Some(h.facts_digest(method, p)),
             issued_at: wall,
             expires_at: WallMs(wall.0.saturating_add(300_000)),
             consumed_at: None,
@@ -4678,6 +4680,7 @@ mod tests {
                 swarm: p["swarm_id"].as_str().map(|s| s.parse().unwrap()),
                 operation_id: Some(operation.parse().unwrap()),
                 request_digest: Some(request_digest_bytes(method, p.as_object().unwrap()).unwrap()),
+                facts_digest: Some(h.facts_digest(method, p)),
                 issued_at: WallMs(NOW),
                 expires_at: WallMs(NOW + 300_000),
                 consumed_at: None,
@@ -5743,6 +5746,9 @@ mod tests {
                     WORDS.contains(&(table.as_str(), c.as_str())) && !sql.contains("= NULL WHERE"),
                 )
             };
+            let unowned = |(table, sql): &(String, String)| {
+                table == "operator_grants" && set(sql) == "swarm_id"
+            };
             // The first and the last row of each table. A row number of all Swarms is open
             // until DAMAGE-CONTAIN step 2b (N1, Lead #547).
             let row = |d: &(String, String)| d.1.split_once(" WHERE ").unwrap().1.to_owned();
@@ -5760,6 +5766,8 @@ mod tests {
             let far = damages.iter().zip(damages.iter().skip(7)).step_by(3);
             cases.extend(
                 far.filter(|(a, b)| !kind(a).0 && !kind(b).0)
+                    // A damaged approval that names no Swarm of the ledger marks none.
+                    .filter(|(a, b)| !unowned(a) && !unowned(b))
                     .map(|(a, b)| vec![a, b]),
             );
             let counts = [const { AtomicUsize::new(0) }; 2];
@@ -6575,8 +6583,9 @@ mod tests {
                     &h,
                     &format!(
                         "INSERT INTO operator_grants (grant_id, principal_id, node_id, instance_id,
-                             kind, method, swarm_id, issued_at, expires_at)
-                         VALUES (zeroblob(32), '{OP}', 'n', 'i', 'operation', 'm', '{swarm}', 1, 2)"
+                             kind, method, swarm_id, issued_at, expires_at, facts_digest)
+                         VALUES (zeroblob(32), '{OP}', 'n', 'i', 'operation', 'm', '{swarm}', 1, 2,
+                             zeroblob(32))"
                     ),
                 );
                 assert_eq!(notes(&h).unwrap(), Vec::<String>::new());

@@ -109,6 +109,7 @@ mod tests {
             swarm: Some(h.swarm),
             operation_id: Some(p["operation_id"].as_str().unwrap().parse().unwrap()),
             request_digest: Some(digest),
+            facts_digest: Some(h.facts_digest(method, p)),
             issued_at: at,
             expires_at: WallMs(at.0.wrapping_add(300_000)),
             consumed_at: None,

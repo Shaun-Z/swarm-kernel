@@ -185,65 +185,7 @@
       "passphrases": [
         "operator"
       ],
-      "grants": [
-        {
-          "operator": "operator",
-          "kind": "operation",
-          "method": "intent.resolve",
-          "operation_id": "op-r1",
-          "request": {
-            "method": "intent.resolve",
-            "params": {
-              "intent_id": "int_3123456789ABCDEFGHJKMNPQRS",
-              "action": "retry",
-              "operation_id": "op-r1"
-            }
-          }
-        },
-        {
-          "operator": "operator",
-          "kind": "operation",
-          "method": "intent.resolve",
-          "operation_id": "op-r2",
-          "request": {
-            "method": "intent.resolve",
-            "params": {
-              "intent_id": "int_1123456789ABCDEFGHJKMNPQRS",
-              "action": "retry",
-              "operation_id": "op-r2"
-            }
-          }
-        },
-        {
-          "operator": "operator",
-          "kind": "operation",
-          "method": "intent.resolve",
-          "operation_id": "op-r3",
-          "request": {
-            "method": "intent.resolve",
-            "params": {
-              "intent_id": "int_1123456789ABCDEFGHJKMNPQRS",
-              "action": "retry",
-              "operation_id": "op-r3",
-              "accept_duplicate": true
-            }
-          }
-        },
-        {
-          "operator": "operator",
-          "kind": "operation",
-          "method": "intent.resolve",
-          "operation_id": "op-r4",
-          "request": {
-            "method": "intent.resolve",
-            "params": {
-              "intent_id": "int_2123456789ABCDEFGHJKMNPQRS",
-              "action": "abandon",
-              "operation_id": "op-r4"
-            }
-          }
-        }
-      ]
+      "grants": []
     },
     "steps": [
       {
@@ -302,6 +244,7 @@
       {
         "name": "pending_closed",
         "caller": "operator",
+        "approve": "operator",
         "method": "intent.resolve",
         "params": {
           "intent_id": "int_3123456789ABCDEFGHJKMNPQRS",
@@ -312,6 +255,7 @@
       {
         "name": "needs_accept",
         "caller": "operator",
+        "approve": "operator",
         "method": "intent.resolve",
         "params": {
           "intent_id": "int_1123456789ABCDEFGHJKMNPQRS",
@@ -322,6 +266,7 @@
       {
         "name": "retry",
         "caller": "operator",
+        "approve": "operator",
         "method": "intent.resolve",
         "params": {
           "intent_id": "int_1123456789ABCDEFGHJKMNPQRS",
@@ -333,6 +278,7 @@
       {
         "name": "abandon",
         "caller": "operator",
+        "approve": "operator",
         "method": "intent.resolve",
         "params": {
           "intent_id": "int_2123456789ABCDEFGHJKMNPQRS",
