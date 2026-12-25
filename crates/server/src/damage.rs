@@ -103,13 +103,13 @@ impl<S: Store> Service<S> {
         KernelError::corrupt_store()
     }
 
-    /// `corrupt_store` when damage of `swarm` was met before.
     /// Whether no damage is known of `swarm`. A command asks after
     /// [`mark_damaged`](Self::mark_damaged).
     pub fn serves(&self, swarm: &SwarmId) -> bool {
         self.served(swarm).is_ok()
     }
 
+    /// `corrupt_store` when damage of `swarm` was met before.
     pub(crate) fn served(&self, swarm: &SwarmId) -> Result<(), KernelError> {
         if self.is_damaged(swarm) {
             return Err(self.already_met());

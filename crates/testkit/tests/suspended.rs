@@ -582,6 +582,53 @@ mod tests {
         both!(again);
     }
 
+    /// Each rotation tells of the messages that it took out of an inbox itself.
+    fn withdraws_once<S: FixtureStore>() {
+        let mut w = World::<S>::new();
+        let hand_off = |w: &mut World<S>, body: &str| {
+            w.done("a", "message.send", &w.send(LEAD, "alice", body));
+            loop {
+                let got = w.done("a", "driver.lease", &json!({"max": 1}));
+                let lease = &got["leases"][0];
+                assert!(lease.is_object(), "{body} was not leased");
+                let p = json!({"delivery_id": lease["delivery_id"],
+                    "lease_epoch": lease["lease_epoch"], "outcome": {"kind": "handed_off"}});
+                w.done("a", "driver.report", &p);
+                if lease["message"]["body"] == body {
+                    break;
+                }
+            }
+        };
+        // What the rotation reports, and what it writes.
+        let rotate = |w: &mut World<S>| {
+            let withdrawals = |w: &World<S>| {
+                let all = w.h.service.store().audit_details();
+                all.iter()
+                    .filter(|(kind, text)| kind == "delivery.leaked" && text.contains("withdrawn"))
+                    .count()
+            };
+            let before = withdrawals(w);
+            let id = PrincipalRef::Driver(DRV_A.parse().expect("driver"));
+            let forms = swarm_kernel_testkit::fakes::forms();
+            let store = w.h.service.store_mut();
+            let done = store.rotate_leaked(&id, [9; 32], WallMs(NOW + 1), &forms);
+            let done = done.expect("rotate").expect("stored");
+            let written = withdrawals(w).checked_sub(before).expect("grows");
+            (done.total.messages_withdrawn, written)
+        };
+        hand_off(&mut w, "first");
+        assert_eq!(rotate(&mut w), (1, 1));
+        assert_eq!(rotate(&mut w), (0, 0));
+        w.accept(&[("lead", LEAD), ("alice", ALICE)]);
+        hand_off(&mut w, "second");
+        assert_eq!(rotate(&mut w), (1, 1));
+    }
+
+    #[test]
+    fn a_message_is_withdrawn_once() {
+        both!(withdraws_once);
+    }
+
     /// On a `native` Swarm the holder may have replaced the session of another driver's member.
     /// The rotation ends it and names the member, and its own driver binds it again (SPEC
     /// §12.2, step 1).
@@ -842,6 +889,12 @@ mod tests {
         );
         let mail = "SELECT recipient || ' ' || state || ' ' || withdrawn FROM deliveries
             WHERE sender = 'bob' ORDER BY 1";
+        assert_eq!(texts(mail), ["alice queued 0", "lead handed_off 1"]);
+        // A mark that cannot be read does not say that the message left the inbox.
+        let mark = "PRAGMA ignore_check_constraints = 1;
+            UPDATE deliveries SET withdrawn = 7 WHERE state = 'handed_off'";
+        db.execute_batch(mark).expect("sql");
+        w.rotate();
         assert_eq!(texts(mail), ["alice queued 0", "lead handed_off 1"]);
     }
 

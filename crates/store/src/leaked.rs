@@ -292,7 +292,8 @@ fn key(r: &Row<'_>) -> Result<i64, StoreError> {
 }
 
 /// The rows that the rotation of a driver looks at, by row and as far as each can be read:
-/// neither damage nor an index that lost a row hides one, and none stops the rotation.
+/// damage hides none and stops nothing. Beside an index that lost a row the rotation is
+/// complete, or fails and changes nothing.
 fn found(
     tx: &Connection,
     stored: &BTreeSet<String>,
@@ -395,7 +396,7 @@ fn deliveries(
     each(
         tx,
         "SELECT rowid, delivery_id, swarm, recipient, state, outcome_unknown, stranded,
-            terminal_at, node, seq
+            terminal_at, node, seq, withdrawn
          FROM deliveries NOT INDEXED ORDER BY swarm, admission_order, rowid",
         |r| {
             let state = r.get::<_, String>(4).ok();
@@ -403,6 +404,11 @@ fn deliveries(
             // The time of the end comes with the end.
             let state = state.filter(|s| absent(r, 7) == Some(!s.is_terminal()));
             if state.is_some_and(|s| s.is_terminal() && s != DeliveryState::HandedOff) {
+                return Ok(());
+            }
+            // An earlier rotation took it out of the inbox. A mark that cannot be read did not.
+            let withdrawn = r.get(10).map(|Flag(f)| f).ok();
+            if state == Some(DeliveryState::HandedOff) && withdrawn == Some(true) {
                 return Ok(());
             }
             let text = |i: usize| r.get::<_, String>(i).ok();

@@ -236,7 +236,8 @@ fn for_driver(done: &Leaked, out: &mut Vec<String>) {
     if t.work_ended > 0 || !done.adopted_ended.is_empty() {
         out.push(
             "4. A member of the policy whose create was ended, and each one in \"adopted_ended\", \
-             starts only with a new create in the plan of a policy.commit."
+             starts only with a new create in the plan of a policy.commit. While the cleanup \
+             of the ended work is open, that gets member_busy: let the driver carry it out first."
                 .to_owned(),
         );
     }

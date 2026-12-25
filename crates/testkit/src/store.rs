@@ -3440,6 +3440,7 @@ fn leaked_found(t: &Tables, forms: &dyn StoredForms) -> Found<Key> {
         deliveries: deliveries
             .into_iter()
             .filter(|d| !d.status.state.is_terminal() || d.status.state == DeliveryState::HandedOff)
+            .filter(|d| d.status.state != DeliveryState::HandedOff || !d.withdrawn)
             .map(|d| DeliveryRow {
                 key: Key::Delivery(d.delivery_id),
                 id: Some(d.delivery_id),

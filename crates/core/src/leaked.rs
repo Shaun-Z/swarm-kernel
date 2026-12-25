@@ -73,7 +73,8 @@ pub struct CredentialRow {
     pub session: Option<SessionId>,
 }
 
-/// A delivery that has not readably ended for good, or is `handed_off`.
+/// A delivery that has not readably ended for good, or is `handed_off` and not yet
+/// readably withdrawn.
 #[derive(Clone, Debug)]
 pub struct DeliveryRow<K> {
     pub key: K,
