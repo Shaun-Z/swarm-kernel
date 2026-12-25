@@ -1633,7 +1633,7 @@ mod tests {
              ALTER TABLE swarm_authority DROP COLUMN placed_by;
              ALTER TABLE intents DROP COLUMN placed_by;
              ALTER TABLE sessions DROP COLUMN suspended;
-             ALTER TABLE deliveries DROP COLUMN withdrawn; PRAGMA user_version = 21"
+             DROP INDEX deliveries_open; ALTER TABLE deliveries DROP COLUMN withdrawn; PRAGMA user_version = 21"
         ))
         .expect("as before schema 22");
         let dir = w.store().dir().expect("a directory").to_owned();
