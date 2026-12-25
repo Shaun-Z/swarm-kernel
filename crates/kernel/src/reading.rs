@@ -68,6 +68,7 @@ fn open_refusal(home: &Path, e: &OpenError) -> Refusal {
         OpenError::UnsafeFile(_) | OpenError::Unavailable => "ledger_unusable",
         OpenError::Corrupt
         | OpenError::AuditNumbers
+        | OpenError::NobodysPassphrase
         | OpenError::DamagedUpgrade(_)
         | OpenError::DamagedName { .. }
         | OpenError::OtherSchema => "corrupt_store",

@@ -1923,7 +1923,7 @@ impl SqliteStore {
     /// have none, nobody knows who has to be asked for an approval, and nothing is served.
     fn passphrases_as_owned(&self, notes: &mut Vec<String>) -> Result<(), OpenError> {
         match crate::operator::nobodys_passphrase(&self.conn) {
-            Ok((_, true)) => Err(OpenError::Corrupt),
+            Ok((_, true)) => Err(OpenError::NobodysPassphrase),
             Ok((true, false)) => {
                 notes.push(row_note("passphrase"));
                 Ok(())
@@ -2493,12 +2493,15 @@ mod tests {
         use swarm_kernel_core::operator::OperatorStore as _;
         const A: &str = "op_2123456789ABCDEFGHJKMNPQRS";
         const B: &str = "op_3123456789ABCDEFGHJKMNPQRS";
+        const DRIVER: &str = "drv_2123456789ABCDEFGHJKMNPQRS";
         let passphrase =
             |of: &str| format!("INSERT INTO operator_passphrase VALUES ({of}, 'p', 'r', 1, 1, 1);");
         let principals = format!(
             "PRAGMA foreign_keys = OFF;
              INSERT INTO principals (principal_id, kind, epoch, token_hash, revoked)
-             VALUES ('{A}', 'operator', 1, zeroblob(32), 0), ('{B}', 'operator', 1, NULL, 1);"
+             VALUES ('{A}', 'operator', 1, zeroblob(32), 0), ('{B}', 'operator', 1, NULL, 1);
+             INSERT INTO principals (principal_id, kind, operator, epoch, token_hash, revoked)
+             VALUES ('{DRIVER}', 'driver', '{A}', 1, randomblob(32), 0);"
         );
         let other = |of: &str| {
             format!("PRAGMA foreign_keys = OFF; UPDATE operator_passphrase SET principal_id = {of}")
@@ -2512,6 +2515,7 @@ mod tests {
             "CAST(x'ff' AS TEXT)",
             "'op_9'",
             &format!("'{B}'"),
+            &format!("'{DRIVER}'"),
         ];
         for (n, of) in nobody.into_iter().enumerate() {
             let fill = principals.clone() + &passphrase(&mine);
@@ -2523,7 +2527,11 @@ mod tests {
             assert_eq!(has(&store), Err(StoreError::corrupt()), "{of}");
             assert!(store.passphrase(&A.parse().unwrap()).is_err(), "{of}");
             drop(store);
-            assert_eq!(serve(&dir).unwrap_err(), OpenError::Corrupt, "{of}");
+            assert_eq!(
+                serve(&dir).unwrap_err(),
+                OpenError::NobodysPassphrase,
+                "{of}"
+            );
             std::fs::remove_dir_all(&dir).unwrap();
 
             // It is of nobody who acts when the operator has its own.

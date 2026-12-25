@@ -105,6 +105,7 @@ fn run(inv: Invocation) -> Result<(), String> {
                 open_ledger(&home, SqliteStore::open_to_revoke)?.map_err(|e| match e {
                     OpenError::Corrupt
                     | OpenError::OtherSchema
+                    | OpenError::NobodysPassphrase
                     | OpenError::DamagedUpgrade(_)
                     | OpenError::DamagedName { .. } => not_revoked(&e, &name(&id)),
                     e => opening(e),
@@ -539,7 +540,7 @@ fn prepare(
     };
     let store = SqliteStore::open_read_only(home, Arc::new(NoFaults)).map_err(|e| match e {
         OpenError::NeedsMigration(v) => format!("store: {}", steps::older_schema(home, v)),
-        OpenError::Corrupt => format!("corrupt_store: {e}"),
+        OpenError::Corrupt | OpenError::NobodysPassphrase => format!("corrupt_store: {e}"),
         e => format!("store: {e}"),
     })?;
     let settings = config::load(home, Config::new(NodeId::from_u128(0)))?;

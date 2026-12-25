@@ -300,6 +300,9 @@ pub enum OpenError {
         /// If the row says it readably.
         swarm: Option<SwarmId>,
     },
+    /// A stored passphrase names no operator that is stored and not revoked, and an operator
+    /// has none: nobody can say who has to be asked for an approval (SPEC §15.11).
+    NobodysPassphrase,
     /// The tables, indexes or triggers are not the ones that the migrations make.
     OtherSchema,
     /// SQLite or the file system refused; no details are exposed.
@@ -346,6 +349,10 @@ impl std::fmt::Display for OpenError {
                      after its repair"
                 )
             }
+            OpenError::NobodysPassphrase => f.write_str(
+                "the ledger is damaged: a row of the table operator_passphrase names no operator \
+                 that is stored and not revoked, and an operator has no passphrase",
+            ),
             OpenError::OtherSchema => f.write_str(
                 "the tables of the ledger are not the ones this kernel makes: the ledger is \
                  damaged, or another build of the kernel made it",

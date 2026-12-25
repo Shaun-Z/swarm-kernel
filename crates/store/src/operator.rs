@@ -68,11 +68,12 @@ pub(crate) fn forget_operator(tx: &Connection, principal: &str) -> Result<(), St
     .map(drop)
 }
 
-/// SQL for a passphrase that is nobody's. A revocation deletes the passphrase with the token,
+/// SQL for a passphrase that is nobody's: only operators have one. A revocation deletes the passphrase with the token,
 /// so the name in this row is damaged, or the row that it named is lost.
 const NOBODYS_PASSPHRASE: &str = "SELECT 1 FROM operator_passphrase AS o NOT INDEXED
     WHERE NOT EXISTS (SELECT 1 FROM principals AS p NOT INDEXED
-        WHERE p.principal_id = o.principal_id AND NOT (p.revoked = 1 AND p.token_hash IS NULL))";
+        WHERE p.principal_id = o.principal_id AND p.kind = 'operator'
+          AND NOT (p.revoked = 1 AND p.token_hash IS NULL))";
 
 /// Whether a passphrase is stored that is nobody's, and whether it could be the one of an
 /// operator that is not revoked and has none.
