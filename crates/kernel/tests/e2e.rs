@@ -261,8 +261,14 @@ mod tests {
             Ok(c)
         }
 
+        /// Writes one frame. When the kernel has closed the connection by then, the next read
+        /// says so (`closed`), after what the kernel still sent.
         fn send(&mut self, payload: &[u8]) {
-            self.stream.write_all(&frame(payload)).unwrap();
+            use std::io::ErrorKind::{BrokenPipe, ConnectionReset};
+            match self.stream.write_all(&frame(payload)) {
+                Err(e) if matches!(e.kind(), BrokenPipe | ConnectionReset) => {}
+                done => done.unwrap(),
+            }
         }
 
         /// The next frame, or why there is none: the kernel closed the connection
