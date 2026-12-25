@@ -435,6 +435,92 @@ mod tests {
         }
     }
 
+    const LARGEST: u64 = 9_007_199_254_740_991;
+
+    /// `attach_epoch:worker_generation` of driver A and of driver B.
+    fn numbers(h: &H) -> Vec<String> {
+        let all = "SELECT attach_epoch || ':' || worker_generation FROM driver_attachments
+            ORDER BY driver";
+        texts(&raw(h), all)
+    }
+
+    /// The thief attaches with the largest number while the command runs. Whoever commits
+    /// first, no number of the thief is left: the honest driver attaches with the smallest.
+    /// Another driver of the Swarm notices nothing.
+    #[test]
+    fn an_attach_at_the_same_moment_leaves_no_number() {
+        for point in [None, Some(points::ATTACH)] {
+            let mut h = world();
+            attach(&mut h, "a", 1);
+            attach(&mut h, "b", 5);
+            let dir = h.service.store().dir().unwrap().to_owned();
+            let command = move || {
+                let mut s = SqliteStore::open(&dir, Arc::new(NoFaults)).unwrap();
+                s.rotate_leaked(&who(A), [9; 32], WallMs(NOW + 1)).unwrap();
+            };
+            let p = json!({"swarm_id": SWARM, "worker_generation": LARGEST,
+                "binding_kinds": ["paseo"], "operation_id": "thief"});
+            let r = if let Some(point) = point {
+                h.faults.hook(point, command);
+                call(&mut h, "a", "driver.attach", &p)
+            } else {
+                let r = call(&mut h, "a", "driver.attach", &p);
+                command();
+                r
+            };
+            let case = format!("{point:?}: {r}");
+            assert_eq!(r.get("error").is_some(), point.is_some(), "{case}");
+            let own = if point.is_some() { "1:0" } else { "2:0" };
+            assert_eq!(numbers(&h), [own, "1:5"], "{case}");
+            // The old token opens nothing with the number that is free again.
+            let again = json!({"swarm_id": SWARM, "worker_generation": 0,
+                "binding_kinds": ["paseo"], "operation_id": "again"});
+            let r = call(&mut h, "a", "driver.attach", &again);
+            assert_eq!(r["error"]["code"], "unauthenticated", "{case}: {r}");
+            let mut c = h.caller("a").unwrap().on(ConnectionId(3));
+            c.credential_epoch = Some(2);
+            let r = h.call_at(&c, Version::V0_3, "driver.attach", &again);
+            let r: Value = serde_json::from_slice(&r.raw).unwrap();
+            assert!(r.get("error").is_none(), "{case}: {r}");
+        }
+    }
+
+    /// The number, the token and the credentials change together or not at all.
+    #[test]
+    fn a_number_never_goes_back_without_the_token() {
+        for point in [points::PRINCIPAL, points::PRINCIPAL_COMMIT] {
+            let mut h = issued();
+            attach(&mut h, "a", LARGEST);
+            h.faults.arm(point, 1);
+            let store = h.service.store_mut();
+            let r = store.rotate_leaked(&who(A), [9; 32], WallMs(NOW + 1));
+            assert!(r.is_err(), "{point}");
+            assert_eq!(numbers(&h), [format!("1:{LARGEST}")], "{point}");
+            assert!(works(&h, 1), "{point}");
+            leaked(&mut h, A);
+            assert_eq!(numbers(&h), ["1:0"], "{point}");
+        }
+    }
+
+    /// No number that somebody damaged stops the command, and none keeps the driver out.
+    #[test]
+    fn a_damaged_number_goes_back_too() {
+        for value in ["-1", "9007199254740992", "9223372036854775807"] {
+            let mut h = issued();
+            attach(&mut h, "a", 3);
+            attach(&mut h, "b", 5);
+            raw(&h)
+                .execute_batch(&format!(
+                    "UPDATE driver_attachments SET worker_generation = {value}
+                     WHERE driver = '{A}'"
+                ))
+                .unwrap();
+            assert_eq!(leaked(&mut h, A).issued, 1, "{value}");
+            assert_eq!(numbers(&h), ["1:0", "1:5"], "{value}");
+            assert!(!works(&h, 1) && works(&h, 2), "{value}");
+        }
+    }
+
     /// The operator repeats the thief's approved operation with its new token: there is no token
     /// in the answer, and nothing is live.
     #[test]
