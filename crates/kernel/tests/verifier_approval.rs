@@ -123,6 +123,11 @@ mod tests {
             Self::on(&json!({"origin": "created", "authority": "kernel", "native_mode": "off"}))
         }
 
+        /// A Swarm of the extension under kernel authority.
+        fn registered() -> Self {
+            Self::on(&json!({"authority": "kernel", "native_mode": "off", "mode_revision": 1}))
+        }
+
         fn on(authority: &Value) -> Self {
             let session = |id: &str, name: &str| {
                 json!({"session_id": id, "member_id": name, "driver_id": DRV, "epoch": 1,
@@ -136,7 +141,7 @@ mod tests {
                     "observer": {"kind": "observer", "id": OBS, "scopes": [NATIVE],
                         "operator": OP, "capabilities": ["ext.paseo"]},
                     "driver": {"kind": "driver", "id": DRV, "scopes": [SWARM], "operator": OP,
-                        "capabilities": ["ack", "lifecycle"]}},
+                        "capabilities": ["ack", "lifecycle", "ext.paseo"]}},
                 "authority": {SWARM: authority,
                     NATIVE: {"authority": "native", "native_mode": "off"}},
                 "sessions": [session(LEAD, "lead"), session(ALICE, "alice")],
@@ -2188,7 +2193,7 @@ mod tests {
     /// V3: what else the call ends is in the summary.
     #[test]
     fn vc_the_summary_names_the_work_that_ends_with_it() {
-        let mut w = World::new();
+        let mut w = World::registered();
         let mut p = w.commit(&["lead", "alice", "bob", "carol"]);
         p["plan"] = json!([w.create_of("bob"), w.create_of("carol")]);
         p["publication"] = json!({"publication_digest": digest("cc"), "replay_key": "rk-p"});
@@ -2199,6 +2204,7 @@ mod tests {
         let ended = "SELECT count(*) FROM intents WHERE reason = 'dependency_failed'";
         assert_eq!(w.one(ended), "2");
 
+        let mut w = World::new();
         w.spawn("alice", "kid");
         let p = json!({"swarm_id": SWARM, "member_id": "kid", "expected_session": null,
             "operation_id": w.op()});
@@ -2527,7 +2533,11 @@ mod tests {
 
     /// A Swarm with an open intent of each kind that waits for no other one: its `kind`.
     fn open_intent(kind: &str) -> (World, String) {
-        let mut w = World::new();
+        // Only a registered Swarm can have a `publish` (SPEC §15.12).
+        let mut w = match kind {
+            "publish" => World::registered(),
+            _ => World::new(),
+        };
         let mut p = match kind {
             "create" => {
                 w.spawn("alice", "kid");
