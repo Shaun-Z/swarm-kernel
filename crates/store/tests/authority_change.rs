@@ -1945,12 +1945,18 @@ mod tests {
             self.h.tick().unwrap();
         }
 
-        /// The retention has removed everything that is old enough.
+        /// The retention has removed everything that is old enough. The latest generation of a
+        /// member stays while a live one names it as its parent (SPEC §15.11), also when the
+        /// policy has taken the member over.
         fn pruned(&mut self) {
             for _ in 0..3 {
                 self.later(31 * 24 * 60);
             }
-            let old = "SELECT member_id FROM lineage WHERE state = 'terminated'
+            let old = "SELECT member_id FROM lineage AS m WHERE state = 'terminated'
+                AND (EXISTS (SELECT 1 FROM lineage AS n WHERE n.swarm_id = m.swarm_id
+                        AND n.member_id = m.member_id AND n.generation > m.generation)
+                    OR NOT EXISTS (SELECT 1 FROM lineage AS c WHERE c.swarm_id = m.swarm_id
+                        AND c.parent_member_id = m.member_id AND c.state <> 'terminated'))
                 UNION ALL SELECT member_id FROM spawn_history";
             assert_eq!(self.rows(old), [""; 0], "{}: not pruned", self.what);
         }
