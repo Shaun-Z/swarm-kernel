@@ -224,6 +224,34 @@ fn upsert_lineage(tx: &Connection, m: &LineageMember) -> Result<(), StoreError> 
     .map(drop)
 }
 
+// ---------------------------------------------------------------- launches
+
+pub(crate) const LAUNCH_COLUMNS: &str =
+    "swarm_id, member_id, generation, launch_digest, prompt_digest, binding_kind";
+
+pub(crate) fn launch_from(r: &Row<'_>) -> rusqlite::Result<Result<ApprovedLaunch, StoreError>> {
+    let raw = (
+        r.get::<_, String>(0)?,
+        r.get::<_, String>(1)?,
+        r.get::<_, i64>(2)?,
+        r.get::<_, Vec<u8>>(3)?,
+        r.get::<_, Vec<u8>>(4)?,
+        r.get::<_, String>(5)?,
+    );
+    Ok((|| {
+        Ok(ApprovedLaunch {
+            swarm: parse(&raw.0)?,
+            member_id: parse(&raw.1)?,
+            generation: uint(raw.2)?,
+            launch: LaunchDigests {
+                launch: bytes32(raw.3)?,
+                prompt: bytes32(raw.4)?,
+            },
+            binding_kind: BindingKind::parse(&raw.5).map_err(|_| corrupt())?,
+        })
+    })())
+}
+
 // ---------------------------------------------------------------- proposals
 
 pub(crate) const PROPOSAL_COLUMNS: &str = "proposal_id, swarm_id, parent_member_id, member_id, provider, \
@@ -1228,27 +1256,16 @@ impl LifecycleStore for SqliteStore {
         generation: u64,
     ) -> Result<Option<ApprovedLaunch>, StoreError> {
         self.read_for(swarm, "launch", |c| {
-            let row: Option<(Vec<u8>, Vec<u8>, String)> = c
-                .query_row(
-                    "SELECT launch_digest, prompt_digest, binding_kind FROM member_launch
-                     WHERE swarm_id = ?1 AND member_id = ?2 AND generation = ?3",
-                    params![swarm.to_string(), member.as_str(), int(generation)?],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-                )
-                .optional()
-                .map_err(|e| sql_err(&e))?;
-            row.map(|(l, p, k)| {
-                Ok(ApprovedLaunch {
-                    swarm: *swarm,
-                    member_id: member.clone(),
-                    generation,
-                    launch: LaunchDigests {
-                        launch: bytes32(l)?,
-                        prompt: bytes32(p)?,
-                    },
-                    binding_kind: BindingKind::parse(&k).map_err(|_| corrupt())?,
-                })
-            })
+            c.query_row(
+                &format!(
+                    "SELECT {LAUNCH_COLUMNS} FROM member_launch
+                     WHERE swarm_id = ?1 AND member_id = ?2 AND generation = ?3"
+                ),
+                params![swarm.to_string(), member.as_str(), int(generation)?],
+                launch_from,
+            )
+            .optional()
+            .map_err(|e| sql_err(&e))?
             .transpose()
         })
     }

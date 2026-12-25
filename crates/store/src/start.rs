@@ -907,7 +907,7 @@ impl SqliteStore {
         // A session's ninth column compares it with other rows, which happens below.
         let sessions = crate::SESSION_COLUMNS.replace(crate::SESSION_LATEST, "0");
         let deliveries = format!("{}, terminal_at", crate::DELIVERY_COLUMNS);
-        let tables: [(&str, &str, &str, usize, Reads); 10] = [
+        let tables: [(&str, &str, &str, usize, Reads); 11] = [
             (
                 "credentials AS t",
                 crate::credential::COLUMNS,
@@ -938,6 +938,13 @@ impl SqliteStore {
                 "intent",
                 1,
                 |r| read(crate::lifecycle::intent_from(r)),
+            ),
+            (
+                "member_launch AS t",
+                crate::lifecycle::LAUNCH_COLUMNS,
+                "launch",
+                0,
+                |r| read(crate::lifecycle::launch_from(r)),
             ),
             (
                 "shadow_windows AS t",
