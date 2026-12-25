@@ -1930,7 +1930,7 @@ They carry it only when the Swarm's `origin` is `registered` and the connection 
 | `member_busy` | `policy.commit` | A plan does not touch a member that has an open intent (§14.8), and a hidden `rebind` is one |
 | `replay_key_in_use` | `policy.commit`, `member.spawn`, `member.approve`, `member.reset` | A `replay_key` names one native object, whichever intent uses it |
 | `busy` | `policy.commit`, `member.spawn`, `member.approve`, `member.reset` | The limits of open intents (§14.7) count hidden ones, because the kernel stores and serves all of them |
-| `pending` | `intent.list` | The `state` of a `create` or `reset` that waits for a hidden `publish` or `workspace`. `driver.intents` does not lease it before that is done, and no `depends_on` says so |
+| `pending` | `intent.list` | The `state` of a core intent that waits for a hidden one: for the `publish` or `workspace` of its plan, or while a `rebind` of its member runs. `driver.intents` does not lease it before that has ended, and no `depends_on` says so |
 | `dependency_failed` | `intent.list` | The `reason` of an intent when the hidden intent that it waited for failed or was cancelled, so that it can never run |
 | `switch_abandoned` | `intent.list` | The `reason` of a core intent that a switch ended |
 | `downgraded` | `intent.list` | The `reason` of a core intent that an offline downgrade (§12.5) ended |

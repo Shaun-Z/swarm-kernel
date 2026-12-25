@@ -1269,6 +1269,54 @@ mod tests {
         (ids, r.get("next_cursor").cloned().unwrap_or(Value::Null))
     }
 
+    /// `driver.intents`: a hidden intent takes no place, also when it is the older one. While
+    /// a hidden `rebind` of a member runs, a core intent of that member waits.
+    fn leases<S: FixtureStore>() {
+        let mut w = World::<S>::seeded(&[
+            invisible("old", "publish", json!({})),
+            invisible("run", "rebind", json!({})),
+            intent("rob", "reset", "rob", json!({})),
+            intent("bob", "reset", "bob", json!({})),
+            invisible(
+                "new",
+                "workspace",
+                json!({"placement": {"project_ref": "p",
+                "workspace_ref": "w"}}),
+            ),
+        ]);
+        let ask = json!({"swarm_id": ON, "max": 1});
+        w.attach(1);
+        let run = w.ext("driver.intents", &json!({"swarm_id": ON, "max": 2}));
+        let ids = |r: &Value| -> Vec<Value> {
+            let all = r["intents"].as_array().unwrap().iter();
+            all.map(|i| i["intent_id"].clone()).collect()
+        };
+        assert_eq!(
+            ids(&w.done("driver", "driver.intents", &ask)),
+            [json!(intent_id("bob"))]
+        );
+        assert_eq!(
+            ids(&w.done("driver", "driver.intents", &ask)),
+            [Value::Null; 0]
+        );
+        let run = run["intents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["kind"] == "rebind");
+        let run = run.unwrap();
+        w.ext(
+            "driver.intent_report",
+            &json!({"intent_id": run["intent_id"],
+            "lease_epoch": run["lease_epoch"],
+            "outcome": {"kind": "refused", "retryable": false, "reason": "no"}}),
+        );
+        assert_eq!(
+            ids(&w.done("driver", "driver.intents", &ask)),
+            [json!(intent_id("rob"))]
+        );
+    }
+
     /// `intent.list` in pages: hidden intents take no place, a position is one visible ID,
     /// and every ID that the caller cannot see is the same `invalid_params`.
     fn cursors<S: FixtureStore>() {
@@ -1552,6 +1600,6 @@ mod tests {
         }
     }
 
-    on_both_stores!(twins hidden_ids origins cursors stored_results extension_data
+    on_both_stores!(twins leases hidden_ids origins cursors stored_results extension_data
         generated_in_format_2 after_an_abort);
 }
