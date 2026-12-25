@@ -336,19 +336,17 @@ fn run(inv: Invocation) -> Result<(), String> {
             };
             let (mut store, _lock) = open_ledger(&home, open)?.map_err(|e| {
                 let nobodys = matches!(e, OpenError::NobodysPassphrase);
-                let mut text = opening(e);
+                let text = opening(e);
                 if leaked && nobodys {
-                    text.push_str(&format!(
-                        ". To take everything away from {0} before that: swarm-kernel principal \
-                         revoke --id {0}",
-                        name(&id)
-                    ));
+                    format!("{text}. {}", leaked::not_done(&id))
+                } else {
+                    text
                 }
-                text
             })?;
             store.take_damage();
             // Before a token file is written; the rotation reads the row again.
-            store.principal(&id).map_err(|e| needed(&store, e.into()))?;
+            let known = store.principal(&id).map_err(|e| needed(&store, e.into()))?;
+            let works = known.is_some_and(|p| !p.revoked);
             let token = auth::fresh_token(&os::OsRandom).map_err(admin)?;
             let mut rotated = false;
             let mut ended = None;
@@ -365,12 +363,8 @@ fn run(inv: Invocation) -> Result<(), String> {
                 rotated = true;
                 Ok(more)
             });
-            if leaked && !rotated {
-                complain(&format!(
-                    "Nothing is changed: the old token still works. To stop whoever has it: \
-                     swarm-kernel principal revoke --id {0}",
-                    name(&id)
-                ));
+            if let (true, false, true, Err(e)) = (leaked, rotated, works, &done) {
+                return Err(format!("{e}. {}", leaked::not_done(&id)));
             }
             if let Some(ended) = &ended {
                 for line in leaked::advice(&id, ended) {

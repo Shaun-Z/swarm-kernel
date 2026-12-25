@@ -448,11 +448,12 @@ mod tests {
             let kid: swarm_kernel_core::ids::MemberId = "kid".parse().unwrap();
             assert_eq!(done.adopted_ended, [(w.h.swarm, kid)]);
             // The one that runs stays, and a human looks at it.
-            let busy = (
-                Some(w.h.swarm),
-                Some("busy".parse().unwrap()),
-                Some(LineageState::Active),
-            );
+            let busy = swarm_kernel_core::credential::SpawnedMember {
+                swarm: Some(w.h.swarm),
+                member: Some("busy".parse().unwrap()),
+                state: Some(LineageState::Active),
+                adopted: Some(true),
+            };
             assert_eq!((done.spawned_count, done.spawned), (1, vec![busy]));
             let ended = w.lineage("kid");
             assert_eq!(ended.state, LineageState::Terminated);

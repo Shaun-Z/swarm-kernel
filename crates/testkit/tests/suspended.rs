@@ -130,7 +130,7 @@ mod tests {
 
     impl<S: FixtureStore> World<S> {
         /// lead and alice are at driver A, bob at B. kid is a generated member below lead
-        /// that B runs.
+        /// that A asked for and B runs.
         fn new() -> Self {
             let driver = |id: &str| {
                 json!({"kind": "driver", "id": id, "scopes": [SWARM], "operator": OP,
@@ -205,7 +205,8 @@ mod tests {
                 w.rotate();
             }
             if stage == Stage::Accepted {
-                w.accept(&[("lead", LEAD), ("alice", ALICE)]);
+                let kid = w.kid["session_id"].as_str().expect("id").to_owned();
+                w.accept(&[("lead", LEAD), ("alice", ALICE), ("kid", &kid)]);
                 w.lead = w.credential(LEAD).expect("issue");
                 w.alice = w.credential(ALICE).expect("issue");
             }
@@ -483,7 +484,11 @@ mod tests {
                     } else {
                         &["forbidden not_live", "left out", "unauthenticated"]
                     };
-                    let right = if refused {
+                    let right = if label == "below" && stage != Stage::Before {
+                        // The rotation rejected it: kid, whose proposal it is, counts as the
+                        // driver's.
+                        answer == "conflict proposal_closed"
+                    } else if refused {
                         refusals.contains(&answer.as_str())
                     } else {
                         answer == "ok"
@@ -815,7 +820,7 @@ mod tests {
             let all = done.expect("stored").total;
             // Every rule had work.
             assert!(all.messages_ended > 0 && all.messages_withdrawn > 0);
-            assert!(all.sessions_suspended == 2 && all.work_ended > 0);
+            assert!(all.sessions_suspended == 3 && all.work_ended > 0);
             assert!(all.members_terminated > 0 && all.proposals_rejected > 0);
             Ok(())
         };
@@ -824,7 +829,8 @@ mod tests {
 
         w.rotate();
         let store = w.h.service.store();
-        let seen: Vec<SeenSession> = [("lead", LEAD), ("alice", ALICE)]
+        let kid = w.kid["session_id"].as_str().expect("id");
+        let seen: Vec<SeenSession> = [("lead", LEAD), ("alice", ALICE), ("kid", kid)]
             .iter()
             .map(|(member, session)| {
                 let session = session.parse().expect("id");
@@ -845,8 +851,8 @@ mod tests {
             Ok(())
         };
         let checks = at_every_write(&w.dir(), accept);
-        // Before, after each of the two rows and at the commit.
-        assert!(checks >= 4, "{checks}");
+        // Before, after each of the three rows and at the commit.
+        assert!(checks >= 5, "{checks}");
     }
 
     /// Only a row that readably says that another principal asked, or sent, spares something: a
@@ -854,9 +860,8 @@ mod tests {
     #[test]
     fn what_cannot_be_read_counts_as_the_drivers() {
         let mut w = World::<SqliteStore>::new();
-        let kid = w.kid["session_id"].as_str().expect("id").to_owned();
         for name in ["unrecorded", "unreadable", "sound"] {
-            w.done("b", "member.spawn", &w.spawn(&kid, name, "in"));
+            w.done("b", "member.spawn", &w.spawn(BOB, name, "in"));
         }
         // bob sent the one that A leased; "to alice" is sound.
         let report = json!({"delivery_id": w.lease["delivery_id"],

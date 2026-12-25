@@ -2278,7 +2278,7 @@ mod tests {
         );
         assert_eq!(
             out["spawned"],
-            json!([{"swarm_id": swarm, "member_id": "runs", "state": "active"}])
+            json!([{"swarm_id": swarm, "member_id": "runs", "state": "active", "adopted": false}])
         );
         // Everything that the thief sent is over, also for carol, who polls. No order of the
         // steps matters for that, and no policy changes.

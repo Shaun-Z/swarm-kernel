@@ -15,8 +15,8 @@ use swarm_kernel_core::ids::{
     BindingKind, CredentialId, DriverId, Epoch, IntentId, MemberId, SessionId, SwarmId,
 };
 use swarm_kernel_core::leaked::{
-    self, Change, CredentialRow, DeliveryRow, Found, IntentRow, LastLease, MemberRow, ProposalRow,
-    SessionRow, SpawnRow, StoredForms, Theirs,
+    self, Change, CredentialRow, DeliveryRow, Found, IntentRow, LastLease, MemberRow, Origin,
+    ProposalRow, SessionRow, SpawnRow, StoredForms, Theirs, WorkRow,
 };
 use swarm_kernel_core::lineage::{IntentState, IntentUpsert, LineageState, ProposalState};
 use swarm_kernel_core::traits::{AuditEvent, FaultInjector, PrincipalRef, StoreError, WallMs};
@@ -291,6 +291,14 @@ fn key(r: &Row<'_>) -> Result<i64, StoreError> {
     r.get(0).map_err(|e| sql_err(&e))
 }
 
+fn principals(stored: &BTreeSet<String>) -> Found<i64> {
+    let ids = stored.iter().filter_map(|p| parse_principal(p).ok());
+    Found {
+        principals: ids.collect(),
+        ..Found::default()
+    }
+}
+
 /// The rows that the rotation of a driver looks at, by row and as far as each can be read:
 /// damage hides none and stops nothing. Beside an index that lost a row the rotation is
 /// complete, or fails and changes nothing.
@@ -299,13 +307,7 @@ fn found(
     stored: &BTreeSet<String>,
     forms: &dyn StoredForms,
 ) -> Result<Found<i64>, StoreError> {
-    let mut out = Found {
-        principals: stored
-            .iter()
-            .filter_map(|p| parse_principal(p).ok())
-            .collect(),
-        ..Found::default()
-    };
+    let mut out = principals(stored);
     each(
         tx,
         "SELECT swarm_id, authority FROM swarm_authority NOT INDEXED",
@@ -396,7 +398,7 @@ fn deliveries(
     each(
         tx,
         "SELECT rowid, delivery_id, swarm, recipient, state, outcome_unknown, stranded,
-            terminal_at, node, seq, withdrawn
+            terminal_at, node, seq, withdrawn, sender
          FROM deliveries NOT INDEXED ORDER BY swarm, admission_order, rowid",
         |r| {
             let state = r.get::<_, String>(4).ok();
@@ -430,6 +432,7 @@ fn deliveries(
                 key: key(r)?,
                 id: read(r, 1),
                 swarm: read(r, 2),
+                from: read(r, 11),
                 recipient: read(r, 3),
                 state,
                 outcome_unknown: r.get(5).map(|Flag(f)| f).ok(),
@@ -446,7 +449,7 @@ fn intents(tx: &Connection, out: &mut Found<i64>) -> Result<(), StoreError> {
         tx,
         "SELECT rowid, intent_id, swarm_id, kind, origin, state, outcome_unknown, lease_epoch,
             lease_driver, pin_driver, pin_kind, member_id, generation, replay_key, binding_kind,
-            depends_on, settled_at, seq
+            depends_on, settled_at, seq, expected_session
          FROM intents NOT INDEXED ORDER BY swarm_id, seq, rowid",
         |r| {
             let text = |i: usize| r.get::<_, String>(i).ok();
@@ -469,9 +472,6 @@ fn intents(tx: &Connection, out: &mut Found<i64>) -> Result<(), StoreError> {
             }
             let state = text(5).and_then(|s| IntentState::parse(&s));
             let state = state.filter(|s| absent(r, 16) == Some(!s.is_terminal()));
-            if state.is_some_and(IntentState::is_terminal) {
-                return Ok(());
-            }
             let lease = match r.get::<_, Option<String>>(8) {
                 Ok(None) => LastLease::None,
                 Ok(Some(d)) => d
@@ -479,8 +479,26 @@ fn intents(tx: &Connection, out: &mut Found<i64>) -> Result<(), StoreError> {
                     .map_or(LastLease::Unreadable, LastLease::By),
                 Err(_) => LastLease::Unreadable,
             };
+            let lease_epoch = number(r, 7);
+            // An empty text is a list of nothing.
+            let depends_on = text(15).and_then(|on| {
+                let on = on.split(',').filter(|_| !on.is_empty());
+                on.map(|d| d.parse().ok())
+                    .collect::<Option<Vec<IntentId>>>()
+            });
+            if let Some(id) = id {
+                let row = WorkRow {
+                    state,
+                    lease_epoch,
+                    lease,
+                    depends_on: depends_on.clone(),
+                };
+                out.work.insert(id, row);
+            }
+            if state.is_some_and(IntentState::is_terminal) {
+                return Ok(());
+            }
             let kind_at = |i: usize| text(i).and_then(|k| BindingKind::parse(&k).ok());
-            let depends_on = text(15).unwrap_or_default();
             out.intents.push(IntentRow {
                 key: key(r)?,
                 id,
@@ -489,7 +507,7 @@ fn intents(tx: &Connection, out: &mut Found<i64>) -> Result<(), StoreError> {
                 origin: text(4).and_then(|o| swarm_kernel_core::lineage::IntentOrigin::parse(&o)),
                 state,
                 outcome_unknown: r.get(6).map(|Flag(f)| f).ok(),
-                lease_epoch: number(r, 7),
+                lease_epoch,
                 lease,
                 pin: read(r, 9)
                     .zip(kind_at(10))
@@ -498,10 +516,8 @@ fn intents(tx: &Connection, out: &mut Found<i64>) -> Result<(), StoreError> {
                 generation,
                 replay_key: read(r, 13),
                 binding_kind: kind_at(14),
-                depends_on: depends_on
-                    .split(',')
-                    .filter_map(|d| d.parse().ok())
-                    .collect(),
+                session: read(r, 18),
+                depends_on,
             });
             Ok(())
         },
@@ -518,7 +534,7 @@ fn members(
     each(
         tx,
         "SELECT rowid, swarm_id, member_id, generation, state, admitted_at, activated_at,
-            activated_epoch, terminated_at, terminated_reason IS NULL
+            activated_epoch, terminated_at, terminated_reason IS NULL, parent_member_id
          FROM lineage NOT INDEXED ORDER BY swarm_id, member_id, generation, rowid",
         |r| {
             let bound = absent(r, 6) == Some(false) && absent(r, 7) == Some(false);
@@ -541,6 +557,7 @@ fn members(
                 swarm: read(r, 1),
                 member: read(r, 2),
                 generation: number(r, 3).filter(|g| *g > 0),
+                parent: read(r, 10),
                 state,
                 admitted_at: number(r, 5).map(WallMs),
                 bound,
@@ -550,7 +567,8 @@ fn members(
     )?;
     each(
         tx,
-        "SELECT rowid, proposal_id, swarm_id, member_id, state, decided_at
+        "SELECT rowid, proposal_id, swarm_id, member_id, state, decided_at,
+            parent_member_id
          FROM proposals NOT INDEXED ORDER BY swarm_id, created_at, proposal_id, rowid",
         |r| {
             let state = text(r, 4).and_then(|s| ProposalState::parse(&s));
@@ -560,6 +578,7 @@ fn members(
                 id: read(r, 1),
                 swarm: read(r, 2),
                 member: read(r, 3),
+                parent: read(r, 6),
                 state: state.filter(|s| absent(r, 5) == Some(pending(s))),
                 decided_at: number(r, 5).map(WallMs),
             });
@@ -579,6 +598,7 @@ fn members(
         },
     )?;
     out.imports = crate::ext_paseo::switch::last_imports(tx, forms)?;
+    out.placed = crate::ext_paseo::switch::placed(tx)?;
     Ok(())
 }
 
@@ -787,6 +807,20 @@ pub struct Shown {
 }
 
 impl SqliteStore {
+    /// Where each live generated member of `swarm` comes from (`session list`, SPEC §12.3).
+    pub fn show_origins(
+        &self,
+        swarm: &SwarmId,
+        forms: &dyn StoredForms,
+    ) -> Result<BTreeMap<MemberId, Origin>, StoreError> {
+        self.read(Of::Nobody("lineage member"), |c| {
+            let mut found = principals(&stored_ids(c)?);
+            intents(c, &mut found)?;
+            members(c, forms, &mut found)?;
+            Ok(leaked::origins(&found, swarm))
+        })
+    }
+
     /// The credentials that `which` asks for, by Swarm, member and ID. No damaged row hides
     /// itself or another one, and nothing here tells the hash of a token.
     pub fn show_credentials(&self, which: &Shown) -> Result<Vec<ShownCredential>, StoreError> {

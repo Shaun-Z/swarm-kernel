@@ -15,6 +15,7 @@ use crate::authz::{Decision, DenyReason, Liveness, Membership, actor_chain, hold
 use crate::ids::MemberId;
 use crate::operator::GateKind;
 use crate::policy::{Grant, PolicyFormat};
+use crate::traits::PrincipalRef;
 
 /// `paseo:read`: format 1's `paseo.read`, whose scope strings are the plugin's tool
 /// names.
@@ -113,12 +114,99 @@ fn can_read_guide(grants: Option<&[Grant]>, is_orchestrator: bool) -> bool {
         || ((is_orchestrator || grants.is_some()) && holds(grants, PolicyFormat::V1, READ, None))
 }
 
+/// Who set the placement of a Swarm with the audited event `kind`: the operator of a change
+/// or of a switch to `kernel`, or the driver whose `workspace` intent was done. `None`: the
+/// event sets none. `Some(None)`: it does not say who.
+pub fn placed_by(kind: &str, detail: &str) -> Option<Option<PrincipalRef>> {
+    let who = match kind {
+        "placement.change" => detail.rsplit_once(" by ").map(|(_, who)| who),
+        "swarm.mode.commit" => {
+            let (_, after) = detail.split_once(" to kernel by ")?;
+            after.split(' ').next()
+        }
+        "intent.done" if detail.contains(" kind workspace ") => {
+            detail.rsplit_once(" by ").map(|(_, who)| who)
+        }
+        _ => return None,
+    };
+    Some(who.and_then(|who| {
+        let operator = who.parse().map(PrincipalRef::Operator);
+        operator
+            .or_else(|_| who.parse().map(PrincipalRef::Driver))
+            .ok()
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::authz::tests::{all_live, ext, id, sample};
     use crate::ids::RoleId;
     use crate::policy::{Concurrency, Member, MemberOrigin, Policy, PolicyParts, Role};
+
+    /// The texts are those that the audit writes.
+    #[test]
+    fn the_audit_says_who_set_the_placement() {
+        let op = "op_0123456789ABCDEFGHJKMNPQRS";
+        let drv = "drv_0123456789ABCDEFGHJKMNPQRS";
+        let int = "int_0123456789ABCDEFGHJKMNPQRS";
+        let by = |id: &str| {
+            let op = id.parse().map(PrincipalRef::Operator);
+            op.or_else(|_| id.parse().map(PrincipalRef::Driver)).ok()
+        };
+        for (kind, detail, want) in [
+            (
+                "placement.change",
+                format!("placement_revision 3 rebind 2 by {op}"),
+                Some(by(op)),
+            ),
+            (
+                "swarm.mode.commit",
+                format!("transition t to kernel by {op} auth_method - grant - mode_revision 2"),
+                Some(by(op)),
+            ),
+            (
+                "intent.done",
+                format!("intent {int} kind workspace lease_epoch 1 by {drv}"),
+                Some(by(drv)),
+            ),
+            // Nobody that can be read: the human has to look.
+            (
+                "placement.change",
+                "placement_revision 3 rebind 2 by x".into(),
+                Some(None),
+            ),
+            ("placement.change", String::new(), Some(None)),
+            (
+                "swarm.mode.commit",
+                "transition t to kernel by ".into(),
+                Some(None),
+            ),
+            (
+                "intent.done",
+                format!("intent {int} kind workspace "),
+                Some(None),
+            ),
+            // What sets none.
+            (
+                "swarm.mode.commit",
+                format!("transition t to native native_mode off by {op} auth_method -"),
+                None,
+            ),
+            (
+                "intent.done",
+                format!("intent {int} kind publish lease_epoch 1 by {drv}"),
+                None,
+            ),
+            (
+                "intent.failed",
+                format!("intent {int} kind workspace lease_epoch 1 by {drv}"),
+                None,
+            ),
+        ] {
+            assert_eq!(placed_by(kind, &detail), want, "{kind} {detail}");
+        }
+    }
 
     fn guide(p: &Policy, who: &str, action: GuideAction) -> bool {
         authorize_guide(p, &all_live(p), &id(who), action).is_allowed()

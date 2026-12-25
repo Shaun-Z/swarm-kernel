@@ -366,6 +366,11 @@ impl Live {
         }
     }
 
+    /// Whether the session of `member` is only suspended.
+    pub(crate) fn is_suspended(&self, member: &MemberId) -> bool {
+        self.suspended.contains(member)
+    }
+
     /// Whether a suspended session answered: with it accepted, the decision would be the one
     /// that [`Suspended`] gives.
     pub(crate) fn once_accepted(&self) -> Suspended<'_> {

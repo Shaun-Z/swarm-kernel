@@ -350,6 +350,11 @@ mod tests {
             ],
         ),
         (
+            "kernel/src/leaked.rs",
+            "stays: the output of the rotation names the Swarms whose placement a human has to check, and the method that changes it (SPEC §12.2)",
+            &[("Check", 1), ("paseo", 1), ("placement", 2)],
+        ),
+        (
             "kernel/src/main.rs",
             "stays: the offline commands of the extension are part of the CLI (SPEC §12.5, §12.6)",
             &[
@@ -407,6 +412,11 @@ mod tests {
                 ("paseo", 2),
                 ("swarm_show", 2),
             ],
+        ),
+        (
+            "kernel/src/sessions.rs",
+            "stays: a human reads whether a switch brought the member (SPEC §12.3)",
+            &[("switch", 1)],
         ),
         (
             "kernel/src/summary.rs",
@@ -839,8 +849,8 @@ mod tests {
         ),
         (
             "store/src/leaked.rs",
-            "stays: the kernel asks the extension whom a switch brought into the Swarm",
-            &[("last_imports", 1), ("paseo", 1), ("switch", 1)],
+            "stays: the kernel asks the extension whom a switch brought into the Swarm, and who set its placement",
+            &[("last_imports", 1), ("paseo", 2), ("switch", 2)],
         ),
         (
             "store/src/lib.rs",

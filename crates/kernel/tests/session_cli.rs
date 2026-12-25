@@ -21,6 +21,8 @@ mod tests {
     use swarm_kernel_core::credential::{Ended, Leaked};
     use swarm_kernel_core::operator::OperatorStore as _;
     use swarm_kernel_core::traits::{ControlStore as _, PrincipalRef, PrincipalStore as _, WallMs};
+    use swarm_kernel_proto::handshake::Version;
+    use swarm_kernel_server::caller::ConnectionId;
     use swarm_kernel_store::{DB_FILE, SqliteStore};
     use swarm_kernel_testkit::fakes::forms;
     use swarm_kernel_testkit::harness::{Harness, SWARM};
@@ -277,10 +279,15 @@ mod tests {
             members_terminated: 16,
             proposals_rejected: 17,
         };
+        let swarm = SWARM.parse().unwrap();
         let done = Leaked {
             issued: 18,
             for_sessions: 19,
             spawned_count: 20,
+            spawned_adopted: 21,
+            open_archives: vec![(Some(swarm), 22), (None, 1)],
+            placements: vec![swarm],
+            spawn_again: vec![(swarm, "lost".parse().unwrap())],
             total,
             ..Leaked::default()
         };
@@ -302,13 +309,153 @@ mod tests {
             assert_eq!(fields[name], n, "{name}");
             assert!(text.contains(&n.to_string()), "{name}: {text}");
         }
-        for list in ["members_without_session", "spawned", "adopted_ended"] {
+        for list in [
+            "members_without_session",
+            "spawned",
+            "adopted_ended",
+            "open_archives",
+            "placement_to_check",
+            "spawn_again",
+        ] {
             assert!(fields[list].is_array(), "{list}");
             assert!(text.contains(&format!("\"{list}\"")), "{list}: {text}");
+        }
+        assert_eq!(
+            fields["open_archives"],
+            json!([{"swarm_id": SWARM, "count": 22}, {"swarm_id": null, "count": 1}])
+        );
+        assert_eq!(fields["placement_to_check"], json!([SWARM]));
+        assert_eq!(
+            fields["spawn_again"],
+            json!([{"swarm_id": SWARM, "member_id": "lost"}])
+        );
+        // The driver acts on what is open as soon as it has its token, and a member acts as
+        // soon as its session and those above it do.
+        let mut rest = text.as_str();
+        for step in [
+            "it will be offered 23 open archive(s)",
+            "\"placement_to_check\"",
+            "Give the driver its new token",
+            "End each one that you do not know: member.terminate",
+            "21 of them are in the policy too",
+            "Accept those that you know: swarm-kernel session accept",
+            "\"adopted_ended\"",
+            "Spawn each one again under another ID",
+        ] {
+            let at = rest.find(step).unwrap_or_else(|| panic!("{step}: {text}"));
+            rest = &rest[at..];
         }
         // Nothing of it for another principal, whose rotation ends none of that.
         let other = PrincipalRef::Operator(OP.parse().unwrap());
         assert!(!leaked::fields(&other, &done).contains_key("messages_ended"));
+    }
+
+    /// kid was asked for by the stolen token and runs at another driver, which then asked for
+    /// grandkid below it. Both commands say so of every one of them, and of lead that it is
+    /// not one.
+    #[test]
+    fn a_generated_member_is_shown_as_one() {
+        const OTHER: &str = "drv_1123456789ABCDEFGHJKMNPQRS";
+        let driver = |id: &str| {
+            json!({"kind": "driver", "id": id, "scopes": [SWARM], "operator": OP,
+                "capabilities": ["lifecycle"]})
+        };
+        let mut h: Harness<SqliteStore> = authority_harness(&json!({
+            "clock": {"now_utc_ms": NOW},
+            "policy": {"format": 2, "members": [{"member_id": "lead", "role_id": "r"}],
+                "roles": [{"role_id": "r", "grants": [{"capability": "swarm.spawn"}]}],
+                "spawn_policy": {"auto_approve": true, "max_generated_members": 8,
+                    "max_depth": 3, "allowed_pools": ["p"]},
+                "concurrency": {"pools": {}, "expiry_minutes": 30}},
+            "principals": {"operator": {"kind": "operator", "id": OP, "scopes": [SWARM]},
+                "driver": driver(DRV), "other": driver(OTHER)},
+            "authority": {SWARM: {"authority": "kernel", "native_mode": "off",
+                "mode_revision": 1}},
+            "sessions": [{"session_id": LEAD, "member_id": "lead", "driver_id": DRV, "epoch": 1,
+                "binding": {"kind": "acme.chat", "handle": "chat-1"}}]
+        }))
+        .unwrap();
+        let mut call = |n: u64, method: &str, p: &Value| {
+            let who = if n == 1 { "driver" } else { "other" };
+            let caller = h.caller(who).unwrap().on(ConnectionId(n));
+            let r = h.call_at(&caller, Version::V0_4, method, p);
+            let raw = String::from_utf8_lossy(&r.raw).into_owned();
+            json!(r.ok().unwrap_or_else(|| panic!("{method}: {raw}")))
+        };
+        for (n, kind) in [(1, "acme.chat"), (2, "paseo")] {
+            let p = json!({"swarm_id": SWARM, "worker_generation": 1, "binding_kinds": [kind],
+                "operation_id": "attach"});
+            call(n, "driver.attach", &p);
+        }
+        let digest = |b: &str| format!("sha256:{}", b.repeat(32));
+        let mut parent = json!({"session_id": LEAD, "epoch": 1});
+        for (n, name) in [(1, "kid"), (2, "grandkid")] {
+            let p = json!({"swarm_id": SWARM, "parent": parent, "member_id": name, "provider": "p",
+                "grants": [{"capability": "swarm.spawn"}],
+                "request_digest": digest("aa"), "launch_digest": digest("bb"),
+                "prompt_digest": digest("cc"), "replay_key": name, "operation_id": name});
+            call(n, "member.spawn", &p);
+            let work = call(2, "driver.intents", &json!({"swarm_id": SWARM}));
+            let p = json!({"swarm_id": SWARM, "member_id": name,
+                "intent_id": work["intents"][0]["intent_id"],
+                "binding": {"kind": "paseo", "agent_id": name}, "operation_id": name});
+            parent = call(2, "session.bind", &p)["session"].clone();
+        }
+        let mut typed = Human {
+            saw: &mut String::new(),
+            typed: PASSPHRASE,
+            meanwhile: Box::new(|| {}),
+        };
+        let store = h.service.store_mut();
+        let op = OP.parse().unwrap();
+        operator::set(store, &mut typed, &OsRandom, &op, WallMs(NOW)).unwrap();
+        rotate(store);
+
+        let shown = sessions::list(h.service.store(), &SWARM.parse().unwrap()).unwrap();
+        let shown: Vec<_> = shown["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| {
+                (
+                    s["member_id"].clone(),
+                    s["generated"].clone(),
+                    s["suspended"].clone(),
+                )
+            })
+            .collect();
+        let from = |parent: &str, by: &str| json!({"parent_member_id": parent, "asked_by": [by], "imported": false});
+        assert_eq!(
+            shown,
+            [
+                (json!("grandkid"), from("kid", OTHER), json!(true)),
+                (json!("kid"), from("lead", DRV), json!(true)),
+                (json!("lead"), Value::Null, json!(true)),
+            ]
+        );
+        let (done, saw) = accept(&mut h, OP, &Which::All, PASSPHRASE, || {});
+        assert_eq!(done.unwrap()["still_suspended"], 0);
+        let words = ["  member:", "  generated:", "  asked by:", "  above it:"];
+        let lines: Vec<&str> = saw
+            .lines()
+            .filter(|l| words.iter().any(|w| l.starts_with(w)))
+            .collect();
+        let (stolen, other) = (
+            format!("  asked by:  {DRV}"),
+            format!("  asked by:  {OTHER}"),
+        );
+        let kid = ["  generated: below \"lead\"", stolen.as_str()];
+        let mut want = vec![
+            "  member:  \"grandkid\"",
+            "  generated: below \"kid\"",
+            &other,
+        ];
+        want.push("  above it:  \"kid\"");
+        want.extend(kid);
+        want.push("  member:  \"kid\"");
+        want.extend(kid);
+        want.push("  member:  \"lead\"");
+        assert_eq!(lines, want);
     }
 
     struct Home(PathBuf);

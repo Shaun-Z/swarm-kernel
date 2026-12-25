@@ -19,6 +19,7 @@ use swarm_kernel_core::credential::{
     LeakedSwarm, NewCredential, NotCovered, PER_SESSION, PER_SWARM, Revoke, ended_event,
 };
 use swarm_kernel_core::delivery::{DeliveryState, DeliveryStatus, lease_open_after};
+use swarm_kernel_core::ext_paseo::placed_by;
 use swarm_kernel_core::ext_paseo::switch::{
     ADOPTED_ABORT_REASON, ADOPTED_EVENT, DrainAtStart, HandbackConsume, HandbackMeta, HandbackPart,
     HandbackRecord, ManifestItem, OFFLINE_ABORT_REASON, OwnCounter, Registration, Revisions,
@@ -33,7 +34,7 @@ use swarm_kernel_core::ids::{
 use swarm_kernel_core::ids::{DriverId, HandbackId, IntentId, ProposalId};
 use swarm_kernel_core::leaked::{
     self, Change, CredentialRow, DeliveryRow, Found, ImportRow, IntentRow, LastLease, MemberRow,
-    ProposalRow, SessionRow, SpawnRow, StoredForms,
+    ProposalRow, SessionRow, SpawnRow, StoredForms, WorkRow,
 };
 use swarm_kernel_core::lineage::{
     ApprovedLaunch, Intent, IntentFilter, IntentKind, IntentState, LifecycleStore, LifecycleWrite,
@@ -3367,6 +3368,11 @@ enum Key {
     Proposal(ProposalId),
 }
 
+fn last_lease(i: &Intent) -> LastLease {
+    let by = i.lease.and_then(|l| l.principal);
+    by.map_or(LastLease::None, LastLease::By)
+}
+
 /// The rows of `found` in the SQLite store. All of them can be read.
 fn leaked_found(t: &Tables, forms: &dyn StoredForms) -> Found<Key> {
     let current = |s: &SessionRecord| {
@@ -3384,6 +3390,16 @@ fn leaked_found(t: &Tables, forms: &dyn StoredForms) -> Found<Key> {
     deliveries.sort_by_key(|d| (d.message_id.swarm, d.admission_order));
     let mut proposals: Vec<&Proposal> = t.proposals.values().collect();
     proposals.sort_by_key(|p| (p.swarm, p.created_at, p.proposal_id));
+    let placed = t.authority.iter();
+    let placed = placed.filter(|(_, a)| a.ext.placement.is_some());
+    let mut placed: BTreeMap<SwarmId, Option<PrincipalRef>> =
+        placed.map(|(s, _)| (*s, None)).collect();
+    for row in &t.audit {
+        let by = placed_by(row.event.kind, &row.event.detail);
+        if let (Some(by), Some(last)) = (by, row.swarm.and_then(|s| placed.get_mut(&s))) {
+            *last = by;
+        }
+    }
     // By the revision, which grows at every switch, whatever the clock did.
     let mut imports: Vec<(SwarmId, WallMs, &TransitionDetail)> = t
         .transitions
@@ -3445,6 +3461,7 @@ fn leaked_found(t: &Tables, forms: &dyn StoredForms) -> Found<Key> {
                 key: Key::Delivery(d.delivery_id),
                 id: Some(d.delivery_id),
                 swarm: Some(d.message_id.swarm),
+                from: Some(d.sender.clone()),
                 recipient: Some(d.recipient.clone()),
                 state: Some(d.status.state),
                 outcome_unknown: Some(d.status.outcome_unknown),
@@ -3472,16 +3489,26 @@ fn leaked_found(t: &Tables, forms: &dyn StoredForms) -> Found<Key> {
                 state: Some(i.state),
                 outcome_unknown: Some(i.outcome_unknown),
                 lease_epoch: Some(i.lease_epoch),
-                lease: i
-                    .lease
-                    .and_then(|l| l.principal)
-                    .map_or(LastLease::None, LastLease::By),
+                lease: last_lease(i),
                 pin: i.pin.clone(),
                 member: i.member.clone(),
                 generation: Some(i.generation),
                 replay_key: Some(i.replay_key.clone()),
                 binding_kind: Some(i.binding_kind.clone()),
-                depends_on: i.depends_on.clone(),
+                session: i.expected_session.map(|p| p.session_id),
+                depends_on: Some(i.depends_on.clone()),
+            })
+            .collect(),
+        work: intents
+            .iter()
+            .map(|i| {
+                let row = WorkRow {
+                    state: Some(i.state),
+                    lease_epoch: Some(i.lease_epoch),
+                    lease: last_lease(i),
+                    depends_on: Some(i.depends_on.clone()),
+                };
+                (i.intent_id, row)
             })
             .collect(),
         members: t
@@ -3493,6 +3520,7 @@ fn leaked_found(t: &Tables, forms: &dyn StoredForms) -> Found<Key> {
                 swarm: Some(m.swarm),
                 member: Some(m.member_id.clone()),
                 generation: Some(m.generation),
+                parent: Some(m.parent.clone()),
                 state: Some(m.state),
                 admitted_at: Some(m.admitted_at),
                 bound: m.activated_epoch.is_some(),
@@ -3505,6 +3533,7 @@ fn leaked_found(t: &Tables, forms: &dyn StoredForms) -> Found<Key> {
                 id: Some(p.proposal_id),
                 swarm: Some(p.swarm),
                 member: Some(p.member_id.clone()),
+                parent: Some(p.parent.clone()),
                 state: Some(p.state),
                 decided_at: p.decided_at,
             })
@@ -3518,6 +3547,7 @@ fn leaked_found(t: &Tables, forms: &dyn StoredForms) -> Found<Key> {
                 answer: forms.asked(&o.result),
             })
             .collect(),
+        placed,
     }
 }
 

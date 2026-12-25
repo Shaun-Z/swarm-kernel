@@ -3,17 +3,19 @@
 //! `principal rotate --leaked` left on them (SPEC §12.2). Every handle was chosen by
 //! whoever bound the session, so none reaches a terminal as it is.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Map, Value, json};
 use swarm_kernel_core::binding::SessionOwner;
 use swarm_kernel_core::ids::{MemberId, OperatorId, SwarmId};
+use swarm_kernel_core::leaked::Origin;
 use swarm_kernel_core::operator::{Acceptance, OperatorStore, SeenSession};
 use swarm_kernel_core::traits::{ControlStore, PrincipalRef, StoreError, WallMs};
-use swarm_kernel_server::Service;
+use swarm_kernel_server::{Forms, Service};
 use swarm_kernel_store::{ShownSession, SqliteStore};
 
 use crate::operator::{self, Secret, live_operator};
+use crate::os::OsRandom;
 use crate::summary::{fitted, quoted, shown};
 use crate::terminal::Terminal;
 
@@ -44,8 +46,11 @@ fn unreadable(e: &StoreError) -> String {
     format!("the ledger cannot be read: {e}")
 }
 
+/// Where the generated members of the Swarm come from.
+type Origins = BTreeMap<MemberId, Origin>;
+
 /// One entry of `session list`.
-fn entry(s: &ShownSession) -> Value {
+fn entry(s: &ShownSession, origins: &Origins) -> Value {
     let mut out = Map::new();
     let mut damaged = Vec::new();
     let (kind, handle) = binding(s);
@@ -65,6 +70,12 @@ fn entry(s: &ShownSession) -> Value {
             }
             None => damaged.push(name),
         }
+    }
+    if let Some(o) = s.member.as_ref().and_then(|m| origins.get(m)) {
+        let asked: Vec<String> = o.asked_by.iter().map(ToString::to_string).collect();
+        let generated = json!({"parent_member_id": o.parent.as_ref().map(MemberId::as_str),
+            "asked_by": asked, "imported": o.imported});
+        out.insert("generated".to_owned(), generated);
     }
     if !s.sound {
         // The fields read, but not together: a handle that is not one of its owner, or a
@@ -89,7 +100,10 @@ pub fn list(store: &SqliteStore, swarm: &SwarmId) -> Result<Value, String> {
         return Err(format!("not_found: this ledger has no Swarm {swarm}"));
     }
     let rows = store.show_sessions(swarm).map_err(|e| unreadable(&e))?;
-    let entries: Vec<Value> = rows.iter().map(entry).collect();
+    let origins = store
+        .show_origins(swarm, &Forms(&OsRandom))
+        .map_err(|e| unreadable(&e))?;
+    let entries: Vec<Value> = rows.iter().map(|s| entry(s, &origins)).collect();
     Ok(json!({ "sessions": entries }))
 }
 
@@ -143,13 +157,54 @@ fn chosen(rows: &[ShownSession], swarm: &SwarmId, which: &Which) -> Result<Vec<O
     Ok(all)
 }
 
-fn summary(swarm: &SwarmId, sessions: &[Offered]) -> String {
+/// The lines that say who asked for a generated member.
+fn asked_by(o: &Origin) -> Vec<String> {
+    if o.asked_by.is_empty() {
+        let how = if o.imported {
+            "imported by a switch"
+        } else {
+            "nobody can say"
+        };
+        return vec![format!("  asked by:  {how}")];
+    }
+    let line = |by| format!("  asked by:  {by}");
+    o.asked_by.iter().map(line).collect()
+}
+
+/// The lines that say that `member` is a generated one, and who stands above it.
+fn generated(member: &MemberId, origins: &Origins) -> Vec<String> {
+    let parent = |o: &Origin| {
+        let parent = o.parent.as_ref();
+        parent.map_or_else(|| "unreadable".to_owned(), |p| quoted(p.as_str()))
+    };
+    let Some(own) = origins.get(member) else {
+        return Vec::new();
+    };
+    let mut lines = vec![format!("  generated: below {}", parent(own))];
+    lines.extend(asked_by(own));
+    let mut seen = BTreeSet::from([member]);
+    let mut at = own.parent.as_ref();
+    while let Some((name, above)) = at.and_then(|name| Some((name, origins.get(name)?))) {
+        if !seen.insert(name) {
+            break;
+        }
+        lines.push(format!("  above it:  {}", quoted(name.as_str())));
+        lines.push(format!("  generated: below {}", parent(above)));
+        lines.extend(asked_by(above));
+        at = above.parent.as_ref();
+    }
+    lines
+}
+
+fn summary(swarm: &SwarmId, sessions: &[Offered], origins: &Origins) -> String {
     let mut lines = vec![
         "Let these sessions act and get messages again?".to_owned(),
         format!("  swarm_id: {swarm}"),
-        "They are suspended because the token of their driver was reported as stolen.".to_owned(),
-        "Whoever had it chose member, kind and handle. Compare all three TOGETHER with what \
-         runs in the driver's harness."
+        "They are suspended because the token of a driver was reported as stolen: it is the one \
+         of their owner, or the one that asked for the generated member, or nobody can say."
+            .to_owned(),
+        "Whoever had it may have chosen member, kind and handle. Compare all three TOGETHER with \
+         what runs in the harness of the owner."
             .to_owned(),
     ];
     for o in sessions {
@@ -161,6 +216,7 @@ fn summary(swarm: &SwarmId, sessions: &[Offered]) -> String {
             format!("  kind:    {}", quoted(&o.kind)),
             format!("  handle:  {}", quoted(&o.handle)),
         ]);
+        lines.extend(generated(&o.seen.member, origins));
     }
     lines.push(String::new());
     lines.push(String::new());
@@ -196,11 +252,15 @@ pub fn accept<T: Terminal>(
         .show_sessions(swarm)
         .map_err(|e| unreadable(&e))?;
     let sessions = chosen(&rows, swarm, which)?;
+    let origins = service
+        .store()
+        .show_origins(swarm, &Forms(&OsRandom))
+        .map_err(|e| unreadable(&e))?;
     let mut accepted = Vec::new();
     let mut left = rows.iter().filter(|s| s.suspended != Some(None)).count() as u64;
     if !sessions.is_empty() {
         let mut t = open()?;
-        let text = fitted(&summary(swarm, &sessions), t.columns())?;
+        let text = fitted(&summary(swarm, &sessions, &origins), t.columns())?;
         t.show(&text).map_err(|e| e.to_string())?;
         let store = service.store_mut();
         operator::verify(store, &mut t, &operator, Secret::Passphrase, COMMAND, now())?;

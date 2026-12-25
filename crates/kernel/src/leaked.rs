@@ -66,10 +66,11 @@ pub fn fields(id: &PrincipalRef, done: &Leaked) -> Map<String, Value> {
         out.insert("members_without_session".into(), json!(without));
         let spawned = done.spawned.iter();
         let spawned: Vec<_> = spawned
-            .map(|(s, m, state)| {
-                let mut one = member(s.as_ref(), m.as_ref());
-                let state = state.map(LineageState::as_str);
+            .map(|m| {
+                let mut one = member(m.swarm.as_ref(), m.member.as_ref());
+                let state = m.state.map(LineageState::as_str);
                 one.insert("state".into(), json!(state));
+                one.insert("adopted".into(), json!(m.adopted));
                 one
             })
             .collect();
@@ -78,6 +79,16 @@ pub fn fields(id: &PrincipalRef, done: &Leaked) -> Map<String, Value> {
         let adopted = done.adopted_ended.iter();
         let adopted: Vec<_> = adopted.map(|(s, m)| member(Some(s), Some(m))).collect();
         out.insert("adopted_ended".into(), json!(adopted));
+        let again = done.spawn_again.iter();
+        let again: Vec<_> = again.map(|(s, m)| member(Some(s), Some(m))).collect();
+        out.insert("spawn_again".into(), json!(again));
+        let archives = done.open_archives.iter();
+        let archives: Vec<_> = archives
+            .map(|(s, n)| json!({"swarm_id": s.map(|s| s.to_string()), "count": n}))
+            .collect();
+        out.insert("open_archives".into(), json!(archives));
+        let placed: Vec<_> = done.placements.iter().map(ToString::to_string).collect();
+        out.insert("placement_to_check".into(), json!(placed));
     }
     if let PrincipalRef::Operator(_) = id {
         let others: Vec<Value> = done
@@ -191,21 +202,40 @@ fn for_driver(done: &Leaked, out: &mut Vec<String>) {
     }
     if t.messages_ended > 0 || t.messages_withdrawn > 0 {
         out.push(format!(
-            "{} message(s) that it vouched for and that were not settled are expired, and {} that \
-             it had handed off left the inbox of the recipient. The honest ones too: send again \
-             what is missing.",
+            "{} message(s) that it vouched for, or that its generated members sent, were not \
+             settled and are expired, and {} that had already been handed over left the inbox. \
+             Their recipients have probably read them. The honest ones too: send again what is \
+             missing.",
             t.messages_ended, t.messages_withdrawn
         ));
     }
     if t.work_ended > 0 || t.members_terminated > 0 || t.proposals_rejected > 0 {
         out.push(format!(
-            "Ended as well: {} open create, reset or rebind and what waited for them, {} \
+            "Ended as well: {} open create, reset or rebind and what waited for its work, {} \
              generated member(s) without a session, {} pending proposal(s).",
             t.work_ended, t.members_terminated, t.proposals_rejected
         ));
     }
+    let archives = done.open_archives.iter();
+    let archives = archives.fold(0u64, |n, (_, more)| n.saturating_add(*more));
+    if archives > 0 {
+        out.push(format!(
+            "1. BEFORE the driver gets its new token: it will be offered {archives} open \
+             archive(s) (\"open_archives\") and close these agents. The holder can have caused \
+             them. Look at them: intent.list. End each one that you did not cause (intent.resolve, \
+             abandon) and save the work of its agent."
+        ));
+    }
+    if !done.placements.is_empty() {
+        out.push(format!(
+            "1. In {} Swarm(s) this driver reported the current placement, or nobody can say who \
+             did (\"placement_to_check\"). Check it, and change it (paseo.placement.change) before \
+             you issue a create. Look at the agents that were started since, too.",
+            done.placements.len()
+        ));
+    }
     out.push(
-        "1. Give the driver its new token. If somebody else can still start agents in the \
+        "2. Give the driver its new token. If somebody else can still start agents in the \
          driver's harness, end that access first."
             .to_owned(),
     );
@@ -216,31 +246,74 @@ fn for_driver(done: &Leaked, out: &mut Vec<String>) {
             t.sessions_ended
         ));
     }
+    if done.spawned_count > 0 {
+        let mut text = format!(
+            "3. {} generated member(s) that it asked for, or that such a member asked for, are \
+             still there (\"spawned\"). End each one that you do not know: member.terminate with \
+             scope remove. Do this before you accept or replace a session: a member acts again \
+             when its own session and those above it do.",
+            done.spawned_count
+        );
+        if done.spawned_adopted > 0 {
+            text.push_str(&format!(
+                " {} of them are in the policy too (\"adopted\"): such a one ends with a \
+                 policy.commit without it.",
+                done.spawned_adopted
+            ));
+        }
+        out.push(text);
+    }
     if t.sessions_suspended > 0 {
         out.push(format!(
-            "2. {} session(s) are suspended: they get no messages and cannot act. Look at them \
-             soon, because waiting messages keep their deadline: swarm-kernel session list --swarm \
-             <swarm_id>. Compare member, kind and handle TOGETHER with what runs in the driver's \
-             harness. Accept those that you know: swarm-kernel session accept --operator <op_id> \
-             --swarm <swarm_id> --member <member_id>. Replace the others: member.reset.",
+            "4. {} session(s) are suspended, also those of its generated members at other \
+             drivers: they get no messages and cannot act. Look at them soon, because waiting \
+             messages keep their deadline: swarm-kernel session list --swarm <swarm_id>. Compare \
+             member, kind and handle TOGETHER with what runs in the harness of the owner. Accept \
+             those that you know: swarm-kernel session accept --operator <op_id> --swarm \
+             <swarm_id> --member <member_id>. Replace the others: member.reset. When the driver \
+             does not declare the kind of a session, nobody is offered the reset: let the driver \
+             end it (session.end) and issue a new create.",
             t.sessions_suspended
-        ));
-    }
-    if done.spawned_count > 0 {
-        out.push(format!(
-            "3. {} generated member(s) that it asked for are still there (\"spawned\"). End each one \
-             that you do not know: member.terminate with scope remove.",
-            done.spawned_count
         ));
     }
     if t.work_ended > 0 || !done.adopted_ended.is_empty() {
         out.push(
-            "4. A member of the policy whose create was ended, and each one in \"adopted_ended\", \
+            "5. A member of the policy whose create was ended, and each one in \"adopted_ended\", \
              starts only with a new create in the plan of a policy.commit. While the cleanup \
-             of the ended work is open, that gets member_busy: let the driver carry it out first."
+             of the ended work is open, that gets member_busy: let the driver carry it out first. \
+             When the driver does not declare the kind of a cleanup, nobody is offered it: end it \
+             (intent.resolve, abandon) and remove its object in the harness yourself."
                 .to_owned(),
         );
     }
+    if !done.spawn_again.is_empty() {
+        out.push(format!(
+            "{} generated member(s) of other drivers lost their create (\"spawn_again\") and end by \
+             themselves. Spawn each one again under another ID.",
+            done.spawn_again.len()
+        ));
+    }
+}
+
+/// What to do when the rotation did not happen. A revocation is no second way to the same:
+/// it leaves what the rotation would have ended.
+pub fn not_done(id: &PrincipalRef) -> String {
+    let left = match id {
+        PrincipalRef::Driver(_) => {
+            "It leaves a lot: messages that are queued already, open work, spawned members and \
+             proposals go on"
+        }
+        PrincipalRef::Operator(_) => {
+            "It also revokes every driver and observer under it, and its Swarms have no operator \
+             until another one adopts them"
+        }
+        PrincipalRef::Observer(_) | PrincipalRef::Session(_) => "Whoever used it needs a new one",
+    };
+    format!(
+        "Nothing is changed: the old token still works. Correct this and run the command again. \
+         Only if that is impossible: swarm-kernel principal revoke --id {id} stops whoever has the \
+         token. {left}, and afterwards --leaked is refused for {id}"
+    )
 }
 
 /// One entry of `credential list`.

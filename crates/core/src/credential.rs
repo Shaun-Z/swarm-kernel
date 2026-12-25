@@ -185,13 +185,33 @@ pub struct Leaked {
     /// The members whose session ended in a `native` Swarm. Never cut: where such a Swarm was
     /// never switched, no other command names them.
     pub members_without_session: Vec<(Option<SwarmId>, Option<MemberId>)>,
-    /// The first [`LEAKED_LISTED`] live members that the driver asked for, also through a
-    /// proposal.
-    pub spawned: Vec<(Option<SwarmId>, Option<MemberId>, Option<LineageState>)>,
+    /// The first [`LEAKED_LISTED`] live generated members that count as asked for by the
+    /// driver.
+    pub spawned: Vec<SpawnedMember>,
     pub spawned_count: u64,
+    /// How many of them the policy has adopted, or may have.
+    pub spawned_adopted: u64,
     /// Every generation that ended although the policy has adopted its member. Never cut:
     /// each needs a new `create`, and nothing else names it.
     pub adopted_ended: Vec<(SwarmId, MemberId)>,
+    /// Every generated member of others whose `create` ended. Never cut: each needs a new
+    /// spawn under another ID.
+    pub spawn_again: Vec<(SwarmId, MemberId)>,
+    /// The open `archive`s that the driver will be offered, for each Swarm.
+    pub open_archives: Vec<(Option<SwarmId>, u64)>,
+    /// Every `kernel` Swarm whose current placement the driver reported, or nobody can say
+    /// who did.
+    pub placements: Vec<SwarmId>,
+}
+
+/// A live generated member that counts as asked for by the driver.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SpawnedMember {
+    pub swarm: Option<SwarmId>,
+    pub member: Option<MemberId>,
+    pub state: Option<LineageState>,
+    /// Whether the policy names it too. `None`: that cannot be read.
+    pub adopted: Option<bool>,
 }
 
 /// What the rotation of a driver ends beside credentials (SPEC §12.2 "A leaked token").

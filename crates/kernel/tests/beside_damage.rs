@@ -861,7 +861,7 @@ mod tests {
                     "1 more are ended because nobody can say who issued them",
                     "session.credential.issue",
                     "1 credential(s) that others issued for its sessions",
-                    "1. Give the driver its new token",
+                    "2. Give the driver its new token",
                     "end that access first",
                     "credential list",
                 ] {
@@ -972,11 +972,7 @@ mod tests {
         let before = texts(&home, "SELECT hex(token_hash) FROM principals ORDER BY 1");
         let (done, out, err) = home.run(&["principal", "rotate", "--leaked", "--id", DRV]);
         assert!(!done && out.is_empty(), "{out}");
-        assert!(err.contains("principal rotate --id <op_id>"), "{err}");
-        assert!(
-            err.contains(&format!("principal revoke --id {DRV}")),
-            "{err}"
-        );
+        cause_first(&err, "principal rotate --id <op_id>", DRV);
         let after = texts(&home, "SELECT hex(token_hash) FROM principals ORDER BY 1");
         assert_eq!(before, after);
         let (done, _, err) = home.run(&["principal", "rotate", "--leaked", "--id", OP]);
@@ -1036,9 +1032,54 @@ mod tests {
             DRV,
         ]);
         assert!(!done);
-        for words in ["the old token still works", "principal revoke --id"] {
-            assert!(err.contains(words), "{words}: {err}");
-        }
+        cause_first(&err, taken, DRV);
         assert_eq!(list(&home, &[]).len(), 1);
+        // The words fit the principal: what a revocation does is not the same for each.
+        let mut args = [
+            "principal",
+            "rotate",
+            "--leaked",
+            "--token-file",
+            taken,
+            "--id",
+            OP,
+        ];
+        let (done, _, err) = home.run(&args);
+        assert!(!done && err.contains("have no operator until"), "{err}");
+        cause_first(&err, taken, OP);
+        // Without the flag nobody said that the token was stolen.
+        let (done, _, err) = home.run(&["principal", "rotate", "--token-file", taken, "--id", DRV]);
+        assert!(!done && !err.contains("revoke"), "{err}");
+        // An unknown ID has no old token, and that of a revoked one is dead.
+        let unknown = DRV.replace("drv_0", "drv_1");
+        assert!(home.run(&["principal", "revoke", "--id", DRV]).0);
+        for id in [unknown.as_str(), DRV] {
+            args[6] = id;
+            for args in [&args[..], &["principal", "rotate", "--leaked", "--id", id]] {
+                let (done, _, err) = home.run(args);
+                assert!(!done, "{id}");
+                for words in ["still works", "principal revoke", "run the command again"] {
+                    assert!(!err.contains(words), "{words}: {err}");
+                }
+            }
+        }
+    }
+
+    /// The human reads what is in the way, then that the same command is the way on, and only
+    /// then the other command, with what it leaves.
+    fn cause_first(err: &str, cause: &str, id: &str) {
+        let mut rest = err;
+        for words in [
+            cause,
+            "the old token still works",
+            "Correct this and run the command again",
+            "Only if that is impossible",
+            &format!("principal revoke --id {id}"),
+            &format!("--leaked is refused for {id}"),
+        ] {
+            let at = rest.find(words);
+            let (_, after) = rest.split_at(at.unwrap_or_else(|| panic!("{words}: {err}")));
+            rest = after;
+        }
     }
 }

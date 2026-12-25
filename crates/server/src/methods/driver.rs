@@ -182,8 +182,8 @@ impl SwarmView {
 /// sender itself need not have a current session (SPEC §7.1, e2f9a6e, §15.9).
 ///
 /// What a chain that only a suspension breaks says is no answer yet: a human accepts the
-/// session or replaces it (SPEC §12.2 "A leaked token"). When another link of it is lost, that
-/// one decides.
+/// session or replaces it (SPEC §12.2 "A leaked token"). The same holds for a sender whose own
+/// session is only suspended. When another link is lost, that one decides.
 pub(super) fn sender_allowed(members: &Members, live: &Live, d: &DeliveryRecord) -> SenderCheck {
     let chain = live.assuming(&d.sender);
     let to = Action::MessageSend { to: &d.recipient };
@@ -191,7 +191,7 @@ pub(super) fn sender_allowed(members: &Members, live: &Live, d: &DeliveryRecord)
         return SenderCheck::Lost;
     }
     let effective = members.effective();
-    if authorize(&effective, &chain, &d.sender, to).is_allowed() {
+    if !live.is_suspended(&d.sender) && authorize(&effective, &chain, &d.sender, to).is_allowed() {
         return SenderCheck::Allowed(chain.relied());
     }
     if authorize(&effective, &chain.once_accepted(), &d.sender, to).is_allowed() {
