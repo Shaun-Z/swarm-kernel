@@ -463,7 +463,7 @@ This section is node-local and not part of the wire protocol. It defines how pri
   5. **Sessions of the other members.** They survive, and ending the credentials is not enough. A session that the holder bound with a driver's token, or opened with an operator's (that takes an approval too, §12.4), still is its member's current one: messages go to it, and the next credential for it goes to whoever runs it. For each one that you do not know:
      - one that an operator opened: `session.end`;
      - one that a driver bound: `session.open` (approved) replaces it at once with a pull-only session of the operator. After step 6 the driver archives the old session; then an approved `policy.commit` whose plan has a `reset` for the member gives it back to the driver (§14.8). `member.reset` alone is not enough: the driver carries it out, and until then it serves the old session. When the holder had leased a `create` or `reset` for the member, `session.open` gets `member_busy`: settle that intent first (`intent.list`, `intent.resolve abandon`, §15.8).
-  6. **The new token.** Give it to the driver, or to the operator's tools. The driver attaches with any `worker_generation`. The sessions that are to go on get new credentials (`session.credential.issue`). `credential list` (§12.3) shows what is left.
+  6. **The new token.** Give it to the driver, or to the operator's tools. The driver attaches with any `worker_generation`. Release each member that waits as `unavailable` for no reason that you know (`member.release`, table below). The sessions that are to go on get new credentials (`session.credential.issue`). `credential list` (§12.3) shows what is left.
 
   The token of an observer only submits observations (§13.2). It issues no credentials, opens no sessions and spawns nobody, so step 1 is all.
 
@@ -475,9 +475,13 @@ This section is node-local and not part of the wire protocol. It defines how pri
   | Members spawned | `lineage.get`: parent, state and `admitted_at_ms` of each that has not ended | which driver asked |
   | Members proposed (`member.spawn` outside the policy) | `member.proposals`: each `pending` one can still be approved, until it expires | which driver asked |
   | Messages sent as a member | `message.list`: the messages; from 0.4 on `sender_auth` and, for a session credential, its `credential_id`, which `credential list --all` maps to its issuer | below 0.4 who attested the sender; for `sender_auth: driver`, which driver |
-  | Messages leased with a driver's token: the holder has read them | `message.list`: `handed_off` when it reported so, `uncertain` when it did not report. The kernel does not lease either again, so the member may never have seen it: send it again | who reported it |
+  | Messages leased with a driver's token: the holder has read them | `message.list`: `handed_off` or `failed` when it reported so, `uncertain` when it did not report. The kernel leases none of them again, so the member may never have seen it: send it again | who reported it |
+  | Open work reported as `failed`: the member of a `create` does not start | `intent.list`: state `failed`. Only an approved `policy.commit` with a new `create` for the member starts it; `member.reset` does not, because there is no session | who reported it |
+  | Members reported as `unavailable`, for up to 7 days: their messages wait | `swarm.status` on a connection with the capability `availability`: `state`, `retry_after_ms`, `held`. `member.release` (§14.15, same capability) ends the wait | who reported it |
   | Messages acknowledged for a member | `message.list`: state `consumed`. The kernel does not deliver such a message again, so the member that it was for never saw it: send it again | by which credential |
   | A changed policy of a `native` Swarm that was never switched (operator; anywhere else it takes the passphrase) | `policy.get`: revision and content | who committed it |
+
+  Names that the holder used stay used: an `operation_id` or `idempotency_key` that the driver happens to choose too gets `conflict`, and a member ID is not given out again (§14.3).
 
   **What the holder ended** no command shows: sessions and generated members with all that is below them. Compare `swarm.status` and `lineage.get` with what should be there.
 
