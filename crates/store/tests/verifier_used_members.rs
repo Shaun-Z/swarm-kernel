@@ -8,7 +8,7 @@ mod tests {
     use serde_json::{Value, json};
     use std::collections::BTreeSet;
     use std::path::PathBuf;
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
     use swarm_kernel_core::operator::{Grant, GrantId, GrantKind};
     use swarm_kernel_core::traits::{Clock as _, NoFaults, WallMs};
     use swarm_kernel_proto::canonical::request_digest_bytes;
@@ -1109,6 +1109,322 @@ mod tests {
             }
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// A row that cannot be read at the upgrade does not cost a member its launch: whether the
+    /// upgrade is refused or marks the Swarm, after the repair `member.reset` takes the launch of
+    /// the last bind (SPEC §14.8, §15.11). Every column of every intent that bound a launch and of
+    /// every stored launch. A value that a start can read is another matter.
+    #[test]
+    fn an_upgrade_beside_damage_loses_no_launch() {
+        let first = World::of(TWO, "");
+        let mut cases = Vec::new();
+        for (table, of) in [
+            ("intents", "state = 'done' AND kind IN ('create', 'reset')"),
+            ("member_launch", "1"),
+        ] {
+            let columns = first.rows(&format!(
+                "SELECT name || ' ' || type FROM pragma_table_info('{table}')"
+            ));
+            for row in first.rows(&format!(
+                "SELECT rowid || ' ' || member_id FROM {table} WHERE {of}"
+            )) {
+                let (row, name) = row.split_once(' ').unwrap();
+                for c in &columns {
+                    let (column, kind) = c.split_once(' ').unwrap();
+                    let values = match kind {
+                        "INTEGER" => ["-1", "9223372036854775807", "NULL"],
+                        "BLOB" => ["x''", "x'00'", "NULL"],
+                        _ => ["''", "'x y'", "NULL"],
+                    };
+                    for value in values {
+                        cases.push([table, row, name, column, value].map(str::to_owned));
+                    }
+                }
+            }
+        }
+        // What went wrong in a case, and whether the damage was found at all.
+        let one = |[table, row, name, column, value]: &[String; 5]| -> (bool, Option<String>) {
+            let mut w = World::of(TWO, "");
+            let at = format!("WHERE rowid = {row}");
+            let was = &w.rows(&format!("SELECT quote({column}) FROM {table} {at}"))[0];
+            let set = |v: &str| format!("UPDATE {table} SET {column} = {v} {at}");
+            let db = w.db();
+            db.execute_batch("PRAGMA ignore_check_constraints = ON")
+                .unwrap();
+            // Only what the table takes.
+            if was == value || db.execute(&set(value), []).is_err() {
+                return (false, None);
+            }
+            drop(db);
+            if w.opened().is_ok() {
+                w = w.restart();
+                if w.served(SWARM) {
+                    return (false, None);
+                }
+            }
+            let db = w.db();
+            if db.execute(&set(was), []) != Ok(1) {
+                return (true, Some("the damaged row is gone".to_owned()));
+            }
+            drop(db);
+            w = w.restart();
+            if !w.served(SWARM) {
+                return (true, Some("not served after the repair".to_owned()));
+            }
+            let want = match name.as_str() {
+                "own" => "11",
+                "plan" => "13",
+                "twice" => "15",
+                _ => "17",
+            };
+            let got = w.reset(name);
+            (
+                true,
+                (got != Ok(want.to_owned())).then(|| format!("{got:?}, not {want}")),
+            )
+        };
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let (found, wrong) = (Mutex::new(0_u32), Mutex::new(Vec::new()));
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| {
+                    while let Some(case) =
+                        cases.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+                    {
+                        let (seen, bad) = one(case);
+                        let mut found = found.lock().unwrap();
+                        *found = found.saturating_add(u32::from(seen));
+                        if let Some(bad) = bad {
+                            wrong
+                                .lock()
+                                .unwrap()
+                                .push(format!("{}: {bad}", case.join(" ")));
+                        }
+                    }
+                });
+            }
+        });
+        let (found, wrong) = (found.into_inner().unwrap(), wrong.into_inner().unwrap());
+        assert!(wrong.is_empty(), "{} of {found}: {wrong:#?}", wrong.len());
+        // Damage that nothing finds proves nothing here.
+        assert!(found > 100, "{found} of {}", cases.len());
+    }
+
+    impl World {
+        /// A start as `serve` does it, without a request.
+        fn started(self) -> Self {
+            Self {
+                h: self.h.restart().unwrap(),
+                n: self.n,
+            }
+        }
+
+        fn all_served(&self) -> bool {
+            let all = self.rows("SELECT swarm_id FROM swarms");
+            all.iter().all(|s| self.served(s))
+        }
+
+        fn sorted(&self) -> Vec<String> {
+            let mut rows = self.dump();
+            rows.sort();
+            rows
+        }
+
+        /// Sets one cell, whatever the tables say of its values. The migration may write a table
+        /// anew, but its rows keep their order. False if the ledger does not take it.
+        fn set(&self, table: &str, row: usize, column: &str, value: &str) -> bool {
+            let db = self.db();
+            db.execute_batch("PRAGMA ignore_check_constraints = ON; PRAGMA foreign_keys = OFF")
+                .unwrap();
+            let sql = format!(
+                "UPDATE {table} SET {column} = {value} WHERE rowid =
+                    (SELECT rowid FROM {table} ORDER BY rowid LIMIT 1 OFFSET {row})"
+            );
+            db.execute(&sql, []) == Ok(1)
+        }
+    }
+
+    /// The launch of the last bind whose row cannot be read is not a launch that is not there:
+    /// the older one does not take its place, and after the repair the right one is there
+    /// (SPEC §14.8, §15.11).
+    #[test]
+    fn no_replaced_launch_starts_for_one_that_cannot_be_read() {
+        let mut wrong = Vec::new();
+        // The rows of the last binds: see `an_upgrade_beside_damage_loses_no_launch`.
+        for (row, name, right) in [
+            (1, "own", "11"),
+            (3, "plan", "13"),
+            (5, "twice", "15"),
+            (7, "back", "17"),
+        ] {
+            for (column, value) in [
+                ("member_id", "''"),
+                ("member_id", "'x y'"),
+                ("generation", "-1"),
+                ("launch_digest", "x''"),
+                ("prompt_digest", "x'00'"),
+                ("binding_kind", "''"),
+            ] {
+                let mut w = World::of(TWO, "");
+                let sql = format!(
+                    "SELECT quote({column}) FROM member_launch ORDER BY rowid LIMIT 1 OFFSET {row}"
+                );
+                let was = w.rows(&sql).remove(0);
+                assert!(w.set("member_launch", row, column, value));
+                let case = format!("{name} {column} {value}");
+                w = w.restart();
+                if w.served(SWARM) {
+                    let got = w.reset(name);
+                    if got != Err(("corrupt_store".to_owned(), String::new())) {
+                        wrong.push(format!("{case}: {got:?}"));
+                        continue;
+                    }
+                }
+                let db = w.db();
+                db.execute_batch("PRAGMA ignore_check_constraints = ON")
+                    .unwrap();
+                let sql =
+                    format!("UPDATE member_launch SET {column} = {was} WHERE {column} = {value}");
+                assert_eq!(db.execute(&sql, []), Ok(1), "{case}");
+                drop(db);
+                w = w.restart();
+                let got = w.reset(name);
+                if got != Ok(right.to_owned()) {
+                    wrong.push(format!("{case}, repaired: {got:?}"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// Whatever the upgrade deletes or rewrites, a damaged row does not decide it for good: after
+    /// the repair and a start the ledger is the one of an upgrade without damage (SPEC §15.11).
+    /// Any cell of the tables that say what a Swarm is; `VERIFIER_PART=n/of` chooses the cells.
+    #[test]
+    fn an_upgrade_beside_damage_is_the_same_after_the_repair() {
+        const TABLES: [&str; 10] = [
+            "credentials",
+            "deliveries",
+            "intents",
+            "lanes",
+            "lineage",
+            "member_launch",
+            "policies",
+            "proposals",
+            "sessions",
+            "spawn_history",
+        ];
+        let part = std::env::var("VERIFIER_PART").unwrap_or_else(|_| "0/20".into());
+        let (n, of) = part.split_once('/').unwrap();
+        let (n, of): (usize, usize) = (n.parse().unwrap(), of.parse().unwrap());
+        let mut cases = Vec::new();
+        for written in [TWO, V18] {
+            let w = World::of(written, "");
+            for table in TABLES {
+                let columns = w.rows(&format!(
+                    "SELECT name || ' ' || type FROM pragma_table_info('{table}')"
+                ));
+                let rows = w.rows(&format!("SELECT quote(count(*)) FROM {table}"));
+                for row in 0..rows[0].parse().unwrap() {
+                    for c in &columns {
+                        let (column, kind) = c.split_once(' ').unwrap();
+                        let values: &[&str] = match kind {
+                            "INTEGER" => &["-1", "9223372036854775807", "NULL"],
+                            "BLOB" => &["x''", "NULL"],
+                            // A Swarm that the ledger does not have.
+                            _ if column == "swarm_id" => {
+                                &["'x y'", "'swarm_7ZZZZZZZZZZZZZZZZZZZZZZZZZ'", "''"]
+                            }
+                            // Characters after a zero, and bytes that are no text.
+                            _ => &[
+                                "'x y'",
+                                "''",
+                                "'a' || char(0)",
+                                "CAST(x'61FF' AS TEXT)",
+                                "NULL",
+                            ],
+                        };
+                        for value in values {
+                            cases.push((written, table, row, column.to_owned(), *value));
+                        }
+                    }
+                }
+            }
+        }
+        let cases: Vec<_> = cases.into_iter().skip(n).step_by(of).collect();
+        let sound = [TWO, V18].map(|written| {
+            let w = World::of(written, "").started();
+            assert!(w.all_served());
+            let first = w.sorted();
+            // A later start has nothing left to do.
+            assert_eq!(w.started().sorted(), first);
+            first
+        });
+        let one = |(written, table, row, column, value): &(&str, &str, usize, String, &str)| {
+            let mut w = World::of(written, "");
+            let was = w.rows(&format!(
+                "SELECT quote({column}) FROM {table} ORDER BY rowid LIMIT 1 OFFSET {row}"
+            ));
+            if was[0] == *value || !w.set(table, *row, column, value) {
+                return (false, None);
+            }
+            // Started twice, as an operator does who looks at the message again.
+            for _ in 0..2 {
+                if w.opened().is_ok() {
+                    w = w.started();
+                    if w.all_served() {
+                        return (false, None);
+                    }
+                }
+            }
+            if !w.set(table, *row, column, &was[0]) {
+                return (true, Some("the damaged row is gone".to_owned()));
+            }
+            if let Err(e) = w.opened() {
+                return (true, Some(e));
+            }
+            w = w.started();
+            if !w.all_served() {
+                return (true, Some("not served after the repair".to_owned()));
+            }
+            let (now, then) = (w.sorted(), &sound[usize::from(*written == V18)]);
+            let of = |a: &[String], b: &[String]| -> Vec<String> {
+                let not = a.iter().filter(|r| !b.contains(r));
+                not.map(|r| r.chars().take(150).collect()).collect()
+            };
+            let differs = now != *then;
+            let why = || format!("lost {:?}, new {:?}", of(then, &now), of(&now, then));
+            (true, differs.then(why))
+        };
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let (found, wrong) = (Mutex::new(0_usize), Mutex::new(Vec::new()));
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| {
+                    while let Some(case) =
+                        cases.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+                    {
+                        let (seen, bad) = one(case);
+                        let mut found = found.lock().unwrap();
+                        *found = found.saturating_add(usize::from(seen));
+                        if let Some(bad) = bad {
+                            let (written, table, row, column, value) = case;
+                            let which = if *written == TWO { "two" } else { "second" };
+                            wrong
+                                .lock()
+                                .unwrap()
+                                .push(format!("{which} {table} {row} {column} {value}: {bad}"));
+                        }
+                    }
+                });
+            }
+        });
+        let (found, wrong) = (found.into_inner().unwrap(), wrong.into_inner().unwrap());
+        assert!(wrong.is_empty(), "{} of {found}: {wrong:#?}", wrong.len());
+        println!("{found} of {} damages were found", cases.len());
+        // Damage that nothing finds proves nothing here.
+        assert!(found.saturating_mul(3) > cases.len(), "{found}");
     }
 
     /// Each way to a launch, one after the other: `member.reset` takes the last one, before and
