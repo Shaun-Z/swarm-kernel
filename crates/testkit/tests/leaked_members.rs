@@ -5,7 +5,7 @@
 #[cfg(test)]
 mod tests {
     use serde_json::{Map, Value, json};
-    use swarm_kernel_core::asked::{AskedBy, from_text};
+    use swarm_kernel_core::asked::AskedBy;
     use swarm_kernel_core::credential::{Leaked, SpawnedMember};
     use swarm_kernel_core::ids::{MemberId, SwarmId};
     use swarm_kernel_core::lineage::{IntentKind, IntentState, LineageState};
@@ -1123,7 +1123,7 @@ mod tests {
     }
 
     /// The columns that `who asked` needs are gone, as before schema 22, and the next start
-    /// proves what it can.
+    /// upgrades the ledger.
     fn upgraded(w: &World<SqliteStore>) -> rusqlite::Connection {
         let dir = w.h.service.store().dir().expect("dir").to_owned();
         let db = rusqlite::Connection::open(dir.join("ledger.sqlite3")).expect("open");
@@ -1142,117 +1142,122 @@ mod tests {
         db
     }
 
-    /// The upgrade gives each ID the list that this kernel would have written, or none.
+    /// The upgrade says of nobody who asked. Nobody did for a member that the policy names, and
+    /// only when no stored row can have it as a generated one.
     #[test]
-    fn an_upgrade_says_who_asked_only_where_that_is_proven() {
-        let of = |ids: &[&str]| ids.iter().map(|i| (*i).to_owned()).collect::<Vec<_>>();
-        let answer = |name: &str| {
-            format!(
-                "method = 'member.spawn' AND CAST(result AS TEXT) LIKE '%\"member_id\":\"{name}\"%'"
-            )
-        };
-        let all = [
-            "asked", "below", "bob", "carol", "dave", "kid", "lead", "own",
-        ];
+    fn an_upgrade_says_that_nobody_asked_only_where_no_row_can_say_otherwise() {
+        const ALL: [&str; 4] = ["bob", "carol", "dave", "lead"];
         // Another generation of a member of this name, in this Swarm or one like it.
-        let second = |member: &str, swarm: &str| {
+        let row = |member: &str, swarm: &str| {
             format!(
-                "PRAGMA foreign_keys = 0;
-                 CREATE TEMP TABLE one AS SELECT * FROM lineage WHERE member_id = 'own';
+                "CREATE TEMP TABLE one AS SELECT * FROM lineage WHERE member_id = 'own';
                  UPDATE one SET generation = 2, state = 'terminated', member_id = {member},
                      swarm_id = {swarm};
                  INSERT INTO lineage SELECT * FROM one; DROP TABLE one"
             )
         };
-        // The change of the old ledger, its rows, and the IDs that lose their list by it.
-        for (sql, rows, unproven) in [
-            (String::new(), 0, of(&[])),
-            // It was admitted, and nobody asked and no switch brought it.
+        let own = "WHERE method = 'member.spawn'
+            AND CAST(result AS TEXT) LIKE '%\"member_id\":\"own\"%'";
+        let answer = |set: &str| format!("UPDATE operations SET {set} {own}");
+        let names = |member: &str| {
+            format!(
+                "result = CAST(replace(CAST(result AS TEXT), '\"own\"', '\"{member}\"') AS BLOB)"
+            )
+        };
+        let switch = |swarm: &str, to: &str, phase: &str, params: &str| {
+            format!(
+                "INSERT INTO swarm_transitions (transition_id, swarm_id, operation_id,
+                     from_authority, to_authority, phase, started_at, drain_deadline, begin_params)
+                 VALUES ('t', '{swarm}', 'o', 'native', '{to}', '{phase}', 1, 1, {params})"
+            )
+        };
+        let import = |member: &str| format!("CAST('{{\"import\":[{member}]}}' AS BLOB)");
+        let policy = |change: &str| format!("UPDATE policies SET policy = CAST({change} AS BLOB)");
+        // The change of the old ledger, and the members of the policy that lose their list.
+        let cases: Vec<(String, &[&str])> = vec![
+            (String::new(), &[]),
+            (row("'bob'", "swarm_id"), &["bob"]),
+            (row("'bob'", "'x'"), &["bob"]),
+            (row("''", "swarm_id"), &ALL),
+            (row("'a b'", "'x'"), &ALL),
+            (row("'eve'", "'x'"), &[]),
+            // An answer that names one that came back later. Nothing says of which Swarm.
+            (answer(&names("carol")), &["carol"]),
             (
-                format!(
-                    "DELETE FROM operations WHERE {} AND principal LIKE '%{DRV_B}%'",
-                    answer("own")
-                ),
-                1,
-                of(&["own"]),
+                answer(&format!("method = 'x', {}", names("carol"))),
+                &["carol"],
             ),
-            // Whose answers they were cannot be read, so they can name anybody.
+            (answer(&names("")), &ALL),
+            (answer("method = 'x'"), &[]),
+            (answer("result = x'78'"), &ALL),
+            (answer("method = 'x', result = x'78'"), &ALL),
+            (answer("result = CAST('{}' AS BLOB)"), &ALL),
+            (answer("principal = 'x'"), &[]),
             (
-                format!(
-                    "UPDATE operations SET result = x'78' WHERE {}",
-                    answer("own")
-                ),
-                1,
-                of(&[
-                    "asked", "below", "bob", "carol", "dave", "kid", "lead", "own",
-                ]),
+                switch(SWARM, "kernel", "committed", &import("\"dave\"")),
+                &["dave"],
             ),
-            // Its answer no longer says which Swarm it is about. Nor can the one below it.
             (
-                "DELETE FROM intents WHERE kind = 'create' AND member_id = 'kid'".to_owned(),
-                1,
-                of(&["asked", "below", "kid"]),
+                switch(SWARM, "kernel", "aborted", &import("\"dave\"")),
+                &["dave"],
             ),
-            // The ID had another member before.
-            (second("'own'", "swarm_id"), 0, of(&["own"])),
-            // It can have been anybody's.
-            (second("''", "swarm_id"), 0, of(&all)),
-            (second("'own'", "'x'"), 0, of(&["own"])),
-            (second("'eve'", "'x'"), 0, of(&[])),
-            // Nobody knows the driver that asked.
+            (switch(SWARM, "x", "x", &import("\"dave\"")), &["dave"]),
             (
-                format!(
-                    "UPDATE operations SET principal = 'x' WHERE {}",
-                    answer("kid")
-                ),
-                1,
-                of(&["asked", "below", "kid"]),
+                switch("x", "kernel", "committed", &import("\"dave\"")),
+                &["dave"],
             ),
-            // The members of the policy are not told.
+            (switch(SWARM, "kernel", "committed", &import("7")), &ALL),
+            (switch(SWARM, "kernel", "committed", &import("")), &[]),
+            (switch(SWARM, "kernel", "committed", "NULL"), &ALL),
+            (switch(SWARM, "kernel", "committed", "x'78'"), &ALL),
+            (switch(SWARM, "native", "committed", "NULL"), &[]),
+            (switch(SWARM, "x", "committed", "NULL"), &ALL),
+            (policy("'x'"), &ALL),
             (
-                "UPDATE policies SET policy = x'78'".to_owned(),
-                1,
-                of(&[
-                    "bob", "carol", "dave", "lead", "asked", "below", "kid", "own",
-                ]),
+                policy("json_set(CAST(policy AS TEXT), '$.members[1].parent_member_id', 'lead')"),
+                &["bob"],
             ),
-        ] {
+            (
+                policy("json_set(CAST(policy AS TEXT), '$.members[1]', 7)"),
+                &ALL,
+            ),
+            (
+                policy("json_remove(CAST(policy AS TEXT), '$.members[1]')"),
+                &["bob"],
+            ),
+        ];
+        for (sql, lose) in cases {
             let mut w = World::<SqliteStore>::new();
             let kid = w.member("a", LEAD, "kid", "b");
             w.member("b", &kid, "below", "b");
             w.member("b", BOB, "own", "b");
             let asked = w.spawn("b", &kid, "asked", "other");
             w.approve(&asked);
-            let open = w.spawn("b", &kid, "open", "other");
-            let before: Vec<_> = all.iter().map(|m| w.asked(m).0).collect();
-            assert!(before.iter().all(Option::is_some));
-            if rows > 0 {
-                damage(&w, &sql, rows);
-            }
-            if rows == 0 {
-                let dir = w.h.service.store().dir().expect("dir");
-                let db = rusqlite::Connection::open(dir.join("ledger.sqlite3")).expect("open");
-                db.execute_batch(&sql).expect("sql");
-            }
+            w.spawn("b", BOB, "open", "other");
+            let dir = w.h.service.store().dir().expect("dir");
+            let db = rusqlite::Connection::open(dir.join("ledger.sqlite3")).expect("open");
+            db.execute_batch(&format!(
+                "PRAGMA foreign_keys = 0; PRAGMA ignore_check_constraints = 1; {sql}"
+            ))
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+            drop(db);
             let db = upgraded(&w);
-            for (member, before) in all.iter().zip(before) {
-                let sql_of = "SELECT asked_by FROM used_members WHERE member_id = ?1";
-                let got: Option<String> =
-                    db.query_row(sql_of, [member], |r| r.get(0)).expect("row");
-                let got = got.map(|l| from_text(&l));
-                let want = before.filter(|_| !unproven.contains(&(*member).to_owned()));
-                assert_eq!(got.map(|l| listed(&l)), want.map(Some), "{member} {sql}");
-            }
-            let got: Option<String> = db
-                .query_row(
-                    "SELECT asked_by FROM proposals WHERE state = 'pending'",
-                    [],
-                    |r| r.get(0),
-                )
-                .expect("row");
-            let known = !unproven.contains(&"kid".to_owned());
-            let want = known.then(|| format!("[\"{DRV_A}\",\"{DRV_B}\"]"));
-            assert_eq!(got, want, "{sql} {open}");
+            let mut rows = db
+                .prepare("SELECT member_id, asked_by FROM used_members ORDER BY 1")
+                .expect("sql");
+            let got = rows.query_map([], |r| Ok((r.get(0)?, r.get(1)?)));
+            let got: Result<Vec<(String, Option<String>)>, _> = got.expect("rows").collect();
+            let want = [
+                "asked", "below", "bob", "carol", "dave", "kid", "lead", "own",
+            ]
+            .map(|m| {
+                let nobody = ALL.contains(&m) && !lose.contains(&m);
+                (m.to_owned(), nobody.then(|| "[]".to_owned()))
+            });
+            assert_eq!(got.expect("rows"), want, "{sql}");
+            let proposals = "SELECT count(*) FROM proposals WHERE asked_by IS NOT NULL";
+            let told: i64 = db.query_row(proposals, [], |r| r.get(0)).expect("count");
+            assert_eq!(told, 0, "{sql}");
         }
     }
 
