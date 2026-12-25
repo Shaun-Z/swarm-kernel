@@ -880,6 +880,53 @@ mod tests {
         );
     }
 
+    /// The row of a member that has not started is missing. Its `create` is offered to nobody,
+    /// neither before the rotation nor after it: whoever carried it out would start an agent
+    /// with the launch and the prompt that the holder chose.
+    #[test]
+    fn a_create_whose_member_is_missing_is_offered_to_nobody() {
+        let mut asked = Vec::new();
+        for member in ["a-direct", "a-approved"] {
+            for swarm in SWARMS {
+                let h = world();
+                let dir = h.service.store().dir().unwrap().to_owned();
+                let file = file_of(&h);
+                let sql = format!(
+                    "DELETE FROM lineage WHERE member_id = '{member}' AND swarm_id = '{swarm}'"
+                );
+                if open(&file).execute(&sql, []) == Ok(0) {
+                    continue;
+                }
+                rotate(&dir).unwrap();
+                let mut w = World {
+                    h: h.restart().unwrap(),
+                    ops: 1000,
+                };
+                let served = w.h.service.is_served(&swarm.parse().unwrap());
+                if !served {
+                    continue;
+                }
+                asked.push(member);
+                for label in ["a", "b"] {
+                    let op = w.op();
+                    let p = json!({"swarm_id": swarm, "worker_generation": 9,
+                        "binding_kinds": ["paseo"], "operation_id": op});
+                    w.driver(label, "driver.attach", &p);
+                    let got = w.driver(label, "driver.intents", &json!({"swarm_id": swarm}));
+                    for i in got["intents"].as_array().unwrap() {
+                        assert!(
+                            i["member_id"] != member || i["kind"] == "cleanup",
+                            "{label} is offered {i}"
+                        );
+                    }
+                }
+            }
+        }
+        // Without the row of the other one its Swarm is not served, so nobody is offered
+        // anything there.
+        assert_eq!(asked, ["a-approved"]);
+    }
+
     /// What driver B hands out of the holder, and whether `session` can send there.
     fn sends(h: H, session: &str) -> Option<String> {
         let mut w = World { h, ops: 1000 };

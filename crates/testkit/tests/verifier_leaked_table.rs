@@ -1226,4 +1226,67 @@ mod tests {
             assert_eq!(both(&f), [ends, true], "{bound:?}");
         }
     }
+
+    /// The answer of a member that ended long ago says nothing about a policy member that has
+    /// its ID now: the session goes on. The old mail has only the name, and ends.
+    #[test]
+    fn a_policy_member_with_the_id_of_an_ended_one_keeps_its_session() {
+        for (by, mail) in [(A, true), (B, false)] {
+            let mut f = of_kid();
+            let kid = MemberId::parse("kid").expect("a name");
+            let policy = f.policies.values_mut().next().expect("a policy");
+            policy.insert(kid);
+            f.spawns = vec![told(by, "kid", "lead")];
+            assert_eq!(both(&f), [false, mail], "{by:?}");
+        }
+    }
+
+    /// A message without a readable sender or Swarm stays only when all that can have sent it
+    /// are spared.
+    #[test]
+    fn a_message_without_a_sender_is_judged_by_all_that_can_be_meant() {
+        let unread = SpawnRow {
+            by: Some(PrincipalRef::Driver(A)),
+            answer: None,
+        };
+        let others = || vec![told(B, "kid", "lead"), told(B, "mid", "lead")];
+        let one_is_a = || vec![told(B, "kid", "lead"), told(A, "mid", "lead")];
+        for (sender, swarm, answers, ends) in [
+            (false, true, others(), false),
+            (false, true, one_is_a(), true),
+            (false, true, vec![unread], true),
+            (true, false, others(), false),
+            // It names kid, so mid cannot have sent it.
+            (true, false, one_is_a(), false),
+            (true, false, vec![told(A, "kid", "lead")], true),
+            (false, false, others(), false),
+            (false, false, one_is_a(), true),
+        ] {
+            let mut f = of_kid();
+            f.sessions.clear();
+            f.spawns = answers;
+            let mail = f.deliveries.first_mut().expect("a message");
+            mail.from = mail.from.take().filter(|_| sender);
+            mail.swarm = mail.swarm.filter(|_| swarm);
+            assert_eq!(both(&f)[1], ends, "{sender} {swarm} {:?}", f.spawns);
+        }
+    }
+
+    /// A generation that a switch retired is spared unless an answer to the holder can name it.
+    #[test]
+    fn a_retired_generation_is_spared_unless_the_holder_can_have_asked() {
+        for (by, ends) in [(A, true), (B, false)] {
+            let mut f = of_kid();
+            f.sessions.clear();
+            let mut row = live("kid", "lead", true);
+            row.state = Some(LineageState::Terminated);
+            row.retired = true;
+            // The answer does not match this row, and does not say its Swarm.
+            row.generation = Some(2);
+            row.admitted_at = Some(WallMs(9));
+            f.members.push(row);
+            f.spawns = vec![told(by, "kid", "lead")];
+            assert_eq!(both(&f), [false, ends], "{by:?}");
+        }
+    }
 }
