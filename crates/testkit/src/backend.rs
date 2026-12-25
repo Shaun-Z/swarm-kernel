@@ -2,8 +2,8 @@
 //! service tests and vectors exercise both `MemoryStore` and `SqliteStore`.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use swarm_kernel_core::authority::{AttachmentRecord, AuthorityRecord};
 use swarm_kernel_core::ext_paseo::switch::TransitionRecord;
@@ -14,7 +14,7 @@ use swarm_kernel_core::traits::{
     SwarmRecord, WallMs,
 };
 use swarm_kernel_server::Store;
-use swarm_kernel_store::{SqliteStore, points as sql_points};
+use swarm_kernel_store::{DB_FILE, SqliteStore, points as sql_points};
 
 use crate::fakes::Failpoints;
 use crate::store::MemoryStore;
@@ -364,6 +364,31 @@ pub fn temp_store_dir() -> Result<PathBuf, String> {
     Ok(dir)
 }
 
+/// Writes an empty ledger of the newest schema into `dir`. The migrations take most of the time
+/// of a small test, so they run once per process, and every test gets a copy of the file. They
+/// write no ID, time or other value that belongs to one ledger; `durability.rs` compares a copy
+/// with a ledger that was upgraded itself.
+fn copy_empty_ledger(dir: &Path) -> Result<(), String> {
+    static EMPTY: OnceLock<Result<Vec<u8>, String>> = OnceLock::new();
+    let empty = EMPTY.get_or_init(|| {
+        let dir = temp_store_dir()?;
+        // The last connection that closes moves everything into the one file.
+        drop(SqliteStore::open(&dir, Arc::new(Failpoints::new())).map_err(err)?);
+        let bytes = std::fs::read(dir.join(DB_FILE)).map_err(err);
+        std::fs::remove_dir_all(&dir).map_err(err)?;
+        bytes
+    });
+    let mut file = std::fs::OpenOptions::new();
+    file.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        file.mode(0o600);
+    }
+    let mut file = file.open(dir.join(DB_FILE)).map_err(err)?;
+    std::io::Write::write_all(&mut file, empty.as_ref().map_err(Clone::clone)?).map_err(err)
+}
+
 #[cfg(unix)]
 pub fn make_private_dir(dir: &Path) -> Result<(), String> {
     use std::os::unix::fs::DirBuilderExt;
@@ -413,6 +438,7 @@ impl FixtureStore for SqliteStore {
     }
     fn create(faults: Arc<Failpoints>) -> Result<Self, String> {
         let dir = temp_store_dir()?;
+        copy_empty_ledger(&dir)?;
         SqliteStore::open(&dir, faults as Arc<dyn FaultInjector>).map_err(err)
     }
     fn reopen(mut self, faults: Arc<Failpoints>) -> Result<Self, String> {

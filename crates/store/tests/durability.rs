@@ -1264,6 +1264,73 @@ mod tests {
         assert_eq!(r.ok().unwrap()["message_id"]["origin_seq"], json!(5));
     }
 
+    // ------------------------------------------------------------ the ledgers of the tests
+
+    /// The tests start with a copy of an empty ledger. It is the one that the kernel makes: the
+    /// same schema, the same rows and settings, and only its owner can read it.
+    #[test]
+    fn the_copy_that_a_test_starts_with_is_an_upgraded_ledger() {
+        fn all(dir: &Path) -> Vec<String> {
+            let db = Connection::open(dir.join(DB_FILE)).unwrap();
+            let read = |sql: &str| -> Vec<String> {
+                let mut stmt = db.prepare(sql).unwrap();
+                let n = stmt.column_count();
+                let rows = stmt.query_map([], |r| {
+                    let row: Result<Vec<_>, _> = (0..n).map(|i| r.get_ref(i)).collect();
+                    row.map(|r| format!("{r:?}"))
+                });
+                rows.unwrap().map(Result::unwrap).collect()
+            };
+            let mut out = Vec::new();
+            for setting in [
+                "user_version",
+                "application_id",
+                "journal_mode",
+                "page_size",
+                "auto_vacuum",
+                "encoding",
+                "integrity_check",
+                "foreign_key_check",
+            ] {
+                out.push(format!(
+                    "{setting} {:?}",
+                    read(&format!("PRAGMA {setting}"))
+                ));
+            }
+            let schema = "SELECT type, name, tbl_name, rootpage, sql FROM sqlite_schema";
+            out.extend(read(&format!("{schema} ORDER BY type, name")));
+            let mut stmt = db
+                .prepare("SELECT name FROM sqlite_schema WHERE type = 'table' ORDER BY name")
+                .unwrap();
+            let tables = stmt.query_map([], |r| r.get::<_, String>(0)).unwrap();
+            for table in tables.map(Result::unwrap) {
+                let rows = read(&format!("SELECT * FROM \"{table}\""));
+                out.push(format!("{table}: {rows:?}"));
+            }
+            out
+        }
+        let made = temp_store_dir().unwrap();
+        let _made = DirGuard(made.clone());
+        drop(SqliteStore::open(&made, Arc::new(NoFaults)).unwrap());
+        let copies = [(); 2].map(|()| SqliteStore::create(Arc::new(Failpoints::new())).unwrap());
+        let dirs = copies.each_ref().map(|c| c.temp_dir().unwrap());
+        let _dirs = dirs.each_ref().map(|d| DirGuard(d.clone()));
+        assert_ne!(dirs[0], dirs[1]);
+        drop(copies);
+        let want = all(&made);
+        assert!(want.len() > 40, "{want:?}");
+        for dir in &dirs {
+            assert_eq!(all(dir), want);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                let mode = |d: &Path| d.join(DB_FILE).metadata().unwrap().permissions().mode();
+                assert_eq!(mode(dir), mode(&made));
+                assert_eq!(mode(dir) & 0o777, 0o600);
+            }
+        }
+    }
+
     // ------------------------------------------------------------ retention
 
     #[test]
