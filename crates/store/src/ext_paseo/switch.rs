@@ -747,6 +747,19 @@ pub(crate) fn insert_transition(
     .map(drop)
 }
 
+/// When the authority over `swarm` last changed by a switch: 0 when it never did, and a time
+/// after every other one when a row does not say it readably. So nothing that must have
+/// happened after the change is taken to have.
+pub(crate) fn last_authority_change(c: &Connection, swarm: &SwarmId) -> Result<i64, StoreError> {
+    c.query_row(
+        "SELECT ifnull(max(iif(typeof(committed_at) = 'integer', committed_at, ?2)), 0)
+         FROM swarm_transitions NOT INDEXED WHERE swarm_id = ?1 AND phase = 'committed'",
+        params![swarm.to_string(), i64::MAX],
+        |r| r.get(0),
+    )
+    .map_err(|e| sql_err(&e))
+}
+
 /// Manifest rows of `id` after `after` (bytewise; `""` from the start), by
 /// `item_ref`, at most `limit`: a range on the primary key.
 fn manifest_rows(

@@ -26,6 +26,7 @@ use crate::codec::{Flag, corrupt, int, list_from, list_text, parse, sql_err, uin
 use crate::damage::Of;
 use crate::damage::served;
 use crate::ext_paseo::intents::{part_from, placement_columns, placement_from};
+use crate::ext_paseo::switch::last_authority_change;
 use crate::{
     ALL_SESSIONS, AuditCtx, SESSION_COLUMNS, SqliteStore, apply_transitions, bind_session_in,
     commit_policy_in, points, push_audit, record_operation, session_record,
@@ -981,6 +982,7 @@ impl LifecycleStore for SqliteStore {
 
     fn sessions_left_over(&self, swarm: &SwarmId) -> Result<Vec<SessionRecord>, StoreError> {
         self.read_for(swarm, "session", |c| {
+            let changed = last_authority_change(c, swarm)?;
             let mut stmt = c
                 .prepare(&format!(
                     "WITH {ALL_SESSIONS}
@@ -995,15 +997,13 @@ impl LifecycleStore for SqliteStore {
                               AND l.generation = (SELECT MAX(g.generation) FROM lineage AS g
                                 WHERE g.swarm_id = l.swarm_id AND g.member_id = l.member_id
                                   AND g.activated_epoch <= s.epoch)
-                              AND NOT EXISTS (SELECT 1 FROM swarm_transitions AS t
-                                WHERE t.swarm_id = l.swarm_id AND t.phase = 'committed'
-                                  AND t.committed_at > l.terminated_at)))
+                              AND (?2 > l.terminated_at) IS NOT TRUE))
                      ORDER BY s.member",
                     current = session_current!("all_sessions")
                 ))
                 .map_err(|e| sql_err(&e))?;
             let rows = stmt
-                .query_map([swarm.to_string()], session_record)
+                .query_map(params![swarm.to_string(), changed], session_record)
                 .map_err(|e| sql_err(&e))?;
             rows.map(|r| r.map_err(|e| sql_err(&e)).flatten()).collect()
         })

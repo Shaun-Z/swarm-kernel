@@ -875,11 +875,6 @@ mod tests {
         ),
         (
             "store/src/lifecycle.rs",
-            "H1-6 part 5",
-            &[("swarm_transitions", 1)],
-        ),
-        (
-            "store/src/lifecycle.rs",
             "H1-7",
             &[
                 ("Placement", 1),
@@ -894,12 +889,17 @@ mod tests {
         (
             "store/src/lifecycle.rs",
             "stays: the extension gives an intent, a plan or a Swarm one value of its own; the kernel stores it, passes it on and decides nothing by it",
-            &[("paseo", 1)],
+            &[("paseo", 2), ("switch", 1)],
         ),
         (
             "store/src/lifecycle.rs",
             "stays: the kernel asks the extension which of its rules hold for a method",
             &[("kernel_only", 1)],
+        ),
+        (
+            "store/src/lifecycle.rs",
+            "stays: the kernel asks the extension, which answers with a value of the kernel",
+            &[("last_authority_change", 2)],
         ),
         (
             "store/src/lifecycle.rs",
