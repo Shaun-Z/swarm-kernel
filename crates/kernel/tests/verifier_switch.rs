@@ -183,7 +183,7 @@ mod tests {
 
         fn call_as(&mut self, c: &Caller, method: &str, p: &Value) -> Result<Value, String> {
             let v = match method {
-                "session.open" | "driver.detach" | "message.inbox" => "0.4",
+                "session.open" | "driver.detach" | "message.inbox" | "message.ack" => "0.4",
                 _ => "0.3",
             };
             let r = self.h.call_at(c, v.parse().unwrap(), method, p);
@@ -428,7 +428,8 @@ mod tests {
         }
         fn transition(w: &World) -> String {
             // Not the one that the fixture has in place of the first switch.
-            let sql = "SELECT transition_id FROM swarm_transitions WHERE begin_params IS NOT NULL";
+            let sql = "SELECT transition_id FROM swarm_transitions WHERE begin_params IS NOT NULL
+                ORDER BY phase IN ('fencing_in', 'draining_out') DESC, rowid";
             first(w, sql, "trn_7123456789ABCDEFGHJKMNPQRS")
         }
         fn window_id(w: &World) -> String {
@@ -1349,7 +1350,7 @@ mod tests {
                 let case = format!("{name} {method} after {times}");
                 let mut w = world();
                 let request = make(&mut w);
-                let holder = (name == "kernel").then(|| w.holder("lead"));
+                let holder = (name == "kernel").then(|| w.holder("alice"));
                 w.h.approve("operator", method, &request).ok();
                 for _ in 0..times {
                     w.switched();
@@ -1794,5 +1795,718 @@ mod tests {
             }
         }
         assert!(tried > 400, "{tried}");
+    }
+
+    /// The open work, and whether it may have been carried out.
+    const WORK: &str = "SELECT intent_id || ' ' || state || ' ' || outcome_unknown FROM intents
+        UNION ALL SELECT delivery_id || ' ' || state || ' ' || outcome_unknown FROM deliveries";
+
+    /// The seven kinds of work that a driver does.
+    const KINDS: [&str; 7] = [
+        "create",
+        "reset",
+        "rebind",
+        "archive",
+        "cleanup",
+        "publish",
+        "workspace",
+    ];
+
+    impl World {
+        fn asked(&mut self, method: &str, p: &Value) -> Value {
+            self.approve(method, p);
+            self.done("operator", method, p)
+        }
+
+        fn leased(&mut self) -> Vec<Value> {
+            let r = self.done("driver", "driver.intents", &json!({"swarm_id": SWARM}));
+            r["intents"].as_array().unwrap().clone()
+        }
+
+        /// The kernel serves the Swarm, and work of every kind is open.
+        fn busy() -> Self {
+            let mut w = Self::kernel();
+            w.spawn("lead", "gone", "slow");
+            w.bind("gone");
+            w.spawn("lead", "lost", "slow");
+            w.leased();
+            for m in ["gone", "lost"] {
+                let p = json!({"swarm_id": SWARM, "scope": "remove", "target_member_id": m,
+                    "operation_id": w.op()});
+                w.asked("member.terminate", &p);
+            }
+            let p = json!({"swarm_id": SWARM, "member_id": "kid", "expected_session": w.session("kid"),
+                "replay_key": w.op(), "operation_id": w.op()});
+            w.asked("member.reset", &p);
+            let at = w.number("SELECT placement_revision FROM swarm_authority");
+            let p = json!({"swarm_id": SWARM, "expected_placement_revision": at,
+                "rebind": [{"member_id": "alice", "expected_session": w.session("alice"),
+                    "replay_key": w.op()}],
+                "placement": {"project_ref": "x", "workspace_ref": "y"}, "operation_id": w.op()});
+            w.asked("paseo.placement.change", &p);
+            let mut p = w.host_commit(&base());
+            p["plan"] = json!([{"action": "create", "member_id": "bob", "binding_kind": "paseo",
+                "launch_digest": digest("ee"), "prompt_digest": digest("cc"), "replay_key": w.op()}]);
+            p["publication"] = json!({"binding_kind": "paseo", "publication_digest": digest("ab"),
+                "replay_key": w.op()});
+            w.asked("policy.commit", &p);
+            let mut p = w.host_commit(&base());
+            p["plan"] = json!([]);
+            p["workspace"] = json!({"binding_kind": "paseo", "project_ref": "p-new",
+                "replay_key": w.op()});
+            w.asked("policy.commit", &p);
+            w
+        }
+
+        /// What a driver may answer for an intent that it has.
+        fn call_answer(&mut self, i: &Value, how: &str) -> Result<Value, String> {
+            let kind = i["kind"].as_str().unwrap();
+            if how == "done" && ["create", "reset", "rebind"].contains(&kind) {
+                let p = json!({"swarm_id": SWARM, "operation_id": self.op(),
+                    "member_id": i["member_id"], "intent_id": i["intent_id"],
+                    "binding": {"kind": "paseo", "agent_id": format!("new-{}", i["member_id"].as_str().unwrap())}});
+                return self.call("driver", "session.bind", &p);
+            }
+            if how.starts_with("evidence") {
+                let p = json!({"sessions": [], "deliveries": [], "intents": [{"intent_id": i["intent_id"],
+                    "lease_epoch": i["lease_epoch"], "evidence": how.split(':').nth(1)}]});
+                return self.call("driver", "driver.reconcile", &p);
+            }
+            let outcome = match how {
+                "done" if kind == "workspace" => json!({"kind": "done",
+                    "placement": {"project_ref": "p-new", "workspace_ref": "w-new"}}),
+                "done" | "uncertain" => json!({"kind": how}),
+                _ => json!({"kind": "refused", "retryable": how == "later",
+                    "reason": "provider_unavailable"}),
+            };
+            let p = json!({"intent_id": i["intent_id"], "lease_epoch": i["lease_epoch"],
+                "outcome": outcome});
+            self.call("driver", "driver.intent_report", &p)
+        }
+    }
+
+    impl World {
+        /// The intents that a driver has.
+        fn held(&self) -> Vec<Value> {
+            let sql = "SELECT json_object('intent_id', intent_id, 'kind', kind, 'member_id',
+                member_id, 'lease_epoch', lease_epoch) FROM intents WHERE state = 'dispatching'
+                ORDER BY seq";
+            let rows = self.rows(sql);
+            rows.iter()
+                .map(|r| serde_json::from_str(r).unwrap())
+                .collect()
+        }
+
+        /// The commit toward `native`, compared with what the text says of everything that is
+        /// open. Returns what is not so.
+        fn handed_back(&mut self, begun: &Value) -> Vec<String> {
+            let state = |w: &Self| -> BTreeMap<String, (String, String)> {
+                let rows = w.rows(WORK);
+                let rows = rows.iter().map(|r| r.split(' ').collect::<Vec<_>>());
+                rows.map(|r| (r[0].to_owned(), (r[1].to_owned(), r[2].to_owned())))
+                    .collect()
+            };
+            let before = state(self);
+            let p = json!({"operation_id": self.op(), "transition_id": begun["transition_id"]});
+            if let Err(e) = self.call("operator", "paseo.swarm.mode.commit", &p) {
+                return vec![format!("commit: {e}")];
+            }
+            let mut wrong = Vec::new();
+            for (id, (now, unknown)) in state(self) {
+                let (was, ran) = &before[&id];
+                let told = match (&**was, &**ran) {
+                    ("queued", "0") => "expired",
+                    ("queued" | "dispatching", _) => "uncertain",
+                    ("pending", _) => "failed",
+                    (ended, _) => ended,
+                };
+                // What may have been carried out is marked so.
+                let marked = unknown == "1" || (ran == "0" && now != "uncertain");
+                if now != told || !marked {
+                    wrong.push(format!("{id} was {was} {ran}, is {now} {unknown}"));
+                }
+            }
+            for left in [
+                "SELECT count(*) FROM sessions WHERE ended_at IS NULL AND replaced_at IS NULL",
+                "SELECT count(*) FROM proposals WHERE state = 'pending'",
+                "SELECT count(*) FROM swarm_authority WHERE authority = 'kernel'
+                 AND swarm_id = (SELECT swarm_id FROM handbacks)",
+            ] {
+                if self.number(left) != 0 {
+                    wrong.push(left.to_owned());
+                }
+            }
+            // The kernel sends nothing again.
+            let r = self.call("driver", "driver.lease", &json!({"max": 8}));
+            if r.is_ok_and(|r| r["leases"] != json!([])) {
+                wrong.push("a message is sent again".to_owned());
+            }
+            let r = self.call("driver", "driver.intents", &json!({"swarm_id": SWARM}));
+            if r.is_ok_and(|r| r["intents"] != json!([])) {
+                wrong.push("work is given again".to_owned());
+            }
+            // The host is given every generated member that lives.
+            let live = "SELECT member_id FROM lineage WHERE state <> 'terminated' ORDER BY 1";
+            let live = self.rows(live);
+            let id = self.rows("SELECT handback_id FROM handbacks");
+            let p = json!({"swarm_id": SWARM, "handback_id": id[0], "part": "lineage"});
+            let given = self.done("operator", "paseo.swarm.handback.get", &p);
+            let given = given["lineage"].as_array().unwrap().iter();
+            let given = given.filter(|m| m["state"] != "terminated");
+            let given: Vec<&str> = given.map(|m| m["member_id"].as_str().unwrap()).collect();
+            if given != live {
+                wrong.push(format!("given {given:?}, there are {live:?}"));
+            }
+            wrong
+        }
+
+        /// Approves and calls a switch to `native`; `between` runs after the approval.
+        fn leaves(&mut self, between: impl FnOnce(&mut Self)) -> Result<Value, String> {
+            let p = self.away();
+            self.approve(BEGIN, &p);
+            between(self);
+            self.call("operator", BEGIN, &p)
+        }
+    }
+
+    /// What a driver may answer, and nothing at all.
+    const ANSWERS: [&str; 10] = [
+        "done",
+        "later",
+        "never",
+        "uncertain",
+        "evidence:done",
+        "evidence:refused",
+        "evidence:not_attempted",
+        "evidence:unknown",
+        "left",
+        "nothing",
+    ];
+
+    /// A driver has work of every kind and gives each answer before the call, in the drain and
+    /// after it, for one kind and for all at once. The switch goes on, and what is open ends as
+    /// the human read.
+    #[test]
+    fn no_answer_of_a_driver_stops_a_switch_to_native() {
+        let mut cases = Vec::new();
+        for when in ["before", "drain", "late"] {
+            for how in ANSWERS {
+                for kind in KINDS.into_iter().chain(["every"]) {
+                    // Without an answer the kind is the same.
+                    if kind == "every" || !["left", "nothing"].contains(&how) {
+                        cases.push((when, how, kind));
+                    }
+                }
+            }
+        }
+        let taken = std::sync::Mutex::new(BTreeMap::new());
+        let wrong = std::sync::Mutex::new(Vec::new());
+        all_at_once(cases, |(when, how, kind)| {
+            let what = format!("{when} {how} {kind}");
+            let mut w = World::busy();
+            w.leased();
+            let held = w.held();
+            let kinds: BTreeSet<&str> = held.iter().map(|i| i["kind"].as_str().unwrap()).collect();
+            assert_eq!(kinds, BTreeSet::from(KINDS));
+            let answers = |w: &mut World| match how {
+                "nothing" => {}
+                "left" => {
+                    let p =
+                        json!({"swarm_id": SWARM, "end_sessions": true, "operation_id": w.op()});
+                    w.done("driver", "driver.detach", &p);
+                }
+                _ => {
+                    for i in held.iter().filter(|i| kind == "every" || i["kind"] == kind) {
+                        let r = w.call_answer(i, how);
+                        let id = i["intent_id"].as_str().unwrap();
+                        let now = format!("SELECT state FROM intents WHERE intent_id = '{id}'");
+                        let r = r.map_or_else(|e| e, |_| w.rows(&now).remove(0));
+                        let k = i["kind"].as_str().unwrap().to_owned();
+                        if kind != "every" {
+                            taken
+                                .lock()
+                                .unwrap()
+                                .insert((when.to_owned(), how.to_owned(), k), r);
+                        }
+                    }
+                }
+            };
+            let begun = w.leaves(|w| {
+                if when == "before" {
+                    answers(w);
+                }
+            });
+            let Ok(begun) = begun else {
+                wrong.lock().unwrap().push(format!("{what}: {begun:?}"));
+                return;
+            };
+            if when == "drain" {
+                answers(&mut w);
+            }
+            w.h.clock.advance(60_001);
+            if when == "late" {
+                answers(&mut w);
+            }
+            let found = w.handed_back(&begun);
+            let found = found.into_iter().map(|f| format!("{what}: {f}"));
+            wrong.lock().unwrap().extend(found);
+        });
+        let taken = taken.into_inner().unwrap();
+        // Every answer was one that the kernel took, in each of the three periods.
+        for ((when, how, kind), now) in &taken {
+            let by_bind = ["create", "reset", "rebind"].contains(&&**kind);
+            let want = match &**how {
+                "done" => "done",
+                // It proves nothing that the kernel can apply (§14.7).
+                "evidence:done" if by_bind || kind == "workspace" => "dispatching",
+                "evidence:done" => "done",
+                "later" | "evidence:not_attempted" => "pending",
+                "never" | "evidence:refused" => "failed",
+                _ => "uncertain",
+            };
+            assert_eq!(now, want, "{when} {how} {kind}");
+        }
+        assert_eq!(taken.len(), 3 * 8 * KINDS.len());
+        let wrong = wrong.into_inner().unwrap();
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// Every method runs between the call of a switch and its commit, each in a world of its
+    /// own, also those of a session. Returns what they did.
+    fn in_the_middle(start: Start) -> BTreeMap<String, String> {
+        let away = start().rows("SELECT authority FROM swarm_authority")[0] == "kernel";
+        let mut cases = Vec::new();
+        for restart in [false, true] {
+            for (who, method, make) in every() {
+                cases.push((restart, who, method, Some(make)));
+            }
+            // A session has a credential only while the kernel serves the Swarm.
+            let of = of_a_session().map(|(method, _)| method).into_iter();
+            for method in of.chain(["message.ack"]).filter(|_| away) {
+                cases.push((restart, "session", method, None));
+            }
+        }
+        let wrong = std::sync::Mutex::new(Vec::new());
+        let did = std::sync::Mutex::new(BTreeMap::new());
+        all_at_once(cases, |(restart, who, method, make)| {
+            let mut w = start();
+            if away {
+                w.leased();
+            }
+            let holder = (who == "session").then(|| w.holder("alice"));
+            let p = if away { w.away() } else { w.home() };
+            w.approve(BEGIN, &p);
+            let begun = w.done("operator", BEGIN, &p);
+            let answer = match (make, holder) {
+                (Some(make), _) => {
+                    let request = make(&mut w);
+                    w.h.approve("operator", method, &request).ok();
+                    w.call(who, method, &request)
+                }
+                (None, c) => {
+                    let c = c.unwrap();
+                    let mut of: BTreeMap<_, _> = of_a_session().into_iter().collect();
+                    let inbox = w.call_as(&c, "message.inbox", &json!({})).unwrap();
+                    let ids = inbox["items"].as_array().unwrap().iter();
+                    let ids: Vec<&Value> = ids.map(|m| &m["message"]["message_id"]).collect();
+                    of.insert("message.ack", json!({"message_ids": ids}));
+                    w.call_as(&c, method, &of[method])
+                }
+            };
+            let answer = answer.map_or_else(|e| e, |_| "done".to_owned());
+            let ended = answer == "done"
+                && ["paseo.swarm.mode.abort", "paseo.swarm.mode.commit"].contains(&method);
+            let name = format!("{who} {method}");
+            did.lock().unwrap().insert(name.clone(), answer.clone());
+            if ended {
+                return;
+            }
+            if restart {
+                w = w.restarted();
+            }
+            let found: Vec<String> = if away {
+                w.h.clock.advance(60_001);
+                w.handed_back(&begun)
+            } else {
+                let r = w.commit(&begun, &[("lead", DRV), ("alice", DRV)]);
+                let r = r.err().map(|e| format!("commit: {e}"));
+                r.into_iter().collect()
+            };
+            // Only the operator can spoil its own switch, with an item that is not in the
+            // manifest (§14.9).
+            let spoilt = name == "operator paseo.swarm.mode.settle"
+                && found == ["commit: conflict settlement_incomplete"];
+            let found = found.into_iter().filter(|_| !spoilt);
+            let found = found.map(|f| format!("{name} (restart {restart}, {answer}): {f}"));
+            wrong.lock().unwrap().extend(found);
+        });
+        let wrong = wrong.into_inner().unwrap();
+        assert!(wrong.is_empty(), "{wrong:#?}");
+        did.into_inner().unwrap()
+    }
+
+    /// In the drain drivers finish what is open, and nothing new is admitted.
+    #[track_caller]
+    fn only_finishes(did: &BTreeMap<String, String>) {
+        for (name, answer) in did.iter().filter(|(n, _)| !n.starts_with("operator ")) {
+            let want = match &**name {
+                "driver member.spawn" | "driver message.send" | "session message.send" => {
+                    "conflict transition_in_progress"
+                }
+                // Without an intent.
+                "driver session.bind" => "conflict intent_required",
+                "observer paseo.shadow.submit" | "observer paseo.shadow.gap" => "not_found",
+                _ => "done",
+            };
+            assert_eq!(answer, want, "{name}");
+        }
+        // The commit does not compare the placement, so nobody may move it now.
+        for m in ["paseo.placement.change", "policy.commit", BEGIN] {
+            let refused = "conflict transition_in_progress";
+            assert_eq!(did[&format!("operator {m}")], refused, "{m}");
+        }
+    }
+
+    #[test]
+    fn nothing_in_the_drain_stops_the_commit() {
+        only_finishes(&in_the_middle(World::kernel));
+    }
+
+    #[test]
+    fn nothing_in_a_drain_with_every_work_stops_the_commit() {
+        only_finishes(&in_the_middle(World::busy));
+    }
+
+    #[test]
+    fn nothing_in_the_first_switch_to_kernel_stops_the_commit() {
+        let did = in_the_middle(World::never);
+        // A driver of the native path may still finish what it has.
+        for m in ["driver driver.lease", "driver driver.report"] {
+            assert_eq!(did[m], "done", "{m}");
+        }
+    }
+
+    #[test]
+    fn nothing_in_a_later_switch_to_kernel_stops_the_commit() {
+        in_the_middle(World::back);
+    }
+
+    /// The two values that a switch to `native` still names change only with an operator: nobody
+    /// else commits a policy, stops everybody or switches (§12.4).
+    #[test]
+    fn only_an_operator_changes_what_a_switch_to_native_names() {
+        let mut w = World::kernel();
+        let named = "SELECT mode_revision || ' ' || (SELECT max(revision) FROM policies)
+            FROM swarm_authority";
+        let before = w.rows(named);
+        let holder = w.holder("lead");
+        for (who, method, make) in every() {
+            if who != "operator" {
+                continue;
+            }
+            let p = make(&mut w);
+            for c in [
+                w.h.caller("driver").unwrap().on(ConnectionId(1)),
+                holder.clone(),
+            ] {
+                w.call_as(&c, method, &p).ok();
+                assert_eq!(w.rows(named), before, "{method}");
+            }
+        }
+        // Whatever a driver may stop, it is never everybody.
+        for more in [json!({}), json!({"actor": w.session("lead")})] {
+            let mut p = json!({"swarm_id": SWARM, "scope": "stop_all", "operation_id": w.op()});
+            let more = more.as_object().unwrap().clone();
+            p.as_object_mut().unwrap().extend(more);
+            assert!(w.call("driver", "member.terminate", &p).is_err());
+            assert_eq!(w.rows(named), before);
+        }
+    }
+
+    /// A request toward `native` names no value that a driver can change (§12.4): the other two
+    /// and this one are refused there.
+    #[test]
+    fn a_switch_to_native_names_nothing_that_a_driver_can_change() {
+        for name in [
+            "expected_placement_revision",
+            "expected_lineage_revision",
+            "expected_driver_epoch",
+        ] {
+            let mut w = World::kernel();
+            let mut p = w.away();
+            assert!(p.get(name).is_none());
+            p[name] = json!(0);
+            assert!(w.shown(BEGIN, &p).is_err(), "{name}");
+            w.approve(BEGIN, &p);
+            assert_eq!(
+                w.call("operator", BEGIN, &p),
+                Err("invalid_params".into()),
+                "{name}"
+            );
+            // Toward `kernel` each of them is needed.
+            let mut w = World::back();
+            let mut p = w.home();
+            p.as_object_mut().unwrap().remove(name).unwrap();
+            w.approve(BEGIN, &p);
+            assert_eq!(
+                w.call("operator", BEGIN, &p),
+                Err("invalid_params".into()),
+                "{name}"
+            );
+        }
+    }
+
+    const OPEN: &str = "SELECT member || ' ' || driver FROM sessions
+        WHERE ended_at IS NULL AND replaced_at IS NULL ORDER BY 1";
+
+    impl World {
+        /// A switch to `kernel` that gives these members a session. The drivers attach.
+        fn comes(&mut self, change: impl FnOnce(&mut Value), bound: &[(&str, &str)]) -> String {
+            let mut p = self.home();
+            change(&mut p);
+            let text = self.shown(BEGIN, &p).unwrap();
+            self.approve(BEGIN, &p);
+            let begun = self.done("operator", BEGIN, &p);
+            self.commit(&begun, bound).unwrap();
+            self.attach("driver", 7);
+            self.attach("driver_2", 7);
+            text
+        }
+
+        /// Whom the driver is given a message for, by key.
+        fn given(&mut self, who: &str) -> Vec<String> {
+            let r = self.done(who, "driver.lease", &json!({"max": 8}));
+            let ids = r["leases"].as_array().unwrap().iter();
+            let ids: Vec<String> = ids
+                .map(|l| l["delivery_id"].as_str().unwrap().to_owned())
+                .collect();
+            ids.iter()
+                .map(|id| {
+                    let sql =
+                        format!("SELECT recipient FROM deliveries WHERE delivery_id = '{id}'");
+                    self.rows(&sql).remove(0)
+                })
+                .collect()
+        }
+    }
+
+    /// The commit ends every session, intent and generated member that is there before it, and
+    /// only the sessions that it binds are open afterwards, also when a driver bound the others
+    /// on the native path.
+    #[test]
+    fn only_what_the_commit_binds_is_open_afterwards() {
+        for world in [World::never as Start, World::back] {
+            let mut w = world();
+            let sessions = w.rows("SELECT session_id FROM sessions");
+            let living = "SELECT member_id || ' ' || generation FROM lineage WHERE state <> 'terminated' ORDER BY 1";
+            let lived = w.rows(living);
+            w.comes(|_| (), &[("lead", DRV), ("bob", DRV_2)]);
+            assert_eq!(
+                w.rows(OPEN),
+                [format!("bob {DRV_2}"), format!("lead {DRV}")]
+            );
+            let open = w.rows(
+                "SELECT session_id FROM sessions WHERE ended_at IS NULL AND replaced_at IS NULL",
+            );
+            assert!(open.iter().all(|s| !sessions.contains(s)));
+            assert!(w.rows(living).iter().all(|m| !lived.contains(m)));
+            assert_eq!(w.number("SELECT count(*) FROM intents WHERE state NOT IN ('done', 'failed', 'cancelled')"), 0);
+            let at = "SELECT placement_project || ' ' || placement_workspace FROM swarm_authority";
+            assert_eq!(w.rows(at), ["p w"]);
+        }
+    }
+
+    /// A member may get no session: an imported one ends when its admission deadline passes.
+    #[test]
+    fn an_imported_member_without_a_session_ends() {
+        let mut w = World::never();
+        w.comes(|_| (), &[("lead", DRV), ("kid", DRV)]);
+        let sql = "SELECT member_id || ' ' || state FROM lineage ORDER BY 1";
+        assert_eq!(
+            w.rows(sql),
+            [
+                "grandkid admitted",
+                "kid active",
+                "mute admitted",
+                "temp admitted"
+            ]
+        );
+        for _ in 0..40 {
+            w.h.clock.advance(60_000);
+            w.h.tick().unwrap();
+        }
+        assert_eq!(
+            w.rows(sql),
+            [
+                "grandkid terminated",
+                "kid active",
+                "mute terminated",
+                "temp terminated"
+            ]
+        );
+        // Nobody gave `alice` one either, and she stays a member.
+        let p = json!({"swarm_id": SWARM});
+        let policy = w.done("operator", "policy.get", &p);
+        assert!(policy.to_string().contains("\"alice\""));
+    }
+
+    /// The numbers go on after the one of the host, or after the own ones when these are higher.
+    #[test]
+    fn messages_are_numbered_after_the_higher_number() {
+        let mut w = World::back();
+        let own = w.number("SELECT max(seq) FROM messages");
+        for (host, next) in [(1, own + 1), (own, own + 1), (own + 5, own + 6)] {
+            let mut w = World::back();
+            w.comes(|p| p["last_native_seq"] = json!(host), &[("lead", DRV)]);
+            let p = json!({"swarm_id": SWARM, "from": w.session("lead"), "to": "bob",
+                "thread_id": "t", "summary": "s", "body": "b", "idempotency_key": "next"});
+            let sent = w.done("driver", "message.send", &p);
+            assert_eq!(sent["message_id"]["origin_seq"], next, "{host}");
+        }
+        w.op();
+    }
+
+    /// `member_level_lease_authorization`: a waiting message is delivered whether its sender and
+    /// its recipient were bound again or the sender is not live.
+    #[test]
+    fn a_message_that_waited_is_delivered_after_the_switch() {
+        for bound in [
+            &[("lead", DRV), ("bob", DRV)][..],
+            &[("bob", DRV)],
+            &[("alice", DRV), ("bob", DRV)],
+        ] {
+            let mut w = World::never();
+            w.comes(|_| (), bound);
+            assert_eq!(w.given("driver"), ["bob"], "{bound:?}");
+        }
+    }
+
+    /// `label_routing_recovery`: from a member that lost its binding a message is refused, and one
+    /// to it waits for its next session.
+    #[test]
+    fn a_message_waits_for_the_next_session_of_a_member() {
+        let mut w = World::never();
+        w.comes(|_| (), &[("lead", DRV), ("alice", DRV)]);
+        w.given("driver");
+        let old = w.session("alice");
+        let p =
+            json!({"swarm_id": SWARM, "session": old, "reason": "lost", "operation_id": w.op()});
+        w.done("driver", "session.end", &p);
+        let mut p = json!({"swarm_id": SWARM, "from": old, "to": "lead", "thread_id": "t",
+            "summary": "s", "body": "b", "idempotency_key": "from"});
+        assert!(w.call("driver", "message.send", &p).is_err());
+        p["from"] = w.session("lead");
+        p["to"] = json!("alice");
+        p["idempotency_key"] = json!("to");
+        w.done("driver", "message.send", &p);
+        assert_eq!(w.given("driver"), [""; 0]);
+        let mut p = w.host_commit(&{
+            let sql = "SELECT CAST(policy AS TEXT) FROM policies ORDER BY revision DESC LIMIT 1";
+            serde_json::from_str(&w.rows(sql)[0]).unwrap()
+        });
+        p["plan"] = json!([{"action": "create", "member_id": "alice", "binding_kind": "paseo",
+            "launch_digest": digest("ee"), "prompt_digest": digest("cc"), "replay_key": w.op()}]);
+        w.asked("policy.commit", &p);
+        w.bind("alice");
+        assert_eq!(w.given("driver"), ["alice"]);
+    }
+
+    /// `manual_approval_pending`: the spawn policy of the text decides about a spawn.
+    #[test]
+    fn a_spawn_is_decided_by_the_policy_that_was_shown() {
+        let mut w = World::never();
+        w.comes(|_| (), &[("lead", DRV)]);
+        w.spawn("lead", "inside", "slow");
+        w.spawn("lead", "outside", "other");
+        assert_eq!(
+            w.rows("SELECT member_id FROM intents WHERE state = 'pending'"),
+            ["inside"]
+        );
+        assert_eq!(
+            w.number("SELECT count(*) FROM proposals WHERE state = 'pending'"),
+            1
+        );
+        let p = json!({"swarm_id": SWARM});
+        let asked = w.done("operator", "member.proposals", &p);
+        assert!(asked.to_string().contains("outside"));
+    }
+
+    /// `native_provider_block`: the pool caps of the text decide when a message waits.
+    #[test]
+    fn the_caps_that_were_shown_decide_when_a_message_waits() {
+        for cap in [1, 2, 3] {
+            let mut host = hosted();
+            host["concurrency"]["pools"]["fast"] = json!(cap);
+            let mut w = World::never();
+            let p = w.host_commit(&host);
+            w.asked("policy.commit", &p);
+            let text = w.comes(
+                |_| (),
+                &[("lead", DRV), ("alice", DRV), ("kid", DRV), ("mute", DRV)],
+            );
+            assert!(
+                text.contains(&format!("\"fast\" {cap}")) || text.contains(&format!("fast {cap}")),
+                "{text}"
+            );
+            // One for `kid` has waited since before the switch.
+            for to in ["alice", "mute", "kid"] {
+                w.send(to, &format!("new-{to}"));
+            }
+            assert_eq!(w.given("driver").len(), cap, "{cap}");
+        }
+    }
+
+    /// What an operator gave out a second time after an unknown outcome: the message is
+    /// uncertain, and the intent fails with the mark that it may have been carried out.
+    #[test]
+    fn a_second_try_ends_with_the_switch() {
+        let mut w = World::kernel();
+        let i = w.held().remove(0);
+        w.call_answer(&i, "uncertain").unwrap();
+        let p = json!({"intent_id": i["intent_id"], "action": "retry", "accept_duplicate": true,
+            "operation_id": w.op()});
+        w.asked("intent.resolve", &p);
+        let d = w
+            .rows("SELECT delivery_id FROM deliveries WHERE state = 'uncertain'")
+            .remove(0);
+        let p = json!({"swarm_id": SWARM, "delivery_id": d, "action": "requeue",
+            "accept_duplicate": true, "operation_id": w.op()});
+        w.asked("delivery.resolve", &p);
+        let begun = w.leaves(|_| ()).unwrap();
+        w.h.clock.advance(60_001);
+        assert_eq!(w.handed_back(&begun), [""; 0]);
+        let of = |id: &Value| {
+            format!(
+                "SELECT state || outcome_unknown FROM intents WHERE intent_id = '{}'",
+                id.as_str().unwrap()
+            )
+        };
+        assert_eq!(w.rows(&of(&i["intent_id"])), ["failed1"]);
+        assert_eq!(
+            w.rows(&format!(
+                "SELECT state FROM deliveries WHERE delivery_id = '{d}'"
+            )),
+            ["uncertain"]
+        );
+    }
+
+    /// The commit toward `kernel` waits for a report of every item of the manifest, and asks for
+    /// nothing else about it.
+    #[test]
+    fn every_item_of_the_manifest_needs_a_report() {
+        for (steps, goes) in [
+            ("bc", false),
+            ("b1c", false),
+            ("b2c", false),
+            ("b12c", true),
+        ] {
+            let mut w = World::never();
+            let mut last = Ok(Value::Null);
+            for step in steps.chars() {
+                let asked = w.step(step);
+                last = w.take(&asked);
+            }
+            assert_eq!(last.is_ok(), goes, "{steps}: {last:?}");
+        }
     }
 }

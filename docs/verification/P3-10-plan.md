@@ -148,9 +148,11 @@ verified first; then its bounded follow-ups 10b2 (ruling #1509) and 10b3
 - Admission closes at begin; the manifest is frozen (no new items); one open
   transition per Swarm; replay returns the same result; a crash before/after
   the record leaves the open transition or nothing, never a partial one.
-- The `to:native` commit checks that `mode_revision` and `placement_revision`
-  are unchanged and that the policy digest is unchanged since begin; otherwise
-  it gets `conflict`/`revision_mismatch` and the transition stays open.
+- The `to:native` commit checks that `mode_revision` is unchanged and that the
+  policy digest is unchanged since begin; otherwise it gets
+  `conflict`/`revision_mismatch` and the transition stays open.
+  `placement_revision` may advance through the `done` of a `workspace` intent
+  that was approved before (H1-6 part 5, vector `switch-native-restore`).
   `lineage_revision` and `policy_revision` may advance through drain-time
   terminate, `stop_all` and `never_bound` (they only narrow authority); the
   hand-back records all four revisions before and after. `to:kernel` keeps the
@@ -219,9 +221,10 @@ verified first; then its bounded follow-ups 10b2 (ruling #1509) and 10b3
   revision + 1, driver epoch + 1, attachment revocation, transition close, the
   hand-back and audit; replay returns the committed result; the operator, grant
   and digest checks hold; the crash points are as in 10a.
-- `to:native` checks that `mode_revision` and `placement_revision` are unchanged
-  and the policy digest is unchanged since begin (else
-  `conflict`/`revision_mismatch`, transition open). `lineage_revision` and
+- `to:native` checks that `mode_revision` and the policy digest are unchanged
+  since begin (else `conflict`/`revision_mismatch`, transition open).
+  `placement_revision` may advance through the `done` of a `workspace` intent
+  (H1-6 part 5, vector `switch-native-restore`). `lineage_revision` and
   `policy_revision` may advance through drain-time terminate, `stop_all` and
   `never_bound`; the hand-back records all four revisions before and after.
   `to:kernel` keeps the full four-revision check.
