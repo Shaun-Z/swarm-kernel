@@ -33,6 +33,17 @@ pub enum Command {
         /// Also those that have ended.
         all: bool,
     },
+    /// `session list` (SPEC §12.3).
+    Sessions {
+        swarm: String,
+    },
+    /// `session accept` (SPEC §12.3): ends the suspension that a leaked token left.
+    AcceptSessions {
+        operator: String,
+        swarm: String,
+        /// None: every suspended one.
+        members: Vec<String>,
+    },
     Status,
     Version,
     /// `operator passphrase set|change|recover|status` (SPEC §12.4).
@@ -114,6 +125,10 @@ pub fn parse(args: &[String]) -> Result<Invocation, String> {
             let (sub, opts) = words.split_first().ok_or("missing credential subcommand")?;
             (Some(*sub), opts)
         }
+        "session" => {
+            let (sub, opts) = words.split_first().ok_or("missing session subcommand")?;
+            (Some(*sub), opts)
+        }
         "operator" => match words.split_first() {
             Some((&"passphrase", rest)) => {
                 let (action, opts) = rest.split_first().ok_or("missing passphrase subcommand")?;
@@ -148,6 +163,7 @@ pub fn parse(args: &[String]) -> Result<Invocation, String> {
             ("operator", _, "--new-recovery-code")
                 | ("principal", Some("rotate"), "--leaked")
                 | ("credential", Some("list"), "--all")
+                | ("session", Some("accept"), "--all")
         )
     };
     let mut flags = Vec::new();
@@ -165,6 +181,27 @@ pub fn parse(args: &[String]) -> Result<Invocation, String> {
     // No command has two of them.
     if let [flag, _, ..] = flags[..] {
         return Err(format!("{flag} is repeated"));
+    }
+    // The one option that may come more than once.
+    let mut members = Vec::new();
+    let mut opts = opts;
+    if (command, sub) == ("session", Some("accept")) {
+        let mut left = Vec::new();
+        let mut it = opts.into_iter();
+        while let Some(name) = it.next() {
+            let value = it.next();
+            if name == "--member" {
+                let member = value.ok_or("--member needs a value")?.to_owned();
+                if members.contains(&member) {
+                    return Err(format!("--member {member} is repeated"));
+                }
+                members.push(member);
+            } else {
+                left.push(name);
+                left.extend(value);
+            }
+        }
+        opts = left;
     }
     let options = options(&opts)?;
     let allow = |names: &[&str]| -> Result<(), String> {
@@ -239,6 +276,24 @@ pub fn parse(args: &[String]) -> Result<Invocation, String> {
         ("credential", Some(other)) => {
             return Err(format!("unknown credential subcommand {other}"));
         }
+        ("session", Some("list")) => {
+            allow(&["--swarm"])?;
+            Command::Sessions {
+                swarm: get("--swarm").ok_or("--swarm is required")?,
+            }
+        }
+        ("session", Some("accept")) => {
+            allow(&["--operator", "--swarm"])?;
+            if members.is_empty() == flags.is_empty() {
+                return Err("give --all, or --member once for each session".into());
+            }
+            Command::AcceptSessions {
+                operator: get("--operator").ok_or("--operator is required")?,
+                swarm: get("--swarm").ok_or("--swarm is required")?,
+                members,
+            }
+        }
+        ("session", Some(other)) => return Err(format!("unknown session subcommand {other}")),
         ("operator", Some(action @ ("set" | "change" | "recover" | "status"))) => {
             allow(&["--id"])?;
             if !flags.is_empty() && action != "change" {

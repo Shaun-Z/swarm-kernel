@@ -310,6 +310,7 @@ impl<S: Store> Service<S> {
             owner: SessionOwner::Driver(driver),
             binding: serde_json::to_vec(&p.binding).map_err(|_| KernelError::Internal)?,
             ended: None,
+            suspended: None,
         };
         let op = self.operation(key, digest, &result)?;
         self.store.bind_session(record, op)?;

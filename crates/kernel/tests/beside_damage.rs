@@ -800,6 +800,13 @@ mod tests {
         json_of(&out)["credentials"].as_array().unwrap().clone()
     }
 
+    /// What ended in one Swarm: credentials, and messages whose sender nobody can read.
+    fn ended_in(swarm: &str, ended: u64, sessions: u64, messages: u64) -> Value {
+        json!({"swarm_id": swarm, "ended": ended, "sessions": sessions, "messages_ended": messages,
+            "messages_withdrawn": 0, "sessions_suspended": 0, "sessions_ended": 0,
+            "work_ended": 0, "members_terminated": 0, "proposals_rejected": 0})
+    }
+
     /// Every credential of the driver ends, in the damaged Swarm too, whether a kernel runs or
     /// not. The words name what the numbers mean, and nothing shows a stored secret.
     #[test]
@@ -841,42 +848,48 @@ mod tests {
                     (&json!(3), &json!(1), &json!(2)),
                     "{out}"
                 );
+                // The one of the operator is for a session that the ledger does not have, so
+                // nobody can say whose that session was.
+                assert_eq!(out["session_credentials_ended"], 1, "{out}");
                 assert_eq!(
                     out["swarms"],
-                    json!([{"swarm_id": SWARM, "ended": 3, "sessions": 3},
-                        {"swarm_id": OTHER, "ended": 1, "sessions": 1}])
+                    json!([ended_in(SWARM, 4, 4, 0), ended_in(OTHER, 1, 1, 1)])
                 );
                 assert_eq!(out.get("not_covered"), None, "{out}");
                 for words in [
                     "3 credential(s)",
                     "1 more are ended because nobody can say who issued them",
                     "session.credential.issue",
-                    "swarm.status",
-                    "Do NOT give the driver its new token yet",
-                    "in every Swarm of the driver",
-                    "policy.commit with grants []",
-                    "A native Swarm needs this step before the token too",
-                    "member.terminate with scope remove",
-                    "member.reject",
-                    "member.reset",
-                    "last give the grants back",
+                    "1 credential(s) that others issued for its sessions",
+                    "1. Give the driver its new token",
+                    "end that access first",
                     "credential list",
                 ] {
                     assert!(err.contains(words), "{words}: {err}");
                 }
+                // Nothing of it is there, so no step names it.
+                for words in [
+                    "suspended",
+                    "\"spawned\"",
+                    "adopted_ended",
+                    "in native Swarms",
+                ] {
+                    assert!(!err.contains(words), "{words}: {err}");
+                }
                 let token = out["token"].as_str().unwrap();
                 assert!(!err.contains(token) && !err.contains(PASTED), "{err}");
 
-                assert_eq!(list(&home, &[]).len(), 1);
+                assert_eq!(list(&home, &[]).len(), 0);
                 let all = list(&home, &["--all"]);
                 let ended = |c: &&Value| c["state"] == "revoked" && c["cause"] == "revoked";
-                assert_eq!((all.len(), all.iter().filter(ended).count()), (5, 4));
+                assert_eq!((all.len(), all.iter().filter(ended).count()), (5, 5));
 
                 // The operator: who is not covered is in the output and in the words.
                 let (done, out, err) = home.run(&["principal", "rotate", "--leaked", "--id", OP]);
                 assert!(done, "{err}");
                 let out = json_of(&out);
-                assert_eq!(out["credentials_ended"], 1);
+                assert_eq!(out["credentials_ended"], 0);
+                assert_eq!(out.get("sessions_suspended"), None, "{out}");
                 assert_eq!(
                     out["not_covered"],
                     json!([{"principal_id": DRV, "kind": "driver", "operator_known": true,
@@ -907,7 +920,13 @@ mod tests {
         let (done, _, err) = home.run(&["principal", "rotate", "--leaked", "--id", &id]);
         assert!(done, "{err}");
         assert!(err.contains("nothing else to end"), "{err}");
-        for words in ["still there", "session.end", "member.", "Do NOT"] {
+        for words in [
+            "still there",
+            "suspended",
+            "session.end",
+            "member.",
+            "Do NOT",
+        ] {
             assert!(!err.contains(words), "{words}: {err}");
         }
     }
@@ -991,8 +1010,15 @@ mod tests {
                 .unwrap();
             assert!(!out.status.success());
             let err = String::from_utf8_lossy(&out.stderr).into_owned();
-            assert!(err.contains("credentials ARE ended"), "{err}");
-            assert_eq!(err.contains("rotate again"), !to_file, "{err}");
+            assert!(
+                err.contains("The change stands and the old token is dead"),
+                "{err}"
+            );
+            assert_eq!(
+                err.contains("Rotate again WITHOUT --leaked"),
+                !to_file,
+                "{err}"
+            );
             assert_eq!(err.contains("in the token file"), to_file, "{err}");
             assert_eq!(list(&home, &[]).len(), 0);
         }
@@ -1000,7 +1026,7 @@ mod tests {
         // A file that is there already stops everything before the commit.
         home.sql(&credentials(SWARM, DRV, 3..4));
         let taken = file.to_str().unwrap();
-        let (done, _, _) = home.run(&[
+        let (done, _, err) = home.run(&[
             "principal",
             "rotate",
             "--leaked",
@@ -1010,6 +1036,9 @@ mod tests {
             DRV,
         ]);
         assert!(!done);
+        for words in ["the old token still works", "principal revoke --id"] {
+            assert!(err.contains(words), "{words}: {err}");
+        }
         assert_eq!(list(&home, &[]).len(), 1);
     }
 }

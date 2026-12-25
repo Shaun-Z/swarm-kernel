@@ -20,7 +20,7 @@ use swarm_kernel_core::ids::{BindingKind, DriverId, IntentId, MemberId, ReplayKe
 use swarm_kernel_core::lineage::{
     ApprovedLaunch, Intent, IntentFilter, IntentKind, IntentOrigin, IntentState, IntentUpsert,
     LaunchDigests, LifecycleWrite, LineageState, MAX_INTENTS_PER_SWARM, SessionPin,
-    SettlementReason, exempt_gate_closed,
+    SettlementReason, cleanup_origin, exempt_gate_closed,
 };
 use swarm_kernel_core::policy::Policy;
 use swarm_kernel_core::traits::{MonoMs, SessionRecord, StoreError, TransitionWrite, WallMs};
@@ -475,11 +475,7 @@ impl<S: Store> Service<S> {
     ) -> Result<IntentId, KernelError> {
         // Cleaning up after the extension is its work too (SPEC §15.12). The row keeps that:
         // the intent it cleans up may be gone long before it.
-        let origin = if i.is_extension() {
-            IntentOrigin::Placement
-        } else {
-            origin
-        };
+        let origin = cleanup_origin(i.kind, i.origin, origin);
         let mut spec = Spec::new(IntentKind::Cleanup, origin, i.replay_key.clone());
         spec.member = i.member.clone();
         spec.generation = i.generation;

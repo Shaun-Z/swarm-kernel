@@ -6,7 +6,7 @@
 use rusqlite::{Connection, OptionalExtension, params};
 use swarm_kernel_core::ids::{KernelInstanceId, OperatorId, SwarmId};
 use swarm_kernel_core::operator::{
-    Attempts, Grant, GrantId, GrantKind, OperatorStore, PassphraseRecord,
+    Acceptance, Attempts, Grant, GrantId, GrantKind, OperatorStore, PassphraseRecord, SeenSession,
 };
 use swarm_kernel_core::traits::{AuditEvent, PrincipalRef, StoreError, WallMs};
 
@@ -537,6 +537,17 @@ impl OperatorStore for SqliteStore {
                 audit(tx, g.issued_at, &event)
             },
         )
+    }
+
+    fn accept_sessions(
+        &mut self,
+        operator: &OperatorId,
+        expected_epoch: u64,
+        swarm: &SwarmId,
+        seen: &[SeenSession],
+        at: WallMs,
+    ) -> Result<Acceptance, StoreError> {
+        crate::sessions::accept(self, operator, expected_epoch, swarm, seen, at)
     }
 
     fn delete_grant(

@@ -436,13 +436,31 @@ pub struct Intent {
     pub exempt: bool,
 }
 
+fn is_extension_work(kind: IntentKind, origin: IntentOrigin) -> bool {
+    kind.is_extension() || origin == IntentOrigin::Placement
+}
+
+/// The origin of the `cleanup` for work with this kind and origin: `wanted`, but what follows
+/// from the extension's work carries its mark.
+pub fn cleanup_origin(
+    kind: IntentKind,
+    origin: IntentOrigin,
+    wanted: IntentOrigin,
+) -> IntentOrigin {
+    if is_extension_work(kind, origin) {
+        IntentOrigin::Placement
+    } else {
+        wanted
+    }
+}
+
 impl Intent {
     /// Whether this is work of the extension, which only a connection with the
     /// `ext.paseo` echo sees and leases (SPEC §15.12). The one place that decides it. The
     /// kind alone does not tell: the `cleanup` of a `rebind` has a kind of the kernel. Its
     /// origin `placement` marks it, which only the extension's work has.
     pub fn is_extension(&self) -> bool {
-        self.kind.is_extension() || self.origin == IntentOrigin::Placement
+        is_extension_work(self.kind, self.origin)
     }
 
     pub fn is_open(&self) -> bool {
@@ -731,6 +749,10 @@ pub struct LifecycleWrite {
     /// A `session.bind` completing an intent: the epoch must be the member's latest
     /// epoch + 1 (1 if none).
     pub session: Option<crate::traits::SessionRecord>,
+    /// The agent of `session` is the one of the session that it replaces (`rebind`), so it
+    /// stays suspended when that one is, with the same number. The store reads that in the
+    /// transaction: a rotation can come between this plan and its commit.
+    pub same_agent: bool,
     /// The first credential of `session` (`session.open`, SPEC §15.4), stored right
     /// after it under the rules of `CredentialStore::issue_credential`. Its own
     /// `operation` is unused: the write has one.
@@ -816,6 +838,7 @@ impl LifecycleWrite {
             intents: Vec::new(),
             deliveries: Vec::new(),
             session: None,
+            same_agent: false,
             credential: None,
             ended_sessions: Vec::new(),
             damaged_ends: Vec::new(),

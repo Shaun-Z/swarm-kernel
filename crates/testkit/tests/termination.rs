@@ -1006,6 +1006,39 @@ mod tests {
         assert!(k.lease().is_empty());
     }
 
+    /// A stolen token does not end a member that the host brought back and that has no session
+    /// yet: the switch of an operator names it (SPEC §12.2). An earlier import says nothing.
+    fn a_leaked_token_spares_an_import<S: FixtureStore>() {
+        let (mut k, policy) = after_a_downgrade::<S>(false);
+        let transition = k.begin_return(&policy);
+        let bound = |member: &str, agent: &str| {
+            json!({"member_id": member, "driver_id": DRV,
+                "binding": {"kind": "paseo", "agent_id": agent}})
+        };
+        k.operator(
+            "paseo.swarm.mode.commit",
+            &json!({"transition_id": transition, "operation_id": "op-back-2",
+                "bindings": [bound("lead", "agent-lead"), bound("alice", "agent-alice")]}),
+        );
+        let who = PrincipalRef::Driver(DRV.parse().unwrap());
+        let rotate = |k: &mut Kit<S>| {
+            let at = k.h.clock.wall();
+            let forms = swarm_kernel_testkit::fakes::forms();
+            let store = k.h.service.store_mut();
+            let done = store.rotate_leaked(&who, [9; 32], at, &forms);
+            done.unwrap().unwrap()
+        };
+        let done = rotate(&mut k);
+        assert_eq!((done.total.members_terminated, done.spawned_count), (0, 0));
+        assert_eq!(done.total.sessions_suspended, 2);
+        let kid = |k: &Kit<S>| {
+            let store = k.h.service.store();
+            let m = store.latest_lineage(&k.h.swarm, &"kid".parse().unwrap());
+            m.unwrap().unwrap().state
+        };
+        assert_eq!(kid(&k), swarm_kernel_core::lineage::LineageState::Admitted);
+    }
+
     /// After the return one Apply plan resets `alice` under the old replay key and
     /// removes `bob`: no `member_busy`, no `replay_key_in_use`, and no `cleanup`.
     fn old_intents_block_nothing<S: FixtureStore>(offline: bool) {
@@ -1133,6 +1166,7 @@ mod tests {
         return_after_an_offline_downgrade_ends_old_intents => old_intents_end(true);
         return_after_an_online_downgrade_frees_members_and_keys => old_intents_block_nothing(false);
         return_after_an_offline_downgrade_frees_members_and_keys => old_intents_block_nothing(true);
+        a_leaked_token_spares_what_a_switch_imported => a_leaked_token_spares_an_import();
         aborted_return_changes_no_intent => aborted_return();
         native_refuses_to_resolve_old_intents => resolve_on_native();
         last_transition_ignores_a_clock_step_back => clock_back_between_switches();

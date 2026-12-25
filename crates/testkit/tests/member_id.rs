@@ -431,6 +431,46 @@ mod tests {
             w.bind("reset", "kid", "agent-next").unwrap();
         }
 
+        /// The rotation of a stolen token ends a member without a session although the policy
+        /// has adopted it, and names it: only a new `create` starts it again (SPEC §12.2).
+        pub fn a_leaked_token_ends_an_adopted_member_without_a_session<S: FixtureStore>() {
+            let mut w = World::<S>::new();
+            w.worker("busy", "agent-busy");
+            w.spawn("kid").unwrap();
+            let with = ["lead", "alice", "bob", "kid", "busy"];
+            w.commit(&with, &["codex"], &[]).unwrap();
+            let who = swarm_kernel_core::traits::PrincipalRef::Driver(DRV.parse().unwrap());
+            let forms = swarm_kernel_testkit::fakes::forms();
+            let at = w.h.clock.wall();
+            let store = w.h.service.store_mut();
+            let done = store.rotate_leaked(&who, [9; 32], at, &forms);
+            let done = done.unwrap().unwrap();
+            let kid: swarm_kernel_core::ids::MemberId = "kid".parse().unwrap();
+            assert_eq!(done.adopted_ended, [(w.h.swarm, kid)]);
+            // The one that runs stays, and a human looks at it.
+            let busy = (
+                Some(w.h.swarm),
+                Some("busy".parse().unwrap()),
+                Some(LineageState::Active),
+            );
+            assert_eq!((done.spawned_count, done.spawned), (1, vec![busy]));
+            let ended = w.lineage("kid");
+            assert_eq!(ended.state, LineageState::Terminated);
+            assert_eq!(
+                ended.terminated_reason,
+                Some(swarm_kernel_core::lineage::TerminationReason::Removed)
+            );
+            w.attach();
+            // Nobody leased the old `create`, so nothing has to be cleaned up.
+            assert_eq!(w.lease(), Vec::<String>::new());
+            w.commit(&with, &["codex"], &[("create", "kid")]).unwrap();
+            assert_eq!(w.lease(), ["create kid"]);
+            w.bind("create", "kid", "agent-new").unwrap();
+            let mut h = w.h.restart().unwrap();
+            assert!(h.service.is_served(&h.swarm));
+            h.tick().unwrap();
+        }
+
         /// `member.reset` uses the last launch, from before or after the adoption, and a
         /// `reset` from before the adoption still binds.
         pub fn an_adopted_member_keeps_its_launch<S: FixtureStore>() {
@@ -614,6 +654,7 @@ mod tests {
         a_proposed_id_is_not_used,
         a_member_comes_back,
         an_adopted_member_binds_with_its_create,
+        a_leaked_token_ends_an_adopted_member_without_a_session,
         an_adopted_member_keeps_its_launch,
         an_adopted_member_keeps_its_launch_past_retention,
         the_later_of_two_launches_counts,

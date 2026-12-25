@@ -1588,9 +1588,13 @@ mod tests {
             .unwrap();
         let old = made.replace(", 'authority_changed'", "");
         assert_ne!(old, made);
+        // The last column, of schema 22.
+        let at = old.find(", suspended").unwrap();
+        let old = format!("{})", &old[..at]);
         let index = w.rows("SELECT sql FROM sqlite_master WHERE name = 'sessions_open_by_driver'");
         db.execute_batch(&format!(
-            "BEGIN; ALTER TABLE sessions RENAME TO kept; DROP INDEX sessions_open_by_driver;
+            "BEGIN; ALTER TABLE sessions DROP COLUMN suspended;
+             ALTER TABLE deliveries DROP COLUMN withdrawn; ALTER TABLE sessions RENAME TO kept; DROP INDEX sessions_open_by_driver;
              {old}; INSERT INTO sessions SELECT * FROM kept; DROP TABLE kept; {};
              DROP TABLE used_members; ALTER TABLE intents DROP COLUMN placement; PRAGMA user_version = 18; COMMIT",
             index[0]

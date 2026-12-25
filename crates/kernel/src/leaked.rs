@@ -3,12 +3,39 @@
 //! and no stored value that does not read as what it should be.
 
 use serde_json::{Map, Value, json};
-use swarm_kernel_core::credential::{CredentialState, Leaked};
+use swarm_kernel_core::credential::{CredentialState, Ended, Leaked};
+use swarm_kernel_core::ids::{MemberId, SwarmId};
+use swarm_kernel_core::lineage::LineageState;
 use swarm_kernel_core::traits::PrincipalRef;
 use swarm_kernel_proto::wire::GrantWire;
 use swarm_kernel_store::{ShownCredential, SqliteStore};
 
 use swarm_kernel_server::Service;
+
+/// What the rotation of a driver ended, by the names of the output.
+fn counts(e: &Ended) -> Map<String, Value> {
+    [
+        ("messages_ended", e.messages_ended),
+        ("messages_withdrawn", e.messages_withdrawn),
+        ("sessions_suspended", e.sessions_suspended),
+        ("sessions_ended", e.sessions_ended),
+        ("work_ended", e.work_ended),
+        ("members_terminated", e.members_terminated),
+        ("proposals_rejected", e.proposals_rejected),
+    ]
+    .into_iter()
+    .map(|(name, n)| (name.to_owned(), json!(n)))
+    .collect()
+}
+
+/// A member as the output names it; an ID that cannot be read is null.
+fn member(swarm: Option<&SwarmId>, member: Option<&MemberId>) -> Map<String, Value> {
+    let swarm = swarm.map(ToString::to_string);
+    let mut out = Map::new();
+    out.insert("swarm_id".into(), json!(swarm));
+    out.insert("member_id".into(), json!(member.map(MemberId::as_str)));
+    out
+}
 
 /// The fields that `--leaked` adds to the output of the rotation.
 pub fn fields(id: &PrincipalRef, done: &Leaked) -> Map<String, Value> {
@@ -17,14 +44,41 @@ pub fn fields(id: &PrincipalRef, done: &Leaked) -> Map<String, Value> {
         .swarms
         .iter()
         .map(|s| {
-            json!({"swarm_id": s.swarm.map(|s| s.to_string()), "ended": s.ended,
-                "sessions": s.sessions})
+            let mut one = json!({"swarm_id": s.swarm.map(|s| s.to_string()), "ended": s.ended,
+                "sessions": s.sessions});
+            if let (PrincipalRef::Driver(_), Some(one)) = (id, one.as_object_mut()) {
+                one.extend(counts(&s.also));
+            }
+            one
         })
         .collect();
     out.insert("credentials_ended".into(), json!(done.issued));
     out.insert("unreadable_issuer_ended".into(), json!(done.unknown_issuer));
     out.insert("swarm_count".into(), json!(done.swarm_count));
     out.insert("swarms".into(), json!(swarms));
+    if let PrincipalRef::Driver(_) = id {
+        out.insert("session_credentials_ended".into(), json!(done.for_sessions));
+        out.extend(counts(&done.total));
+        let without = done.members_without_session.iter();
+        let without: Vec<_> = without
+            .map(|(s, m)| member(s.as_ref(), m.as_ref()))
+            .collect();
+        out.insert("members_without_session".into(), json!(without));
+        let spawned = done.spawned.iter();
+        let spawned: Vec<_> = spawned
+            .map(|(s, m, state)| {
+                let mut one = member(s.as_ref(), m.as_ref());
+                let state = state.map(LineageState::as_str);
+                one.insert("state".into(), json!(state));
+                one
+            })
+            .collect();
+        out.insert("spawned_count".into(), json!(done.spawned_count));
+        out.insert("spawned".into(), json!(spawned));
+        let adopted = done.adopted_ended.iter();
+        let adopted: Vec<_> = adopted.map(|(s, m)| member(Some(s), Some(m))).collect();
+        out.insert("adopted_ended".into(), json!(adopted));
+    }
     if let PrincipalRef::Operator(_) = id {
         let others: Vec<Value> = done
             .not_covered
@@ -92,19 +146,7 @@ pub fn advice(id: &PrincipalRef, done: &Leaked) -> Vec<String> {
         );
     }
     match id {
-        PrincipalRef::Driver(_) => out.push(
-            "Do NOT give the driver its new token yet: it attaches by itself and then delivers and \
-             starts what the holder of the old token left. Do this first, as its operator, in \
-             every Swarm of the driver: 1. stop the messages that the holder queued, at \
-             once: policy.commit with grants [] in every Role and no contact_members. A native Swarm needs this step \
-             before the token too, and only this one; 2. end what \
-             you do not know: generated members (lineage.get, member.terminate with scope remove), \
-             proposals (member.proposals, member.reject), open work (intent.list, intent.resolve \
-             abandon); 3. member.reset for each session that you do not know (swarm.status). Then \
-             give the driver its token, and last give the grants back. SPEC 12.2 \"A leaked \
-             token\" says how each step works."
-                .to_owned(),
-        ),
+        PrincipalRef::Driver(_) => for_driver(done, &mut out),
         PrincipalRef::Operator(_) => out.push(
             "The tools of this operator need the new token now. Any session that the holder of the \
              old token opened is still there. Look at swarm.status and end what you do not know: \
@@ -118,7 +160,8 @@ pub fn advice(id: &PrincipalRef, done: &Leaked) -> Vec<String> {
                 .to_owned(),
         ),
     }
-    if done.issued.saturating_add(done.unknown_issuer) > 0 {
+    let ended = [done.issued, done.unknown_issuer, done.for_sessions];
+    if ended.iter().any(|n| *n > 0) {
         out.push(
             "Then the sessions whose credentials ended need new ones: a driver issues them with \
              its new token, and for a pull-only session its operator does \
@@ -134,6 +177,69 @@ pub fn advice(id: &PrincipalRef, done: &Leaked) -> Vec<String> {
         );
     }
     out
+}
+
+/// What was ended beside the credentials, and the steps that are left to a human, in the
+/// order of SPEC §12.2.
+fn for_driver(done: &Leaked, out: &mut Vec<String>) {
+    let t = &done.total;
+    if done.for_sessions > 0 {
+        out.push(format!(
+            "{} credential(s) that others issued for its sessions are ended too.",
+            done.for_sessions
+        ));
+    }
+    if t.messages_ended > 0 || t.messages_withdrawn > 0 {
+        out.push(format!(
+            "{} message(s) that it vouched for and that were not settled are expired, and {} that \
+             it had handed off left the inbox of the recipient. The honest ones too: send again \
+             what is missing.",
+            t.messages_ended, t.messages_withdrawn
+        ));
+    }
+    if t.work_ended > 0 || t.members_terminated > 0 || t.proposals_rejected > 0 {
+        out.push(format!(
+            "Ended as well: {} open create, reset or rebind and what waited for them, {} \
+             generated member(s) without a session, {} pending proposal(s).",
+            t.work_ended, t.members_terminated, t.proposals_rejected
+        ));
+    }
+    out.push(
+        "1. Give the driver its new token. If somebody else can still start agents in the \
+         driver's harness, end that access first."
+            .to_owned(),
+    );
+    if t.sessions_ended > 0 {
+        out.push(format!(
+            "{} session(s) in native Swarms are ended (\"members_without_session\"). Each member \
+             gets nothing until its own driver binds it again.",
+            t.sessions_ended
+        ));
+    }
+    if t.sessions_suspended > 0 {
+        out.push(format!(
+            "2. {} session(s) are suspended: they get no messages and cannot act. Look at them \
+             soon, because waiting messages keep their deadline: swarm-kernel session list --swarm \
+             <swarm_id>. Compare member, kind and handle TOGETHER with what runs in the driver's \
+             harness. Accept those that you know: swarm-kernel session accept --operator <op_id> \
+             --swarm <swarm_id> --member <member_id>. Replace the others: member.reset.",
+            t.sessions_suspended
+        ));
+    }
+    if done.spawned_count > 0 {
+        out.push(format!(
+            "3. {} generated member(s) that it asked for are still there (\"spawned\"). End each one \
+             that you do not know: member.terminate with scope remove.",
+            done.spawned_count
+        ));
+    }
+    if t.work_ended > 0 || !done.adopted_ended.is_empty() {
+        out.push(
+            "4. A member of the policy whose create was ended, and each one in \"adopted_ended\", \
+             starts only with a new create in the plan of a policy.commit."
+                .to_owned(),
+        );
+    }
 }
 
 /// One entry of `credential list`.

@@ -11,7 +11,9 @@ use swarm_kernel_core::authority::{AttachmentRecord, Authority, AuthorityRecord}
 use swarm_kernel_core::availability::{
     AvailabilityRecord, AvailabilityStore, AvailabilityWrite, Deadline,
 };
-use swarm_kernel_core::binding::{DeliveryDomain, SessionOwner, owner_fits_bytes};
+use swarm_kernel_core::binding::{
+    DeliveryDomain, SessionEndReason, SessionOwner, owner_fits_bytes,
+};
 use swarm_kernel_core::credential::{
     Credential, CredentialState, CredentialStore, DEAD_PER_SWARM, EndCause, LEAKED_LISTED, Leaked,
     LeakedSwarm, NewCredential, NotCovered, PER_SESSION, PER_SWARM, Revoke, ended_event,
@@ -29,19 +31,23 @@ use swarm_kernel_core::ids::{
     ProjectId, Seq, SessionId, SwarmId, TeamId, TransitionId,
 };
 use swarm_kernel_core::ids::{DriverId, HandbackId, IntentId, ProposalId};
+use swarm_kernel_core::leaked::{
+    self, Change, CredentialRow, DeliveryRow, Found, ImportRow, IntentRow, LastLease, MemberRow,
+    ProposalRow, SessionRow, SpawnRow, StoredForms,
+};
 use swarm_kernel_core::lineage::{
     ApprovedLaunch, Intent, IntentFilter, IntentKind, IntentState, LifecycleStore, LifecycleWrite,
     LineageMember, LineageState, Proposal, ProposalState, SpawnHistoryRow, TerminationReason,
 };
 use swarm_kernel_core::operator::{
-    Attempts, Grant, GrantId, GrantKind, OperatorStore, PassphraseRecord,
+    Acceptance, Attempts, Grant, GrantId, GrantKind, OperatorStore, PassphraseRecord, SeenSession,
 };
 use swarm_kernel_core::traits::{
     Admission, AdmitOutcome, AttachWrite, AuditEvent, AuthorityStore, ControlStore, DeliveryRecord,
     ExposeWrite, FaultInjector, LedgerStore, MessageStore, NoFaults, ORPHANED_SWARMS_LISTED,
     OperationKey, OperationRecord, OutboxStore, PolicyRecord, PrincipalRecord, PrincipalRef,
-    PrincipalStore, PruneReport, QueueLimits, Revocation, SessionKey, SessionRecord, StoreError,
-    StoredMessage, SwarmRecord, TransitionWrite, WallMs,
+    PrincipalStore, PruneReport, QueueLimits, Revocation, SessionEnded, SessionKey, SessionRecord,
+    StoreError, StoredMessage, SwarmRecord, TransitionWrite, WallMs,
 };
 
 mod shadow;
@@ -64,6 +70,7 @@ pub mod points {
     pub const AUTHORITY_AUDIT: &str = "store.authority_audit";
     pub const PASSPHRASE: &str = "store.passphrase";
     pub const GRANT: &str = "store.grant";
+    pub const ACCEPT: &str = "store.session.accept";
     pub const GRANT_CONSUME: &str = "store.grant_consume";
     pub const LIFECYCLE: &str = "store.lifecycle";
     pub const LIFECYCLE_PRUNE: &str = "store.lifecycle_prune";
@@ -186,6 +193,8 @@ pub struct Tables {
     attachments: BTreeMap<(SwarmId, DriverId), AttachmentRecord>,
     /// Session credentials with their token hashes (SPEC §15.3, store v17).
     credentials: BTreeMap<CredentialId, (Credential, [u8; 32])>,
+    /// The number of the last rotation that suspended a session (store v22).
+    suspension: u64,
 }
 
 /// The authority record of a registered Swarm; corrupt when it is missing, made
@@ -592,6 +601,7 @@ impl LedgerStore for MemoryStore {
                     recipient: a.recipient,
                     status: DeliveryStatus::new(DeliveryState::Queued, false),
                     exposed: false,
+                    withdrawn: false,
                     lease_epoch: 0,
                     lease_open: false,
                     lease_holder: None,
@@ -1306,7 +1316,7 @@ fn switch_in(t: &mut Tables, w: &SwitchWrite) -> Result<(), StoreError> {
                 if session.swarm != w.swarm {
                     return Err(StoreError::Conflict);
                 }
-                bind_in(t, session.clone(), w.at)?;
+                bind_in(t, session.clone(), false, w.at)?;
             }
             counter_in(t, &w.swarm, &c.counter)?;
             let a = t.authority.get_mut(&w.swarm).ok_or(StoreError::Conflict)?;
@@ -1644,7 +1654,7 @@ impl ControlStore for MemoryStore {
     ) -> Result<(), StoreError> {
         self.write(points::BIND_SESSION, |t| {
             let swarm = session.swarm;
-            bind_in(t, session, operation.at)?;
+            bind_in(t, session, false, operation.at)?;
             settle_credentials(t, &swarm, operation.at)?;
             record_operation(t, operation)
         })
@@ -1851,16 +1861,20 @@ fn end_in(
     Ok(())
 }
 
-fn bind_in(t: &mut Tables, session: SessionRecord, at: WallMs) -> Result<(), StoreError> {
+fn bind_in(
+    t: &mut Tables,
+    mut session: SessionRecord,
+    same_agent: bool,
+    at: WallMs,
+) -> Result<(), StoreError> {
     if !owner_fits_bytes(&session.owner, &session.session_id, &session.binding) {
         return Err(StoreError::corrupt());
     }
     let key = (session.swarm, session.member.clone());
-    let current = t
-        .current
-        .get(&key)
-        .and_then(|id| t.sessions.get(id))
-        .map_or(0, |s| s.epoch.get());
+    let previous = t.current.get(&key).and_then(|id| t.sessions.get(id));
+    let current = previous.map_or(0, |s| s.epoch.get());
+    let suspended = previous.filter(|_| same_agent).and_then(|s| s.suspended);
+    session.suspended = suspended.or(session.suspended);
     if current.checked_add(1) != Some(session.epoch.get())
         || t.sessions.contains_key(&session.session_id)
     {
@@ -1996,9 +2010,13 @@ impl PrincipalStore for MemoryStore {
         id: &PrincipalRef,
         token_hash: [u8; 32],
         at: WallMs,
+        forms: &dyn StoredForms,
     ) -> Result<Option<Leaked>, StoreError> {
         self.write(points::PRINCIPAL, |t| {
-            Ok(rotate(t, id, token_hash, at)?.map(|_| end_leaked(t, id, at)))
+            match rotate(t, id, token_hash, at)? {
+                Some(_) => end_leaked(t, id, at, forms).map(Some),
+                None => Ok(None),
+            }
         })
     }
 
@@ -2228,6 +2246,60 @@ impl OperatorStore for MemoryStore {
             });
             t.operator_grants.insert(grant.grant_id, grant);
             Ok(())
+        })
+    }
+
+    fn accept_sessions(
+        &mut self,
+        operator: &OperatorId,
+        expected_epoch: u64,
+        swarm: &SwarmId,
+        seen: &[SeenSession],
+        at: WallMs,
+    ) -> Result<Acceptance, StoreError> {
+        self.write(points::ACCEPT, |t| {
+            check_operator(t, operator, expected_epoch)?;
+            let who = PrincipalRef::Operator(*operator);
+            if !t.grants.contains(&(who, *swarm)) {
+                return Err(StoreError::Conflict);
+            }
+            let is_seen = |s: &&SeenSession| {
+                t.current
+                    .get(&(*swarm, s.member.clone()))
+                    .and_then(|id| t.sessions.get(id))
+                    .is_some_and(|now| {
+                        now.ended.is_none()
+                            && now.session_id == s.session
+                            && now.epoch == s.epoch
+                            && now.suspended == Some(s.suspended)
+                    })
+            };
+            let changed: Vec<MemberId> = seen
+                .iter()
+                .filter(|s| !is_seen(s))
+                .map(|s| s.member.clone())
+                .collect();
+            if !changed.is_empty() {
+                return Ok(Acceptance::Changed(changed));
+            }
+            for s in seen {
+                let now = t.sessions.get_mut(&s.session);
+                now.ok_or(StoreError::Conflict)?.suspended = None;
+                t.audit.push(AuditRow {
+                    at,
+                    swarm: Some(*swarm),
+                    delivery: None,
+                    event: s.accepted_by(operator),
+                });
+            }
+            t.attempts = Attempts::default();
+            let now = t.current.iter().filter(|((of, _), _)| of == swarm);
+            let left = now
+                .filter_map(|(_, id)| t.sessions.get(id))
+                .filter(|s| s.ended.is_none() && s.suspended.is_some());
+            Ok(Acceptance::Done {
+                still_suspended: u64::try_from(left.count()).unwrap_or(u64::MAX),
+            })
         })
     }
 
@@ -2999,7 +3071,7 @@ fn commit_lifecycle_in(t: &mut Tables, w: &LifecycleWrite) -> Result<(), StoreEr
         return Err(StoreError::Conflict);
     }
     if let Some(session) = &w.session {
-        bind_in(t, session.clone(), w.at)?;
+        bind_in(t, session.clone(), w.same_agent, w.at)?;
     }
     if let Some(new) = &w.credential {
         issue_credential_in(t, new, w.at)?;
@@ -3192,36 +3264,59 @@ fn rotate(
 
 /// The memory twin of the SQLite `leaked::end_leaked`. Its rows have no damage; only a
 /// principal without a record can be missing.
-fn end_leaked(t: &mut Tables, id: &PrincipalRef, at: WallMs) -> Leaked {
+fn end_leaked(
+    t: &mut Tables,
+    id: &PrincipalRef,
+    at: WallMs,
+    forms: &dyn StoredForms,
+) -> Result<Leaked, StoreError> {
     let unknown = |t: &Tables, c: &Credential| !t.principals.contains_key(&c.issued_by);
     let mut out = Leaked::default();
+    let mut ended: BTreeMap<Option<SwarmId>, LeakedSwarm> = BTreeMap::new();
+    let theirs = match id {
+        PrincipalRef::Driver(d) => {
+            let found = leaked_found(t, forms);
+            let (plan, theirs) = leaked::plan(*d, at, &found, forms, &mut out)?;
+            for (swarm, also) in &plan.counts {
+                ended.entry(*swarm).or_default().also = *also;
+            }
+            leaked_apply(t, plan, at)?;
+            Some(theirs)
+        }
+        _ => None,
+    };
+    let of_theirs = |c: &Credential| theirs.as_ref().is_some_and(|t| t.ends(Some(&c.session)));
+    let ends = |t: &Tables, c: &Credential| c.issued_by == *id || unknown(t, c) || of_theirs(c);
     let swarms: BTreeSet<SwarmId> = t.credentials.values().map(|(c, _)| c.swarm).collect();
     for swarm in swarms {
         let works: Vec<Credential> = live_credentials(t, &swarm)
             .into_iter()
-            .filter(|c| !c.expired_at(at) && (c.issued_by == *id || unknown(t, c)))
+            .filter(|c| !c.expired_at(at) && ends(t, c))
             .collect();
         settle_by(t, &swarm, at, |t, c| {
-            (c.issued_by == *id || unknown(t, c)).then_some(EndCause::Revoked)
+            ends(t, c).then_some(EndCause::Revoked)
         });
         if works.is_empty() {
             continue;
         }
         let count = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
         let nobodys = count(works.iter().filter(|c| unknown(t, c)).count());
-        let ended = count(works.len());
+        let own = count(works.iter().filter(|c| c.issued_by == *id).count());
+        let all = count(works.len());
         out.unknown_issuer = out.unknown_issuer.saturating_add(nobodys);
-        out.issued = out.issued.saturating_add(ended.saturating_sub(nobodys));
-        out.swarm_count = out.swarm_count.saturating_add(1);
-        if out.swarms.len() < LEAKED_LISTED {
-            let sessions: BTreeSet<_> = works.iter().map(|c| c.session).collect();
-            out.swarms.push(LeakedSwarm {
-                swarm: Some(swarm),
-                ended,
-                sessions: count(sessions.len()),
-            });
-        }
+        out.issued = out.issued.saturating_add(own);
+        let others = all.saturating_sub(nobodys).saturating_sub(own);
+        out.for_sessions = out.for_sessions.saturating_add(others);
+        let sessions: BTreeSet<_> = works.iter().map(|c| c.session).collect();
+        let entry = ended.entry(Some(swarm)).or_default();
+        entry.ended = all;
+        entry.sessions = count(sessions.len());
     }
+    out.list(
+        ended
+            .into_iter()
+            .map(|(swarm, s)| LeakedSwarm { swarm, ..s }),
+    );
     if let PrincipalRef::Operator(op) = id {
         for (who, p) in &t.principals {
             if p.revoked || p.operator != Some(*op) {
@@ -3259,7 +3354,233 @@ fn end_leaked(t: &mut Tables, id: &PrincipalRef, at: WallMs) -> Leaked {
     );
     t.audit
         .push(row(at, None, None, "principal.leaked", detail));
-    out
+    Ok(out)
+}
+
+/// How [`leaked_apply`] finds a row of [`leaked_found`] again.
+#[derive(Clone, Debug)]
+enum Key {
+    Session(SessionId),
+    Delivery(DeliveryId),
+    Intent(IntentId),
+    Member(SwarmId, MemberId, u64),
+    Proposal(ProposalId),
+}
+
+/// The rows of `found` in the SQLite store. All of them can be read.
+fn leaked_found(t: &Tables, forms: &dyn StoredForms) -> Found<Key> {
+    let current = |s: &SessionRecord| {
+        s.ended.is_none() && t.current.get(&(s.swarm, s.member.clone())) == Some(&s.session_id)
+    };
+    let mut sessions: Vec<&SessionRecord> = t.sessions.values().collect();
+    sessions.sort_by_key(|s| (s.swarm, s.member.clone(), s.epoch));
+    let mut intents: Vec<&Intent> = t.intents.values().collect();
+    intents.sort_by_key(|i| (i.swarm, i.seq));
+    let mut last_seq: BTreeMap<SwarmId, u64> = BTreeMap::new();
+    for i in &intents {
+        last_seq.insert(i.swarm, i.seq);
+    }
+    let mut deliveries: Vec<&DeliveryRecord> = t.deliveries.values().collect();
+    deliveries.sort_by_key(|d| (d.message_id.swarm, d.admission_order));
+    let mut proposals: Vec<&Proposal> = t.proposals.values().collect();
+    proposals.sort_by_key(|p| (p.swarm, p.created_at, p.proposal_id));
+    // By the revision, which grows at every switch, whatever the clock did.
+    let mut imports: Vec<(SwarmId, WallMs, &TransitionDetail)> = t
+        .transitions
+        .iter()
+        .filter(|(_, r)| r.to == Authority::Kernel)
+        .filter_map(|(s, r)| Some((*s, r.committed_at?, t.switch_details.get(&r.transition_id)?)))
+        .collect();
+    imports.sort_by_key(|(_, _, d)| d.revisions.mode);
+    Found {
+        principals: t.principals.keys().copied().collect(),
+        authority: t.authority.iter().map(|(s, a)| (*s, a.authority)).collect(),
+        policies: t
+            .policies
+            .iter()
+            .filter_map(|(s, p)| Some((*s, forms.policy_members(&p.policy)?)))
+            .collect(),
+        imports: imports
+            .into_iter()
+            .filter_map(|(s, committed_at, d)| {
+                let members = forms.imported(&d.begin_params)?;
+                Some((
+                    s,
+                    ImportRow {
+                        committed_at,
+                        members,
+                    },
+                ))
+            })
+            .collect(),
+        sessions: sessions
+            .into_iter()
+            .map(|s| SessionRow {
+                key: Key::Session(s.session_id),
+                id: Some(s.session_id),
+                swarm: Some(s.swarm),
+                member: Some(s.member.clone()),
+                epoch: Some(s.epoch),
+                owner: Some(s.owner),
+                current: current(s),
+            })
+            .collect(),
+        credentials: t
+            .credentials
+            .iter()
+            .map(|(id, (c, _))| {
+                let stored = t.principals.contains_key(&c.issued_by);
+                let row = CredentialRow {
+                    issuer: stored.then_some(c.issued_by),
+                    session: Some(c.session),
+                };
+                (*id, row)
+            })
+            .collect(),
+        deliveries: deliveries
+            .into_iter()
+            .filter(|d| !d.status.state.is_terminal() || d.status.state == DeliveryState::HandedOff)
+            .map(|d| DeliveryRow {
+                key: Key::Delivery(d.delivery_id),
+                id: Some(d.delivery_id),
+                swarm: Some(d.message_id.swarm),
+                recipient: Some(d.recipient.clone()),
+                state: Some(d.status.state),
+                outcome_unknown: Some(d.status.outcome_unknown),
+                stranded: Some(d.domain.stranded),
+                sender: t
+                    .messages
+                    .get(&d.message_id)
+                    .and_then(|m| forms.sender(&m.2)),
+            })
+            .collect(),
+        last_seq,
+        creates: intents
+            .iter()
+            .filter_map(|i| Some((i.intent_id, (i.swarm, i.member.clone()?, i.generation))))
+            .collect(),
+        intents: intents
+            .iter()
+            .filter(|i| i.is_open())
+            .map(|i| IntentRow {
+                key: Key::Intent(i.intent_id),
+                id: Some(i.intent_id),
+                swarm: Some(i.swarm),
+                kind: Some(i.kind),
+                origin: Some(i.origin),
+                state: Some(i.state),
+                outcome_unknown: Some(i.outcome_unknown),
+                lease_epoch: Some(i.lease_epoch),
+                lease: i
+                    .lease
+                    .and_then(|l| l.principal)
+                    .map_or(LastLease::None, LastLease::By),
+                pin: i.pin.clone(),
+                member: i.member.clone(),
+                generation: Some(i.generation),
+                replay_key: Some(i.replay_key.clone()),
+                binding_kind: Some(i.binding_kind.clone()),
+                depends_on: i.depends_on.clone(),
+            })
+            .collect(),
+        members: t
+            .lineage
+            .values()
+            .filter(|m| !m.is_terminated())
+            .map(|m| MemberRow {
+                key: Key::Member(m.swarm, m.member_id.clone(), m.generation),
+                swarm: Some(m.swarm),
+                member: Some(m.member_id.clone()),
+                generation: Some(m.generation),
+                state: Some(m.state),
+                admitted_at: Some(m.admitted_at),
+                bound: m.activated_epoch.is_some(),
+            })
+            .collect(),
+        proposals: proposals
+            .into_iter()
+            .map(|p| ProposalRow {
+                key: Key::Proposal(p.proposal_id),
+                id: Some(p.proposal_id),
+                swarm: Some(p.swarm),
+                member: Some(p.member_id.clone()),
+                state: Some(p.state),
+                decided_at: p.decided_at,
+            })
+            .collect(),
+        spawns: t
+            .operations
+            .values()
+            .filter(|o| o.key.method == "member.spawn")
+            .map(|o| SpawnRow {
+                by: Some(o.key.principal),
+                answer: forms.asked(&o.result),
+            })
+            .collect(),
+    }
+}
+
+fn leaked_apply(t: &mut Tables, plan: leaked::Plan<Key>, at: WallMs) -> Result<(), StoreError> {
+    fn of<'a, K: Ord, V>(rows: &'a mut BTreeMap<K, V>, key: &K) -> Result<&'a mut V, StoreError> {
+        rows.get_mut(key).ok_or(StoreError::Conflict)
+    }
+    let mut number = None;
+    for step in plan.steps {
+        match step.change {
+            Change::Suspend(Key::Session(id)) => {
+                let n = *number.get_or_insert_with(|| {
+                    t.suspension = t.suspension.saturating_add(1);
+                    t.suspension
+                });
+                of(&mut t.sessions, &id)?.suspended = Some(n);
+            }
+            Change::EndSession(Key::Session(id)) => {
+                let reason = SessionEndReason::Revoked;
+                of(&mut t.sessions, &id)?.ended = Some(SessionEnded { at, reason });
+            }
+            Change::Expire(Key::Delivery(id), status) => {
+                let d = of(&mut t.deliveries, &id)?;
+                d.status = status;
+                t.terminal_at.insert(id, at);
+            }
+            Change::Withdraw(Key::Delivery(id)) => of(&mut t.deliveries, &id)?.withdrawn = true,
+            Change::Strand(Key::Delivery(id)) => {
+                let d = of(&mut t.deliveries, &id)?;
+                d.status = DeliveryStatus::new(DeliveryState::Uncertain, true);
+                d.domain.stranded = true;
+            }
+            Change::SettleIntent(Key::Intent(id), state, reason) => {
+                let i = of(&mut t.intents, &id)?;
+                (i.state, i.reason, i.settled_at) = (state, Some(reason), Some(at));
+            }
+            Change::IssueIntent(intent) => {
+                t.intents.insert(intent.intent_id, *intent);
+            }
+            Change::Terminate(Key::Member(swarm, member, generation), reason) => {
+                let m = of(&mut t.lineage, &(swarm, member, generation))?;
+                m.state = LineageState::Terminated;
+                m.terminated_at = Some(at);
+                m.terminated_reason = Some(reason);
+                m.terminated_by = Some("kernel".to_owned());
+            }
+            Change::Reject(Key::Proposal(id)) => {
+                let p = of(&mut t.proposals, &id)?;
+                (p.state, p.decided_at) = (ProposalState::Rejected, Some(at));
+            }
+            _ => return Err(StoreError::Conflict),
+        }
+        t.audit.push(AuditRow {
+            at,
+            swarm: step.swarm,
+            delivery: step.delivery,
+            event: step.event,
+        });
+    }
+    for swarm in plan.lineage {
+        let a = of(&mut t.authority, &swarm)?;
+        a.lineage_revision = a.lineage_revision.saturating_add(1);
+    }
+    Ok(())
 }
 
 fn credential_usable(t: &Tables, id: &CredentialId) -> bool {

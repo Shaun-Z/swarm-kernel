@@ -140,7 +140,8 @@ mod tests {
 
         fn back(&self) {
             self.sql(
-                "BEGIN; ALTER TABLE intents DROP COLUMN placement; PRAGMA user_version = 20; COMMIT",
+                "BEGIN; ALTER TABLE sessions DROP COLUMN suspended; ALTER TABLE deliveries DROP COLUMN withdrawn;
+                 ALTER TABLE intents DROP COLUMN placement; PRAGMA user_version = 20; COMMIT",
             );
         }
 
@@ -151,7 +152,7 @@ mod tests {
             rows.map(Result::unwrap).collect()
         }
 
-        /// Every value of every intent, except the new column.
+        /// Every value of every intent, except the column of schema 21.
         fn intents(&self) -> Vec<String> {
             let columns = self.rows(
                 "SELECT 'quote(' || name || ')' FROM pragma_table_info('intents')

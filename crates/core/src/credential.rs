@@ -14,6 +14,7 @@
 use std::collections::BTreeMap;
 
 use crate::ids::{CredentialId, Epoch, MemberId, SessionId, SwarmId};
+use crate::lineage::LineageState;
 use crate::traits::{AuditEvent, OperationRecord, PrincipalRef, StoreError, WallMs};
 
 /// At most this many live credentials per session (SPEC §15.11).
@@ -165,7 +166,7 @@ pub struct Leaked {
     /// Credentials whose issuer cannot be read or is no stored principal: refused already,
     /// but a repair could have brought back one of the thief's.
     pub unknown_issuer: u64,
-    /// The first [`LEAKED_LISTED`] Swarms with an ended credential, by ID.
+    /// The first [`LEAKED_LISTED`] Swarms where something ended, by ID.
     pub swarms: Vec<LeakedSwarm>,
     pub swarm_count: u64,
     /// Some of them name a Swarm that cannot be read.
@@ -176,15 +177,76 @@ pub struct Leaked {
     pub not_covered_count: u64,
     /// One of them cannot be read: its own ID, or its operator.
     pub unreadable_principals: bool,
+    /// For a driver: credentials that another principal issued for a session of the driver,
+    /// or for one of which nobody can say whose it is.
+    pub for_sessions: u64,
+    /// For a driver: what else ended, in all Swarms.
+    pub total: Ended,
+    /// The members whose session ended in a `native` Swarm. Never cut: where such a Swarm was
+    /// never switched, no other command names them.
+    pub members_without_session: Vec<(Option<SwarmId>, Option<MemberId>)>,
+    /// The first [`LEAKED_LISTED`] live members that the driver asked for, also through a
+    /// proposal.
+    pub spawned: Vec<(Option<SwarmId>, Option<MemberId>, Option<LineageState>)>,
+    pub spawned_count: u64,
+    /// Every generation that ended although the policy has adopted its member. Never cut:
+    /// each needs a new `create`, and nothing else names it.
+    pub adopted_ended: Vec<(SwarmId, MemberId)>,
 }
 
-/// The ended credentials of one Swarm (`None`: its ID cannot be read) and how many sessions
-/// they were for.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// What the rotation of a driver ends beside credentials (SPEC §12.2 "A leaked token").
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Ended {
+    pub messages_ended: u64,
+    pub messages_withdrawn: u64,
+    pub sessions_suspended: u64,
+    pub sessions_ended: u64,
+    pub work_ended: u64,
+    pub members_terminated: u64,
+    pub proposals_rejected: u64,
+}
+
+impl Ended {
+    fn add(&mut self, more: &Ended) {
+        for (n, more) in [
+            (&mut self.messages_ended, more.messages_ended),
+            (&mut self.messages_withdrawn, more.messages_withdrawn),
+            (&mut self.sessions_suspended, more.sessions_suspended),
+            (&mut self.sessions_ended, more.sessions_ended),
+            (&mut self.work_ended, more.work_ended),
+            (&mut self.members_terminated, more.members_terminated),
+            (&mut self.proposals_rejected, more.proposals_rejected),
+        ] {
+            *n = n.saturating_add(more);
+        }
+    }
+}
+
+impl Leaked {
+    /// Adds what ended in each Swarm. One where nothing ended is not counted.
+    pub fn list(&mut self, swarms: impl IntoIterator<Item = LeakedSwarm>) {
+        for s in swarms {
+            if s.ended == 0 && s.also == Ended::default() {
+                continue;
+            }
+            self.total.add(&s.also);
+            self.swarm_count = self.swarm_count.saturating_add(1);
+            self.unreadable_swarm |= s.swarm.is_none();
+            if self.swarms.len() < LEAKED_LISTED {
+                self.swarms.push(s);
+            }
+        }
+    }
+}
+
+/// The ended credentials of one Swarm (`None`: its ID cannot be read), how many sessions
+/// they were for, and what else ended there.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LeakedSwarm {
     pub swarm: Option<SwarmId>,
     pub ended: u64,
     pub sessions: u64,
+    pub also: Ended,
 }
 
 /// A principal whose own token is not the leaked one.

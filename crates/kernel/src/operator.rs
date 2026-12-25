@@ -35,7 +35,7 @@ fn store_err(e: impl std::fmt::Display) -> String {
 }
 
 /// The live operator's credential epoch.
-fn live_operator<S: PrincipalStore>(store: &S, op: &OperatorId) -> Result<u64, String> {
+pub(crate) fn live_operator<S: PrincipalStore>(store: &S, op: &OperatorId) -> Result<u64, String> {
     match store.live_principal(&PrincipalRef::Operator(*op)) {
         Ok(Some(p)) => Ok(p.epoch),
         Ok(None) => Err("unknown or revoked operator".into()),

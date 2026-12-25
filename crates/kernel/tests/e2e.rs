@@ -15,6 +15,7 @@ mod tests {
     use serde_json::{Value, json};
     use swarm_kernel::operator;
     use swarm_kernel::os::{self, OsRandom};
+    use swarm_kernel::sessions::{self, Which};
     use swarm_kernel::terminal::{Secret, Terminal, TerminalError, read_line};
     use swarm_kernel_core::ids::NodeId;
     use swarm_kernel_core::traits::{NoFaults, PrincipalStore as _};
@@ -977,11 +978,12 @@ mod tests {
         let (ok, out) = home.cli(&["principal", "rotate", "--leaked", "--id", &driver_id]);
         assert!(ok, "{out}");
         assert_eq!(
-            (&out["credentials_ended"], &out["swarms"]),
-            (
-                &json!(2),
-                &json!([{"swarm_id": swarm, "ended": 2, "sessions": 1}])
-            )
+            (&out["credentials_ended"], &out["swarms"][0]["ended"]),
+            (&json!(2), &json!(2))
+        );
+        assert_eq!(
+            (&out["sessions_suspended"], &out["sessions_ended"]),
+            (&json!(1), &json!(0))
         );
         // The commit was before the exit of the command: the next request is refused, whether
         // the timer has closed the connection by then or not.
@@ -1005,13 +1007,22 @@ mod tests {
         let all = list(&["--issuer", &driver_id, "--all"]);
         assert!(all.iter().all(|c| c["usable"] == false), "{all:?}");
 
-        // The session is still there, and what came for it. The driver gives it a new credential.
+        // The session is still there, and what came for it. It gets nothing, not even a
+        // credential, until a human knows it again.
         assert_eq!(drv.end(), "closed");
         let mut drv = Client::connect_at(&home, "driver", text(&out["token"]), "0.3").unwrap();
         let mut attach = attach;
         attach["worker_generation"] = json!(2);
         attach["operation_id"] = json!("attach-2");
         drv.call("driver.attach", attach).unwrap();
+        let leases = drv.call("driver.lease", json!({})).unwrap();
+        assert_eq!(leases["leases"], json!([]));
+        let refused = drv.call("session.credential.issue", issue.clone());
+        assert_eq!(refused.unwrap_err()["data"]["reason"], "not_live");
+        let (done, seen) = accept(&home, &op_id, text(&swarm), &["alice"]);
+        assert_eq!(done["accepted"][0]["member_id"], "alice");
+        assert!(seen.contains("kind:    \"acme.chat\""), "{seen}");
+        assert!(seen.contains("handle:  \"alice\""), "{seen}");
         let issued = drv.call("session.credential.issue", issue).unwrap();
         let mut alice = session(text(&issued["token"])).unwrap();
         let inbox = alice.call("message.inbox", json!({})).unwrap();
@@ -1716,6 +1727,41 @@ mod tests {
         (op.call(method, params.clone()).unwrap(), human.0)
     }
 
+    /// `session accept` beside the running kernel. Returns the output and what the human saw.
+    fn accept(home: &Home, op: &str, swarm: &str, members: &[&str]) -> (Value, String) {
+        struct Seen<'a>(&'a mut Human);
+        impl Terminal for Seen<'_> {
+            fn show(&mut self, text: &str) -> Result<(), TerminalError> {
+                self.0.show(text)
+            }
+            fn secret(&mut self, prompt: &str) -> Result<Secret, TerminalError> {
+                self.0.secret(prompt)
+            }
+        }
+        let mut service = Service::without_leases(
+            SqliteStore::open(&home.path, Arc::new(NoFaults)).unwrap(),
+            Arc::new(os::SystemClock::new()),
+            Arc::new(OsRandom),
+            Arc::new(NoFaults),
+            Config::new(NodeId::from_u128(0)),
+        );
+        let which = if members.is_empty() {
+            Which::All
+        } else {
+            Which::Members(members.iter().map(|m| m.parse().unwrap()).collect())
+        };
+        let mut human = Human(String::new());
+        let done = sessions::accept(
+            &mut service,
+            || Ok(Seen(&mut human)),
+            op.parse().unwrap(),
+            &swarm.parse().unwrap(),
+            &which,
+            &os::now,
+        );
+        (done.unwrap(), human.0)
+    }
+
     fn text(v: &Value) -> &str {
         v.as_str().unwrap()
     }
@@ -2089,8 +2135,8 @@ mod tests {
 
     /// SPEC §12.2 "A leaked token", step by step with the real program: a thief with the token
     /// of a driver leaves members, a proposal, a session, a credential, messages and the largest
-    /// worker generation. When the operator has ended what it does not know, the honest driver comes
-    /// back with a small generation and finds nothing of the thief.
+    /// worker generation. The honest driver comes back at once with a small generation and
+    /// finds nothing of the thief; its sessions work again when the operator knows them.
     #[test]
     fn the_steps_for_a_leaked_token_leave_nothing_of_the_thief() {
         let home = Home::new(None);
@@ -2220,81 +2266,96 @@ mod tests {
                 .collect::<Vec<_>>()
         };
 
-        // Step 1.
         let (ok, out) = home.cli(&["principal", "rotate", "--leaked", "--id", &driver_id]);
         assert!(ok, "{out}");
         assert_eq!(thief.end(), "closed");
-        // Step 2. carol polls, so she could read the thief's message at any time.
-        let mut stopped = policy.clone();
-        stopped["roles"][0]["grants"] = json!([]);
-        let stop = commit(2, &stopped, &[]);
-        approved(&home, &mut op, &op_id, "policy.commit", &stop);
+        assert!(
+            out["messages_ended"].as_u64() >= Some(2)
+                && out["members_terminated"] == 1
+                && out["proposals_rejected"] == 1
+                && out["sessions_suspended"] == 3,
+            "{out}"
+        );
+        assert_eq!(
+            out["spawned"],
+            json!([{"swarm_id": swarm, "member_id": "runs", "state": "active"}])
+        );
+        // Everything that the thief sent is over, also for carol, who polls. No order of the
+        // steps matters for that, and no policy changes.
+        assert_eq!(evil(&mut op), ["expired", "expired"]);
         let inbox = carol.call("message.inbox", json!({})).unwrap();
         assert_eq!(inbox["items"], json!([]));
-        let mut states = evil(&mut op);
-        states.sort();
-        assert_eq!(states, ["expired", "queued"]);
-        // Step 3. Neither is a member that the operator knows.
-        let lineage = op.call("lineage.get", of.clone()).unwrap();
-        let lineage = lineage["members"].as_array().unwrap();
-        assert_eq!(lineage.len(), 2, "{lineage:?}");
-        for m in lineage {
-            op.call(
-                "member.terminate",
-                json!({"swarm_id": swarm, "scope": "remove",
-                    "target_member_id": m["member_id"], "operation_id": m["member_id"]}),
-            )
-            .unwrap();
-        }
-        // Step 4.
-        let pending = json!({"swarm_id": swarm, "state": "pending"});
-        let proposals = op.call("member.proposals", pending.clone()).unwrap();
-        let proposals = proposals["proposals"].as_array().unwrap();
-        assert_eq!(proposals.len(), 1, "{proposals:?}");
-        op.call(
-            "member.reject",
-            json!({"swarm_id": swarm, "proposal_id": proposals[0]["proposal_id"],
-                "operation_id": "reject"}),
-        )
-        .unwrap();
-        // Step 5: the thief left no open work. Step 6.
-        let status = op.call("swarm.status", of.clone()).unwrap();
-        let foreign: Vec<&Value> = status["members"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter(|m| {
-                !m["session"].is_null() && known.get(text(&m["member_id"])) != Some(&m["session"])
-            })
-            .collect();
-        assert_eq!(foreign.len(), 1, "{foreign:?}");
-        assert_eq!(foreign[0]["member_id"], "alice");
-        op.call(
-            "member.reset",
-            json!({"swarm_id": swarm, "member_id": "alice",
-                "expected_session": foreign[0]["session"], "replay_key": "again",
-                "operation_id": "reset-alice"}),
-        )
-        .unwrap();
 
-        // Step 7. The number is smaller than any that the thief left.
+        // Step 1. The number is smaller than any that the thief left. The only work is what
+        // removes an agent: no `create` of the thief's members.
         let mut honest = Client::connect_at(&home, "driver", text(&out["token"]), "0.3").unwrap();
         attach(&mut honest, 2).unwrap();
         let leases = honest.call("driver.lease", json!({})).unwrap();
         assert_eq!(leases["leases"], json!([]));
-        assert_eq!(evil(&mut op), ["expired", "expired"]);
-        // The only work is the reset: no `create` of the thief's members.
+        let intents = honest.call("driver.intents", of.clone()).unwrap();
+        let intents = intents["intents"].as_array().unwrap();
+        assert!(
+            intents.iter().all(|i| i["kind"] == "cleanup"),
+            "{intents:?}"
+        );
+        // Step 2. The operator compares the list with the harness of the driver.
+        let (ok, listed) = home.cli(&["session", "list", "--swarm", text(&swarm)]);
+        assert!(ok, "{listed}");
+        let listed = listed["sessions"].as_array().unwrap();
+        let shown: Vec<_> = listed
+            .iter()
+            .map(|s| {
+                (
+                    text(&s["member_id"]),
+                    text(&s["kind"]),
+                    text(&s["handle"]),
+                    s["suspended"] == true,
+                )
+            })
+            .collect();
+        assert_eq!(shown.len(), 4, "{shown:?}");
+        for s in [
+            ("alice", "acme.chat", "his-own", true),
+            ("lead", "acme.chat", "lead", true),
+            ("runs", "paseo", "runs", true),
+        ] {
+            assert!(shown.contains(&s), "{shown:?}");
+        }
+        assert!(
+            shown.iter().any(|s| s.0 == "carol" && !s.3),
+            "a pull-only session is not the driver's: {shown:?}"
+        );
+        let (done, seen) = accept(&home, &op_id, text(&swarm), &["lead"]);
+        assert_eq!(done["accepted"].as_array().unwrap().len(), 1, "{done}");
+        assert!(!seen.contains("his-own"), "{seen}");
+        op.call(
+            "member.reset",
+            json!({"swarm_id": swarm, "member_id": "alice",
+                "expected_session": own, "replay_key": "again",
+                "operation_id": "reset-alice"}),
+        )
+        .unwrap();
+        // Step 3. The member in `spawned` is none that the operator knows.
+        op.call(
+            "member.terminate",
+            json!({"swarm_id": swarm, "scope": "remove", "target_member_id": "runs",
+                "operation_id": "runs"}),
+        )
+        .unwrap();
         let alice = bind(&mut honest, "alice", "acme.chat", "alice");
         let intents = honest.call("driver.intents", of.clone()).unwrap();
         let intents = intents["intents"].as_array().unwrap();
         assert!(
-            intents.iter().all(|i| i["kind"] == "archive"),
+            intents
+                .iter()
+                .all(|i| i["kind"] == "archive" || i["kind"] == "cleanup"),
             "{intents:?}"
         );
         let status = op.call("swarm.status", of.clone()).unwrap();
         let members = status["members"].as_array().unwrap();
         let row = members.iter().find(|m| m["member_id"] == "alice").unwrap();
         assert_eq!(row["session"], alice);
+        let pending = json!({"swarm_id": swarm, "state": "pending"});
         let left = op.call("member.proposals", pending).unwrap();
         assert_eq!(left["proposals"], json!([]));
         let lineage = op.call("lineage.get", of.clone()).unwrap();
@@ -2312,9 +2373,7 @@ mod tests {
             };
             assert_eq!(m["delivery"]["state"], want, "{m}");
         }
-        // Step 8. What the thief sent stays gone, and an honest message arrives.
-        let again = commit(3, &policy, &[]);
-        approved(&home, &mut op, &op_id, "policy.commit", &again);
+        // What the thief sent stays gone, and an honest message arrives.
         for to in ["alice", "carol"] {
             honest
                 .call("message.send", send(&known["lead"], to, "honest"))
@@ -2330,7 +2389,7 @@ mod tests {
         assert_eq!(inbox.len(), 1, "{inbox:?}");
         assert_eq!(inbox[0]["message"]["body"], "honest");
         assert_eq!(evil(&mut op), ["expired", "expired"]);
-        // Step 9.
+        // Step 5.
         let issue = json!({"swarm_id": swarm, "session": alice});
         honest.call("session.credential.issue", issue).unwrap();
     }

@@ -7,7 +7,9 @@ use std::fmt;
 
 use crate::authority::{AuthMethod, AuthorityRecord};
 use crate::ext_paseo;
-use crate::ids::{KernelInstanceId, NodeId, OperationId, OperatorId, SwarmId};
+use crate::ids::{
+    Epoch, KernelInstanceId, MemberId, NodeId, OperationId, OperatorId, SessionId, SwarmId,
+};
 use crate::traits::{AuditEvent, RandomError, RandomSource, StoreError, WallMs};
 
 /// The longest grant lifetime, whatever wrote the row (SPEC §12.4).
@@ -272,6 +274,42 @@ pub struct Auth {
     pub grant: Option<GrantId>,
 }
 
+/// What `OperatorStore::accept_sessions` did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Acceptance {
+    /// Nothing: the sessions of these members are not the ones that were seen any more.
+    Changed(Vec<MemberId>),
+    /// All of them. So many others of the Swarm are suspended now.
+    Done { still_suspended: u64 },
+}
+
+/// A suspended session as a human saw it (`session accept`, SPEC §12.2). A later rotation, or
+/// another session of the member, makes it a different one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SeenSession {
+    pub member: MemberId,
+    pub session: SessionId,
+    pub epoch: Epoch,
+    /// The number of the rotation that suspended it.
+    pub suspended: u64,
+}
+
+impl SeenSession {
+    /// The audit event of its acceptance.
+    pub fn accepted_by(&self, operator: &OperatorId) -> AuditEvent {
+        AuditEvent {
+            kind: "session.accepted",
+            detail: format!(
+                "session {} member {} epoch {} suspension {} by {operator}",
+                self.session,
+                self.member,
+                self.epoch.get(),
+                self.suspended
+            ),
+        }
+    }
+}
+
 /// Operator passphrases, the attempt counter and grants. Each write is one
 /// transaction with its audit event; nothing here is reachable from the wire except
 /// the grant lookups and consumption of the kernel's gate.
@@ -346,6 +384,17 @@ pub trait OperatorStore {
         audit: AuditEvent,
         at: WallMs,
     ) -> Result<(), StoreError>;
+    /// Ends the suspension of the sessions `seen` in `swarm`, all or none, resets the counter
+    /// and writes a `session.accepted` for each. [`StoreError::Conflict`] if the operator is
+    /// revoked, no longer at `expected_epoch` or without the Swarm.
+    fn accept_sessions(
+        &mut self,
+        operator: &OperatorId,
+        expected_epoch: u64,
+        swarm: &SwarmId,
+        seen: &[SeenSession],
+        at: WallMs,
+    ) -> Result<Acceptance, StoreError>;
     /// Writes an audit event that changes no state (`operator.grant.outcome`).
     fn operator_audit(&mut self, audit: AuditEvent, at: WallMs) -> Result<(), StoreError>;
 }

@@ -96,6 +96,15 @@ impl RandomSource for SeededRandom {
     }
 }
 
+/// What `rotate_leaked` reads stored contents with, as the program does. The IDs of the work
+/// that it issues never repeat within a test.
+pub fn forms() -> swarm_kernel_server::Forms<'static> {
+    static IDS: SeededRandom = SeededRandom {
+        state: Mutex::new(0x1EAF),
+    };
+    swarm_kernel_server::Forms(&IDS)
+}
+
 /// A randomness source that always fails.
 #[derive(Clone, Copy, Debug)]
 pub struct BrokenRandom;

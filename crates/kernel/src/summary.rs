@@ -109,6 +109,22 @@ pub(crate) fn shown(lines: &[String]) -> String {
     lines.collect::<Vec<_>>().join("\n")
 }
 
+/// JSON on one line in which every character that [`columns`] does not know is escaped. All of
+/// them stand in texts, so it stays the same JSON.
+pub fn escaped(value: &Value) -> String {
+    let mut out = String::new();
+    for c in value.to_string().chars() {
+        if columns(c).is_some() {
+            out.push(c);
+        } else {
+            for unit in c.encode_utf16(&mut [0; 2]) {
+                out.push_str(&format!("\\u{unit:04x}"));
+            }
+        }
+    }
+    out
+}
+
 /// `path` as a message shows it: what a request file names may hold any character.
 pub fn shown_path(path: &std::path::Path) -> String {
     shown(&[path.display().to_string()])

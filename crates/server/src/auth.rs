@@ -16,6 +16,8 @@ use swarm_kernel_proto::preauth::TokenVerifier;
 use swarm_kernel_proto::text::{Positive, Str};
 use swarm_kernel_proto::wire::SessionRef;
 
+use crate::stored::Forms;
+
 /// SHA-256 of a token: the only form in which tokens are stored.
 pub fn token_hash(token: &[u8; 32]) -> [u8; 32] {
     Sha256::digest(token).into()
@@ -317,15 +319,16 @@ pub fn commit_rotation(
 }
 
 /// As [`commit_rotation`] after a token was stolen: with it ends every credential that `id`
-/// issued (SPEC §12.2 "A leaked token").
+/// issued, and for a driver what else its holder can have left (SPEC §12.2 "A leaked token").
 pub fn commit_leaked(
     store: &mut impl PrincipalStore,
+    random: &dyn RandomSource,
     id: &PrincipalRef,
     token: &[u8; 32],
     at: WallMs,
 ) -> Result<swarm_kernel_core::credential::Leaked, AdminError> {
     store
-        .rotate_leaked(id, token_hash(token), at)?
+        .rotate_leaked(id, token_hash(token), at, &Forms(random))?
         .ok_or(AdminError::NotFound)
 }
 

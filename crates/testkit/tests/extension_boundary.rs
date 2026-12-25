@@ -74,7 +74,7 @@ mod tests {
             "deliveries",
             "delivery_id swarm node seq sender recipient state \
              outcome_unknown lease_epoch lease_open holder holder_idempotent \
-             expires_at admission_order terminal_at holder_driver_epoch \
+             expires_at admission_order withdrawn terminal_at holder_driver_epoch \
              held_remaining hard_end holder_attach_epoch domain_driver \
              domain_kind domain_handle stranded lease_session_id \
              lease_session_epoch exposed",
@@ -164,7 +164,7 @@ mod tests {
         (
             "sessions",
             "session_id swarm_id member epoch driver binding ended_at \
-             end_reason replaced_at",
+             end_reason replaced_at suspended",
             "",
         ),
         ("spawn_history", "swarm_id member_id at", ""),
@@ -281,7 +281,7 @@ mod tests {
             "stays: the extension gives an intent, a plan or a Swarm one value of its own; the kernel stores it, passes it on and decides nothing by it",
             &[
                 ("IntentPart", 1),
-                ("Placement", 4),
+                ("Placement", 5),
                 ("paseo", 2),
                 ("placement", 7),
                 ("switch", 1),
@@ -291,6 +291,11 @@ mod tests {
             "core/src/lineage.rs",
             "stays: the kernel asks the extension which of its rules hold for a method",
             &[("kernel_only", 1)],
+        ),
+        (
+            "core/src/leaked.rs",
+            "stays: the extension gives an intent, a plan or a Swarm one value of its own; the kernel stores it, passes it on and decides nothing by it",
+            &[("placement", 1)],
         ),
         (
             "core/src/operator.rs",
@@ -668,7 +673,6 @@ mod tests {
             "stays: the extension gives an intent, a plan or a Swarm one value of its own; the kernel stores it, passes it on and decides nothing by it",
             &[
                 ("IntentPart", 3),
-                ("Placement", 1),
                 ("PlanPart", 3),
                 ("paseo", 4),
                 ("placement", 16),
@@ -799,6 +803,11 @@ mod tests {
             &[("transition", 3)],
         ),
         (
+            "server/src/stored.rs",
+            "stays: the kernel asks the extension whom a switch brought into the Swarm",
+            &[("paseo", 1), ("switch", 1)],
+        ),
+        (
             "store/src/authority.rs",
             "H1-7",
             &[
@@ -827,6 +836,11 @@ mod tests {
                 ("transition", 3),
                 ("workspace_ref", 6),
             ],
+        ),
+        (
+            "store/src/leaked.rs",
+            "stays: the kernel asks the extension whom a switch brought into the Swarm",
+            &[("last_imports", 1), ("paseo", 1), ("switch", 1)],
         ),
         (
             "store/src/lib.rs",
@@ -1303,19 +1317,19 @@ mod tests {
         };
         let decides = (
             "core/src/lineage.rs",
-            "self.kind.is_extension() || self.origin == IntentOrigin::Placement",
+            "kind.is_extension() || origin == IntentOrigin::Placement",
         );
         assert_eq!(places("kind.is_extension()"), at(&[decides]));
         assert_eq!(
             places("IntentOrigin::Placement"),
             at(&[
                 decides,
+                // The `cleanup` of an intent of the extension.
+                ("core/src/lineage.rs", "IntentOrigin::Placement"),
                 (
                     "server/src/ext_paseo/placement.rs",
                     "let mut spec = Spec::new(IntentKind::Rebind, IntentOrigin::Placement, replay_key);"
                 ),
-                // The `cleanup` of an intent of the extension.
-                ("server/src/methods/intents.rs", "IntentOrigin::Placement"),
                 // The same rule as a filter of the list.
                 ("store/src/lifecycle.rs", "IntentOrigin::Placement,"),
             ])

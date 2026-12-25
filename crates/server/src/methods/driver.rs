@@ -172,7 +172,7 @@ impl SwarmView {
     }
 
     /// [`sender_allowed`] for this Swarm.
-    fn allowed(&self, d: &DeliveryRecord) -> Option<Vec<ReliedSession>> {
+    fn allowed(&self, d: &DeliveryRecord) -> SenderCheck {
         sender_allowed(&self.members, &self.live, d)
     }
 }
@@ -181,22 +181,33 @@ impl SwarmView {
 /// grants allow the recipient and a generated sender's ancestor chain is active; the
 /// sender itself need not have a current session (SPEC §7.1, e2f9a6e, §15.9).
 ///
-/// `None` when it is not allowed, else the ancestors' sessions the answer rests on.
-pub(super) fn sender_allowed(
-    members: &Members,
-    live: &Live,
-    d: &DeliveryRecord,
-) -> Option<Vec<ReliedSession>> {
+/// What a chain that only a suspension breaks says is no answer yet: a human accepts the
+/// session or replaces it (SPEC §12.2 "A leaked token"). When another link of it is lost, that
+/// one decides.
+pub(super) fn sender_allowed(members: &Members, live: &Live, d: &DeliveryRecord) -> SenderCheck {
     let chain = live.assuming(&d.sender);
-    let allowed = members.reachable(&d.recipient)
-        && authorize(
-            &members.effective(),
-            &chain,
-            &d.sender,
-            Action::MessageSend { to: &d.recipient },
-        )
-        .is_allowed();
-    allowed.then(|| chain.relied())
+    let to = Action::MessageSend { to: &d.recipient };
+    if !members.reachable(&d.recipient) {
+        return SenderCheck::Lost;
+    }
+    let effective = members.effective();
+    if authorize(&effective, &chain, &d.sender, to).is_allowed() {
+        return SenderCheck::Allowed(chain.relied());
+    }
+    if authorize(&effective, &chain.once_accepted(), &d.sender, to).is_allowed() {
+        return SenderCheck::Waits;
+    }
+    SenderCheck::Lost
+}
+
+/// The answer of [`sender_allowed`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum SenderCheck {
+    /// Allowed, resting on these sessions of the sender's ancestors.
+    Allowed(Vec<ReliedSession>),
+    /// The message is neither shown nor settled now.
+    Waits,
+    Lost,
 }
 
 /// Occupancy to record per session once the request's transaction has committed.
@@ -536,6 +547,7 @@ impl<S: Store> Service<S> {
             // (view index, delivery index) of the best candidate so far.
             let mut best: Option<(usize, usize, u64)> = None;
             let mut denied: Option<(usize, usize)> = None;
+            let mut waiting: Option<(usize, usize)> = None;
             'views: for (vi, v) in views.iter().enumerate() {
                 for (recipient, heads) in v.heads() {
                     let Some(session) = v.session_of(recipient) else {
@@ -564,14 +576,26 @@ impl<S: Store> Service<S> {
                     else {
                         continue;
                     };
-                    if v.allowed(d).is_none() {
-                        denied = Some((vi, di));
-                        break 'views;
+                    match v.allowed(d) {
+                        SenderCheck::Allowed(_) => {}
+                        SenderCheck::Waits => {
+                            waiting = Some((vi, di));
+                            break 'views;
+                        }
+                        SenderCheck::Lost => {
+                            denied = Some((vi, di));
+                            break 'views;
+                        }
                     }
                     if best.is_none_or(|(_, _, order)| d.admission_order < order) {
                         best = Some((vi, di, d.admission_order));
                     }
                 }
+            }
+            if let Some((vi, di)) = waiting {
+                let v = views.get_mut(vi).ok_or(KernelError::Internal)?;
+                v.skipped.insert(di);
+                continue;
             }
             if let Some((vi, di)) = denied {
                 let slot = views.get_mut(vi).and_then(|v| v.pending.get_mut(di));
@@ -639,7 +663,9 @@ impl<S: Store> Service<S> {
                 continue;
             }
             let v = views.get_mut(vi).ok_or(KernelError::Internal)?;
-            let relied = v.allowed(&d).ok_or(KernelError::Internal)?;
+            let SenderCheck::Allowed(relied) = v.allowed(&d) else {
+                return Err(KernelError::Internal);
+            };
             served = served.checked_add(1).ok_or(KernelError::Internal)?;
             v.lanes
                 .entry(d.recipient.clone())

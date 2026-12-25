@@ -554,6 +554,7 @@ impl<S: FixtureStore> Harness<S> {
                     None => format!(r#"{{"kind":"paseo","agent_id":"fixture-agent-{member}"}}"#)
                         .into_bytes(),
                 },
+                suspended: None,
                 // `end_reason`: the session has ended.
                 ended: match s.get("end_reason").and_then(Value::as_str) {
                     Some(r) => Some(swarm_kernel_core::traits::SessionEnded {
@@ -643,6 +644,7 @@ impl<S: FixtureStore> Harness<S> {
                                 .and_then(Value::as_bool)
                                 .unwrap_or(false),
                         ),
+                        withdrawn: false,
                         exposed: d
                             .get("exposed")
                             .and_then(Value::as_bool)
@@ -676,6 +678,7 @@ impl<S: FixtureStore> Harness<S> {
                     sender: parse(from)?,
                     recipient: parse(text(m, "to_member_id")?)?,
                     status: DeliveryStatus::new(DeliveryState::HandedOff, false),
+                    withdrawn: false,
                     exposed: true,
                     lease_epoch: 1,
                     lease_open: true,

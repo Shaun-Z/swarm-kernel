@@ -330,6 +330,7 @@ mod tests {
                 expires_at: WallMs(NOW),
                 hold: None,
                 domain: swarm_kernel_core::binding::DeliveryDomain::default(),
+                withdrawn: false,
             };
             store.seed_message(d, WallMs(NOW), body.clone()).unwrap();
         }
@@ -497,7 +498,7 @@ mod tests {
             pragmas["user_version"],
             format!("Integer({SCHEMA_VERSION})")
         );
-        assert_eq!(SCHEMA_VERSION, 21);
+        assert_eq!(SCHEMA_VERSION, 22);
         use swarm_kernel_core::traits::{ControlStore, OutboxStore, PrincipalRef, PrincipalStore};
         assert!(store.swarm(&SWARM.parse().unwrap()).unwrap().is_some());
         assert!(store.delivery(&D1.parse().unwrap()).unwrap().is_some());

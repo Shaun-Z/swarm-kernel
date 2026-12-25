@@ -19,7 +19,7 @@ use swarm_kernel::cli::{self, Command, Invocation, PassphraseAction};
 use swarm_kernel::home::{self, LockState};
 #[cfg(unix)]
 use swarm_kernel::{config, log};
-use swarm_kernel::{leaked, operator, terminal};
+use swarm_kernel::{leaked, operator, sessions, summary, terminal};
 use swarm_kernel::{os, reading};
 use swarm_kernel_core::error::KernelError;
 use swarm_kernel_core::ids::{NodeId, OperatorId};
@@ -312,6 +312,15 @@ fn run(inv: Invocation) -> Result<(), String> {
         Command::Credentials { swarm, issuer, all } => {
             credentials(&home::resolve(inv.home.as_deref())?, swarm, issuer, all)
         }
+        Command::Sessions { swarm } => sessions(&home::resolve(inv.home.as_deref())?, &swarm),
+        Command::AcceptSessions {
+            operator,
+            swarm,
+            members,
+        } => {
+            let home = home::resolve(inv.home.as_deref())?;
+            accept_sessions(&home, &operator, &swarm, members)
+        }
         Command::Rotate {
             id,
             token_file,
@@ -345,7 +354,7 @@ fn run(inv: Invocation) -> Result<(), String> {
             let mut ended = None;
             let done = deliver(token_file.as_deref(), &id, &token, |t| {
                 let more = if leaked {
-                    let l = auth::commit_leaked(&mut store, &id, t, os::now())?;
+                    let l = auth::commit_leaked(&mut store, &os::OsRandom, &id, t, os::now())?;
                     let fields = leaked::fields(&id, &l);
                     ended = Some(l);
                     fields
@@ -356,6 +365,13 @@ fn run(inv: Invocation) -> Result<(), String> {
                 rotated = true;
                 Ok(more)
             });
+            if leaked && !rotated {
+                complain(&format!(
+                    "Nothing is changed: the old token still works. To stop whoever has it: \
+                     swarm-kernel principal revoke --id {0}",
+                    name(&id)
+                ));
+            }
             if let Some(ended) = &ended {
                 for line in leaked::advice(&id, ended) {
                     complain(&line);
@@ -363,12 +379,13 @@ fn run(inv: Invocation) -> Result<(), String> {
                 // The change is committed, whatever became of the output.
                 match &done {
                     Err(e) if e == STDOUT_FAILED => complain(
-                        "The credentials ARE ended and the old token is dead. Only the new token \
-                         is lost: rotate again",
+                        "The change stands and the old token is dead. Only the new token is lost. \
+                         Rotate again WITHOUT --leaked: with it, the sessions that you accept \
+                         until then are suspended again",
                     ),
                     Err(_) => complain(
-                        "The credentials ARE ended and the old token is dead. The new token is in \
-                         the token file",
+                        "The change stands and the old token is dead. The new token is in the token \
+                         file",
                     ),
                     Ok(()) => {}
                 }
@@ -730,6 +747,67 @@ fn credentials(
         .and_then(|r| r)
         .map_err(|_| "the ledger cannot be read".to_owned())?;
     emit(&json!({ "credentials": shown }))
+}
+
+/// `session list` (SPEC §12.3), of a ledger that a kernel would serve. Changes nothing.
+fn sessions(home: &Path, swarm: &str) -> Result<(), String> {
+    home::check_home(home)?;
+    let swarm = swarm.parse().map_err(|_| "--swarm is not a Swarm ID")?;
+    let (store, _lock) = open_beside_damage(home)?.map_err(opening)?;
+    let shown = store.at_one_commit(|| sessions::list(&store, &swarm));
+    let shown = shown.map_err(|e| format!("the ledger cannot be read: {e}"))??;
+    print_escaped(&shown)
+}
+
+/// `session accept` (SPEC §12.3), whether or not a kernel runs.
+fn accept_sessions(
+    home: &Path,
+    operator: &str,
+    swarm: &str,
+    members: Vec<String>,
+) -> Result<(), String> {
+    home::check_home(home)?;
+    let operator: OperatorId = operator
+        .parse()
+        .map_err(|_| "--operator is not an operator ID")?;
+    let swarm = swarm.parse().map_err(|_| "--swarm is not a Swarm ID")?;
+    let which = if members.is_empty() {
+        sessions::Which::All
+    } else {
+        let parsed = members.iter().map(|m| m.parse());
+        let parsed: Result<_, _> = parsed.collect();
+        sessions::Which::Members(parsed.map_err(|_| "--member is not a member ID")?)
+    };
+    let (store, _lock) = open_beside_damage(home)?.map_err(opening)?;
+    let mut service = local_service(store);
+    service
+        .mark_damaged()
+        .map_err(|e| format!("the ledger cannot be read ({})", e.code().as_str()))?;
+    let open = || terminal::open().map_err(|e| e.to_string());
+    let done = sessions::accept(&mut service, open, operator, &swarm, &which, &os::now)?;
+    let accepted = done.get("accepted").and_then(Value::as_array);
+    if accepted.is_some_and(Vec::is_empty) {
+        complain("nothing was changed: there is no suspended session to accept");
+    }
+    let left = done.get("still_suspended").and_then(Value::as_u64);
+    if let Some(left @ 1..) = left {
+        complain(&format!(
+            "{left} other session(s) of this Swarm are still suspended. Look at them: swarm-kernel \
+             session list --swarm {swarm}"
+        ));
+    }
+    emit(&done).inspect_err(|_| {
+        complain("The change stands. Look at it: swarm-kernel session list");
+    })
+}
+
+/// Prints one JSON object on stdout whose text nothing in the kernel chose: a character that
+/// acts on a terminal is escaped.
+fn print_escaped(value: &Value) -> Result<(), String> {
+    let mut out = std::io::stdout().lock();
+    writeln!(out, "{}", summary::escaped(value))
+        .and_then(|()| out.flush())
+        .map_err(|_| "cannot write to stdout".to_owned())
 }
 
 /// SPEC §12.2 token delivery. With a token file: create it exclusively, write and

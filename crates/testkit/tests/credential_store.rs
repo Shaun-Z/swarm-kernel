@@ -105,6 +105,7 @@ mod tests {
             owner,
             binding: br#"{"kind":"acme.chat","handle":"h"}"#.to_vec(),
             ended: None,
+            suspended: None,
         }
     }
 

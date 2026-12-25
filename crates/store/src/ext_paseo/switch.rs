@@ -2,7 +2,7 @@
 //! transactions of a switch step, an offline downgrade and an adoption (SPEC §14.9, §14.10,
 //! §12.5, store v6 and later). Every value is validated on read, as in `authority`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use rusqlite::{Connection, OptionalExtension, params};
 use swarm_kernel_core::authority::{AuthMethod, Authority, AuthorityRecord};
@@ -14,6 +14,7 @@ use swarm_kernel_core::ext_paseo::switch::{
     TransitionPhase, TransitionRecord, adopter_in,
 };
 use swarm_kernel_core::ids::{HandbackId, OperationId, OperatorId, SwarmId, TransitionId};
+use swarm_kernel_core::leaked::{ImportRow, StoredForms};
 use swarm_kernel_core::operator::GrantId;
 use swarm_kernel_core::traits::{FaultInjector, StoreError, WallMs};
 
@@ -36,6 +37,44 @@ type TransitionRow = (
 
 const TRANSITION_COLUMNS: &str = "transition_id, operation_id, from_authority, to_authority,
     phase, started_at, drain_deadline, committed_at, auth_method";
+
+/// The members that the last committed switch of each Swarm to `kernel` imported, as far as
+/// its row can be read.
+pub(crate) fn last_imports(
+    tx: &Connection,
+    forms: &dyn StoredForms,
+) -> Result<BTreeMap<SwarmId, ImportRow>, StoreError> {
+    let mut stmt = tx
+        .prepare(
+            "SELECT swarm_id, committed_at, begin_params FROM swarm_transitions NOT INDEXED
+             WHERE phase = 'committed' AND to_authority = 'kernel'
+             ORDER BY mode_revision",
+        )
+        .map_err(|e| sql_err(&e))?;
+    let mut rows = stmt.query([]).map_err(|e| sql_err(&e))?;
+    let mut out = BTreeMap::new();
+    while let Some(r) = rows.next().map_err(|e| sql_err(&e))? {
+        let Some(swarm) = r.get::<_, String>(0).ok().and_then(|s| s.parse().ok()) else {
+            continue;
+        };
+        let at = r.get::<_, i64>(1).ok().and_then(|t| uint(t).ok());
+        let params = r.get::<_, Vec<u8>>(2).ok();
+        let members = params.and_then(|p| forms.imported(&p));
+        // A later one that says nothing leaves nothing of an earlier one.
+        out.remove(&swarm);
+        if let (Some(at), Some(members)) = (at, members) {
+            let committed_at = WallMs(at);
+            out.insert(
+                swarm,
+                ImportRow {
+                    committed_at,
+                    members,
+                },
+            );
+        }
+    }
+    Ok(out)
+}
 
 fn transition_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<TransitionRow> {
     Ok((
@@ -435,7 +474,7 @@ fn commit_in(
         if session.swarm != w.swarm {
             return Err(StoreError::Conflict);
         }
-        bind_session_in(tx, faults, session, w.at)?;
+        bind_session_in(tx, faults, session, false, w.at)?;
     }
     counter_in(tx, &w.swarm, &c.counter)?;
     tx.execute(

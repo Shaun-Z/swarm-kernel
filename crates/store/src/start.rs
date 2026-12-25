@@ -1643,6 +1643,17 @@ impl SqliteStore {
                 return Err(OpenError::Corrupt);
             }
         }
+        // A rotation never gives a number twice, whatever this counter says, so one that is
+        // too low is damage of the Swarm that has the higher number.
+        let given = last.remove("suspension").unwrap_or(0);
+        let sql =
+            format!("SELECT DISTINCT swarm_id FROM sessions NOT INDEXED WHERE suspended > {given}");
+        self.each(&sql, |row| {
+            if let Some(swarm) = swarms.registered_at(row, 0) {
+                self.damaged(Some(swarm), "session");
+            }
+            Ok(())
+        })?;
         if last.is_empty() {
             Ok(())
         } else {

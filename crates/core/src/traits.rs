@@ -240,6 +240,9 @@ pub struct DeliveryRecord {
     pub hold: Option<Hold>,
     /// Its deduplication domain and the stranded mark (SPEC §15.9).
     pub domain: crate::binding::DeliveryDomain,
+    /// A stolen token vouched for its sender (SPEC §12.2 "A leaked token"), and it was
+    /// `handed_off` then: it is not in the inbox any more, and nobody acknowledges it.
+    pub withdrawn: bool,
 }
 
 impl DeliveryRecord {
@@ -718,6 +721,10 @@ pub struct SessionRecord {
     /// Set when the session ended without a new bind (SPEC §15.4 "A session ends"):
     /// its epoch is no longer current, and no later session exists yet.
     pub ended: Option<SessionEnded>,
+    /// Set when the token of its driver was stolen (SPEC §12.2 "A leaked token"): the number
+    /// of the rotation that said so. The session stays its member's current one, but gives no
+    /// power and gets nothing until a human accepts it.
+    pub suspended: Option<u64>,
 }
 
 impl SessionRecord {
@@ -726,7 +733,13 @@ impl SessionRecord {
     /// may act or receive asks this, and whoever only asks which session a member has
     /// (binding, ending, occupancy, status) does not.
     pub fn in_force(&self) -> bool {
-        self.ended.is_none()
+        self.ended.is_none() && self.suspended.is_none()
+    }
+
+    /// Whether only its suspension keeps this session from being in force: it is so again
+    /// when a human accepts it.
+    pub fn only_suspended(&self) -> bool {
+        self.ended.is_none() && self.suspended.is_some()
     }
 }
 
@@ -1136,11 +1149,14 @@ pub trait PrincipalStore {
     /// [`Self::rotate_principal`] for a principal whose token was stolen, and in the same
     /// transaction the end of every credential that it issued (SPEC §12.2 "A leaked token").
     /// The `worker_generation` in each of a driver's attachment records goes back to 0.
+    /// For a driver it also does what [`crate::leaked::plan`] says; `forms` reads what the
+    /// store keeps without knowing its form.
     fn rotate_leaked(
         &mut self,
         id: &PrincipalRef,
         token_hash: [u8; 32],
         at: WallMs,
+        forms: &dyn crate::leaked::StoredForms,
     ) -> Result<Option<crate::credential::Leaked>, StoreError>;
     /// Revokes: the token stops working, the scopes are emptied and the epoch rises.
     /// Revoking an operator also revokes every driver and observer under it. `None` if

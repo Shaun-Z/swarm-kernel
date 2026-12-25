@@ -5,13 +5,14 @@
 
 /// The schema version this build writes. A database with a higher version was
 /// written by a newer kernel and is refused (no downgrade).
-pub const VERSION: u32 = 21;
+pub const VERSION: u32 = 22;
 /// The first version with the table `used_members`.
 pub const USED_MEMBERS: u32 = 19;
 
 /// Migration `n` (index `n - 1`) moves the schema from version `n - 1` to `n`.
-pub const MIGRATIONS: [&str; 21] = [
+pub const MIGRATIONS: [&str; 22] = [
     V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14, V15, V16, V17, V18, V19, V20, V21,
+    V22,
 ];
 
 const V1: &str = r"
@@ -1116,4 +1117,16 @@ FROM cleanup_origin WHERE hidden IS NULL GROUP BY swarm_id;
 
 DROP TABLE cleanup_origin;
 DROP TABLE key_use;
+";
+
+/// LEAKED-TOKEN-2 (SPEC §12.2 "A leaked token"). `sessions.suspended`: the number of the
+/// rotation that suspended the session, from the counter `suspension`; NULL: none did, or a
+/// human accepted it. A row can be suspended and also ended or replaced: then the end counts.
+/// `deliveries.withdrawn`: a `handed_off` message that a stolen token vouched for.
+/// The rotation finds the members that a driver asked for only by the `member.spawn` rows of
+/// `operations`. No retention may remove one while its member or its proposal is not over.
+const V22: &str = r"
+ALTER TABLE sessions ADD COLUMN suspended INTEGER CHECK (suspended >= 1);
+ALTER TABLE deliveries ADD COLUMN withdrawn INTEGER NOT NULL DEFAULT 0
+    CHECK (withdrawn IN (0, 1));
 ";

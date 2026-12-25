@@ -99,6 +99,7 @@ impl<S: Store> Service<S> {
             owner: SessionOwner::Operator(operator),
             binding: pull_only_binding_bytes(&session_id),
             ended: None,
+            suspended: None,
         };
         let mut relied: Vec<ReliedSession> = previous
             .iter()

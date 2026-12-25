@@ -532,7 +532,7 @@ pub(crate) fn intent_from(r: &Row<'_>) -> rusqlite::Result<Result<Intent, StoreE
     })())
 }
 
-fn upsert_intent(tx: &Connection, u: &IntentUpsert) -> Result<(), StoreError> {
+pub(crate) fn upsert_intent(tx: &Connection, u: &IntentUpsert) -> Result<(), StoreError> {
     let i = &u.intent;
     let stored: Option<(String, i64)> = tx
         .query_row(
@@ -768,7 +768,7 @@ pub(crate) fn commit_in(
         crate::end_damaged_in(tx, &w.swarm, end, w.at)?;
     }
     if let Some(session) = &w.session {
-        bind_session_in(tx, faults, session, w.at)?;
+        bind_session_in(tx, faults, session, w.same_agent, w.at)?;
     }
     if let Some(new) = &w.credential {
         crate::credential::issue_in(tx, new, w.at)?;

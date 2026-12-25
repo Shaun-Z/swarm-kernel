@@ -2368,7 +2368,9 @@ impl<S: Store> Service<S> {
             owner: SessionOwner::Driver(driver),
             binding: serde_json::to_vec(&p.binding).map_err(internal)?,
             ended: None,
+            suspended: None,
         });
+        write.same_agent = intent.kind == IntentKind::Rebind;
         write.operation = Some(self.operation(key, digest, &result)?);
         self.commit_lifecycle_write(write)?;
         self.mark_available_for(driver, &swarm);

@@ -179,6 +179,7 @@ impl Row {
             admission_order: num(13)?,
             hold,
             domain,
+            withdrawn: flag(25)?,
         };
         // An open lease was issued (epoch above 0) and has not returned to `queued`,
         // which closes it (`lease_open_after`). A holder is not required: a lease
@@ -195,12 +196,15 @@ impl Row {
                 DeliveryState::Queued | DeliveryState::Dispatching
             );
         // The time of the end comes with the end.
-        let end_consistent = optional(25)?.is_some() == record.status.state.is_terminal();
+        let end_consistent = optional(26)?.is_some() == record.status.state.is_terminal();
+        let withdrawn_consistent =
+            !record.withdrawn || record.status.state == DeliveryState::HandedOff;
         if record.deadline().is_consistent()
             && end_consistent
             && lease_consistent
             && exposure_consistent
             && strand_consistent
+            && withdrawn_consistent
         {
             Ok(record)
         } else {

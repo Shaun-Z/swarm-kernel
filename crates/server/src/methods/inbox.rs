@@ -17,7 +17,7 @@ use swarm_kernel_proto::wire::MessageIdWire;
 
 use super::Outcome;
 use super::credential::OwnCredential;
-use super::driver::sender_allowed;
+use super::driver::{SenderCheck, sender_allowed};
 use super::page::{PageBudget, encoded_len};
 use crate::caller::Caller;
 use crate::content::{SenderAuth, record};
@@ -179,6 +179,9 @@ impl<S: Store> Service<S> {
             };
             after = Some(end);
             for m in chunk {
+                if m.delivery.withdrawn {
+                    continue;
+                }
                 let item = self.decoded(&own.swarm, "message", inbox_item(&m))?;
                 let other = p.thread_id.as_ref();
                 if other.is_some_and(|t| t.0 != item.message.thread_id.0) {
@@ -195,8 +198,9 @@ impl<S: Store> Service<S> {
                 let mut relied = Vec::new();
                 if queued {
                     match sender_allowed(&members, &live, &d) {
-                        Some(r) => relied = r,
-                        None => {
+                        SenderCheck::Allowed(r) => relied = r,
+                        SenderCheck::Waits => continue,
+                        SenderCheck::Lost => {
                             let note =
                                 audit("delivery.authorization_lost", d.delivery_id.to_string());
                             let event = DeliveryEvent::AuthorizationLost;
@@ -349,6 +353,7 @@ impl<S: Store> Service<S> {
             DeliveryState::Expired | DeliveryState::Failed => {
                 return Ok(Decided::unchanged(AckResult::Closed));
             }
+            _ if d.withdrawn => return Ok(Decided::unchanged(AckResult::Closed)),
             _ => {}
         }
         if stranded_expiry_due(d.status, &d.domain, d.expires_at, now) {
@@ -370,8 +375,10 @@ impl<S: Store> Service<S> {
             } else if !d.exposed {
                 // Nothing the member was shown is taken back by a later revocation.
                 match sender_allowed(members, live, &d) {
-                    Some(r) => relied = r,
-                    None => {
+                    SenderCheck::Allowed(r) => relied = r,
+                    // The member was never shown it, and does not learn of it now.
+                    SenderCheck::Waits => return Ok(Decided::unchanged(AckResult::NotFound)),
+                    SenderCheck::Lost => {
                         let w = settle(
                             DeliveryEvent::AuthorizationLost,
                             "delivery.authorization_lost",

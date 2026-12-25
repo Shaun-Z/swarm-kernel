@@ -348,6 +348,8 @@ pub(crate) fn to_object<T: Serialize>(value: &T) -> Result<Map<String, Value>, K
 #[derive(Default)]
 pub(crate) struct Live {
     sessions: BTreeMap<MemberId, ReliedSession>,
+    /// The members whose session is only suspended (SPEC §12.2 "A leaked token").
+    suspended: BTreeSet<MemberId>,
     /// A member taken as live without a session (the sender at lease time, §7.1).
     assumed: Option<MemberId>,
     relied: RefCell<BTreeMap<MemberId, ReliedSession>>,
@@ -358,13 +360,30 @@ impl Live {
     pub(crate) fn assuming(&self, member: &MemberId) -> Self {
         Self {
             sessions: self.sessions.clone(),
+            suspended: self.suspended.clone(),
             assumed: Some(member.clone()),
             relied: RefCell::default(),
         }
     }
 
+    /// Whether a suspended session answered: with it accepted, the decision would be the one
+    /// that [`Suspended`] gives.
+    pub(crate) fn once_accepted(&self) -> Suspended<'_> {
+        Suspended(self)
+    }
+
     pub(crate) fn relied(&self) -> Vec<ReliedSession> {
         self.relied.borrow().values().copied().collect()
+    }
+}
+
+/// [`Live`], with every suspended session taken as accepted. It decides only whether mail
+/// waits, and never gives power.
+pub(crate) struct Suspended<'a>(&'a Live);
+
+impl Liveness for Suspended<'_> {
+    fn is_live(&self, member: &MemberId) -> bool {
+        self.0.suspended.contains(member) || self.0.is_live(member)
     }
 }
 
@@ -1005,10 +1024,17 @@ impl<S: Store> Service<S> {
             .chain(members.latest.keys().cloned())
             .collect();
         let mut sessions = BTreeMap::new();
+        let mut suspended = BTreeSet::new();
         for id in ids {
-            if let Some(s) = self.acting_session(swarm, &id)?
-                && members.owns(&s)
-            {
+            let Some(s) = self.store.current_session(swarm, &id)? else {
+                continue;
+            };
+            if !members.owns(&s) {
+                continue;
+            }
+            if s.only_suspended() {
+                suspended.insert(id);
+            } else if s.in_force() {
                 let relied = ReliedSession {
                     swarm: *swarm,
                     session_id: s.session_id,
@@ -1019,6 +1045,7 @@ impl<S: Store> Service<S> {
         }
         Ok(Live {
             sessions,
+            suspended,
             ..Live::default()
         })
     }

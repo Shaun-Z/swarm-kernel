@@ -1,0 +1,309 @@
+//! `session list` and `session accept` (SPEC §12.3): what a human sees, that exactly what was
+//! shown is accepted, and what refuses. Without Paseo.
+
+#![cfg(unix)]
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+    use std::os::unix::fs::DirBuilderExt as _;
+    use std::path::{Path, PathBuf};
+    use std::process::{Command, Output};
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    use serde_json::{Value, json};
+    use swarm_kernel::operator;
+    use swarm_kernel::os::OsRandom;
+    use swarm_kernel::sessions::{self, Which};
+    use swarm_kernel::summary;
+    use swarm_kernel::terminal::{Secret, Terminal, TerminalError, read_line};
+    use swarm_kernel_core::operator::OperatorStore as _;
+    use swarm_kernel_core::traits::{ControlStore as _, PrincipalRef, PrincipalStore as _, WallMs};
+    use swarm_kernel_store::{DB_FILE, SqliteStore};
+    use swarm_kernel_testkit::fakes::forms;
+    use swarm_kernel_testkit::harness::{Harness, SWARM};
+    use swarm_kernel_testkit::vectors::authority_harness;
+
+    const OP: &str = "op_0123456789ABCDEFGHJKMNPQRS";
+    const STRANGER: &str = "op_1123456789ABCDEFGHJKMNPQRS";
+    const DRV: &str = "drv_0123456789ABCDEFGHJKMNPQRS";
+    const LEAD: &str = "sess_0123456789ABCDEFGHJKMNPQRS";
+    const ALICE: &str = "sess_1123456789ABCDEFGHJKMNPQRS";
+    const PASSPHRASE: &str = "correct horse battery staple";
+    const NOW: u64 = 1_700_000_000_000;
+    /// Looks like the next line. A handle has only printable ASCII and no space.
+    const HOSTILE: &str = r#"a"\nmember:"bob"#;
+    /// What a damaged row may hold: it clears the screen, makes lines and turns the text around.
+    const DAMAGED: &str = "a\u{1b}[2J\n  member:  \"bob\"\u{9b}\u{202e}z";
+
+    /// Types `typed` after `meanwhile` has run.
+    struct Human<'a> {
+        saw: &'a mut String,
+        typed: &'a str,
+        meanwhile: Box<dyn FnMut() + 'a>,
+    }
+
+    impl Terminal for Human<'_> {
+        fn show(&mut self, text: &str) -> Result<(), TerminalError> {
+            self.saw.push_str(text);
+            Ok(())
+        }
+
+        fn secret(&mut self, _prompt: &str) -> Result<Secret, TerminalError> {
+            (self.meanwhile)();
+            let mut typed = self.typed.bytes().chain(*b"\n");
+            read_line(|| Ok(typed.next()))
+        }
+    }
+
+    fn rotate(store: &mut SqliteStore) {
+        let id = PrincipalRef::Driver(DRV.parse().unwrap());
+        let done = store.rotate_leaked(&id, [9; 32], WallMs(NOW + 1), &forms());
+        assert!(done.unwrap().is_some());
+    }
+
+    /// lead and alice are suspended, bob has no session.
+    fn harness() -> Harness<SqliteStore> {
+        let session = |id: &str, member: &str, handle: &str| {
+            json!({"session_id": id, "member_id": member, "driver_id": DRV, "epoch": 1,
+                "binding": {"kind": "acme.chat", "handle": handle}})
+        };
+        let members = ["lead", "alice", "bob"].map(|m| json!({"member_id": m, "role_id": "r"}));
+        let mut h: Harness<SqliteStore> = authority_harness(&json!({
+            "clock": {"now_utc_ms": NOW},
+            "policy": {"format": 2, "roles": [{"role_id": "r"}], "members": members,
+                "concurrency": {"pools": {}, "expiry_minutes": 30}},
+            "principals": {"operator": {"kind": "operator", "id": OP, "scopes": [SWARM]},
+                "stranger": {"kind": "operator", "id": STRANGER, "scopes": []},
+                "driver": {"kind": "driver", "id": DRV, "scopes": [SWARM], "operator": OP}},
+            "authority": {SWARM: {"authority": "kernel", "native_mode": "off",
+                "mode_revision": 1}},
+            "sessions": [session(LEAD, "lead", "chat-1"), session(ALICE, "alice", HOSTILE)]
+        }))
+        .unwrap();
+        let mut typed = Human {
+            saw: &mut String::new(),
+            typed: PASSPHRASE,
+            meanwhile: Box::new(|| {}),
+        };
+        let store = h.service.store_mut();
+        let op = OP.parse().unwrap();
+        operator::set(store, &mut typed, &OsRandom, &op, WallMs(NOW)).unwrap();
+        rotate(store);
+        h
+    }
+
+    fn members(names: &[&str]) -> Which {
+        Which::Members(
+            names
+                .iter()
+                .map(|m| m.parse().unwrap())
+                .collect::<BTreeSet<_>>(),
+        )
+    }
+
+    /// The result, and what the human saw.
+    fn accept(
+        h: &mut Harness<SqliteStore>,
+        who: &str,
+        which: &Which,
+        typed: &str,
+        meanwhile: impl FnMut(),
+    ) -> (Result<Value, String>, String) {
+        let mut saw = String::new();
+        let human = Human {
+            saw: &mut saw,
+            typed,
+            meanwhile: Box::new(meanwhile),
+        };
+        let done = sessions::accept(
+            &mut h.service,
+            || Ok(human),
+            who.parse().unwrap(),
+            &SWARM.parse().unwrap(),
+            which,
+            &|| WallMs(NOW + 2),
+        );
+        (done, saw)
+    }
+
+    fn suspended(h: &Harness<SqliteStore>) -> Vec<bool> {
+        let row = |s: &str| h.service.store().session(&s.parse().unwrap()).unwrap();
+        [LEAD, ALICE]
+            .map(|s| row(s).unwrap().suspended.is_some())
+            .to_vec()
+    }
+
+    #[test]
+    fn a_human_sees_whom_and_accepts_exactly_those() {
+        let mut h = harness();
+        let (done, saw) = accept(&mut h, OP, &members(&["lead"]), PASSPHRASE, || {});
+        let one = json!({"member_id": "lead", "session_id": LEAD, "epoch": 1});
+        assert_eq!(
+            done.unwrap(),
+            json!({"swarm_id": SWARM, "accepted": [one], "still_suspended": 1})
+        );
+        for line in [
+            format!("  swarm_id: {SWARM}"),
+            "  member:  \"lead\"".to_owned(),
+            format!("  session: {LEAD} epoch 1"),
+            format!("  owner:   {DRV}"),
+            "  kind:    \"acme.chat\"".to_owned(),
+            "  handle:  \"chat-1\"".to_owned(),
+        ] {
+            assert!(saw.lines().any(|l| l == line), "{line}\n{saw}");
+        }
+        assert!(!saw.contains("alice"), "{saw}");
+        assert_eq!(suspended(&h), [false, true]);
+
+        let (done, saw) = accept(&mut h, OP, &Which::All, PASSPHRASE, || {});
+        let done = done.unwrap();
+        assert_eq!(done["accepted"][0]["member_id"], "alice");
+        assert_eq!(done["still_suspended"], 0);
+        assert_eq!(suspended(&h), [false, false]);
+        // The handle stays on its line and acts on nothing.
+        let of = |name: &str| saw.lines().filter(|l| l.starts_with(name)).count();
+        assert_eq!((of("  member:"), of("  handle:")), (1, 1), "{saw}");
+        assert!(saw.contains(r#"  handle:  "a\"\\nmember:\"bob""#), "{saw}");
+
+        // Nobody is asked when there is nothing to accept.
+        let (done, saw) = accept(&mut h, OP, &Which::All, "", || panic!("asked"));
+        let nothing = json!({"swarm_id": SWARM, "accepted": [], "still_suspended": 0});
+        assert_eq!((done, saw), (Ok(nothing), String::new()));
+    }
+
+    #[test]
+    fn a_refusal_accepts_nobody_and_says_why() {
+        let mut h = harness();
+        let both = [true, true];
+        // Before anything is shown.
+        for (who, which, why) in [
+            (
+                OP,
+                members(&["bob", "lead"]),
+                "no suspended session: bob. None is accepted",
+            ),
+            (STRANGER, Which::All, "not_found: "),
+        ] {
+            let (done, saw) = accept(&mut h, who, &which, "", || panic!("asked"));
+            let e = done.unwrap_err();
+            assert!(e.starts_with(why), "{e}");
+            assert_eq!((saw.as_str(), suspended(&h).as_slice()), ("", &both[..]));
+        }
+        // It has no terminal.
+        let no = || Err::<Human<'_>, _>("no terminal".to_owned());
+        let (op, swarm) = (OP.parse().unwrap(), SWARM.parse().unwrap());
+        let now = || WallMs(NOW + 2);
+        let done = sessions::accept(&mut h.service, no, op, &swarm, &Which::All, &now);
+        assert_eq!(done, Err("no terminal".to_owned()));
+        // The passphrase is wrong, which counts.
+        let (done, _) = accept(&mut h, OP, &Which::All, "not the passphrase", || {});
+        assert!(done.is_err());
+        assert_eq!(h.service.store().attempts().unwrap().failures, 1);
+        assert_eq!(suspended(&h), both);
+        // Suspended again while the human compares: the number differs.
+        let dir = h.service.store().dir().unwrap().to_owned();
+        let again = || {
+            let none = std::sync::Arc::new(swarm_kernel_core::traits::NoFaults);
+            rotate(&mut SqliteStore::open(&dir, none).unwrap());
+        };
+        h.clock.advance(3_600_000);
+        let (done, saw) = {
+            let mut saw = String::new();
+            let human = Human {
+                saw: &mut saw,
+                typed: PASSPHRASE,
+                meanwhile: Box::new(again),
+            };
+            let later = || WallMs(NOW + 3_600_000);
+            let open = || Ok(human);
+            let done = sessions::accept(&mut h.service, open, op, &swarm, &Which::All, &later);
+            (done, saw)
+        };
+        assert!(saw.contains("chat-1"));
+        let e = done.unwrap_err();
+        assert!(e.contains("no session is accepted: "), "{e}");
+        assert!(e.contains("alice") && e.contains("lead"), "{e}");
+        assert_eq!(suspended(&h), both);
+    }
+
+    struct Home(PathBuf);
+
+    impl Drop for Home {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    impl Home {
+        fn of(h: &Harness<SqliteStore>) -> Self {
+            static N: AtomicU32 = AtomicU32::new(0);
+            let n = N.fetch_add(1, Ordering::Relaxed);
+            let base = std::env::var_os("SWARM_KERNEL_TEST_ROOT").unwrap_or("/tmp".into());
+            let root = PathBuf::from(base).join(format!("ses{}-{n}", std::process::id()));
+            let mut dir = std::fs::DirBuilder::new();
+            dir.mode(0o700).create(&root).unwrap();
+            let home = Self(root);
+            for file in std::fs::read_dir(h.service.store().dir().unwrap()).unwrap() {
+                let file = file.unwrap();
+                std::fs::copy(file.path(), home.0.join(file.file_name())).unwrap();
+            }
+            drop(SqliteStore::open(
+                &home.0,
+                std::sync::Arc::new(swarm_kernel_core::traits::NoFaults),
+            ));
+            home
+        }
+
+        fn run(&self, args: &[&str]) -> Output {
+            let mut c = Command::new(env!("CARGO_BIN_EXE_swarm-kernel"));
+            c.arg("--home").arg(&self.0).args(args);
+            c.env("XDG_RUNTIME_DIR", &self.0).output().unwrap()
+        }
+    }
+
+    fn bytes(home: &Path) -> Vec<u8> {
+        std::fs::read(home.join(DB_FILE)).unwrap()
+    }
+
+    /// The program: the text of the holder is escaped, the JSON stays the same, and no byte of
+    /// the ledger changes.
+    #[test]
+    fn the_program_lists_every_session_and_changes_nothing() {
+        let h = harness();
+        let file = h.service.store().dir().unwrap().join(DB_FILE);
+        let db = rusqlite::Connection::open(file).unwrap();
+        let binding = json!({"kind": "acme.chat", "handle": DAMAGED}).to_string();
+        let sql = "UPDATE sessions SET binding = ?1 WHERE member = 'alice'";
+        assert_eq!(db.execute(sql, [binding.into_bytes()]), Ok(1));
+        let home = Home::of(&h);
+        let before = bytes(&home.0);
+        let out = home.run(&["session", "list", "--swarm", SWARM]);
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(bytes(&home.0), before);
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(text.lines().count(), 1);
+        assert!(
+            !text
+                .trim_end()
+                .contains(|c: char| c.is_control() || c == '\u{202e}'),
+            "{text}"
+        );
+        let shown: Value = serde_json::from_str(&text).unwrap();
+        let entry = |member: &str, session: &str, handle: &str| {
+            json!({"swarm_id": SWARM, "member_id": member, "session_id": session, "epoch": 1,
+                "owner": DRV, "kind": "acme.chat", "handle": handle, "suspended": true})
+        };
+        let mut alice = entry("alice", ALICE, DAMAGED);
+        alice["damaged"] = json!(["session"]);
+        let want = json!({"sessions": [alice, entry("lead", LEAD, "chat-1")]});
+        assert_eq!(shown, want);
+        assert_eq!(text.trim_end(), summary::escaped(&want));
+
+        let other = "swarm_7123456789ABCDEFGHJKMNPQRS";
+        let out = home.run(&["session", "list", "--swarm", other]);
+        assert!(!out.status.success() && out.stdout.is_empty());
+        let e = String::from_utf8(out.stderr).unwrap();
+        assert!(e.contains("not_found"), "{e}");
+    }
+}

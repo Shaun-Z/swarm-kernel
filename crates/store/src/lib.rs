@@ -43,6 +43,8 @@ const SESSION_LATEST: &str = session_latest!("sessions");
 const ALL_SESSIONS: &str = "all_sessions AS MATERIALIZED (
     SELECT session_id, swarm_id, member, epoch, ended_at, replaced_at FROM sessions NOT INDEXED)";
 
+pub(crate) use session_latest;
+
 mod authority;
 mod availability;
 mod codec;
@@ -53,6 +55,7 @@ mod leaked;
 mod lifecycle;
 mod operator;
 mod schema;
+mod sessions;
 mod start;
 mod used;
 
@@ -75,6 +78,7 @@ use swarm_kernel_core::ids::{
     BindingKind, DeliveryId, DriverId, Handle, MemberId, MessageId, NodeId, ProjectId, Seq,
     SessionId, SwarmId, TeamId,
 };
+use swarm_kernel_core::leaked::StoredForms;
 use swarm_kernel_core::lineage::lifecycle_unsettled;
 use swarm_kernel_core::operator::{Auth, GrantId};
 use swarm_kernel_core::traits::{
@@ -91,6 +95,7 @@ use codec::{Row, corrupt, int, missing, parse, principal, sql_err, uint};
 pub use leaked::{Shown, ShownCredential};
 pub use operator::{Holder, NobodysLeft};
 pub use schema::VERSION as SCHEMA_VERSION;
+pub use sessions::ShownSession;
 
 /// An audit row as tests see it: `(at, swarm, delivery_id, kind)`.
 pub type AuditView = (u64, Option<String>, Option<String>, String);
@@ -173,6 +178,11 @@ pub mod points {
         [AVAILABILITY, AVAILABILITY_AFTER_ROW, AVAILABILITY_COMMIT];
     pub const CREDENTIAL: &str = "store.credential";
     pub const CREDENTIAL_AFTER_ROW: &str = "store.credential.after_row";
+    /// After each row that `principal rotate --leaked` changes beside the credentials.
+    pub const LEAKED_AFTER_ROW: &str = "store.principal.leaked.after_row";
+    pub const ACCEPT: &str = "store.session.accept";
+    pub const ACCEPT_AFTER_ROW: &str = "store.session.accept.after_row";
+    pub const ACCEPT_COMMIT: &str = "store.session.accept.commit";
     pub const CREDENTIAL_COMMIT: &str = "store.credential.commit";
     /// Every point inside a credential write (SPEC §15.3, V17).
     pub const CREDENTIAL_WRITE_POINTS: [&str; 3] =
@@ -1144,7 +1154,7 @@ const DELIVERY_COLUMNS: &str = "delivery_id, swarm, node, seq, sender, recipient
     outcome_unknown, lease_epoch, lease_open, holder, holder_idempotent, expires_at,
     admission_order, holder_driver_epoch, held_remaining, hard_end, holder_attach_epoch,
     domain_driver, domain_kind, domain_handle, stranded, lease_session_id, lease_session_epoch,
-    exposed";
+    exposed, withdrawn";
 
 fn query_deliveries(
     c: &Connection,
@@ -1212,7 +1222,7 @@ fn insert_delivery(
         &format!(
             "INSERT INTO deliveries ({DELIVERY_COLUMNS}, terminal_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
-                     ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26)"
+                     ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27)"
         ),
         params![
             d.delivery_id.to_string(),
@@ -1249,6 +1259,7 @@ fn insert_delivery(
             d.domain.session.map(|l| l.session_id.to_string()),
             d.domain.session.map(|l| int(l.epoch)).transpose()?,
             d.exposed,
+            d.withdrawn,
             terminal_at.map(|t| int(t.0)).transpose()?,
         ],
     )
@@ -1348,6 +1359,7 @@ impl LedgerStore for SqliteStore {
                 expires_at: a.expires_at,
                 hold: a.hold,
                 domain: DeliveryDomain::default(),
+                withdrawn: false,
             };
             insert_delivery(tx, &record, None)?;
             faults.check(points::ADMIT_AFTER_DELIVERY)?;
@@ -1896,7 +1908,8 @@ const SESSION_COLUMNS: &str = concat!(
      s.ended_at IS NULL AND s.replaced_at IS NOT NULL AND ",
     session_latest!("sessions"),
     ", ",
-    binding_parts!("s.binding")
+    binding_parts!("s.binding"),
+    ", s.suspended"
 );
 
 /// Whether the parts of a stored binding, from the column `first` on, are one of its two
@@ -1936,6 +1949,7 @@ fn session_record(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<SessionRecor
     );
     let (ended_at, end_reason): (Option<i64>, Option<String>) = (r.get(6)?, r.get(7)?);
     let sound = !r.get::<_, bool>(8)? && binding_reads(r, 9)?;
+    let suspended: Option<i64> = r.get(13)?;
     Ok((|| {
         if !sound {
             return Err(corrupt());
@@ -1962,6 +1976,10 @@ fn session_record(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<SessionRecor
                 .ok_or_else(corrupt)?,
             binding,
             ended,
+            suspended: match suspended {
+                None => None,
+                Some(n) => Some(uint(n).ok().filter(|n| *n > 0).ok_or_else(corrupt)?),
+            },
         })
     })())
 }
@@ -2036,7 +2054,7 @@ fn damaged_open_sessions(
             continue;
         }
         let sound = match session_record(r).map_err(|e| sql_err(&e)).flatten() {
-            Ok(_) => r.get::<_, bool>(14).map_err(|e| sql_err(&e))?,
+            Ok(_) => r.get::<_, bool>(15).map_err(|e| sql_err(&e))?,
             Err(StoreError::Corrupt(_)) => false,
             Err(e) => return Err(e),
         };
@@ -2048,7 +2066,7 @@ fn damaged_open_sessions(
         damaged.push(DamagedRow {
             swarm: text(1).and_then(|s| s.parse().ok()),
             session: DamagedSession {
-                row: r.get(13).map_err(|e| sql_err(&e))?,
+                row: r.get(14).map_err(|e| sql_err(&e))?,
                 session_id: text(0).and_then(|s| s.parse().ok()),
                 member: text(2).and_then(|s| s.parse().ok()),
                 epoch: r
@@ -2692,7 +2710,7 @@ impl ControlStore for SqliteStore {
             points::BIND_COMMIT,
             Of::Swarm(&session.swarm, "session, delivery or credential"),
             |tx, faults| {
-                bind_session_in(tx, faults, &session, operation.at)?;
+                bind_session_in(tx, faults, &session, false, operation.at)?;
                 credential::settle_in(tx, &session.swarm, operation.at, &BTreeSet::new(), false)?;
                 record_operation(tx, &operation)
             },
@@ -3023,6 +3041,7 @@ pub(crate) fn bind_session_in(
     tx: &Connection,
     faults: &dyn FaultInjector,
     session: &SessionRecord,
+    same_agent: bool,
     at: WallMs,
 ) -> Result<(), StoreError> {
     if !owner_fits_bytes(&session.owner, &session.session_id, &session.binding) {
@@ -3032,8 +3051,9 @@ pub(crate) fn bind_session_in(
         SessionOwner::Driver(d) => fence_driver(tx, &d)?,
         SessionOwner::Operator(o) => fence_principal(tx, &PrincipalRef::Operator(o))?,
     }
-    let current =
-        current_session_of(tx, "", &session.swarm, &session.member)?.map_or(0, |s| s.epoch.get());
+    let previous = current_session_of(tx, "", &session.swarm, &session.member)?;
+    let current = previous.as_ref().map_or(0, |s| s.epoch.get());
+    let suspended = previous.filter(|_| same_agent).and_then(|s| s.suspended);
     if current.checked_add(1) != Some(session.epoch.get()) {
         return Err(StoreError::Conflict);
     }
@@ -3041,15 +3061,16 @@ pub(crate) fn bind_session_in(
     // but is no longer current.
     let inserted = tx
         .execute(
-            "INSERT INTO sessions (session_id, swarm_id, member, epoch, driver, binding)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT DO NOTHING",
+            "INSERT INTO sessions (session_id, swarm_id, member, epoch, driver, binding, suspended)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) ON CONFLICT DO NOTHING",
             params![
                 session.session_id.to_string(),
                 session.swarm.to_string(),
                 session.member.as_str(),
                 int(session.epoch.get())?,
                 session.owner.to_string(),
-                session.binding
+                session.binding,
+                suspended.or(session.suspended).map(int).transpose()?
             ],
         )
         .map_err(|e| sql_err(&e))?;
@@ -3484,6 +3505,7 @@ impl PrincipalStore for SqliteStore {
         id: &PrincipalRef,
         token_hash: [u8; 32],
         at: WallMs,
+        forms: &dyn StoredForms,
     ) -> Result<Option<Leaked>, StoreError> {
         self.write(
             points::PRINCIPAL,
@@ -3493,7 +3515,7 @@ impl PrincipalStore for SqliteStore {
                 if rotate_in(tx, id, token_hash, at)?.is_none() {
                     return Ok(None);
                 }
-                leaked::end_leaked(tx, faults, id, at).map(Some)
+                leaked::end_leaked(tx, faults, id, at, forms).map(Some)
             },
         )
     }
@@ -3961,8 +3983,8 @@ impl SqliteStore {
         self.conn
             .execute(
                 "INSERT OR REPLACE INTO sessions (session_id, swarm_id, member, epoch, driver, binding,
-                   ended_at, end_reason)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                   ended_at, end_reason, suspended)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                 params![
                     s.session_id.to_string(),
                     s.swarm.to_string(),
@@ -3972,6 +3994,7 @@ impl SqliteStore {
                     s.binding,
                     s.ended.map(|e| int(e.at.0)).transpose()?,
                     s.ended.map(|e| e.reason.as_str()),
+                    s.suspended.map(int).transpose()?,
                 ],
             )
             .map_err(|e| sql_err(&e))?;
@@ -4125,6 +4148,8 @@ impl SqliteStore {
             .execute_batch(
                 "DROP TABLE used_members;
                  DROP INDEX deliveries_inbox;
+                 ALTER TABLE sessions DROP COLUMN suspended;
+                 ALTER TABLE deliveries DROP COLUMN withdrawn;
                  ALTER TABLE deliveries DROP COLUMN exposed;
                  DROP TABLE credentials;
                  ALTER TABLE swarm_authority DROP COLUMN origin;

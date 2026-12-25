@@ -9,10 +9,11 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU8, Ordering};
     use swarm_kernel_core::credential::{
-        Credential, CredentialState, CredentialStore as _, EndCause, Leaked, LeakedSwarm,
+        Credential, CredentialState, CredentialStore as _, EndCause, Ended, Leaked, LeakedSwarm,
         NewCredential, NotCovered,
     };
     use swarm_kernel_core::ids::{CredentialId, Epoch, SwarmId};
+    use swarm_kernel_core::operator::{Acceptance, SeenSession};
     use swarm_kernel_core::traits::{
         AuditEvent, NoFaults, PrincipalRef, PrincipalStore as _, StoreError, WallMs,
     };
@@ -66,7 +67,7 @@ mod tests {
                 "mode_revision": 1}},
             "sessions": [
                 {"session_id": LEAD, "member_id": "lead", "driver_id": DRV_A, "epoch": 1},
-                {"session_id": ALICE, "member_id": "alice", "driver_id": DRV_A, "epoch": 1}],
+                {"session_id": ALICE, "member_id": "alice", "driver_id": DRV_B, "epoch": 1}],
             "grants": []
         }))
         .expect("harness")
@@ -115,7 +116,8 @@ mod tests {
         store.issue_credential(new, WallMs(NOW)).expect("issue");
     }
 
-    /// 1 and 2 of driver A for two sessions, 3 of driver B, 4 of the operator, and 5 of
+    /// The session of lead is of driver A, the one of alice of driver B. Credentials: 1 and 2
+    /// of driver A for both, 3 of driver B, 4 of the operator, and 5 of
     /// driver A whose time has passed at `NOW + 1`.
     fn issued<S: FixtureStore>() -> Harness<S> {
         let mut h = harness::<S>();
@@ -143,8 +145,30 @@ mod tests {
         static N: AtomicU8 = AtomicU8::new(100);
         let token = [N.fetch_add(1, Ordering::Relaxed); 32];
         let store = h.service.store_mut();
-        let done = store.rotate_leaked(&who(whose), token, WallMs(NOW + 1));
+        let done = store.rotate_leaked(
+            &who(whose),
+            token,
+            WallMs(NOW + 1),
+            &swarm_kernel_testkit::fakes::forms(),
+        );
         done.expect("rotate").expect("stored")
+    }
+
+    /// The operator takes the session of lead for its own again.
+    fn accept<S: FixtureStore>(h: &mut Harness<S>, suspended: u64) {
+        let seen = SeenSession {
+            member: "lead".parse().expect("member"),
+            session: LEAD.parse().expect("session"),
+            epoch: Epoch::new(1).expect("epoch"),
+            suspended,
+        };
+        let op = OP.parse().expect("operator");
+        let store = h.service.store_mut();
+        let changed = store.accept_sessions(&op, 1, &swarm(), &[seen], WallMs(NOW + 1));
+        assert!(
+            matches!(changed, Ok(Acceptance::Done { .. })),
+            "{changed:?}"
+        );
     }
 
     fn audit<S: FixtureStore>(h: &Harness<S>) -> Vec<String> {
@@ -169,14 +193,21 @@ mod tests {
             p.expect("row").epoch
         };
         let before = epoch(&h);
-        let one = |ended, sessions| LeakedSwarm {
+        // The session of lead is the only one of A.
+        let one = |ended, sessions, sessions_suspended| LeakedSwarm {
             swarm: Some(swarm()),
             ended,
             sessions,
+            also: Ended {
+                sessions_suspended,
+                ..Ended::default()
+            },
         };
+        let suspended = one(2, 2, 1);
         let want = Leaked {
             issued: 2,
-            swarms: vec![one(2, 2)],
+            total: suspended.also,
+            swarms: vec![suspended],
             swarm_count: 1,
             ..Leaked::default()
         };
@@ -206,10 +237,14 @@ mod tests {
         store
             .rotate_principal(&who(DRV_A), [8; 32], WallMs(NOW + 1))
             .expect("rotate");
+        accept(&mut h, 1);
         issue(&mut h, 6, "lead", DRV_A, TTL);
         assert!(works(&h, 6));
-        assert_eq!(leaked(&mut h, DRV_A).issued, 1);
-        assert!(!works(&h, 6) && works(&h, 3) && works(&h, 4));
+        // Another principal's, for the session of A.
+        issue(&mut h, 7, "lead", OP, TTL);
+        let done = leaked(&mut h, DRV_A);
+        assert_eq!((done.issued, done.for_sessions), (1, 1));
+        assert!(!works(&h, 6) && !works(&h, 7) && works(&h, 3) && works(&h, 4));
 
         // The operator: its own only, and who else stands under it.
         let live = |principal: &str, n| NotCovered {
@@ -218,7 +253,7 @@ mod tests {
             live_credentials: Some(n),
         };
         let done = leaked(&mut h, OP);
-        assert_eq!((done.issued, done.swarms), (1, vec![one(1, 1)]));
+        assert_eq!((done.issued, done.swarms), (1, vec![one(1, 1, 0)]));
         assert_eq!(done.not_covered_count, 3);
         assert_eq!(
             done.not_covered,
@@ -337,7 +372,12 @@ mod tests {
         let before = audit(&h);
         for gone in [DRV_B, NOBODY] {
             let store = h.service.store_mut();
-            let r = store.rotate_leaked(&who(gone), [9; 32], WallMs(NOW + 1));
+            let r = store.rotate_leaked(
+                &who(gone),
+                [9; 32],
+                WallMs(NOW + 1),
+                &swarm_kernel_testkit::fakes::forms(),
+            );
             assert_eq!(r, Ok(None), "{gone}");
         }
         assert_eq!(audit(&h), before);
@@ -369,6 +409,7 @@ mod tests {
     fn it_is_all_or_nothing() {
         for point in [
             points::PRINCIPAL,
+            points::LEAKED_AFTER_ROW,
             points::CREDENTIAL_AFTER_ROW,
             points::PRINCIPAL_COMMIT,
         ] {
@@ -376,7 +417,12 @@ mod tests {
             let before = cell(&h, &all_of(DRV_A));
             h.faults.arm(point, 1);
             let store = h.service.store_mut();
-            let r = store.rotate_leaked(&who(DRV_A), [9; 32], WallMs(NOW + 1));
+            let r = store.rotate_leaked(
+                &who(DRV_A),
+                [9; 32],
+                WallMs(NOW + 1),
+                &swarm_kernel_testkit::fakes::forms(),
+            );
             assert!(r.is_err(), "{point}: {r:?}");
             assert_eq!(cell(&h, &all_of(DRV_A)), before, "{point}");
             assert!(works(&h, 1) && works(&h, 2), "{point}");
@@ -406,7 +452,12 @@ mod tests {
                 let at = WallMs(NOW + 1);
                 if flag {
                     other
-                        .rotate_leaked(&who(DRV_A), [9; 32], at)
+                        .rotate_leaked(
+                            &who(DRV_A),
+                            [9; 32],
+                            at,
+                            &swarm_kernel_testkit::fakes::forms(),
+                        )
                         .expect("rotate");
                 } else {
                     other
@@ -511,8 +562,9 @@ mod tests {
             (format!("'{OP2}'"), false),
             (format!("'{DRV_B}'"), false),
         ] {
+            // For the session of B, so that only its issuer decides.
             let mut h = issued::<SqliteStore>();
-            broken(&h, 1, "issued_by", &issuer);
+            broken(&h, 2, "issued_by", &issuer);
             let done = leaked(&mut h, DRV_A);
             let want = (1, u64::from(ends));
             assert_eq!((done.issued, done.unknown_issuer), want, "{issuer}");
@@ -520,7 +572,7 @@ mod tests {
                 &h,
                 &format!(
                     "SELECT state FROM credentials WHERE credential_id = '{}'",
-                    id(1)
+                    id(2)
                 ),
             );
             assert_eq!(state == "revoked", ends, "{issuer}");

@@ -213,6 +213,7 @@ mod tests {
             owner: swarm_kernel_core::binding::SessionOwner::Driver(DRV_A.parse().expect("d")),
             binding: format!(r#"{{"kind":"acme.chat","handle":"{id}"}}"#).into_bytes(),
             ended: None,
+            suspended: None,
         }
     }
 

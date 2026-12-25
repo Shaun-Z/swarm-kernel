@@ -20,6 +20,7 @@ mod members;
 mod methods;
 pub mod rate;
 pub mod service;
+mod stored;
 
 pub use caller::Caller;
 pub use config::Config;
@@ -33,3 +34,4 @@ pub use ext_paseo::switch::{Imported, OpenNow};
 pub use methods::open::Openable;
 pub use methods::status::{DriverStatus, OwnerStatus, Ownership};
 pub use service::{Service, Store};
+pub use stored::Forms;
