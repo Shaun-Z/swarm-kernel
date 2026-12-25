@@ -1925,6 +1925,400 @@ mod tests {
         }
     }
 
+    // ---------------------------------------------------------------- the verifier's rows
+
+    /// The open and ended intents as a caller with or without the echo gets them.
+    fn listed<S: FixtureStore>(w: &mut World<S>, echo: bool) -> Vec<Value> {
+        let c = w.who("operator", echo);
+        let r = w.h.call(&c, "intent.list", &json!({"swarm_id": ON}));
+        r.result.unwrap()["intents"].as_array().unwrap().clone()
+    }
+
+    /// A `rebind` that may have run leaves a `cleanup`, whichever way it ends. That is work
+    /// of the extension: without the echo no answer, number or event tells of it, and its ID
+    /// is an unknown one. The same end of a core `reset` stays visible.
+    fn cleanup_of_the_hidden<S: FixtureStore>() {
+        for (kind, way) in ["rebind", "reset"]
+            .iter()
+            .flat_map(|k| ["ended", "bound", "expired", "resolved"].map(|w| (*k, w)))
+        {
+            let hidden = kind == "rebind";
+            let state = if way == "expired" {
+                json!({"state": "pending", "outcome_unknown": true, "lease_epoch": 1,
+                    "driver_id": DRV})
+            } else {
+                json!({"state": "uncertain", "lease_epoch": 1, "driver_id": DRV})
+            };
+            let mut w = World::<S>::seeded(&[invisible("move", kind, state)]);
+            w.echo = true;
+            w.attach(1);
+            w.echo = !hidden;
+            w.log.clear();
+            match way {
+                "ended" => {
+                    let p = json!({"swarm_id": ON, "session": w.session("rob"),
+                        "reason": "exited", "operation_id": "op-end"});
+                    w.done("driver", "session.end", &p);
+                }
+                "bound" if hidden => {
+                    let p = w.reset("rob", "rk-new");
+                    w.done("operator", "member.reset", &p);
+                    let all = w.done("driver", "driver.intents", &json!({"swarm_id": ON}));
+                    let p = json!({"swarm_id": ON, "member_id": "rob", "operation_id": "op-bind",
+                        "intent_id": all["intents"][0]["intent_id"],
+                        "binding": {"kind": "paseo", "agent_id": "new"}});
+                    w.done("driver", "session.bind", &p);
+                }
+                "expired" => w.h.clock.advance(86_400_000),
+                // A core `reset` cannot be asked for while another one is open.
+                _ => {
+                    let p = json!({"intent_id": intent_id("move"), "action": "abandon",
+                        "operation_id": "op-abandon"});
+                    w.ext("intent.resolve", &p);
+                }
+            }
+            w.h.tick().unwrap();
+            let left = |i: &&Value| i["kind"] == "cleanup";
+            let name = format!("{kind} {way}");
+            let whole = listed(&mut w, true);
+            let Some(cleanup) = whole.iter().find(left).cloned() else {
+                assert!(
+                    way == "resolved" || way == "bound" && !hidden,
+                    "{name}: {whole:?}"
+                );
+                continue;
+            };
+            assert_eq!(cleanup["replay_key"], "rk-hidden-move", "{name}");
+            let origin = if hidden { "placement" } else { "superseded" };
+            assert_eq!(cleanup["origin"], origin, "{name}");
+            let seen = listed(&mut w, false);
+            assert_eq!(seen.iter().any(|i| left(&i)), !hidden, "{name}: {seen:?}");
+            if !hidden {
+                continue;
+            }
+
+            // Its ID is that of an unknown intent, and every number leaves it out.
+            w.echo = false;
+            let status = w.done("operator", "swarm.status", &json!({"swarm_id": ON}));
+            assert_eq!(status["intents"]["pending"], 0, "{name}");
+            let id = cleanup["intent_id"].as_str().unwrap().to_owned();
+            let answers = [id.clone(), intent_id("never")].map(|id| {
+                let binding = json!({"kind": "paseo", "agent_id": "rob"});
+                [
+                    (
+                        "operator",
+                        "intent.resolve",
+                        json!({"intent_id": id, "action": "abandon",
+                        "operation_id": "op-a"}),
+                    ),
+                    (
+                        "driver",
+                        "driver.intent_report",
+                        json!({"intent_id": id,
+                        "lease_epoch": 1, "outcome": {"kind": "done"}}),
+                    ),
+                    (
+                        "driver",
+                        "session.bind",
+                        json!({"swarm_id": ON, "member_id": "rob",
+                        "operation_id": "op-b", "intent_id": id, "binding": binding}),
+                    ),
+                    (
+                        "driver",
+                        "driver.reconcile",
+                        json!({"sessions": [], "deliveries": [],
+                        "intents": [{"intent_id": id, "lease_epoch": 1, "evidence": "done"}]}),
+                    ),
+                ]
+                .map(|(who, method, p)| w.call(who, method, &p).to_string().replace(&id, "ID"))
+            });
+            assert_eq!(answers[0], answers[1], "{name}");
+
+            // It goes to the driver with the echo, and to no other attachment.
+            for (generation, echo) in [(2, false), (3, true)] {
+                w.echo = echo;
+                w.attach(generation);
+                let got = w.done("driver", "driver.intents", &json!({"swarm_id": ON}));
+                let got = got["intents"].as_array().unwrap().clone();
+                assert_eq!(
+                    got.iter().any(|i| i["intent_id"] == json!(id)),
+                    echo,
+                    "{name}"
+                );
+            }
+        }
+    }
+
+    /// In a drain a bind that names a hidden intent is refused as one that names no intent.
+    fn hidden_bind_in_a_drain<S: FixtureStore>() {
+        let leased = json!({"state": "dispatching", "lease_epoch": 1, "driver_id": DRV});
+        for state in [
+            json!({}),
+            leased,
+            json!({"state": "failed", "lease_epoch": 1}),
+        ] {
+            let mut w = World::<S>::seeded(&[invisible("move", "rebind", state)]);
+            w.attach(1);
+            w.begin(json!({"to": "native", "native_mode": "off"}));
+            let answers = ["move", "never"].map(|id| {
+                let p = json!({"swarm_id": ON, "member_id": "rob", "operation_id": "op-bind",
+                    "intent_id": intent_id(id), "binding": {"kind": "paseo", "agent_id": "rob"}});
+                w.call("driver", "session.bind", &p)
+            });
+            assert_eq!(reason(&answers[1]), "intent_stale");
+            assert_eq!(answers[0], answers[1]);
+        }
+    }
+
+    /// A Swarm that the kernel made, with one intent: its ID, and the intent.
+    fn created<S: FixtureStore>(w: &mut World<S>) -> (Value, Value) {
+        let p = json!({"operation_id": w.op_id(), "policy": policy(&["lead"]),
+            "registration": {"locator": "loc", "team_id": "team"},
+            "plan": [{"action": "create", "member_id": "lead", "binding_kind": "paseo",
+                "launch_digest": digest("bb"), "prompt_digest": digest("cc"),
+                "replay_key": "rk-c"}]});
+        let swarm = w.done("operator", "swarm.create", &p)["swarm_id"].clone();
+        let all = w.done("operator", "intent.list", &json!({"swarm_id": swarm}));
+        (swarm, all["intents"][0].clone())
+    }
+
+    /// The position of a page is an intent of the Swarm that is asked for: a visible intent
+    /// of another Swarm of the same operator is no better than an unknown one.
+    fn cursor_of_another_swarm<S: FixtureStore>() {
+        let mut w = World::<S>::seeded(&[
+            intent("one", "reset", "bob", json!({})),
+            intent("two", "reset", "bob", json!({})),
+        ]);
+        let (_, other) = created(&mut w);
+        let ask = json!({"swarm_id": ON, "limit": 1});
+        for echo in [false, true] {
+            let (_, own) = page(&mut w, echo, &ask);
+            let tag = unbase64(own.as_str().unwrap())[..8].to_vec();
+            let c = w.who("operator", echo);
+            let answers = [other["intent_id"].as_str().unwrap(), &intent_id("never")].map(|id| {
+                let id: IntentId = id.parse().unwrap();
+                let mut bytes = tag.clone();
+                bytes.extend(id.as_u128().to_be_bytes());
+                let p = json!({"swarm_id": ON, "limit": 1, "cursor": base64(&bytes)});
+                let r = w.h.call(&c, "intent.list", &p);
+                let raw: Value = serde_json::from_slice(&r.raw).unwrap();
+                raw["error"].clone()
+            });
+            assert_eq!(answers[0], answers[1], "echo {echo}");
+            assert_eq!(answers[0]["code"], "invalid_params");
+        }
+    }
+
+    /// A report with a `placement` for an intent of a Swarm that the kernel made is
+    /// `invalid_params` with the echo too, whatever the lease and the attachment are.
+    fn placement_on_a_created_swarm<S: FixtureStore>() {
+        let mut w = World::<S>::new(false);
+        let (swarm, i) = created(&mut w);
+        let c = w.who("driver", true);
+        let done = json!({"kind": "done", "placement": {"project_ref": "p", "workspace_ref": "w"}});
+        let steps = [
+            ("not attached", None),
+            (
+                "attached",
+                Some((
+                    "driver.attach",
+                    json!({"swarm_id": swarm, "worker_generation": 1,
+                        "binding_kinds": ["paseo"], "operation_id": "op-att"}),
+                )),
+            ),
+            (
+                "leased",
+                Some(("driver.intents", json!({"swarm_id": swarm}))),
+            ),
+        ];
+        for (state, step) in steps {
+            if let Some((method, p)) = step {
+                w.h.call(&c, method, &p).result.unwrap();
+            }
+            for epoch in [1, 7] {
+                let p = json!({"intent_id": i["intent_id"], "lease_epoch": epoch, "outcome": done});
+                let r = w.h.call(&c, "driver.intent_report", &p);
+                let raw = String::from_utf8_lossy(&r.raw).into_owned();
+                assert!(
+                    raw.contains("invalid_params"),
+                    "{state}, epoch {epoch}: {raw}"
+                );
+            }
+        }
+    }
+
+    /// The stored answer of an operation on a hidden intent is nobody's without the echo.
+    fn lookup_of_a_hidden_resolve<S: FixtureStore>() {
+        let mut w = World::<S>::seeded(&[invisible("move", "rebind", json!({}))]);
+        let p = json!({"intent_id": intent_id("move"), "action": "abandon",
+            "operation_id": "op-end"});
+        w.ext("intent.resolve", &p);
+        let [made, never] = ["op-end", "op-never"].map(|id| {
+            let ask = json!({"method": "intent.resolve", "operation_id": id});
+            w.call("operator", "operation.lookup", &ask)
+        });
+        assert_eq!(made, never);
+        let ask = json!({"method": "intent.resolve", "operation_id": "op-end"});
+        assert_eq!(w.ext("operation.lookup", &ask)["status"], "committed");
+    }
+
+    /// An intent that others waited for can be gone by retention. Nobody can tell any more
+    /// whether it was the extension's, so only a caller with the echo gets its ID.
+    fn dependency_that_is_gone<S: FixtureStore>() {
+        let waits = json!({"depends_on": [intent_id("gone")]});
+        let mut w = World::<S>::seeded(&[intent("late", "reset", "bob", waits)]);
+        assert_eq!(
+            listed(&mut w, true)[0]["depends_on"],
+            json!([intent_id("gone")])
+        );
+        let seen = listed(&mut w, false);
+        let named = seen[0].get("depends_on");
+        assert!(named.is_none_or(|d| *d == json!([])), "{seen:?}");
+    }
+
+    /// The kernel tells an attachment without the echo of new work once. While that work
+    /// waits, the extension's own work gives no second hint: it would tell when it happens.
+    fn no_hint_for_the_hidden<S: FixtureStore>() {
+        let hints = |events: &[Event]| {
+            let hint = |e: &&Event| matches!(e, Event::LifecycleAvailable { .. });
+            events.iter().filter(hint).count()
+        };
+        for hidden in [true, false] {
+            let kind = if hidden { "rebind" } else { "reset" };
+            let mut w = World::<S>::seeded(&[
+                intent("core", "reset", "bob", json!({})),
+                invisible(
+                    "move",
+                    kind,
+                    json!({"state": "uncertain", "lease_epoch": 1}),
+                ),
+            ]);
+            w.attach(1);
+            for _ in 0..3 {
+                w.h.clock.advance(60_000);
+                w.h.tick().unwrap();
+            }
+            // Pending again: work for whoever sees it.
+            let p = json!({"intent_id": intent_id("move"), "action": "retry",
+                "accept_duplicate": true, "operation_id": "op-again"});
+            let c = w.who("operator", true);
+            w.h.approve("operator", "intent.resolve", &p).unwrap();
+            let r = w.h.call(&c, "intent.resolve", &p);
+            assert!(r.result.is_ok(), "{:?}", r.result);
+            let mut heard = hints(&r.events);
+            w.h.clock.advance(60_000);
+            heard = heard.saturating_add(hints(&w.h.tick().unwrap()));
+            assert_eq!(heard, usize::from(!hidden), "{kind}");
+        }
+    }
+
+    /// The other ways to a `cleanup` of a hidden `rebind`: a refusal after an earlier lease,
+    /// and the end of a generated member, whose answer lists the intents that it issued.
+    fn cleanup_in_other_ways<S: FixtureStore>() {
+        let leased = json!({"state": "pending", "outcome_unknown": true, "lease_epoch": 1,
+            "driver_id": DRV});
+        let mut w = World::<S>::seeded(&[invisible("move", "rebind", leased)]);
+        w.echo = true;
+        w.attach(1);
+        w.done("driver", "driver.intents", &json!({"swarm_id": ON}));
+        w.echo = false;
+        let p = json!({"intent_id": intent_id("move"), "lease_epoch": 2,
+            "outcome": {"kind": "refused", "retryable": false, "reason": "x"}});
+        w.ext("driver.intent_report", &p);
+        only_with_the_echo(&mut w, "refused", "rk-hidden-move");
+
+        for scope in ["remove", "stop_all"] {
+            let mut answers = Vec::new();
+            for hidden in [false, true] {
+                let mut w = World::<S>::new(false);
+                w.echo = true;
+                w.attach(1);
+                let p = w.kid("kid", "p2", "rk-kid");
+                w.done("driver", "member.spawn", &p);
+                let all = w.done("driver", "driver.intents", &json!({"swarm_id": ON}));
+                let p = json!({"swarm_id": ON, "member_id": "kid", "operation_id": "op-bind",
+                    "intent_id": all["intents"][0]["intent_id"],
+                    "binding": {"kind": "paseo", "agent_id": "kid"}});
+                w.done("driver", "session.bind", &p);
+                if hidden {
+                    let p = w.moved("proj-kid", &["kid"]);
+                    w.ext("paseo.placement.change", &p);
+                    let all = w.done("driver", "driver.intents", &json!({"swarm_id": ON}));
+                    let i = &all["intents"][0];
+                    assert_eq!(i["kind"], "rebind");
+                    let p = json!({"intent_id": i["intent_id"], "lease_epoch": i["lease_epoch"],
+                        "outcome": {"kind": "uncertain"}});
+                    w.done("driver", "driver.intent_report", &p);
+                }
+                w.echo = false;
+                let mut p = json!({"swarm_id": ON, "scope": scope, "operation_id": "op-stop"});
+                if scope == "remove" {
+                    p["target_member_id"] = json!("kid");
+                }
+                let first = w.done("operator", "member.terminate", &p);
+                let again = w.done("operator", "member.terminate", &p);
+                let ask = json!({"method": "member.terminate", "operation_id": "op-stop"});
+                let stored = w.done("operator", "operation.lookup", &ask);
+                let count = |v: &Value| v["intents"].as_array().unwrap().len();
+                answers.push([count(&first), count(&again), count(&stored["result"])]);
+                if hidden {
+                    only_with_the_echo(&mut w, scope, "rk-hidden-kid");
+                    let whole = w.ext("operation.lookup", &ask);
+                    let one_more = count(&first).saturating_add(1);
+                    assert_eq!(count(&whole["result"]), one_more, "{scope}");
+                }
+            }
+            assert_eq!(answers[0], answers[1], "{scope}: the ID of a hidden intent");
+        }
+    }
+
+    /// The `cleanup` of the only hidden intent is there with the echo, and only then.
+    fn only_with_the_echo<S: FixtureStore>(w: &mut World<S>, name: &str, key: &str) {
+        let left = |i: &Value| i["kind"] == "cleanup";
+        let whole = listed(w, true);
+        let cleanup = whole.iter().find(|i| left(i));
+        assert!(cleanup.is_some(), "{name}: {whole:?}");
+        assert!(!listed(w, false).iter().any(left), "{name}: {whole:?}");
+        assert_eq!(cleanup.unwrap()["origin"], "placement", "{name}");
+        assert_eq!(cleanup.unwrap()["replay_key"], key, "{name}");
+    }
+
+    /// A hidden move that is done gives its member another session. Core work that waited
+    /// for the old one ends as after every other replacement, without a word of the move,
+    /// and the same request with the session of now is accepted.
+    fn finished_move<S: FixtureStore>() {
+        let mut w = World::<S>::seeded(&[invisible("move", "rebind", json!({}))]);
+        w.echo = true;
+        w.attach(1);
+        w.echo = false;
+        let p = w.reset("rob", "rk-core");
+        w.done("operator", "member.reset", &p);
+        let state = |w: &mut World<S>| {
+            let all = listed(w, false);
+            assert_eq!(all[0]["replay_key"], "rk-core");
+            (all[0]["state"].clone(), all[0].get("reason").cloned())
+        };
+        assert_eq!(state(&mut w), (json!("pending"), None));
+        w.echo = true;
+        let all = w.done("driver", "driver.intents", &json!({"swarm_id": ON}));
+        let all = all["intents"].as_array().unwrap();
+        assert_eq!((all.len(), &all[0]["kind"]), (1, &json!("rebind")));
+        let p = json!({"swarm_id": ON, "member_id": "rob", "operation_id": "op-bind",
+            "intent_id": all[0]["intent_id"], "binding": {"kind": "paseo", "agent_id": "new"}});
+        w.done("driver", "session.bind", &p);
+        w.echo = false;
+        assert_eq!(
+            state(&mut w),
+            (json!("cancelled"), Some(json!("superseded")))
+        );
+        assert_eq!(listed(&mut w, false).len(), 1);
+        let p = w.reset("rob", "rk-next");
+        w.done("operator", "member.reset", &p);
+    }
+
     on_both_stores!(twins leases cleanups lookups hidden_ids origins cursors stored_results extension_data
-        generated_in_format_2 after_an_abort hints_of_a_cleanup terminated);
+        generated_in_format_2 after_an_abort hints_of_a_cleanup terminated
+        cleanup_of_the_hidden hidden_bind_in_a_drain cursor_of_another_swarm
+        placement_on_a_created_swarm lookup_of_a_hidden_resolve dependency_that_is_gone
+        no_hint_for_the_hidden cleanup_in_other_ways finished_move);
 }
