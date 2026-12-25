@@ -64,6 +64,7 @@ mod tests {
         mail_from_a_member_that_the_driver_asked_for_ends => below;
         an_old_member_counts_for_whoever_asked_for_it => long_ago;
         the_mail_of_an_ended_member_is_over_too => ended_before;
+        an_id_of_the_holder_stays_its_own_in_the_policy => named_again;
         a_rebind_that_waited_keeps_the_mark_and_its_number => rebind_waited;
         only_what_was_seen_is_accepted => accepted;
         a_driver_can_refuse_an_agent_that_it_did_not_start => key_in_use;
@@ -473,7 +474,8 @@ mod tests {
             "member.spawn",
             json!({"swarm_id": SWARM, "parent": {"session_id": parent, "epoch": 1},
                 "member_id": name, "provider": provider,
-                "grants": [{"capability": "team.message", "scope": "*"}],
+                "grants": [{"capability": "team.message", "scope": "*"},
+                    {"capability": "swarm.spawn"}],
                 "request_digest": digest("aa"), "launch_digest": digest("bb"),
                 "prompt_digest": digest("cc"), "replay_key": format!("rk-{name}"),
                 "operation_id": op}),
@@ -985,6 +987,144 @@ mod tests {
             assert_eq!(state(&h, &with_b), (DeliveryState::Expired, true));
             assert_eq!(state(&h, &honest), (DeliveryState::HandedOff, false));
         }
+    }
+
+    /// `d` asked for `kid` and `driver_b` ran it. Its mail and that of `below`, which
+    /// `driver_b` asked for under it, was handed over to bob. Then a human stopped them.
+    /// Returns the delivery of each.
+    fn stopped<S: FixtureStore>(
+        h: &mut Harness<S>,
+        b: &mut Driver,
+        a: Option<&mut Driver>,
+    ) -> [String; 2] {
+        let kid = match a {
+            Some(a) => spawn(h, a, LEAD, "kid", "codex"),
+            None => spawn(h, b, BOB, "kid", "codex"),
+        };
+        let start = |h: &mut Harness<S>, b: &mut Driver, name: &str, of: &Value| {
+            assert_eq!(b.work(h).len(), 1);
+            let op = b.operation();
+            let p = json!({"swarm_id": SWARM, "member_id": name, "intent_id": of,
+                "binding": {"kind": "paseo", "agent_id": format!("h-{name}")},
+                "operation_id": op});
+            let bound = b.ok(h, "session.bind", p);
+            bound["session"]["session_id"]
+                .as_str()
+                .expect("id")
+                .to_owned()
+        };
+        let top = start(h, b, "kid", &kid["intent_id"]);
+        let below = spawn(h, b, &top, "below", "codex");
+        let below = start(h, b, "below", &below["intent_id"]);
+        let sent = [
+            b.send(h, &top, "bob", "of kid"),
+            b.send(h, &below, "bob", "of below"),
+        ];
+        for (id, epoch, _) in b.lease(h) {
+            b.report(h, &id, epoch, "handed_off").expect("report");
+        }
+        let p = json!({"swarm_id": SWARM, "scope": "stop_all", "operation_id": "stops"});
+        let operator = h.caller("operator").expect("caller");
+        let r = h.call_at(&operator, Version::V0_3, "member.terminate", &p);
+        assert_eq!(r.code(), None);
+        sent
+    }
+
+    /// Whether the rotation took this message out of the inbox.
+    fn withdrawn<S: FixtureStore>(h: &Harness<S>, delivery: &str) -> bool {
+        let found = h.service.store().delivery(&delivery.parse().expect("id"));
+        let d = found.expect("read").expect("row");
+        assert_eq!(d.status.state, DeliveryState::HandedOff);
+        d.withdrawn
+    }
+
+    /// Long enough for retention to remove an ended member and what started it.
+    fn forget<S: FixtureStore>(h: &mut Harness<S>) {
+        h.clock.advance(40 * 24 * 3_600_000);
+        for _ in 0..6 {
+            h.tick().expect("tick");
+            h.clock.advance(3_600_000);
+        }
+        let member = "kid".parse().expect("member");
+        let row = h.service.store().latest_lineage(&h.swarm, &member);
+        assert!(row.expect("read").is_none(), "retention keeps the member");
+    }
+
+    /// The ID of a member that `driver_a` asked for names the same member for good, so it is
+    /// still the one that the holder asked for when a human puts it into the policy after it
+    /// ended. What retention has removed by then changes nothing.
+    fn named_again<S: FixtureStore>() {
+        let mut wrong = Vec::new();
+        for by_a in [true, false] {
+            for again in [false, true] {
+                for pruned in [false, true] {
+                    let mut h = harness::<S>();
+                    let mut a = Driver::attached(&mut h, "driver_a", 1);
+                    let mut b = Driver::attached(&mut h, "driver_b", 2);
+                    let sent = stopped(&mut h, &mut b, by_a.then_some(&mut a));
+                    if again {
+                        let who = h.caller("operator").expect("caller");
+                        let of = json!({"swarm_id": SWARM});
+                        let r = h.call_at(&who, Version::V0_3, "policy.get", &of);
+                        let now = r.ok().expect("policy").clone();
+                        let mut policy = now["policy"].clone();
+                        let kid = json!({"member_id": "kid", "role_id": "w", "provider": "codex"});
+                        policy["members"].as_array_mut().expect("members").push(kid);
+                        let p = json!({"swarm_id": SWARM, "expected_revision": now["revision"],
+                            "digest": format!("sha256:{}", "dd".repeat(32)), "policy": policy,
+                            "plan": [], "operation_id": "again"});
+                        h.approve("operator", "policy.commit", &p).expect("grant");
+                        let r = h.call_at(&who, Version::V0_3, "policy.commit", &p);
+                        assert_eq!(r.code(), None, "policy.commit");
+                    }
+                    if pruned {
+                        forget(&mut h);
+                    }
+                    rotate(&mut h, "driver_a");
+                    let gone = sent.map(|id| withdrawn(&h, &id));
+                    if gone != [by_a; 2] {
+                        wrong.push(format!(
+                            "by A {by_a}, in the policy {again}, pruned {pruned}: {gone:?}"
+                        ));
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// Mail of a member that `driver_a` asked for and that ended long ago is still in an inbox,
+    /// and its sender or its Swarm cannot be read. Nobody can say that it is not from that
+    /// member, so it leaves the inbox: a repair brings it back to nobody.
+    #[test]
+    fn old_mail_that_names_nobody_can_be_the_holders() {
+        let mut wrong = Vec::new();
+        for column in ["sender", "swarm"] {
+            let mut h = harness::<SqliteStore>();
+            let mut a = Driver::attached(&mut h, "driver_a", 1);
+            let mut b = Driver::attached(&mut h, "driver_b", 2);
+            let [id, _] = stopped(&mut h, &mut b, Some(&mut a));
+            forget(&mut h);
+            let file = h.service.store().dir().expect("dir").join("ledger.sqlite3");
+            let db = rusqlite::Connection::open(file).expect("open");
+            db.execute_batch("PRAGMA ignore_check_constraints = 1; PRAGMA foreign_keys = 0")
+                .expect("sql");
+            let of = format!("deliveries WHERE delivery_id = '{id}'");
+            let was: String = db
+                .query_row(&format!("SELECT {column} FROM {of}"), [], |r| r.get(0))
+                .expect("value");
+            let set = |to: &str| {
+                let sql = format!("UPDATE deliveries SET {column} = ?1 WHERE delivery_id = '{id}'");
+                assert_eq!(db.execute(&sql, [to]), Ok(1));
+            };
+            set("!");
+            rotate(&mut h, "driver_a");
+            set(&was);
+            if !withdrawn(&h, &id) {
+                wrong.push(column);
+            }
+        }
+        assert!(wrong.is_empty(), "back in the inbox: {wrong:?}");
     }
 
     /// The `rebind` was open and never leased when the token was rotated. Whoever completes
