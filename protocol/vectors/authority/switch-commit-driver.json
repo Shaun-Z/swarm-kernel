@@ -429,7 +429,8 @@
         "mode_revision": 1,
         "driver_epoch": 1,
         "placement_revision": 1,
-        "placement": {
+        "placement": "sha256:e2a478ef6149d322aab3ed9a14b0a1f6a71b9a11d631a177d7e8a054f6240b15",
+        "paseo_placement": {
           "project_ref": "proj-1",
           "workspace_ref": "ws-1"
         },

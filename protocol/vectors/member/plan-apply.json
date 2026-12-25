@@ -317,6 +317,7 @@
               ],
               "publication": {
                 "publication_digest": "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+                "binding_kind": "paseo",
                 "replay_key": "rk-pub"
               }
             }
@@ -421,6 +422,7 @@
               ],
               "publication": {
                 "publication_digest": "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+                "binding_kind": "paseo",
                 "replay_key": "rk-pub"
               }
             }
@@ -518,6 +520,7 @@
               ],
               "publication": {
                 "publication_digest": "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+                "binding_kind": "paseo",
                 "replay_key": "rk-pub"
               }
             }
@@ -613,6 +616,7 @@
               ],
               "publication": {
                 "publication_digest": "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+                "binding_kind": "paseo",
                 "replay_key": "rk-pub"
               }
             }
@@ -721,6 +725,7 @@
               ],
               "publication": {
                 "publication_digest": "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+                "binding_kind": "paseo",
                 "replay_key": "rk-pub"
               }
             }
@@ -879,6 +884,7 @@
           ],
           "publication": {
             "publication_digest": "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+            "binding_kind": "paseo",
             "replay_key": "rk-pub"
           }
         }
@@ -978,6 +984,7 @@
           ],
           "publication": {
             "publication_digest": "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+            "binding_kind": "paseo",
             "replay_key": "rk-pub"
           }
         }
@@ -1070,6 +1077,7 @@
           ],
           "publication": {
             "publication_digest": "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+            "binding_kind": "paseo",
             "replay_key": "rk-pub"
           }
         }
@@ -1160,6 +1168,7 @@
           ],
           "publication": {
             "publication_digest": "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+            "binding_kind": "paseo",
             "replay_key": "rk-pub"
           }
         }
@@ -1263,6 +1272,7 @@
           ],
           "publication": {
             "publication_digest": "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+            "binding_kind": "paseo",
             "replay_key": "rk-pub"
           }
         }
@@ -1366,6 +1376,7 @@
           ],
           "publication": {
             "publication_digest": "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+            "binding_kind": "paseo",
             "replay_key": "rk-pub"
           }
         }
