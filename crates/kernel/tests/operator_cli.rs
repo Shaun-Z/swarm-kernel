@@ -167,7 +167,7 @@ mod tests {
             Path::new("/receipt"),
             300_000,
             kernel(),
-            WallMs(at),
+            &|| WallMs(at),
             &mut |_, body| {
                 receipts.push(body.to_owned());
                 Ok(())
@@ -256,12 +256,51 @@ mod tests {
             Path::new("/receipt"),
             300_000,
             kernel(),
-            WallMs(NOW),
+            &|| WallMs(NOW),
             &mut |_, _| Err("cannot create the receipt".into()),
         )
         .unwrap_err();
         assert!(err.contains("withdrawn"), "{err}");
         assert!(s.operation_grants(&op(), &r.digest).unwrap().is_empty());
+    }
+
+    /// A long commit takes long to read. The approval lasts from the moment the passphrase is
+    /// right, and a wrong one counts from the moment it was typed.
+    #[test]
+    fn the_time_to_read_is_not_taken_from_the_approval() {
+        struct Slow<'a>(Script, &'a std::cell::Cell<u64>);
+        impl Terminal for Slow<'_> {
+            fn show(&mut self, text: &str) -> Result<(), TerminalError> {
+                self.1.set(self.1.get().saturating_add(1_000_000));
+                self.0.show(text)
+            }
+            fn secret(&mut self, prompt: &str) -> Result<Secret, TerminalError> {
+                self.1.set(self.1.get().saturating_add(500_000));
+                self.0.secret(prompt)
+            }
+        }
+        let (mut s, _home) = store("slow");
+        set(&mut s);
+        let r = request(commit_params());
+        let clock = std::cell::Cell::new(NOW);
+        let mut t = Slow(Script::new(&[PASS]), &clock);
+        let out = operator::approve(
+            &mut s,
+            &mut t,
+            &random(),
+            &r,
+            &shown(),
+            Path::new("/receipt"),
+            1_000,
+            kernel(),
+            &|| WallMs(clock.get()),
+            &mut |_, _| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(out["expires_at_ms"], NOW + 1_501_000);
+        let grants = s.operation_grants(&op(), &r.digest).unwrap();
+        let times: Vec<_> = grants.iter().map(|g| (g.issued_at, g.expires_at)).collect();
+        assert_eq!(times, [(WallMs(NOW + 1_500_000), WallMs(NOW + 1_501_000))]);
     }
 
     #[test]

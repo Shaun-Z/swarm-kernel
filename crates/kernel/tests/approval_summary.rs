@@ -445,6 +445,143 @@ mod tests {
         }
     }
 
+    /// The text of a request, and the member of each intent that `reason` ended with the call.
+    fn then_ended(
+        h: &mut Harness<SqliteStore>,
+        method: &str,
+        p: &Value,
+        reason: &str,
+    ) -> (String, usize) {
+        let shown = text(h, method, p).unwrap();
+        h.approve("operator", method, p).unwrap();
+        let c = h.caller("operator").unwrap().on(ConnectionId(1));
+        let r = h.call_at(&c, "0.3".parse().unwrap(), method, p);
+        assert!(r.ok().is_some(), "{}", String::from_utf8_lossy(&r.raw));
+        let db = h.service.store().dir().unwrap().join("ledger.sqlite3");
+        let db = rusqlite::Connection::open(db).unwrap();
+        let count = "SELECT count(*) FROM intents WHERE reason = ?1 AND state = 'cancelled'";
+        let ended: i64 = db.query_row(count, [reason], |r| r.get(0)).unwrap();
+        (shown, usize::try_from(ended).unwrap())
+    }
+
+    fn abandon(id: &str) -> Value {
+        json!({"intent_id": id, "action": "abandon", "operation_id": "o"})
+    }
+
+    /// A `workspace` ends with everything that waits for it, also through the `publish`; a
+    /// `create` ends alone.
+    #[test]
+    fn an_abandoned_intent_is_shown_with_what_waits_for_it() {
+        const FIRST: &str = "int_1123456789ABCDEFGHJKMNPQRS";
+        const SECOND: &str = "int_2123456789ABCDEFGHJKMNPQRS";
+        const THIRD: &str = "int_3123456789ABCDEFGHJKMNPQRS";
+        const LAST: &str = "int_4123456789ABCDEFGHJKMNPQRS";
+        let create = |id: &str, member: &str, on: Value| {
+            json!({"intent_id": id, "kind": "create", "member_id": member, "origin": "restore",
+                "replay_key": id, "launch_digest": digest("dd"), "prompt_digest": digest("ee"),
+                "state": "pending", "depends_on": on})
+        };
+        for (id, want) in [
+            (
+                FIRST,
+                &[
+                    "publish for member (none)",
+                    "create for member \"bob\"",
+                    "create for member \"carol\"",
+                ][..],
+            ),
+            (
+                SECOND,
+                &["create for member \"bob\"", "create for member \"carol\""],
+            ),
+            (THIRD, &[]),
+        ] {
+            let mut h: Harness<SqliteStore> = authority_harness(&json!({
+                "clock": {"now_utc_ms": NOW}, "policy": committed(),
+                "principals": {"operator": {"kind": "operator", "id": OP, "scopes": [SWARM]}},
+                "authority": {SWARM: {"origin": "created", "authority": "kernel",
+                    "native_mode": "off"}},
+                "intents": [
+                    {"intent_id": FIRST, "kind": "workspace", "origin": "restore",
+                        "replay_key": "w", "project_ref": "p", "state": "pending"},
+                    {"intent_id": SECOND, "kind": "publish", "origin": "restore",
+                        "replay_key": "p", "publication_digest": digest("cc"),
+                        "state": "pending", "depends_on": [FIRST]},
+                    create(THIRD, "bob", json!([SECOND])),
+                    create(LAST, "carol", json!([SECOND]))]}))
+            .unwrap();
+            let (shown, ended) =
+                then_ended(&mut h, "intent.resolve", &abandon(id), "dependency_failed");
+            let list = shown.split("  ends with it:").nth(1).unwrap();
+            let told: Vec<&str> = list.lines().skip(1).map(str::trim).collect();
+            assert_eq!(told.get(..want.len()).unwrap(), want, "{shown}");
+            assert!(
+                list.trim_start().starts_with(&want.len().to_string()),
+                "{shown}"
+            );
+            assert_eq!(ended, want.len(), "{shown}");
+            assert!(shown.contains("  binding kind:   \""), "{shown}");
+        }
+    }
+
+    /// When a driver may have begun with the `create` of the member, the kernel refuses the
+    /// call, and the text says so.
+    #[test]
+    fn a_new_session_is_shown_with_the_work_that_keeps_it_from_being_opened() {
+        let open = json!({"swarm_id": SWARM, "member_id": "wait", "expected_session": null,
+            "operation_id": "o"});
+        let mut h = world();
+        let shown = text(&h, "session.open", &open).unwrap();
+        let begun = format!(
+            "open work:      create {INTENT}, uncertain, attempt 3, its outcome \
+            is not known; the call is refused until it is settled\n"
+        );
+        assert!(shown.contains(&begun), "{shown}");
+        h.approve("operator", "session.open", &open).unwrap();
+        let c = h.caller("operator").unwrap().on(ConnectionId(1));
+        let r = h.call_at(&c, "0.4".parse().unwrap(), "session.open", &open);
+        let raw = String::from_utf8_lossy(&r.raw);
+        assert!(raw.contains("member_busy"), "{raw}");
+    }
+
+    /// On a `native` Swarm a removal ends no session: a member that comes back may be running.
+    #[test]
+    fn a_member_that_comes_back_is_shown_with_its_session() {
+        // A `native` Swarm takes only the old format from a 0.3 connection.
+        let without = |gone: &str| {
+            let all = ["lead", "bob", "carol"].into_iter().filter(|m| *m != gone);
+            let members: Vec<Value> = all
+                .map(|m| json!({"member_id": m, "role_id": "r", "provider": "codex"}))
+                .collect();
+            json!({"format": 1, "orchestrator_member_id": "lead",
+                "roles": [{"role_id": "r", "grants": []}], "members": members,
+                "concurrency": {"per_provider": {}, "expiry_minutes": 30}})
+        };
+        let mut h: Harness<SqliteStore> = authority_harness(&json!({
+            "clock": {"now_utc_ms": NOW}, "policy": without("none"),
+            "principals": {"operator": {"kind": "operator", "id": OP, "scopes": [SWARM]},
+                "driver": {"kind": "driver", "id": DRV, "scopes": [SWARM], "operator": OP,
+                    "capabilities": ["lifecycle"]}},
+            "authority": {SWARM: {"authority": "native", "native_mode": "off"}},
+            "sessions": [{"session_id": LEAD, "member_id": "bob", "driver_id": DRV,
+                "epoch": 1}]}))
+        .unwrap();
+        let mut shown = String::new();
+        for (n, gone) in ["bob", "carol", "none"].into_iter().enumerate() {
+            let p = json!({"swarm_id": SWARM, "expected_revision": n + 1, "digest": digest("dd"),
+                "operation_id": format!("o-{n}"), "policy": without(gone)});
+            shown.push_str(&then_ended(&mut h, "policy.commit", &p, "-").0);
+        }
+        let had = "had this name before and keeps its history; open mail: 0\n";
+        let kept = format!(
+            "{had}      keeps session {LEAD} epoch 1 owner {DRV} and 0 live \
+            credentials, 0 of them without a ceiling\n"
+        );
+        assert_eq!(shown.matches(&kept).count(), 1, "{shown}");
+        // `carol` comes back without a session.
+        assert_eq!(shown.matches(had).count(), 2, "{shown}");
+    }
+
     /// A long value goes on in marked rows, and none of its parts begins a row unmarked, at
     /// any width. Too narrow a terminal shows nothing.
     #[test]

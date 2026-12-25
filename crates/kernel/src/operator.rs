@@ -407,7 +407,7 @@ pub fn approve<S: OperatorStore + PrincipalStore, T: Terminal>(
     receipt: &Path,
     ttl_ms: u64,
     kernel: Kernel,
-    now: WallMs,
+    now: &dyn Fn() -> WallMs,
     write_receipt: &mut WriteReceipt<'_>,
 ) -> Result<Value, String> {
     if ttl_ms == 0 || ttl_ms > MAX_GRANT_TTL_MS {
@@ -417,7 +417,9 @@ pub fn approve<S: OperatorStore + PrincipalStore, T: Terminal>(
     let epoch = live_operator(store, &op)?;
     let text = fitted(&shown.text, t.columns())?;
     t.show(&text).map_err(term)?;
-    verify(store, t, &op, Secret::Passphrase, "approve", now)?;
+    verify(store, t, &op, Secret::Passphrase, "approve", now())?;
+    // The time to read and to type is not taken from the approval.
+    let issued_at = now();
     let grant_id = GrantId::generate(random).map_err(|_| "the randomness source failed")?;
     let operation = (request.kind == GrantKind::Operation).then(|| request.operation_id());
     let grant = Grant {
@@ -431,8 +433,8 @@ pub fn approve<S: OperatorStore + PrincipalStore, T: Terminal>(
         operation_id: operation.flatten(),
         request_digest: (request.kind == GrantKind::Operation).then_some(request.digest),
         facts_digest: shown.facts_digest,
-        issued_at: now,
-        expires_at: WallMs(now.0.saturating_add(ttl_ms)),
+        issued_at,
+        expires_at: WallMs(issued_at.0.saturating_add(ttl_ms)),
         consumed_at: None,
     };
     let digest = format!("sha256:{}", hex(&request.digest));
@@ -470,7 +472,7 @@ pub fn approve<S: OperatorStore + PrincipalStore, T: Terminal>(
             kind: "operator.grant.deleted",
             detail: format!("grant_id {grant_id} reason receipt_not_written"),
         };
-        return match store.delete_grant(&grant_id, deleted, now) {
+        return match store.delete_grant(&grant_id, deleted, now()) {
             Ok(()) => Err(format!("{e}; the grant was withdrawn")),
             Err(_) => Err(format!(
                 "{e}; the grant could not be withdrawn and expires unused"

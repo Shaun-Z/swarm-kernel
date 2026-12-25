@@ -396,7 +396,7 @@ fn approve(
         &receipt,
         ttl,
         kernel,
-        os::now(),
+        &os::now,
         &mut |path, body| home::write_receipt_file(path, body).map(drop),
     );
     let out = approved.map_err(|e| with_tables(store, e))?;

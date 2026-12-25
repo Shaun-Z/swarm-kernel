@@ -5,6 +5,7 @@
 mod tests {
     use serde_json::{Value, json};
     use swarm_kernel::operator;
+    use swarm_kernel_core::lineage::LifecycleStore as _;
     use swarm_kernel_core::operator::{Grant, GrantId, GrantKind};
     use swarm_kernel_core::traits::{Clock as _, ControlStore as _, WallMs};
     use swarm_kernel_proto::canonical::request_digest_bytes;
@@ -130,6 +131,21 @@ mod tests {
             all.iter().filter(|g| g.consumed_at.is_none()).count()
         }
 
+        /// The driver takes `id` and reports `outcome`, or is still at it.
+        fn work_on(&mut self, id: &str, outcome: Option<&Value>) {
+            let leased = self
+                .call("driver", "driver.intents", &json!({"swarm_id": SWARM}))
+                .unwrap();
+            let all = leased["intents"].as_array().unwrap();
+            let i = all.iter().find(|i| i["intent_id"] == id);
+            let i = i.unwrap_or_else(|| panic!("{leased}"));
+            if let Some(outcome) = outcome {
+                let p = json!({"intent_id": id, "lease_epoch": i["lease_epoch"],
+                    "outcome": outcome});
+                self.call("driver", "driver.intent_report", &p).unwrap();
+            }
+        }
+
         fn end(&mut self, name: &str) {
             let p = json!({"swarm_id": SWARM, "scope": "remove", "target_member_id": name,
                 "operation_id": self.op()});
@@ -190,6 +206,25 @@ mod tests {
         w.approve("session.open", &p).unwrap();
         w.call("operator", "session.open", &p).unwrap();
         assert!(w.has_session("kid"));
+    }
+
+    /// A new session takes the place of the `create` that waits for a driver: the human is told.
+    #[test]
+    fn a_new_session_is_shown_with_the_create_that_it_ends() {
+        let mut w = World::new();
+        w.spawn("kid").unwrap();
+        let create = open_intent_of(&w, "create");
+        let p = json!({"swarm_id": SWARM, "operation_id": "o-1", "member_id": "kid",
+            "expected_session": null});
+        let shown = w.approve("session.open", &p).unwrap();
+        let line = format!(
+            "  open work:      create {create}, pending, attempt 0; it ends without being \
+             carried out\n"
+        );
+        assert!(shown.contains(&line), "{shown}");
+        w.call("operator", "session.open", &p).unwrap();
+        let open = w.h.service.store().open_intents(&w.h.swarm).unwrap();
+        assert!(open.is_empty(), "{open:?}");
     }
 
     const REFUSED: Result<Value, &str> = Err("approval_required");
@@ -374,6 +409,120 @@ mod tests {
         let shown = w.approve("intent.resolve", &second).unwrap();
         assert!(shown.contains("uncertain, attempt 2"), "{shown}");
         w.call("operator", "intent.resolve", &second).unwrap();
+    }
+
+    /// SPEC §15.8: `abandon` takes every open intent. A driver that does its work between the
+    /// approval and the call, whatever comes of it, does not end the approval.
+    fn abandoned_however_far(kind: &str) {
+        for (outcome, may_have_run) in [
+            (
+                Some(json!({"kind": "refused", "retryable": true, "reason": "down"})),
+                false,
+            ),
+            (None, true),
+            (Some(json!({"kind": "uncertain"})), true),
+        ] {
+            let mut w = World::new();
+            let id = open_intent(&mut w, kind);
+            let p = json!({"intent_id": id, "action": "abandon", "operation_id": "a"});
+            let shown = w.approve("intent.resolve", &p).unwrap();
+            assert!(shown.contains("pending, attempt 0\n"), "{shown}");
+            assert!(shown.contains("none, no driver has acted on it"), "{shown}");
+            assert!(shown.contains("however far it got by then"), "{shown}");
+            w.work_on(&id, outcome.as_ref());
+            // Who reads it only now sees where the work may have left something.
+            let later = json!({"intent_id": id, "action": "abandon", "operation_id": "b"});
+            let shown = w.approve("intent.resolve", &later).unwrap();
+            let there = format!("effect domain:  {DRV} kind \"acme.chat\"\n");
+            assert_eq!(shown.contains(&there), may_have_run, "{shown}");
+            let done = w.call("operator", "intent.resolve", &p).unwrap();
+            assert_eq!(done["state"], "failed", "{outcome:?}");
+            assert_eq!(w.used_up("facts_changed"), 0);
+        }
+    }
+
+    /// An intent of `kind` that no driver has leased yet.
+    fn open_intent(w: &mut World, kind: &str) -> String {
+        let plan = json!([{"action": "create", "member_id": "bob", "replay_key": "rk-1",
+            "launch_digest": digest("11"), "prompt_digest": digest("22"),
+            "binding_kind": "acme.chat"}]);
+        let p = w.commit(&["lead", "bob"], plan);
+        w.approve("policy.commit", &p).unwrap();
+        w.call("operator", "policy.commit", &p).unwrap();
+        if kind == "archive" {
+            let create = open_intent_of(w, "create");
+            w.work_on(&create, None);
+            let p = json!({"swarm_id": SWARM, "member_id": "bob", "intent_id": create,
+                "binding": {"kind": "acme.chat", "handle": "bob"}, "operation_id": w.op()});
+            let bound = w.call("driver", "session.bind", &p).unwrap();
+            let plan = json!([{"action": "archive", "member_id": "bob", "replay_key": "rk-2",
+                "expected_session": bound["session"]}]);
+            let mut p = w.commit(&["lead"], plan);
+            p["expected_revision"] = json!(2);
+            w.approve("policy.commit", &p).unwrap();
+            w.call("operator", "policy.commit", &p).unwrap();
+        }
+        open_intent_of(w, kind)
+    }
+
+    fn open_intent_of(w: &World, kind: &str) -> String {
+        let open = w.h.service.store().open_intents(&w.h.swarm).unwrap();
+        let i = open.iter().find(|i| i.kind.as_str() == kind);
+        i.unwrap().intent_id.to_string()
+    }
+
+    #[test]
+    fn a_driver_at_work_does_not_keep_a_create_from_being_abandoned() {
+        abandoned_however_far("create");
+    }
+
+    #[test]
+    fn a_driver_at_work_does_not_keep_an_archive_from_being_abandoned() {
+        abandoned_however_far("archive");
+    }
+
+    /// An intent that is over by the time of the call is not failed after the fact: the call
+    /// says so, and the approval is used up.
+    #[test]
+    fn an_intent_that_ended_meanwhile_is_not_abandoned() {
+        let mut w = World::new();
+        let id = open_intent(&mut w, "archive");
+        let p = json!({"intent_id": id, "action": "abandon", "operation_id": "a"});
+        w.approve("intent.resolve", &p).unwrap();
+        w.work_on(&id, Some(&json!({"kind": "done"})));
+        let told = w.call("operator", "intent.resolve", &p);
+        assert_eq!(told, Err("intent_closed".to_owned()));
+        // Two for the commits that made the intent.
+        assert_eq!((w.used_up("consumed"), w.open_grants()), (3, 0));
+        let e = w.approve("intent.resolve", &p).unwrap_err();
+        assert!(e.contains("the intent is over: done"), "{e}");
+    }
+
+    /// A member that the policy adopts may be running, or start before the call. Its plan
+    /// cannot start a second agent for it (SPEC §14.8).
+    #[test]
+    fn no_plan_creates_a_session_for_an_adopted_member_that_has_one() {
+        for before in [true, false] {
+            let mut w = World::new();
+            w.spawn("kid").unwrap();
+            let open = json!({"swarm_id": SWARM, "operation_id": "s", "member_id": "kid",
+                "expected_session": null});
+            if before {
+                w.approve("session.open", &open).unwrap();
+                w.call("operator", "session.open", &open).unwrap();
+            }
+            let create = json!([{"action": "create", "member_id": "kid", "replay_key": "rk",
+                "launch_digest": digest("11"), "prompt_digest": digest("22"),
+                "binding_kind": "acme.chat"}]);
+            let p = w.commit(&["lead", "bob", "kid"], create);
+            w.approve("policy.commit", &p).unwrap();
+            if !before {
+                w.approve("session.open", &open).unwrap();
+                w.call("operator", "session.open", &open).unwrap();
+            }
+            let told = w.call("operator", "policy.commit", &p);
+            assert_eq!(told, Err("plan_invalid".to_owned()), "{before}");
+        }
     }
 
     const DELIVERY: &str = "dlv_0123456789ABCDEFGHJKMNPQRS";

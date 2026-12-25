@@ -13,6 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Map, Value, json};
 use swarm_kernel_core::authority::{AuthorityRecord, Placement, SwarmOrigin};
+use swarm_kernel_core::binding::intent_may_have_run;
 use swarm_kernel_core::credential::TTL_DEFAULT_MS;
 use swarm_kernel_core::delivery::DeliveryState;
 use swarm_kernel_core::ids::{MemberId, SwarmId, WindowId};
@@ -296,7 +297,7 @@ fn body<S: Store>(
         Params::SwarmRegister(p) => register_lines(store, p)?.into(),
         Params::PolicyCommit(p) => return commit_lines(service, *p, facts),
         Params::MemberApprove(p) => approve_lines(service, p)?.into(),
-        Params::IntentResolve(p) => intent_lines(store, p)?.into(),
+        Params::IntentResolve(p) => intent_lines(service, p)?.into(),
         Params::DeliveryResolve(p) => delivery_lines(store, p)?.into(),
         Params::PlacementChange(p) => placement_lines(store, *p)?.into(),
         Params::ShadowWindowOpen(p) => window_open_lines(store, p)?.into(),
@@ -824,21 +825,28 @@ fn commit_lines<S: Store>(
     for id in returning {
         let Some(seat) = seat(id) else { continue };
         let mail = open_mail(store, &swarm, id)?;
-        back.push(format!(
+        let mut text = format!(
             "{}\n      had this name before and keeps its history; open mail: {mail}",
             seat.line()
-        ));
+        );
+        // A removal on a `native` Swarm ends no session.
+        if let Some(kept) = kept_session(store, &swarm, id)? {
+            text = format!("{text}\n{kept}");
+        }
+        back.push(text);
     }
     let mut taken = Vec::new();
     let rights = service.rights_before(&swarm, adopted).map_err(unreadable)?;
-    if rights.len() != adopted.len() {
+    let below = service.staying_below(&swarm, &next, adopted);
+    let below = below.map_err(unreadable)?;
+    if rights.len() != adopted.len() || below.len() != adopted.len() {
         return Err(unreadable(()));
     }
-    for (a, before) in adopted.iter().zip(&rights) {
+    for ((a, before), below) in adopted.iter().zip(&rights).zip(&below) {
         let Some(seat) = seat(&a.member) else {
             continue;
         };
-        taken.push(adopted_text(store, &swarm, a, before, &seat)?);
+        taken.push(adopted_text(store, &swarm, a, before, &seat, below)?);
     }
     let known = |id: &MemberId| {
         committed.as_ref().is_some_and(|c| c.member(id).is_some())
@@ -999,10 +1007,8 @@ fn adopted_text<S: Store>(
     a: &Adopted,
     before: &RightsBefore,
     seat: &Seat<'_>,
+    below: &[MemberId],
 ) -> Result<String, String> {
-    let session = store
-        .current_session(swarm, &a.member)
-        .map_err(unreadable)?;
     let mut lines = vec![
         seat.line(),
         format!(
@@ -1016,22 +1022,35 @@ fn adopted_text<S: Store>(
             grants_text(before.grants.as_deref(), before.format)
         ),
     ];
-    match &session {
-        None => lines.push("      no session yet".to_owned()),
-        Some(s) => {
-            let live = store
-                .live_credentials(swarm, &s.session_id)
-                .map_err(unreadable)?;
-            let free = live.iter().filter(|c| c.ceiling.is_none()).count();
-            lines.push(format!(
-                "      keeps session {} and {} live credentials, {free} of them without a ceiling",
-                session_text(s),
-                live.len()
-            ));
-        }
-    }
+    let kept = kept_session(store, swarm, &a.member)?;
+    lines.push(kept.unwrap_or_else(|| "      no session yet".to_owned()));
     lines.push(format!("      {}", launch_of(store, swarm, a)?));
+    if !below.is_empty() {
+        lines.push(format!(
+            "      these stay below it, with no more than its rights: {}",
+            list(below.iter().map(|m| quoted(m.as_str())))
+        ));
+    }
     Ok(lines.join("\n"))
+}
+
+/// The session that a member of the new policy has already, and what can act in it.
+fn kept_session<S: Store>(
+    store: &S,
+    swarm: &SwarmId,
+    member: &MemberId,
+) -> Result<Option<String>, String> {
+    let Some(s) = store.current_session(swarm, member).map_err(unreadable)? else {
+        return Ok(None);
+    };
+    let live = store.live_credentials(swarm, &s.session_id);
+    let live = live.map_err(unreadable)?;
+    let free = live.iter().filter(|c| c.ceiling.is_none()).count();
+    Ok(Some(format!(
+        "      keeps session {} and {} live credentials, {free} of them without a ceiling",
+        session_text(&s),
+        live.len()
+    )))
 }
 
 /// The launch that the member runs with, or the one that waits for its first session.
@@ -1155,7 +1174,8 @@ fn duplicate_text(accept: Option<bool>) -> String {
     }
 }
 
-fn intent_lines<S: Store>(store: &S, p: IntentResolveParams) -> Result<Lines, String> {
+fn intent_lines<S: Store>(service: &Service<S>, p: IntentResolveParams) -> Result<Lines, String> {
+    let store = service.store();
     let IntentResolveParams {
         intent_id,
         action,
@@ -1167,6 +1187,7 @@ fn intent_lines<S: Store>(store: &S, p: IntentResolveParams) -> Result<Lines, St
         .map_err(unreadable)?
         .ok_or("the request names an intent that this kernel does not have")?;
     let record = authority_of(store, &i.swarm)?;
+    let abandon = action == lifecycle::ResolveAction::Abandon;
     let (action, effect) = match action {
         lifecycle::ResolveAction::Abandon if i.state.is_terminal() => {
             return Err(format!("the intent is over: {}", i.state));
@@ -1179,7 +1200,9 @@ fn intent_lines<S: Store>(store: &S, p: IntentResolveParams) -> Result<Lines, St
         }
         lifecycle::ResolveAction::Abandon => (
             "abandon",
-            "The intent ends as failed. What it may have started or left running stays.",
+            // Its state is not bound: a driver may go on with it until the call (SPEC §12.4).
+            "The intent ends as failed, however far it got by then: a driver may still carry it \
+             out until the call. What it started or left running stays.",
         ),
         lifecycle::ResolveAction::Retry => (
             "retry",
@@ -1197,6 +1220,17 @@ fn intent_lines<S: Store>(store: &S, p: IntentResolveParams) -> Result<Lines, St
         field(
             "state",
             progress(i.state.as_str(), i.outcome_unknown, i.lease_epoch),
+        ),
+        field("binding kind", quoted(&i.binding_kind.to_string())),
+        field(
+            "effect domain",
+            match &i.pin {
+                _ if !intent_may_have_run(i.state, i.outcome_unknown) => {
+                    "none, no driver has acted on it".to_owned()
+                }
+                Some(d) => format!("{} kind {}", d.principal, quoted(&d.kind.to_string())),
+                None => "not known".to_owned(),
+            },
         ),
     ];
     if let Some(s) = &i.expected_session {
@@ -1226,6 +1260,14 @@ fn intent_lines<S: Store>(store: &S, p: IntentResolveParams) -> Result<Lines, St
     lines.push(field("action", action));
     lines.push(field("duplicate", duplicate_text(accept_duplicate)));
     lines.push(format!("  {effect}"));
+    if abandon {
+        let waiting = service.ends_with(&i).map_err(unreadable)?;
+        let waiting = waiting.iter().map(|w| {
+            let member = w.member.as_ref().map(|m| quoted(m.as_str()));
+            format!("    {} for member {}", w.kind, or_none(member))
+        });
+        lines.extend(counted("ends with it", waiting.collect()));
+    }
     Ok(lines)
 }
 
@@ -1617,6 +1659,24 @@ fn open_lines<S: Store>(service: &Service<S>, p: SessionOpenParams) -> Result<Li
         field("session", "a new pull-only session"),
         field("replaces", or_nobody(current.as_ref())),
     ]);
+    // What would have given the member a session ends with the call, unless a driver may have
+    // begun with it: that is for the operator to settle first (SPEC §15.4).
+    let open = store.open_intents(&swarm).map_err(unreadable)?;
+    for i in open
+        .iter()
+        .filter(|i| i.member.as_ref() == Some(&member) && i.kind.completes_by_bind())
+    {
+        let then = if intent_may_have_run(i.state, i.outcome_unknown) {
+            "the call is refused until it is settled"
+        } else {
+            "it ends without being carried out"
+        };
+        let state = progress(i.state.as_str(), i.outcome_unknown, i.lease_epoch);
+        lines.push(field(
+            "open work",
+            format!("{} {}, {state}; {then}", i.kind, i.intent_id),
+        ));
+    }
     match credential {
         Some(OpenCredential { ceiling, ttl_ms }) => {
             lines.extend(credential_lines(ceiling.as_deref(), ttl_ms)?);

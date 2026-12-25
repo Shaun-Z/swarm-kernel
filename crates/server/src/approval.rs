@@ -19,6 +19,7 @@ use swarm_kernel_core::lineage::{LineageMember, ProposalState};
 use swarm_kernel_core::policy::{Grant, Policy, PolicyFormat};
 use swarm_kernel_core::traits::UsedId;
 use swarm_kernel_proto::envelope::{Method, Params};
+use swarm_kernel_proto::lifecycle::ResolveAction;
 
 use crate::methods::lifecycle::{below_removed, refuses_proposals};
 use crate::service::{Service, Store};
@@ -65,7 +66,7 @@ pub enum Facts {
         /// Used IDs without a live generation: the policy brings these members back.
         returning: Vec<MemberId>,
     },
-    /// `intent.resolve` and `delivery.resolve`: what happened so far, and in which attempt.
+    /// `retry` of an intent and `delivery.resolve`: what happened so far, and in which attempt.
     /// Another approval may start a new one, which can end in the same state.
     Progress {
         state: &'static str,
@@ -122,10 +123,16 @@ impl<S: Store> Service<S> {
                 Some(self.members_with_a_past(&swarm, &next)?)
             }
             Params::IntentResolve(p) => {
-                self.store.intent(&p.intent_id.0)?.map(|i| Facts::Progress {
-                    state: i.state.as_str(),
-                    outcome_unknown: i.outcome_unknown,
-                    lease_epoch: i.lease_epoch,
+                self.store.intent(&p.intent_id.0)?.map(|i| match p.action {
+                    // It ends the intent however far that got (SPEC §15.8). A driver that
+                    // tries again and again changes its progress all the time, and must not
+                    // keep the operator from ending it.
+                    ResolveAction::Abandon => Facts::None,
+                    ResolveAction::Retry => Facts::Progress {
+                        state: i.state.as_str(),
+                        outcome_unknown: i.outcome_unknown,
+                        lease_epoch: i.lease_epoch,
+                    },
                 })
             }
             Params::DeliveryResolve(p) => self
@@ -178,6 +185,30 @@ impl<S: Store> Service<S> {
                     && (all || ended.iter().any(|m| m.member_id == p.parent))
             });
         Ok(closed.count())
+    }
+
+    /// The live generated members that stay below each of `adopted`, by ID, for the summary of
+    /// `operator approve`. One that `next` adopts too is not named, nor what is below it: it
+    /// has its own entry.
+    pub fn staying_below(
+        &self,
+        swarm: &SwarmId,
+        next: &Policy,
+        adopted: &[Adopted],
+    ) -> Result<Vec<Vec<MemberId>>, KernelError> {
+        let policy = match self.committed_policy(swarm)? {
+            Some(policy) if !adopted.is_empty() => Arc::new(policy),
+            _ => return Ok(vec![Vec::new(); adopted.len()]),
+        };
+        let members = self.members_under(swarm, policy)?;
+        let effective = members.effective();
+        let below = |a: &Adopted| {
+            let stay = effective.descendants_not_through(&a.member, |id| next.member(id).is_some());
+            let mut stay: Vec<MemberId> = stay.into_iter().collect();
+            stay.sort();
+            stay
+        };
+        Ok(adopted.iter().map(below).collect())
     }
 
     /// The rights of each of `adopted` under the committed policy, for the summary of

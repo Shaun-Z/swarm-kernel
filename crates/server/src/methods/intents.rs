@@ -313,7 +313,7 @@ impl<S: Store> Service<S> {
     }
 
     fn cascade_dependencies(&self, write: &mut LifecycleWrite) -> Result<(), KernelError> {
-        let mut ended: BTreeSet<IntentId> = write
+        let ended: BTreeSet<IntentId> = write
             .intents
             .iter()
             .filter(|u| matches!(u.intent.state, IntentState::Failed | IntentState::Cancelled))
@@ -325,40 +325,33 @@ impl<S: Store> Service<S> {
         // Only pending intents are cancelled: the open ones are enough (P3-10b3).
         let stored = self.store.open_intents(&write.swarm)?;
         let now = write.at;
-        // Bounded: every pass cancels at least one stored `pending` intent or ends,
-        // so there are at most as many passes as open intents in the Swarm (1,024
-        // capped, plus cap-exempt termination intents; a plan adds at most 512 + 2).
-        loop {
-            let touched: BTreeSet<IntentId> =
-                write.intents.iter().map(|u| u.intent.intent_id).collect();
-            let next: Vec<&Intent> = stored
-                .iter()
-                .filter(|i| {
-                    i.state == IntentState::Pending
-                        && !touched.contains(&i.intent_id)
-                        && i.depends_on.iter().any(|d| ended.contains(d))
-                })
-                .collect();
-            if next.is_empty() {
-                return Ok(());
-            }
-            for i in next {
-                ended.insert(i.intent_id);
-                write.audit.push(audit(
-                    "intent.dependency_failed",
-                    format!("intent {} kind {}", i.intent_id, i.kind),
-                ));
-                write.intents.push(upsert(
-                    settle(
-                        i,
-                        IntentState::Cancelled,
-                        Some(SettlementReason::DependencyFailed),
-                        now,
-                    ),
+        let touched: BTreeSet<IntentId> =
+            write.intents.iter().map(|u| u.intent.intent_id).collect();
+        for i in waiting_for(&stored, ended, &touched) {
+            write.audit.push(audit(
+                "intent.dependency_failed",
+                format!("intent {} kind {}", i.intent_id, i.kind),
+            ));
+            write.intents.push(upsert(
+                settle(
                     i,
-                ));
-            }
+                    IntentState::Cancelled,
+                    Some(SettlementReason::DependencyFailed),
+                    now,
+                ),
+                i,
+            ));
         }
+        Ok(())
+    }
+
+    /// The intents that end with `intent` when it is abandoned now, for the summary of
+    /// `operator approve`.
+    pub fn ends_with(&self, intent: &Intent) -> Result<Vec<Intent>, KernelError> {
+        let stored = self.store.open_intents(&intent.swarm)?;
+        let ended = BTreeSet::from([intent.intent_id]);
+        let waiting = waiting_for(&stored, ended.clone(), &ended);
+        Ok(waiting.into_iter().cloned().collect())
     }
 
     /// A new `pending` intent at `seq`; `create` intents of admitted lineage members
@@ -1443,15 +1436,15 @@ impl<S: Store> Service<S> {
         }
         // 2. Each entry against the current sessions and the new policy.
         let current_policy = members.map(|m| m.policy.clone());
-        // Only current policy members' sessions are consulted (both uses below), so
-        // only theirs are read, one point read each (P3-10b3).
-        let sessions: BTreeMap<MemberId, SessionRecord> = match &current_policy {
-            Some(c) => {
-                let ids: Vec<MemberId> = c.members().map(|m| m.id.clone()).collect();
-                self.current_sessions_of(&swarm, &ids)?
-            }
-            None => BTreeMap::new(),
-        };
+        // One point read for each member of the current policy and of the plan (P3-10b3).
+        // The plan can name a member that this policy adopts, and it may be running.
+        let ids: BTreeSet<&MemberId> = current_policy
+            .iter()
+            .flat_map(|c| c.members())
+            .map(|m| &m.id)
+            .chain(planned.iter().copied())
+            .collect();
+        let sessions: BTreeMap<MemberId, SessionRecord> = self.current_sessions_of(&swarm, ids)?;
         let in_current = |id: &MemberId| {
             current_policy
                 .as_ref()
@@ -1465,7 +1458,7 @@ impl<S: Store> Service<S> {
             // replaces it (SPEC §15.4).
             let pull_only = session.is_some_and(|s| s.owner.driver().is_none());
             let ok = match e.action {
-                PlanAction::Create => kept && session.is_none(),
+                PlanAction::Create => kept && !sessions.contains_key(id),
                 PlanAction::Reset => {
                     kept && !(pull_only && e.binding_kind.is_none())
                         && session.is_some_and(|s| {
@@ -1742,6 +1735,35 @@ impl<S: Store> Service<S> {
             ));
         }
         Ok(())
+    }
+}
+
+/// The `pending` intents of `stored` that wait for one of `ended`, directly or through
+/// another one, without those that the same write settles already (`touched`).
+fn waiting_for<'a>(
+    stored: &'a [Intent],
+    mut ended: BTreeSet<IntentId>,
+    touched: &BTreeSet<IntentId>,
+) -> Vec<&'a Intent> {
+    let mut found = Vec::new();
+    // Bounded: every pass finds at least one stored `pending` intent or is the last, so
+    // there are at most as many passes as open intents in the Swarm (1,024 capped, plus
+    // cap-exempt termination intents; a plan adds at most 512 + 2).
+    loop {
+        let next: Vec<&Intent> = stored
+            .iter()
+            .filter(|i| {
+                i.state == IntentState::Pending
+                    && !touched.contains(&i.intent_id)
+                    && !ended.contains(&i.intent_id)
+                    && i.depends_on.iter().any(|d| ended.contains(d))
+            })
+            .collect();
+        if next.is_empty() {
+            return found;
+        }
+        ended.extend(next.iter().map(|i| i.intent_id));
+        found.extend(next);
     }
 }
 

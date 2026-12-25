@@ -1547,7 +1547,7 @@ mod tests {
             Path::new("/receipt"),
             300_000,
             kernel,
-            os::now(),
+            &os::now,
             &mut |_, _| Ok(()),
         )
         .unwrap();
