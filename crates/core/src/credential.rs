@@ -200,6 +200,10 @@ pub struct Leaked {
     /// Every generated member of others whose `create` ended. Never cut: each needs a new
     /// spawn under another ID.
     pub spawn_again: Vec<(SwarmId, MemberId)>,
+    /// Every live generated member below one that has ended: the kernel ends it with its next
+    /// timer pass or start, whoever asked for it, unless the one above it comes back before.
+    /// Never cut.
+    pub ends_with_parent: Vec<(SwarmId, MemberId)>,
     /// The open `archive`s that the driver will be offered, for each Swarm.
     pub open_archives: Vec<(Option<SwarmId>, u64)>,
     /// Every `kernel` Swarm whose current placement the driver reported, or nobody can say

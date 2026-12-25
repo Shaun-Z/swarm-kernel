@@ -11,10 +11,11 @@ use swarm_kernel_core::ids::{MemberId, OperatorId, SwarmId};
 use swarm_kernel_core::leaked::Origin;
 use swarm_kernel_core::operator::{Acceptance, OperatorStore, SeenSession};
 use swarm_kernel_core::traits::{ControlStore, PrincipalRef, StoreError, WallMs};
-use swarm_kernel_server::Service;
+use swarm_kernel_server::{Forms, Service};
 use swarm_kernel_store::{ShownSession, SqliteStore};
 
 use crate::operator::{self, Secret, live_operator};
+use crate::os::OsRandom;
 use crate::summary::{fitted, quoted, shown};
 use crate::terminal::Terminal;
 
@@ -75,7 +76,7 @@ fn entry(s: &ShownSession, origins: &Origins) -> Value {
         let generated = json!({"parent_member_id": o.parent.as_ref().map(MemberId::as_str),
             "asked_by": o.asked_by.as_ref().map(texts),
             "imported": o.asked_by.as_ref().is_some_and(BTreeSet::is_empty),
-            "new_agent": o.new_agent});
+            "new_agent": o.new_agent, "ends_with_parent": o.ends_with_parent});
         out.insert("generated".to_owned(), generated);
     }
     if !s.sound {
@@ -101,7 +102,9 @@ pub fn list(store: &SqliteStore, swarm: &SwarmId) -> Result<Value, String> {
         return Err(format!("not_found: this ledger has no Swarm {swarm}"));
     }
     let rows = store.show_sessions(swarm).map_err(|e| unreadable(&e))?;
-    let origins = store.show_origins(swarm).map_err(|e| unreadable(&e))?;
+    let origins = store
+        .show_origins(swarm, &Forms(&OsRandom))
+        .map_err(|e| unreadable(&e))?;
     let entries: Vec<Value> = rows.iter().map(|s| entry(s, &origins)).collect();
     Ok(json!({ "sessions": entries }))
 }
@@ -137,12 +140,29 @@ fn names<'a>(members: impl IntoIterator<Item = &'a MemberId>) -> String {
     names.join(", ")
 }
 
-/// The sessions that `which` names. Each named one has to be there.
-fn chosen(rows: &[ShownSession], swarm: &SwarmId, which: &Which) -> Result<Vec<Offered>, String> {
+/// The sessions that `which` names. Each named one has to be there. One whose member the
+/// kernel is about to end is not accepted.
+fn chosen(
+    rows: &[ShownSession],
+    origins: &Origins,
+    swarm: &SwarmId,
+    which: &Which,
+) -> Result<Vec<Offered>, String> {
+    let ends = |m: &MemberId| origins.get(m).is_some_and(|o| o.ends_with_parent);
     let mut all: Vec<Offered> = rows.iter().filter_map(offered).collect();
     let Which::Members(members) = which else {
+        all.retain(|o| !ends(&o.seen.member));
         return Ok(all);
     };
+    let ending: Vec<&MemberId> = members.iter().filter(|m| ends(m)).collect();
+    if !ending.is_empty() {
+        return Err(format!(
+            "a member above it has ended: {}. None is accepted. The kernel ends such a member \
+             with its next timer pass or start. To keep one, bring the member above it back \
+             first, with a create in the plan of a policy.commit",
+            names(ending)
+        ));
+    }
     let there: BTreeSet<&MemberId> = all.iter().map(|o| &o.seen.member).collect();
     let missing: Vec<&MemberId> = members.iter().filter(|m| !there.contains(m)).collect();
     if !missing.is_empty() {
@@ -254,11 +274,11 @@ pub fn accept<T: Terminal>(
         .store()
         .show_sessions(swarm)
         .map_err(|e| unreadable(&e))?;
-    let sessions = chosen(&rows, swarm, which)?;
     let origins = service
         .store()
-        .show_origins(swarm)
+        .show_origins(swarm, &Forms(&OsRandom))
         .map_err(|e| unreadable(&e))?;
+    let sessions = chosen(&rows, &origins, swarm, which)?;
     let mut accepted = Vec::new();
     let mut left = rows.iter().filter(|s| s.suspended != Some(None)).count() as u64;
     if !sessions.is_empty() {

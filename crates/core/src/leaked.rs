@@ -348,9 +348,12 @@ pub fn plan<K: Clone>(
         last_seq: found.last_seq.clone(),
         suspended: BTreeSet::new(),
     };
-    let without_session = p.sessions(out);
+    let ended = p.unstarted();
+    let left = left_behind(found, &ended);
+    let without_session = p.sessions(&left, out);
+    out.ends_with_parent = left.into_iter().collect();
     p.messages(&without_session, out);
-    let ended = p.members(out);
+    p.members(&ended, out);
     p.proposals();
     p.work(&ended, out)?;
     p.spawned(&ended, out);
@@ -380,6 +383,49 @@ fn unbound<K>(m: &MemberRow<K>) -> bool {
     }
 }
 
+/// The live generated members of the `kernel` Swarms that stand below one that has ended, or
+/// that is in `ended`, directly or not. The kernel ends them with its next timer pass or start
+/// (SPEC §14.3), and this is the rule by which it finds them. One that the policy names is no
+/// generated member, and those below it stay.
+fn left_behind<K>(found: &Found<K>, ended: &BTreeSet<usize>) -> BTreeSet<(SwarmId, MemberId)> {
+    let named = |swarm: &SwarmId, member: &MemberId| {
+        let policy = found.policies.get(swarm);
+        policy.is_some_and(|p| p.contains(member))
+    };
+    let mut gone: BTreeSet<(SwarmId, &MemberId)> = BTreeSet::new();
+    let mut live: BTreeMap<(SwarmId, &MemberId), &MemberRow<K>> = BTreeMap::new();
+    for (at, m) in found.members.iter().enumerate() {
+        let Some((swarm, member)) = m.swarm.zip(m.member.as_ref()) else {
+            continue;
+        };
+        let native = found.authority.get(&swarm) == Some(&Authority::Native);
+        if native || named(&swarm, member) {
+            continue;
+        }
+        if m.live() && !ended.contains(&at) {
+            live.insert((swarm, member), m);
+        } else {
+            gone.insert((swarm, member));
+        }
+    }
+    // An earlier generation of a live one.
+    gone.retain(|of| !live.contains_key(of));
+    let mut out = BTreeSet::new();
+    // Every pass goes one level down or is the last.
+    loop {
+        let known = gone.len();
+        for (of, m) in &live {
+            let parent = m.parent.as_ref();
+            if parent.is_some_and(|p| gone.contains(&(of.0, p))) && gone.insert(*of) {
+                out.insert((of.0, of.1.clone()));
+            }
+        }
+        if gone.len() == known {
+            return out;
+        }
+    }
+}
+
 /// A live generated member as a human sees it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Origin {
@@ -389,11 +435,14 @@ pub struct Origin {
     pub asked_by: AskedBy,
     /// An operator has started a new agent for it since.
     pub new_agent: bool,
+    /// One above it has ended, so the kernel is about to end it too.
+    pub ends_with_parent: bool,
 }
 
 /// Where each live generated member of `swarm` comes from. A human reads this before a member
 /// may act again, so it tells also what [`plan`] no longer counts.
 pub fn origins<K>(found: &Found<K>, swarm: &SwarmId) -> BTreeMap<MemberId, Origin> {
+    let left = left_behind(found, &BTreeSet::new());
     let live = |m: &&MemberRow<K>| m.live() && m.swarm == Some(*swarm);
     let origin = |m: &MemberRow<K>| {
         let member = m.member.clone()?;
@@ -402,6 +451,7 @@ pub fn origins<K>(found: &Found<K>, swarm: &SwarmId) -> BTreeMap<MemberId, Origi
             parent: m.parent.clone(),
             asked_by: used.and_then(|u| u.asked_by.clone()),
             new_agent: used.is_some_and(|u| u.restored.is_some()),
+            ends_with_parent: left.contains(&(*swarm, member.clone())),
         };
         Some((member, origin))
     };
@@ -503,12 +553,20 @@ impl<K: Clone> Planner<'_, K> {
 
     /// Suspends the current sessions of the driver, or ends them where it can bind again by
     /// itself. Returns the members that have none now.
-    /// Those of its generated members at other drivers are suspended too.
-    fn sessions(&mut self, out: &mut Leaked) -> BTreeSet<(SwarmId, MemberId)> {
+    /// Those of its generated members at other drivers are suspended too, and those of `left`:
+    /// nobody of them acts until the kernel ends it, or a human accepts it because the one
+    /// above it is back.
+    fn sessions(
+        &mut self,
+        left: &BTreeSet<(SwarmId, MemberId)>,
+        out: &mut Leaked,
+    ) -> BTreeSet<(SwarmId, MemberId)> {
         let mut without = BTreeSet::new();
         let found = self.found;
         for s in found.sessions.iter().filter(|s| s.current) {
+            let of = s.swarm.zip(s.member.clone());
             if self.whose.others_session(s.owner)
+                && !of.is_some_and(|of| left.contains(&of))
                 && !self.theirs(s.swarm, s.member.as_ref(), Sent::Now)
             {
                 continue;
@@ -633,16 +691,20 @@ impl<K: Clone> Planner<'_, K> {
         out.mail_of = mail_of.into_iter().take(LEAKED_LISTED).collect();
     }
 
-    /// Ends the generations without a session that count as the driver's. Returns their
-    /// rows, by position.
-    fn members(&mut self, out: &mut Leaked) -> BTreeSet<usize> {
-        let mut ended = BTreeSet::new();
+    /// The generations without a session that count as the driver's, by position.
+    fn unstarted(&self) -> BTreeSet<usize> {
+        let rows = self.found.members.iter().enumerate();
+        rows.filter(|(_, m)| {
+            m.live() && unbound(m) && self.theirs(m.swarm, m.member.as_ref(), Sent::Now)
+        })
+        .map(|(at, _)| at)
+        .collect()
+    }
+
+    /// Ends the generations that `ended` names.
+    fn members(&mut self, ended: &BTreeSet<usize>, out: &mut Leaked) {
         let found = self.found;
-        for (at, m) in found.members.iter().enumerate() {
-            if !m.live() || !unbound(m) || !self.theirs(m.swarm, m.member.as_ref(), Sent::Now) {
-                continue;
-            }
-            ended.insert(at);
+        for m in ended.iter().filter_map(|at| found.members.get(*at)) {
             let reason = TerminationReason::Removed;
             let text = format!(
                 "member {} generation {} reason {reason} by kernel deliveries from_queued 0 \
@@ -661,7 +723,6 @@ impl<K: Clone> Planner<'_, K> {
             }
         }
         out.adopted_ended.sort();
-        ended
     }
 
     fn proposals(&mut self) {

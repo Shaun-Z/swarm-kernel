@@ -310,26 +310,7 @@ fn found(
     forms: &dyn StoredForms,
 ) -> Result<Found<i64>, StoreError> {
     let mut out = principals(stored);
-    each(
-        tx,
-        "SELECT swarm_id, authority FROM swarm_authority NOT INDEXED",
-        |r| {
-            let authority = r.get::<_, String>(1).ok();
-            let authority = authority.and_then(|a| Authority::parse(&a));
-            out.authority.extend(read(r, 0).zip(authority));
-            Ok(())
-        },
-    )?;
-    each(
-        tx,
-        "SELECT swarm_id, policy FROM policies NOT INDEXED",
-        |r| {
-            let policy = r.get::<_, Vec<u8>>(1).ok();
-            let members = policy.and_then(|p| forms.policy_members(&p));
-            out.policies.extend(read(r, 0).zip(members));
-            Ok(())
-        },
-    )?;
+    swarms(tx, forms, &mut out)?;
     sessions(tx, &mut out)?;
     each(
         tx,
@@ -351,6 +332,34 @@ fn found(
     intents(tx, &mut out)?;
     members(tx, &mut out)?;
     Ok(out)
+}
+
+/// Who decides in each Swarm, and whom its policy names.
+fn swarms(
+    tx: &Connection,
+    forms: &dyn StoredForms,
+    out: &mut Found<i64>,
+) -> Result<(), StoreError> {
+    each(
+        tx,
+        "SELECT swarm_id, authority FROM swarm_authority NOT INDEXED",
+        |r| {
+            let authority = r.get::<_, String>(1).ok();
+            let authority = authority.and_then(|a| Authority::parse(&a));
+            out.authority.extend(read(r, 0).zip(authority));
+            Ok(())
+        },
+    )?;
+    each(
+        tx,
+        "SELECT swarm_id, policy FROM policies NOT INDEXED",
+        |r| {
+            let policy = r.get::<_, Vec<u8>>(1).ok();
+            let members = policy.and_then(|p| forms.policy_members(&p));
+            out.policies.extend(read(r, 0).zip(members));
+            Ok(())
+        },
+    )
 }
 
 fn sessions(tx: &Connection, out: &mut Found<i64>) -> Result<(), StoreError> {
@@ -803,9 +812,14 @@ pub struct Shown {
 
 impl SqliteStore {
     /// Where each live generated member of `swarm` comes from (`session list`, SPEC §12.3).
-    pub fn show_origins(&self, swarm: &SwarmId) -> Result<BTreeMap<MemberId, Origin>, StoreError> {
+    pub fn show_origins(
+        &self,
+        swarm: &SwarmId,
+        forms: &dyn StoredForms,
+    ) -> Result<BTreeMap<MemberId, Origin>, StoreError> {
         self.read(Of::Nobody("lineage member"), |c| {
             let mut found = principals(&stored_ids(c)?);
+            swarms(c, forms, &mut found)?;
             members(c, &mut found)?;
             Ok(leaked::origins(&found, swarm))
         })

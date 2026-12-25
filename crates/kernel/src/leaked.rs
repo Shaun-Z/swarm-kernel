@@ -86,6 +86,9 @@ pub fn fields(id: &PrincipalRef, done: &Leaked) -> Map<String, Value> {
         let again = done.spawn_again.iter();
         let again: Vec<_> = again.map(|(s, m)| member(Some(s), Some(m))).collect();
         out.insert("spawn_again".into(), json!(again));
+        let ends = done.ends_with_parent.iter();
+        let ends: Vec<_> = ends.map(|(s, m)| member(Some(s), Some(m))).collect();
+        out.insert("ends_with_parent".into(), json!(ends));
         let archives = done.open_archives.iter();
         let archives: Vec<_> = archives
             .map(|(s, n)| json!({"swarm_id": s.map(|s| s.to_string()), "count": n}))
@@ -221,6 +224,17 @@ fn for_driver(done: &Leaked, out: &mut Vec<String>) {
              generated members again), {} generated member(s) without a session, {} pending \
              proposal(s).",
             t.work_ended, t.members_terminated, t.proposals_rejected
+        ));
+    }
+    if !done.ends_with_parent.is_empty() {
+        out.push(format!(
+            "{} generated member(s) stand below one that has ended (\"ends_with_parent\"), also \
+             some that others asked for. Their sessions are suspended. The kernel ends these \
+             members, with their messages and sessions: a running one with its next timer pass, \
+             else at its next start, and in a damaged Swarm after the repair. Their sessions \
+             cannot be accepted. One stays only when the member above it is back before that, \
+             with a create in the plan of a policy.commit.",
+            done.ends_with_parent.len()
         ));
     }
     let archives = done.open_archives.iter();

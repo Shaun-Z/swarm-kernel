@@ -11,7 +11,9 @@ mod tests {
     use swarm_kernel_core::lineage::{IntentKind, IntentState, LineageState};
     use swarm_kernel_core::operator::{Acceptance, SeenSession};
     use swarm_kernel_core::traits::{DamageStore as _, WallMs};
+    use swarm_kernel_proto::ext_paseo::switch::manifest_digest;
     use swarm_kernel_proto::handshake::Version;
+    use swarm_kernel_proto::wire::PolicyWire;
     use swarm_kernel_server::caller::{Caller, ConnectionId};
     use swarm_kernel_store::SqliteStore;
     use swarm_kernel_testkit::backend::FixtureStore;
@@ -26,6 +28,7 @@ mod tests {
     const BOB: &str = "sess_2123456789ABCDEFGHJKMNPQRS";
     const CAROL: &str = "sess_3123456789ABCDEFGHJKMNPQRS";
     const NOW: u64 = 1_700_000_000_000;
+    const DRAIN: u64 = 60_000;
 
     macro_rules! both {
         ($($name:ident => $run:ident;)*) => {$(
@@ -61,6 +64,9 @@ mod tests {
         a_request_of_the_earlier_agent_stays_the_drivers => old_request;
         a_member_that_the_rotation_ended_is_free_after_its_new_create => after_the_advice;
         what_nobody_can_say_of_a_member_nobody_can_say_below_it => unknown;
+        whoever_stands_below_a_member_that_the_rotation_ended_ends_too => left_below;
+        whoever_gets_its_parent_back_in_time_stays => back_in_time;
+        whoever_the_policy_names_stays_with_those_below => adopted_below;
     }
 
     struct World<S: FixtureStore> {
@@ -324,11 +330,139 @@ mod tests {
         }
 
         fn commit(&mut self, more: &[&str], plan: &Value) {
+            self.commit_policy(&Self::policy(more), Some(plan));
+        }
+
+        fn commit_policy(&mut self, policy: &Value, plan: Option<&Value>) {
             let now = self.done("operator", "policy.get", &json!({"swarm_id": SWARM}));
-            let p = json!({"swarm_id": SWARM, "expected_revision": now["revision"],
-                "digest": digest("dd"), "policy": Self::policy(more), "plan": plan,
+            let mut p = json!({"swarm_id": SWARM, "expected_revision": now["revision"],
+                "digest": digest("dd"), "policy": policy,
                 "operation_id": self.op()});
+            if let Some(plan) = plan {
+                p["plan"] = plan.clone();
+            }
             self.gated("policy.commit", &p);
+        }
+
+        /// The Swarm goes to the native host and comes back with `up` below lead, `down` below
+        /// it and `sub` below that. Only `up` has no session. A asked for `up`, and B for
+        /// `sub`. `down` counts as A's when it stood below `up` before; otherwise it stood below
+        /// bob, and only the host moved it.
+        fn imported(counts: bool) -> Self {
+            let mut w = Self::new();
+            let up = w.member("a", LEAD, "up", "b");
+            let down = w.member("b", if counts { &up } else { BOB }, "down", "b");
+            w.member("b", &down, "sub", "b");
+            let p = json!({"swarm_id": SWARM, "operation_id": w.op(), "to": "native",
+                "native_mode": "off", "drain_timeout_ms": DRAIN, "host": host()});
+            w.switch(p, &json!({}));
+            let mut with = Self::policy(&[]);
+            for (name, parent) in [("up", "lead"), ("down", "up"), ("sub", "down")] {
+                with["members"]
+                    .as_array_mut()
+                    .expect("members")
+                    .push(json!({"member_id": name,
+                    "role_id": "w", "provider": "codex", "parent_member_id": parent}));
+            }
+            w.commit_policy(&with, None);
+            let after: PolicyWire = serde_json::from_value(Self::policy(&[])).expect("policy");
+            let none: [(&str, _); 0] = [];
+            let p = json!({"swarm_id": SWARM, "operation_id": w.op(), "to": "kernel",
+                "drain_timeout_ms": DRAIN, "host": host(),
+                "manifest_digest": manifest_digest(none).expect("digest").as_str(),
+                "manifest_count": 0, "import": ["down", "sub", "up"],
+                "placement": {"project_ref": "proj-1", "workspace_ref": "ws-1"},
+                "parentless_generated": [], "confirmed_differences": [],
+                "resulting_policy_digest": after.digest().expect("digest").as_str(),
+                "drivers": [DRV_A, DRV_B], "last_native_seq": 0});
+            let bound = |(m, d): (&str, &str)| {
+                json!({"member_id": m, "driver_id": d,
+                    "binding": {"kind": "paseo", "agent_id": format!("back-{m}")}})
+            };
+            let all = [
+                ("lead", DRV_A),
+                ("bob", DRV_B),
+                ("down", DRV_B),
+                ("sub", DRV_B),
+            ];
+            w.switch(p, &json!({"bindings": all.map(bound)}));
+            for who in ["a", "b"] {
+                w.attach(who);
+            }
+            w
+        }
+
+        fn switch(&mut self, mut begin: Value, commit: &Value) {
+            let ask = json!({"swarm_id": SWARM});
+            let mode = self.done("operator", "paseo.swarm.mode.get", &ask);
+            let record = &mode["record"];
+            for (name, value) in [
+                ("mode_revision", &record["mode_revision"]),
+                ("policy_revision", &mode["policy_revision"]),
+                ("lineage_revision", &mode["lineage_revision"]),
+                ("placement_revision", &record["placement_revision"]),
+                ("driver_epoch", &record["driver_epoch"]),
+            ] {
+                if begin["to"] == "kernel" || matches!(name, "mode_revision" | "policy_revision") {
+                    begin[format!("expected_{name}")] = value.clone();
+                }
+            }
+            let begun = self.gated("paseo.swarm.mode.begin", &begin);
+            self.h.clock.advance(DRAIN + 1);
+            self.h.tick().expect("tick");
+            let mut p = commit.clone();
+            p["operation_id"] = json!(self.op());
+            p["transition_id"] = begun["transition_id"].clone();
+            let done = self.done("operator", "paseo.swarm.mode.commit", &p);
+            if begin["to"] == "native" {
+                let last = self.done("operator", "paseo.swarm.mode.get", &ask);
+                let p = json!({"swarm_id": SWARM, "consumer_operation_id": self.op(),
+                    "handback_id": last["last_handback"]["handback_id"],
+                    "handback_digest": done["handback_digest"]});
+                self.done("operator", "paseo.swarm.handback.consume", &p);
+            }
+        }
+
+        /// The current session of `member`, as a request names it.
+        fn now(&self, member: &str) -> Value {
+            let store = self.h.service.store();
+            let s = store
+                .current_session(&swarm(), &name(member))
+                .expect("read");
+            let s = s.expect("session");
+            json!({"session_id": s.session_id.to_string(), "epoch": s.epoch.get()})
+        }
+
+        /// Whether `member` can do anything: send, spawn, get mail or a credential.
+        fn acts(&mut self, member: &str) -> [bool; 4] {
+            let at = self.now(member);
+            let send = |from: &Value, to: &str, key: String| {
+                json!({"swarm_id": SWARM, "from": from, "to": to, "thread_id": "t",
+                    "summary": "s", "body": format!("to {to}"), "idempotency_key": key})
+            };
+            let p = send(&at, "bob", self.op());
+            let sends = self.ask("b", "message.send", &p).is_ok();
+            let p = json!({"swarm_id": SWARM, "parent": at, "member_id": format!("n{}", self.ops),
+                "provider": "codex", "grants": [], "request_digest": digest("aa"),
+                "launch_digest": digest("bb"), "prompt_digest": digest("cc"),
+                "replay_key": self.op(), "operation_id": self.op()});
+            let spawns = self.ask("b", "member.spawn", &p).is_ok();
+            let bob = self.now("bob");
+            let p = send(&bob, member, self.op());
+            // It may be no recipient any more.
+            let _ = self.ask("b", "message.send", &p);
+            let gets = self.drain().contains(&format!("to {member}"));
+            let p = json!({"swarm_id": SWARM, "session": at});
+            let reads = self.ask("b", "session.credential.issue", &p).is_ok();
+            [sends, spawns, gets, reads]
+        }
+
+        fn restarted(mut self) -> Self {
+            self.h = self.h.restart().expect("restart");
+            for who in ["a", "b"] {
+                self.attach(who);
+            }
+            self
         }
 
         /// The policy with a `workspace` that `create`s of dave wait for.
@@ -356,6 +490,11 @@ mod tests {
                     "workspace_ref": format!("of-{who}")}}});
             self.done(who, "driver.intent_report", &p);
         }
+    }
+
+    fn host() -> Value {
+        json!({"control_revision": 7, "worker_ref": "worker-1",
+            "barrier": {"closed_at_ms": NOW, "workers_quiesced": true}})
     }
 
     fn swarm() -> SwarmId {
@@ -501,6 +640,121 @@ mod tests {
             let p = store.proposal(&id.parse().expect("id")).expect("read");
             assert_eq!(p.expect("row").state.as_str(), want);
         }
+    }
+
+    const BELOW: [&str; 2] = ["down", "sub"];
+
+    /// The rotation ends `up`, which has no session, and names `down` and `sub`, also when they
+    /// are not the driver's. From then on they do nothing; the next pass of the kernel, or its
+    /// next start, ends exactly those that the output named. The Swarm goes on.
+    fn left_below<S: FixtureStore>() {
+        for (counts, restart) in [(true, false), (true, true), (false, false), (false, true)] {
+            let mut w = World::<S>::imported(counts);
+            assert_eq!(w.lineage("up"), LineageState::Admitted);
+            assert_eq!(
+                w.acts("down"),
+                [false, false, true, true],
+                "up is not active"
+            );
+            let done = w.rotate();
+            assert_eq!(done.ends_with_parent, BELOW.map(|m| (swarm(), name(m))));
+            assert_eq!(done.spawned_count, if counts { 2 } else { 0 });
+            assert_eq!(w.lineage("up"), LineageState::Terminated);
+            for m in BELOW {
+                assert!(w.seen(m).is_some(), "{m} is suspended");
+                assert_eq!(w.acts(m), [false; 4], "{m}");
+                assert_eq!(w.lineage(m), LineageState::Active);
+            }
+            if restart {
+                w = w.restarted();
+            } else {
+                w.h.tick().expect("tick");
+            }
+            for m in BELOW {
+                assert_eq!(w.lineage(m), LineageState::Terminated, "{m}");
+            }
+            assert_eq!(w.rotate().ends_with_parent, []);
+            // The agents are closed, and the members of others go on.
+            let work = w.work("b");
+            let closed: Vec<_> = work.iter().filter(|i| i["kind"] == "archive").collect();
+            assert_eq!(closed.len(), 2, "{work:?}");
+            for _ in 0..40 {
+                w.h.clock.advance(86_400_000);
+                w.h.tick().expect("tick");
+            }
+            w = w.restarted();
+            assert!(w.acts("bob")[1]);
+        }
+    }
+
+    /// An operator gives `up` a new agent before the kernel ends `down`. `down` stays, waits for
+    /// a human, and goes on after the human accepted it.
+    fn back_in_time<S: FixtureStore>() {
+        for counts in [true, false] {
+            let mut w = World::<S>::imported(counts);
+            w.rotate();
+            w.commit(&["up"], &create("up"));
+            w.h.tick().expect("tick");
+            w = w.restarted();
+            for m in BELOW {
+                assert_eq!(w.lineage(m), LineageState::Active);
+                assert!(w.seen(m).is_some(), "{m} is suspended");
+            }
+            w.bind("up", "b");
+            assert_eq!(w.acts("down"), [false; 4]);
+            w.accept("down");
+            assert_eq!(w.acts("down"), [true; 4]);
+            w = w.restarted();
+            assert_eq!(w.lineage("down"), LineageState::Active);
+            assert_eq!(w.acts("down"), [true; 4]);
+            assert_eq!(w.rotate().ends_with_parent, []);
+        }
+    }
+
+    /// The policy has adopted `down`, so it is no generated member, and `sub` stands below a
+    /// member of the policy.
+    fn adopted_below<S: FixtureStore>() {
+        for counts in [true, false] {
+            let mut w = World::<S>::imported(counts);
+            w.commit(&["down"], &json!([]));
+            let done = w.rotate();
+            assert_eq!(done.ends_with_parent, []);
+            assert_eq!(w.lineage("up"), LineageState::Terminated);
+            for m in BELOW {
+                assert_eq!(w.seen(m).is_some(), counts, "{m}");
+            }
+            w.h.tick().expect("tick");
+            w = w.restarted();
+            for m in BELOW {
+                assert_eq!(w.lineage(m), LineageState::Active, "{m}");
+            }
+        }
+    }
+
+    /// A kernel before schema 22 could remove the row of an ended parent while its child was
+    /// alive. No start serves that Swarm. The repair that SPEC §15.11 names lets the child end.
+    #[test]
+    fn a_ledger_that_lost_the_row_of_a_parent_is_repaired_by_hand() {
+        let mut w = World::<SqliteStore>::imported(false);
+        damage(&w, "DELETE FROM lineage WHERE member_id = 'up'", 2);
+        damage(&w, "DELETE FROM spawn_history WHERE member_id = 'up'", 1);
+        // As if the kernel had never seen a session of it, or the start would know the parent.
+        damage(&w, "DELETE FROM sessions WHERE member = 'up'", 1);
+        let served = |w: &World<SqliteStore>| w.h.service.is_served(&swarm());
+        w.h = w.h.restart().expect("restart");
+        assert!(!served(&w));
+        let notes = w.h.service.take_notes();
+        assert!(notes[0].contains(" lineage row is damaged"), "{notes:?}");
+        let sql = "UPDATE lineage SET parent_member_id = 'lead'
+            WHERE member_id = 'down' AND state <> 'terminated'";
+        damage(&w, sql, 1);
+        w = w.restarted();
+        assert!(served(&w));
+        w.remove("down");
+        for m in BELOW {
+            assert_eq!(w.lineage(m), LineageState::Terminated);
+        }
+        assert!(served(&w.restarted()));
     }
 
     /// Retention removes the `create` of a member that runs. That alone makes nobody's

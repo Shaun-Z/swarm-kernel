@@ -8,13 +8,14 @@ mod tests {
     use std::collections::BTreeSet;
     use std::os::unix::fs::DirBuilderExt as _;
     use std::path::{Path, PathBuf};
-    use std::process::{Command, Output};
+    use std::process::{Command, Output, Stdio};
     use std::sync::atomic::{AtomicU32, Ordering};
+    use std::time::{Duration, Instant};
 
     use serde_json::{Value, json};
     use swarm_kernel::leaked;
     use swarm_kernel::operator;
-    use swarm_kernel::os::OsRandom;
+    use swarm_kernel::os::{self, OsRandom};
     use swarm_kernel::sessions::{self, Which};
     use swarm_kernel::summary;
     use swarm_kernel::terminal::{Secret, Terminal, TerminalError, read_line};
@@ -372,7 +373,7 @@ mod tests {
                 )
             })
             .collect();
-        let from = |parent: &str, by: &[&str]| json!({"parent_member_id": parent, "asked_by": by, "imported": false, "new_agent": false});
+        let from = |parent: &str, by: &[&str]| json!({"parent_member_id": parent, "asked_by": by, "imported": false, "new_agent": false, "ends_with_parent": false});
         assert_eq!(
             shown,
             [
@@ -431,7 +432,7 @@ mod tests {
                 assert_eq!(
                     shown["sessions"][0]["generated"],
                     json!({"parent_member_id": "kid", "asked_by": list, "imported": imported,
-                        "new_agent": restored.is_some()})
+                        "new_agent": restored.is_some(), "ends_with_parent": false})
                 );
                 let which = members(&["grandkid"]);
                 let (done, saw) = accept(&mut h, OP, &which, PASSPHRASE, || {});
@@ -515,6 +516,144 @@ mod tests {
         rotate(store);
 
         h
+    }
+
+    /// `up` below lead has no session, `down` below it runs at the other driver, and `sub`
+    /// stands below that. The clock says the time of this moment.
+    fn with_one_unbound() -> (Harness<SqliteStore>, WallMs) {
+        let now = os::now();
+        let driver = |id: &str| {
+            json!({"kind": "driver", "id": id, "scopes": [SWARM], "operator": OP,
+                "capabilities": ["lifecycle"]})
+        };
+        let row = |name: &str, parent: &str, depth: u32, state: &str| {
+            let mut m = json!({"member_id": name, "parent_member_id": parent, "provider": "p",
+                "depth": depth, "state": state, "grants": []});
+            if state == "active" {
+                m["activated_epoch"] = json!(1);
+            }
+            m
+        };
+        let session = |id: &str, member: &str, driver: &str| {
+            json!({"session_id": id, "member_id": member, "driver_id": driver, "epoch": 1,
+                "binding": {"kind": "acme.chat", "handle": member}})
+        };
+        let mut h: Harness<SqliteStore> = authority_harness(&json!({
+            "clock": {"now_utc_ms": now.0},
+            "policy": {"format": 2, "members": [{"member_id": "lead", "role_id": "r"}],
+                "roles": [{"role_id": "r", "grants": [{"capability": "swarm.spawn"}]}],
+                "concurrency": {"pools": {}, "expiry_minutes": 30}},
+            "principals": {"operator": {"kind": "operator", "id": OP, "scopes": [SWARM]},
+                "driver": driver(DRV), "other": driver(OTHER)},
+            "authority": {SWARM: {"authority": "kernel", "native_mode": "off",
+        "origin": "created", "lineage_revision": 1}},
+            "lineage": [row("up", "lead", 1, "admitted"), row("down", "up", 2, "active"),
+                row("sub", "down", 3, "active")],
+            "sessions": [session(LEAD, "lead", DRV), session(ALICE, "down", OTHER),
+                session("sess_2123456789ABCDEFGHJKMNPQRS", "sub", OTHER)]
+        }))
+        .unwrap();
+        let mut typed = Human {
+            saw: &mut String::new(),
+            typed: PASSPHRASE,
+            meanwhile: Box::new(|| {}),
+        };
+        let store = h.service.store_mut();
+        operator::set(store, &mut typed, &OsRandom, &OP.parse().unwrap(), now).unwrap();
+        (h, now)
+    }
+
+    /// Nobody is asked to accept a member that the kernel is about to end. The list says it,
+    /// and `--all` leaves it out.
+    #[test]
+    fn a_member_that_is_about_to_end_is_not_accepted() {
+        let (mut h, now) = with_one_unbound();
+        let id = PrincipalRef::Driver(DRV.parse().unwrap());
+        let store = h.service.store_mut();
+        store.rotate_leaked(&id, [9; 32], now, &forms()).unwrap();
+        let swarm = SWARM.parse().unwrap();
+        let shown = sessions::list(h.service.store(), &swarm).unwrap();
+        let ends: Vec<_> = shown["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| {
+                (
+                    s["member_id"].clone(),
+                    s["generated"]["ends_with_parent"].clone(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            json!(ends),
+            json!([["down", true], ["lead", null], ["sub", true]])
+        );
+        for names in [&["down"][..], &["lead", "sub"]] {
+            let (done, saw) = accept(&mut h, OP, &members(names), PASSPHRASE, || {});
+            let last = names.last().unwrap();
+            let want = format!("a member above it has ended: {last}. None is accepted.");
+            assert!(done.unwrap_err().starts_with(&want));
+            assert_eq!(saw, "");
+        }
+        let (done, saw) = accept(&mut h, OP, &Which::All, PASSPHRASE, || {});
+        let done = done.unwrap();
+        assert_eq!(done["accepted"].as_array().unwrap().len(), 1);
+        assert_eq!(done["still_suspended"], 2);
+        assert!(saw.contains("\"lead\"") && !saw.contains("\"down\""));
+    }
+
+    /// The program rotates beside a running one, which then ends whom the output names.
+    #[test]
+    fn a_running_kernel_ends_whoever_stands_below() {
+        struct Running(std::process::Child);
+        impl Drop for Running {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let (h, _) = with_one_unbound();
+        let home = Home::of(&h);
+        drop(h);
+        let json = |o: Output| -> Value {
+            assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+            serde_json::from_slice(&o.stdout).unwrap()
+        };
+        let mut serve = Command::new(env!("CARGO_BIN_EXE_swarm-kernel"));
+        serve.arg("--home").arg(&home.0).arg("serve");
+        serve.env("XDG_RUNTIME_DIR", &home.0);
+        serve.stdout(Stdio::null()).stderr(Stdio::null());
+        let _kernel = Running(serve.spawn().unwrap());
+        let until = |what: &str, done: &dyn Fn() -> bool| {
+            let started = Instant::now();
+            while !done() {
+                assert!(started.elapsed() < Duration::from_secs(60), "{what}");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        until("the kernel runs", &|| {
+            json(home.run(&["status"]))["kernel_instance_id"].is_string()
+        });
+        let there = || -> Vec<Value> {
+            let shown = json(home.run(&["session", "list", "--swarm", SWARM]));
+            let all = shown["sessions"].as_array().unwrap().iter();
+            all.map(|s| s["member_id"].clone()).collect()
+        };
+        assert_eq!(there(), ["down", "lead", "sub"]);
+        let o = home.run(&["principal", "rotate", "--leaked", "--id", DRV]);
+        let text = String::from_utf8_lossy(&o.stderr).into_owned();
+        let out = json(o);
+        assert!(
+            text.contains("2 generated member(s) stand below one that has ended"),
+            "{text}"
+        );
+        let named = |m: &str| json!({"swarm_id": SWARM, "member_id": m});
+        assert_eq!(
+            out["ends_with_parent"],
+            json!([named("down"), named("sub")])
+        );
+        assert_eq!(out["members_terminated"], 1);
+        until("the kernel ends both", &|| there() == ["lead"]);
     }
 
     struct Home(PathBuf);
