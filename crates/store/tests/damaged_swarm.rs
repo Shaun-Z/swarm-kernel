@@ -12585,13 +12585,17 @@ mod tests {
                             "named" => {
                                 w.archived();
                                 w.configured = true;
-                                // An `archive` that waits keeps a `create` out, not the name.
+                                // An `archive` that waits keeps a `create` out, not the name, and so
+                                // does a session that is still there (SPEC §14.8).
+                                let there = open(&w).is_some();
                                 for plan in [w.create(), json!([])] {
                                     let new = json!({"member_id": w.who, "role_id": "boss",
                                         "provider": "codex"});
                                     let op = w.op("named");
                                     let r = commit(&mut w.h, &op, "", Some(new), &plan);
-                                    if !r.contains("\"member_busy\"") {
+                                    let kept_out = r.contains("\"member_busy\"")
+                                        || (there && r.contains("\"plan_invalid\""));
+                                    if !kept_out {
                                         fine(&r);
                                         break;
                                     }
