@@ -229,9 +229,8 @@ mod tests {
         // The attachment below raises `driver_epoch` by one, so every begin does too.
         let mut f = v["input"]["fixture"].clone();
         for g in f["grants"].as_array_mut().unwrap() {
-            let e = &mut g["request"]["params"]["expected_driver_epoch"];
-            if let Some(n) = e.as_u64() {
-                *e = json!(n.saturating_add(1));
+            if let Some(e) = g["request"]["params"].get_mut("expected_driver_epoch") {
+                *e = json!(e.as_u64().unwrap().saturating_add(1));
             }
         }
         let mut h = authority_harness::<S>(&f).unwrap();
@@ -251,7 +250,10 @@ mod tests {
             let step =
                 |n: &str| steps.iter().find(|s| s["name"] == json!(n)).unwrap()["params"].clone();
             let mut p = step(begin);
-            p["expected_driver_epoch"] = json!(epoch);
+            // Members and drivers change it, so a switch to `native` does not name it.
+            if p["to"] != "native" {
+                p["expected_driver_epoch"] = json!(epoch);
+            }
             let r = call(h, "operator", "paseo.swarm.mode.begin", &p);
             let t =
                 r.ok().unwrap_or_else(|| panic!("{begin}: {}", error(&r)))["transition_id"].clone();

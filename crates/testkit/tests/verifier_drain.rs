@@ -201,16 +201,13 @@ mod tests {
         }
 
         fn begin_native(&mut self) -> Value {
-            let record = self.h.service.store().authority(&self.h.swarm);
-            let lineage = record.unwrap().unwrap().lineage_revision;
             let of = self.status(true)["as_of"].clone();
             let now = self.h.clock.wall().0;
             let p = json!({"swarm_id": SWARM, "operation_id": self.op_id(), "to": "native",
                 "native_mode": "off", "expected_mode_revision": of["mode_revision"],
                 "expected_policy_revision": of["policy_revision"],
-                "expected_lineage_revision": lineage,
                 "expected_placement_revision": of["placement_revision"],
-                "expected_driver_epoch": of["driver_epoch"], "drain_timeout_ms": 60_000,
+                "drain_timeout_ms": 60_000,
                 "host": {"control_revision": 1, "worker_ref": "w",
                     "barrier": {"closed_at_ms": now, "workers_quiesced": true}}});
             self.done("operator", true, "paseo.swarm.mode.begin", &p)["transition_id"].clone()

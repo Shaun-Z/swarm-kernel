@@ -15,6 +15,7 @@ mod tests {
     use swarm_kernel_core::traits::{
         Clock as _, ControlStore as _, NoFaults, RandomError, RandomSource,
     };
+    use swarm_kernel_proto::wire::PolicyWire;
     use swarm_kernel_server::caller::ConnectionId;
     use swarm_kernel_server::{Config, Service};
     use swarm_kernel_store::SqliteStore;
@@ -1268,9 +1269,17 @@ mod tests {
         let lost = w.lose_intent("lost");
         let session = w.session("alice").unwrap();
         let asked = w.ask("alice", "asked");
+        let mut host = policy(&ALL, &[]);
+        for (name, parent) in [("kid", "alice"), ("temp", "lead")] {
+            let generated = json!({"member_id": name, "role_id": "boss", "provider": "codex",
+                "parent_member_id": parent});
+            host["members"].as_array_mut().unwrap().push(generated);
+        }
         let first = json!({"swarm_id": NATIVE, "expected_revision": 0, "digest": digest("dd"),
-            "policy": policy(&ALL, &[]), "operation_id": w.op()});
+            "policy": host, "operation_id": w.op()});
         w.gated("policy.commit", &first).unwrap();
+        // What the switch to `kernel` keeps of it.
+        let kept: PolicyWire = serde_json::from_value(policy(&ALL, &[])).unwrap();
         // Opening the second window closes the first one.
         let (closed, open) = (w.window(), w.window());
         let grants = json!([{"capability": "files.read", "scope": ["docs", "src"]},
@@ -1354,8 +1363,9 @@ mod tests {
                 "host": {"control_revision": 1, "worker_ref": "worker-1", "barrier": {
                     "closed_at_ms": 5, "last_admission_ms": 4, "workers_quiesced": true}},
                 "manifest_digest": digest("21"), "manifest_count": 2, "placement": refs,
-                "import": ["bob", "lead"], "parentless_generated": ["bob"],
-                "resulting_policy_digest": digest("22"), "confirmed_differences": [],
+                "import": ["kid", "temp"], "parentless_generated": [],
+                "resulting_policy_digest": kept.digest().unwrap().as_str(),
+                "confirmed_differences": ["round_robin_order"],
                 "drivers": [DRV], "last_native_seq": 3}),
             ),
             ("policy.commit", commit(&first)),
@@ -1422,28 +1432,7 @@ mod tests {
             };
             let mut all = Vec::new();
             places(p, "", &mut all);
-            // Of these it says itself that it does not show the entries (H1-6), and how many.
-            if *method == "paseo.swarm.mode.begin" {
-                let mut lists = BTreeMap::from([("confirmed_differences", 0)]);
-                lists.extend([("import", 2), ("parentless_generated", 1), ("drivers", 1)]);
-                for (list, n) in lists {
-                    let entries = p[list].as_array().unwrap().len();
-                    assert_eq!(entries, n);
-                    let says = match n {
-                        0 => "empty".to_owned(),
-                        n => format!("NOT SHOWN ({n} entries)"),
-                    };
-                    let line = shown.lines().find(|l| l.contains(&format!("{list}:")));
-                    assert!(line.is_some_and(|l| l.contains(&says)), "{list}: {shown}");
-                    // An entry may only be exchanged unseen, not added or left out.
-                    let mut q = p.clone();
-                    q[list] = json!([]);
-                    assert!(n == 0 || told(&mut w, method, &q).ok().as_ref() != Some(&shown));
-                    all.retain(|at| !at.starts_with(&format!("/{list}/")));
-                }
-            } else {
-                assert!(!shown.contains("NOT SHOWN"), "{shown}");
-            }
+            assert!(!shown.contains("NOT SHOWN"), "{shown}");
             assert!(!shown.contains("bytes of JSON"), "{shown}");
             for at in all {
                 if at == "/operation_id" {
@@ -1551,6 +1540,8 @@ mod tests {
                 "resulting_policy_digest",
                 "confirmed_differences",
                 "last_native_seq",
+                "expected_lineage_revision",
+                "expected_driver_epoch",
             ] {
                 q.remove(k);
             }
@@ -1566,10 +1557,13 @@ mod tests {
             let mut q = p.clone();
             both(&mut q);
             let (was, now) = (told(&mut w, method, p), told(&mut w, method, &q));
-            assert!(
-                was.is_ok() && now.is_ok() && now != was,
-                "{method}: {now:?}"
-            );
+            assert!(was.is_ok() && now != was, "{method}: {now:?}");
+            // This Swarm is `native` already, and the text says that the kernel refuses.
+            if at == "/to" {
+                assert!(now.unwrap_err().ends_with(": already_in_mode"));
+            } else {
+                assert!(now.is_ok(), "{method}: {now:?}");
+            }
             stuck.retain(|s| *s != format!("{method} {at}"));
         }
         assert!(stuck.is_empty(), "{stuck:#?}");
@@ -2226,8 +2220,9 @@ mod tests {
         }
     }
 
-    /// V4: on a `native` Swarm a removal ends no session, so an agent that still runs has the
-    /// rights of its Role again with the commit that brings it back.
+    /// V4: an older kernel ended no session when a member of a `native` Swarm was removed. So an
+    /// agent that still runs has the rights of its Role again with the commit that brings it
+    /// back.
     #[test]
     fn vc_a_member_that_comes_back_with_a_session_is_shown_with_it() {
         let session = |id: &str, name: &str| {
@@ -2260,6 +2255,13 @@ mod tests {
             let mut p = w.commit(members);
             p.as_object_mut().unwrap().remove("plan");
             seen = w.gated_text("policy.commit", &p);
+            if members.len() == 2 {
+                let dir = w.h.service.store().temp_dir().unwrap();
+                let db = rusqlite::Connection::open(dir.join(swarm_kernel_store::DB_FILE)).unwrap();
+                let open = "UPDATE sessions SET ended_at = NULL, end_reason = NULL
+                    WHERE member = 'alice' AND end_reason = 'terminated'";
+                assert_eq!(db.execute(open, []).unwrap(), 1);
+            }
         }
         assert!(w.session("alice").is_some());
         assert!(seen.contains("coming back:    1"), "{seen}");
@@ -2437,36 +2439,26 @@ mod tests {
         assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
-    /// The one known exception (SPEC §12.4, Lead #1017): the switch to `native` names the
-    /// lineage revision and the driver epoch, so one spawn or one attach ends its approval.
-    /// H1-6 decides whether that stays; a change there has to change this test.
+    /// The switch to `native` was the one exception (SPEC §12.4, Lead #1017): it named the
+    /// lineage revision and the driver epoch, so one spawn or one attach ended its approval.
+    /// Since H1-6 it names neither, and the ordinary work of a Swarm leaves it alone.
     #[test]
-    fn a_spawn_or_an_attach_ends_the_approval_of_the_switch_to_native() {
+    fn ordinary_work_leaves_the_approval_of_the_switch_to_native() {
         type Work = fn(&mut World);
-        let cases: [(&str, Work, Result<(), &str>); 5] = [
-            ("nothing", |_| {}, Ok(())),
-            ("mail", |w| drop(w.send("alice", "k-1")), Ok(())),
-            (
-                "lease",
-                |w| drop(w.done("driver", "driver.lease", &json!({"max": 1}))),
-                Ok(()),
-            ),
-            (
-                "spawn",
-                |w| drop(w.spawn("lead", "temp")),
-                Err("conflict revision_mismatch"),
-            ),
-            (
-                "attach",
-                |w| {
-                    let p = json!({"swarm_id": SWARM, "worker_generation": 1,
-                        "binding_kinds": ["paseo"], "operation_id": w.op()});
-                    w.done("driver", "driver.attach", &p);
-                },
-                Err("conflict revision_mismatch"),
-            ),
+        let cases: [(&str, Work); 5] = [
+            ("nothing", |_| {}),
+            ("mail", |w| drop(w.send("alice", "k-1"))),
+            ("lease", |w| {
+                drop(w.done("driver", "driver.lease", &json!({"max": 1})));
+            }),
+            ("spawn", |w| drop(w.spawn("lead", "temp"))),
+            ("attach", |w| {
+                let p = json!({"swarm_id": SWARM, "worker_generation": 1,
+                    "binding_kinds": ["paseo"], "operation_id": w.op()});
+                w.done("driver", "driver.attach", &p);
+            }),
         ];
-        for (name, work, want) in cases {
+        for (name, work) in cases {
             let mut w = World::on(&json!({"authority": "kernel", "native_mode": "off",
                 "mode_revision": 1}));
             let now = w.done(
@@ -2478,15 +2470,13 @@ mod tests {
                 "native_mode": "off", "drain_timeout_ms": 60_000,
                 "expected_mode_revision": now["record"]["mode_revision"],
                 "expected_policy_revision": now["policy_revision"],
-                "expected_lineage_revision": now["lineage_revision"],
                 "expected_placement_revision": now["record"]["placement_revision"],
-                "expected_driver_epoch": now["record"]["driver_epoch"],
                 "host": {"control_revision": 1, "worker_ref": "worker-1",
                     "barrier": {"closed_at_ms": 5, "workers_quiesced": true}}});
             w.approved("paseo.swarm.mode.begin", &p);
             work(&mut w);
             let got = w.call("operator", "paseo.swarm.mode.begin", &p).map(drop);
-            assert_eq!(got, want.map_err(str::to_owned), "{name}");
+            assert_eq!(got, Ok(()), "{name}");
             assert_eq!(w.grants(), "0", "{name}");
         }
     }

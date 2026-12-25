@@ -532,6 +532,14 @@ mod tests {
             if self.kernel {
                 self.ended(name);
             } else {
+                // Its session ends there too (H1-6 part 5), also one that an older kernel left
+                // open, and nothing below it.
+                self.over(name, "other");
+                for (m, _, end) in self.sessions.values_mut() {
+                    if m == name {
+                        end.get_or_insert("other");
+                    }
+                }
                 self.members.remove(name);
             }
         }
@@ -638,6 +646,12 @@ mod tests {
                 "expected_driver_epoch": now["record"]["driver_epoch"]});
             let more = more.as_object().unwrap().clone();
             p.as_object_mut().unwrap().extend(more);
+            if p["to"] == "native" {
+                // Members and drivers change both, so the request does not name them.
+                let fields = p.as_object_mut().unwrap();
+                fields.remove("expected_lineage_revision");
+                fields.remove("expected_driver_epoch");
+            }
             p
         }
 

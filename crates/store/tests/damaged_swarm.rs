@@ -1798,6 +1798,11 @@ mod tests {
                 "barrier": {"closed_at_ms": NOW, "workers_quiesced": true}}});
         let fields = p.as_object_mut().unwrap();
         fields.extend(to.as_object().unwrap().clone());
+        if fields["to"] == "native" {
+            // Members and drivers change both, so the request does not name them.
+            fields.remove("expected_lineage_revision");
+            fields.remove("expected_driver_epoch");
+        }
         // What `operator approve` stores.
         let params = p.as_object().unwrap();
         let digest = request_digest_bytes("paseo.swarm.mode.begin", params).unwrap();
@@ -2720,8 +2725,8 @@ mod tests {
                 with(
                     &operation,
                     json!({"to": "native", "native_mode": "off", "expected_mode_revision": 1,
-                        "expected_policy_revision": 1, "expected_lineage_revision": 0,
-                        "expected_placement_revision": 0, "expected_driver_epoch": 1,
+                        "expected_policy_revision": 1,
+                        "expected_placement_revision": 0,
                         "drain_timeout_ms": 60_000, "host": {"control_revision": 7,
                             "worker_ref": "w", "barrier": {"closed_at_ms": NOW,
                                 "workers_quiesced": true}}}),
@@ -4490,8 +4495,8 @@ mod tests {
                     "paseo.swarm.mode.begin",
                     json!({"swarm_id": BAD, "operation_id": "f-begin",
                 "to": "native", "native_mode": "off", "expected_mode_revision": 1,
-                "expected_policy_revision": 1, "expected_lineage_revision": 0,
-                "expected_placement_revision": 0, "expected_driver_epoch": 1,
+                "expected_policy_revision": 1,
+                "expected_placement_revision": 0,
                 "drain_timeout_ms": 60_000, "host": {"control_revision": 7, "worker_ref": "w",
                     "barrier": {"closed_at_ms": NOW, "workers_quiesced": true}}}),
                 ),
@@ -7858,7 +7863,11 @@ mod tests {
             let sql = "SELECT CAST(begin_params AS TEXT) FROM swarm_transitions
                        WHERE operation_id = 'op-begin'";
             let p: String = raw(&h).query_row(sql, [], |r| r.get(0)).unwrap();
-            let p: Value = serde_json::from_str(&p).unwrap();
+            let mut p: Value = serde_json::from_str(&p).unwrap();
+            // The switch keeps these two beside the request, which may not name them.
+            for kept in ["expected_lineage_revision", "expected_driver_epoch"] {
+                assert!(p.as_object_mut().unwrap().remove(kept).is_some());
+            }
             let again = |h: &mut H| call(h, "operator", "paseo.swarm.mode.begin", &p);
             assert_eq!(again(&mut h).code(), Some("corrupt_store"));
             let ask = json!({"method": "paseo.swarm.mode.begin", "operation_id": "op-begin"});
@@ -8932,6 +8941,24 @@ mod tests {
             .unwrap();
         }
 
+        /// Runs `change`, a `policy.commit` on a `native` Swarm, and leaves the sessions open as
+        /// a kernel before H1-6 did: it ended none when a member was removed there.
+        pub(super) fn removed_as_before<T>(h: &mut H, change: impl FnOnce(&mut H) -> T) -> T {
+            let db = raw(h);
+            db.execute_batch(
+                "ATTACH ':memory:' AS old; CREATE TABLE old.open AS
+                 SELECT session_id FROM sessions WHERE ended_at IS NULL",
+            )
+            .unwrap();
+            let out = change(h);
+            db.execute_batch(
+                "UPDATE sessions SET ended_at = NULL, end_reason = NULL
+                     WHERE session_id IN (SELECT session_id FROM old.open)",
+            )
+            .unwrap();
+            out
+        }
+
         fn hand_back(h: &mut H) {
             as_before(h, downgrade);
         }
@@ -9077,7 +9104,7 @@ mod tests {
             attach(&mut h, "attach-1");
             hand_back(&mut h);
             policy(&mut h, "parent", Some(parent()), "dora");
-            policy(&mut h, "without-bob", None, "bob");
+            removed_as_before(&mut h, |h| policy(h, "without-bob", None, "bob"));
             let resulting = stored(&mut h);
             take_over(&mut h, &resulting, &json!([]), &json!([]));
             spawn(&mut h, "second", "bob", &who(5, 1));
@@ -13083,6 +13110,12 @@ mod tests {
                     "barrier": {"closed_at_ms": NOW, "workers_quiesced": true}}});
             let more = to.as_object().unwrap().clone();
             p.as_object_mut().unwrap().extend(more);
+            if p["to"] == "native" {
+                // Members and drivers change both, so the request does not name them.
+                let fields = p.as_object_mut().unwrap();
+                fields.remove("expected_lineage_revision");
+                fields.remove("expected_driver_epoch");
+            }
             approve(
                 h,
                 "paseo.swarm.mode.begin",
@@ -15656,7 +15689,7 @@ mod tests {
         /// is of an earlier holder of the name, and since the hand-back it is the native
         /// host's (SPEC §14.9): no end of the generation may touch it.
         mod unbound {
-            use super::super::handed_back::as_before;
+            use super::super::handed_back::{as_before, removed_as_before};
             use super::*;
             use swarm_kernel_core::traits::Clock as _;
 
@@ -15758,7 +15791,7 @@ mod tests {
                 // The ledger of a kernel before HANDED-BACK-SESSIONS, which left sessions open.
                 as_before(&mut h, downgrade);
                 let member = |m: &str, role: &str| json!({"member_id": m, "role_id": role, "provider": "codex"});
-                let resulting = policy(&mut h, "native-1", |p| {
+                let change = |p: &mut Value| {
                     p["spawn_policy"]["max_depth"] = json!(3);
                     let members = p["members"].as_array_mut().unwrap();
                     members.retain(|m| past != Past::Configured || m["member_id"] != "bob");
@@ -15766,7 +15799,8 @@ mod tests {
                     if past == Past::Given {
                         members.push(member("y", "worker"));
                     }
-                });
+                };
+                let resulting = removed_as_before(&mut h, |h| policy(h, "native-1", change));
                 policy(&mut h, "native-2", |p| {
                     let members = p["members"].as_array_mut().unwrap();
                     let mut par = member("par", "boss");
@@ -17539,8 +17573,8 @@ mod tests {
                     write,
                     remove(
                         json!({"expected_mode_revision": 1, "expected_policy_revision": 1,
-                        "expected_lineage_revision": 1, "expected_placement_revision": 0,
-                        "expected_driver_epoch": 2, "drain_timeout_ms": 60_000, "to": "native",
+                        "expected_placement_revision": 0,
+                        "drain_timeout_ms": 60_000, "to": "native",
                         "native_mode": "off",
                         "host": {"control_revision": 7, "worker_ref": "w",
                             "barrier": {"closed_at_ms": NOW, "workers_quiesced": true}}}),

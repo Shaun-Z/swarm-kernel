@@ -778,6 +778,12 @@ mod tests {
                     "closed_at_ms": self.h.clock.wall().0, "workers_quiesced": true}}});
             let extra = extra.as_object().unwrap().clone();
             p.as_object_mut().unwrap().extend(extra);
+            if p["to"] == "native" {
+                // Members and drivers change both, so the request does not name them.
+                let fields = p.as_object_mut().unwrap();
+                fields.remove("expected_lineage_revision");
+                fields.remove("expected_driver_epoch");
+            }
             self.ext("operator", "paseo.swarm.mode.begin", &p)["transition_id"].clone()
         }
 

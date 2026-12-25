@@ -31,9 +31,12 @@ mod tests {
     fn expected(mut p: Value, [mode, policy, placement, epoch]: [u64; 4]) -> Value {
         p["expected_mode_revision"] = json!(mode);
         p["expected_policy_revision"] = json!(policy);
-        p["expected_lineage_revision"] = json!(0);
         p["expected_placement_revision"] = json!(placement);
-        p["expected_driver_epoch"] = json!(epoch);
+        // Members and drivers change both, so a switch to `native` does not name them.
+        if p["to"] != "native" {
+            p["expected_lineage_revision"] = json!(0);
+            p["expected_driver_epoch"] = json!(epoch);
+        }
         p
     }
 
