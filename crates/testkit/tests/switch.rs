@@ -612,7 +612,7 @@ mod tests {
         assert_eq!(store.open_sessions_of(&drv).unwrap(), Vec::new());
         let swarm = SWARM.parse().unwrap();
         let record = store.authority(&swarm).unwrap().unwrap();
-        assert_eq!(record.mode_revision, 0);
+        assert_eq!(record.ext.mode_revision, 0);
         let get = h.call_at(
             &op,
             Version::V0_3,
@@ -752,7 +752,7 @@ mod tests {
         assert!(closed, "unauthenticated must close the connection");
         let store = h.service.store();
         let record = store.authority(&swarm_id).unwrap().unwrap();
-        assert_eq!(record.mode_revision, 0);
+        assert_eq!(record.ext.mode_revision, 0);
         assert_eq!(
             store.authority(&swarm_id).unwrap(),
             before_authority,

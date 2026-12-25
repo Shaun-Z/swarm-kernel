@@ -54,17 +54,19 @@ impl AuthorityRecordWire {
     pub fn from_core(r: &AuthorityRecord) -> Result<Self, StoredMismatch> {
         Ok(Self {
             authority: Str(r.authority),
-            native_mode: Str(r.native_mode),
-            mode_revision: uint(r.mode_revision)?,
+            native_mode: Str(r.ext.native_mode),
+            mode_revision: uint(r.ext.mode_revision)?,
             driver_epoch: uint(r.driver_epoch)?,
             worker_generation: uint(r.worker_generation)?,
             placement_revision: uint(r.placement_revision)?,
             placement: r
+                .ext
                 .placement
                 .as_ref()
                 .map(PlacementWire::from_core)
                 .transpose()?,
             transition: r
+                .ext
                 .transition
                 .as_ref()
                 .map(TransitionView::from_core)

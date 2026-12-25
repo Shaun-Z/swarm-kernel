@@ -11,8 +11,8 @@ use swarm_kernel_core::authority::{
 };
 use swarm_kernel_core::ext_paseo::switch::{
     ADOPTED_EVENT, HandbackConsume, HandbackMeta, HandbackPart, ManifestItem, NativeMode,
-    Placement, Registration, SettlementRecord, SwitchWrite, TransitionDetail, TransitionRecord,
-    adopter_in,
+    Placement, Registration, SettlementRecord, SwitchState, SwitchWrite, TransitionDetail,
+    TransitionRecord, adopter_in,
 };
 use swarm_kernel_core::ids::{
     BindingKind, DriverId, HandbackId, MAX_SAFE_INTEGER, OperatorId, SwarmId, TransitionId,
@@ -51,7 +51,7 @@ fn pair(a: Option<String>, b: Option<String>) -> Result<Option<(String, String)>
 /// Inserts the record of a newly registered Swarm (inside the registration
 /// transaction).
 pub(crate) fn insert(tx: &Connection, r: &AuthorityRecord) -> Result<(), StoreError> {
-    let (rp, rw, rt) = match &r.registration {
+    let (rp, rw, rt) = match &r.ext.registration {
         Some(g) => (
             Some(g.project_ref.as_str()),
             Some(g.workspace_ref.as_str()),
@@ -59,7 +59,7 @@ pub(crate) fn insert(tx: &Connection, r: &AuthorityRecord) -> Result<(), StoreEr
         ),
         None => (None, None, None),
     };
-    let (pp, pw) = match &r.placement {
+    let (pp, pw) = match &r.ext.placement {
         Some(p) => (Some(p.project_ref.as_str()), Some(p.workspace_ref.as_str())),
         None => (None, None),
     };
@@ -78,8 +78,8 @@ pub(crate) fn insert(tx: &Connection, r: &AuthorityRecord) -> Result<(), StoreEr
         params![
             r.swarm.to_string(),
             r.authority.as_str(),
-            r.native_mode.as_str(),
-            int(r.mode_revision)?,
+            r.ext.native_mode.as_str(),
+            int(r.ext.mode_revision)?,
             int(r.driver_epoch)?,
             int(r.worker_generation)?,
             int(r.placement_revision)?,
@@ -88,7 +88,7 @@ pub(crate) fn insert(tx: &Connection, r: &AuthorityRecord) -> Result<(), StoreEr
             rp,
             rw,
             rt,
-            int(r.registration_revision)?,
+            int(r.ext.registration_revision)?,
             int(r.registered_at.0)?,
             int(r.lineage_revision)?,
             r.origin.as_str(),
@@ -215,17 +215,19 @@ fn authority_from(
         swarm: *swarm,
         origin,
         authority: Authority::parse(&authority).ok_or_else(corrupt)?,
-        native_mode: NativeMode::parse(&mode).ok_or_else(corrupt)?,
-        mode_revision: ranged(revision)?,
         driver_epoch: ranged(epoch)?,
         worker_generation: ranged(generation)?,
         placement_revision: ranged(placement_revision)?,
-        placement,
-        transition,
-        registration,
-        registration_revision: ranged(reg_rev)?,
         registered_at: WallMs(ranged(at)?),
         lineage_revision: ranged(lin)?,
+        ext: SwitchState {
+            native_mode: NativeMode::parse(&mode).ok_or_else(corrupt)?,
+            mode_revision: ranged(revision)?,
+            placement,
+            transition,
+            registration,
+            registration_revision: ranged(reg_rev)?,
+        },
     };
     if record.is_consistent() {
         Ok(record)
@@ -243,7 +245,7 @@ fn attach_in(
     let current = read(tx, &w.swarm)?.ok_or(StoreError::Conflict)?;
     let unchanged = current.driver_epoch == w.expected_driver_epoch
         && current.worker_generation == w.expected_worker_generation
-        && current.mode_revision == w.expected_mode_revision;
+        && current.ext.mode_revision == w.expected_mode_revision;
     if !unchanged || w.driver_epoch <= current.driver_epoch {
         return Err(StoreError::Conflict);
     }
@@ -704,7 +706,7 @@ impl SqliteStore {
         .map_err(|e| sql_err(&e))?;
         self.seeded.insert(r.swarm);
         insert(&tx, r)?;
-        if let Some(t) = &r.transition {
+        if let Some(t) = &r.ext.transition {
             insert_transition(&tx, &r.swarm, t)?;
         }
         tx.commit().map_err(|e| sql_err(&e))

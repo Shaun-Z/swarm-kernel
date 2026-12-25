@@ -1641,19 +1641,26 @@ mod tests {
         );
         let a = store.authority(&SWARM.parse().unwrap()).unwrap().unwrap();
         assert_eq!(
-            (a.authority, a.native_mode, a.mode_revision, a.driver_epoch),
+            (
+                a.authority,
+                a.ext.native_mode,
+                a.ext.mode_revision,
+                a.driver_epoch
+            ),
             (Authority::Native, NativeMode::Off, 0, 0)
         );
         assert_eq!(
             (
                 a.worker_generation,
                 a.placement_revision,
-                a.registration_revision
+                a.ext.registration_revision
             ),
             (0, 0, 0)
         );
         assert_eq!((a.registered_at.0, a.lineage_revision), (NOW - 5, 0));
-        assert!(a.transition.is_none() && a.registration.is_none() && a.placement.is_none());
+        assert!(
+            a.ext.transition.is_none() && a.ext.registration.is_none() && a.ext.placement.is_none()
+        );
         let b = store.authority(&OTHER.parse().unwrap()).unwrap().unwrap();
         assert_eq!(b.registered_at.0, 0, "no audit row: registered at 0");
         assert_eq!(

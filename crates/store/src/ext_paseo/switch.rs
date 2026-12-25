@@ -303,7 +303,7 @@ fn revisions_of(tx: &Connection, record: &AuthorityRecord) -> Result<Revisions, 
         .optional()
         .map_err(|e| sql_err(&e))?;
     Ok(Revisions {
-        mode: record.mode_revision,
+        mode: record.ext.mode_revision,
         policy: policy.map(uint).transpose()?.unwrap_or(0),
         lineage: record.lineage_revision,
         placement: record.placement_revision,
@@ -419,7 +419,7 @@ fn commit_in(
     let current = read(tx, &w.swarm)?.ok_or(StoreError::Conflict)?;
     open_detail(tx, &w.swarm, &c.transition)?;
     if revisions_of(tx, &current)? != c.expected
-        || c.change.mode_revision != current.mode_revision.saturating_add(1)
+        || c.change.mode_revision != current.ext.mode_revision.saturating_add(1)
         || c.change.driver_epoch <= current.driver_epoch
     {
         return Err(StoreError::Conflict);
@@ -478,6 +478,7 @@ fn offline_in(
 ) -> Result<(), StoreError> {
     let current = read(tx, &w.swarm)?.ok_or(StoreError::Conflict)?;
     let open = current
+        .ext
         .transition
         .as_ref()
         .map(|t| (t.transition_id, t.phase));
@@ -487,7 +488,7 @@ fn offline_in(
         || revisions_of(tx, &current)? != o.expected
         || current.driver_epoch != o.expected_driver_epoch
         || open != expected_open
-        || Some(o.change.mode_revision) != current.mode_revision.checked_add(1)
+        || Some(o.change.mode_revision) != current.ext.mode_revision.checked_add(1)
         || o.change.driver_epoch <= current.driver_epoch
         || o.lifecycle.swarm != w.swarm
     {
@@ -526,7 +527,7 @@ fn offline_in(
         return Err(StoreError::Conflict);
     }
     insert_handback(tx, h)?;
-    if read(tx, &w.swarm)?.is_none_or(|r| r.transition.is_some()) {
+    if read(tx, &w.swarm)?.is_none_or(|r| r.ext.transition.is_some()) {
         return Err(StoreError::Conflict);
     }
     Ok(())
@@ -542,6 +543,7 @@ fn adopt_in(
 ) -> Result<(), StoreError> {
     let current = read(tx, &w.swarm)?.ok_or(StoreError::Conflict)?;
     let open = current
+        .ext
         .transition
         .as_ref()
         .map(|t| (t.transition_id, t.phase));
@@ -632,7 +634,7 @@ pub(crate) fn switch_in(
         } => {
             let current = read(tx, &w.swarm)?.ok_or(StoreError::Conflict)?;
             if d.swarm != w.swarm
-                || current.transition.is_some()
+                || current.ext.transition.is_some()
                 || current.authority != d.record.from
                 || current.driver_epoch != *expected_driver_epoch
                 || revisions_of(tx, &current)? != d.revisions

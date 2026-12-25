@@ -599,7 +599,7 @@ impl<S: Store> Service<S> {
             // `mode_revision` 0 (SPEC §15.5, Lead #224).
             let leased = matches!(
                 self.store.authority(&s.swarm_id),
-                Ok(Some(r)) if r.mode_revision > 0 || r.is_created()
+                Ok(Some(r)) if r.ext.was_switched() || r.is_created()
             );
             if leased && let Ok(e) = self.revoke_leases(&s.swarm_id) {
                 events.extend(e);
@@ -656,16 +656,17 @@ impl<S: Store> Service<S> {
             registration: self.decoded(
                 &s.swarm_id,
                 "authority",
-                r.registration
+                r.ext
+                    .registration
                     .as_ref()
                     .map(RegistrationWire::from_core)
                     .transpose(),
             )?,
-            registration_revision: uint(r.registration_revision)?,
+            registration_revision: uint(r.ext.registration_revision)?,
             registered_at_ms: uint(r.registered_at.0)?,
             authority: Str(r.authority),
-            native_mode: Str(r.native_mode),
-            mode_revision: uint(r.mode_revision)?,
+            native_mode: Str(r.ext.native_mode),
+            mode_revision: uint(r.ext.mode_revision)?,
             policy_revision: uint(policy_revision)?,
             lineage_revision: uint(r.lineage_revision)?,
         })
@@ -867,7 +868,7 @@ impl<S: Store> Service<S> {
         let attach_epoch = attach.attachment.attach_epoch;
         let result = to_object(&DriverAttachResult {
             driver_epoch: uint(attach.swarm.driver_epoch)?,
-            mode_revision: uint(record.mode_revision)?,
+            mode_revision: uint(record.ext.mode_revision)?,
         })?;
         let op = self.operation(key, digest, &result)?;
         // This Driver cannot report that a member works again, so none of its members
@@ -882,7 +883,7 @@ impl<S: Store> Service<S> {
             swarm,
             expected_driver_epoch: record.driver_epoch,
             expected_worker_generation: record.worker_generation,
-            expected_mode_revision: record.mode_revision,
+            expected_mode_revision: record.ext.mode_revision,
             driver_epoch: attach.swarm.driver_epoch,
             worker_generation: attach.swarm.worker_generation,
             driver,

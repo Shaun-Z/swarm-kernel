@@ -986,7 +986,7 @@ mod tests {
             let record = store.authority(&made).unwrap().unwrap();
             assert!(record.is_created());
             assert_eq!(
-                (record.authority, record.mode_revision),
+                (record.authority, record.ext.mode_revision),
                 (Authority::Kernel, 0)
             );
 

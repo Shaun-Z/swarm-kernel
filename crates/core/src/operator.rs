@@ -447,11 +447,11 @@ mod tests {
         let swarm = SwarmId::from_u128(1);
         let native = AuthorityRecord::registered(swarm, WallMs(0), None);
         let mut managed = native.clone();
-        managed.native_mode = NativeMode::Shadow;
-        managed.mode_revision = 2;
+        managed.ext.native_mode = NativeMode::Shadow;
+        managed.ext.mode_revision = 2;
         let mut kernel = native.clone();
         kernel.authority = Authority::Kernel;
-        kernel.mode_revision = 1;
+        kernel.ext.mode_revision = 1;
         for (method, a, pass, want) in [
             ("policy.commit", Some(&kernel), false, true),
             ("delivery.resolve", Some(&managed), false, true),

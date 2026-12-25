@@ -1706,7 +1706,7 @@ impl<S: Store> Service<S> {
         now: WallMs,
     ) -> Result<AsOf, KernelError> {
         Ok(AsOf {
-            mode_revision: uint(record.mode_revision)?,
+            mode_revision: uint(record.ext.mode_revision)?,
             policy_revision: uint(policy_revision)?,
             lineage_revision: uint(record.lineage_revision)?,
             placement_revision: uint(record.placement_revision)?,

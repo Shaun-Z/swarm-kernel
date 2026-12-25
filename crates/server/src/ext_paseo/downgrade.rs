@@ -446,7 +446,7 @@ impl<S: Store> Service<S> {
         &self,
         record: &AuthorityRecord,
     ) -> Result<Option<BTreeSet<String>>, KernelError> {
-        match &record.transition {
+        match &record.ext.transition {
             Some(t) if t.phase == TransitionPhase::DrainingOut => Ok(Some(
                 self.store
                     .manifest(&t.transition_id)?
@@ -478,7 +478,7 @@ impl<S: Store> Service<S> {
             .policy(&swarm)?
             .ok_or_else(|| self.missing("policy"))?;
         let current = Revisions {
-            mode: record.mode_revision,
+            mode: record.ext.mode_revision,
             policy: policy_record.revision,
             lineage: record.lineage_revision,
             placement: record.placement_revision,
@@ -601,6 +601,7 @@ impl<S: Store> Service<S> {
         let handback_id =
             HandbackId::generate(self.random.as_ref()).map_err(|_| KernelError::Internal)?;
         let mode_revision = record
+            .ext
             .mode_revision
             .checked_add(1)
             .ok_or(KernelError::Internal)?;

@@ -929,7 +929,7 @@ impl AuthorityStore for MemoryStore {
             let current = authority_of(t, &w.swarm)?.ok_or(StoreError::Conflict)?;
             let unchanged = current.driver_epoch == w.expected_driver_epoch
                 && current.worker_generation == w.expected_worker_generation
-                && current.mode_revision == w.expected_mode_revision;
+                && current.ext.mode_revision == w.expected_mode_revision;
             if !unchanged || w.driver_epoch <= current.driver_epoch {
                 return Err(StoreError::Conflict);
             }
@@ -1173,7 +1173,7 @@ impl AuthorityStore for MemoryStore {
 
 fn revisions_of(t: &Tables, record: &AuthorityRecord) -> Revisions {
     Revisions {
-        mode: record.mode_revision,
+        mode: record.ext.mode_revision,
         policy: t.policies.get(&record.swarm).map_or(0, |p| p.revision),
         lineage: record.lineage_revision,
         placement: record.placement_revision,
@@ -1208,7 +1208,7 @@ fn close_switch(
     let closed = d.record.clone();
     t.transitions.push((*swarm, closed));
     let a = t.authority.get_mut(swarm).ok_or(StoreError::Conflict)?;
-    a.transition = None;
+    a.ext.transition = None;
     Ok(())
 }
 
@@ -1241,7 +1241,7 @@ fn switch_in(t: &mut Tables, w: &SwitchWrite) -> Result<(), StoreError> {
         } => {
             let current = authority_of(t, &w.swarm)?.ok_or(StoreError::Conflict)?;
             if detail.swarm != w.swarm
-                || current.transition.is_some()
+                || current.ext.transition.is_some()
                 || current.authority != detail.record.from
                 || current.driver_epoch != *expected_driver_epoch
                 || revisions_of(t, &current) != detail.revisions
@@ -1262,7 +1262,7 @@ fn switch_in(t: &mut Tables, w: &SwitchWrite) -> Result<(), StoreError> {
                 commit_lifecycle_in(t, lw)?;
             }
             let a = t.authority.get_mut(&w.swarm).ok_or(StoreError::Conflict)?;
-            a.transition = Some(detail.record.clone());
+            a.ext.transition = Some(detail.record.clone());
         }
         SwitchStep::Settle { transition, items } => {
             let d = open_detail(t, &w.swarm, transition)?;
@@ -1291,7 +1291,7 @@ fn switch_in(t: &mut Tables, w: &SwitchWrite) -> Result<(), StoreError> {
             let current = authority_of(t, &w.swarm)?.ok_or(StoreError::Conflict)?;
             open_detail(t, &w.swarm, &c.transition)?;
             if revisions_of(t, &current) != c.expected
-                || Some(c.change.mode_revision) != current.mode_revision.checked_add(1)
+                || Some(c.change.mode_revision) != current.ext.mode_revision.checked_add(1)
                 || c.change.driver_epoch <= current.driver_epoch
             {
                 return Err(StoreError::Conflict);
@@ -1306,8 +1306,8 @@ fn switch_in(t: &mut Tables, w: &SwitchWrite) -> Result<(), StoreError> {
             counter_in(t, &w.swarm, &c.counter)?;
             let a = t.authority.get_mut(&w.swarm).ok_or(StoreError::Conflict)?;
             a.authority = c.change.authority;
-            a.native_mode = c.change.native_mode;
-            a.mode_revision = c.change.mode_revision;
+            a.ext.native_mode = c.change.native_mode;
+            a.ext.mode_revision = c.change.mode_revision;
             a.driver_epoch = c.change.driver_epoch;
             if let Some(operation_id) = &c.close_window {
                 t.shadow.close_open_window(&w.swarm, w.at, operation_id);
@@ -1336,6 +1336,7 @@ fn switch_in(t: &mut Tables, w: &SwitchWrite) -> Result<(), StoreError> {
             // SPEC §12.5: as the SQLite `offline_in`.
             let current = authority_of(t, &w.swarm)?.ok_or(StoreError::Conflict)?;
             let open = current
+                .ext
                 .transition
                 .as_ref()
                 .map(|x| (x.transition_id, x.phase));
@@ -1344,7 +1345,7 @@ fn switch_in(t: &mut Tables, w: &SwitchWrite) -> Result<(), StoreError> {
                 || revisions_of(t, &current) != o.expected
                 || current.driver_epoch != o.expected_driver_epoch
                 || open != o.abort.map(|id| (id, TransitionPhase::DrainingOut))
-                || Some(o.change.mode_revision) != current.mode_revision.checked_add(1)
+                || Some(o.change.mode_revision) != current.ext.mode_revision.checked_add(1)
                 || o.change.driver_epoch <= current.driver_epoch
                 || o.lifecycle.swarm != w.swarm
             {
@@ -1367,8 +1368,8 @@ fn switch_in(t: &mut Tables, w: &SwitchWrite) -> Result<(), StoreError> {
             counter_in(t, &w.swarm, &o.counter)?;
             let a = t.authority.get_mut(&w.swarm).ok_or(StoreError::Conflict)?;
             a.authority = o.change.authority;
-            a.native_mode = o.change.native_mode;
-            a.mode_revision = o.change.mode_revision;
+            a.ext.native_mode = o.change.native_mode;
+            a.ext.mode_revision = o.change.mode_revision;
             a.driver_epoch = o.change.driver_epoch;
             let h = &o.handback;
             let count = |items: &[Vec<u8>]| u64::try_from(items.len()).ok();
@@ -1388,6 +1389,7 @@ fn switch_in(t: &mut Tables, w: &SwitchWrite) -> Result<(), StoreError> {
             // SPEC §12.6: as the SQLite `adopt_in`.
             let current = authority_of(t, &w.swarm)?.ok_or(StoreError::Conflict)?;
             let open = current
+                .ext
                 .transition
                 .as_ref()
                 .map(|x| (x.transition_id, x.phase));
@@ -2970,7 +2972,7 @@ fn commit_lifecycle_in(t: &mut Tables, w: &LifecycleWrite) -> Result<(), StoreEr
             return Err(StoreError::Conflict);
         }
         a.placement_revision = pw.expected.checked_add(1).ok_or(StoreError::Exhausted)?;
-        a.placement = Some(pw.placement.clone());
+        a.ext.placement = Some(pw.placement.clone());
     }
     apply_transitions(t, &w.deliveries)?;
     for end in &w.ended_sessions {

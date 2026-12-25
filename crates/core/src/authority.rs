@@ -4,9 +4,7 @@
 //! attached connection per Swarm, and [`decide_attach`] / [`admission`] decide.
 
 use crate::error::Reason;
-use crate::ext_paseo::switch::{
-    NativeMode, Placement, Registration, TransitionPhase, TransitionRecord,
-};
+use crate::ext_paseo::switch::{Registration, SwitchState, TransitionPhase};
 use crate::ids::{BindingKind, MAX_SAFE_INTEGER, SwarmId};
 use crate::traits::WallMs;
 
@@ -82,30 +80,24 @@ pub(crate) use text_enum;
 
 text_enum!(Authority, AuthMethod);
 
-/// The persisted authority record of one registered Swarm (SPEC §14.2), with the
-/// registration refs and revisions `swarm.list` serves.
+/// The persisted authority record of one Swarm (SPEC §14.2).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AuthorityRecord {
     pub swarm: SwarmId,
     /// How the Swarm came to exist (SPEC §15.5, §15.12).
     pub origin: SwarmOrigin,
     pub authority: Authority,
-    pub native_mode: NativeMode,
-    /// 0 for a Swarm that was never switched; above 0 marks a managed Swarm.
-    pub mode_revision: u64,
     /// Advanced by every accepted `driver.attach`, switch commit and downgrade.
     pub driver_epoch: u64,
     /// The highest `worker_generation` accepted by `driver.attach`.
     pub worker_generation: u64,
     pub placement_revision: u64,
-    pub placement: Option<Placement>,
-    /// The open switch, if any; a closed one is never stored here.
-    pub transition: Option<TransitionRecord>,
-    pub registration: Option<Registration>,
-    pub registration_revision: u64,
     pub registered_at: WallMs,
     /// Raised by lineage changes (P3-9); 0 until then.
     pub lineage_revision: u64,
+    /// What the migration extension keeps beside it (SPEC §15.12). No rule of the kernel
+    /// reads a field of it: it asks the methods of this record.
+    pub ext: SwitchState,
 }
 
 /// How a Swarm came to exist (SPEC §15.5).
@@ -145,22 +137,16 @@ impl AuthorityRecord {
         registered_at: WallMs,
         registration: Option<Registration>,
     ) -> Self {
-        let registration_revision = u64::from(registration.is_some());
         Self {
             swarm,
             origin: SwarmOrigin::Registered,
             authority: Authority::Native,
-            native_mode: NativeMode::Off,
-            mode_revision: 0,
             driver_epoch: 0,
             worker_generation: 0,
             placement_revision: 0,
-            placement: None,
-            transition: None,
-            registration,
-            registration_revision,
             registered_at,
             lineage_revision: 0,
+            ext: SwitchState::registered(registration),
         }
     }
 
@@ -173,17 +159,12 @@ impl AuthorityRecord {
             swarm,
             origin: SwarmOrigin::Created(created),
             authority: Authority::Kernel,
-            native_mode: NativeMode::Off,
-            mode_revision: 0,
             driver_epoch: 0,
             worker_generation: 0,
             placement_revision,
-            placement: None,
-            transition: None,
-            registration: None,
-            registration_revision: 0,
             registered_at: created_at,
             lineage_revision: 0,
+            ext: SwitchState::default(),
         }
     }
 
@@ -198,48 +179,36 @@ impl AuthorityRecord {
 
     /// `native` after a downgrade (SPEC §14.2 managed native Swarm).
     pub fn is_managed_native(&self) -> bool {
-        self.authority == Authority::Native && self.mode_revision > 0
+        self.authority == Authority::Native && self.ext.was_switched()
     }
 
     /// The phase of the open switch, if any.
     pub fn open_phase(&self) -> Option<TransitionPhase> {
-        self.transition
-            .as_ref()
-            .map(|t| t.phase)
-            .filter(|p| p.is_open())
+        self.ext.open_phase()
     }
 
     /// Whether the stored values are within the protocol's ranges. A record that
     /// is not is treated as corrupt (refuse, never guess).
     pub fn is_consistent(&self) -> bool {
         let ranged = [
-            self.mode_revision,
             self.driver_epoch,
             self.worker_generation,
             self.placement_revision,
-            self.registration_revision,
             self.lineage_revision,
         ]
         .iter()
         .all(|v| *v <= MAX_SAFE_INTEGER);
-        // A registered kernel Swarm got there through a committed switch.
-        let kernel_switched = self.authority == Authority::Native || self.mode_revision > 0;
-        let transition_open = self.transition.as_ref().is_none_or(|t| t.phase.is_open());
         let origin = match &self.origin {
-            SwarmOrigin::Registered => kernel_switched,
-            // Kernel from birth and never switched: no switch, no Paseo refs.
+            // A registered kernel Swarm got there through a committed switch.
+            SwarmOrigin::Registered => !self.is_kernel() || self.ext.was_switched(),
+            // Kernel from birth, so the extension has nothing about it.
             SwarmOrigin::Created(c) => {
-                self.authority == Authority::Kernel
-                    && self.native_mode == NativeMode::Off
-                    && self.mode_revision == 0
-                    && self.transition.is_none()
-                    && self.placement.is_none()
-                    && self.registration.is_none()
-                    && self.registration_revision == 0
+                self.is_kernel()
+                    && self.ext == SwitchState::default()
                     && (self.placement_revision == 0) == c.placement.is_none()
             }
         };
-        ranged && origin && transition_open
+        ranged && origin && self.ext.is_consistent()
     }
 }
 
@@ -293,7 +262,7 @@ pub fn decide_attach(
     if !record.is_kernel() {
         return Err(Conflict(Reason::NotKernelPrimary));
     }
-    if record.mode_revision != expected_mode_revision {
+    if record.ext.mode_revision != expected_mode_revision {
         return Err(Conflict(Reason::RevisionMismatch));
     }
     if worker_generation < record.worker_generation {
@@ -405,7 +374,7 @@ pub fn decide_driver_attach(
     if !record.is_kernel() {
         return Err(Conflict(Reason::NotKernelPrimary));
     }
-    if expected_mode_revision.is_some_and(|r| r != record.mode_revision) {
+    if expected_mode_revision.is_some_and(|r| r != record.ext.mode_revision) {
         return Err(Conflict(Reason::RevisionMismatch));
     }
     if own.is_some_and(|a| worker_generation < a.worker_generation) {
@@ -439,12 +408,13 @@ pub fn decide_driver_attach(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ext_paseo::switch::{NativeMode, TransitionRecord};
     use crate::ids::{OperationId, TransitionId};
 
     fn kernel(revision: u64, epoch: u64, generation: u64) -> AuthorityRecord {
         let mut r = AuthorityRecord::registered(SwarmId::from_u128(1), WallMs(1), None);
         r.authority = Authority::Kernel;
-        r.mode_revision = revision;
+        r.ext.mode_revision = revision;
         r.driver_epoch = epoch;
         r.worker_generation = generation;
         r
@@ -470,9 +440,9 @@ mod tests {
         assert_eq!(
             (
                 r.authority,
-                r.native_mode,
-                r.mode_revision,
-                r.registration_revision
+                r.ext.native_mode,
+                r.ext.mode_revision,
+                r.ext.registration_revision
             ),
             (Authority::Native, NativeMode::Off, 0, 0)
         );
@@ -647,13 +617,13 @@ mod tests {
             decide_attach(&native, 0, 2),
             Err(AttachRefusal::Conflict(Reason::NotKernelPrimary))
         );
-        native.transition = Some(transition(TransitionPhase::FencingIn));
+        native.ext.transition = Some(transition(TransitionPhase::FencingIn));
         assert_eq!(
             decide_attach(&native, 0, 2),
             Err(AttachRefusal::Conflict(Reason::TransitionInProgress))
         );
         let mut draining = kernel(1, 0, 0);
-        draining.transition = Some(transition(TransitionPhase::DrainingOut));
+        draining.ext.transition = Some(transition(TransitionPhase::DrainingOut));
         assert!(decide_attach(&draining, 0, 1).is_ok());
         assert_eq!(admission(&draining), Err(Reason::TransitionInProgress));
         assert_eq!(admission(&kernel(1, 0, 0)), Ok(()));
@@ -663,10 +633,10 @@ mod tests {
     fn inconsistent_records_are_detected() {
         let mut r = kernel(0, 0, 0);
         assert!(!r.is_consistent(), "kernel at revision 0");
-        r.mode_revision = 1;
-        r.transition = Some(transition(TransitionPhase::Committed));
+        r.ext.mode_revision = 1;
+        r.ext.transition = Some(transition(TransitionPhase::Committed));
         assert!(!r.is_consistent(), "closed transition stored as open");
-        r.transition = None;
+        r.ext.transition = None;
         r.driver_epoch = MAX_SAFE_INTEGER.saturating_add(1);
         assert!(!r.is_consistent());
     }

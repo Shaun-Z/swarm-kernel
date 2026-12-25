@@ -1672,7 +1672,7 @@ mod tests {
             let store = kit.engine.service.store_mut();
             let mut record = store.authority(&swarm).unwrap().unwrap();
             record.authority = swarm_kernel_core::authority::Authority::Kernel;
-            record.mode_revision = 1;
+            record.ext.mode_revision = 1;
             store.seed_authority(record);
             let policy = PolicyRecord {
                 swarm,

@@ -69,7 +69,7 @@ mod tests {
             .unwrap();
         let mut kernel = AuthorityRecord::registered(swarm, WallMs(0), None);
         kernel.authority = Authority::Kernel;
-        kernel.mode_revision = 1;
+        kernel.ext.mode_revision = 1;
         store.seed_authority(kernel).unwrap();
         store
             .seed_policy(PolicyRecord {

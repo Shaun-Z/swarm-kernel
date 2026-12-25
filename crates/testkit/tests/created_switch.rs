@@ -191,7 +191,7 @@ mod tests {
             let store = h.service.store_mut();
             if let Some(phase) = phase {
                 let mut r = clean.clone();
-                r.transition = Some(transition(phase));
+                r.ext.transition = Some(transition(phase));
                 store.seed_authority(r).unwrap();
             }
             let before = store.snapshot_text();
@@ -257,7 +257,11 @@ mod tests {
         assert!(after.is_created());
         assert_eq!(after.origin, before.origin);
         assert_eq!(
-            (after.authority, after.native_mode, after.mode_revision),
+            (
+                after.authority,
+                after.ext.native_mode,
+                after.ext.mode_revision
+            ),
             (Authority::Kernel, NativeMode::Off, 0)
         );
     }
@@ -274,7 +278,7 @@ mod tests {
         let good = record(&h, &swarm);
         let store = h.service.store_mut();
         let mut bad = good.clone();
-        bad.native_mode = NativeMode::Shadow;
+        bad.ext.native_mode = NativeMode::Shadow;
         assert!(good.is_consistent() && !bad.is_consistent());
         store.seed_authority(bad).unwrap();
         assert_eq!(store.authority(&swarm), Err(StoreError::corrupt()));

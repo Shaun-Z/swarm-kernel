@@ -143,7 +143,7 @@ impl<S: Store> Service<S> {
             let (revisions, meta) = self
                 .handback_place(swarm, &id)?
                 .ok_or_else(|| self.missing("handback"))?;
-            if revisions.mode_revision.after.get() == record.mode_revision {
+            if revisions.mode_revision.after.get() == record.ext.mode_revision {
                 let digest = self.decoded(swarm, "handback", Digest::try_from(meta.digest))?;
                 return Ok(Some(HandbackRefWire {
                     handback_id: Str(id),
@@ -191,7 +191,7 @@ impl<S: Store> Service<S> {
         // 2. Every expected revision.
         let policy_record = self.store.policy(&swarm)?;
         let revisions = Revisions {
-            mode: record.mode_revision,
+            mode: record.ext.mode_revision,
             policy: policy_record.as_ref().map_or(0, |r| r.revision),
             lineage: record.lineage_revision,
             placement: record.placement_revision,
@@ -476,7 +476,7 @@ impl<S: Store> Service<S> {
         let record = self.authority_of(&detail.swarm)?;
         let now = self.wall_now();
         let result = to_object(&SwarmModeAbortResult {
-            mode_revision: uint(record.mode_revision)?,
+            mode_revision: uint(record.ext.mode_revision)?,
         })?;
         let event = audit(
             "swarm.mode.abort",
@@ -562,7 +562,7 @@ impl<S: Store> Service<S> {
             .policy(&swarm)?
             .ok_or_else(|| self.missing("policy"))?;
         let current = Revisions {
-            mode: record.mode_revision,
+            mode: record.ext.mode_revision,
             policy: policy_record.revision,
             lineage: record.lineage_revision,
             placement: record.placement_revision,
@@ -816,6 +816,7 @@ impl<S: Store> Service<S> {
             placement: k.placement.to_core(),
         });
         let mode_revision = record
+            .ext
             .mode_revision
             .checked_add(1)
             .ok_or(KernelError::Internal)?;
@@ -909,7 +910,7 @@ impl<S: Store> Service<S> {
                     expected: current,
                     change: ModeChange {
                         authority: Authority::Kernel,
-                        native_mode: record.native_mode,
+                        native_mode: record.ext.native_mode,
                         mode_revision,
                         driver_epoch,
                     },

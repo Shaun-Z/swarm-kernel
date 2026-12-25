@@ -802,7 +802,7 @@ mod tests {
     fn a_stale_request_is_refused_and_the_way_on_is_named() {
         type Change = fn(&mut AuthorityRecord);
         let changes: [Option<Change>; 5] = [
-            Some(|a| a.mode_revision += 1),
+            Some(|a| a.ext.mode_revision += 1),
             Some(|a| a.lineage_revision += 1),
             Some(|a| a.placement_revision += 1),
             Some(|a| a.driver_epoch += 1),

@@ -253,33 +253,33 @@ fn record(swarm: SwarmId, v: &Value) -> Result<AuthorityRecord, String> {
         r.authority = Authority::parse(a).ok_or("authority")?;
     }
     if let Some(m) = v.get("native_mode").and_then(Value::as_str) {
-        r.native_mode = NativeMode::parse(m).ok_or("native_mode")?;
+        r.ext.native_mode = NativeMode::parse(m).ok_or("native_mode")?;
     }
-    r.mode_revision = opt_uint(v, "mode_revision", 0);
+    r.ext.mode_revision = opt_uint(v, "mode_revision", 0);
     r.driver_epoch = opt_uint(v, "driver_epoch", 0);
     r.worker_generation = opt_uint(v, "worker_generation", 0);
     r.placement_revision = opt_uint(v, "placement_revision", 0);
     r.lineage_revision = opt_uint(v, "lineage_revision", 0);
     if let Some(p) = v.get("placement") {
-        r.placement = Some(Placement {
+        r.ext.placement = Some(Placement {
             project_ref: text(p, "project_ref")?.to_owned(),
             workspace_ref: text(p, "workspace_ref")?.to_owned(),
         });
     }
     if let Some(g) = v.get("registration") {
-        r.registration = Some(Registration {
+        r.ext.registration = Some(Registration {
             project_ref: text(g, "project_ref")?.to_owned(),
             workspace_ref: text(g, "workspace_ref")?.to_owned(),
             team_title: text(g, "team_title")?.to_owned(),
         });
     }
-    r.registration_revision = opt_uint(
+    r.ext.registration_revision = opt_uint(
         v,
         "registration_revision",
-        u64::from(r.registration.is_some()),
+        u64::from(r.ext.registration.is_some()),
     );
     if let Some(t) = v.get("transition") {
-        r.transition = Some(transition(t)?);
+        r.ext.transition = Some(transition(t)?);
     }
     // H1-3: `origin: "created"` (default `registered`), with the optional
     // `created_title` and `created_placement` of its registration (SPEC §15.5).
@@ -883,7 +883,7 @@ fn record_json<S: FixtureStore>(h: &Harness<S>, swarm: &SwarmId) -> Result<Value
         serde_json::to_value(AuthorityRecordWire::from_core(&r).map_err(|e| e.to_string())?)
             .map_err(|e| e.to_string())?;
     if let Some(o) = v.as_object_mut() {
-        if let Some(g) = &r.registration {
+        if let Some(g) = &r.ext.registration {
             let g = RegistrationWire::from_core(g).map_err(|e| e.to_string())?;
             o.insert(
                 "registration".into(),
@@ -892,7 +892,7 @@ fn record_json<S: FixtureStore>(h: &Harness<S>, swarm: &SwarmId) -> Result<Value
         }
         o.insert(
             "registration_revision".into(),
-            json!(r.registration_revision),
+            json!(r.ext.registration_revision),
         );
         o.insert("registered_at_ms".into(), json!(r.registered_at.0));
         o.insert("lineage_revision".into(), json!(r.lineage_revision));
@@ -1424,7 +1424,7 @@ fn forget_message_numbers<S: FixtureStore>(h: &mut Harness<S>) -> R {
     let store = h.service.store_mut();
     let open = AuthorityStore::authority(&*store, &swarm)
         .map_err(|e| e.to_string())?
-        .and_then(|r| r.transition);
+        .and_then(|r| r.ext.transition);
     if let Some(t) = open {
         let d = AuthorityStore::transition_detail(&*store, &t.transition_id)
             .map_err(|e| e.to_string())?

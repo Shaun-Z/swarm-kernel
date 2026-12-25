@@ -129,7 +129,7 @@ mod tests {
         let request = OfflineRequest {
             operator: OP.parse().unwrap(),
             params: serde_json::from_value(json!({"swarm_id": SWARM, "operation_id": operation,
-                "native_mode": "shadow", "expected_mode_revision": now.mode_revision,
+                "native_mode": "shadow", "expected_mode_revision": now.ext.mode_revision,
                 "expected_policy_revision": policy.revision,
                 "expected_lineage_revision": now.lineage_revision,
                 "expected_placement_revision": now.placement_revision,
@@ -478,7 +478,7 @@ mod tests {
         let (mut h, first, _) = downgraded();
         change(h.service.store_mut(), |a| {
             a.authority = Authority::Kernel;
-            a.mode_revision += 1;
+            a.ext.mode_revision += 1;
         });
         let second = downgrade_as(&mut h, "op-e");
         let home = Home::crashed(&h);
@@ -614,7 +614,7 @@ mod tests {
             if changed {
                 change(&mut home.store(), |a| {
                     a.authority = Authority::Kernel;
-                    a.mode_revision += 1;
+                    a.ext.mode_revision += 1;
                 });
             }
             // The same consume again is harmless and does not see the change.
@@ -811,7 +811,7 @@ mod tests {
     #[test]
     fn contradicting_rows_are_refused() {
         let (mut h, _, id) = downgraded();
-        change(h.service.store_mut(), |a| a.mode_revision += 1);
+        change(h.service.store_mut(), |a| a.ext.mode_revision += 1);
         let home = Home::crashed(&h);
         home.show().refused("corrupt_store");
         assert_eq!(home.receipt(&id).status, Some(0));

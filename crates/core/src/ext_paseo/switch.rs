@@ -3,7 +3,7 @@
 //! placement refs that the migration extension stores. Pure.
 
 use crate::authority::{AuthMethod, Authority, UnknownName, text_enum};
-use crate::ids::{NodeId, OperationId, OperatorId, SwarmId, TransitionId};
+use crate::ids::{MAX_SAFE_INTEGER, NodeId, OperationId, OperatorId, SwarmId, TransitionId};
 use crate::operator::GrantId;
 use crate::traits::WallMs;
 
@@ -80,6 +80,60 @@ pub struct TransitionRecord {
     pub drain_deadline: WallMs,
     pub committed_at: Option<WallMs>,
     pub auth_method: Option<AuthMethod>,
+}
+
+/// What the extension keeps with the authority record of a Swarm (SPEC §14.2, §15.12). A
+/// Swarm that it never touched, one made by `swarm.create` included, has the default.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SwitchState {
+    pub native_mode: NativeMode,
+    /// 0 for a Swarm that was never switched; above 0 marks a managed Swarm.
+    pub mode_revision: u64,
+    pub placement: Option<Placement>,
+    /// The open switch, if any; a closed one is never stored here.
+    pub transition: Option<TransitionRecord>,
+    pub registration: Option<Registration>,
+    pub registration_revision: u64,
+}
+
+impl Default for SwitchState {
+    fn default() -> Self {
+        Self::registered(None)
+    }
+}
+
+impl SwitchState {
+    /// Of a newly registered Swarm. Refs, when given, start at registration revision 1.
+    pub fn registered(registration: Option<Registration>) -> Self {
+        Self {
+            native_mode: NativeMode::Off,
+            mode_revision: 0,
+            placement: None,
+            transition: None,
+            registration_revision: u64::from(registration.is_some()),
+            registration,
+        }
+    }
+
+    pub fn was_switched(&self) -> bool {
+        self.mode_revision > 0
+    }
+
+    /// The phase of the open switch, if any.
+    pub fn open_phase(&self) -> Option<TransitionPhase> {
+        self.transition
+            .as_ref()
+            .map(|t| t.phase)
+            .filter(|p| p.is_open())
+    }
+
+    /// Whether the stored values are within the protocol's ranges and no closed switch is
+    /// stored as the open one.
+    pub fn is_consistent(&self) -> bool {
+        self.mode_revision <= MAX_SAFE_INTEGER
+            && self.registration_revision <= MAX_SAFE_INTEGER
+            && self.transition.as_ref().is_none_or(|t| t.phase.is_open())
+    }
 }
 
 macro_rules! closed_enum {

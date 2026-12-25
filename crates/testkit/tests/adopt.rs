@@ -288,7 +288,7 @@ mod tests {
             k.begin(authority);
             k.revoke(OP.parse().unwrap());
             let before = k.record();
-            let open = before.transition.clone().unwrap();
+            let open = before.ext.transition.clone().unwrap();
             assert_eq!(open.phase, phase);
             let op = k.operator();
             let out = serde_json::to_value(k.adopt(op, &swarm()).unwrap()).unwrap();
@@ -298,10 +298,8 @@ mod tests {
                     "phase": phase.as_str(), "operation_id": "op-begin"})
             );
             let after = k.record();
-            let expected = AuthorityRecord {
-                transition: None,
-                ..before
-            };
+            let mut expected = before;
+            expected.ext.transition = None;
             assert_eq!(after, expected);
             let store = k.h.service.store();
             let detail = AuthorityStore::transition_detail(store, &open.transition_id)
@@ -352,7 +350,7 @@ mod tests {
         k.revoke(owner);
         let op = k.operator();
         assert!(k.adopt(op, &swarm()).unwrap().adopted);
-        assert!(k.record().transition.is_none());
+        assert!(k.record().ext.transition.is_none());
         assert_eq!(counter(&k), Some(7));
     }
 
@@ -432,7 +430,7 @@ mod tests {
             ),
             (
                 "transition",
-                |k, _| k.change(|r| r.transition = None),
+                |k, _| k.change(|r| r.ext.transition = None),
                 refusal(Reason::RevisionMismatch),
             ),
         ];
@@ -949,7 +947,7 @@ mod tests {
             let r = self.record();
             let store = self.h.service.store();
             let policy = store.policy(&swarm()).unwrap().unwrap().revision;
-            let now = json!({"expected_mode_revision": r.mode_revision,
+            let now = json!({"expected_mode_revision": r.ext.mode_revision,
                 "expected_policy_revision": policy,
                 "expected_lineage_revision": r.lineage_revision,
                 "expected_placement_revision": r.placement_revision,

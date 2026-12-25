@@ -227,7 +227,7 @@ mod tests {
                 .unwrap()
                 .unwrap();
             Now {
-                mode: record.mode_revision,
+                mode: record.ext.mode_revision,
                 policy: store.policy(&self.h.swarm).unwrap().unwrap().revision,
                 lineage: record.lineage_revision,
                 placement: record.placement_revision,

@@ -102,7 +102,7 @@ impl<S: Store> Service<S> {
             .ok_or_else(|| self.missing("authority"))?;
         let view = AdoptView {
             swarm: record,
-            team_title: authority.registration.map(|r| r.team_title),
+            team_title: authority.ext.registration.map(|r| r.team_title),
             operator,
             operator_epoch: adopter.epoch,
             previous_operator: self.store.previous_operator(swarm)?,
@@ -113,13 +113,13 @@ impl<S: Store> Service<S> {
                 .collect(),
             authority: authority.authority,
             revisions: Revisions {
-                mode: authority.mode_revision,
+                mode: authority.ext.mode_revision,
                 policy: self.store.policy(swarm)?.map_or(0, |p| p.revision),
                 lineage: authority.lineage_revision,
                 placement: authority.placement_revision,
             },
             driver_epoch: authority.driver_epoch,
-            transition: authority.transition,
+            transition: authority.ext.transition,
         };
         if adopter.scopes.contains(swarm) {
             return Ok(AdoptCheck::Already(Box::new(view.record(false)?)));

@@ -336,7 +336,11 @@ fn authority_of<S: AuthorityStore>(store: &S, swarm: &SwarmId) -> Result<Authori
 fn swarm_line(swarm: &AuthorityRecord) -> String {
     let title = match &swarm.origin {
         SwarmOrigin::Created(c) => c.title.clone(),
-        SwarmOrigin::Registered => swarm.registration.as_ref().map(|r| r.team_title.clone()),
+        SwarmOrigin::Registered => swarm
+            .ext
+            .registration
+            .as_ref()
+            .map(|r| r.team_title.clone()),
     };
     field(
         "swarm",
@@ -1367,7 +1371,7 @@ fn placement_lines<S: AuthorityStore>(
             expected_placement_revision.get()
         ));
     }
-    let now = record.placement.as_ref();
+    let now = record.ext.placement.as_ref();
     let mut lines = vec![
         swarm_line(&record),
         field(

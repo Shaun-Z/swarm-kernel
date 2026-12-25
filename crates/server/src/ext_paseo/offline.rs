@@ -195,10 +195,10 @@ impl<S: Store> Service<S> {
         Ok(OfflineView::State(Box::new(OfflineState {
             operator,
             swarm: record,
-            team_title: authority.registration.map(|r| r.team_title),
+            team_title: authority.ext.registration.map(|r| r.team_title),
             revisions,
             driver_epoch: authority.driver_epoch,
-            transition: authority.transition,
+            transition: authority.ext.transition,
             open_deliveries: self.store.deliveries_in(swarm, &OPEN_DELIVERY)?.len(),
             open_intents: self.store.open_intents(swarm)?.len(),
         })))
@@ -219,7 +219,7 @@ impl<S: Store> Service<S> {
             .policy(swarm)?
             .ok_or_else(|| self.missing("policy"))?;
         let current = Revisions {
-            mode: record.mode_revision,
+            mode: record.ext.mode_revision,
             policy: policy.revision,
             lineage: record.lineage_revision,
             placement: record.placement_revision,
@@ -241,7 +241,7 @@ impl<S: Store> Service<S> {
         if current != expected || record.driver_epoch != p.expected_driver_epoch.get() {
             return Err(refused(Reason::RevisionMismatch));
         }
-        let abort = match &record.transition {
+        let abort = match &record.ext.transition {
             None => None,
             Some(t) if t.phase == TransitionPhase::DrainingOut => Some(t.transition_id),
             // `fencing_in` belongs to a `native` Swarm: a `kernel` one with it is damaged.
@@ -383,6 +383,7 @@ impl<S: Store> Service<S> {
         let handback_id =
             HandbackId::generate(self.random.as_ref()).map_err(|_| KernelError::Internal)?;
         let mode_revision = record
+            .ext
             .mode_revision
             .checked_add(1)
             .ok_or(KernelError::Internal)?;

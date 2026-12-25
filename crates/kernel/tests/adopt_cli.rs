@@ -257,7 +257,7 @@ mod tests {
 
         let after = h.service.store().authority(&swarm()).unwrap().unwrap();
         assert_eq!(after.authority, Authority::Kernel);
-        assert_eq!(after.mode_revision, 0);
+        assert_eq!(after.ext.mode_revision, 0);
         assert_eq!(
             after.origin,
             SwarmOrigin::Created(CreatedRegistration::default())

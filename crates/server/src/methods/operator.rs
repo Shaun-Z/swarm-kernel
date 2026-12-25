@@ -61,7 +61,7 @@ impl<S: Store> Service<S> {
         has_passphrase: bool,
     ) -> Result<(), KernelError> {
         let mut switched = authority.clone();
-        switched.mode_revision = switched.mode_revision.max(1);
+        switched.ext.mode_revision = switched.ext.mode_revision.max(1);
         if needs_grant(method.as_str(), Some(&switched), has_passphrase)
             && self.store.was_switched(swarm)?
         {
