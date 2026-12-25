@@ -283,6 +283,11 @@ mod tests {
             r["leases"].as_array().unwrap().clone()
         }
 
+        fn restarted(self) -> Self {
+            let h = self.h.restart().unwrap();
+            Self { h, ..self }
+        }
+
         fn hand_back(&mut self, how: Back) {
             let p = self.before_hand_back(how);
             self.finish(how.into(), &p).unwrap();
@@ -1473,6 +1478,62 @@ mod tests {
             )
             .unwrap();
         }
+    }
+
+    /// Without a readable time of the last switch the start ends no session, but nothing can use
+    /// one either: the Swarm is not served. After the repair the next start ends it.
+    #[test]
+    fn a_session_left_over_has_no_power_beside_an_unreadable_switch() {
+        let mut w = World::new();
+        w.hand_back(Back::Online);
+        w.take_over(&[], &[LEAD_BACK]).unwrap();
+        w.spawn("a", "kid");
+        w.bind("a", "kid", "agent-kid").unwrap();
+        let kid = w.latest("kid");
+        w.h.clock.advance(1_000);
+        let p = json!({"swarm_id": SWARM, "scope": "remove", "target_member_id": "kid",
+            "operation_id": "end-kid"});
+        w.done("operator", "member.terminate", &p);
+        let id = kid["session_id"].as_str().unwrap();
+        let reopen = "UPDATE sessions SET ended_at = NULL, end_reason = NULL WHERE session_id = ?1";
+        assert_eq!(w.db().execute(reopen, [id]).unwrap(), 1);
+        let times =
+            w.rows("SELECT transition_id || ' ' || committed_at FROM swarm_transitions ORDER BY 1");
+        assert_eq!(times.len(), 2, "{times:?}");
+        w.db()
+            .execute("UPDATE swarm_transitions SET committed_at = NULL", [])
+            .unwrap();
+
+        let mut w = w.restarted();
+        let swarm = SWARM.parse().unwrap();
+        assert!(!w.h.service.is_served(&swarm));
+        assert!(!w.ended(&kid));
+        let calls = [
+            (
+                "message.send",
+                json!({"swarm_id": SWARM, "from": kid, "to": "lead",
+                "thread_id": "t", "summary": "s", "body": "b", "idempotency_key": "late"}),
+            ),
+            ("message.list", json!({"swarm_id": SWARM, "viewer": kid})),
+            (
+                "session.credential.issue",
+                json!({"swarm_id": SWARM, "session": kid}),
+            ),
+        ];
+        for (method, p) in &calls {
+            let e = w.call("a", method, p).unwrap_err();
+            assert_eq!(e.0, "corrupt_store", "{method}");
+        }
+
+        for t in &times {
+            let (id, at) = t.split_once(' ').unwrap();
+            let sql = "UPDATE swarm_transitions SET committed_at = ?2 WHERE transition_id = ?1";
+            let at: i64 = at.parse().unwrap();
+            w.db().execute(sql, rusqlite::params![id, at]).unwrap();
+        }
+        let w = w.restarted();
+        assert!(w.h.service.is_served(&swarm));
+        assert!(w.ended(&kid));
     }
 
     /// A launch that its index does not show is not left behind in silence: the switch is
